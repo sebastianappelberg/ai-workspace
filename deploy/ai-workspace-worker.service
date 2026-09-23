@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Workspace isolated execution worker
+After=network-online.target docker.service ai-workspace.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workspace-worker
+Group=workspace-worker
+SupplementaryGroups=docker
+WorkingDirectory=/opt/ai-workspace/current
+EnvironmentFile=/etc/ai-workspace/worker.env
+Environment=HOME=/var/lib/workspace-worker
+ExecStart=/usr/bin/npm run worker
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/workspace-executions /var/lib/workspace-worker /var/lib/workspace-repositories
+
+[Install]
+WantedBy=multi-user.target

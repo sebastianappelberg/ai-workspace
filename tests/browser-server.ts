@@ -1,0 +1,10 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+process.env.DEV_AUTH = "true";
+process.env.APP_ORIGIN = "http://127.0.0.1:4173";
+process.env.PREVIEW_ORIGIN = "http://preview.localhost:4173";
+process.env.PORT = "4173";
+process.env.DATA_DIR = mkdtempSync(join(tmpdir(), "workspace-browser-"));
+process.env.WORKER_TOKEN = "browser-test-worker";
+await import("../server/index.ts");

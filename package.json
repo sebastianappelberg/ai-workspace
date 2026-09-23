@@ -1,0 +1,47 @@
+{
+  "name": "ai-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "local": "node --import tsx scripts/local.ts start",
+    "local:setup": "node --import tsx scripts/local.ts setup",
+    "local:doctor": "node --import tsx scripts/local.ts doctor",
+    "local:image": "node --import tsx scripts/local.ts image",
+    "local:login": "node --import tsx scripts/local.ts login",
+    "local:agents": "node --import tsx scripts/local.ts agents",
+    "dev": "concurrently -k 'node --env-file-if-exists=.env --watch --import tsx server/index.ts' 'vite --host 127.0.0.1'",
+    "build": "tsc --noEmit && vite build",
+    "start": "node --env-file-if-exists=.env --import tsx server/index.ts",
+    "worker": "node --env-file-if-exists=.env --import tsx server/worker.ts",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:browser": "playwright test",
+    "test:containers": "node --import tsx --test tests/containers/*.test.ts",
+    "test:operations": "python3 scripts/test-operations.py",
+    "check": "tsc --noEmit",
+    "format": "prettier --write server shared web tests *.ts package.json tsconfig.json index.html"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "cron-parser": "^5.4.0",
+    "hono": "^4.9.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "^9.2.0",
+    "prettier": "3.6.2",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.1.0"
+  }
+}

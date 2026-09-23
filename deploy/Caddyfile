@@ -1,0 +1,23 @@
+{$APP_HOST} {
+    encode zstd gzip
+    @preview path /api/preview/*
+    respond @preview "Not found" 404
+    reverse_proxy 127.0.0.1:3000
+}
+
+# The application validates short-lived preview credentials on this origin.
+# Only these paths reach the application; previews cannot call workspace APIs.
+{$PREVIEW_HOST} {
+    @preview path /api/preview/*
+    handle @preview {
+        header {
+            X-Content-Type-Options nosniff
+            Referrer-Policy no-referrer
+            Content-Security-Policy "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        }
+        reverse_proxy 127.0.0.1:3000
+    }
+    handle {
+        respond "Not found" 404
+    }
+}

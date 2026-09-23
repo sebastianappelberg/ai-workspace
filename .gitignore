@@ -1,0 +1,14 @@
+node_modules/
+dist/
+data/
+.env
+.env.*
+!.env.example
+test-results/
+playwright-report/
+*.log
+executions/
+repositories/
+__pycache__/
+*.pyc
+.local/

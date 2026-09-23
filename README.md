@@ -1,0 +1,86 @@
+# AI Workspace
+
+A private, single-owner workspace for projects, conversations, documents and work items. TypeScript, Hono, React/Vite, Node.js 24 SQLite, and local artifacts. Monitoring and the development workflow share the same durable state.
+
+## Run locally
+
+For local hosting without a server, domain, or GitHub OAuth:
+
+```sh
+npm ci
+npm run local
+```
+
+Open **http://localhost:3080**. This uses a separate `.env.local` profile and `.local/` storage. To add the local execution worker, follow [the full local setup](docs/local.md): build the agent image, sign in with subscriptions, configure models, check `npm run local:doctor`, then run `npm run local:agents`. Codex, Claude and GitHub remain online services.
+
+For development with hot reload:
+
+```sh
+npm ci
+cp .env.example .env
+# Set DEV_AUTH=true in .env for local development.
+npm run dev
+```
+
+Open **http://localhost:5173**. Use this exact origin; mutations reject other origins. This checkout already has a local-only `.env` with development authentication enabled. No account, Docker, API key or model is needed to capture conversations, edit documents, define work, and register monitors. Data persists in `data/workspace.sqlite`; artifacts are in `data/artifacts`.
+
+For the compiled application:
+
+```sh
+npm run build
+APP_ORIGIN=http://localhost:3000 npm start
+```
+
+The server binds to loopback. Production requires GitHub OAuth and an allowed owner login; development authentication is rejected with `NODE_ENV=production`. Separate preview **hostnames** are required, because cookies are not isolated by port. Local previews can use `http://preview.localhost:3000`.
+
+## Try the workspace
+
+1. Capture a thought in Everyday or start a project conversation. Messages are saved before harness setup. Configure a model and use **Ask for a response** when ready.
+2. Use **Wrap up** to request a distilled draft or write one yourself. Review it, select its sources, and save a new document or revision. Earlier revisions and conversation sources remain available.
+3. Edit the AI Workspace project direction and add resource/visual-reference links. Connect a repository, then edit the seeded **Complete the first workspace improvement** draft with one small outcome.
+4. Configure exact subscription-supported model identifiers in Settings. Planning/implementation use Codex by default; independent reviews use Claude. The worker records requested model and effort, plus actual model identity when the native harness reports it.
+5. Register an HTTP endpoint or a heartbeat/job monitor. Job tokens appear once. Keep the existing scheduler and invoke `scripts/report-job.py` around its command. Attention shows incidents and decisions, with optional browser notifications while the workspace is open.
+
+## Enable native execution
+
+Docker is required for agent execution. The application has no Docker access; a separate trusted worker polls its authenticated API. Do not give agent containers the Docker socket or infrastructure credentials.
+
+```sh
+docker build -f deploy/agent.Dockerfile -t workspace-agent:local deploy
+# Configure the worker variables in your shell or a separate worker environment:
+# WORKSPACE_URL=http://127.0.0.1:3000
+# WORKER_TOKEN=<same random value configured for the application>
+# EXECUTION_DIR=/absolute/path/to/executions
+# REPOSITORY_ROOT=/absolute/path/to/repositories
+# CODEX_AUTH_FILE=/absolute/path/to/subscription-codex-auth.json
+# CLAUDE_CREDENTIALS_FILE=/absolute/path/to/subscription-claude-credentials.json
+# DELIVERY_TOKEN=<optional GitHub token scoped to the selected repositories>
+npm run worker
+```
+
+Connect a repository by pasting its GitHub URL or `owner/repository`. The worker clones it into `REPOSITORY_ROOT`, detects the default branch, and uses the planning harness to discover verification commands from the repository. Setup is a durable background run, independent of work items; the project overview shows its findings, any question and retry controls. Repositories need an initial commit and a default branch. The worker creates a separate clone per work item, mounts one writable repository, and copies only selected document revisions into its context. Use **Connect GitHub** in the project overview or Settings to authorize cloning and pull requests through GitHub CLI’s browser flow. Saved access is available only to trusted system operations, never the model invocation. `DELIVERY_TOKEN` remains an optional repository-scoped override.
+
+The adapters accept Codex `auth.json` containing ChatGPT OAuth `tokens`, and Claude `.credentials.json` containing `claudeAiOauth`. API-key-only files are rejected. Use files from supported subscription logins, restrict them to the worker user, and never commit them. A paused run retains native session data, checkout, logs and handover. If the native session is gone, a fresh invocation uses the durable context. Quota exhaustion retries after an hour or on explicit resume; there is no automatic paid fallback. To renew credentials, stop the worker, update its source credential file and the affected per-item harness credential copy, then resume.
+
+The workflow is plan → independent plan review → owner approval → implementation → verification → independent code review → owner acceptance → branch and pull request. Findings and failed verification trigger bounded fixes. Acceptance does not merge or bypass repository protections. Upstream changes invalidate acceptance and require integration, verification and review again. Only an explicitly recorded next milestone is automatically planned.
+
+For failures, use **Ask agent** beside a failed repository or work run. The conversation includes captured evidence, and agents receive refreshed project diagnostics automatically. Development agents can read the same evidence through `GET /api/projects/:id/diagnostics`; see [agent interface direction](docs/agent-interface.md) and [repository agent instructions](AGENTS.md).
+
+## Verification
+
+```sh
+npm run check
+npm test
+npm run test:operations
+npm run build
+npx playwright install chromium
+npm run test:browser
+```
+
+Browser tests launch an isolated temporary workspace and use synthetic reports. They do not modify your local workspace data. See [verification and remaining acceptance checks](docs/verification.md) for evidence and limitations. Node 24 may print an experimental warning for its built-in SQLite module.
+
+## Deployment handoff
+
+Use [the Hetzner/Caddy deployment runbook](docs/deployment.md) for provisioning, GitHub authentication, updates, rollback, backups, and snapshot restoration. The snapshot tool verifies an available snapshot before deletion and requires an explicit restoration-rehearsal acknowledgment. It removes only the recorded server and its unassigned primary IPs. Snapshot restoration and subscription/container integration still require rehearsal on the target host.
+
+See [architecture and trust boundaries](docs/architecture.md). This local delivery does not provision a server, configure DNS, register your existing production services, or complete a real GitHub delivery.
