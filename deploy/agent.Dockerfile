@@ -1,7 +1,9 @@
 FROM golang:1.25.14-bookworm AS go-toolchain
 FROM node:24-bookworm-slim
-ARG CODEX_VERSION=0.155.0
-ARG CLAUDE_VERSION=2.1.278
+# The worker rebuilds this image with the newest releases; see server/harnesses.ts.
+ARG CODEX_VERSION=latest
+ARG CLAUDE_VERSION=latest
+LABEL workspace.codex-version=${CODEX_VERSION} workspace.claude-version=${CLAUDE_VERSION}
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:${PATH}
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client python3 curl \

@@ -12,13 +12,28 @@ export const entity = (id: string = randomUUID()): Entity => ({
 });
 export class Store {
   db: DatabaseSync;
+  /** Notified after every write, so open pages can refresh promptly. */
+  readonly listeners = new Set<() => void>();
+  notify() {
+    for (const listener of this.listeners) listener();
+  }
   constructor(path = ":memory:", options: { allowLegacy?: boolean } = {}) {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    const fresh = !this.db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'",
+      )
+      .get();
     this.db.exec(
       "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);",
     );
+    if (fresh)
+      this.put("meta", {
+        ...entity("cleanup:operations-removal"),
+        value: "complete",
+      });
     if (!options.allowLegacy) {
       const legacy = this.db
         .prepare(`SELECT 1 FROM records WHERE ${legacyOperationsWhere} LIMIT 1`)
@@ -60,10 +75,13 @@ export class Store {
         "INSERT INTO records(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
       )
       .run(kind, value.id, JSON.stringify(value));
+    // Metadata writes (sessions, worker liveness) are not workspace changes.
+    if (kind !== "meta") this.notify();
     return value;
   }
   remove(kind: keyof Tables, id: string) {
     this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id);
+    if (kind !== "meta") this.notify();
   }
   transaction<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");

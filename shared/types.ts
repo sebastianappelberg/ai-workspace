@@ -10,20 +10,50 @@ export interface Project extends Entity {
   color: string;
   links: { label: string; url: string }[];
 }
+/** Something that can fail or be discussed, frozen as evidence for later work. */
+export interface SourceRef {
+  kind: "run" | "repository" | "attention" | "conversation";
+  id: string;
+  title: string;
+  evidence: string;
+  capturedAt: string;
+}
 export interface Conversation extends Entity {
   diagnosticRunId?: string;
+  sources?: SourceRef[];
   projectId: string;
   repositoryId?: string;
   title: string;
   wrappedAt?: string;
   documentId?: string;
   wrapDraft?: string;
+  /** Set on a work item's plan chat, which is hidden from the conversation list. */
+  workItemId?: string;
 }
 export interface Message extends Entity {
   conversationId: string;
   role: "user" | "assistant";
   content: string;
   runId?: string;
+  /** Draft work items created from action blocks in this reply. */
+  workItemIds?: string[];
+  /** Questions a planning agent asked, offered to the owner as choices. */
+  questions?: PlanQuestion[];
+  /** The plan revision this planning reply produced. */
+  planRevision?: number;
+}
+export interface PlanQuestion {
+  question: string;
+  options: { label: string; description?: string }[];
+  multiSelect?: boolean;
+}
+/** What a planning agent infers about a work item while shaping its plan. */
+export interface PlanDetails {
+  title?: string;
+  productionChange?: boolean;
+  dependsOn?: string[];
+  documentIds?: string[];
+  nextMilestone?: string;
 }
 export interface Document extends Entity {
   projectId: string;
@@ -74,6 +104,15 @@ export interface WorkItem extends Entity {
   resumeStatus?: WorkStatus;
   productionChange: boolean;
   productionApprovedAt?: string;
+  sources?: SourceRef[];
+  /** An agent's open question; the paused run continues once it is answered. */
+  question?: string;
+  /** The plan chat: a conversation in which the owner and planner shape the plan. */
+  conversationId?: string;
+  planRevision?: number;
+  /** The independent review of the current plan; cleared when the plan changes. */
+  planReviewRunId?: string;
+  findingsAcknowledgedAt?: string;
 }
 export interface Repository extends Entity {
   projectId: string;
@@ -121,10 +160,29 @@ export interface Run extends Entity {
   headCommit?: string;
   reviewPassed?: boolean;
   containerName?: string;
+  progress?: RunProgress;
+  /** Why the run stopped, when the workspace knows it. */
+  stopReason?: StopReason;
+}
+export type StopReason =
+  | "quota"
+  | "interrupted"
+  | "session_reset"
+  | "auth"
+  | "dependency";
+/** A bounded, human-readable summary of what a running agent is doing. */
+export interface RunProgress {
+  steps: string[];
+  total: number;
+  updatedAt: string;
+  /** The agent's reply as it is being written. */
+  reply?: string;
+  /** The plan file as the planning agent edits it. */
+  plan?: string;
 }
 export interface Attention extends Entity {
   projectId: string;
-  kind: "approval" | "acceptance" | "run";
+kind: "approval" | "acceptance" | "run" | "reply";
   subjectId: string;
   title: string;
   detail: string;
@@ -147,6 +205,21 @@ export interface Settings extends Entity {
   >;
   maxReviewAttempts: number;
 }
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export interface HarnessModel {
+  id: string;
+  name: string;
+  efforts: Effort[];
+  defaultEffort?: Effort;
+}
+// Reported by the worker from the agent image it runs. The ID is the harness.
+export interface HarnessCatalog extends Entity {
+  harness: "codex" | "claude";
+  version: string;
+  models: HarnessModel[];
+  checkedAt: string;
+  updateError?: string;
+}
 export interface Tables {
   projects: Project;
   conversations: Conversation;
@@ -159,6 +232,7 @@ export interface Tables {
   attention: Attention;
   artifacts: Artifact;
   settings: Settings;
+  harnesses: HarnessCatalog;
   meta: Entity & { value: string };
 }
 export type WorkspaceState = { [K in keyof Tables]: Tables[K][] } & {

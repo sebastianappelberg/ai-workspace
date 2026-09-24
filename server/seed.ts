@@ -1,4 +1,20 @@
+import { rmSync } from "node:fs";
+import { resolve } from "node:path";
 import { Store, entity } from "./store.ts";
+/**
+ * Removes run-settings.json artifacts from earlier releases. They repeated the
+ * harness, model and effort already recorded on each run.
+ */
+export function removeRedundantArtifacts(store: Store, dataDir: string) {
+  const redundant = store
+    .list("artifacts")
+    .filter((artifact) => artifact.name === "run-settings.json");
+  for (const artifact of redundant) {
+    if (/^[a-zA-Z0-9-]+$/.test(artifact.path))
+      rmSync(resolve(dataDir, "artifacts", artifact.path), { force: true });
+    store.remove("artifacts", artifact.id);
+  }
+}
 export function seed(store: Store) {
   if (store.get("projects", "everyday")) return;
   store.transaction(() => {

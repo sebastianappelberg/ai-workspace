@@ -32,12 +32,29 @@ function legacy(store: Store, kind: string, id: string, data: object) {
     .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
     .run(kind, id, JSON.stringify({ ...entity(id), ...data }));
 }
-test("deployment gates accept ordinary text after completed cleanup but reject structural legacy records", () => {
-  const store = new Store();
+test("fresh databases preserve ordinary notes across reopen and deployment gates reject legacy records", () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-fresh-removal-"));
+  const database = join(root, "workspace.sqlite");
+  let store = new Store(database);
   try {
     legacy(store, "workItems", "owner-notes", {
       description: "Evidence at capture: notes\nObserved status: reviewed",
     });
+    assert.equal(
+      store.get("meta", "cleanup:operations-removal")?.value,
+      "complete",
+    );
+    store.close();
+    store = new Store(database);
+    assert.ok(store.get("workItems", "owner-notes"));
+    const manifest = inventoryMonitoring(
+      store,
+      database,
+      root,
+      join(root, "executions"),
+      join(root, "repositories"),
+    );
+    assert.ok(!manifest.records.workItems?.includes("owner-notes"));
     const queries = ["update.sh", "restore.sh"].map((name) => {
       const script = readFileSync(
         new URL(`../deploy/${name}`, import.meta.url),
@@ -55,16 +72,12 @@ test("deployment gates accept ordinary text after completed cleanup but reject s
           (store.db.prepare(sql).get() as { "count(*)": number })["count(*)"],
         ),
       );
-    assert.deepEqual(counts(), [1, 1]);
-    store.put("meta", {
-      ...entity("cleanup:operations-removal"),
-      value: "complete",
-    });
     assert.deepEqual(counts(), [0, 0]);
     legacy(store, "monitors", "old-monitor", { name: "Old job" });
     assert.deepEqual(counts(), [1, 1]);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 test("retired monitoring routes reject owner and old report tokens without side effects", async () => {
@@ -166,10 +179,10 @@ test("clean backup verifies before an isolated restore; legacy backup is rejecte
     plan: "",
     productionChange: false,
   });
-  store.put("meta", {
-    ...entity("cleanup:operations-removal"),
-    value: "complete",
-  });
+  assert.equal(
+    store.get("meta", "cleanup:operations-removal")?.value,
+    "complete",
+  );
   store.close();
   const archive = join(root, "clean.tar.gz");
   const pack = (path: string) => {
@@ -222,6 +235,8 @@ test("cleanup removes progressed investigations and their descendants, retains g
   mkdirSync(repositories);
   const store = new Store(database);
   createApp(store, { ...config, dataDir: data });
+  // This fixture represents a database created before operations removal.
+  store.remove("meta", "cleanup:operations-removal");
   const vision = store
     .list("revisions")
     .find((r) => r.documentId === "workspace-vision")!;

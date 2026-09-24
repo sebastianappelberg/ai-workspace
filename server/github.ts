@@ -65,11 +65,14 @@ export function createGitHubConnection(
   let active:
     | { id: string; controller: AbortController; finished?: Promise<void> }
     | undefined;
-  const save = (value: GitHubConnectionState) =>
+  const save = (value: GitHubConnectionState) => {
     store.put("meta", {
       ...entity("github:status"),
       value: JSON.stringify(value),
     });
+    // The connection is shown on open pages; tell them it changed.
+    store.notify();
+  };
   const storedId = () => {
     const value = store.get("meta", "github:credential")?.value;
     return value && /^[a-f0-9-]{36}$/.test(value) ? value : undefined;

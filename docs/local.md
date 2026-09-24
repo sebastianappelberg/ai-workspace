@@ -19,7 +19,7 @@ Local access trusts processes/users on your own computer. The listener binds to 
 
 ## Enable agents
 
-Start your local Docker engine, then build the pinned CLI image:
+Start your local Docker engine, then build the agent image with the newest Codex and Claude Code releases:
 
 ```sh
 npm run local:image
@@ -34,7 +34,7 @@ npm run local:login -- codex
 npm run local:login -- claude
 ```
 
-Follow the CLI's browser/device-code instructions. Codex requests file-backed subscription credentials; Claude explicitly selects Claude subscription authentication. Login commands do not invoke models, mount project repositories, or receive shell API keys. The files are stored in `.local/login/.codex/auth.json` and `.local/login/.claude/.credentials.json`.
+Follow the CLI's browser/device-code instructions. Codex requests file-backed subscription credentials; Claude explicitly selects Claude subscription authentication. Login commands do not invoke models, mount project repositories, or receive shell API keys. The files are stored in `.local/login/.codex/auth.json` and `.local/login/.claude/.credentials.json`. Both subscriptions rotate refresh tokens, so the worker writes a token a harness refreshed during a run back to these files and seeds later run homes from the newest copy. If runs fail with an expired or unrefreshable session, sign in again.
 
 Alternatively, set `CODEX_AUTH_FILE` and `CLAUDE_CREDENTIALS_FILE` in `.env.local` to existing compatible subscription credential files. A macOS Keychain login is not automatically available inside a Linux container. API-key-only credentials are rejected. Never paste credential contents into the workspace's conversations. See [official OpenAI documentation on headless login](https://developers.openai.com/codex/auth) and [Claude authentication](https://code.claude.com/docs/en/authentication) for browser/login troubleshooting.
 
@@ -58,13 +58,13 @@ This runs the same application plus its worker. It refuses to start agents when 
 
 ## Connect a repository and deliver work
 
-In the project's **Add repository** form, paste a GitHub URL or `owner/repository`. That is the only field. The worker clones it into managed storage beneath `REPOSITORY_ROOT` (by default `.local/repositories`), reads the remote's default branch, and asks the configured planning harness to inspect the repository's documentation, manifests and CI workflows. No work item is created for setup.
+In the project's **Add repository** form, paste a GitHub URL or `owner/repository`. That is the only field. The worker clones it into managed storage beneath `REPOSITORY_ROOT` (by default `.local/repositories`) and reads the remote's default branch. No model or work item is needed for setup.
 
-The project overview shows setup progress, discovered verification commands and the evidence behind them. If discovery needs a decision, answer its question there; interrupted or failed setup has a **Retry setup** button. A connection can be saved before the worker or planning model is configured and starts when they are available. A repository needs an initial commit and a default branch. Private repositories need the GitHub credential described below before cloning.
+The project overview shows setup progress. Interrupted or failed setup has a **Retry setup** button. A connection can be saved before the worker is configured and starts when it is available. A repository needs an initial commit and a default branch. Private repositories need the GitHub credential described below before cloning.
 
 Project conversations use the ready repository as read-only context when there is exactly one. If a project has several ready repositories, choose the relevant one when starting the conversation. This lets the conversation agent inspect private source through the managed checkout without receiving a GitHub credential.
 
-Discovery reads the checkout without modifying it or running its build/test scripts. The commands are proposed settings, not successful verification results. They are included in subsequent planning context and executed during the approved development workflow. Each work item still gets a separate isolated checkout. Existing manually registered clones remain supported, but new connections need no disk path, display name, branch or command list.
+After implementation, the verification agent reads the repository's instructions, manifests and CI workflows, chooses relevant checks, runs them, and reports the commands and results. Failed checks return the work to implementation for repair. Each work item still gets a separate isolated checkout. Existing manually registered clones remain supported, but new connections need no disk path, display name, branch or command list.
 
 Click **Connect GitHub** in the repository section or Settings. Copy the one-time code, open **Authorize on GitHub**, and approve the GitHub CLI connection. The page updates with your account name. Then retry any repository setup that failed for lack of access. No token needs to be pasted, no custom OAuth app is needed, and the worker picks up the saved access without a restart.
 
@@ -72,7 +72,7 @@ GitHub CLI (`gh`) must be installed on the workspace host; it is already present
 
 For narrower repository-scoped access, `DELIVERY_TOKEN` in `.env.local` remains an optional override with code and pull-request permissions. An explicitly configured override takes precedence over the UI connection and requires restarting the worker after changes. Public repositories can be cloned anonymously; private clones and PR delivery require repository access.
 
-Use the normal plan/review/approve/implement/verify/review/accept flow. Acceptance authorizes PR delivery, not merging or bypassing branch protections. Nothing is deployed to production automatically.
+Use the normal flow: shape the plan in the work item's plan chat, request one independent review, approve, then implement, verify, review and accept. Acceptance authorizes PR delivery, not merging or bypassing branch protections. Nothing is deployed to production automatically.
 
 ## Previews and persistence
 
@@ -90,7 +90,7 @@ Sleep, shutdown and restart preserve work on disk. Native session and container 
 
 These paths are ignored by Git. To back up, stop the launcher cleanly and include `.env.local` and `.local/` in your protected local backup. Include custom data/repository/credential paths too if you changed the defaults. Restore the files to the same locations while the application is stopped. Do not run a restored copy and the original worker simultaneously.
 
-After changing or updating application source, stop the launcher and run `npm ci && npm run build` before restarting. Rebuild the agent image intentionally when its Dockerfile changes. For frontend/backend hot reload during development, the existing `npm run dev` and `.env` path remains available.
+After changing or updating application source, stop the launcher and run `npm ci && npm run build` before restarting. The worker keeps the agent image on the newest harness releases (see [architecture](architecture.md#harness-updates)); run `npm run local:image` after changing the Dockerfile. For frontend/backend hot reload during development, the existing `npm run dev` and `.env` path remains available.
 
 ## Verification boundary
 

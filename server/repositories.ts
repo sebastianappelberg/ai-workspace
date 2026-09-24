@@ -15,41 +15,13 @@ export function githubRepository(value: string) {
   return { name, remote: `https://github.com/${owner}/${name}` };
 }
 
-export const repositoryDiscoverySchema = z
-  .object({
-    verification: z.array(z.string().trim().min(1).max(2000)).max(20),
-    summary: z.string().trim().min(1).max(20_000),
-    question: z.string().trim().max(4000).optional(),
-  })
-  .refine(
-    (value) => value.verification.length > 0 || !!value.question,
-    "Discovery must identify checks or ask a concrete question",
-  );
-
-export const repositorySetupSchema = repositoryDiscoverySchema.and(
-  z.object({
-    path: z.string().startsWith("/").max(2000),
-    defaultBranch: z.string().min(1).max(250),
-  }),
-);
+export const repositorySetupSchema = z.object({
+  path: z.string().startsWith("/").max(2000),
+  defaultBranch: z.string().min(1).max(250),
+});
 export type RepositorySetup = z.infer<typeof repositorySetupSchema>;
 
-export function parseRepositoryDiscovery(output: string) {
-  return repositoryDiscoverySchema.parse(
-    JSON.parse(
-      output
-        .trim()
-        .replace(/^```(?:json)?\s*/, "")
-        .replace(/\s*```$/, ""),
-    ),
-  );
-}
-
-export function enqueueRepositorySetup(
-  store: Store,
-  repositoryId: string,
-  guidance = "",
-) {
+export function enqueueRepositorySetup(store: Store, repositoryId: string) {
   const repository = store.require("repositories", repositoryId);
   const previous = store
     .list("runs")
@@ -58,18 +30,17 @@ export function enqueueRepositorySetup(
     throw new Error(
       "Repository setup already has an active run; resume it instead",
     );
-  const config = store.require("settings", "settings").roles.planning;
   const run = store.put("runs", {
     ...entity(),
     repositoryId,
     projectId: repository.projectId,
     role: "repository_setup",
-    harness: config.harness,
-    model: config.model,
-    effort: config.effort,
+    harness: "system",
+    model: "system",
+    effort: "",
     status: "queued",
     attempt: previous.length + 1,
-    checkpoint: guidance,
+    checkpoint: "",
     output: "",
   });
   store.put("repositories", {

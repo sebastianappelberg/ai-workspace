@@ -115,7 +115,15 @@ test("investigation creates one conversation with captured evidence and refreshe
     const message = store
       .list("messages")
       .find((m) => m.conversationId === conv.id)!;
-    assert.match(message.content, /Credential helper permission denied/);
+    assert.match(message.content, /attached source evidence/);
+    assert.deepEqual(
+      conv.sources.map((s: { kind: string; id: string }) => [s.kind, s.id]),
+      [["run", failed.id]],
+    );
+    assert.match(
+      conv.sources[0].evidence,
+      /Credential helper permission denied/,
+    );
     store.put("runs", { ...failed, output: "Updated failure evidence" });
     const job = claimRun(store)!;
     assert.equal(job.run.role, "conversation");
@@ -124,8 +132,9 @@ test("investigation creates one conversation with captured evidence and refreshe
       job.context.diagnostics?.selectedRun?.output,
       "Updated failure evidence",
     );
+    // The captured snapshot is frozen; diagnostics above stay current.
     assert.match(
-      job.context.messages[0].content,
+      job.context.sources[0].evidence,
       /Credential helper permission denied/,
     );
     const other = store.put("conversations", {

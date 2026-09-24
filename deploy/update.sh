@@ -16,7 +16,9 @@ tar -C "$source_dir" --exclude=.git --exclude=node_modules --exclude=.env --excl
 chown -R workspace:workspace "$release"
 runuser -u workspace -- sh -c 'cd "$1" && npm ci && npm run build && npm test' sh "$release"
 chown -R root:root "$release"
-docker build -f "$release/deploy/agent.Dockerfile" -t "workspace-agent:$release_id" "$release/deploy"
+codex_version=$(npm view @openai/codex version)
+claude_version=$(npm view @anthropic-ai/claude-code version)
+docker build --pull -f "$release/deploy/agent.Dockerfile" --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" -t "workspace-agent:$release_id" "$release/deploy"
 migrating=false
 if [[ -L /opt/ai-workspace/current ]]; then
     if [[ -f /opt/ai-workspace/current/server/cleanup-monitoring.ts ]]; then

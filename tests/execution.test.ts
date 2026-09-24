@@ -7,19 +7,94 @@ import {
   rmSync,
   cpSync,
   readFileSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isolationArgs,
+  command,
   harnessArgs,
   parseHarnessOutput,
+  summarizeProgress,
   executeJob,
   reportedCodexModel,
+  credentials,
+  returnCredentials,
+  readAgentFile,
   type Job,
 } from "../server/execution.ts";
 import { entity, Store } from "../server/store.ts";
 import { seed } from "../server/seed.ts";
+
+test("rotated subscription tokens flow back to the login and on to every run home", () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-credentials-"));
+  try {
+    const login = join(root, "claude-login.json");
+    const oauth = (token: string, hours: number) => ({
+      claudeAiOauth: {
+        accessToken: token,
+        refreshToken: `${token}-refresh`,
+        expiresAt: Date.now() + hours * 3600_000,
+      },
+    });
+    writeFileSync(login, JSON.stringify({ ...oauth("login", 1), other: 1 }));
+    const config = {
+      root,
+      repositoryRoot: root,
+      image: "fixture-image",
+      claudeCredentialsFile: login,
+    };
+    const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+    const homeFile = (home: string) =>
+      join(root, home, ".claude/.credentials.json");
+    // A new home is seeded; an older home is replaced by a newer login.
+    credentials(config, "claude", join(root, "first"));
+    assert.equal(read(homeFile("first")).claudeAiOauth.accessToken, "login");
+    mkdirSync(join(root, "stale/.claude"), { recursive: true });
+    writeFileSync(homeFile("stale"), JSON.stringify(oauth("stale", -9)));
+    credentials(config, "claude", join(root, "stale"));
+    assert.equal(read(homeFile("stale")).claudeAiOauth.accessToken, "login");
+    // A token refreshed inside a run is adopted, keeping unrelated login fields.
+    writeFileSync(homeFile("first"), JSON.stringify(oauth("rotated", 8)));
+    returnCredentials(config, "claude", join(root, "first"));
+    assert.equal(read(login).claudeAiOauth.accessToken, "rotated");
+    assert.equal(read(login).other, 1);
+    credentials(config, "claude", join(root, "second"));
+    assert.equal(read(homeFile("second")).claudeAiOauth.accessToken, "rotated");
+    // Implausible or linked copies from an agent-writable home are ignored.
+    writeFileSync(homeFile("first"), JSON.stringify(oauth("forged", 24 * 90)));
+    returnCredentials(config, "claude", join(root, "first"));
+    const outside = join(root, "outside.json");
+    writeFileSync(outside, JSON.stringify(oauth("linked", 9)));
+    rmSync(homeFile("second"));
+    symlinkSync(outside, homeFile("second"));
+    returnCredentials(config, "claude", join(root, "second"));
+    assert.equal(read(login).claudeAiOauth.accessToken, "rotated");
+    symlinkSync(outside, `${homeFile("stale")}.tmp`);
+    writeFileSync(homeFile("stale"), JSON.stringify(oauth("stale", -9)));
+    credentials(config, "claude", join(root, "stale"));
+    assert.equal(read(outside).claudeAiOauth.accessToken, "linked");
+    assert.equal(read(homeFile("stale")).claudeAiOauth.accessToken, "rotated");
+    // Codex logins are only replaced by the same account.
+    const codexLogin = join(root, "codex-login.json");
+    const codex = (account: string, minutes: number) => ({
+      tokens: { access_token: account, account_id: account },
+      last_refresh: new Date(Date.now() + minutes * 60_000).toISOString(),
+    });
+    writeFileSync(codexLogin, JSON.stringify(codex("mine", -60)));
+    const codexConfig = { ...config, codexAuthFile: codexLogin };
+    mkdirSync(join(root, "codex/.codex"), { recursive: true });
+    writeFileSync(
+      join(root, "codex/.codex/auth.json"),
+      JSON.stringify(codex("theirs", 0)),
+    );
+    returnCredentials(codexConfig, "codex", join(root, "codex"));
+    assert.equal(read(codexLogin).tokens.account_id, "mine");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("actual Codex model comes from its native turn checkpoint", () => {
   const root = mkdtempSync(join(tmpdir(), "workspace-model-"));
@@ -94,7 +169,144 @@ test("native arguments have bounded delegation, explicit model settings and no p
   const claude = harnessArgs({ ...run, harness: "claude" }, "Task");
   assert.ok(claude.includes("--resume"));
   assert.ok(claude.includes("--strict-mcp-config"));
+  assert.ok(claude.includes("stream-json") && claude.includes("--verbose"));
   assert.ok(!claude.includes("--fallback-model"));
+  assert.deepEqual(claude.slice(-2), ["--", "Task"]);
+  // A fresh run has no --resume between the variadic tool list and the prompt.
+  const fresh = harnessArgs(
+    { ...run, harness: "claude", sessionId: undefined },
+    "Task",
+  );
+  assert.ok(!fresh.includes("--resume"));
+  assert.deepEqual(fresh.slice(-2), ["--", "Task"]);
+  // Only chat turns stream partial messages; long runs keep compact logs.
+  assert.ok(!claude.includes("--include-partial-messages"));
+  const chat = harnessArgs(
+    { ...run, harness: "claude", role: "planning" },
+    "Task",
+  );
+  assert.ok(chat.includes("--include-partial-messages"));
+  assert.deepEqual(chat.slice(-2), ["--", "Task"]);
+});
+
+test("a planning turn works in /plan, asks with choices and continues its session", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-planning-"));
+  const workId = "planning-work";
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const planDir = join(root, workId, "plan");
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  const answer =
+    'I drafted the approach.\n```questions\n{"questions":[{"question":"Which scope?","options":[{"label":"Small","description":"Faster"},{"label":"Large"}]}]}\n```';
+  let created = "";
+  let seeded: string | undefined;
+  const fakeDocker: typeof command = async (_executable, args) => {
+    if (args[0] === "inspect")
+      return args.includes("{{.State.ExitCode}}")
+        ? { code: 0, stdout: "0", stderr: "" }
+        : { code: 1, stdout: "", stderr: "missing" };
+    if (args[0] === "create") created = args.join(" ");
+    if (args[0] === "start") {
+      // The agent edits the plan it was given and proposes details.
+      seeded = readFileSync(join(planDir, "plan.md"), "utf8");
+      writeFileSync(join(planDir, "plan.md"), `${seeded}\n\n## Approach`);
+      writeFileSync(
+        join(planDir, "details.json"),
+        JSON.stringify({ title: "Sharper", productionChange: true }),
+      );
+    }
+    if (args[0] === "logs")
+      return {
+        code: 0,
+        stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
+        stderr: "",
+      };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  try {
+    const run: Job["run"] = {
+      ...entity("planning-run"),
+      projectId: "workspace",
+      workItemId: workId,
+      role: "planning",
+      harness: "codex",
+      model: "chosen-model",
+      effort: "high",
+      status: "running",
+      attempt: 2,
+      checkpoint: "",
+      output: "",
+      sessionId: "native-session",
+    };
+    const result = await executeJob(
+      {
+        run,
+        context: {
+          work: {
+            id: workId,
+            title: "Work",
+            plan: "# Plan",
+            productionChange: false,
+            dependsOn: [],
+            documentIds: [],
+          },
+          messages: [
+            { role: "user", content: "Goal" },
+            { role: "assistant", content: "Question?" },
+            { role: "user", content: "Keep it small." },
+          ],
+        } as unknown as Job["context"],
+      },
+      config,
+      fakeDocker,
+    );
+    assert.equal(seeded, "# Plan");
+    assert.match(created, new RegExp(`src=${planDir},dst=/plan`));
+    assert.match(created, /repo,dst=\/repo,readonly/);
+    assert.match(created, /exec resume native-session/);
+    assert.match(created, /Keep it small\./);
+    assert.doesNotMatch(created, /Goal/);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.output, "I drafted the approach.");
+    assert.deepEqual(result.questions, [
+      {
+        question: "Which scope?",
+        options: [
+          { label: "Small", description: "Faster" },
+          { label: "Large" },
+        ],
+      },
+    ]);
+    assert.equal(result.plan, "# Plan\n\n## Approach");
+    assert.deepEqual(result.details, {
+      title: "Sharper",
+      productionChange: true,
+    });
+    assert.ok(!result.artifacts?.some((a) => a.name === "run-settings.json"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("files the agent writes are read without following links", () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-agent-file-"));
+  try {
+    writeFileSync(join(root, "secret"), "credential");
+    symlinkSync(join(root, "secret"), join(root, "plan.md"));
+    assert.equal(readAgentFile(join(root, "plan.md"), 1000), undefined);
+    writeFileSync(join(root, "large.md"), "x".repeat(2000));
+    assert.equal(readAgentFile(join(root, "large.md"), 1000), undefined);
+    writeFileSync(join(root, "ok.md"), "# Plan");
+    assert.equal(readAgentFile(join(root, "ok.md"), 1000), "# Plan");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("harness parsing retains sessions, detects quotas and fails closed on unstructured reviews", () => {
@@ -222,6 +434,156 @@ test("durable successful results reconcile without starting a container or repea
   }
 });
 
+test("verification chooses checks during the work run and requires a passing verdict on the same commit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-verification-"));
+  const head = "a".repeat(40);
+  const workId = "verification-work";
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const context = {
+    work: { id: workId, headCommit: head },
+    repository: { verification: [] },
+  } as unknown as Job["context"];
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  try {
+    for (const [verdict, expected, executed] of [
+      [undefined, "failed", true],
+      [false, "failed", true],
+      [true, "failed", false],
+      [true, "succeeded", true],
+    ] as const) {
+      const run: Job["run"] = {
+        ...entity(`verification-${String(verdict)}-${String(executed)}`),
+        projectId: "workspace",
+        workItemId: workId,
+        role: "verification",
+        harness: "codex",
+        model: "chosen-model",
+        effort: "high",
+        status: "running",
+        attempt: 1,
+        checkpoint: "",
+        output: "",
+      };
+      const fakeDocker: typeof command = async (_executable, args) => {
+        if (args[0] === "inspect")
+          return args.includes("{{.State.ExitCode}}")
+            ? { code: 0, stdout: "0", stderr: "" }
+            : { code: 1, stdout: "", stderr: "missing" };
+        if (args[0] === "create") {
+          assert.ok(args.includes("chosen-model"));
+          assert.match(args.join(" "), /choose relevant noninteractive checks/);
+        }
+        if (args[0] === "logs") {
+          const answer =
+            verdict === undefined
+              ? "Tests passed"
+              : JSON.stringify({
+                  passed: verdict,
+                  findings: verdict ? [] : ["npm test failed"],
+                  commands: [
+                    { command: "npm test", result: "Observed result" },
+                  ],
+                  summary: "Ran npm test against the current commit.",
+                });
+          return {
+            code: 0,
+            stdout: `${executed ? `${JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "npm test" } })}\n` : ""}${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
+            stderr: "",
+          };
+        }
+        if (args.includes("rev-parse"))
+          return { code: 0, stdout: head, stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const result = await executeJob({ run, context }, config, fakeDocker);
+      assert.equal(result.status, expected);
+      assert.equal(result.headCommit, head);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an agent question ends the run without implementation handover, keeping partial work", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-question-"));
+  const workId = "question-work";
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  try {
+    const commands: string[] = [];
+    const answer =
+      'Partial change made.\n```question\n{"question":"Keep the old flag?"}\n```';
+    const fakeDocker: typeof command = async (_executable, args) => {
+      commands.push(args.join(" "));
+      if (args[0] === "inspect")
+        return args.includes("{{.State.ExitCode}}")
+          ? { code: 0, stdout: "0", stderr: "" }
+          : { code: 1, stdout: "", stderr: "missing" };
+      if (args[0] === "create")
+        assert.match(args.join(" "), /no separate plan was requested/);
+      if (args[0] === "logs")
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
+          stderr: "",
+        };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const run: Job["run"] = {
+      ...entity("question-run"),
+      projectId: "workspace",
+      workItemId: workId,
+      role: "implementation",
+      harness: "codex",
+      model: "chosen-model",
+      effort: "high",
+      status: "running",
+      attempt: 1,
+      checkpoint: "",
+      output: "",
+    };
+    const result = await executeJob(
+      {
+        run,
+        context: {
+          work: { id: workId, plan: "" },
+        } as unknown as Job["context"],
+      },
+      config,
+      fakeDocker,
+    );
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.question, "Keep the old flag?");
+    assert.equal(result.output, "Partial change made.");
+    assert.equal(result.headCommit, undefined);
+    assert.ok(
+      commands.some((c) => c.includes("Checkpoint before owner question")),
+    );
+    assert.ok(
+      !commands.some((c) =>
+        c.includes("Implement approved workspace work item"),
+      ),
+    );
+    assert.ok(!result.artifacts?.some((a) => a.name === "handover.md"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("stopped-state restoration retains documents, credentials, artifacts and unfinished execution identity", () => {
   const root = mkdtempSync(join(tmpdir(), "workspace-restore-"));
   const original = join(root, "original");
@@ -282,4 +644,192 @@ test("stopped-state restoration retains documents, credentials, artifacts and un
     copy.close();
     rmSync(root, { recursive: true });
   }
+});
+
+test("streamed Claude events yield only the final result", () => {
+  const claude = parseHarnessOutput(
+    "claude",
+    [
+      { type: "system", subtype: "init", session_id: "s", model: "m" },
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Interim note" }] },
+      },
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", is_error: true }] },
+      },
+      { type: "result", result: "Final answer", is_error: false },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join("\n"),
+  );
+  assert.equal(claude.output, "Final answer");
+  assert.equal(claude.sessionId, "s");
+  assert.equal(claude.actualModel, "m");
+  assert.equal(claude.failed, false);
+});
+
+test("progress summaries describe actions and status messages, never tool output", () => {
+  const events = (...list: unknown[]) =>
+    list.map((event) => JSON.stringify(event)).join("\n");
+  const claude = summarizeProgress(
+    "claude",
+    events(
+      {
+        type: "assistant",
+        message: {
+          content: [
+            { type: "text", text: "I'll check the server. Then the tests." },
+            {
+              type: "tool_use",
+              name: "Read",
+              input: { file_path: "/repo/server/app.ts" },
+            },
+            { type: "tool_use", name: "Grep", input: { pattern: "progress" } },
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: { command: "npm test", description: "Run the tests" },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", content: "secret file" }] },
+      },
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "# Final answer" }] },
+      },
+      { type: "result", result: "# Final answer" },
+    ),
+  );
+  assert.deepEqual(claude, {
+    steps: [
+      "I'll check the server.",
+      "Reading server/app.ts",
+      "Searching for “progress”",
+      "Run the tests",
+    ],
+    total: 4,
+  });
+  const command = (id: string, command: string) => ({
+    type: "item.completed",
+    item: {
+      id,
+      type: "command_execution",
+      command,
+      aggregated_output: "hidden",
+    },
+  });
+  const codex = summarizeProgress(
+    "codex",
+    events(
+      {
+        type: "item.completed",
+        item: {
+          id: "0",
+          type: "agent_message",
+          text: "I’ll read the `context` first, then inspect the repository.",
+        },
+      },
+      {
+        type: "item.started",
+        item: { id: "1", type: "command_execution", command: "rg foo" },
+      },
+      command("1", "rg foo"),
+      command("2", "pwd && rg -n \"queue|worker\" -g '*.go' internal"),
+      command("3", "nl -ba server/app.ts | sed -n '1,20p'"),
+      command("4", "/bin/bash -lc 'rg --files | head -80'"),
+      command("5", "git status --short"),
+      command("6", "npm run build --silent"),
+      { type: "item.started", item: { id: "7", type: "reasoning", text: "" } },
+      {
+        type: "item.completed",
+        item: {
+          id: "7",
+          type: "reasoning",
+          text: "**Inspecting worker** details",
+        },
+      },
+      {
+        type: "item.completed",
+        item: { id: "8", type: "agent_message", text: "The answer" },
+      },
+      { type: "turn.completed" },
+    ),
+  );
+  assert.deepEqual(codex.steps, [
+    "I’ll read the context first, then inspect the repository.",
+    "Searching for “foo”",
+    "Searching for “queue|worker”",
+    "Reading server/app.ts",
+    "Listing files",
+    "Checking git status",
+    "Running npm run build",
+    "Inspecting worker",
+  ]);
+  assert.equal(codex.total, 8);
+  const many = summarizeProgress(
+    "claude",
+    Array.from({ length: 12 }, (_, index) =>
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              name: "Read",
+              input: { file_path: `f${index}` },
+            },
+          ],
+        },
+      }),
+    ).join("\n"),
+  );
+  assert.equal(many.total, 12);
+  assert.equal(many.steps.length, 8);
+  assert.equal(many.steps.at(-1), "Reading f11");
+});
+
+test("progress carries the reply as it is written, until the turn ends", () => {
+  const delta = (text: string) => ({
+    type: "stream_event",
+    event: {
+      type: "content_block_delta",
+      delta: { type: "text_delta", text },
+    },
+  });
+  const events = [
+    { type: "stream_event", event: { type: "message_start" } },
+    delta("Looking at "),
+    delta("the plan"),
+  ];
+  const lines = (list: unknown[]) =>
+    list.map((event) => JSON.stringify(event)).join("\n");
+  assert.equal(
+    summarizeProgress("claude", lines(events)).reply,
+    "Looking at the plan",
+  );
+  assert.equal(
+    summarizeProgress(
+      "claude",
+      lines([...events, { type: "result", result: "Done" }]),
+    ).reply,
+    undefined,
+  );
+  assert.equal(
+    summarizeProgress(
+      "codex",
+      lines([
+        {
+          type: "item.completed",
+          item: { id: "1", type: "agent_message", text: "Checking tests." },
+        },
+      ]),
+    ).reply,
+    "Checking tests.",
+  );
 });

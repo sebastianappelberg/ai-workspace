@@ -9,6 +9,7 @@ import {
   localEnvironments,
   loginArgs,
 } from "../server/local.ts";
+import { latestVersions, verifyAdapters } from "../server/harnesses.ts";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const action = process.argv[2] || "start";
@@ -169,16 +170,27 @@ try {
         `${c.ok ? "OK" : c.required ? "NEEDS SETUP" : "OPTIONAL"}  ${c.name}: ${c.detail}`,
       );
     process.exitCode = checks.some((c) => c.required && !c.ok) ? 1 : 0;
-  } else if (action === "image")
+  } else if (action === "image") {
+    // The worker keeps this image current; this builds it immediately.
+    const versions = await latestVersions();
+    console.log(
+      `Building Codex ${versions.codex} and Claude Code ${versions.claude}…`,
+    );
     await foreground("docker", [
       "build",
+      "--pull",
       "-f",
       "deploy/agent.Dockerfile",
+      "--build-arg",
+      `CODEX_VERSION=${versions.codex}`,
+      "--build-arg",
+      `CLAUDE_VERSION=${versions.claude}`,
       "-t",
       config.image,
       "deploy",
     ]);
-  else if (action === "login") {
+    await verifyAdapters(config.image);
+  } else if (action === "login") {
     const provider = process.argv[3];
     if (provider !== "codex" && provider !== "claude")
       throw new Error(
