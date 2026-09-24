@@ -12,6 +12,7 @@ import {
   type RunResult,
 } from "../server/workflow.ts";
 import type { WorkItem, RunRole } from "../shared/types.ts";
+import { workBlocker } from "../shared/blockers.ts";
 
 const base = "a".repeat(40),
   head = "b".repeat(40);
@@ -22,17 +23,14 @@ test("changing a production plan invalidates its previous production authorizati
     ...store.require("workItems", "first-improvement"),
     productionChange: true,
   });
-  workAction(store, "first-improvement", "plan");
-  finish(store, "planning");
-  finish(store, "plan_review", { reviewPassed: true });
+  reviewedPlan(store);
   workAction(store, "first-improvement", "approve_production");
-  workAction(store, "first-improvement", "feedback", "Use a smaller rollout.");
+  workAction(store, "first-improvement", "message", "Use a smaller rollout.");
   assert.equal(
     store.require("workItems", "first-improvement").productionApprovedAt,
     undefined,
   );
-  finish(store, "planning");
-  finish(store, "plan_review", { reviewPassed: true });
+  reviewedPlan(store, "A smaller rollout");
   assert.throws(
     () => workAction(store, "first-improvement", "approve"),
     /production change/,
@@ -72,10 +70,21 @@ function finish(store: Store, role: RunRole, result: Partial<RunResult> = {}) {
   });
   return claimed.run;
 }
+/** Shapes a plan in the plan chat and has it reviewed once. */
+function reviewedPlan(
+  store: Store,
+  plan = "The plan",
+  review: Partial<RunResult> = { reviewPassed: true },
+  id = "first-improvement",
+) {
+  if (store.require("workItems", id).status === "draft")
+    workAction(store, id, "plan");
+  finish(store, "planning", { plan, output: "I drafted the plan." });
+  workAction(store, id, "review");
+  return finish(store, "plan_review", review);
+}
 function approve(store: Store) {
-  workAction(store, "first-improvement", "plan");
-  finish(store, "planning");
-  finish(store, "plan_review", { reviewPassed: true });
+  reviewedPlan(store);
   workAction(store, "first-improvement", "approve");
 }
 function ready(store: Store) {
@@ -92,8 +101,13 @@ test("planning, production approval, implementation, and acceptance gates hold",
   assert.throws(() => workAction(store, work.id, "approve"), /review/);
   assert.throws(() => workAction(store, work.id, "accept"), /Acceptance/);
   store.put("workItems", { ...work, productionChange: true });
+  assert.throws(() => workAction(store, work.id, "review"), /plan chat/);
   workAction(store, work.id, "plan");
-  finish(store, "planning");
+  finish(store, "planning", { output: "Which rollout do you prefer?" });
+  assert.throws(() => workAction(store, work.id, "review"), /not written/);
+  workAction(store, work.id, "message", "A gradual one.");
+  finish(store, "planning", { plan: "Gradual rollout" });
+  workAction(store, work.id, "review");
   finish(store, "plan_review", { reviewPassed: true });
   assert.throws(
     () => workAction(store, work.id, "approve"),
@@ -170,7 +184,7 @@ test("context includes only selected documents, repository and conversation", ()
 test("independent review uses actual author harness even when settings change", () => {
   const store = setup();
   workAction(store, "first-improvement", "plan");
-  const claimed = claimRun(store)!;
+  finish(store, "planning", { plan: "Plan" });
   const settings = store.require("settings", "settings");
   store.put("settings", {
     ...settings,
@@ -180,36 +194,60 @@ test("independent review uses actual author harness even when settings change", 
     },
   });
   assert.throws(
-    () =>
-      completeRun(store, claimed.run.id, claimed.run.leaseToken!, {
-        status: "succeeded",
-        output: "Plan",
-      }),
+    () => workAction(store, "first-improvement", "review"),
     /independent/,
   );
   assert.equal(
-    store.require("runs", claimed.run.id).status,
-    "running",
+    store.require("workItems", "first-improvement").status,
+    "planning",
     "transition must roll back",
   );
   store.close();
 });
 
-test("review findings automatically trigger repair and renewed verification", () => {
+test("plan review runs once and its findings go to the owner, not back to the planner", () => {
   const store = setup();
-  workAction(store, "first-improvement", "plan");
-  finish(store, "planning");
-  finish(store, "plan_review", {
-    reviewPassed: false,
-    output: "Clarify authentication",
+  const findings = JSON.stringify({
+    passed: false,
+    findings: ["Clarify authentication"],
+    summary: "One gap.",
+  });
+  reviewedPlan(store, "The plan", { reviewPassed: false, output: findings });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "awaiting_approval");
+  assert.equal(claimRun(store), null, "no automatic re-plan");
+  assert.throws(
+    () => workAction(store, work.id, "approve"),
+    /Acknowledge them/,
+  );
+  const chat = store
+    .list("messages")
+    .filter((m) => m.conversationId === work.conversationId);
+  assert.equal(chat.at(-1)?.content, "One gap.");
+  assert.ok(
+    store
+      .list("attention")
+      .some((a) => a.subjectId === work.id && /1 finding/.test(a.title)),
+  );
+  workAction(store, work.id, "address_findings", undefined, {
+    findings: ["Clarify authentication"],
+  });
+  const next = claimRun(store)!;
+  assert.equal(next.run.role, "planning");
+  assert.match(next.context.messages.at(-1)!.content, /Clarify authentication/);
+  completeRun(store, next.run.id, next.run.leaseToken!, {
+    status: "succeeded",
+    output: "Covered authentication.",
+    plan: "The plan, with authentication",
   });
   assert.equal(
-    store.require("workItems", "first-improvement").feedback,
-    "Clarify authentication",
+    store.require("workItems", work.id).planReviewRunId,
+    undefined,
+    "a changed plan needs a new review",
   );
-  finish(store, "planning");
+  workAction(store, work.id, "review");
   finish(store, "plan_review", { reviewPassed: true });
-  workAction(store, "first-improvement", "approve");
+  workAction(store, work.id, "approve");
   finish(store, "implementation", { headCommit: head, baseCommit: base });
   finish(store, "verification", { headCommit: head });
   finish(store, "code_review", {
@@ -232,22 +270,184 @@ test("review findings automatically trigger repair and renewed verification", ()
   store.close();
 });
 
-test("bounded reviews pause for input and can resume repairs explicitly", () => {
+test("the owner can approve a plan despite review findings by acknowledging them", () => {
+  const store = setup();
+  reviewedPlan(store, "The plan", {
+    reviewPassed: false,
+    output: JSON.stringify({
+      passed: false,
+      findings: ["Name the test files"],
+      summary: "Minor gap.",
+    }),
+  });
+  workAction(store, "first-improvement", "approve", undefined, {
+    acknowledgeFindings: true,
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.ok(work.findingsAcknowledgedAt);
+  assert.match(work.feedback!, /Name the test files/);
+  const next = claimRun(store)!;
+  assert.equal(next.run.role, "implementation");
+  store.close();
+});
+
+test("bounded code reviews pause for input and can resume repairs explicitly", () => {
   const store = setup();
   store.put("settings", {
     ...store.require("settings", "settings"),
     maxReviewAttempts: 1,
   });
-  workAction(store, "first-improvement", "plan");
-  finish(store, "planning");
-  finish(store, "plan_review", { reviewPassed: false });
-  assert.equal(
-    store.require("workItems", "first-improvement").status,
-    "paused",
+  approve(store);
+  finish(store, "implementation", { headCommit: head, baseCommit: base });
+  finish(store, "verification", { headCommit: head });
+  finish(store, "code_review", {
+    headCommit: head,
+    reviewPassed: false,
+    output: JSON.stringify({
+      passed: false,
+      findings: ["Fix a race"],
+      summary: "",
+    }),
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "paused");
+  assert.match(
+    workBlocker(work, store.list("runs"))!.title,
+    /code review found 1 issue/,
   );
   assert.equal(claimRun(store), null);
   workAction(store, "first-improvement", "resume");
-  assert.equal(claimRun(store)?.run.role, "planning");
+  assert.equal(claimRun(store)?.run.role, "implementation");
+  store.close();
+});
+
+test("a plan left paused by the old review loop reaches the owner's decision", () => {
+  const store = setup();
+  const work = store.require("workItems", "first-improvement");
+  workAction(store, work.id, "plan");
+  finish(store, "planning", { plan: "Old plan" });
+  workAction(store, work.id, "review");
+  finish(store, "plan_review", {
+    reviewPassed: false,
+    output:
+      '```json\n{"passed":false,"findings":["Handle cron"],"summary":"s"}\n```',
+  });
+  // Recreate the state before plan chats: no chat and paused after the loop.
+  store.put("workItems", {
+    ...store.require("workItems", work.id),
+    status: "paused",
+    conversationId: undefined,
+    planRevision: undefined,
+    planReviewRunId: undefined,
+  });
+  const blocker = workBlocker(
+    store.require("workItems", work.id),
+    store.list("runs"),
+  )!;
+  assert.equal(blocker.kind, "review_findings");
+  assert.deepEqual(blocker.findings, ["Handle cron"]);
+  workAction(store, work.id, "resume");
+  const resumed = store.require("workItems", work.id);
+  assert.equal(resumed.status, "awaiting_approval");
+  assert.equal(claimRun(store), null);
+  const chat = store
+    .list("messages")
+    .filter((m) => m.conversationId === resumed.conversationId);
+  assert.deepEqual(
+    chat.map((m) => m.role),
+    ["user", "assistant", "assistant"],
+  );
+  workAction(store, work.id, "approve", undefined, {
+    acknowledgeFindings: true,
+  });
+  assert.equal(claimRun(store)?.run.role, "implementation");
+  store.close();
+});
+
+test("plan chat turns continue the native session and apply inferred details safely", () => {
+  const store = setup();
+  const original = store.require("workItems", "first-improvement");
+  store.put("workItems", {
+    ...original,
+    ...entity("dependency"),
+    title: "Dependency",
+    status: "draft",
+  });
+  store.put("documents", {
+    ...entity("private-document"),
+    projectId: "everyday",
+    title: "Private",
+    revision: 1,
+  });
+  workAction(store, original.id, "plan");
+  const first = claimRun(store)!;
+  assert.deepEqual(
+    first.context.messages.map((m) => m.content),
+    [original.description],
+  );
+  assert.ok(first.context.projectWorkItems?.some((w) => w.id === "dependency"));
+  completeRun(store, first.run.id, first.run.leaseToken!, {
+    status: "succeeded",
+    output: "Two questions first.",
+    sessionId: "native-session",
+    questions: [
+      {
+        question: "Which scope?",
+        options: [{ label: "Small" }, { label: "Large" }],
+      },
+    ],
+    details: {
+      title: "Sharper title",
+      productionChange: true,
+      dependsOn: ["dependency", "missing"],
+      documentIds: ["workspace-vision", "private-document"],
+    },
+  });
+  let work = store.require("workItems", original.id);
+  assert.equal(work.title, "Sharper title");
+  assert.equal(work.productionChange, true);
+  assert.deepEqual(work.dependsOn, ["dependency"]);
+  assert.deepEqual(work.documentIds, ["workspace-vision"]);
+  const reply = store.list("messages").at(-1)!;
+  assert.equal(reply.questions?.[0].question, "Which scope?");
+  assert.ok(
+    store
+      .list("attention")
+      .some((a) => a.kind === "reply" && /1 question/.test(a.detail)),
+  );
+  workAction(store, original.id, "message", "Small.");
+  assert.ok(
+    !store.list("attention").some((a) => a.kind === "reply" && !a.resolvedAt),
+  );
+  store.put("workItems", {
+    ...store.require("workItems", "dependency"),
+    status: "delivered",
+  });
+  const second = claimRun(store)!;
+  assert.equal(second.run.sessionId, "native-session");
+  completeRun(store, second.run.id, second.run.leaseToken!, {
+    status: "succeeded",
+    output: "Planned the small scope.",
+    plan: "Small plan",
+    details: { productionChange: false, dependsOn: [] },
+  });
+  work = store.require("workItems", original.id);
+  assert.equal(work.productionChange, true, "only the owner lowers it");
+  assert.deepEqual(work.dependsOn, ["dependency"], "only the owner removes it");
+  assert.equal(work.plan, "Small plan");
+  assert.equal(work.planRevision, 1);
+  assert.equal(store.list("messages").at(-1)!.planRevision, 1);
+  // A different planning harness cannot continue another harness's session.
+  const settings = store.require("settings", "settings");
+  store.put("settings", {
+    ...settings,
+    roles: {
+      ...settings.roles,
+      planning: { ...settings.roles.planning, harness: "claude" },
+    },
+  });
+  workAction(store, original.id, "message", "One more thing.");
+  assert.equal(claimRun(store)!.run.sessionId, undefined);
   store.close();
 });
 
@@ -349,12 +549,14 @@ test("interrupted leases pause, resume the same run, and reject obsolete complet
   );
   completeRun(store, resumed.run.id, resumed.run.leaseToken!, {
     status: "succeeded",
-    output: "Current plan",
+    output: "Here is the plan.",
+    plan: "Current plan",
   });
   const count = store.list("runs").length;
   completeRun(store, resumed.run.id, resumed.run.leaseToken!, {
     status: "succeeded",
     output: "Repeated result",
+    plan: "Repeated plan",
   });
   assert.equal(store.list("runs").length, count);
   assert.equal(
@@ -423,8 +625,7 @@ test("successful delivery prepares only the previously agreed next milestone onc
   assert.deepEqual(next[0].dependsOn, ["first-improvement"]);
   assert.deepEqual(next[0].documentIds, ["workspace-vision"]);
   assert.equal(next[0].status, "planning");
-  finish(store, "planning");
-  finish(store, "plan_review", { reviewPassed: true });
+  reviewedPlan(store, "Next plan", { reviewPassed: true }, next[0].id);
   assert.equal(
     store.require("workItems", next[0].id).status,
     "awaiting_approval",

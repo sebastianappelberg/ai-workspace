@@ -61,9 +61,11 @@ test("project conversations select the sole ready repository and reject a reposi
     settings.roles.conversation.model = "fixture-model";
     store.put("settings", settings);
     assert.equal(
-      (await post(`/api/conversations/${conversation.id}/messages`, {
-        content: "Describe the selected repository",
-      })).status,
+      (
+        await post(`/api/conversations/${conversation.id}/messages`, {
+          content: "Describe the selected repository",
+        })
+      ).status,
       201,
     );
     const job = claimRun(store)!;
@@ -88,20 +90,24 @@ test("project conversations select the sole ready repository and reject a reposi
       [source.id],
     );
     assert.equal(
-      (await post("/api/documents", {
-        projectId: "everyday",
-        title: "Wrong sources",
-        content: "# Wrong",
-        sourceMessageIds: [source.id],
-      })).status,
+      (
+        await post("/api/documents", {
+          projectId: "everyday",
+          title: "Wrong sources",
+          content: "# Wrong",
+          sourceMessageIds: [source.id],
+        })
+      ).status,
       409,
     );
     assert.equal(
-      (await post("/api/conversations", {
-        projectId: "workspace",
-        title: "Wrong source",
-        repositoryId: "other-project",
-      })).status,
+      (
+        await post("/api/conversations", {
+          projectId: "workspace",
+          title: "Wrong source",
+          repositoryId: "other-project",
+        })
+      ).status,
       409,
     );
     store.put("conversations", {
@@ -120,7 +126,10 @@ test("conversation agent mounts the selected repository read-only without clonin
   const mountedRepo = realpathSync(root) + "/managed/source";
   const credentials = join(root, "auth.json");
   mkdirSync(join(repo, ".git"), { recursive: true });
-  writeFileSync(credentials, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  writeFileSync(
+    credentials,
+    JSON.stringify({ tokens: { access_token: "fixture" } }),
+  );
   let agentCreated = false;
   const fakeDocker: typeof command = async (executable, args) => {
     assert.equal(executable, "docker");
@@ -128,10 +137,14 @@ test("conversation agent mounts the selected repository read-only without clonin
       return { code: 1, stdout: "", stderr: "No such container" };
     if (args[0] === "create") {
       agentCreated = true;
-      assert.ok(args.includes(`type=bind,src=${mountedRepo},dst=/repo,readonly`));
+      assert.ok(
+        args.includes(`type=bind,src=${mountedRepo},dst=/repo,readonly`),
+      );
     }
     if (args[0] === "run") {
-      assert.ok(args.includes(`type=bind,src=${mountedRepo},dst=/repo,readonly`));
+      assert.ok(
+        args.includes(`type=bind,src=${mountedRepo},dst=/repo,readonly`),
+      );
       assert.ok(!args.includes("git init"));
     }
     if (args[0] === "logs")
@@ -171,6 +184,7 @@ test("conversation agent mounts the selected repository read-only without clonin
             links: [],
           },
           work: undefined,
+          sources: [],
           conversation: {
             ...entity("conversation-id"),
             projectId: "workspace",

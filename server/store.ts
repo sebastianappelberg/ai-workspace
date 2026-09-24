@@ -11,6 +11,11 @@ export const entity = (id: string = randomUUID()): Entity => ({
 });
 export class Store {
   db: DatabaseSync;
+  /** Notified after every write, so open pages can refresh promptly. */
+  readonly listeners = new Set<() => void>();
+  notify() {
+    for (const listener of this.listeners) listener();
+  }
   constructor(path = ":memory:") {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -43,10 +48,13 @@ export class Store {
         "INSERT INTO records(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
       )
       .run(kind, value.id, JSON.stringify(value));
+    // Metadata writes (sessions, worker liveness) are not workspace changes.
+    if (kind !== "meta") this.notify();
     return value;
   }
   remove(kind: keyof Tables, id: string) {
     this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id);
+    if (kind !== "meta") this.notify();
   }
   transaction<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");

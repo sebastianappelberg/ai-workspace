@@ -8,6 +8,7 @@ import {
   type WorkerConfig,
   type ExecutionResult,
 } from "./execution.ts";
+import { updateAgentImage, harnessCatalogs } from "./harnesses.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3000";
 const token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
@@ -60,6 +61,11 @@ async function run(job: Job) {
             agentStarted: true,
           });
         },
+        (progress) =>
+          api(`/runs/${job.run.id}/heartbeat`, {
+            leaseToken: job.run.leaseToken,
+            progress,
+          }),
       );
     } catch (error) {
       await command("docker", [
@@ -73,11 +79,15 @@ async function run(job: Job) {
         status: stopping ? "paused" : "failed",
         output: String(error),
         agentStarted: job.run.agentStarted || false,
+        stopReason: /prerequisite/i.test(String(error))
+          ? "dependency"
+          : undefined,
       };
     }
     if (stopping && result.status !== "succeeded") {
       result.status = "paused";
       result.retryAt = undefined;
+      result.stopReason = "interrupted";
     }
     // A failed response never starts new execution: executeJob reconciles the durable result on resume.
     await api(`/runs/${job.run.id}/complete`, {
@@ -108,20 +118,59 @@ async function shutdown() {
   );
   await Promise.all(active.values());
 }
+// New runs pick up a newer harness as soon as it is verified; running
+// containers keep the image they started with.
+const harnessCheckInterval = 6 * 3600_000;
+let harnessCheck: Promise<void> | undefined;
+let lastHarnessCheck = 0;
+async function refreshHarnesses() {
+  let updateError: string | undefined;
+  try {
+    const { updated, versions } = await updateAgentImage({
+      image: config.image,
+      dockerfile: resolve("deploy/agent.Dockerfile"),
+    });
+    if (updated)
+      console.log(
+        `Agent image now has Codex ${versions.codex} and Claude Code ${versions.claude}`,
+      );
+  } catch (error) {
+    updateError = String(error);
+    console.error(
+      `Harness update failed; keeping the current image: ${updateError}`,
+    );
+  }
+  try {
+    const catalogs = await harnessCatalogs(config);
+    await api("/harnesses", {
+      catalogs: catalogs.map((catalog) => ({ ...catalog, updateError })),
+    });
+  } catch (error) {
+    console.error(`Harness catalog: ${String(error)}`);
+  }
+}
 process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
 while (!stopping) {
+  if (!harnessCheck && Date.now() - lastHarnessCheck > harnessCheckInterval) {
+    lastHarnessCheck = Date.now();
+    harnessCheck = refreshHarnesses().finally(() => {
+      harnessCheck = undefined;
+    });
+  }
   try {
     const job = (await api("/claim")) as Job | null;
     if (job && stopping) {
       await api(`/runs/${job.run.id}/complete`, {
         leaseToken: job.run.leaseToken,
         status: "paused",
+        stopReason: "interrupted",
         output: "Worker stopped before execution began. Resume when ready.",
       });
     } else if (job && !active.has(job.run.id)) active.set(job.run.id, run(job));
   } catch (error) {
     console.error(String(error));
   }
-  await new Promise((resolve) => setTimeout(resolve, 3000));
+  // A short idle wait keeps chat turns responsive; claiming is one cheap request.
+  await new Promise((resolve) => setTimeout(resolve, 1000));
 }

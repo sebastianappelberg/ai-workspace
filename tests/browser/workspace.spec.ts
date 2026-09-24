@@ -56,7 +56,9 @@ test("project setup, editable work scope and reporting incidents remain actionab
   await page.getByLabel("GitHub repository").fill("owner/workspace");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(
-    page.getByText("Choose a planning model in Settings to begin setup."),
+    page.getByText(
+      "Waiting for the execution worker. Setup will start when it connects.",
+    ),
   ).toBeVisible();
   const beforeSetup = await (await request.get("/api/state")).json();
   const roles = beforeSetup.settings[0].roles;
@@ -82,12 +84,10 @@ test("project setup, editable work scope and reporting incidents remain actionab
         data: {
           leaseToken: setupJob.run.leaseToken,
           status: "succeeded",
-          output: "Discovered npm checks from package.json and CI.",
+          output: "Repository cloned.",
           repositorySetup: {
             path: "/managed/workspace",
             defaultBranch: "develop",
-            verification: ["npm ci", "npm test", "npm run build"],
-            summary: "Discovered npm checks from package.json and CI.",
           },
         },
       })
@@ -105,10 +105,6 @@ test("project setup, editable work scope and reporting incidents remain actionab
       .locator(".repository-card")
       .evaluate((el) => parseFloat(getComputedStyle(el).paddingRight)),
   ).toBeGreaterThanOrEqual(20);
-  await page.getByText("Discovered verification commands").click();
-  await expect(page.locator(".repository-card pre")).toContainText(
-    "npm run build",
-  );
   await page.screenshot({
     path: "test-results/repositories-desktop.png",
     fullPage: true,
@@ -127,7 +123,8 @@ test("project setup, editable work scope and reporting incidents remain actionab
   await page
     .getByRole("button", { name: "Complete the first workspace improvement" })
     .click();
-  await page.getByRole("button", { name: "Edit scope" }).click();
+  await page.getByRole("tab", { name: "Plan" }).click();
+  await page.getByRole("button", { name: "Edit details" }).click();
   await page
     .getByLabel("Writable repository")
     .selectOption({ label: "workspace" });
@@ -137,7 +134,7 @@ test("project setup, editable work scope and reporting incidents remain actionab
       "Add a count of unread incidents to the project overview. Verify its behavior with a focused test.",
     );
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.locator(".work-body")).toContainText("workspace");
+  await expect(page.locator(".plan-details")).toContainText("workspace");
   await page
     .getByRole("button", { name: "Operations", exact: false })
     .first()
@@ -259,10 +256,57 @@ test("reviewed plans and verified results stop at owner approval gates", async (
     .getByRole("button", { name: "Delivery rehearsal", exact: true })
     .click();
   await page.getByRole("button", { name: "A reviewed improvement" }).click();
-  await page.getByRole("button", { name: "Prepare plan" }).click();
-  await complete("planning");
-  await complete("plan_review", { reviewPassed: true });
-  await page.getByRole("button", { name: "Approve plan", exact: true }).click();
+  await page.getByRole("button", { name: "Start planning" }).click();
+  // The planner asks with choices; the owner answers with a click.
+  await complete("planning", {
+    output: "Two ways to do this.",
+    questions: [
+      {
+        question: "Where should the note appear?",
+        options: [
+          { label: "Overview", description: "Seen first" },
+          { label: "Settings" },
+        ],
+      },
+    ],
+  });
+  const picker = page.locator(".question-picker");
+  await picker.getByRole("button", { name: /Overview/ }).click();
+  await expect(
+    picker.getByRole("button", { name: /Overview/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await picker.getByRole("button", { name: "Send answers" }).click();
+  await expect(page.locator(".message-user").last()).toContainText(
+    "Where should the note appear?",
+  );
+  await complete("planning", {
+    output: "Drafted the plan.",
+    plan: "# Plan\n\n- Add the note to the overview",
+    details: { title: "A helpful overview note" },
+  });
+  await expect(page.locator(".plan-pane .plan-content")).toContainText(
+    "Add the note to the overview",
+  );
+  await expect(page.locator(".detail-heading h2")).toHaveText(
+    "A helpful overview note",
+  );
+  await page.getByRole("button", { name: "Request review" }).click();
+  await complete("plan_review", {
+    reviewPassed: false,
+    output: JSON.stringify({
+      passed: false,
+      findings: ["Name the test file"],
+      summary: "One gap.",
+    }),
+  });
+  // Findings come back to the owner; nothing re-plans on its own.
+  await expect(page.locator(".message-review")).toContainText(
+    "Name the test file",
+  );
+  const approveAnyway = page.getByRole("button", { name: "Approve anyway" });
+  await expect(approveAnyway).toBeDisabled();
+  await page.getByLabel("I have read the findings").check();
+  await approveAnyway.click();
   const head = "b".repeat(40);
   await complete("implementation", {
     baseCommit: "a".repeat(40),
@@ -291,7 +335,16 @@ test("reviewed plans and verified results stop at owner approval gates", async (
     ).status(),
   ).toBe(409);
   await complete("code_review", { headCommit: head, reviewPassed: true });
-  await expect(page.getByRole("link", { name: /changes.patch/ })).toBeVisible();
+  await expect(page.locator(".run-card").first()).toContainText("Passed");
+  await page
+    .locator(".run-card > summary", { hasText: "implementation" })
+    .click();
+  const patch = page.locator(".artifact", { hasText: "changes.patch" });
+  await patch.locator("summary").click();
+  await expect(patch).toContainText("+ A helpful note");
+  await page
+    .locator(".artifact > summary", { hasText: "preview.html" })
+    .click();
   const popupPromise = page.waitForEvent("popup");
   await page.getByRole("button", { name: "Open protected preview" }).click();
   const preview = await popupPromise;
@@ -322,7 +375,7 @@ test("reviewed plans and verified results stop at owner approval gates", async (
   ).toBeVisible();
 });
 
-test("repository setup can retry a failure and ask only for an unresolved decision", async ({
+test("repository setup can retry a clone failure without asking for verification commands", async ({
   page,
   request,
 }) => {
@@ -372,9 +425,7 @@ test("repository setup can retry a failure and ask only for an unresolved decisi
     page.getByText("The repository credential needs access."),
   ).toBeVisible();
   await page.getByText("Setup run details").click();
-  await expect(
-    page.getByText("Agent has not started. No model has been used yet."),
-  ).toBeVisible();
+  await expect(page.getByText("System clone · no model used")).toBeVisible();
   const retried = page.waitForResponse(
     (r) =>
       r.url().endsWith(`/api/runs/${first.run.id}/resume`) &&
@@ -386,36 +437,10 @@ test("repository setup can retry a failure and ask only for an unresolved decisi
   expect(retry.run.id).toBe(first.run.id);
   await complete(retry, {
     status: "succeeded",
-    output: "Two applications",
+    output: "Repository cloned",
     repositorySetup: {
       path: "/managed/apps",
       defaultBranch: "main",
-      verification: [],
-      summary: "Two apps have independent CI jobs.",
-      question: "Which app should this project work on?",
-    },
-  });
-  await expect(
-    page.getByText("Which app should this project work on?"),
-  ).toBeVisible();
-  await page.getByLabel("Answer for multiple-apps").fill("The web application");
-  const answered = page.waitForResponse(
-    (r) =>
-      r.url().endsWith(`/api/repositories/${retry.run.repositoryId}/setup`) &&
-      r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "Continue setup" }).click();
-  expect((await answered).ok()).toBeTruthy();
-  const next = await claim();
-  expect(next.context.handover).toContain("The web application");
-  await complete(next, {
-    status: "succeeded",
-    output: "Web commands discovered",
-    repositorySetup: {
-      path: "/managed/apps",
-      defaultBranch: "main",
-      verification: ["npm ci", "npm run test:web"],
-      summary: "The web CI job defines these commands.",
     },
   });
   await expect(page.locator(".repository-card")).toContainText("ready");
@@ -466,7 +491,7 @@ test("GitHub access can be authorized and disconnected through the UI", async ({
   ).toBeVisible();
 });
 
-test("Ask agent carries failure evidence into a project conversation", async ({
+test("failures carry their evidence into conversations and fixes", async ({
   page,
   request,
 }) => {
@@ -499,8 +524,17 @@ test("Ask agent carries failure evidence into a project conversation", async ({
   await page
     .getByRole("button", { name: "Diagnostic investigation", exact: true })
     .click();
+  await expect(
+    page.getByRole("button", { name: "Copy context", exact: true }),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Ask agent", exact: true }).click();
-  await expect(page.locator(".message-user")).toContainText(output);
+  await expect(page.locator(".message-user")).toContainText(
+    "attached source evidence",
+  );
+  const source = page.locator(".source-list details");
+  await expect(source).toContainText("Repository setup: diagnostic-repo");
+  await source.locator("summary").click();
+  await expect(source.locator("pre")).toContainText(output);
   await expect(
     page.getByRole("link", { name: "View diagnostics" }),
   ).toHaveAttribute("href", `/api/projects/${project.id}/diagnostics`);
@@ -513,6 +547,37 @@ test("Ask agent carries failure evidence into a project conversation", async ({
   expect(JSON.stringify(investigation.context.diagnostics)).not.toContain(
     "leaseToken",
   );
+  await expect(page.locator(".run-activity")).toContainText(
+    "Preparing the workspace",
+    { timeout: 10_000 },
+  );
+  expect(
+    (
+      await request.post(`/api/worker/runs/${investigation.run.id}/heartbeat`, {
+        headers: auth,
+        data: {
+          leaseToken: investigation.run.leaseToken,
+          agentStarted: true,
+          progress: {
+            steps: [
+              "Reading context/context.json",
+              "Running curl -H 'Authorization: Bearer abc123' https://example.com",
+              "Searching for “askpass”",
+            ],
+            total: 5,
+          },
+        },
+      })
+    ).ok(),
+  ).toBeTruthy();
+  const activity = page.locator(".run-activity");
+  await expect(activity.getByRole("status")).toContainText(
+    "Searching for “askpass”",
+    { timeout: 10_000 },
+  );
+  await expect(activity).toContainText("2 earlier steps");
+  await expect(activity).toContainText("Bearer [redacted]");
+  await expect(activity).not.toContainText("abc123");
   expect(
     (
       await request.post(`/api/worker/runs/${investigation.run.id}/complete`, {
@@ -520,8 +585,15 @@ test("Ask agent carries failure evidence into a project conversation", async ({
         data: {
           leaseToken: investigation.run.leaseToken,
           status: "succeeded",
-          output:
+          output: [
             "The credential helper failed before authentication. Check the container's noexec mount.",
+            "```work-item",
+            JSON.stringify({
+              title: "Stop executing askpass from /tmp",
+              description: "Use a shell credential helper instead.",
+            }),
+            "```",
+          ].join("\n"),
         },
       })
     ).ok(),
@@ -529,4 +601,141 @@ test("Ask agent carries failure evidence into a project conversation", async ({
   await expect(page.locator(".message-assistant")).toContainText(
     "credential helper failed before authentication",
   );
+  await expect(page.locator(".message-assistant")).not.toContainText(
+    "work-item",
+  );
+  const chip = page.locator(".work-chip");
+  await expect(chip).toContainText("Stop executing askpass from /tmp");
+  await expect(
+    chip.getByRole("button", { name: "Implement directly" }),
+  ).toBeVisible();
+  await expect(activity).toHaveCount(0);
+  await page.locator(".nav-item", { hasText: "Attention" }).click();
+  const row = page
+    .locator(".attention-row")
+    .filter({ hasText: "Repository setup: diagnostic-repo" });
+  await row.getByRole("button", { name: "Fix", exact: true }).click();
+  await expect(page.locator(".detail-heading h2")).toHaveText(
+    "Fix: Repository setup: diagnostic-repo",
+  );
+  // The repository is not ready, so the fix waits as a draft with its reason.
+  await expect(page.locator(".toast")).toContainText(
+    "Repository setup must finish",
+  );
+  await expect(page.locator(".plan-chat .source-list")).toContainText(
+    "Repository setup: diagnostic-repo",
+  );
+});
+
+test("stopped work says why and what to do next", async ({ page, request }) => {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const auth = { Authorization: "Bearer browser-test-worker" };
+  const post = async (
+    path: string,
+    data: unknown,
+    extra: Record<string, string> = headers,
+  ) => {
+    const result = await request.post(path, { headers: extra, data });
+    expect(result.ok(), await result.text()).toBeTruthy();
+    return result.json();
+  };
+  const state = await (await request.get("/api/state")).json();
+  const roles = state.settings[0].roles;
+  for (const value of Object.values(roles) as { model: string }[])
+    value.model = "synthetic-browser-model";
+  expect(
+    (await request.patch("/api/settings", { headers, data: { roles } })).ok(),
+  ).toBeTruthy();
+  const project = await post("/api/projects", { name: "Stopped work" });
+  const repo = await post("/api/repositories", {
+    projectId: project.id,
+    name: "Stopped repository",
+    path: "/repositories/stopped",
+    remote: "https://github.com/fixture/stopped",
+  });
+  const work = await post("/api/work-items", {
+    projectId: project.id,
+    description: "Explain pauses\nWith more detail on the second line.",
+    repositoryId: repo.id,
+    start: "plan",
+  });
+  expect(work.title).toBe("Explain pauses");
+  const finish = async (data: Record<string, unknown>) => {
+    const claimed = await post("/api/worker/claim", {}, auth);
+    await post(
+      `/api/worker/runs/${claimed.run.id}/complete`,
+      { leaseToken: claimed.run.leaseToken, ...data },
+      auth,
+    );
+  };
+  await finish({ status: "succeeded", output: "Drafted.", plan: "# Plan" });
+  await post(`/api/work-items/${work.id}/actions`, { action: "review" });
+  await finish({
+    status: "failed",
+    output:
+      "Failed to authenticate: OAuth session expired and could not be refreshed",
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Stopped work", exact: true }).click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: /Explain pauses/ }).click();
+  const blocker = page.locator(".blocker");
+  await expect(blocker).toContainText("sign-in needs renewal");
+  await expect(blocker).toContainText("not a repository permission problem");
+  await expect(page.locator(".item-card.selected")).toContainText(
+    "sign-in needs renewal",
+  );
+});
+
+test("settings offer the reported models and reasoning levels of each harness", async ({
+  page,
+  request,
+}) => {
+  expect(
+    (
+      await request.post("/api/worker/harnesses", {
+        headers: { Authorization: "Bearer browser-test-worker" },
+        data: {
+          catalogs: [
+            {
+              harness: "codex",
+              version: "9.9.9",
+              checkedAt: new Date().toISOString(),
+              models: [
+                {
+                  id: "gpt-reported",
+                  name: "GPT-Reported",
+                  efforts: ["low", "medium"],
+                  defaultEffort: "medium",
+                },
+              ],
+            },
+          ],
+        },
+      })
+    ).ok(),
+  ).toBeTruthy();
+  await page.goto("/");
+  await page.locator(".nav-item", { hasText: "⚙" }).click();
+  await expect(page.getByText("Codex 9.9.9")).toBeVisible();
+  const planning = page.getByRole("group", { name: "Planning" });
+  const harness = planning.getByLabel("Harness");
+  const model = planning.getByLabel("Model");
+  const effort = planning.getByLabel("Reasoning effort");
+  await expect(harness).toHaveValue("codex");
+  const saved = await model.inputValue();
+  await model.selectOption("gpt-reported");
+  await expect(effort).toHaveValue("medium");
+  await expect(effort.locator("option")).toHaveText([
+    "Low",
+    "Medium (model default)",
+  ]);
+  await harness.selectOption("claude");
+  await expect(model).toHaveValue("");
+  await expect(model.locator("option[value='gpt-reported']")).toHaveCount(0);
+  await model.selectOption("opus");
+  await effort.selectOption("max");
+  await expect(effort).toHaveValue("max");
+  await harness.selectOption("codex");
+  await expect(model).toHaveValue(saved);
 });

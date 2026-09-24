@@ -9,6 +9,8 @@ import {
   type ReactNode,
   type ReactElement,
 } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type {
   WorkspaceState,
   Project,
@@ -19,7 +21,25 @@ import type {
   Repository,
   Run,
   GitHubConnectionState,
+  HarnessCatalog,
+  Effort,
+  SourceRef,
+  Artifact,
+  PlanQuestion,
 } from "../shared/types";
+import {
+  harnessModels,
+  efforts,
+  effortNames,
+  type Harness,
+} from "../shared/models";
+import {
+  workBlocker,
+  outputTail,
+  stopReason,
+  type Blocker,
+} from "../shared/blockers";
+import { parseReport, type Report } from "../shared/reports";
 
 type View =
   | "overview"
@@ -134,33 +154,29 @@ function RepositoryCard({
   repository,
   run,
   workerOnline,
-  modelConfigured,
   busy,
   submit,
-  onInvestigate,
+  sources,
 }: {
   repository: Repository;
   run?: Run;
   workerOnline: boolean;
-  modelConfigured: boolean;
   busy: boolean;
   submit: (path: string, values: unknown) => Promise<unknown>;
-  onInvestigate: (runId: string) => Promise<void>;
+  sources: SourceHandlers;
 }) {
-  const [guidance, setGuidance] = useState("");
   const [error, setError] = useState("");
   const ready = !repository.setupStatus || repository.setupStatus === "ready";
   const resumable = run && ["paused", "failed"].includes(run.status);
   const status = ready
     ? "ready"
     : repository.setupStatus === "needs_input"
-      ? "needs input"
+      ? "pending"
       : run?.status || "queued";
   async function action(path: string, values: unknown) {
     setError("");
     try {
       await submit(path, values);
-      setGuidance("");
     } catch (failure) {
       setError((failure as Error).message);
     }
@@ -179,49 +195,28 @@ function RepositoryCard({
       </p>
       {!ready && run?.status === "queued" && (
         <p className="quiet">
-          {!modelConfigured && !run.model
-            ? "Choose a planning model in Settings to begin setup."
-            : !workerOnline
-              ? "Waiting for the execution worker. Setup will start when it connects."
-              : "Waiting for an execution slot."}
+          {!workerOnline
+            ? "Waiting for the execution worker. Setup will start when it connects."
+            : "Waiting for an execution slot."}
         </p>
       )}
       {run?.status === "running" && (
-        <p role="status">Cloning and inspecting the repository…</p>
-      )}
-      {repository.setupSummary && (
-        <p className="prose">{repository.setupSummary}</p>
-      )}
-      {!!repository.verification.length && (
-        <details>
-          <summary>Discovered verification commands</summary>
-          <pre>{repository.verification.join("\n")}</pre>
-          <p className="quiet">
-            These commands will run when approved work reaches verification.
-            Repository setup does not run them.
-          </p>
-        </details>
+        <p role="status">
+          Cloning the repository and detecting its default branch…
+        </p>
       )}
       {repository.setupQuestion && (
-        <form
-          className="editor-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void action(`/api/repositories/${repository.id}/setup`, {
-              guidance,
-            });
-          }}
-        >
-          <p>{repository.setupQuestion}</p>
-          <Field label={`Answer for ${repository.name}`}>
-            <textarea
-              required
-              value={guidance}
-              onChange={(e) => setGuidance(e.target.value)}
-            />
-          </Field>
-          <button disabled={busy}>Continue setup</button>
-        </form>
+        <div>
+          <p>Finish connecting this repository with the new setup flow.</p>
+          <button
+            disabled={busy}
+            onClick={() =>
+              void action(`/api/repositories/${repository.id}/setup`, {})
+            }
+          >
+            Finish setup
+          </button>
+        </div>
       )}
       {resumable && (
         <>
@@ -229,38 +224,29 @@ function RepositoryCard({
             {run.output ||
               "Setup was interrupted. The checkout has been preserved."}
           </p>
-          <button
-            className="secondary"
-            disabled={busy}
-            onClick={() => void action(`/api/runs/${run.id}/resume`, {})}
-          >
-            Retry setup
-          </button>
-          <button
-            className="text-button"
-            disabled={busy}
-            onClick={() =>
-              void onInvestigate(run.id).catch((failure) =>
-                setError(failure.message),
-              )
-            }
-          >
-            Ask agent
-          </button>
+          <div className="button-row">
+            <button
+              className="secondary"
+              disabled={busy}
+              onClick={() => void action(`/api/runs/${run.id}/resume`, {})}
+            >
+              Retry setup
+            </button>
+            <SourceActions
+              source={{ kind: "repository", id: repository.id }}
+              busy={busy}
+              handlers={sources}
+            />
+          </div>
         </>
       )}
       {run && (
         <details>
           <summary>Setup run details</summary>
           <p className="quiet">
-            {run.harness} · configured model: {run.model || "not configured"}
-          </p>
-          <p className="quiet">
-            {run.actualModel
-              ? `Model used: ${run.actualModel}`
-              : run.agentStarted || run.sessionId || run.status === "succeeded"
-                ? "The harness has not reported its model identity."
-                : "Agent has not started. No model has been used yet."}
+            {run.harness === "system"
+              ? "System clone · no model used"
+              : `${run.harness} · model: ${run.actualModel || run.model}`}
           </p>
         </details>
       )}
@@ -274,6 +260,102 @@ function RepositoryCard({
 }
 function Badge({ value }: { value: string }) {
   return <span className={`badge badge-${value}`}>{label(value)}</span>;
+}
+type Source = Pick<SourceRef, "kind" | "id">;
+type SourceHandlers = Record<"fix" | "ask" | "copy", (source: Source) => void>;
+/** The same three ways to act on anything that failed, wherever it appears. */
+function SourceActions({
+  source,
+  busy,
+  handlers,
+}: {
+  source: Source;
+  busy: boolean;
+  handlers: SourceHandlers;
+}) {
+  return (
+    <div className="source-actions">
+      <button
+        className="secondary"
+        disabled={busy}
+        title="Create a work item with this context and start planning"
+        onClick={() => handlers.fix(source)}
+      >
+        Fix
+      </button>
+      <button
+        className="text-button"
+        disabled={busy}
+        onClick={() => handlers.ask(source)}
+      >
+        Ask agent
+      </button>
+      <button
+        className="text-button"
+        disabled={busy}
+        onClick={() => handlers.copy(source)}
+      >
+        Copy context
+      </button>
+    </div>
+  );
+}
+function SourceList({ sources }: { sources?: SourceRef[] }) {
+  if (!sources?.length) return null;
+  return (
+    <div className="source-list">
+      <span className="eyebrow">FROM</span>
+      {sources.map((source) => (
+        <details key={`${source.kind}-${source.id}`}>
+          <summary>
+            {source.title}{" "}
+            <small>
+              {label(source.kind)} · captured {date(source.capturedAt)}
+            </small>
+          </summary>
+          <pre>{source.evidence}</pre>
+        </details>
+      ))}
+    </div>
+  );
+}
+const elapsed = (since: string, until: number) => {
+  const seconds = Math.max(0, Math.floor((until - Date.parse(since)) / 1000));
+  return seconds < 60
+    ? `${seconds}s`
+    : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+};
+function RunActivity({ run }: { run: Run }) {
+  const [clock, setClock] = useState(Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const steps = run.progress?.steps ?? [];
+  const current = !run.agentStarted
+    ? "Preparing the workspace"
+    : steps.at(-1) || "Thinking";
+  const earlier = steps.slice(-4, -1);
+  const hidden = (run.progress?.total ?? 0) - earlier.length - 1;
+  return (
+    <div className="run-activity">
+      {hidden > 0 && (
+        <p className="run-activity-earlier">
+          {hidden} earlier {hidden === 1 ? "step" : "steps"}
+        </p>
+      )}
+      <ol>
+        {earlier.map((step, index) => (
+          <li key={`${index}-${step}`}>{step}</li>
+        ))}
+        <li className="run-activity-current" role="status">
+          <span className="run-activity-pulse" aria-hidden="true" />
+          {current}…
+          {run.startedAt && <small>{elapsed(run.startedAt, clock)}</small>}
+        </li>
+      </ol>
+    </div>
+  );
 }
 function Empty({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -359,6 +441,8 @@ export function App() {
       : Notification.permission,
   );
   const observed = useRef<Set<string> | null>(null);
+  // A GitHub authorization completes outside the workspace; check it often.
+  const githubPending = useRef(false);
   const refresh = useCallback(async () => {
     try {
       const response = await fetch("/api/state", {
@@ -374,6 +458,9 @@ export function App() {
         );
       const next = (await response.json()) as WorkspaceState;
       setState(next);
+      githubPending.current = ["connecting", "awaiting_authorization"].includes(
+        next.github?.status,
+      );
       setAuthRequired(false);
       const unread = next.attention.filter(
         (item) => !item.readAt && !item.resolvedAt,
@@ -399,10 +486,32 @@ export function App() {
   }, []);
   useEffect(() => {
     void refresh();
+    // The server nudges on every change; bursts collapse into one refresh.
+    let pending: number | undefined;
+    let last = Date.now();
+    const nudge = () => {
+      pending ??= window.setTimeout(() => {
+        pending = undefined;
+        last = Date.now();
+        void refresh();
+      }, 200);
+    };
+    const events =
+      typeof EventSource === "undefined"
+        ? undefined
+        : new EventSource("/api/events");
+    events?.addEventListener("changed", nudge);
+    events?.addEventListener("open", nudge);
+    // Polling covers a stream that is unavailable or reconnecting.
     const timer = window.setInterval(() => {
-      void refresh();
+      const live = events?.readyState === EventSource.OPEN;
+      if (!live || githubPending.current || Date.now() - last > 30_000) nudge();
     }, 5000);
-    return () => clearInterval(timer);
+    return () => {
+      events?.close();
+      clearInterval(timer);
+      clearTimeout(pending);
+    };
   }, [refresh]);
   useEffect(() => {
     if (state && !projectId) setProjectId(state.projects[0]?.id ?? "");
@@ -444,18 +553,56 @@ export function App() {
     setSelected(id);
     setError("");
   }
-  async function investigate(runId: string) {
-    const conversation = await mutate(`/api/runs/${runId}/investigate`, {});
-    setProjectId(conversation.projectId);
-    go("conversations", conversation.id);
-  }
+  const sources: SourceHandlers = {
+    fix: (source) =>
+      void mutate("/api/work-items", { sources: [source], start: "plan" })
+        .then((item) => {
+          setProjectId(item.projectId);
+          go("work", item.id);
+          setToast(
+            item.notice ||
+              (!item.created
+                ? "Opened the existing fix"
+                : item.status === "planning"
+                  ? "Fix created; planning started"
+                  : "Fix drafted"),
+          );
+        })
+        .catch(() => {}),
+    ask: (source) =>
+      void mutate("/api/conversations", { sources: [source] })
+        .then((conversation) => {
+          setProjectId(conversation.projectId);
+          go("conversations", conversation.id);
+        })
+        .catch(() => {}),
+    copy: (source) =>
+      void fetch(
+        `/api/sources/${source.kind}/${encodeURIComponent(source.id)}`,
+        { credentials: "same-origin" },
+      )
+        .then(async (response) => {
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error);
+          await navigator.clipboard.writeText(result.markdown);
+          setToast("Context copied");
+        })
+        .catch((failure) =>
+          setError(`Copy failed: ${(failure as Error).message}`),
+        ),
+  };
+  const workAction = (id: string, action: string) =>
+    void mutate(`/api/work-items/${id}/actions`, { action }).catch(() => {});
   function switchProject(id: string) {
     setProjectId(id);
     go("overview");
   }
   const project = state?.projects.find((item) => item.id === projectId);
+  // Plan chats live in their work item, not in the conversation list.
   const conversations =
-    state?.conversations.filter((item) => item.projectId === projectId) ?? [];
+    state?.conversations.filter(
+      (item) => item.projectId === projectId && !item.workItemId,
+    ) ?? [];
   const documents =
     state?.documents.filter((item) => item.projectId === projectId) ?? [];
   const work =
@@ -465,6 +612,10 @@ export function App() {
   const attention = state?.attention.filter((item) => !item.resolvedAt) ?? [];
   const unread = attention.filter((item) => !item.readAt).length;
   const conversation = conversations.find((item) => item.id === selected);
+  const replying = !!state?.runs.some(
+    (r) =>
+      r.conversationId === selected && ["queued", "running"].includes(r.status),
+  );
   const document = documents.find((item) => item.id === selected);
   const workItem = work.find((item) => item.id === selected);
   const titles: Record<View, string> = {
@@ -854,12 +1005,9 @@ export function App() {
                         .filter((r) => r.repositoryId === item.id)
                         .at(-1)}
                       workerOnline={state.workerOnline}
-                      modelConfigured={
-                        !!state.settings[0]?.roles.planning.model.trim()
-                      }
                       busy={busy}
                       submit={mutate}
-                      onInvestigate={investigate}
+                      sources={sources}
                     />
                   ))}
                 {!state.repositories.some(
@@ -912,14 +1060,32 @@ export function App() {
                             : "Project conversation"}
                         </small>
                       </div>
-                      <button
-                        className="secondary"
-                        disabled={!!conversation.wrappedAt}
-                        onClick={() => setModal("wrap")}
-                      >
-                        Wrap up ↗
-                      </button>
+                      <div className="heading-actions">
+                        <button
+                          className="secondary"
+                          disabled={
+                            busy || !!conversation.wrappedAt || replying
+                          }
+                          title="Ask the agent to draft a work item from this conversation"
+                          onClick={() => {
+                            void mutate(
+                              `/api/conversations/${selected}/messages`,
+                              { content: "Turn this into a work item." },
+                            ).catch(() => {});
+                          }}
+                        >
+                          Make work item
+                        </button>
+                        <button
+                          className="secondary"
+                          disabled={!!conversation.wrappedAt}
+                          onClick={() => setModal("wrap")}
+                        >
+                          Wrap up ↗
+                        </button>
+                      </div>
                     </div>
+                    <SourceList sources={conversation.sources} />
                     <p className="quiet conversation-diagnostics">
                       The agent can see this project's recent failures and
                       monitoring evidence.{" "}
@@ -944,7 +1110,47 @@ export function App() {
                               {item.role === "user" ? "You" : "Workspace"}{" "}
                               <small>{date(item.createdAt)}</small>
                             </span>
-                            <div className="prose">{item.content}</div>
+                            <Markdown text={item.content} />
+                            {item.workItemIds?.map((id) => {
+                              const draft = state.workItems.find(
+                                (work) => work.id === id,
+                              );
+                              return (
+                                draft && (
+                                  <div className="work-chip" key={id}>
+                                    <button
+                                      className="text-button"
+                                      onClick={() => go("work", id)}
+                                    >
+                                      ◆ {draft.title}
+                                    </button>
+                                    <Badge value={draft.status} />
+                                    {draft.status === "draft" && (
+                                      <>
+                                        <button
+                                          className="secondary"
+                                          disabled={busy}
+                                          onClick={() => workAction(id, "plan")}
+                                        >
+                                          Plan
+                                        </button>
+                                        {!draft.productionChange && (
+                                          <button
+                                            className="secondary"
+                                            disabled={busy}
+                                            onClick={() =>
+                                              workAction(id, "implement")
+                                            }
+                                          >
+                                            Implement directly
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                )
+                              );
+                            })}
                           </article>
                         ))}
                       {!state.messages.some(
@@ -964,34 +1170,55 @@ export function App() {
                             ),
                         )
                         .slice(-1)
-                        .map((run) => (
-                          <div className="run-notice" key={run.id}>
-                            <Badge value={run.status} />{" "}
-                            {run.status === "queued"
-                              ? state.workerOnline
-                                ? "Waiting for an execution slot."
-                                : "Waiting for the execution worker."
-                              : run.output || run.checkpoint || label(run.role)}
-                            {["paused", "failed"].includes(run.status) && (
-                              <button
-                                className="secondary"
-                                disabled={busy}
-                                onClick={() => {
-                                  void mutate(
-                                    `/api/runs/${run.id}/resume`,
-                                    {},
-                                  ).catch(() => {});
-                                }}
-                              >
-                                Resume response
-                              </button>
-                            )}
-                          </div>
-                        ))}
+                        .map((run) =>
+                          run.status === "running" ? (
+                            <article
+                              className="message message-assistant message-live"
+                              key={run.id}
+                            >
+                              {run.progress?.reply && (
+                                <Markdown text={run.progress.reply} />
+                              )}
+                              <RunActivity run={run} />
+                            </article>
+                          ) : (
+                            <div className="run-notice" key={run.id}>
+                              <Badge value={run.status} />{" "}
+                              {run.status === "queued"
+                                ? state.workerOnline
+                                  ? "Waiting for an execution slot."
+                                  : "Waiting for the execution worker."
+                                : run.output ||
+                                  run.checkpoint ||
+                                  label(run.role)}
+                              {["paused", "failed"].includes(run.status) && (
+                                <button
+                                  className="secondary"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    void mutate(
+                                      `/api/runs/${run.id}/resume`,
+                                      {},
+                                    ).catch(() => {});
+                                  }}
+                                >
+                                  Resume response
+                                </button>
+                              )}
+                              {["paused", "failed"].includes(run.status) && (
+                                <SourceActions
+                                  source={{ kind: "run", id: run.id }}
+                                  busy={busy}
+                                  handlers={sources}
+                                />
+                              )}
+                            </div>
+                          ),
+                        )}
                     </div>
                     {!conversation.wrappedAt && (
                       <button
-                        className="text-button"
+                        className="text-button respond-button"
                         disabled={busy}
                         onClick={() => {
                           void mutate(
@@ -1004,15 +1231,7 @@ export function App() {
                       </button>
                     )}
                     <MessageComposer
-                      busy={
-                        busy ||
-                        !!conversation.wrappedAt ||
-                        state.runs.some(
-                          (r) =>
-                            r.conversationId === selected &&
-                            ["queued", "running"].includes(r.status),
-                        )
-                      }
+                      busy={busy || !!conversation.wrappedAt || replying}
                       onSend={async (content) => {
                         await mutate(
                           `/api/conversations/${selected}/messages`,
@@ -1097,21 +1316,24 @@ export function App() {
                     >
                       <Badge value={item.status} />
                       <h3>{item.title}</h3>
-                      <p>{item.description.slice(0, 100)}</p>
+                      <p>
+                        {workHint(item, state) ||
+                          item.description.slice(0, 100)}
+                      </p>
                       <small>{date(item.updatedAt)}</small>
                     </button>
                   ))}
                 {!work.length && (
                   <Empty title="Make room for progress">
-                    Describe an outcome. Review the plan before implementation
-                    begins.
+                    Describe an outcome and shape the plan with the planner
+                    before implementation begins.
                   </Empty>
                 )}
               </section>
               <section className="detail-panel">
                 {workItem ? (
                   <WorkDetail
-                    onInvestigate={investigate}
+                    sources={sources}
                     key={workItem.id}
                     item={workItem}
                     onEdit={() => setModal("editWork")}
@@ -1124,12 +1346,14 @@ export function App() {
                     }}
                     state={state}
                     busy={busy}
-                    onAction={async (action, feedback) => {
+                    onAction={async (action, feedback, options) => {
                       await mutate(`/api/work-items/${selected}/actions`, {
                         action,
                         feedback,
+                        ...options,
                       });
-                      setToast("Work item updated");
+                      if (!["message", "address_findings"].includes(action))
+                        setToast("Work item updated");
                     }}
                   />
                 ) : (
@@ -1162,20 +1386,11 @@ export function App() {
                       <Badge value={monitor.status} />
                     </div>
                     <h2>{monitor.name}</h2>
-                    <button
-                      className="text-button"
-                      disabled={busy}
-                      onClick={() => {
-                        void mutate(
-                          `/api/monitors/${monitor.id}/investigate`,
-                          {},
-                        )
-                          .then((item) => go("work", item.id))
-                          .catch(() => {});
-                      }}
-                    >
-                      Investigate & propose a fix ↗
-                    </button>
+                    <SourceActions
+                      source={{ kind: "monitor", id: monitor.id }}
+                      busy={busy}
+                      handlers={sources}
+                    />
                     <p className="mono overflow">
                       {monitor.url ||
                         (monitor.schedule
@@ -1349,6 +1564,15 @@ export function App() {
                         >
                           Review ↗
                         </button>
+                        {["incident", "run"].includes(item.kind) &&
+                          !state.workItems.find((w) => w.id === item.subjectId)
+                            ?.question && (
+                            <SourceActions
+                              source={{ kind: "attention", id: item.id }}
+                              busy={busy}
+                              handlers={sources}
+                            />
+                          )}
                         {!item.readAt && (
                           <button
                             className="text-button"
@@ -1375,7 +1599,7 @@ export function App() {
             </>
           )}
           {view === "settings" && (
-            <>
+            <div className="settings-view">
               <div className="panel">
                 <GitHubConnectionCard
                   connection={state.github || { status: "disconnected" }}
@@ -1385,6 +1609,7 @@ export function App() {
               </div>
               <SettingsView
                 settings={state.settings[0]}
+                catalogs={state.harnesses || []}
                 busy={busy}
                 onSave={async (values) => {
                   await mutate("/api/settings", values, "PATCH");
@@ -1395,7 +1620,7 @@ export function App() {
                   setAuthRequired(true);
                 }}
               />
-            </>
+            </div>
           )}
           <footer>
             Workspace <span>Keep the context. Move the work forward.</span>
@@ -1443,6 +1668,7 @@ export function App() {
             if (modal === "work" || modal === "editWork") {
               const entity = result.workItem ?? result;
               go("work", entity.id);
+              if (result.notice) setToast(result.notice);
             }
           }}
         />
@@ -1475,38 +1701,73 @@ export function App() {
   );
 }
 
+// Unsent drafts survive switching items; storage may be unavailable.
+const readDraft = (key?: string) => {
+  try {
+    return (key && localStorage.getItem(key)) || "";
+  } catch {
+    return "";
+  }
+};
+const saveDraft = (key: string | undefined, value: string) => {
+  try {
+    if (key)
+      value ? localStorage.setItem(key, value) : localStorage.removeItem(key);
+  } catch {
+    /* A lost draft is an inconvenience, not an error. */
+  }
+};
 function MessageComposer({
   busy,
   onSend,
+  draftKey,
+  placeholder = "Think out loud. Ask a question. Start somewhere.",
+  hint = "Only this project’s selected context is shared with the agent.",
 }: {
   busy: boolean;
   onSend: (content: string) => Promise<void>;
+  draftKey?: string;
+  placeholder?: string;
+  hint?: string;
 }) {
-  const [content, setContent] = useState("");
+  const [content, setContent] = useState(() => readDraft(draftKey));
+  const update = (value: string) => {
+    setContent(value);
+    saveDraft(draftKey, value);
+  };
+  const send = () => {
+    if (content.trim() && !busy)
+      void onSend(content.trim())
+        .then(() => update(""))
+        .catch(() => {});
+  };
   return (
     <form
       className="composer"
       onSubmit={(e) => {
         e.preventDefault();
-        if (content.trim())
-          void onSend(content.trim())
-            .then(() => setContent(""))
-            .catch(() => {});
+        send();
       }}
     >
       <textarea
         aria-label="Your message"
-        placeholder="Think out loud. Ask a question. Start somewhere."
+        placeholder={placeholder}
         value={content}
-        onChange={(e) => setContent(e.target.value)}
+        onChange={(e) => update(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            send();
+          }
+        }}
         required
         rows={3}
       />
       <div>
-        <small>
-          Only this project’s selected context is shared with the agent.
-        </small>
-        <button disabled={busy || !content.trim()}>Send ↗</button>
+        <small>{hint}</small>
+        <button disabled={busy || !content.trim()} title="⌘/Ctrl + Enter">
+          Send ↗
+        </button>
       </div>
     </form>
   );
@@ -1584,8 +1845,890 @@ function DocumentDetail({
     </>
   );
 }
+/** Agent Markdown. Links into the agent's container are shown as paths. */
+function Markdown({ text, className }: { text: string; className?: string }) {
+  return (
+    <div className={`markdown${className ? ` ${className}` : ""}`}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({ href = "", children }) => {
+            if (/^https?:\/\//.test(href))
+              return (
+                <a href={href} target="_blank" rel="noreferrer">
+                  {children}
+                </a>
+              );
+            const path = href.replace(/^\/(repo|context)\//, "");
+            const shown =
+              typeof children === "string"
+                ? children.replace(/^\/(repo|context)\//, "")
+                : undefined;
+            return shown === path ? (
+              <code>{path}</code>
+            ) : (
+              <span>
+                {children} <code>{path}</code>
+              </span>
+            );
+          },
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  );
+}
+type WorkActionHandler = (
+  action: string,
+  feedback?: string,
+  options?: { findings?: string[]; acknowledgeFindings?: boolean },
+) => Promise<void>;
+const activeStatuses: Run["status"][] = ["queued", "running"];
+const stopLabels: Record<string, string> = {
+  quota: "Usage limit",
+  auth: "Sign-in expired",
+  interrupted: "Interrupted",
+  session_reset: "Fresh session",
+  dependency: "Waiting for a prerequisite",
+};
+const reviewRoles: Run["role"][] = [
+  "plan_review",
+  "code_review",
+  "verification",
+];
+/** One line that says how a run went, without opening it. */
+function runOutcome(run: Run, state: WorkspaceState) {
+  if (run.status === "queued") return "Waiting to start";
+  if (run.status === "running") return "In progress";
+  if (run.status !== "succeeded") {
+    const reason = stopReason(run);
+    return reason
+      ? stopLabels[reason]
+      : run.status === "paused"
+        ? "Paused"
+        : "Failed";
+  }
+  if (reviewRoles.includes(run.role)) {
+    const report = parseReport(run.output, true);
+    // A succeeded verification and a recorded review verdict are authoritative.
+    if (!report)
+      return run.role === "verification" || run.reviewPassed
+        ? "Passed"
+        : "No structured verdict";
+    if (run.role === "verification")
+      return `${report.commands?.length ?? 0} checks · ${report.passed ? "passed" : "failed"}`;
+    return report.passed && !report.findings.length
+      ? "Passed"
+      : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`;
+  }
+  if (run.role === "planning") {
+    const reply = state.messages.find((m) => m.runId === run.id);
+    if (reply?.questions?.length)
+      return `Asked ${reply.questions.length} ${reply.questions.length === 1 ? "question" : "questions"}`;
+    return reply?.planRevision ? "Plan updated" : "Replied";
+  }
+  if (run.role === "implementation" && run.headCommit)
+    return `Committed ${run.headCommit.slice(0, 8)}`;
+  return "Done";
+}
+function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
+  const clean = report.passed && !report.findings.length;
+  return (
+    <div className="report">
+      <p className={`verdict ${clean ? "verdict-passed" : "verdict-findings"}`}>
+        {clean
+          ? role === "verification"
+            ? "✓ Checks passed"
+            : "✓ No findings"
+          : role === "verification" && !report.findings.length
+            ? "✕ Checks failed"
+            : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
+      </p>
+      {report.findings.length > 0 && (
+        <ol className="findings">
+          {report.findings.map((finding, index) => (
+            <li key={index}>
+              <Markdown text={finding} />
+            </li>
+          ))}
+        </ol>
+      )}
+      {report.commands && report.commands.length > 0 && (
+        <table className="checks">
+          <thead>
+            <tr>
+              <th>Check</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.commands.map((item, index) => (
+              <tr key={index}>
+                <td className="mono">{item.command}</td>
+                <td>{item.result}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {report.summary && <Markdown className="quiet" text={report.summary} />}
+    </div>
+  );
+}
+/** A text artifact, readable in place rather than only as a download. */
+function ArtifactView({
+  artifact,
+  onPreview,
+}: {
+  artifact: Artifact;
+  onPreview: (id: string) => Promise<void>;
+}) {
+  const [content, setContent] = useState<string | null>(null);
+  const [failed, setFailed] = useState("");
+  const href = `/api/artifacts/${artifact.id}/download`;
+  return (
+    <details
+      className="artifact"
+      onToggle={(event) => {
+        if (!event.currentTarget.open || content !== null) return;
+        if (artifact.mime === "text/html") return;
+        void fetch(href, { credentials: "same-origin" })
+          .then((response) =>
+            response.ok ? response.text() : Promise.reject(response.status),
+          )
+          .then(setContent)
+          .catch(() => setFailed("This artifact could not be loaded."));
+      }}
+    >
+      <summary>
+        ▤ {artifact.name}
+        <a
+          className="text-button"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          onClick={(event) => event.stopPropagation()}
+        >
+          Download ↗
+        </a>
+      </summary>
+      {artifact.mime === "text/html" ? (
+        <button
+          className="text-button"
+          onClick={() => {
+            void onPreview(artifact.id).catch(() => {});
+          }}
+        >
+          Open protected preview ↗
+        </button>
+      ) : failed ? (
+        <p className="quiet">{failed}</p>
+      ) : content === null ? (
+        <p className="quiet">Loading…</p>
+      ) : artifact.mime === "text/markdown" ? (
+        <Markdown text={content} />
+      ) : (
+        <pre>{content}</pre>
+      )}
+    </details>
+  );
+}
+function RunCard({
+  run,
+  state,
+  open,
+  busy,
+  sources,
+  onPreview,
+}: {
+  run: Run;
+  state: WorkspaceState;
+  open: boolean;
+  busy: boolean;
+  sources: SourceHandlers;
+  onPreview: (id: string) => Promise<void>;
+}) {
+  const report = reviewRoles.includes(run.role)
+    ? parseReport(run.output, true)
+    : undefined;
+  const took =
+    run.startedAt && run.finishedAt
+      ? elapsed(run.startedAt, Date.parse(run.finishedAt))
+      : undefined;
+  return (
+    <details className="run-card" open={open}>
+      <summary>
+        <span className="run-card-title">
+          {label(run.role)} <small>Attempt {run.attempt}</small>
+        </span>
+        <span className="run-card-outcome">{runOutcome(run, state)}</span>
+        <Badge value={run.status} />
+      </summary>
+      <p className="run-card-meta">
+        {run.harness} · {run.actualModel || run.model} · {run.effort}
+        {took && ` · took ${took}`}
+        {run.finishedAt && ` · ${date(run.finishedAt)}`}
+      </p>
+      {run.status === "running" ? (
+        <RunActivity run={run} />
+      ) : report ? (
+        <ReportView report={report} role={run.role} />
+      ) : run.status === "succeeded" ? (
+        <Markdown text={run.output || "No output recorded."} />
+      ) : (
+        <pre className="output-tail">
+          {outputTail(run.output) || "No output recorded yet."}
+        </pre>
+      )}
+      {["failed", "paused"].includes(run.status) && (
+        <SourceActions
+          source={{ kind: "run", id: run.id }}
+          busy={busy}
+          handlers={sources}
+        />
+      )}
+      {state.artifacts
+        .filter((artifact) => artifact.runId === run.id)
+        .map((artifact) => (
+          <ArtifactView
+            key={artifact.id}
+            artifact={artifact}
+            onPreview={onPreview}
+          />
+        ))}
+      {run.output && (
+        <details className="raw">
+          <summary>Raw output</summary>
+          <pre>{run.output}</pre>
+        </details>
+      )}
+      {run.checkpoint && (
+        <details className="raw">
+          <summary>Handover it started from</summary>
+          <pre>{run.checkpoint}</pre>
+        </details>
+      )}
+    </details>
+  );
+}
+/** Choices for a planner's questions; the answers go back as one reply. */
+function QuestionPicker({
+  questions,
+  busy,
+  onAnswer,
+}: {
+  questions: PlanQuestion[];
+  busy: boolean;
+  onAnswer: (answer: string) => Promise<void>;
+}) {
+  const [chosen, setChosen] = useState<string[][]>(questions.map(() => []));
+  const [note, setNote] = useState("");
+  const toggle = (index: number, option: string, multi?: boolean) =>
+    setChosen((current) =>
+      current.map((choice, i) =>
+        i !== index
+          ? choice
+          : choice.includes(option)
+            ? choice.filter((c) => c !== option)
+            : multi
+              ? [...choice, option]
+              : [option],
+      ),
+    );
+  const answered = chosen.some((choice) => choice.length) || note.trim();
+  return (
+    <form
+      className="question-picker"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const answer = [
+          ...questions.map(
+            (question, index) =>
+              `**${question.question}**\n${chosen[index].join(", ") || "No preference; use your judgement."}`,
+          ),
+          note.trim(),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        void onAnswer(answer).catch(() => {});
+      }}
+    >
+      {questions.map((question, index) => (
+        <fieldset key={index}>
+          <legend>{question.question}</legend>
+          <div className="options">
+            {question.options.map((option) => (
+              <button
+                type="button"
+                key={option.label}
+                className={`option ${chosen[index].includes(option.label) ? "chosen" : ""}`}
+                aria-pressed={chosen[index].includes(option.label)}
+                onClick={() =>
+                  toggle(index, option.label, question.multiSelect)
+                }
+              >
+                <strong>{option.label}</strong>
+                {option.description && <small>{option.description}</small>}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      ))}
+      <input
+        aria-label="Add a note"
+        placeholder="Add a note, or answer in your own words"
+        value={note}
+        onChange={(event) => setNote(event.target.value)}
+      />
+      <button disabled={busy || !answered}>Send answers</button>
+    </form>
+  );
+}
+/** The independent review as it appears in the plan chat. */
+function ReviewMessage({
+  run,
+  canAct,
+  busy,
+  onAction,
+}: {
+  run: Run;
+  canAct: boolean;
+  busy: boolean;
+  onAction: WorkActionHandler;
+}) {
+  const report = parseReport(run.output, true);
+  const findings = report
+    ? report.findings
+    : run.reviewPassed
+      ? []
+      : ["The review did not return a structured verdict."];
+  const [selected, setSelected] = useState<boolean[]>(findings.map(() => true));
+  if (!findings.length)
+    return (
+      <p className="verdict verdict-passed">
+        ✓ Passed with no findings. {report?.summary}
+      </p>
+    );
+  return (
+    <div className="review-message">
+      <p className="verdict verdict-findings">
+        {findings.length} {findings.length === 1 ? "finding" : "findings"}
+      </p>
+      {report?.summary && <Markdown className="quiet" text={report.summary} />}
+      <ol className="findings">
+        {findings.map((finding, index) => (
+          <li key={index}>
+            {canAct ? (
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={selected[index]}
+                  onChange={(event) =>
+                    setSelected((current) =>
+                      current.map((value, i) =>
+                        i === index ? event.target.checked : value,
+                      ),
+                    )
+                  }
+                />
+                <Markdown text={finding} />
+              </label>
+            ) : (
+              <Markdown text={finding} />
+            )}
+          </li>
+        ))}
+      </ol>
+      {canAct && (
+        <button
+          className="secondary"
+          disabled={busy || !selected.some(Boolean)}
+          onClick={() => {
+            void onAction("address_findings", undefined, {
+              findings: findings.filter((_, index) => selected[index]),
+            }).catch(() => {});
+          }}
+        >
+          Ask the planner to address selected
+        </button>
+      )}
+    </div>
+  );
+}
+/** The planner's turn while it is still being written. */
+function LiveTurn({ run, workerOnline }: { run: Run; workerOnline: boolean }) {
+  const author = run.role === "plan_review" ? "Independent review" : "Planner";
+  return (
+    <article className="message message-assistant message-live">
+      <span className="message-author">{author}</span>
+      {run.status === "queued" ? (
+        <p className="quiet">
+          {workerOnline
+            ? "Waiting for an execution slot…"
+            : "Waiting for the execution worker…"}
+        </p>
+      ) : (
+        <>
+          {run.progress?.reply && run.role === "planning" && (
+            <Markdown text={run.progress.reply} />
+          )}
+          <RunActivity run={run} />
+        </>
+      )}
+    </article>
+  );
+}
+function PlanChat({
+  item,
+  state,
+  busy,
+  readOnly,
+  onAction,
+}: {
+  item: WorkItem;
+  state: WorkspaceState;
+  busy: boolean;
+  readOnly?: boolean;
+  onAction: WorkActionHandler;
+}) {
+  const messages = item.conversationId
+    ? state.messages.filter((m) => m.conversationId === item.conversationId)
+    : [];
+  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const active = runs.find(
+    (run) =>
+      activeStatuses.includes(run.status) &&
+      ["planning", "plan_review"].includes(run.role),
+  );
+  const end = useRef<HTMLDivElement>(null);
+  const latest = `${messages.length}:${active?.id}:${active?.progress?.updatedAt}`;
+  useEffect(() => {
+    if (!readOnly) end.current?.scrollIntoView?.({ block: "nearest" });
+  }, [latest, readOnly]);
+  return (
+    <div className="messages plan-messages">
+      {!messages.length && (
+        <article className="message message-user">
+          <span className="message-author">You</span>
+          <Markdown text={item.description} />
+        </article>
+      )}
+      {messages.map((message, index) => {
+        const run = message.runId
+          ? runs.find((r) => r.id === message.runId)
+          : undefined;
+        const review = run?.role === "plan_review";
+        const open = !readOnly && !active && index === messages.length - 1;
+        return (
+          <article
+            className={`message message-${message.role}${review ? " message-review" : ""}`}
+            key={message.id}
+          >
+            <span className="message-author">
+              {message.role === "user"
+                ? "You"
+                : review
+                  ? "Independent review"
+                  : "Planner"}{" "}
+              <small>{date(message.createdAt)}</small>
+              {message.planRevision && (
+                <span className="plan-chip">
+                  Plan revision {message.planRevision}
+                </span>
+              )}
+            </span>
+            {review && run ? (
+              <ReviewMessage
+                run={run}
+                busy={busy}
+                onAction={onAction}
+                canAct={
+                  open &&
+                  item.status === "awaiting_approval" &&
+                  item.planReviewRunId === run.id
+                }
+              />
+            ) : (
+              message.content && <Markdown text={message.content} />
+            )}
+            {message.questions?.length ? (
+              open && ["planning"].includes(item.status) ? (
+                <QuestionPicker
+                  questions={message.questions}
+                  busy={busy}
+                  onAnswer={(answer) => onAction("message", answer)}
+                />
+              ) : (
+                <ul className="asked">
+                  {message.questions.map((question, i) => (
+                    <li key={i}>{question.question}</li>
+                  ))}
+                </ul>
+              )
+            ) : null}
+          </article>
+        );
+      })}
+      {active && <LiveTurn run={active} workerOnline={state.workerOnline} />}
+      <div ref={end} />
+    </div>
+  );
+}
+/** The next decision in the planning phase, in one place. */
+function PlanNextStep({
+  item,
+  state,
+  busy,
+  onAction,
+}: {
+  item: WorkItem;
+  state: WorkspaceState;
+  busy: boolean;
+  onAction: WorkActionHandler;
+}) {
+  const [acknowledged, setAcknowledged] = useState(false);
+  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const active = runs.some((run) => activeStatuses.includes(run.status));
+  const review =
+    runs.find((run) => run.id === item.planReviewRunId) ||
+    (item.status === "awaiting_approval" && !item.planReviewRunId
+      ? runs.filter((run) => run.role === "plan_review").at(-1)
+      : undefined);
+  const findings =
+    review && !review.reviewPassed
+      ? parseReport(review.output, true)?.findings || [
+          "The review did not return a structured verdict.",
+        ]
+      : [];
+  const act = (action: string, options?: Parameters<WorkActionHandler>[2]) =>
+    void onAction(action, undefined, options).catch(() => {});
+  const reviewer = state.settings[0]?.roles.review.harness;
+  // A stopped item's next step is in its blocker box.
+  if (["paused", "failed"].includes(item.status)) return null;
+  return (
+    <div className="approval-box plan-next-step">
+      <span className="eyebrow">YOUR NEXT DECISION</span>
+      {item.status === "draft" && (
+        <>
+          <p>
+            Shape the plan with the planner. It asks questions, offers options
+            and keeps the plan here.
+          </p>
+          <div className="button-row">
+            <button disabled={busy} onClick={() => act("plan")}>
+              Start planning
+            </button>
+            {!item.productionChange && (
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => act("implement")}
+              >
+                Implement directly
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {item.status === "planning" &&
+        (active ? (
+          <p>The planner is working on its reply.</p>
+        ) : item.plan.trim() ? (
+          <>
+            <p>
+              When the plan looks right, request one independent review
+              {reviewer ? ` by ${reviewer}` : ""}. Its findings come back to
+              you.
+            </p>
+            <button disabled={busy} onClick={() => act("review")}>
+              Request review
+            </button>
+          </>
+        ) : (
+          <p>Reply to the planner to keep shaping the plan.</p>
+        ))}
+      {item.status === "plan_review" && (
+        <p>The independent review is reading the plan.</p>
+      )}
+      {item.status === "awaiting_approval" &&
+        (findings.length ? (
+          <>
+            <p>
+              The review raised {findings.length}{" "}
+              {findings.length === 1 ? "finding" : "findings"}. Ask the planner
+              to address them in the chat, or approve the plan as written.
+            </p>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={acknowledged}
+                onChange={(event) => setAcknowledged(event.target.checked)}
+              />
+              I have read the findings and approve the plan as written
+            </label>
+            <button
+              className="secondary"
+              disabled={busy || !acknowledged}
+              onClick={() => act("approve", { acknowledgeFindings: true })}
+            >
+              Approve anyway
+            </button>
+          </>
+        ) : (
+          <>
+            <p>
+              The independent review passed. Approval authorizes implementation
+              of this plan.
+            </p>
+            <button disabled={busy} onClick={() => act("approve")}>
+              Approve plan
+            </button>
+          </>
+        ))}
+      {item.productionChange &&
+        !item.productionApprovedAt &&
+        item.status === "awaiting_approval" && (
+          <div className="production-gate">
+            <p>
+              This work includes a production change and requires your explicit
+              approval.
+            </p>
+            <button
+              className="secondary"
+              disabled={busy}
+              onClick={() => act("approve_production")}
+            >
+              Approve production change
+            </button>
+          </div>
+        )}
+    </div>
+  );
+}
+function PlanDetails({
+  item,
+  state,
+  canEdit,
+  onEdit,
+}: {
+  item: WorkItem;
+  state: WorkspaceState;
+  canEdit: boolean;
+  onEdit: () => void;
+}) {
+  const titles = (ids: string[], list: { id: string; title: string }[]) =>
+    ids
+      .map((id) => list.find((entry) => entry.id === id)?.title)
+      .filter(Boolean)
+      .join(", ");
+  return (
+    <div className="plan-details">
+      <div className="plan-details-heading">
+        <h4>Details</h4>
+        {canEdit && (
+          <button className="text-button" onClick={onEdit}>
+            Edit details
+          </button>
+        )}
+      </div>
+      <dl>
+        <div>
+          <dt>Repository</dt>
+          <dd>
+            {state.repositories.find((repo) => repo.id === item.repositoryId)
+              ?.name ?? "No repository selected"}
+          </dd>
+        </div>
+        <div>
+          <dt>Production change</dt>
+          <dd>{item.productionChange ? "Yes, needs your approval" : "No"}</dd>
+        </div>
+        <div>
+          <dt>Depends on</dt>
+          <dd>{titles(item.dependsOn, state.workItems) || "Nothing"}</dd>
+        </div>
+        <div>
+          <dt>Documents</dt>
+          <dd>{titles(item.documentIds, state.documents) || "None"}</dd>
+        </div>
+        {item.nextMilestone && (
+          <div>
+            <dt>Next milestone</dt>
+            <dd>{item.nextMilestone}</dd>
+          </div>
+        )}
+      </dl>
+    </div>
+  );
+}
+function PlanPane({
+  item,
+  state,
+  onEdit,
+}: {
+  item: WorkItem;
+  state: WorkspaceState;
+  onEdit: () => void;
+}) {
+  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const active = runs.find((run) => activeStatuses.includes(run.status));
+  const live = active?.role === "planning" ? active.progress?.plan : undefined;
+  const plan = live ?? item.plan;
+  return (
+    <aside className="plan-pane">
+      <div className="plan-pane-heading">
+        <h3>Plan</h3>
+        {!!item.planRevision && (
+          <span className="plan-chip">Revision {item.planRevision}</span>
+        )}
+        {live !== undefined && live !== item.plan && (
+          <span className="live-chip">Updating live</span>
+        )}
+      </div>
+      {plan.trim() ? (
+        <Markdown className="plan-content" text={plan} />
+      ) : (
+        <p className="quiet">
+          {active?.role === "planning"
+            ? "The planner is drafting the plan…"
+            : "The plan appears here as you shape it with the planner."}
+        </p>
+      )}
+      <PlanDetails
+        item={item}
+        state={state}
+        onEdit={onEdit}
+        canEdit={["draft", "planning"].includes(item.status) && !active}
+      />
+    </aside>
+  );
+}
+/** Why work stopped and what the owner can do about it. */
+function BlockerBox({
+  blocker,
+  item,
+  state,
+  busy,
+  sources,
+  onAction,
+}: {
+  blocker: Blocker;
+  item: WorkItem;
+  state: WorkspaceState;
+  busy: boolean;
+  sources: SourceHandlers;
+  onAction: WorkActionHandler;
+}) {
+  const [answer, setAnswer] = useState("");
+  const run = state.runs.find((r) => r.id === blocker.runId);
+  const act = (action: string, feedback?: string) =>
+    onAction(action, feedback).catch(() => {});
+  return (
+    <div className={`blocker blocker-${blocker.kind}`} role="status">
+      <strong>{blocker.title}</strong>
+      {blocker.kind === "failed" ? (
+        <pre className="output-tail">{blocker.detail}</pre>
+      ) : (
+        <p>{blocker.detail}</p>
+      )}
+      {blocker.retryAt && blocker.kind === "quota" && (
+        <p className="quiet">
+          Retries automatically after {date(blocker.retryAt)}.
+        </p>
+      )}
+      {blocker.findings && blocker.findings.length > 0 && (
+        <ol className="findings">
+          {blocker.findings.map((finding, index) => (
+            <li key={index}>
+              <Markdown text={finding} />
+            </li>
+          ))}
+        </ol>
+      )}
+      {blocker.evidence && (
+        <details className="raw">
+          <summary>What the run reported</summary>
+          <pre>{blocker.evidence}</pre>
+        </details>
+      )}
+      {blocker.kind === "question" ? (
+        <form
+          className="feedback-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void act("answer", answer).then(() => setAnswer(""));
+          }}
+        >
+          <Field label="Your answer">
+            <textarea
+              required
+              rows={3}
+              value={answer}
+              onChange={(event) => setAnswer(event.target.value)}
+              placeholder="Decide, or point to what settles it"
+            />
+          </Field>
+          <button disabled={busy || !answer.trim()}>Answer and continue</button>
+        </form>
+      ) : (
+        <div className="button-row">
+          <button disabled={busy} onClick={() => void act("resume")}>
+            {blocker.kind === "review_findings"
+              ? run?.role === "plan_review"
+                ? "Decide on the findings"
+                : "Repair the findings"
+              : "Resume"}
+          </button>
+          {run && ["failed", "paused"].includes(run.status) && (
+            <SourceActions
+              source={{ kind: "run", id: run.id }}
+              busy={busy}
+              handlers={sources}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+/** A one-line status for the work list: what the item is waiting for. */
+function workHint(item: WorkItem, state: WorkspaceState) {
+  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const blocker = workBlocker(item, runs);
+  if (blocker) return blocker.title;
+  if (runs.some((run) => activeStatuses.includes(run.status)))
+    return item.status === "planning" ? "The planner is replying…" : "";
+  if (item.status === "planning") {
+    const last = state.messages
+      .filter((m) => m.conversationId === item.conversationId)
+      .at(-1);
+    if (last?.role === "assistant")
+      return last.questions?.length
+        ? `Waiting for you: ${last.questions.length} ${last.questions.length === 1 ? "question" : "questions"}`
+        : "Waiting for your reply";
+  }
+  if (item.status === "awaiting_approval") return "Review done; your decision";
+  return "";
+}
+/** Whether a work item is still being shaped in its plan chat. */
+function inPlanning(item: WorkItem, runs: Run[]) {
+  if (
+    ["draft", "planning", "plan_review", "awaiting_approval"].includes(
+      item.status,
+    )
+  )
+    return true;
+  const last = runs.at(-1);
+  return (
+    ["paused", "failed"].includes(item.status) &&
+    !item.question &&
+    !!last &&
+    ["planning", "plan_review"].includes(last.role)
+  );
+}
 function WorkDetail({
-  onInvestigate,
+  sources,
   item,
   state,
   busy,
@@ -1593,21 +2736,23 @@ function WorkDetail({
   onEdit,
   onPreview,
 }: {
-  onInvestigate: (runId: string) => Promise<void>;
+  sources: SourceHandlers;
   onEdit: () => void;
   onPreview: (id: string) => Promise<void>;
   item: WorkItem;
   state: WorkspaceState;
   busy: boolean;
-  onAction: (action: string, feedback?: string) => Promise<void>;
+  onAction: WorkActionHandler;
 }) {
   const [feedback, setFeedback] = useState("");
+  const [tab, setTab] = useState<"chat" | "plan">("chat");
   const runs = state.runs.filter((run) => run.workItemId === item.id);
-  function action(value: string) {
-    void onAction(value, value === "feedback" ? feedback : undefined)
-      .then(() => setFeedback(""))
-      .catch(() => {});
-  }
+  const blocker = workBlocker(item, runs);
+  const planning = inPlanning(item, runs);
+  const active = runs.some((run) => activeStatuses.includes(run.status));
+  const evidence = runs
+    .filter((run) => !["planning", "plan_review"].includes(run.role))
+    .reverse();
   return (
     <>
       <div className="detail-heading">
@@ -1615,270 +2760,185 @@ function WorkDetail({
           <Badge value={item.status} />
           <h2>{item.title}</h2>
         </div>
-        {item.status === "draft" && (
-          <button className="secondary" onClick={onEdit}>
-            Edit scope
-          </button>
-        )}
       </div>
-      <div className="work-body">
-        <p className="prose">{item.description}</p>
-        <dl>
-          <div>
-            <dt>Repository</dt>
-            <dd>
-              {state.repositories.find((repo) => repo.id === item.repositoryId)
-                ?.name ?? "No repository selected"}
-            </dd>
+      {blocker && (
+        <BlockerBox
+          blocker={blocker}
+          item={item}
+          state={state}
+          busy={busy}
+          sources={sources}
+          onAction={onAction}
+        />
+      )}
+      {planning ? (
+        <>
+          {/* The next decision stays in view whichever tab is open. */}
+          <PlanNextStep
+            item={item}
+            state={state}
+            busy={busy}
+            onAction={onAction}
+          />
+          <div className="plan-tabs" role="tablist">
+            {(["chat", "plan"] as const).map((value) => (
+              <button
+                key={value}
+                role="tab"
+                aria-selected={tab === value}
+                className={tab === value ? "active" : ""}
+                onClick={() => setTab(value)}
+              >
+                {value === "chat" ? "Discussion" : "Plan"}
+              </button>
+            ))}
           </div>
-          <div>
-            <dt>Selected documents</dt>
-            <dd>
-              {item.documentIds
-                .map(
-                  (id) => state.documents.find((doc) => doc.id === id)?.title,
-                )
-                .filter(Boolean)
-                .join(", ") || "None"}
-            </dd>
+          <div className={`plan-workspace show-${tab}`}>
+            <section className="plan-chat">
+              <SourceList sources={item.sources} />
+              <PlanChat
+                item={item}
+                state={state}
+                busy={busy}
+                onAction={onAction}
+              />
+              {item.status !== "plan_review" && (
+                <MessageComposer
+                  key={item.id}
+                  draftKey={`plan-draft:${item.id}`}
+                  busy={busy || active}
+                  placeholder={
+                    item.status === "draft"
+                      ? "Add anything the planner should know, then send to start planning."
+                      : "Answer, push back, or ask for an alternative."
+                  }
+                  hint={
+                    item.status === "awaiting_approval"
+                      ? "Replying reopens the plan; it will need a new review."
+                      : "The planner can read this project's repository, read-only."
+                  }
+                  onSend={(content) => onAction("message", content)}
+                />
+              )}
+            </section>
+            <PlanPane item={item} state={state} onEdit={onEdit} />
           </div>
-          <div>
-            <dt>Depends on</dt>
-            <dd>
-              {item.dependsOn
-                .map(
-                  (id) => state.workItems.find((work) => work.id === id)?.title,
-                )
-                .filter(Boolean)
-                .join(", ") || "No dependencies"}
-            </dd>
-          </div>
-          {item.branch && (
-            <div>
-              <dt>Delivery branch</dt>
-              <dd className="mono">{item.branch}</dd>
+        </>
+      ) : (
+        <div className="work-body">
+          {/* A stopped item's decision is in the box above. */}
+          {!blocker && (
+            <div className="approval-box">
+              <span className="eyebrow">YOUR NEXT DECISION</span>
+              {item.status === "awaiting_acceptance" ? (
+                <>
+                  <p>
+                    Verify the result and review the evidence below. Final
+                    acceptance authorizes delivery through a branch and pull
+                    request.
+                  </p>
+                  <button
+                    disabled={busy}
+                    onClick={() => void onAction("accept").catch(() => {})}
+                  >
+                    Accept and authorize delivery
+                  </button>
+                </>
+              ) : (
+                <p>
+                  {item.status === "delivered"
+                    ? "This work has been delivered."
+                    : item.status === "accepted"
+                      ? "Delivery is authorized and waiting for a slot."
+                      : "Work is moving through the agreed workflow. Follow the evidence below."}
+                </p>
+              )}
             </div>
           )}
-          {item.headCommit && (
-            <div>
-              <dt>Result commit</dt>
-              <dd className="mono">{item.headCommit.slice(0, 12)}</dd>
-            </div>
-          )}
-        </dl>
-        <div className="approval-box">
-          <span className="eyebrow">YOUR NEXT DECISION</span>
-          {item.status === "draft" && (
-            <>
-              <p>
-                Prepare a milestone plan and send it for independent review.
-              </p>
-              <button disabled={busy} onClick={() => action("plan")}>
-                Prepare plan ↗
-              </button>
-            </>
-          )}
-          {item.status === "awaiting_approval" && (
-            <>
-              <p>
-                Read the plan and independent review below. Approval authorizes
-                implementation of this scope.
-              </p>
-              <button disabled={busy} onClick={() => action("approve")}>
-                Approve plan
-              </button>
-            </>
+          {item.pullRequest && (
+            <a
+              className="button secondary"
+              href={item.pullRequest}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open pull request ↗
+            </a>
           )}
           {item.status === "awaiting_acceptance" && (
-            <>
-              <p>
-                Verify the result and review the evidence below. Final
-                acceptance authorizes delivery through a branch and pull
-                request.
-              </p>
-              <button disabled={busy} onClick={() => action("accept")}>
-                Accept and authorize delivery
+            <form
+              className="feedback-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void onAction("feedback", feedback)
+                  .then(() => setFeedback(""))
+                  .catch(() => {});
+              }}
+            >
+              <Field label="Feedback for the next pass">
+                <textarea
+                  required
+                  rows={3}
+                  value={feedback}
+                  onChange={(event) => setFeedback(event.target.value)}
+                  placeholder="What should change?"
+                />
+              </Field>
+              <button className="secondary" disabled={busy || !feedback.trim()}>
+                Request changes
               </button>
-            </>
+            </form>
           )}
-          {["paused", "failed"].includes(item.status) && (
-            <>
-              <p>
-                {item.status === "paused"
-                  ? "Work is paused. Check the latest run for quota or recovery details."
-                  : "A run needs attention. Review its output before retrying."}
-              </p>
-              <button disabled={busy} onClick={() => action("resume")}>
-                Resume work
-              </button>
-            </>
-          )}
-          {![
-            "draft",
-            "awaiting_approval",
-            "awaiting_acceptance",
-            "paused",
-            "failed",
-          ].includes(item.status) && (
-            <p>
-              {item.status === "delivered"
-                ? "This work has been delivered."
-                : item.status === "accepted"
-                  ? "Delivery is authorized and waiting for a slot."
-                  : "Work is moving through the agreed workflow. Review run evidence below."}
+          <h3>Evidence</h3>
+          {evidence.map((run, index) => (
+            <RunCard
+              key={run.id}
+              run={run}
+              state={state}
+              open={index === 0}
+              busy={busy}
+              sources={sources}
+              onPreview={onPreview}
+            />
+          ))}
+          {!evidence.length && (
+            <p className="quiet">
+              Implementation, verification and code review will be recorded
+              here.
             </p>
           )}
-          {item.productionChange &&
-            !item.productionApprovedAt &&
-            item.status === "awaiting_approval" && (
-              <div className="production-gate">
-                <p>
-                  This work includes a production change and requires your
-                  explicit approval.
-                </p>
-                <button
-                  className="secondary"
-                  disabled={busy}
-                  onClick={() => action("approve_production")}
-                >
-                  Approve production change
-                </button>
-              </div>
+          <details className="disclosure">
+            <summary>
+              {item.plan ? "Approved plan" : "Owner's instructions"}
+            </summary>
+            <Markdown text={item.plan || item.description} />
+            {item.findingsAcknowledgedAt && (
+              <p className="quiet">
+                Approved {date(item.findingsAcknowledgedAt)} with review
+                findings acknowledged.
+              </p>
             )}
-        </div>
-        {item.pullRequest && (
-          <a
-            className="button secondary"
-            href={item.pullRequest}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Open pull request ↗
-          </a>
-        )}
-        <h3>Milestone plan</h3>
-        <div className="prose plan-content">
-          {item.plan ||
-            "The plan will appear here after planning and independent review."}
-        </div>
-        {["awaiting_approval", "awaiting_acceptance"].includes(item.status) && (
-          <form
-            className="feedback-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              action("feedback");
-            }}
-          >
-            <Field label="Feedback for the next pass">
-              <textarea
-                required
-                rows={3}
-                value={feedback}
-                onChange={(e) => setFeedback(e.target.value)}
-                placeholder="What should change?"
+          </details>
+          {item.conversationId && (
+            <details className="disclosure">
+              <summary>Planning discussion</summary>
+              <PlanChat
+                item={item}
+                state={state}
+                busy={busy}
+                readOnly
+                onAction={onAction}
               />
-            </Field>
-            <button className="secondary" disabled={busy || !feedback.trim()}>
-              Request changes
-            </button>
-          </form>
-        )}
-        <h3>Artifacts and previews</h3>
-        {state.artifacts
-          .filter((artifact) => artifact.workItemId === item.id)
-          .map((artifact) => (
-            <div key={artifact.id}>
-              <a
-                className="artifact-link"
-                href={`/api/artifacts/${artifact.id}/download`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                ▤ {artifact.name} ↗
-              </a>
-              {artifact.mime === "text/html" && (
-                <button
-                  className="text-button"
-                  onClick={() => {
-                    void onPreview(artifact.id).catch(() => {});
-                  }}
-                >
-                  Open protected preview ↗
-                </button>
-              )}
-            </div>
-          ))}
-        {!state.artifacts.some(
-          (artifact) => artifact.workItemId === item.id,
-        ) && <p className="quiet">No artifacts have been produced yet.</p>}
-        <h3>Verification & review evidence</h3>
-        {runs
-          .slice()
-          .reverse()
-          .map((run) => (
-            <details className="run-detail" key={run.id}>
-              <summary>
-                <span>
-                  {label(run.role)} <small>Attempt {run.attempt}</small>
-                </span>
-                <Badge value={run.status} />
-              </summary>
-              {["failed", "paused"].includes(run.status) && (
-                <button
-                  className="text-button"
-                  disabled={busy}
-                  onClick={() => void onInvestigate(run.id).catch(() => {})}
-                >
-                  Ask agent
-                </button>
-              )}
-              <dl>
-                <div>
-                  <dt>Harness / model</dt>
-                  <dd>
-                    {run.harness} / {run.model || "not configured"} (requested);{" "}
-                    {run.actualModel || "actual model not reported"}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Effort</dt>
-                  <dd>{run.effort || "default"}</dd>
-                </div>
-                <div>
-                  <dt>Checkpoint</dt>
-                  <dd>{run.checkpoint || "No checkpoint recorded"}</dd>
-                </div>
-                {run.reviewPassed !== undefined && (
-                  <div>
-                    <dt>Review</dt>
-                    <dd>
-                      {run.reviewPassed ? "Passed" : "Findings require changes"}
-                    </dd>
-                  </div>
-                )}
-                {run.retryAt && (
-                  <div>
-                    <dt>Retry after</dt>
-                    <dd>{date(run.retryAt)}</dd>
-                  </div>
-                )}
-              </dl>
-              <pre>{run.output || "No output recorded yet."}</pre>
             </details>
-          ))}
-        {!runs.length && (
-          <p className="quiet">
-            Native run settings, checks, and independent reviews will be
-            recorded here.
-          </p>
-        )}
-        {item.nextMilestone && (
-          <>
-            <h3>Previously agreed next milestone</h3>
-            <p className="prose">{item.nextMilestone}</p>
-          </>
-        )}
-      </div>
+          )}
+          <PlanDetails
+            item={item}
+            state={state}
+            canEdit={false}
+            onEdit={onEdit}
+          />
+        </div>
+      )}
     </>
   );
 }
@@ -1924,6 +2984,11 @@ function EditorDialog({
   const messages = state.messages.filter(
     (item) => item.conversationId === conversation?.id,
   );
+  const readyRepositories = state.repositories.filter(
+    (repository) =>
+      repository.projectId === project?.id &&
+      (!repository.setupStatus || repository.setupStatus === "ready"),
+  );
   const conversationRepositories = state.repositories.filter(
     (repository) =>
       repository.projectId === conversationProjectId &&
@@ -1934,8 +2999,8 @@ function EditorDialog({
     editProject: "Project direction",
     conversation: "Start a conversation",
     document: "Create a document",
-    work: "Define the next outcome",
-    editWork: "Edit the approved scope draft",
+    work: "What should happen next?",
+    editWork: "Edit details",
     monitor: "Register a monitor",
     repository: "Connect a repository",
     wrap: "Wrap up the conversation",
@@ -2000,12 +3065,24 @@ function EditorDialog({
         sourceMessageIds: form.getAll("sourceMessageIds"),
       };
     }
-    if (modal === "work" || modal === "editWork") {
-      path =
-        modal === "editWork"
-          ? `/api/work-items/${workItem?.id}`
-          : "/api/work-items";
-      method = modal === "editWork" ? "PATCH" : "POST";
+    if (modal === "work") {
+      // The planner infers title, dependencies and the rest from the discussion.
+      path = "/api/work-items";
+      values = {
+        projectId,
+        description: text("description"),
+        repositoryId: text("repositoryId") || undefined,
+        start:
+          (event.nativeEvent as SubmitEvent).submitter?.getAttribute(
+            "value",
+          ) === "implement"
+            ? "implement"
+            : "plan",
+      };
+    }
+    if (modal === "editWork") {
+      path = `/api/work-items/${workItem?.id}`;
+      method = "PATCH";
       values = {
         projectId,
         title: text("title"),
@@ -2152,10 +3229,8 @@ function EditorDialog({
             </Field>
           </>
         )}
-        {["conversation", "document", "work", "editWork", "wrap"].includes(
-          modal,
-        ) && (
-          <Field label={modal === "work" ? "Outcome" : "Title"}>
+        {["conversation", "document", "editWork", "wrap"].includes(modal) && (
+          <Field label="Title">
             <input
               name="title"
               required
@@ -2262,24 +3337,56 @@ function EditorDialog({
             )}
           </fieldset>
         )}
-        {(modal === "work" || modal === "editWork") && (
+        {modal === "work" && (
+          <>
+            <Field
+              label="What do you want to get done?"
+              hint="A sentence is enough. The planner asks what it needs, proposes options and works out the details with you."
+            >
+              <textarea
+                name="description"
+                rows={5}
+                required
+                autoFocus
+                placeholder="For example: make paused work items explain why they stopped."
+              />
+            </Field>
+            {readyRepositories.length > 1 ? (
+              <Field label="Repository">
+                <select name="repositoryId" required defaultValue="">
+                  <option value="" disabled>
+                    Choose a repository
+                  </option>
+                  {readyRepositories.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ) : (
+              !readyRepositories.length && (
+                <p className="quiet">
+                  This project has no ready repository yet, so the work item
+                  stays a draft until one is connected.
+                </p>
+              )
+            )}
+          </>
+        )}
+        {modal === "editWork" && (
           <>
             <Field label="Scope and success criteria">
               <textarea
                 name="description"
                 rows={5}
                 required
-                defaultValue={modal === "editWork" ? workItem?.description : ""}
+                defaultValue={workItem?.description}
                 placeholder="Describe what should be different, and how you will know it is done."
               />
             </Field>
             <Field label="Writable repository">
-              <select
-                name="repositoryId"
-                defaultValue={
-                  modal === "editWork" ? workItem?.repositoryId : ""
-                }
-              >
+              <select name="repositoryId" defaultValue={workItem?.repositoryId}>
                 <option value="">Choose a repository</option>
                 {state.repositories
                   .filter((item) => item.projectId === project?.id)
@@ -2309,10 +3416,7 @@ function EditorDialog({
                       type="checkbox"
                       name="documentIds"
                       value={item.id}
-                      defaultChecked={
-                        modal === "editWork" &&
-                        workItem?.documentIds.includes(item.id)
-                      }
+                      defaultChecked={workItem?.documentIds.includes(item.id)}
                     />
                     {item.title}
                   </label>
@@ -2328,7 +3432,7 @@ function EditorDialog({
                   (item) =>
                     item.projectId === project?.id &&
                     item.status !== "delivered" &&
-                    item.id !== (modal === "editWork" ? workItem?.id : ""),
+                    item.id !== workItem?.id,
                 )
                 .map((item) => (
                   <label className="checkbox" key={item.id}>
@@ -2336,10 +3440,7 @@ function EditorDialog({
                       type="checkbox"
                       name="dependsOn"
                       value={item.id}
-                      defaultChecked={
-                        modal === "editWork" &&
-                        workItem?.dependsOn.includes(item.id)
-                      }
+                      defaultChecked={workItem?.dependsOn.includes(item.id)}
                     />
                     {item.title}
                   </label>
@@ -2353,9 +3454,7 @@ function EditorDialog({
               <textarea
                 name="nextMilestone"
                 rows={3}
-                defaultValue={
-                  modal === "editWork" ? workItem?.nextMilestone : ""
-                }
+                defaultValue={workItem?.nextMilestone}
                 placeholder="After delivery, prepare a plan for this agreed next outcome."
               />
             </Field>
@@ -2363,15 +3462,14 @@ function EditorDialog({
               <input
                 type="checkbox"
                 name="productionChange"
-                defaultChecked={
-                  modal === "editWork" && workItem?.productionChange
-                }
+                defaultChecked={workItem?.productionChange}
               />{" "}
               Includes a production change
             </label>
             <p className="quiet">
-              This creates a draft. Planning, implementation, and delivery have
-              separate review and approval gates.
+              The planner keeps these current as you discuss the plan. It can
+              mark a production change or add a prerequisite, but only you can
+              remove one.
             </p>
           </>
         )}
@@ -2476,26 +3574,154 @@ function EditorDialog({
           <button type="button" className="secondary" onClick={onClose}>
             Cancel
           </button>
-          <button disabled={busy}>
-            {busy
-              ? "Saving…"
-              : modal === "wrap"
-                ? "Save document & wrap up"
-                : "Save"}
-          </button>
+          {modal === "work" ? (
+            <>
+              <button
+                type="submit"
+                value="implement"
+                className="secondary"
+                disabled={busy}
+                title="Skip planning for small, clear, non-production work"
+              >
+                Implement directly
+              </button>
+              <button type="submit" value="plan" disabled={busy}>
+                Start planning
+              </button>
+            </>
+          ) : (
+            <button disabled={busy}>
+              {busy
+                ? "Saving…"
+                : modal === "wrap"
+                  ? "Save document & wrap up"
+                  : "Save"}
+            </button>
+          )}
         </div>
       </form>
     </Dialog>
   );
 }
 
+function HarnessVersions({ catalogs }: { catalogs: HarnessCatalog[] }) {
+  if (!catalogs.length)
+    return (
+      <p className="quiet">
+        Model lists update once the execution worker reports its harnesses.
+      </p>
+    );
+  const names = { codex: "Codex", claude: "Claude Code" };
+  const failure = catalogs.find((catalog) => catalog.updateError)?.updateError;
+  return (
+    <>
+      <p className="quiet">
+        Kept on the latest releases:{" "}
+        {catalogs
+          .map((catalog) => `${names[catalog.harness]} ${catalog.version}`)
+          .join(" · ")}
+        . Checked {date(catalogs[0].checkedAt)}.
+      </p>
+      {failure && (
+        <div className="error">
+          The last update failed, so runs use the versions above. {failure}
+        </div>
+      )}
+    </>
+  );
+}
+const preferredEffort = (supported: Effort[], fallback?: Effort) =>
+  fallback || (supported.includes("high") ? "high" : supported[0]);
+function HarnessFields({
+  role,
+  config,
+  catalogs,
+}: {
+  role: string;
+  config: Settings["roles"]["planning"];
+  catalogs: HarnessCatalog[];
+}) {
+  const [harness, setHarness] = useState(config.harness);
+  const [model, setModel] = useState(config.model);
+  const models = harnessModels(harness, catalogs);
+  const selected = models.find((option) => option.id === model);
+  const supported = selected?.efforts || efforts;
+  const [effort, setEffort] = useState(() =>
+    supported.includes(config.effort as Effort)
+      ? config.effort
+      : preferredEffort(supported, selected?.defaultEffort),
+  );
+  // Keep a saved identifier the catalog does not list, e.g. from CODEX_MODEL.
+  const saved =
+    harness === config.harness &&
+    config.model &&
+    !models.some((option) => option.id === config.model)
+      ? config.model
+      : "";
+  function chooseModel(id: string) {
+    setModel(id);
+    const next = models.find((option) => option.id === id);
+    if (next && !next.efforts.includes(effort as Effort))
+      setEffort(preferredEffort(next.efforts, next.defaultEffort));
+  }
+  return (
+    <>
+      <Field label="Harness">
+        <select
+          name={`${role}.harness`}
+          value={harness}
+          onChange={(event) => {
+            const next = event.target.value as Harness;
+            setHarness(next);
+            setModel(next === config.harness ? config.model : "");
+          }}
+        >
+          <option value="codex">Codex</option>
+          <option value="claude">Claude Code</option>
+        </select>
+      </Field>
+      <Field label="Model">
+        <select
+          name={`${role}.model`}
+          value={model}
+          required
+          onChange={(event) => chooseModel(event.target.value)}
+        >
+          <option value="">Choose a model</option>
+          {models.map((option) => (
+            <option key={option.id} value={option.id}>
+              {option.name} ({option.id})
+            </option>
+          ))}
+          {saved && <option value={saved}>{saved}</option>}
+        </select>
+      </Field>
+      <Field label="Reasoning effort">
+        <select
+          name={`${role}.effort`}
+          value={effort}
+          onChange={(event) => setEffort(event.target.value)}
+        >
+          {supported.map((level) => (
+            <option key={level} value={level}>
+              {effortNames[level]}
+              {level === selected?.defaultEffort ? " (model default)" : ""}
+            </option>
+          ))}
+        </select>
+      </Field>
+    </>
+  );
+}
 function SettingsView({
   settings,
+  catalogs,
   busy,
   onSave,
   onLogout,
 }: {
   settings?: Settings;
+  catalogs: HarnessCatalog[];
   busy: boolean;
   onSave: (values: unknown) => Promise<void>;
   onLogout: () => Promise<void>;
@@ -2542,6 +3768,7 @@ function SettingsView({
           Use your existing Codex and Claude Code subscriptions. Model settings
           are recorded per run. No paid API fallback.
         </p>
+        <HarnessVersions catalogs={catalogs} />
         {error && <div className="error">{error}</div>}
         {(
           ["conversation", "planning", "implementation", "review"] as const
@@ -2549,29 +3776,11 @@ function SettingsView({
           <fieldset className="role-settings" key={role}>
             <legend>{label(role)}</legend>
             <div className="form-columns">
-              <Field label="Harness">
-                <select
-                  name={`${role}.harness`}
-                  defaultValue={settings.roles[role].harness}
-                >
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude Code</option>
-                </select>
-              </Field>
-              <Field label="Model">
-                <input
-                  name={`${role}.model`}
-                  defaultValue={settings.roles[role].model}
-                  placeholder="Explicit model identifier"
-                />
-              </Field>
-              <Field label="Reasoning effort">
-                <input
-                  name={`${role}.effort`}
-                  defaultValue={settings.roles[role].effort}
-                  placeholder="Harness default"
-                />
-              </Field>
+              <HarnessFields
+                role={role}
+                config={settings.roles[role]}
+                catalogs={catalogs}
+              />
             </div>
           </fieldset>
         ))}
@@ -2589,7 +3798,10 @@ function SettingsView({
               defaultValue={settings.concurrency}
             />
           </Field>
-          <Field label="Maximum review attempts">
+          <Field
+            label="Code review repair rounds"
+            hint="Plan reviews run once and come back to you; code review findings are repaired automatically up to this limit."
+          >
             <input
               type="number"
               name="maxReviewAttempts"

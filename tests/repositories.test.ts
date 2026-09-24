@@ -18,10 +18,7 @@ import {
   buildContext,
   workAction,
 } from "../server/workflow.ts";
-import {
-  githubRepository,
-  parseRepositoryDiscovery,
-} from "../server/repositories.ts";
+import { githubRepository } from "../server/repositories.ts";
 import {
   repositoryCloneScript,
   repositoryCloneEnvironment,
@@ -83,7 +80,7 @@ test("GitHub references normalize and reject credentials, paths, unsupported hos
     assert.throws(() => githubRepository(value));
 });
 
-test("one-field connection waits for a model, discovers settings without a work item, and retains selected context", async () => {
+test("one-field connection clones without a model or work item and retains selected context", async () => {
   const s = fixture();
   try {
     const before = s.store.list("workItems").length;
@@ -95,7 +92,6 @@ test("one-field connection waits for a model, discovers settings without a work 
     const repo = await response.json();
     assert.equal(repo.name, "repo");
     assert.equal(repo.path, "");
-    assert.equal(claimRun(s.store), null);
     assert.equal(
       (
         await s.post("/api/repositories", {
@@ -113,10 +109,9 @@ test("one-field connection waits for a model, discovers settings without a work 
       () => workAction(s.store, "first-improvement", "plan"),
       /setup must finish/,
     );
-    s.models();
     const job = claimRun(s.store)!;
     assert.equal(job.run.role, "repository_setup");
-    assert.equal(job.run.model, "synthetic-planner");
+    assert.equal(job.run.model, "system");
     assert.equal(job.run.workItemId, undefined);
     assert.equal(job.context.repository?.id, repo.id);
     assert.deepEqual(job.context.documents, []);
@@ -127,86 +122,55 @@ test("one-field connection waits for a model, discovers settings without a work 
     );
     const result = {
       status: "succeeded" as const,
-      output: discovered.summary,
+      output: "Repository cloned.",
       repositorySetup: discovered,
-      actualModel: "reported-model",
     };
     completeRun(s.store, job.run.id, job.run.leaseToken!, result);
     completeRun(s.store, job.run.id, job.run.leaseToken!, result);
     assert.equal(s.store.require("repositories", repo.id).setupStatus, "ready");
-    assert.deepEqual(
-      s.store.require("repositories", repo.id).verification,
-      discovered.verification,
-    );
+    assert.deepEqual(s.store.require("repositories", repo.id).verification, []);
     assert.equal(s.store.list("workItems").length, before);
     assert.equal(s.store.list("runs").length, 1);
-    assert.equal(
-      s.store.require("runs", job.run.id).actualModel,
-      "reported-model",
-    );
+    s.models();
     workAction(s.store, "first-improvement", "plan");
   } finally {
     s.store.close();
   }
 });
 
-test("ambiguous discovery asks for guidance and creates a fresh setup run with the owner's answer", async () => {
+test("repositories left waiting on old command discovery can finish setup without an answer", async () => {
   const s = fixture();
   try {
-    s.models();
     const repo = await (
       await s.post("/api/repositories", {
         projectId: "workspace",
-        remote: "owner/monorepo",
+        remote: "owner/legacy",
       })
     ).json();
-    const first = claimRun(s.store)!;
-    completeRun(s.store, first.run.id, first.run.leaseToken!, {
+    const original = claimRun(s.store)!;
+    completeRun(s.store, original.run.id, original.run.leaseToken!, {
       status: "succeeded",
-      output: "Choose app",
-      repositorySetup: {
-        ...discovered,
-        verification: [],
-        question: "Should checks cover the web app or the mobile app?",
-      },
+      output: "Cloned",
+      repositorySetup: discovered,
     });
-    assert.equal(
-      s.store.require("repositories", repo.id).setupStatus,
-      "needs_input",
-    );
-    assert.equal(
-      s.store.list("attention").filter((a) => !a.resolvedAt).length,
-      1,
-    );
-    assert.equal(
-      (
-        await s.post(`/api/repositories/${repo.id}/setup`, {
-          guidance: "The web app only",
-        })
-      ).status,
-      201,
-    );
-    const next = claimRun(s.store)!;
-    assert.notEqual(next.run.id, first.run.id);
-    assert.equal(next.context.repository?.id, repo.id);
-    assert.match(next.context.handover, /The web app only/);
-    assert.equal(
-      s.store.list("attention").filter((a) => !a.resolvedAt).length,
-      0,
-    );
-    completeRun(s.store, next.run.id, next.run.leaseToken!, {
+    s.store.put("repositories", {
+      ...s.store.require("repositories", repo.id),
+      setupStatus: "needs_input",
+      setupQuestion: "Which app?",
+    });
+    const response = await s.post(`/api/repositories/${repo.id}/setup`, {});
+    assert.equal(response.status, 201);
+    const retry = claimRun(s.store)!;
+    assert.equal(retry.run.harness, "system");
+    completeRun(s.store, retry.run.id, retry.run.leaseToken!, {
       status: "succeeded",
-      output: "Discovered",
+      output: "Cloned",
       repositorySetup: discovered,
     });
     assert.equal(s.store.require("repositories", repo.id).setupStatus, "ready");
     assert.equal(
-      (
-        await s.post(`/api/repositories/${repo.id}/setup`, {
-          guidance: "Change it",
-        })
-      ).status,
-      409,
+      s.store.require("repositories", repo.id).setupQuestion,
+      undefined,
     );
   } finally {
     s.store.close();
@@ -276,43 +240,23 @@ test("interrupted and quota-paused setup resumes the same run without blocking u
   }
 });
 
-test("discovery output fails closed instead of silently accepting missing checks", () => {
-  assert.throws(() => parseRepositoryDiscovery("Use npm test"));
-  assert.throws(() =>
-    parseRepositoryDiscovery('{"verification":[],"summary":"No tests found"}'),
-  );
-  assert.throws(() =>
-    parseRepositoryDiscovery('{"verification":[""],"summary":"Empty command"}'),
-  );
-  const parsed = parseRepositoryDiscovery(
-    '```json\n{"verification":[],"summary":"Two independent apps","question":"Which app?","path":"/untrusted"}\n```',
-  );
-  assert.equal(parsed.question, "Which app?");
-  assert.equal("path" in parsed, false);
-});
-
-test("setup executor replaces interrupted clones, isolates discovery, and replays a saved result without another invocation", async () => {
+test("setup executor replaces interrupted clones and replays a saved result without a model invocation", async () => {
   const root = mkdtempSync(join(tmpdir(), "workspace-setup-executor-"));
   const repositoryRoot = join(root, "repositories");
   const repo = join(repositoryRoot, "repo-id");
-  const credentials = join(root, "codex-auth.json");
   mkdirSync(join(repo, ".git"), { recursive: true });
   writeFileSync(
     join(repo, "partial-clone"),
     "Interrupted clone must not be reused",
-  );
-  writeFileSync(
-    credentials,
-    JSON.stringify({ tokens: { access_token: "synthetic-subscription" } }),
   );
   const run: Job["run"] = {
     ...entity("setup-run"),
     repositoryId: "repo-id",
     projectId: "workspace",
     role: "repository_setup",
-    harness: "codex",
-    model: "selected-model",
-    effort: "high",
+    harness: "system",
+    model: "system",
+    effort: "",
     status: "running",
     attempt: 1,
     checkpoint: "",
@@ -330,6 +274,7 @@ test("setup executor replaces interrupted clones, isolates discovery, and replay
         links: [],
       },
       work: undefined,
+      sources: [],
       conversation: undefined,
       documents: [],
       messages: [],
@@ -361,29 +306,7 @@ test("setup executor replaces interrupted clones, isolates discovery, and replay
       assert.ok(args.includes("DELIVERY_TOKEN=private-clone-token"));
       mkdirSync(join(repo, ".git"));
     }
-    if (args[0] === "create") {
-      assert.ok(args.includes(`type=bind,src=${repo},dst=/repo,readonly`));
-      assert.ok(!args.join(" ").includes("private-clone-token"));
-      assert.ok(!args.join(" ").includes("DELIVERY_TOKEN"));
-      assert.ok(args.includes("selected-model"));
-    }
-    if (args[0] === "logs")
-      return {
-        code: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          type: "item.completed",
-          item: {
-            type: "agent_message",
-            text: JSON.stringify({
-              verification: ["npm test"],
-              summary: "package.json defines the test script.",
-              path: "/agent-cannot-pick-storage",
-              defaultBranch: "agent-cannot-pick-branch",
-            }),
-          },
-        }),
-      };
+    assert.notEqual(args[0], "create");
     return {
       code: 0,
       stderr: "",
@@ -394,7 +317,6 @@ test("setup executor replaces interrupted clones, isolates discovery, and replay
     root: join(root, "executions"),
     repositoryRoot,
     image: "fixture-image",
-    codexAuthFile: credentials,
     deliveryToken: "private-clone-token",
   };
   try {
