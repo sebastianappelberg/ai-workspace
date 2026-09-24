@@ -124,51 +124,12 @@ export interface Run extends Entity {
 }
 export interface Attention extends Entity {
   projectId: string;
-  kind: "incident" | "approval" | "acceptance" | "run";
+  kind: "approval" | "acceptance" | "run";
   subjectId: string;
   title: string;
   detail: string;
   readAt?: string;
   resolvedAt?: string;
-}
-export type Health =
-  | "unknown"
-  | "healthy"
-  | "failing"
-  | "missing"
-  | "stale"
-  | "running";
-export interface Monitor extends Entity {
-  projectId: string;
-  name: string;
-  kind: "http" | "heartbeat" | "job";
-  url?: string;
-  schedule?: string;
-  timezone: string;
-  graceSeconds: number;
-  maxRuntimeSeconds: number;
-  intervalSeconds: number;
-  tokenHash?: string;
-  status: Health;
-  consecutiveFailures: number;
-  lastObservedAt?: string;
-  lastSuccessAt?: string;
-  lastStartedAt?: string;
-  lastRunId?: string;
-  nextExpectedAt?: string;
-  enabled: boolean;
-}
-export interface Observation extends Entity {
-  monitorId: string;
-  event: "success" | "failure" | "heartbeat" | "start" | "complete";
-  runId?: string;
-  output: string;
-  statusCode?: number;
-}
-export interface Gap extends Entity {
-  start: string;
-  end?: string;
-  reason: string;
 }
 export interface Artifact extends Entity {
   projectId: string;
@@ -196,9 +157,6 @@ export interface Tables {
   repositories: Repository;
   runs: Run;
   attention: Attention;
-  monitors: Monitor;
-  observations: Observation;
-  gaps: Gap;
   artifacts: Artifact;
   settings: Settings;
   meta: Entity & { value: string };

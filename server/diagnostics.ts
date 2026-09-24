@@ -42,10 +42,6 @@ export function projectDiagnostics(
     updatedAt: run.updatedAt,
     output: redactDiagnostics(run.output).slice(-12_000),
   });
-  const monitors = store
-    .list("monitors")
-    .filter((m) => m.projectId === projectId);
-  const monitorIds = new Set(monitors.map((m) => m.id));
   return {
     generatedAt: now(),
     project: { id: project.id, name: project.name },
@@ -80,26 +76,6 @@ export function projectDiagnostics(
         subjectId: a.subjectId,
         title: redactDiagnostics(a.title),
         detail: redactDiagnostics(a.detail).slice(-2000),
-      })),
-    monitors: monitors
-      .slice(-20)
-      .map((m) => ({
-        id: m.id,
-        name: m.name,
-        kind: m.kind,
-        status: m.status,
-        lastObservedAt: m.lastObservedAt,
-      })),
-    observations: store
-      .list("observations")
-      .filter((o) => monitorIds.has(o.monitorId))
-      .slice(-10)
-      .map((o) => ({
-        id: o.id,
-        monitorId: o.monitorId,
-        event: o.event,
-        createdAt: o.createdAt,
-        output: redactDiagnostics(o.output).slice(-2000),
       })),
   };
 }

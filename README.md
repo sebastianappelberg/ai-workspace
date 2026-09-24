@@ -1,6 +1,6 @@
 # AI Workspace
 
-A private, single-owner workspace for projects, conversations, documents and work items. TypeScript, Hono, React/Vite, Node.js 24 SQLite, and local artifacts. Monitoring and the development workflow share the same durable state.
+A private, single-owner workspace for projects, conversations, documents and work items. TypeScript, Hono, React/Vite, Node.js 24 SQLite, and local artifacts. The development workflow uses durable local state.
 
 ## Run locally
 
@@ -22,7 +22,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open **http://localhost:5173**. Use this exact origin; mutations reject other origins. This checkout already has a local-only `.env` with development authentication enabled. No account, Docker, API key or model is needed to capture conversations, edit documents, define work, and register monitors. Data persists in `data/workspace.sqlite`; artifacts are in `data/artifacts`.
+Open **http://localhost:5173**. Use this exact origin; mutations reject other origins. This checkout already has a local-only `.env` with development authentication enabled. No account, Docker, API key or model is needed to capture conversations, edit documents, define work. Data persists in `data/workspace.sqlite`; artifacts are in `data/artifacts`.
 
 For the compiled application:
 
@@ -39,7 +39,7 @@ The server binds to loopback. Production requires GitHub OAuth and an allowed ow
 2. Use **Wrap up** to request a distilled draft or write one yourself. Review it, select its sources, and save a new document or revision. Earlier revisions and conversation sources remain available.
 3. Edit the AI Workspace project direction and add resource/visual-reference links. Connect a repository, then edit the seeded **Complete the first workspace improvement** draft with one small outcome.
 4. Configure exact subscription-supported model identifiers in Settings. Planning/implementation use Codex by default; independent reviews use Claude. The worker records requested model and effort, plus actual model identity when the native harness reports it.
-5. Register an HTTP endpoint or a heartbeat/job monitor. Job tokens appear once. Keep the existing scheduler and invoke `scripts/report-job.py` around its command. Attention shows incidents and decisions, with optional browser notifications while the workspace is open.
+5. Use Attention for work failures and decisions, with optional browser notifications while the workspace is open.
 
 ## Enable native execution
 
@@ -77,10 +77,10 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Browser tests launch an isolated temporary workspace and use synthetic reports. They do not modify your local workspace data. See [verification and remaining acceptance checks](docs/verification.md) for evidence and limitations. Node 24 may print an experimental warning for its built-in SQLite module.
+Browser tests launch an isolated temporary workspace and use synthetic worker results. They do not modify your local workspace data. See [verification and remaining acceptance checks](docs/verification.md) for evidence and limitations. Node 24 may print an experimental warning for its built-in SQLite module.
 
 ## Deployment handoff
 
 Use [the Hetzner/Caddy deployment runbook](docs/deployment.md) for provisioning, GitHub authentication, updates, rollback, backups, and snapshot restoration. The snapshot tool verifies an available snapshot before deletion and requires an explicit restoration-rehearsal acknowledgment. It removes only the recorded server and its unassigned primary IPs. Snapshot restoration and subscription/container integration still require rehearsal on the target host.
 
-See [architecture and trust boundaries](docs/architecture.md). This local delivery does not provision a server, configure DNS, register your existing production services, or complete a real GitHub delivery.
+See [architecture and trust boundaries](docs/architecture.md) and the [operations removal checklist](docs/operations-removal.md). This local delivery does not provision a server, configure DNS, or complete a real GitHub delivery.

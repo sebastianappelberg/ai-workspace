@@ -30,7 +30,6 @@ import {
   claimRun,
   completeRun,
 } from "./workflow.ts";
-import { createMonitor, report } from "./monitoring.ts";
 import type { WorkItem } from "../shared/types.ts";
 const text = z.string().trim().min(1).max(200_000);
 const title = text.max(200);
@@ -121,18 +120,6 @@ export function createApp(
   app.get("/api/health", (c) => {
     store.db.prepare("SELECT 1").get();
     return c.json({ ok: true });
-  });
-  app.post("/api/reports/:id", async (c) => {
-    const token = c.req.header("authorization")?.replace(/^Bearer /, "") || "";
-    try {
-      return c.json(
-        report(store, c.req.param("id"), token, await c.req.json()),
-      );
-    } catch (error) {
-      if (/token|auth/i.test(String(error)))
-        return c.json({ error: "Unauthorized" }, 401);
-      throw error;
-    }
   });
   app.use("/api/worker/*", async (c, next) => {
     if (
@@ -318,18 +305,12 @@ export function createApp(
       "repositories",
       "runs",
       "attention",
-      "monitors",
-      "observations",
-      "gaps",
       "artifacts",
       "settings",
     ] as const;
     const data = Object.fromEntries(
       kinds.map((kind) => [kind, store.list(kind)]),
     );
-    data.monitors = store
-      .list("monitors")
-      .map(({ tokenHash: _, ...monitor }) => monitor);
     data.runs = store.list("runs").map(({ leaseToken: _, ...run }) => run);
     return c.json({
       ...data,
@@ -758,32 +739,6 @@ export function createApp(
           repo.id,
           `Previous discovery: ${repo.setupSummary}\nQuestion: ${repo.setupQuestion}\nOwner answer: ${input.guidance}`,
         );
-      }),
-      201,
-    );
-  });
-  app.post("/api/monitors", async (c) =>
-    c.json(createMonitor(store, await c.req.json()), 201),
-  );
-  app.post("/api/monitors/:id/investigate", (c) => {
-    const monitor = store.require("monitors", c.req.param("id"));
-    const evidence = store
-      .list("observations")
-      .filter((o) => o.monitorId === monitor.id)
-      .slice(-10)
-      .map((o) => `${o.createdAt} ${o.event}\n${o.output}`)
-      .join("\n\n");
-    return c.json(
-      store.put("workItems", {
-        ...entity(),
-        projectId: monitor.projectId,
-        title: `Investigate ${monitor.name}`,
-        description: `Investigate the available evidence for ${monitor.name}. Propose a fix and verification steps. Do not change production without explicit approval.\n\nObserved status: ${monitor.status}\nEndpoint / schedule: ${monitor.url || monitor.schedule || "heartbeat"}\nTimezone: ${monitor.timezone}\n\nEvidence at capture:\n${evidence || "No observations yet."}`,
-        status: "draft",
-        documentIds: [],
-        dependsOn: [],
-        plan: "",
-        productionChange: true,
       }),
       201,
     );

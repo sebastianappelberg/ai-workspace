@@ -5,6 +5,10 @@ set -euo pipefail
 source_dir=$(cd "$1" && pwd)
 [[ -f $source_dir/package-lock.json ]] || { echo 'A reviewed package-lock.json is required.' >&2; exit 1; }
 if grep -q '=REPLACE' /etc/ai-workspace/app.env; then echo 'Configure GitHub credentials first.' >&2; exit 1; fi
+if [[ -f /var/lib/ai-workspace/workspace.sqlite ]] && [[ $(sqlite3 /var/lib/ai-workspace/workspace.sqlite "SELECT count(*) FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') OR (kind='meta' AND id='cleanup:operations-removal' AND json_extract(data,'$.value')!='complete');") != 0 ]]; then
+    echo 'Operations cleanup is required before update; no pre-update backup of legacy data will be created.' >&2
+    exit 1
+fi
 release_id=$(date -u +%Y%m%dT%H%M%SZ)
 release="/opt/ai-workspace/releases/$release_id"
 mkdir "$release"
@@ -13,13 +17,24 @@ chown -R workspace:workspace "$release"
 runuser -u workspace -- sh -c 'cd "$1" && npm ci && npm run build && npm test' sh "$release"
 chown -R root:root "$release"
 docker build -f "$release/deploy/agent.Dockerfile" -t "workspace-agent:$release_id" "$release/deploy"
+migrating=false
 if [[ -L /opt/ai-workspace/current ]]; then
-    "$source_dir/deploy/backup.sh" "/var/backups/ai-workspace/pre-update-$release_id.tar.gz"
-    readlink /opt/ai-workspace/current > /opt/ai-workspace/previous-release
+    if [[ -f /opt/ai-workspace/current/server/cleanup-monitoring.ts ]]; then
+        "$source_dir/deploy/backup.sh" "/var/backups/ai-workspace/pre-update-$release_id.tar.gz"
+        readlink /opt/ai-workspace/current > /opt/ai-workspace/previous-release
+    else
+        # A backup with the old active release cannot be a recovery point after cleanup.
+        "$source_dir/deploy/checkpoint.sh"
+        migrating=true
+    fi
 fi
 docker tag "workspace-agent:$release_id" workspace-agent:local
 ln -s "$release" /opt/ai-workspace/current.next
 mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
+if [[ $migrating == true ]]; then
+    # Capture cleaned data with the first compatible release before starting it.
+    "$source_dir/deploy/backup.sh" "/var/backups/ai-workspace/pre-update-$release_id.tar.gz"
+fi
 install -m 0644 "$release/deploy/ai-workspace.service" /etc/systemd/system/
 install -m 0644 "$release/deploy/ai-workspace-worker.service" /etc/systemd/system/
 systemctl daemon-reload
@@ -32,7 +47,7 @@ for attempt in $(seq 1 30); do
 done
 if [[ $healthy != true ]]; then
     systemctl stop ai-workspace
-    echo 'Health check failed. Worker remains stopped. Restore the pre-update backup and previous release using rollback.sh.' >&2
+    echo 'Health check failed. Worker remains stopped. Recover only with a compatible cleaned backup and release; pre-removal rollback is unsupported.' >&2
     exit 1
 fi
 systemctl restart caddy ai-workspace-worker

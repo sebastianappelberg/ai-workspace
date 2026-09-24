@@ -11,13 +11,31 @@ export const entity = (id: string = randomUUID()): Entity => ({
 });
 export class Store {
   db: DatabaseSync;
-  constructor(path = ":memory:") {
+  constructor(path = ":memory:", options: { allowLegacy?: boolean } = {}) {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     this.db.exec(
       "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);",
     );
+    if (!options.allowLegacy) {
+      const legacy = this.db
+        .prepare(
+          "SELECT 1 FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') LIMIT 1",
+        )
+        .get();
+      const pending = this.db
+        .prepare(
+          "SELECT json_extract(data,'$.value') AS status FROM records WHERE kind='meta' AND id='cleanup:operations-removal'",
+        )
+        .get() as { status?: string } | undefined;
+      if (legacy || (pending && pending.status !== "complete")) {
+        this.db.close();
+        throw new Error(
+          "Operations removal cleanup is required before opening this database; see docs/operations-removal.md",
+        );
+      }
+    }
   }
   list<K extends keyof Tables>(kind: K): Tables[K][] {
     return this.db

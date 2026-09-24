@@ -4,7 +4,7 @@ To host on your own computer instead, see [local hosting](local.md). It uses the
 
 The initial topology is one Hetzner CX23 running Ubuntu 24.04, Node.js 24, Caddy, SQLite and Docker. The application and trusted execution worker run as different system users. Application state, artifacts and unfinished execution directories live on the boot disk. There are no required external databases, queues or schedulers.
 
-These scripts are implemented and locally checked; they have **not** provisioned a real server, exercised subscription authentication, or completed a real snapshot restoration. Production acceptance requires the rehearsal below and an actual workspace improvement through the development workflow. Hetzner, Cloudflare, GitHub OAuth, subscription credentials, and the URLs/job details of your existing services must be supplied by the operator.
+These scripts are implemented and locally checked; they have **not** provisioned a real server, exercised subscription authentication, or completed a real snapshot restoration. Production acceptance requires the rehearsal below and an actual workspace improvement through the development workflow. Hetzner, Cloudflare, GitHub OAuth, subscription credentials, and the details of your selected repositories must be supplied by the operator.
 
 ## Boundaries and credentials
 
@@ -51,20 +51,20 @@ Do not configure paid API keys as fallback authentication. Authenticate the nati
 
 ## Updates, rollback, and backups
 
-Upload each reviewed release to a new source directory and run `deploy/update.sh /path/to/checkout`. It builds before stopping the existing deployment, then checkpoints execution and produces a consistent pre-update backup in `/var/backups/ai-workspace`. Services stay stopped if backup fails. If the new application fails its health probe, the worker stays stopped; inspect logs and use the backup to roll back code and database together. Backups include release files and therefore can be large; monitor disk use on the small server.
+Upload each reviewed release to a new source directory and run `deploy/update.sh /path/to/checkout`. It builds before stopping the existing deployment, then checkpoints execution and produces a consistent pre-update backup in `/var/backups/ai-workspace`. On the first operations-removal update, it switches to the compatible release while stopped and backs up that release with the cleaned database before starting the app. Services stay stopped if backup fails. If the new application fails its health probe, the worker stays stopped; inspect logs and recover only from a compatible cleaned backup and release. Backups include release files and therefore can be large; monitor disk use on the small server.
 
 ```sh
 sudo /opt/ai-workspace/current/deploy/backup.sh /var/backups/ai-workspace/manual.tar.gz
 # Copy manual.tar.gz and its .sha256 file off-server before resuming.
 sudo systemctl start ai-workspace caddy ai-workspace-worker
 
-# Restores both the previous code and its matching data, and starts only the app:
+# Restores a compatible cleaned release and its matching data, and starts only the app:
 sudo /opt/ai-workspace/current/deploy/rollback.sh /var/backups/ai-workspace/pre-update-TIMESTAMP.tar.gz
 # Verify the app, then explicitly resume the worker:
 sudo systemctl start caddy ai-workspace-worker
 ```
 
-Backup stops the worker, its `workspace-run-*` containers, the application and Caddy. It archives the stopped SQLite database **with** any WAL files, artifacts, credential configuration, subscription credentials, Caddy state, releases and unfinished execution state. It never copies a live database unsafely. `restore.sh BACKUP --replace-data` verifies the checksum, retains existing directories under `.before-restore-TIMESTAMP`, restores ownership, checks SQLite integrity and rebuilds the matching container image; services remain stopped. Run only on a provisioned compatible server and only with trusted archives. Restoring reverts changes since the backup; retain the newer copy until reconciliation is complete. Do not resume the original deployment and its restored copy concurrently.
+Backup stops the worker, its `workspace-run-*` containers, the application and Caddy. It archives the stopped SQLite database **with** any WAL files, artifacts, credential configuration, subscription credentials, Caddy state, releases and unfinished execution state. It never copies a live database unsafely. `restore.sh BACKUP --replace-data` verifies the checksum, retains existing directories under `.before-restore-TIMESTAMP`, restores ownership, checks SQLite integrity and rebuilds the matching container image; services remain stopped. Run only on a provisioned compatible server and only with trusted archives. Restoring reverts changes since the backup; pre-removal releases and backups are incompatible. retain the newer copy until reconciliation is complete. Do not resume the original deployment and its restored copy concurrently.
 
 Backups and snapshots contain credentials. Store encrypted off-server copies and restrict access. A checksum detects corruption; it is not authentication against a malicious backup. Boot-disk snapshots also retain OS packages and runtime versions; tar restoration requires provisioned Node.js 24 and matching system users. Tar backups omit Docker caches/images because images are rebuilt from the pinned Dockerfile. External package availability is required for that rebuild.
 
@@ -87,7 +87,7 @@ Complete this rehearsal on the restored server while the original is off:
 1. Confirm `ai-workspace`, `ai-workspace-worker`, and `caddy` are disabled/stopped. Check database integrity with `sqlite3 /var/lib/ai-workspace/workspace.sqlite 'PRAGMA integrity_check;'` and verify artifact and execution-directory checksums against your checkpoint records.
 2. Verify the document content, revision counts, conversation source IDs, project membership, work-item approvals and interrupted run identifiers. Confirm subscription credentials, OAuth configuration and Caddy state have survived without displaying secrets. Inventory a sample before taking the snapshot so there is a concrete comparison.
 3. Start only the application. Access it using a controlled DNS override on your operator machine (and start Caddy for HTTPS); keep public DNS pointing at the off original. Log in, open a document revision, view an artifact through its protected preview origin and confirm unauthorized requests fail. OAuth callback and both hostnames must resolve to the rehearsal server on that client.
-4. Confirm the application records the deployment observation gap and reports stale/unknown health instead of inventing successful observations during downtime. Test an HTTP failure and recovery, a missed job, a reported failure, an overlong execution and a timezone/DST schedule. Existing external schedulers continue running; their reports cannot reach an absent workspace and their logs remain the source for that interval.
+4. Verify application health and that diagnostics show only failed or paused runs, repository setup, and work attention. External schedulers continue independently.
 5. With the original worker still off and an approved disposable work item, start the restored worker and verify it reconciles the interrupted attempt before claiming more work. Confirm quota-paused work stays paused until its retry time or explicit resume, no duplicate PR/delivery occurs, and only the selected project's context appears inside the container. Stop the worker after the test.
 6. Record the tested snapshot ID, time, checks, and results outside the server. If any step fails, do not delete the original. Power it on and re-enable services after investigating. Rehearse again after material persistence or authentication changes.
 
@@ -103,26 +103,14 @@ To resume later, run `restore` again, repeat integrity/reconciliation checks, po
 
 ```sh
 sudo systemctl enable --now ai-workspace caddy
-# Verify login, preview protection and observation gap before allowing execution.
+# Verify login, preview protection and cleaned storage before allowing execution.
 sudo systemctl enable --now ai-workspace-worker
 ```
 
-The workspace and its monitoring are unavailable while the server is absent. The application preserves that observation gap on return. There is no pause control in the application. For continuous operation, leave the server running and keep backups current.
+The workspace is unavailable while the server is absent. There is no pause control in the application. For continuous operation, leave the server running and keep backups current.
 
-## Existing applications and scheduled jobs
+## Existing scheduled jobs
 
-Register the workspace health endpoint, one existing application's HTTPS endpoint, and one existing scheduled job in their projects. Use the real job's schedule, timezone, grace period and maximum runtime. HTTP checks run every five minutes; two successive failures open one ongoing incident. A heartbeat process can POST `{"event":"heartbeat"}` to `/api/reports/MONITOR_ID` with that monitor's bearer token.
+Before installing a release without the reporting wrapper, restore each underlying scheduler command with its arguments, working directory, environment, logging, exit status and any required timeout. Follow the [operations removal checklist](operations-removal.md); do not remove the wrapper while a known job still invokes it.
 
-Keep existing cron/systemd/other schedulers. Change only their command to invoke the reporting wrapper:
-
-```sh
-# Supply these through the scheduler's protected environment configuration.
-WORKSPACE_URL=https://workspace.example.com
-WORKSPACE_REPORT_TOKEN=MONITOR_SPECIFIC_SECRET
-export WORKSPACE_URL WORKSPACE_REPORT_TOKEN
-python3 /path/to/report-job.py --monitor MONITOR_ID --timeout 3600 -- /path/to/existing-job --existing-argument
-```
-
-The wrapper uses Python's standard library, reports start and final outcome under one UUID, streams output to existing scheduler logs, and sends only the final 16,000 bytes. It preserves the command's exit status, removes the report token from the child environment and optionally enforces a runtime limit on the process group. Reporting failures are logged but do not prevent the externally scheduled work from running. Outputs may contain secrets produced by the command; redact them in the job before capture. A monitor-specific report token is distinct from the worker token. A job killed by the scheduler cannot report completion; the expected schedule and maximum-runtime rules surface that condition.
-
-Local operations checks: `python3 scripts/test-operations.py`, `python3 -m py_compile scripts/*.py`, and `bash -n deploy/*.sh` (run syntax checking once per file). The local tests mock cloud/HTTP calls and exercise real child-process output capture; they do not establish that remote credentials, systemd, Docker, Caddy or a snapshot restore work in production.
+Local operations checks: `python3 scripts/test-operations.py`, `python3 -m py_compile scripts/*.py`, and `bash -n deploy/*.sh` (run syntax checking once per file). The local tests mock cloud calls; they do not establish that remote credentials, systemd, Docker, Caddy or a snapshot restore work in production.

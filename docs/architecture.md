@@ -2,7 +2,7 @@
 
 The browser polls an authenticated Hono API. SQLite stores typed JSON records with synchronous transactions, WAL and full synchronization. Documents have immutable revision records independent of repository Git history. Sources point to durable conversation messages, and revisions can link to commits. Binary/text artifacts live under the application data directory and are downloaded only after authentication.
 
-Everyday and AI Workspace are seeded idempotently. Projects hold direction, resource links, repositories and monitoring registrations. Work items select their repository, document IDs, dependencies, approved scope and optional next milestone. Context assembly rejects cross-project document and repository selection. Agents can propose work from incident evidence; implementation remains subject to plan and production approval.
+Everyday and AI Workspace are seeded idempotently. Projects hold direction, resource links and repositories. Work items select their repository, document IDs, dependencies, approved scope and optional next milestone. Context assembly rejects cross-project document and repository selection. Implementation remains subject to plan and production approval.
 
 ## Run lifecycle
 
@@ -24,14 +24,8 @@ The application owner signs in with GitHub OAuth state, PKCE and a login allowli
 
 Artifact previews exchange an expiring single-use ticket for a cookie scoped to one artifact on a separate hostname. The main host denies preview routes; the preview host denies workspace routes. HTML previews are static, sandboxed, and cannot execute scripts or make network requests. Downloads are attachment responses. An interactive service-preview proxy is not included in this iteration; change artifacts and static HTML previews are supported.
 
-## Monitoring and downtime
-
-HTTP checks run every five minutes and require two failures before opening an incident. Connection-time DNS validation blocks cloud metadata destinations and redirects are not followed. Process tokens are monitor-specific hashes. Job reports have idempotent run/event IDs; late and duplicate evidence stays reviewable without clearing newer incidents. Cron parsing uses an IANA timezone, grace period and maximum runtime. There is one ongoing incident until recovery, with unknown/missing/stale/failing states kept distinct.
-
-The app records its last monitoring tick and explicit shutdown gaps. Startup closes deliberate gaps and records unexpected downtime. There are no invented successful observations during absence. Existing schedulers remain external; the reporting wrapper preserves their command exit status and continues if reporting is unavailable.
-
 ## Operational limits
 
-This is a single-owner, single-server implementation. Capacity defaults to one slot; at most four are configurable and each container has a fixed resource ceiling. The state API currently returns complete history, so archive/pruning and paginated history should be introduced before prolonged high-volume use. The boot disk is the persistence boundary. Stopped-state backups include SQLite journals, artifacts, credentials, repository sources, execution state and matching release code. Snapshot and tar restoration must not run alongside the original active worker.
+This is a single-owner, single-server implementation. Capacity defaults to one slot; at most four are configurable and each container has a fixed resource ceiling. The state API currently returns complete history, so archive/pruning and paginated history should be introduced before prolonged high-volume use. The boot disk is the persistence boundary. Legacy operations data requires the [removal checklist](operations-removal.md) before installing this release. Stopped-state backups include SQLite journals, artifacts, credentials, repository sources, execution state and matching release code. Snapshot and tar restoration must not run alongside the original active worker.
 
 Native interfaces were checked against the installed CLI help and [Codex non-interactive documentation](https://developers.openai.com/codex/noninteractive), [Claude programmatic execution documentation](https://code.claude.com/docs/en/headless), [GitHub OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps), [Node SQLite](https://nodejs.org/api/sqlite.html), and [Hono on Node](https://hono.dev/docs/getting-started/nodejs). CLI versions are pinned in the agent Dockerfile; changes require adapter verification.

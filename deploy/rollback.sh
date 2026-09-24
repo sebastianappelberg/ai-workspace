@@ -7,4 +7,4 @@ install -m 0644 /opt/ai-workspace/current/deploy/ai-workspace.service /etc/syste
 install -m 0644 /opt/ai-workspace/current/deploy/ai-workspace-worker.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl start ai-workspace
-echo 'Previous release and matching database restored. Verify locally, then start caddy and ai-workspace-worker.'
+echo 'Compatible cleaned release and database restored. Verify locally, then start caddy and ai-workspace-worker.'

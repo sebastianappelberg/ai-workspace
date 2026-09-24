@@ -1,6 +1,6 @@
 # Run the full workspace on your computer
 
-Local hosting keeps the browser app, Hono server, SQLite database, monitoring and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; accepted work still goes to GitHub through a branch and pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
+Local hosting keeps the browser app, Hono server, SQLite database and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; accepted work still goes to GitHub through a branch and pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
 
 ## Open the application
 
@@ -11,7 +11,7 @@ npm ci
 npm run local
 ```
 
-Open **http://localhost:3080**. The launcher creates `.env.local` with a random worker secret, builds the UI if necessary, and starts the application on loopback. You can immediately use projects, capture, document revisions, work drafts and monitoring. It does not start agent work in this mode.
+Open **http://localhost:3080**. The launcher creates `.env.local` with a random worker secret, builds the UI if necessary, and starts the application on loopback. You can immediately use projects, capture, document revisions, work drafts. It does not start agent work in this mode.
 
 The local profile is independent of `.env` and the Hetzner deployment. It stores new data in `.local/data`, so it does not overwrite the earlier development workspace in `data/`. To use that existing workspace instead, stop its development server and set `DATA_DIR=./data` in `.env.local`. Never run two application instances against the same data directory. Change `PORT` in `.env.local` if 3080 is occupied; application and preview addresses change together.
 
@@ -74,13 +74,11 @@ For narrower repository-scoped access, `DELIVERY_TOKEN` in `.env.local` remains 
 
 Use the normal plan/review/approve/implement/verify/review/accept flow. Acceptance authorizes PR delivery, not merging or bypassing branch protections. Nothing is deployed to production automatically.
 
-## Previews, monitoring and persistence
+## Previews and persistence
 
 Protected static previews use **http://preview.localhost:3080**, a separate browser origin served by the same loopback listener. Open previews through the workspace's short-lived links. No reverse proxy or public DNS is needed in browsers that resolve `.localhost` to loopback. The browser checks verify that host and cookie separation works in Chromium.
 
-The application monitors itself. Add other local services using their `http://127.0.0.1:PORT/health` addresses, or public services by HTTPS URL. Local scheduled jobs can report to `http://127.0.0.1:3080`; the existing Python reporting wrapper works unchanged. Remote jobs cannot reach this loopback-only workspace unless you separately arrange connectivity.
-
-Monitoring and agents run only while these processes and the computer are running. Sleep, shutdown and restart preserve work on disk. Missed monitoring ticks create an observation gap on return; missing/stale reports are not reported as successful checks. Native session and container state are reconciled when a paused run resumes.
+Sleep, shutdown and restart preserve work on disk. Native session and container state are reconciled when a paused run resumes. Existing installations should complete the [operations removal checklist](operations-removal.md) before running this release.
 
 | Path                  | Contents                                                  |
 | --------------------- | --------------------------------------------------------- |
@@ -96,4 +94,4 @@ After changing or updating application source, stop the launcher and run `npm ci
 
 ## Verification boundary
 
-Local configuration, secret isolation, prerequisite checks, login arguments, persistence and sleep-gap behavior have automated tests. The local server and preview workflow are exercised in a browser. A Docker engine and valid subscription accounts are still needed to verify real native execution on your machine; creating the local profile does not authenticate those accounts or claim they work.
+Local configuration, secret isolation, prerequisite checks, login arguments, persistence and resumed execution behavior have automated tests. The local server and preview workflow are exercised in a browser. A Docker engine and valid subscription accounts are still needed to verify real native execution on your machine; creating the local profile does not authenticate those accounts or claim they work.

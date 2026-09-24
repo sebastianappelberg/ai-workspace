@@ -3,7 +3,7 @@
 When debugging a running workspace, inspect its own diagnostics before asking the user to copy errors.
 
 - Local hosting normally uses `http://localhost:3080`. Read `/api/state` to identify the affected project and run; limit tool output to the relevant IDs/statuses rather than dumping the whole workspace.
-- Read `GET /api/projects/:id/diagnostics` for recent failed/paused runs, model/run metadata, repository setup state, attention items and monitoring evidence. This owner-authenticated endpoint excludes credentials and worker leases and redacts common secret formats from logs.
+- Read `GET /api/projects/:id/diagnostics` for recent failed/paused runs, model/run metadata, repository setup state, attention items. This owner-authenticated endpoint excludes credentials and worker leases and redacts common secret formats from logs.
 - In the UI, **Ask agent** beside a failed repository or work run creates a project conversation with a captured diagnostic snapshot. Conversation agents also receive refreshed project diagnostics in their selected context.
 - For repository questions in a project conversation, inspect `/context/context.json` and the selected read-only checkout at `/repo`. A project with one ready repository selects it automatically; with several repositories, select one when creating the conversation. Do not infer GitHub permissions from an anonymous 404 when the checkout is available locally.
 - Distinguish a workspace/container failure from GitHub or model authorization. Preserve the causal error; for example, an askpass execution error is not evidence that the user's GitHub account lacks permission.
