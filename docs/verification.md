@@ -6,6 +6,8 @@ Local checks cover application behavior without accessing subscription accounts,
 
 On this repository checkout, `npm ci --include=dev --no-audit --no-fund`, `npm run check`, `npm test` (47 passed), `npm run test:operations` (4 passed), `npm run build`, `python3 -m py_compile scripts/*.py`, per-file `bash -n deploy/*.sh`, and `git diff --check` passed. The Chromium browser suite passed 6 workflows using its disposable workspace. Desktop and mobile Attention screenshots from the synthetic browser fixture are preserved in [desktop](screenshots/operations-removal-attention-desktop.png) and [mobile](screenshots/operations-removal-attention-mobile.png). Chromium and shared libraries/fonts were provisioned in the test environment's user cache; no deployed host was tested.
 
+A later verification run initially stopped before opening the UI because Chromium could not find Linux shared libraries. On the same checkout, setting `LD_LIBRARY_PATH` to the cached library directories and `FONTCONFIG_FILE` to the cached font configuration resolved the loader error. The rerun passed all 6 browser workflows in 1.2 minutes; its desktop and mobile Attention screenshots were inspected. This rerun used the disposable browser workspace, not installation data.
+
 Removal fixtures verify retired route rejection without side effects, bounded record/file cleanup, transaction rollback and replay after interruption, preserved grouping and source links, SQLite integrity, and clean-backup verification plus isolated restore. These fixtures use temporary data and synthetic evidence. They do not prove that any live installation, external scheduler, owner-created copy, off-host backup or snapshot has been cleaned.
 
 ## Earlier verification
