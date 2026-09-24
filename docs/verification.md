@@ -2,6 +2,10 @@
 
 Local checks cover application behavior without accessing subscription accounts, GitHub repositories, or cloud infrastructure. Test fixtures use synthetic credentials and worker results.
 
+## Final review correction (2026-09-24)
+
+Restored the indentation of `Attention.kind` in `shared/types.ts` after review. On this checkout, `npm ci --include=dev --no-audit --no-fund`, `npm run check`, `npm test` (72 passed), `npm run test:operations` (4 passed), `npm run build`, `npx prettier --check server shared web tests`, `python3 -m py_compile scripts/*.py`, per-file `bash -n deploy/*.sh`, `git diff --check`, and `npm run test:browser` (8 passed) completed. The browser suite used its disposable workspace and the mounted Chromium cache. No live installation data, external scheduler, backup, or deployment host was changed or verified by this run.
+
 ## Merged checkout verification (2026-09-24)
 
 After resolving the pre-existing merge with the failure-source and harness changes, `npm ci --include=dev --no-audit --no-fund`, `npm run check`, `npm test` (72 passed), `npm run test:operations` (4 passed), `npm run build`, `python3 -m py_compile scripts/*.py`, `bash -n` for each `deploy/*.sh`, `git diff --check`, and `npm run test:browser` (8 passed) completed on this checkout. `npx playwright install chromium` completed before the browser run. The browser suite used its disposable workspace. Desktop and mobile Attention screenshots from that run are preserved in [desktop](screenshots/operations-removal-attention-desktop.png) and [mobile](screenshots/operations-removal-attention-mobile.png). These checks did not clean or verify the live installation, external schedulers, backups, or deployment.

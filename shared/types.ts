@@ -182,7 +182,7 @@ export interface RunProgress {
 }
 export interface Attention extends Entity {
   projectId: string;
-kind: "approval" | "acceptance" | "run" | "reply";
+  kind: "approval" | "acceptance" | "run" | "reply";
   subjectId: string;
   title: string;
   detail: string;
