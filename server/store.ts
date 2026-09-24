@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Entity, Tables } from "../shared/types.ts";
+import { legacyOperationsWhere } from "./legacy-operations.ts";
 export const now = () => new Date().toISOString();
 export const entity = (id: string = randomUUID()): Entity => ({
   id,
@@ -20,9 +21,7 @@ export class Store {
     );
     if (!options.allowLegacy) {
       const legacy = this.db
-        .prepare(
-          "SELECT 1 FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') LIMIT 1",
-        )
+        .prepare(`SELECT 1 FROM records WHERE ${legacyOperationsWhere} LIMIT 1`)
         .get();
       const pending = this.db
         .prepare(

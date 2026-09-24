@@ -3,6 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  legacyOperationsWhere,
+  pendingCleanupWhere,
+} from "./legacy-operations.ts";
 
 function run(program: string, args: string[]) {
   const result = spawnSync(program, args, {
@@ -65,7 +69,7 @@ export function verifyCleanBackup(archive: string) {
         throw new Error("Backup database integrity check failed");
       const count = db
         .prepare(
-          "SELECT count(*) AS total FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') OR (kind='meta' AND id='cleanup:operations-removal' AND json_extract(data,'$.value')!='complete')",
+          `SELECT count(*) AS total FROM records WHERE ${legacyOperationsWhere} OR (${pendingCleanupWhere})`,
         )
         .get() as { total: number };
       if (count.total)

@@ -32,6 +32,41 @@ function legacy(store: Store, kind: string, id: string, data: object) {
     .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
     .run(kind, id, JSON.stringify({ ...entity(id), ...data }));
 }
+test("deployment gates accept ordinary text after completed cleanup but reject structural legacy records", () => {
+  const store = new Store();
+  try {
+    legacy(store, "workItems", "owner-notes", {
+      description: "Evidence at capture: notes\nObserved status: reviewed",
+    });
+    const queries = ["update.sh", "restore.sh"].map((name) => {
+      const script = readFileSync(
+        new URL(`../deploy/${name}`, import.meta.url),
+        "utf8",
+      );
+      const sql = script.match(
+        /SELECT count\(\*\) FROM records WHERE .*?;/,
+      )?.[0];
+      assert.ok(sql, `${name} must check the database`);
+      return sql;
+    });
+    const counts = () =>
+      queries.map((sql) =>
+        Number(
+          (store.db.prepare(sql).get() as { "count(*)": number })["count(*)"],
+        ),
+      );
+    assert.deepEqual(counts(), [1, 1]);
+    store.put("meta", {
+      ...entity("cleanup:operations-removal"),
+      value: "complete",
+    });
+    assert.deepEqual(counts(), [0, 0]);
+    legacy(store, "monitors", "old-monitor", { name: "Old job" });
+    assert.deepEqual(counts(), [1, 1]);
+  } finally {
+    store.close();
+  }
+});
 test("retired monitoring routes reject owner and old report tokens without side effects", async () => {
   const store = new Store();
   const app = createApp(store, config);
@@ -119,6 +154,22 @@ test("clean backup verifies before an isolated restore; legacy backup is rejecte
   const dbPath = join(data, "workspace.sqlite");
   const store = new Store(dbPath);
   createApp(store, { ...config, dataDir: data });
+  store.put("workItems", {
+    ...entity("owner-notes"),
+    projectId: "workspace",
+    title: "Owner notes",
+    description:
+      "Evidence at capture: a phrase\nObserved status: another phrase",
+    status: "draft",
+    documentIds: [],
+    dependsOn: [],
+    plan: "",
+    productionChange: false,
+  });
+  store.put("meta", {
+    ...entity("cleanup:operations-removal"),
+    value: "complete",
+  });
   store.close();
   const archive = join(root, "clean.tar.gz");
   const pack = (path: string) => {
@@ -144,6 +195,7 @@ test("clean backup verifies before an isolated restore; legacy backup is rejecte
       join(restored, "var/lib/ai-workspace/workspace.sqlite"),
     );
     assert.equal(recovered.list("projects").length, 2);
+    assert.ok(recovered.get("workItems", "owner-notes"));
     recovered.close();
     const legacyStore = new Store(dbPath);
     legacy(legacyStore, "monitors", "old-monitor", {
@@ -203,9 +255,9 @@ test("cleanup removes progressed investigations and their descendants, retains g
   const affected = store.put("workItems", {
     ...entity("investigation"),
     projectId: "workspace",
-    title: "Investigate Old job",
+    title: "Edited investigation",
     description:
-      "Observed status: failing\nEndpoint / schedule: *\nEvidence at capture:\nsensitive evidence",
+      "Observed status: failing\nEvidence at capture:\nsensitive evidence",
     status: "accepted",
     documentIds: [],
     dependsOn: [],
@@ -338,11 +390,29 @@ test("cleanup removes progressed investigations and their descendants, retains g
     repositories,
   );
   assert.ok(manifest.records.workItems.includes("descendant"));
+  assert.ok(manifest.records.workItems.includes("investigation"));
+  assert.throws(() => new Store(database), /cleanup is required/);
   assert.ok(manifest.records.revisions.includes("affected-revision"));
   assert.ok(manifest.records.messages.includes("copied-message"));
   assert.ok(manifest.records.artifacts.includes("copied-artifact"));
   assert.ok(manifest.cleanSeedRevisions.includes(vision.id));
   assert.ok(manifest.files.includes(nativeSession));
+  const outside = join(root, "outside");
+  writeFileSync(outside, "retained");
+  assert.throws(
+    () =>
+      applyMonitoringCleanup(
+        store,
+        { ...manifest, files: [`${executions}/../outside`] },
+        data,
+        executions,
+      ),
+    /noncanonical path/,
+  );
+  assert.equal(readFileSync(outside, "utf8"), "retained");
+  assert.ok(
+    store.db.prepare("SELECT 1 FROM records WHERE kind='monitors'").get(),
+  );
   assert.throws(
     () =>
       applyMonitoringCleanup(
@@ -411,6 +481,31 @@ test("cleanup removes progressed investigations and their descendants, retains g
     assert.equal(
       readFileSync(join(home, "auth.json"), "utf8"),
       "retained credential",
+    );
+    store.put("workItems", {
+      ...entity("new-owner-notes"),
+      projectId: "workspace",
+      title: "Owner notes",
+      description: "Evidence at capture: notes\nObserved status: reviewed",
+      status: "draft",
+      documentIds: [],
+      dependsOn: [],
+      plan: "",
+      productionChange: false,
+    });
+    const reopened = new Store(database);
+    assert.ok(reopened.get("workItems", "new-owner-notes"));
+    reopened.close();
+    const nextInventory = inventoryMonitoring(
+      store,
+      database,
+      data,
+      executions,
+      repositories,
+    );
+    assert.equal(
+      nextInventory.records.workItems?.includes("new-owner-notes") || false,
+      false,
     );
   } finally {
     store.close();

@@ -9,6 +9,10 @@ import {
 import { resolve, relative, sep, basename } from "node:path";
 import { createHash } from "node:crypto";
 import type { Store } from "./store.ts";
+import {
+  capturedInvestigationWhere,
+  structuralOperationsWhere,
+} from "./legacy-operations.ts";
 
 type Row = { id: string; [key: string]: unknown };
 export type CleanupManifest = {
@@ -145,12 +149,14 @@ export function inventoryMonitoring(
     );
   };
   const works = rows(store, "workItems");
+  const cleanupComplete =
+    store.get("meta", "cleanup:operations-removal")?.value === "complete";
   for (const item of works) {
     const description = String(item.description || "");
     const captured =
       description.includes("Evidence at capture:") &&
       description.includes("Observed status:") &&
-      description.includes("Endpoint / schedule:");
+      !cleanupComplete;
     if (
       captured ||
       monitors.some(
@@ -409,18 +415,29 @@ export function applyMonitoringCleanup(
 ) {
   if (manifest.version !== 1) throw new Error("Unsupported cleanup manifest");
   const roots = [resolve(dataDir, "artifacts"), resolve(executionDir)];
-  for (const path of manifest.files) {
+  const wasComplete =
+    store.get("meta", "cleanup:operations-removal")?.value === "complete";
+  const files = manifest.files.map((path) => {
+    const normalized = resolve(path);
+    if (path !== normalized || path.split(sep).includes(".."))
+      throw new Error("Manifest contains a noncanonical path");
     const root = roots.find(
-      (candidate) => path !== candidate && path.startsWith(candidate + sep),
+      (candidate) =>
+        normalized !== candidate && normalized.startsWith(candidate + sep),
     );
     if (!root) throw new Error("Manifest contains an out-of-scope path");
+    if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new Error(`Refusing symbolic link root ${root}`);
     let parent = root;
-    for (const component of relative(root, path).split(sep).slice(0, -1)) {
+    for (const component of relative(root, normalized)
+      .split(sep)
+      .slice(0, -1)) {
       parent = resolve(parent, component);
       if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink())
         throw new Error(`Refusing symbolic link ancestor ${parent}`);
     }
-  }
+    return normalized;
+  });
   store.transaction(() => {
     store.db.exec("PRAGMA secure_delete=ON");
     for (const [kind, ids] of Object.entries(manifest.records)) {
@@ -507,7 +524,7 @@ export function applyMonitoringCleanup(
   store.db.exec(
     "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE)",
   );
-  for (const path of manifest.files) {
+  for (const path of files) {
     const entry = lstatSync(path, { throwIfNoEntry: false });
     if (entry) {
       if (entry.isSymbolicLink())
@@ -571,7 +588,7 @@ export function applyMonitoringCleanup(
     linked.push("attention");
   const legacy = store.db
     .prepare(
-      "SELECT 1 FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') LIMIT 1",
+      `SELECT 1 FROM records WHERE ${structuralOperationsWhere}${wasComplete ? "" : ` OR (${capturedInvestigationWhere})`} LIMIT 1`,
     )
     .get();
   if (linked.length || legacy)

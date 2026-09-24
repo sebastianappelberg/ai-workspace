@@ -5,7 +5,7 @@ set -euo pipefail
 source_dir=$(cd "$1" && pwd)
 [[ -f $source_dir/package-lock.json ]] || { echo 'A reviewed package-lock.json is required.' >&2; exit 1; }
 if grep -q '=REPLACE' /etc/ai-workspace/app.env; then echo 'Configure GitHub credentials first.' >&2; exit 1; fi
-if [[ -f /var/lib/ai-workspace/workspace.sqlite ]] && [[ $(sqlite3 /var/lib/ai-workspace/workspace.sqlite "SELECT count(*) FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='workItems' AND json_extract(data,'$.description') LIKE '%Evidence at capture:%' AND json_extract(data,'$.description') LIKE '%Observed status:%') OR (kind='meta' AND id LIKE 'monitoring:%') OR (kind='meta' AND id='cleanup:operations-removal' AND json_extract(data,'$.value')!='complete');") != 0 ]]; then
+if [[ -f /var/lib/ai-workspace/workspace.sqlite ]] && [[ $(sqlite3 /var/lib/ai-workspace/workspace.sqlite "SELECT count(*) FROM records WHERE kind IN ('monitors','observations','gaps') OR (kind='attention' AND json_extract(data,'$.kind')='incident') OR (kind='meta' AND id LIKE 'monitoring:%') OR (kind='workItems' AND instr(json_extract(data,'$.description'),'Evidence at capture:')>0 AND instr(json_extract(data,'$.description'),'Observed status:')>0 AND NOT EXISTS (SELECT 1 FROM records WHERE kind='meta' AND id='cleanup:operations-removal' AND json_extract(data,'$.value')='complete')) OR (kind='meta' AND id='cleanup:operations-removal' AND json_extract(data,'$.value')!='complete');") != 0 ]]; then
     echo 'Operations cleanup is required before update; no pre-update backup of legacy data will be created.' >&2
     exit 1
 fi
