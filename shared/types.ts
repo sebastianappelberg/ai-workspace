@@ -163,6 +163,8 @@ export interface Run extends Entity {
   progress?: RunProgress;
   /** Why the run stopped, when the workspace knows it. */
   stopReason?: StopReason;
+  /** The run that continued this one on another harness or model. */
+  supersededBy?: string;
 }
 export type StopReason =
   | "quota"

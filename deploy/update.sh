@@ -14,7 +14,7 @@ runuser -u workspace -- sh -c 'cd "$1" && npm ci && npm run build && npm test' s
 chown -R root:root "$release"
 codex_version=$(npm view @openai/codex version)
 claude_version=$(npm view @anthropic-ai/claude-code version)
-docker build --pull -f "$release/deploy/agent.Dockerfile" --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" -t "workspace-agent:$release_id" "$release/deploy"
+docker build --pull -f "$release/deploy/agent.Dockerfile" --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" --build-arg "AGENT_REVISION=$(sha256sum "$release/deploy/agent.Dockerfile" | cut -c1-12)" -t "workspace-agent:$release_id" "$release/deploy"
 if [[ -L /opt/ai-workspace/current ]]; then
     "$source_dir/deploy/backup.sh" "/var/backups/ai-workspace/pre-update-$release_id.tar.gz"
     readlink /opt/ai-workspace/current > /opt/ai-workspace/previous-release

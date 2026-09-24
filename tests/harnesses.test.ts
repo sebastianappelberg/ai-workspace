@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  agentRevision,
   updateAgentImage,
   parseCodexModels,
   parseClaudeEfforts,
@@ -46,12 +47,14 @@ function docker(
 const config = {
   image: "agent:test",
   dockerfile: "/src/deploy/agent.Dockerfile",
+  revision: "rev-1",
 };
 
 test("current image is kept when it already has the newest harnesses", async () => {
   const { calls, runner } = docker({
     "workspace.codex-version": "1.2.0",
     "workspace.claude-version": "3.4.0",
+    "workspace.agent-revision": "rev-1",
   });
   const result = await updateAgentImage(
     config,
@@ -60,6 +63,26 @@ test("current image is kept when it already has the newest harnesses", async () 
   );
   assert.equal(result.updated, false);
   assert.ok(!calls.some((args) => args[0] === "build"));
+});
+
+test("a changed image definition is rebuilt without new harness releases", async () => {
+  const { calls, runner } = docker({
+    "workspace.codex-version": "1.2.0",
+    "workspace.claude-version": "3.4.0",
+    "workspace.agent-revision": "rev-0",
+  });
+  const result = await updateAgentImage(
+    config,
+    runner,
+    registry({ codex: "1.2.0", claude: "3.4.0" }),
+  );
+  assert.equal(result.updated, true);
+  const build = calls.find((args) => args[0] === "build")!;
+  assert.ok(build.includes("AGENT_REVISION=rev-1"));
+});
+
+test("the revision is a digest of the checked-in Dockerfile", () => {
+  assert.match(agentRevision("deploy/agent.Dockerfile"), /^[0-9a-f]{12}$/);
 });
 
 test("newer harness releases are built, verified, then swapped in", async () => {

@@ -32,11 +32,17 @@ import {
   completeRun,
   createWorkItem,
   startConversation,
+  continueWith,
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import { createMonitor, report } from "./monitoring.ts";
 import type { WorkItem } from "../shared/types.ts";
 const text = z.string().trim().min(1).max(200_000);
+const harnessModel = z.object({
+  harness: z.enum(["codex", "claude"]),
+  model: text.max(200),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
+});
 const title = text.max(200);
 const id = z.string().min(1).max(100);
 const projectInput = z.object({
@@ -811,6 +817,11 @@ export function createApp(
       }),
     );
   });
+  // Continues a stopped run, e.g. after a usage limit, on another harness or model.
+  app.post("/api/runs/:id/continue-with", async (c) => {
+    const input = harnessModel.parse(await c.req.json());
+    return c.json(continueWith(store, c.req.param("id"), input), 201);
+  });
   app.post("/api/repositories", async (c) => {
     const body = await c.req.json();
     if (!("path" in body)) {
@@ -884,31 +895,21 @@ export function createApp(
     ),
   );
   app.patch("/api/settings", async (c) => {
-    const model = z.object({
-      harness: z.enum(["codex", "claude"]),
-      model: text.max(200),
-      effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
-    });
     const input = z
       .object({
         concurrency: z.number().int().min(1).max(4).optional(),
         maxReviewAttempts: z.number().int().min(1).max(5).optional(),
         roles: z
           .object({
-            conversation: model,
-            planning: model,
-            implementation: model,
-            review: model,
+            conversation: harnessModel,
+            planning: harnessModel,
+            implementation: harnessModel,
+            review: harnessModel,
           })
           .optional(),
       })
       .parse(await c.req.json());
     const settings = { ...store.require("settings", "settings"), ...input };
-    if (
-      settings.roles.review.harness === settings.roles.implementation.harness ||
-      settings.roles.review.harness === settings.roles.planning.harness
-    )
-      throw new Error("Reviews must use an independent harness");
     return c.json(store.put("settings", settings));
   });
   app.get("/api/artifacts/:id/download", (c) => {

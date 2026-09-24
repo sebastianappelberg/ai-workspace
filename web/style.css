@@ -821,6 +821,10 @@ footer {
 .run-notice .source-actions {
   margin: 0;
 }
+.continue-with {
+  flex-basis: 100%;
+  margin: 12px 0 0;
+}
 .respond-button {
   margin: 0 25px 14px;
 }

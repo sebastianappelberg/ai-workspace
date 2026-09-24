@@ -9,7 +9,11 @@ import {
   localEnvironments,
   loginArgs,
 } from "../server/local.ts";
-import { latestVersions, verifyAdapters } from "../server/harnesses.ts";
+import {
+  agentRevision,
+  latestVersions,
+  verifyAdapters,
+} from "../server/harnesses.ts";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const action = process.argv[2] || "start";
@@ -185,6 +189,8 @@ try {
       `CODEX_VERSION=${versions.codex}`,
       "--build-arg",
       `CLAUDE_VERSION=${versions.claude}`,
+      "--build-arg",
+      `AGENT_REVISION=${agentRevision("deploy/agent.Dockerfile")}`,
       "-t",
       config.image,
       "deploy",

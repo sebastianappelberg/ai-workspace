@@ -687,6 +687,79 @@ test("stopped work says why and what to do next", async ({ page, request }) => {
   );
 });
 
+test("a usage limit can be sidestepped by continuing on another harness", async ({
+  page,
+  request,
+}) => {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const auth = { Authorization: "Bearer browser-test-worker" };
+  const post = async (
+    path: string,
+    data: unknown,
+    extra: Record<string, string> = headers,
+  ) => {
+    const result = await request.post(path, { headers: extra, data });
+    expect(result.ok(), await result.text()).toBeTruthy();
+    return result.json();
+  };
+  const state = await (await request.get("/api/state")).json();
+  const roles = state.settings[0].roles;
+  for (const value of Object.values(roles) as { model: string }[])
+    value.model = "synthetic-browser-model";
+  roles.planning.harness = "codex";
+  expect(
+    (await request.patch("/api/settings", { headers, data: { roles } })).ok(),
+  ).toBeTruthy();
+  const project = await post("/api/projects", { name: "Limited work" });
+  const repo = await post("/api/repositories", {
+    projectId: project.id,
+    name: "Limited repository",
+    path: "/repositories/limited",
+    remote: "https://github.com/fixture/limited",
+  });
+  const work = await post("/api/work-items", {
+    projectId: project.id,
+    description: "Outlast limits",
+    repositoryId: repo.id,
+    start: "plan",
+  });
+  const claimed = await post("/api/worker/claim", {}, auth);
+  await post(
+    `/api/worker/runs/${claimed.run.id}/complete`,
+    {
+      leaseToken: claimed.run.leaseToken,
+      status: "paused",
+      output: "You have hit your usage limit",
+      stopReason: "quota",
+      retryAt: new Date(Date.now() + 3_600_000).toISOString(),
+    },
+    auth,
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Limited work", exact: true }).click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: /Outlast limits/ }).click();
+  const blocker = page.locator(".blocker");
+  await expect(blocker).toContainText("usage limit reached");
+  await blocker.getByText("Continue with another model").click();
+  await expect(blocker.getByLabel("Harness")).toHaveValue("claude");
+  await blocker.getByLabel("Model").selectOption("opus");
+  await blocker.getByRole("button", { name: "Continue now" }).click();
+  await expect(page.locator(".blocker")).toHaveCount(0);
+  const after = await (await request.get("/api/state")).json();
+  const runs = after.runs.filter(
+    (run: { workItemId?: string }) => run.workItemId === work.id,
+  );
+  expect(runs).toHaveLength(2);
+  expect(runs[0]).toMatchObject({ status: "failed", supersededBy: runs[1].id });
+  expect(runs[1]).toMatchObject({
+    status: "queued",
+    harness: "claude",
+    model: "opus",
+  });
+  expect(runs[1].sessionId).toBeUndefined();
+});
+
 test("settings offer the reported models and reasoning levels of each harness", async ({
   page,
   request,
