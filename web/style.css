@@ -2509,3 +2509,19 @@ dialog > .secondary {
 .check-failed {
   color: #a36543;
 }
+
+.model-choices {
+  padding: 12px 24px 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.model-choices p {
+  margin: 0;
+}
+.model-choices .text-button {
+  padding: 0;
+}
+.fallback-hint {
+  margin: 16px 0 8px;
+  font-size: 12px;
+}

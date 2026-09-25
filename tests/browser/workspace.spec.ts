@@ -821,6 +821,11 @@ test("a usage limit can be sidestepped by continuing on another harness", async 
     model: "opus",
   });
   expect(runs[1].sessionId).toBeUndefined();
+  // Later planning turns keep the model until the owner switches back.
+  const choices = page.locator(".model-choices");
+  await expect(choices).toContainText("planning uses claude · opus");
+  await choices.getByRole("button", { name: "Use Settings" }).click();
+  await expect(choices).toHaveCount(0);
 });
 
 test("settings offer the reported models and reasoning levels of each harness", async ({
@@ -855,9 +860,9 @@ test("settings offer the reported models and reasoning levels of each harness", 
   await page.locator(".nav-item", { hasText: "⚙" }).click();
   await expect(page.getByText("Codex 9.9.9")).toBeVisible();
   const planning = page.getByRole("group", { name: "Planning" });
-  const harness = planning.getByLabel("Harness");
-  const model = planning.getByLabel("Model");
-  const effort = planning.getByLabel("Reasoning effort");
+  const harness = planning.getByLabel("Harness", { exact: true });
+  const model = planning.getByLabel("Model", { exact: true });
+  const effort = planning.getByLabel("Reasoning effort", { exact: true });
   await expect(harness).toHaveValue("codex");
   const saved = await model.inputValue();
   await model.selectOption("gpt-reported");
@@ -874,4 +879,18 @@ test("settings offer the reported models and reasoning levels of each harness", 
   await expect(effort).toHaveValue("max");
   await harness.selectOption("codex");
   await expect(model).toHaveValue(saved);
+  // A fallback is optional; the other harness is offered first.
+  const review = page.getByRole("group", { name: "Review" });
+  const fallback = review.getByLabel("Fallback model");
+  await expect(fallback).toHaveValue("");
+  const fallbacks = async () =>
+    (await (await request.get("/api/state")).json()).settings[0].fallbacks;
+  await fallback.selectOption("gpt-reported");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect
+    .poll(async () => (await fallbacks())?.review)
+    .toMatchObject({ harness: "codex", model: "gpt-reported" });
+  await fallback.selectOption("");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect.poll(async () => (await fallbacks())?.review).toBeUndefined();
 });

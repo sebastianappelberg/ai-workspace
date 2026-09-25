@@ -26,11 +26,15 @@ import type {
   SourceRef,
   Artifact,
   PlanQuestion,
+  ModelChoice,
+  ModelChoices,
+  SettingsRole,
 } from "../shared/types";
 import {
   harnessModels,
   efforts,
   effortNames,
+  settingsRole,
   type Harness,
 } from "../shared/models";
 import {
@@ -581,6 +585,12 @@ export function App() {
     const next = await mutate(`/api/runs/${runId}/continue-with`, choice);
     setToast(`Continuing with ${next.harness} · ${next.model}`);
   };
+  const clearModel =
+    (kind: "work-items" | "conversations", id: string): ClearModelHandler =>
+    async (role) => {
+      await mutate(`/api/${kind}/${id}/model-choices/${role}`, {}, "DELETE");
+      setToast(`${label(role)} uses Settings again`);
+    };
   function switchProject(id: string) {
     setProjectId(id);
     go("overview");
@@ -1074,6 +1084,11 @@ export function App() {
                       </div>
                     </div>
                     <SourceList sources={conversation.sources} />
+                    <ModelChoiceList
+                      choices={conversation.modelChoices}
+                      busy={busy}
+                      onClear={clearModel("conversations", conversation.id)}
+                    />
                     <p className="quiet conversation-diagnostics">
                       The agent can see this project's recent failures and
                       monitoring evidence.{" "}
@@ -1343,6 +1358,7 @@ export function App() {
                     state={state}
                     busy={busy}
                     onContinue={continueRun}
+                    onClearModel={clearModel("work-items", workItem.id)}
                     onAction={async (action, feedback, options) => {
                       await mutate(`/api/work-items/${selected}/actions`, {
                         action,
@@ -1885,6 +1901,49 @@ type ContinueHandler = (
   runId: string,
   choice: Settings["roles"]["planning"],
 ) => Promise<void>;
+type ClearModelHandler = (role: SettingsRole) => Promise<void>;
+/**
+ * Roles that keep a model chosen when a run continued elsewhere, with the way
+ * back to Settings.
+ */
+function ModelChoiceList({
+  choices,
+  busy,
+  onClear,
+}: {
+  choices?: ModelChoices;
+  busy: boolean;
+  onClear: ClearModelHandler;
+}) {
+  const entries = Object.entries(choices || {}) as [
+    SettingsRole,
+    ModelChoice,
+  ][];
+  if (!entries.length) return null;
+  return (
+    <div className="model-choices">
+      {entries.map(([role, choice]) => (
+        <p className="quiet" key={role}>
+          <span>
+            {label(role)} uses {choice.harness} · {choice.model} ·{" "}
+            {choice.effort}
+            {choice.fallback
+              ? ", its fallback after a usage limit or expired sign-in"
+              : ""}
+            .
+          </span>{" "}
+          <button
+            className="text-button"
+            disabled={busy}
+            onClick={() => void onClear(role).catch(() => {})}
+          >
+            Use Settings
+          </button>
+        </p>
+      ))}
+    </div>
+  );
+}
 /** A usage limit or expired sign-in is tied to one harness, not the task. */
 const canContinueElsewhere = (run: Run, state: WorkspaceState) =>
   !continueProblem(
@@ -1930,6 +1989,8 @@ function ContinueWith({
       >
         <p className="quiet">
           A fresh session picks up from the saved context and working checkout.
+          Later {label(settingsRole(run.role))} runs here keep this model until
+          you switch back to Settings.
         </p>
         <HarnessFields
           role="continue"
@@ -2852,6 +2913,7 @@ function WorkDetail({
   busy,
   onAction,
   onContinue,
+  onClearModel,
   onEdit,
   onPreview,
 }: {
@@ -2863,6 +2925,7 @@ function WorkDetail({
   busy: boolean;
   onAction: WorkActionHandler;
   onContinue: ContinueHandler;
+  onClearModel: ClearModelHandler;
 }) {
   const [feedback, setFeedback] = useState("");
   const [tab, setTab] = useState<"chat" | "plan">("chat");
@@ -2881,6 +2944,11 @@ function WorkDetail({
           <h2>{item.title}</h2>
         </div>
       </div>
+      <ModelChoiceList
+        choices={item.modelChoices}
+        busy={busy}
+        onClear={onClearModel}
+      />
       {blocker && (
         <BlockerBox
           blocker={blocker}
@@ -3729,16 +3797,28 @@ function HarnessVersions({ catalogs }: { catalogs: HarnessCatalog[] }) {
     </>
   );
 }
+const settingsRoles: SettingsRole[] = [
+  "conversation",
+  "planning",
+  "implementation",
+  "review",
+];
 const preferredEffort = (supported: Effort[], fallback?: Effort) =>
   fallback || (supported.includes("high") ? "high" : supported[0]);
 function HarnessFields({
   role,
   config,
   catalogs,
+  optional,
+  prefix,
 }: {
   role: string;
   config: Settings["roles"]["planning"];
   catalogs: HarnessCatalog[];
+  /** Leaving the model unchosen is allowed, e.g. for no fallback. */
+  optional?: string;
+  /** Names these fields apart from others in the same form. */
+  prefix?: string;
 }) {
   const [harness, setHarness] = useState(config.harness);
   const [model, setModel] = useState(config.model);
@@ -3765,7 +3845,7 @@ function HarnessFields({
   }
   return (
     <>
-      <Field label="Harness">
+      <Field label={prefix ? `${prefix} harness` : "Harness"}>
         <select
           name={`${role}.harness`}
           value={harness}
@@ -3779,14 +3859,14 @@ function HarnessFields({
           <option value="claude">Claude Code</option>
         </select>
       </Field>
-      <Field label="Model">
+      <Field label={prefix ? `${prefix} model` : "Model"}>
         <select
           name={`${role}.model`}
           value={model}
-          required
+          required={!optional}
           onChange={(event) => chooseModel(event.target.value)}
         >
-          <option value="">Choose a model</option>
+          <option value="">{optional || "Choose a model"}</option>
           {models.map((option) => (
             <option key={option.id} value={option.id}>
               {option.name} ({option.id})
@@ -3795,7 +3875,7 @@ function HarnessFields({
           {saved && <option value={saved}>{saved}</option>}
         </select>
       </Field>
-      <Field label="Reasoning effort">
+      <Field label={prefix ? `${prefix} reasoning effort` : "Reasoning effort"}>
         <select
           name={`${role}.effort`}
           value={effort}
@@ -3834,21 +3914,21 @@ function SettingsView({
     event.preventDefault();
     setError("");
     const form = new FormData(event.currentTarget);
-    const roles = Object.fromEntries(
-      ["conversation", "planning", "implementation", "review"].map((role) => [
-        role,
-        {
-          harness: form.get(`${role}.harness`),
-          model: form.get(`${role}.model`),
-          effort: form.get(`${role}.effort`),
-        },
-      ]),
-    );
+    const config = (prefix: string) => ({
+      harness: form.get(`${prefix}.harness`),
+      model: form.get(`${prefix}.model`),
+      effort: form.get(`${prefix}.effort`),
+    });
+    const configs = (suffix: string) =>
+      Object.fromEntries(
+        settingsRoles.map((role) => [role, config(`${role}${suffix}`)]),
+      );
     try {
       await onSave({
         concurrency: Number(form.get("concurrency")),
         maxReviewAttempts: Number(form.get("maxReviewAttempts")),
-        roles,
+        roles: configs(""),
+        fallbacks: configs(".fallback"),
       });
     } catch (failure) {
       setError((failure as Error).message);
@@ -3869,9 +3949,7 @@ function SettingsView({
         </p>
         <HarnessVersions catalogs={catalogs} />
         {error && <div className="error">{error}</div>}
-        {(
-          ["conversation", "planning", "implementation", "review"] as const
-        ).map((role) => (
+        {settingsRoles.map((role) => (
           <fieldset className="role-settings" key={role}>
             <legend>{label(role)}</legend>
             <div className="form-columns">
@@ -3879,6 +3957,29 @@ function SettingsView({
                 role={role}
                 config={settings.roles[role]}
                 catalogs={catalogs}
+              />
+            </div>
+            <p className="quiet fallback-hint">
+              Fallback: on a usage limit or expired sign-in, continue here at
+              once instead of waiting. The item keeps it for later {label(role)}{" "}
+              runs.
+            </p>
+            <div className="form-columns">
+              <HarnessFields
+                role={`${role}.fallback`}
+                config={
+                  settings.fallbacks?.[role] || {
+                    harness:
+                      settings.roles[role].harness === "claude"
+                        ? "codex"
+                        : "claude",
+                    model: "",
+                    effort: "high",
+                  }
+                }
+                catalogs={catalogs}
+                optional="No fallback"
+                prefix="Fallback"
               />
             </div>
           </fieldset>

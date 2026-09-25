@@ -4,17 +4,23 @@ import { projectDiagnostics } from "./diagnostics.ts";
 import { Store, entity, now } from "./store.ts";
 import type {
   Conversation,
+  ModelChoice,
+  ModelChoices,
   PlanQuestion,
+  RoleConfig,
   Run,
   RunRole,
+  SettingsRole,
   StopReason,
   WorkItem,
   WorkStatus,
 } from "../shared/types.ts";
 import { parseReport } from "../shared/reports.ts";
+import { settingsRole } from "../shared/models.ts";
 import {
   continueProblem,
   outputTail,
+  stopReason,
   workBlocker,
 } from "../shared/blockers.ts";
 import { extractActionBlocks } from "./actions.ts";
@@ -70,13 +76,20 @@ export function resolveAttention(
     ))
     store.put("attention", { ...a, resolvedAt: now() });
 }
-/** A one-off harness and model for a run that continues a stopped one. */
-export interface RunOverride {
-  harness: "codex" | "claude";
-  model: string;
-  effort: string;
+/** The harness and model for a run that continues a stopped one. */
+export interface RunOverride extends RoleConfig {
   /** The stopped run this one continues. */
   supersedes: string;
+}
+/** The model choices of the work item or conversation a run belongs to. */
+function modelChoices(
+  store: Store,
+  workItemId?: string,
+  conversationId?: string,
+): ModelChoices | undefined {
+  if (workItemId) return store.get("workItems", workItemId)?.modelChoices;
+  if (conversationId)
+    return store.get("conversations", conversationId)?.modelChoices;
 }
 export function enqueue(
   store: Store,
@@ -86,17 +99,11 @@ export function enqueue(
   override?: RunOverride,
 ): Run {
   const settings = store.require("settings", "settings");
+  // A model chosen for this item's role outlasts the run it was chosen for.
   const config =
     override ||
-    settings.roles[
-      role === "plan_review" || role === "code_review"
-        ? "review"
-        : role === "implementation"
-          ? "implementation"
-          : role === "conversation"
-            ? "conversation"
-            : "planning"
-    ];
+    modelChoices(store, work?.id, conversationId)?.[settingsRole(role)] ||
+    settings.roles[settingsRole(role)];
   const system = role === "delivery";
   if (!system && !config.model.trim())
     throw new Error(
@@ -135,10 +142,10 @@ export function enqueue(
     throw new Error("Delivery requires an independent review of the commit");
   // Reviews may use any harness and model; a fresh session gives them fresh eyes.
   // Chat turns continue the same native session, so the agent keeps what it
-  // already explored. A missing session falls back to a fresh one. A run on a
-  // switched harness or model always starts fresh from the durable context,
-  // as does the turn after one continued elsewhere: an older session of this
-  // harness never saw that turn.
+  // already explored. A missing session falls back to a fresh one. A run that
+  // continues a stopped one always starts fresh from the durable context. The
+  // turns after it keep its choice and resume its session; a turn back on an
+  // older harness starts fresh, as that session never saw the switched turns.
   const lastTurn =
     ["planning", "conversation"].includes(role) && !override
       ? previous
@@ -212,47 +219,117 @@ export interface WorkActionOptions {
  * Continues a stopped run on another harness or model, for example after a
  * usage limit. The stopped run is superseded rather than changed, so the new
  * run gets its own execution record and a fresh native session, while the work
- * item's checkout and plan carry over.
+ * item's checkout and plan carry over. The choice holds for the item's later
+ * runs of the same role until the owner clears it.
  */
-export function continueWith(
+export function continueWith(store: Store, runId: string, choice: RoleConfig) {
+  return store.transaction(() =>
+    continueStopped(store, store.require("runs", runId), choice),
+  );
+}
+function continueStopped(
   store: Store,
-  runId: string,
-  choice: Omit<RunOverride, "supersedes">,
+  run: Run,
+  choice: RoleConfig,
+  fallback = false,
+) {
+  const work = run.workItemId
+    ? store.require("workItems", run.workItemId)
+    : undefined;
+  const problem = continueProblem(run, store.list("runs"), work);
+  if (problem) throw new Error(problem);
+  if (!choice.model.trim()) throw new Error("Choose a model");
+  const stopped = store.put("runs", {
+    ...run,
+    status: "failed",
+    retryAt: undefined,
+    leaseToken: undefined,
+    leaseUntil: undefined,
+  });
+  const config = {
+    harness: choice.harness,
+    model: choice.model.trim(),
+    effort: choice.effort,
+  };
+  const queued = enqueue(store, run.role, work, run.conversationId, {
+    ...config,
+    supersedes: run.id,
+  });
+  chooseModel(store, run, {
+    ...config,
+    chosenAt: now(),
+    fallback: fallback || undefined,
+  });
+  // A continued wrap-up must still produce the draft, not a chat reply.
+  const next = run.purpose
+    ? store.put("runs", { ...queued, purpose: run.purpose })
+    : queued;
+  store.put("runs", { ...stopped, supersededBy: next.id });
+  if (work)
+    store.put("workItems", {
+      ...store.require("workItems", work.id),
+      status: roleState[run.role] || "queued",
+      resumeStatus: undefined,
+    });
+  // The usage limit or sign-in notice has been acted on.
+  resolveAttention(store, (work?.id || run.conversationId)!, "run");
+  return next;
+}
+/** Keeps a continued run's choice for the later runs of its role. */
+function chooseModel(store: Store, run: Run, choice: ModelChoice) {
+  const role = settingsRole(run.role);
+  if (run.workItemId) {
+    const work = store.require("workItems", run.workItemId);
+    store.put("workItems", {
+      ...work,
+      modelChoices: { ...work.modelChoices, [role]: choice },
+    });
+  } else if (run.conversationId) {
+    const conv = store.require("conversations", run.conversationId);
+    store.put("conversations", {
+      ...conv,
+      modelChoices: { ...conv.modelChoices, [role]: choice },
+    });
+  }
+}
+/** Returns a role of a work item or conversation to the model in Settings. */
+export function clearModelChoice(
+  store: Store,
+  kind: "workItems" | "conversations",
+  id: string,
+  role: SettingsRole,
 ) {
   return store.transaction(() => {
-    const run = store.require("runs", runId);
-    const work = run.workItemId
-      ? store.require("workItems", run.workItemId)
-      : undefined;
-    const problem = continueProblem(run, store.list("runs"), work);
-    if (problem) throw new Error(problem);
-    if (!choice.model.trim()) throw new Error("Choose a model");
-    const stopped = store.put("runs", {
-      ...run,
-      status: "failed",
-      retryAt: undefined,
-      leaseToken: undefined,
-      leaseUntil: undefined,
+    const item = store.require(kind, id);
+    const { [role]: _, ...rest } = item.modelChoices || {};
+    return store.put(kind, {
+      ...item,
+      modelChoices: Object.keys(rest).length ? rest : undefined,
     });
-    const queued = enqueue(store, run.role, work, run.conversationId, {
-      ...choice,
-      supersedes: run.id,
-    });
-    // A continued wrap-up must still produce the draft, not a chat reply.
-    const next = run.purpose
-      ? store.put("runs", { ...queued, purpose: run.purpose })
-      : queued;
-    store.put("runs", { ...stopped, supersededBy: next.id });
-    if (work)
-      store.put("workItems", {
-        ...store.require("workItems", work.id),
-        status: roleState[run.role] || "queued",
-        resumeStatus: undefined,
-      });
-    // The owner has acted on the usage limit or sign-in notice.
-    resolveAttention(store, (work?.id || run.conversationId)!, "run");
-    return next;
   });
+}
+/**
+ * The role's fallback for a run stopped by a usage limit or expired sign-in,
+ * if it could get further than the stopped run did.
+ */
+function fallbackFor(store: Store, run: Run): RoleConfig | undefined {
+  if (run.harness === "system") return;
+  const reason = stopReason(run);
+  if (reason !== "quota" && reason !== "auth") return;
+  const fallback = store.require("settings", "settings").fallbacks?.[
+    settingsRole(run.role)
+  ];
+  if (!fallback?.model.trim()) return;
+  // A sign-in belongs to the harness; a usage limit may be per model.
+  if (
+    fallback.harness === run.harness &&
+    (reason === "auth" || fallback.model === run.model)
+  )
+    return;
+  const work = run.workItemId
+    ? store.require("workItems", run.workItemId)
+    : undefined;
+  if (!continueProblem(run, store.list("runs"), work)) return fallback;
 }
 export function workAction(
   store: Store,
@@ -1091,6 +1168,12 @@ export function completeRun(
         resolveRepositoryAttention(store, repo.id);
       } else repositoryAttention(store, repo.id, result.output);
       return completed;
+    }
+    // A configured fallback continues at once instead of waiting for the owner.
+    const fallback = fallbackFor(store, completed);
+    if (fallback) {
+      continueStopped(store, completed, fallback, true);
+      return store.require("runs", completed.id);
     }
     if (run.conversationId) {
       if (result.status === "succeeded") {

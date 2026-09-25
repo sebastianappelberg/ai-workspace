@@ -29,6 +29,7 @@ export interface Conversation extends Entity {
   wrapDraft?: string;
   /** Set on a work item's plan chat, which is hidden from the conversation list. */
   workItemId?: string;
+  modelChoices?: ModelChoices;
 }
 export interface Message extends Entity {
   conversationId: string;
@@ -124,6 +125,7 @@ export interface WorkItem extends Entity {
   repairRounds?: number;
   /** The next implementation run merges current upstream first. */
   integrateUpstream?: boolean;
+  modelChoices?: ModelChoices;
 }
 export interface PullRequestCheck {
   id: string;
@@ -283,12 +285,32 @@ export interface Artifact extends Entity {
   path: string;
   mime: string;
 }
+/** A role as Settings configures it; both review kinds share "review". */
+export type SettingsRole =
+  | "conversation"
+  | "planning"
+  | "implementation"
+  | "review";
+export interface RoleConfig {
+  harness: "codex" | "claude";
+  model: string;
+  effort: string;
+}
+/**
+ * A harness and model chosen for one role of a work item or conversation,
+ * used for its later runs of that role instead of Settings.
+ */
+export interface ModelChoice extends RoleConfig {
+  chosenAt: string;
+  /** Chosen automatically by the role's fallback, not by the owner. */
+  fallback?: boolean;
+}
+export type ModelChoices = Partial<Record<SettingsRole, ModelChoice>>;
 export interface Settings extends Entity {
   concurrency: number;
-  roles: Record<
-    "conversation" | "planning" | "implementation" | "review",
-    { harness: "codex" | "claude"; model: string; effort: string }
-  >;
+  roles: Record<SettingsRole, RoleConfig>;
+  /** Where a role continues when its harness hits a usage limit or sign-in expires. */
+  fallbacks?: Partial<Record<SettingsRole, RoleConfig>>;
   maxReviewAttempts: number;
 }
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";

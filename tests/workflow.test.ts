@@ -5,6 +5,7 @@ import { seed } from "../server/seed.ts";
 import {
   buildContext,
   claimRun,
+  clearModelChoice,
   completeRun,
   continueWith,
   enqueue,
@@ -825,10 +826,133 @@ test("a quota-paused run continues at once on another harness in a fresh session
     "planning",
   );
   assert.equal(claimRun(store)!.run.id, next.id);
-  // Settings are untouched: the switch applies to this run only.
+  // Settings are untouched: the choice belongs to this work item.
   assert.equal(
     store.require("settings", "settings").roles.planning.harness,
     "codex",
+  );
+  store.close();
+});
+
+test("later turns of a continued step keep its model until the owner clears it", () => {
+  const store = setup();
+  workAction(store, "first-improvement", "plan");
+  const continued = continueWith(store, hitQuota(store).id, claude);
+  assert.deepEqual(
+    store.require("workItems", "first-improvement").modelChoices?.planning
+      ?.model,
+    "claude-test",
+  );
+  finish(store, "planning", { sessionId: "claude-session" });
+  workAction(store, "first-improvement", "message", "Keep it small.");
+  const turn = claimRun(store)!.run;
+  assert.equal(turn.harness, "claude");
+  assert.equal(turn.model, "claude-test");
+  assert.equal(turn.effort, "max");
+  // The chosen model resumes the session of the run that continued the step.
+  assert.equal(turn.sessionId, "claude-session");
+  assert.notEqual(turn.id, continued.id);
+  completeRun(store, turn.id, turn.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    sessionId: "claude-session",
+  });
+  // Other roles and other work items still use Settings.
+  const other = store.put("workItems", {
+    ...store.require("workItems", "first-improvement"),
+    ...entity("other"),
+    modelChoices: undefined,
+    status: "draft",
+    conversationId: undefined,
+  });
+  workAction(store, other.id, "plan");
+  assert.equal(finish(store, "planning").harness, "codex");
+  clearModelChoice(store, "workItems", "first-improvement", "planning");
+  assert.equal(
+    store.require("workItems", "first-improvement").modelChoices,
+    undefined,
+  );
+  workAction(store, "first-improvement", "message", "Back to Codex.");
+  const back = claimRun(store)!.run;
+  assert.equal(back.harness, "codex");
+  // That older harness never saw the switched turns, so it starts fresh.
+  assert.equal(back.sessionId, undefined);
+  store.close();
+});
+
+test("a continued conversation keeps its model for later turns", () => {
+  const store = setup();
+  const conversation = startConversation(store, {
+    projectId: "workspace",
+    title: "Next steps",
+    message: "What should we build next?",
+  });
+  continueWith(store, hitQuota(store).id, claude);
+  finish(store, "conversation");
+  enqueue(store, "conversation", undefined, conversation.id);
+  assert.equal(claimRun(store)!.run.harness, "claude");
+  store.close();
+});
+
+test("a role's fallback continues a stopped run at once and keeps it for the step", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    fallbacks: { planning: claude },
+  });
+  workAction(store, "first-improvement", "plan");
+  const stopped = hitQuota(store);
+  assert.equal(stopped.status, "failed");
+  const next = store.require("runs", stopped.supersededBy!);
+  assert.equal(next.status, "queued");
+  assert.equal(next.harness, "claude");
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "planning");
+  assert.equal(work.modelChoices?.planning?.fallback, true);
+  assert.ok(
+    !store
+      .list("attention")
+      .some(
+        (a) => a.subjectId === work.id && a.kind === "run" && !a.resolvedAt,
+      ),
+  );
+  // The fallback reaching its own limit stops for the owner instead of looping.
+  const again = hitQuota(store);
+  assert.equal(again.id, next.id);
+  assert.equal(again.status, "paused");
+  assert.equal(again.supersededBy, undefined);
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "paused");
+  assert.equal(workBlocker(work, store.list("runs"))!.kind, "quota");
+  store.close();
+});
+
+test("a fallback on the same harness does not replace an expired sign-in", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    fallbacks: {
+      planning: { harness: "codex", model: "codex-other", effort: "high" },
+    },
+  });
+  workAction(store, "first-improvement", "plan");
+  const claimed = claimRun(store)!;
+  completeRun(store, claimed.run.id, claimed.run.leaseToken!, {
+    status: "failed",
+    output: "Not logged in",
+    stopReason: "auth",
+  });
+  assert.equal(store.require("runs", claimed.run.id).supersededBy, undefined);
+  // A usage limit on one model can still move to another of the same harness.
+  continueWith(store, claimed.run.id, {
+    harness: "codex",
+    model: "codex-test",
+    effort: "high",
+  });
+  const limited = hitQuota(store);
+  assert.equal(
+    store.require("runs", limited.supersededBy!).model,
+    "codex-other",
   );
   store.close();
 });
@@ -976,13 +1100,14 @@ test("an interrupted run must be resumed, not continued elsewhere", () => {
   store.close();
 });
 
-test("the turn after one continued elsewhere does not resume an older session", () => {
+test("a turn back on the original harness does not resume its older session", () => {
   const store = setup();
   workAction(store, "first-improvement", "plan");
   finish(store, "planning", { plan: "Plan", sessionId: "codex-1" });
   workAction(store, "first-improvement", "message", "Change it.");
   continueWith(store, hitQuota(store).id, claude);
   finish(store, "planning", { plan: "Plan 2", sessionId: "claude-1" });
+  clearModelChoice(store, "workItems", "first-improvement", "planning");
   workAction(store, "first-improvement", "message", "And this.");
   const next = claimRun(store)!.run;
   assert.equal(next.harness, "codex");

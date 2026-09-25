@@ -1,6 +1,22 @@
-import type { Effort, HarnessCatalog, HarnessModel, Settings } from "./types";
+import type {
+  Effort,
+  HarnessCatalog,
+  HarnessModel,
+  RunRole,
+  Settings,
+  SettingsRole,
+} from "./types";
 
 export type Harness = Settings["roles"]["planning"]["harness"];
+/** The Settings role that configures a run role. */
+export const settingsRole = (role: RunRole): SettingsRole =>
+  role === "plan_review" || role === "code_review"
+    ? "review"
+    : role === "implementation"
+      ? "implementation"
+      : role === "conversation"
+        ? "conversation"
+        : "planning";
 
 export const efforts: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 export const effortNames: Record<Effort, string> = {

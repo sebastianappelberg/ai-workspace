@@ -32,6 +32,7 @@ import {
   createWorkItem,
   startConversation,
   continueWith,
+  clearModelChoice,
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import { createMonitor, report } from "./monitoring.ts";
@@ -42,6 +43,16 @@ const harnessModel = z.object({
   model: text.max(200),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
 });
+const settingsRole = z.enum([
+  "conversation",
+  "planning",
+  "implementation",
+  "review",
+]);
+// An empty model leaves the role without a fallback.
+const fallback = harnessModel
+  .extend({ model: z.string().trim().max(200) })
+  .optional();
 const title = text.max(200);
 const id = z.string().min(1).max(100);
 const projectInput = z.object({
@@ -873,6 +884,21 @@ export function createApp(
     const input = harnessModel.parse(await c.req.json());
     return c.json(continueWith(store, c.req.param("id"), input), 201);
   });
+  // Later runs of the role use Settings again.
+  for (const [path, kind] of [
+    ["work-items", "workItems"],
+    ["conversations", "conversations"],
+  ] as const)
+    app.delete(`/api/${path}/:id/model-choices/:role`, (c) =>
+      c.json(
+        clearModelChoice(
+          store,
+          kind,
+          c.req.param("id"),
+          settingsRole.parse(c.req.param("role")),
+        ),
+      ),
+    );
   app.post("/api/repositories", async (c) => {
     const input = z
       .object({ projectId: id, remote: text.max(1000) })
@@ -903,9 +929,26 @@ export function createApp(
             review: harnessModel,
           })
           .optional(),
+        fallbacks: z
+          .object({
+            conversation: fallback,
+            planning: fallback,
+            implementation: fallback,
+            review: fallback,
+          })
+          .optional(),
       })
       .parse(await c.req.json());
-    const settings = { ...store.require("settings", "settings"), ...input };
+    const { fallbacks, ...rest } = input;
+    const settings = {
+      ...store.require("settings", "settings"),
+      ...rest,
+      ...(fallbacks && {
+        fallbacks: Object.fromEntries(
+          Object.entries(fallbacks).filter(([, config]) => config?.model),
+        ),
+      }),
+    };
     return c.json(store.put("settings", settings));
   });
   app.get("/api/artifacts/:id/download", (c) => {
