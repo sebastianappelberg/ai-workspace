@@ -21,6 +21,8 @@ import {
   applyMonitoringCleanup,
 } from "../server/cleanup-monitoring.ts";
 import { verifyCleanBackup } from "../server/clean-backup.ts";
+import { legacyOperationsWhere } from "../server/legacy-operations.ts";
+import { createWorkItem, startConversation } from "../server/workflow.ts";
 
 const config = {
   origin: "http://localhost:3080",
@@ -31,6 +33,20 @@ function legacy(store: Store, kind: string, id: string, data: object) {
   store.db
     .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
     .run(kind, id, JSON.stringify({ ...entity(id), ...data }));
+}
+/** Runs the sqlite3 legacy checks copied into deploy/update.sh and restore.sh. */
+function deployGateCounts(store: Store) {
+  return ["update.sh", "restore.sh"].map((name) => {
+    const script = readFileSync(
+      new URL(`../deploy/${name}`, import.meta.url),
+      "utf8",
+    );
+    const sql = script.match(/SELECT count\(\*\) FROM records WHERE .*?;/)?.[0];
+    assert.ok(sql, `${name} must check the database`);
+    return Number(
+      (store.db.prepare(sql).get() as { "count(*)": number })["count(*)"],
+    );
+  });
 }
 test("fresh databases preserve ordinary notes across reopen and deployment gates reject legacy records", () => {
   const root = mkdtempSync(join(tmpdir(), "workspace-fresh-removal-"));
@@ -55,23 +71,7 @@ test("fresh databases preserve ordinary notes across reopen and deployment gates
       join(root, "repositories"),
     );
     assert.ok(!manifest.records.workItems?.includes("owner-notes"));
-    const queries = ["update.sh", "restore.sh"].map((name) => {
-      const script = readFileSync(
-        new URL(`../deploy/${name}`, import.meta.url),
-        "utf8",
-      );
-      const sql = script.match(
-        /SELECT count\(\*\) FROM records WHERE .*?;/,
-      )?.[0];
-      assert.ok(sql, `${name} must check the database`);
-      return sql;
-    });
-    const counts = () =>
-      queries.map((sql) =>
-        Number(
-          (store.db.prepare(sql).get() as { "count(*)": number })["count(*)"],
-        ),
-      );
+    const counts = () => deployGateCounts(store);
     assert.deepEqual(counts(), [0, 0]);
     legacy(store, "monitors", "old-monitor", { name: "Old job" });
     assert.deepEqual(counts(), [1, 1]);
@@ -93,8 +93,107 @@ test("fresh databases preserve ordinary notes across reopen and deployment gates
         },
       ],
     });
-    assert.deepEqual(counts(), [2, 2]);
+    // Attention evidence only identifies legacy data before cleanup completes.
+    assert.deepEqual(counts(), [1, 1]);
+    store.db
+      .prepare(
+        "DELETE FROM records WHERE kind='meta' AND id='cleanup:operations-removal'",
+      )
+      .run();
+    assert.deepEqual(counts(), [3, 3]);
     assert.throws(() => new Store(database), /cleanup is required/);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("after cleanup, Ask agent and Fix on a failure whose output resembles monitor evidence keep the database open", () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-attention-removal-"));
+  const database = join(root, "workspace.sqlite");
+  let store = new Store(database);
+  try {
+    createApp(store, { ...config, dataDir: root });
+    const work = store.put("workItems", {
+      ...entity("failing-work"),
+      projectId: "workspace",
+      title: "Fixture parser",
+      description: "Parse the fixture format",
+      status: "implementing",
+      documentIds: [],
+      dependsOn: [],
+      plan: "",
+      productionChange: false,
+    });
+    store.put("runs", {
+      ...entity("failing-run"),
+      projectId: "workspace",
+      workItemId: work.id,
+      role: "implementation",
+      harness: "codex",
+      model: "",
+      effort: "",
+      status: "failed",
+      attempt: 1,
+      checkpoint: '{"monitors": []}',
+      output:
+        'Test failed:\nMonitor Homepage (m1)\nObserved status: failing\nEvidence at capture:\n{"monitors": [], "gaps": []}',
+    });
+    const attention = store.put("attention", {
+      ...entity("run-failing-run"),
+      projectId: "workspace",
+      kind: "run",
+      subjectId: work.id,
+      title: "Run failed",
+      detail: "Monitor Homepage (m1)\nObserved status: failing",
+    });
+    const conversation = startConversation(store, {
+      sources: [{ kind: "attention", id: attention.id }],
+    });
+    const { workItem: fix } = createWorkItem(store, {
+      sources: [{ kind: "attention", id: attention.id }],
+    });
+    assert.match(conversation.sources![0].evidence, /\nObserved status:/);
+    const legacyCount = () =>
+      Number(
+        (
+          store.db
+            .prepare(
+              `SELECT count(*) AS total FROM records WHERE ${legacyOperationsWhere}`,
+            )
+            .get() as { total: number }
+        ).total,
+      );
+    assert.equal(legacyCount(), 0);
+    assert.deepEqual(deployGateCounts(store), [0, 0]);
+    store.close();
+    store = new Store(database);
+    assert.ok(store.get("conversations", conversation.id));
+    const manifest = inventoryMonitoring(
+      store,
+      database,
+      root,
+      join(root, "executions"),
+      join(root, "repositories"),
+    );
+    assert.deepEqual(manifest.records, {});
+    assert.deepEqual(manifest.files, []);
+    // Before cleanup completes the same evidence still marks legacy captures.
+    store.db
+      .prepare(
+        "DELETE FROM records WHERE kind='meta' AND id='cleanup:operations-removal'",
+      )
+      .run();
+    assert.equal(legacyCount(), 2);
+    assert.deepEqual(deployGateCounts(store), [2, 2]);
+    const legacyManifest = inventoryMonitoring(
+      store,
+      database,
+      root,
+      join(root, "executions"),
+      join(root, "repositories"),
+    );
+    assert.ok(legacyManifest.records.conversations?.includes(conversation.id));
+    assert.ok(legacyManifest.records.workItems?.includes(fix.id));
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

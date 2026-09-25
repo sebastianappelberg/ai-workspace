@@ -10,6 +10,7 @@ import { resolve, relative, sep, basename } from "node:path";
 import { createHash } from "node:crypto";
 import type { Store } from "./store.ts";
 import {
+  capturedAttentionEvidenceWhere,
   capturedInvestigationWhere,
   capturedMonitorSourceWhere,
   structuralOperationsWhere,
@@ -147,11 +148,16 @@ export function inventoryMonitoring(
       mark("attention", item.id);
   const review: CleanupManifest["review"] = [];
   const monitorIds = new Set(monitors.map((m) => m.id));
+  // After cleanup completes, new content may legitimately contain these
+  // phrases (for example in run output), so only monitor IDs identify evidence.
+  const cleanupComplete =
+    store.get("meta", "cleanup:operations-removal")?.value === "complete";
   const copiedEvidence = (value: unknown) => {
     const content = String(value || "");
     return (
-      /"(?:monitors|observations|gaps)"\s*:/.test(content) ||
-      content.includes("Evidence at capture:\n") ||
+      (!cleanupComplete &&
+        (/"(?:monitors|observations|gaps)"\s*:/.test(content) ||
+          content.includes("Evidence at capture:\n"))) ||
       [...monitorIds].some((id) => content.includes(id))
     );
   };
@@ -164,13 +170,12 @@ export function inventoryMonitoring(
       const evidence = String(source.evidence || "");
       return (
         has("attention", source.id) ||
-        (evidence.includes("\nMonitor ") &&
+        (!cleanupComplete &&
+          evidence.includes("\nMonitor ") &&
           evidence.includes("\nObserved status:"))
       );
     });
   const works = rows(store, "workItems");
-  const cleanupComplete =
-    store.get("meta", "cleanup:operations-removal")?.value === "complete";
   for (const item of works) {
     const description = String(item.description || "");
     const captured =
@@ -352,7 +357,8 @@ export function inventoryMonitoring(
       !cleanSeedRevisions.includes(item.id) &&
       !has("revisions", item.id) &&
       ([...monitorIds].some((id) => String(item.content || "").includes(id)) ||
-        String(item.content || "").includes("Evidence at capture:\n"))
+        (!cleanupComplete &&
+          String(item.content || "").includes("Evidence at capture:\n")))
     ) {
       mark("revisions", item.id);
       review.push({
@@ -674,7 +680,7 @@ export function applyMonitoringCleanup(
     linked.push("attention");
   const legacy = store.db
     .prepare(
-      `SELECT 1 FROM records WHERE ${structuralOperationsWhere} OR (${capturedMonitorSourceWhere})${wasComplete ? "" : ` OR (${capturedInvestigationWhere})`} LIMIT 1`,
+      `SELECT 1 FROM records WHERE ${structuralOperationsWhere} OR (${capturedMonitorSourceWhere})${wasComplete ? "" : ` OR (${capturedInvestigationWhere}) OR (${capturedAttentionEvidenceWhere})`} LIMIT 1`,
     )
     .get();
   if (linked.length || legacy)
