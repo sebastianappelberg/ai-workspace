@@ -31,9 +31,7 @@ export function soleReadyRepository(store: Store, projectId: string) {
   const ready = store
     .list("repositories")
     .filter(
-      (repo) =>
-        repo.projectId === projectId &&
-        (!repo.setupStatus || repo.setupStatus === "ready"),
+      (repo) => repo.projectId === projectId && repo.setupStatus === "ready",
     );
   return ready.length === 1 ? ready[0].id : undefined;
 }
@@ -117,9 +115,7 @@ function describe(
         title: `Repository setup: ${repo.name}`,
         evidence: [
           `Repository ${repo.name} (${repo.id}) ${repo.remote}`,
-          `Setup status: ${repo.setupStatus || "ready"}`,
-          repo.setupSummary ? `Summary: ${repo.setupSummary}` : "",
-          repo.setupQuestion ? `Open question: ${repo.setupQuestion}` : "",
+          `Setup status: ${repo.setupStatus}`,
           run ? `\n${describeRun(store, run).evidence}` : "",
         ]
           .filter(Boolean)

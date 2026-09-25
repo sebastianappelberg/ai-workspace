@@ -68,7 +68,7 @@ export function projectDiagnostics(
         name: r.name,
         remote: r.remote,
         defaultBranch: r.defaultBranch,
-        setupStatus: r.setupStatus || "ready",
+        setupStatus: r.setupStatus,
       })),
     attention: store
       .list("attention")
@@ -81,15 +81,13 @@ export function projectDiagnostics(
         title: redactDiagnostics(a.title),
         detail: redactDiagnostics(a.detail).slice(-2000),
       })),
-    monitors: monitors
-      .slice(-20)
-      .map((m) => ({
-        id: m.id,
-        name: m.name,
-        kind: m.kind,
-        status: m.status,
-        lastObservedAt: m.lastObservedAt,
-      })),
+    monitors: monitors.slice(-20).map((m) => ({
+      id: m.id,
+      name: m.name,
+      kind: m.kind,
+      status: m.status,
+      lastObservedAt: m.lastObservedAt,
+    })),
     observations: store
       .list("observations")
       .filter((o) => monitorIds.has(o.monitorId))

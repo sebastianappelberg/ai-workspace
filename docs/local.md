@@ -1,6 +1,6 @@
 # Run the full workspace on your computer
 
-Local hosting keeps the browser app, Hono server, SQLite database, monitoring and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; accepted work still goes to GitHub through a branch and pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
+Local hosting keeps the browser app, Hono server, SQLite database, monitoring and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; reviewed work still goes to GitHub as a pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
 
 ## Open the application
 
@@ -25,7 +25,7 @@ Start your local Docker engine, then build the agent image with the newest Codex
 npm run local:image
 ```
 
-The default image includes Node.js, Python and Go 1.25.14, so the workspace can run verification for common projects without a separate host installation. Discovery still records any additional runtime prerequisites it finds; adding a repository does not execute its code.
+The default image includes Node.js, Python and Go 1.25.14, so agents can run the checks of common projects without a separate host installation. Adding a repository does not execute its code.
 
 Sign in using your subscriptions. These commands run the login CLI in a temporary local container with only its dedicated login directory mounted:
 
@@ -64,7 +64,7 @@ The project overview shows setup progress. Interrupted or failed setup has a **R
 
 Project conversations use the ready repository as read-only context when there is exactly one. If a project has several ready repositories, choose the relevant one when starting the conversation. This lets the conversation agent inspect private source through the managed checkout without receiving a GitHub credential.
 
-After implementation, the verification agent reads the repository's instructions, manifests and CI workflows, chooses relevant checks, runs them, and reports the commands and results. Failed checks return the work to implementation for repair. Each work item still gets a separate isolated checkout. Existing manually registered clones remain supported, but new connections need no disk path, display name, branch or command list.
+The implementing agent runs the repository's checks as it works, guided by its instructions, manifests and CI workflows. The repository's CI runs on the pull request, and failures return the work to implementation for repair. Each work item still gets a separate isolated checkout. Connecting needs no disk path, display name, branch or command list.
 
 Click **Connect GitHub** in the repository section or Settings. Copy the one-time code, open **Authorize on GitHub**, and approve the GitHub CLI connection. The page updates with your account name. Then retry any repository setup that failed for lack of access. No token needs to be pasted, no custom OAuth app is needed, and the worker picks up the saved access without a restart.
 
@@ -72,7 +72,9 @@ GitHub CLI (`gh`) must be installed on the workspace host; it is already present
 
 For narrower repository-scoped access, `DELIVERY_TOKEN` in `.env.local` remains an optional override with code and pull-request permissions. An explicitly configured override takes precedence over the UI connection and requires restarting the worker after changes. Public repositories can be cloned anonymously; private clones and PR delivery require repository access.
 
-Use the normal flow: shape the plan in the work item's plan chat, request one independent review, approve, then implement, verify, review and accept. Acceptance authorizes PR delivery, not merging or bypassing branch protections. Nothing is deployed to production automatically.
+Use the normal flow: shape the plan in the work item's plan chat, request one independent review and approve. Implementation and an independent code review follow; the reviewed commit becomes a draft pull request, CI runs, and the workspace repairs failures. When CI is green the pull request is ready for your review on GitHub: comment there to send it back, or merge it to accept the work. The workspace never merges or bypasses branch protections, and nothing is deployed to production automatically.
+
+The GitHub access needs to push branches and read and write pull requests, check runs, Actions job logs and deployments. The GitHub CLI login grants this. A `DELIVERY_TOKEN` also needs those permissions, plus workflow permission if agents may change workflow files.
 
 ## Previews, monitoring and persistence
 

@@ -74,12 +74,16 @@ export type WorkStatus =
   | "awaiting_approval"
   | "queued"
   | "implementing"
-  | "verifying"
   | "code_review"
-  | "awaiting_acceptance"
-  | "accepted"
   | "delivering"
+  /** A draft pull request while its CI checks run. */
+  | "checking"
+  /** Ready for the owner's review on GitHub; merging accepts it. */
+  | "in_review"
+  /** The pull request was merged. */
   | "delivered"
+  /** The pull request was closed without merging. */
+  | "closed"
   | "paused"
   | "failed";
 export interface WorkItem extends Entity {
@@ -92,13 +96,16 @@ export interface WorkItem extends Entity {
   dependsOn: string[];
   plan: string;
   planApprovedAt?: string;
-  acceptedAt?: string;
   baseCommit?: string;
   headCommit?: string;
-  verifiedCommit?: string;
   reviewedCommit?: string;
   branch?: string;
   pullRequest?: string;
+  pullRequestNumber?: number;
+  /** What the workspace last observed on the pull request. */
+  pullRequestState?: PullRequestState;
+  /** Pull request feedback up to this time has been handed to the implementer. */
+  feedbackCursor?: string;
   feedback?: string;
   nextMilestone?: string;
   resumeStatus?: WorkStatus;
@@ -113,6 +120,53 @@ export interface WorkItem extends Entity {
   /** The independent review of the current plan; cleared when the plan changes. */
   planReviewRunId?: string;
   findingsAcknowledgedAt?: string;
+  /** Automatic repairs since the owner last started implementation. */
+  repairRounds?: number;
+  /** The next implementation run merges current upstream first. */
+  integrateUpstream?: boolean;
+}
+export interface PullRequestCheck {
+  id: string;
+  /** The same check across reruns, where the id changes. */
+  key: string;
+  name: string;
+  status: "pending" | "passed" | "failed";
+  url?: string;
+  /** A GitHub Actions job, which the workspace can run again. */
+  rerunnable?: boolean;
+}
+export interface PullRequestState {
+  state: "open" | "merged" | "closed";
+  draft: boolean;
+  headCommit: string;
+  conflicting: boolean;
+  checks: PullRequestCheck[];
+  previewUrl?: string;
+  /** When the workspace pushed the head commit it is waiting on. */
+  pushedAt: string;
+  /** Failed checks run again once for this head commit: check id, key and when. */
+  rerun?: { id: string; key: string; at: string }[];
+  observedAt?: string;
+  /** Why the pull request could not be read, when it could not. */
+  error?: string;
+}
+/** One read of a pull request by the worker, as it reports it. */
+export interface PullRequestObservation {
+  state: PullRequestState["state"];
+  draft: boolean;
+  headCommit: string;
+  conflicting: boolean;
+  checks: (PullRequestCheck & { log?: string })[];
+  /** Comments and reviews by people, not bots. */
+  feedback: {
+    id: string;
+    author: string;
+    createdAt: string;
+    body: string;
+    path?: string;
+    line?: number;
+  }[];
+  previewUrl?: string;
 }
 export interface Repository extends Entity {
   projectId: string;
@@ -120,10 +174,7 @@ export interface Repository extends Entity {
   path: string;
   remote: string;
   defaultBranch: string;
-  verification: string[];
-  setupStatus?: "pending" | "ready" | "needs_input";
-  setupSummary?: string;
-  setupQuestion?: string;
+  setupStatus: "pending" | "ready";
 }
 export type RunRole =
   | "repository_setup"
@@ -131,7 +182,6 @@ export type RunRole =
   | "planning"
   | "plan_review"
   | "implementation"
-  | "verification"
   | "code_review"
   | "delivery";
 export interface Run extends Entity {
@@ -166,12 +216,7 @@ export interface Run extends Entity {
   /** The run that continued this one on another harness or model. */
   supersededBy?: string;
 }
-export type StopReason =
-  | "quota"
-  | "interrupted"
-  | "session_reset"
-  | "auth"
-  | "dependency";
+export type StopReason = "quota" | "interrupted" | "session_reset" | "auth";
 /** A bounded, human-readable summary of what a running agent is doing. */
 export interface RunProgress {
   steps: string[];

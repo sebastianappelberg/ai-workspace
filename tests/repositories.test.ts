@@ -52,8 +52,6 @@ function fixture() {
 const discovered = {
   path: "/managed/repo",
   defaultBranch: "develop",
-  verification: ["npm ci", "npm test"],
-  summary: "package.json and CI define npm ci followed by tests.",
 };
 
 test("GitHub references normalize and reject credentials, paths, unsupported hosts and argument injection", () => {
@@ -128,50 +126,10 @@ test("one-field connection clones without a model or work item and retains selec
     completeRun(s.store, job.run.id, job.run.leaseToken!, result);
     completeRun(s.store, job.run.id, job.run.leaseToken!, result);
     assert.equal(s.store.require("repositories", repo.id).setupStatus, "ready");
-    assert.deepEqual(s.store.require("repositories", repo.id).verification, []);
     assert.equal(s.store.list("workItems").length, before);
     assert.equal(s.store.list("runs").length, 1);
     s.models();
     workAction(s.store, "first-improvement", "plan");
-  } finally {
-    s.store.close();
-  }
-});
-
-test("repositories left waiting on old command discovery can finish setup without an answer", async () => {
-  const s = fixture();
-  try {
-    const repo = await (
-      await s.post("/api/repositories", {
-        projectId: "workspace",
-        remote: "owner/legacy",
-      })
-    ).json();
-    const original = claimRun(s.store)!;
-    completeRun(s.store, original.run.id, original.run.leaseToken!, {
-      status: "succeeded",
-      output: "Cloned",
-      repositorySetup: discovered,
-    });
-    s.store.put("repositories", {
-      ...s.store.require("repositories", repo.id),
-      setupStatus: "needs_input",
-      setupQuestion: "Which app?",
-    });
-    const response = await s.post(`/api/repositories/${repo.id}/setup`, {});
-    assert.equal(response.status, 201);
-    const retry = claimRun(s.store)!;
-    assert.equal(retry.run.harness, "system");
-    completeRun(s.store, retry.run.id, retry.run.leaseToken!, {
-      status: "succeeded",
-      output: "Cloned",
-      repositorySetup: discovered,
-    });
-    assert.equal(s.store.require("repositories", repo.id).setupStatus, "ready");
-    assert.equal(
-      s.store.require("repositories", repo.id).setupQuestion,
-      undefined,
-    );
   } finally {
     s.store.close();
   }
@@ -278,7 +236,6 @@ test("setup executor replaces interrupted clones and replays a saved result with
       conversation: undefined,
       documents: [],
       messages: [],
-      dependencyCommits: [],
       handover: "",
       diagnostics: undefined,
       repository: {
@@ -288,7 +245,6 @@ test("setup executor replaces interrupted clones and replays a saved result with
         path: "",
         remote: "https://github.com/owner/repo",
         defaultBranch: "",
-        verification: [],
         setupStatus: "pending",
       },
     },

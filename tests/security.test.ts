@@ -384,10 +384,7 @@ test("cross-project sources, repositories and documents cannot enter work contex
     const repo = await (
       await s.request("/api/repositories", {
         projectId: "workspace",
-        name: "Repo",
-        path: "/repositories/repo",
         remote: "https://github.com/owner/repo",
-        verification: ["npm test"],
       })
     ).json();
     assert.equal(

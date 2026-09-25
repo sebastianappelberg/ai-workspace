@@ -1,9 +1,8 @@
-/** A structured review or verification verdict returned by an agent. */
+/** A structured review verdict returned by an agent. */
 export interface Report {
   passed: boolean;
   findings: string[];
   summary: string;
-  commands?: { command: string; result: string }[];
 }
 const unfence = (text: string) =>
   text
@@ -19,14 +18,6 @@ function asReport(value: unknown): Report | undefined {
     passed: report.passed,
     findings: report.findings.map(String),
     summary: typeof report.summary === "string" ? report.summary : "",
-    commands: Array.isArray(report.commands)
-      ? report.commands.map(
-          (item: { command?: unknown; result?: unknown }) => ({
-            command: String(item?.command ?? ""),
-            result: String(item?.result ?? ""),
-          }),
-        )
-      : undefined,
   };
 }
 /**

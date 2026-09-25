@@ -167,13 +167,9 @@ function RepositoryCard({
   sources: SourceHandlers;
 }) {
   const [error, setError] = useState("");
-  const ready = !repository.setupStatus || repository.setupStatus === "ready";
+  const ready = repository.setupStatus === "ready";
   const resumable = run && ["paused", "failed"].includes(run.status);
-  const status = ready
-    ? "ready"
-    : repository.setupStatus === "needs_input"
-      ? "pending"
-      : run?.status || "queued";
+  const status = ready ? "ready" : run?.status || "queued";
   async function action(path: string, values: unknown) {
     setError("");
     try {
@@ -205,19 +201,6 @@ function RepositoryCard({
         <p role="status">
           Cloning the repository and detecting its default branch…
         </p>
-      )}
-      {repository.setupQuestion && (
-        <div>
-          <p>Finish connecting this repository with the new setup flow.</p>
-          <button
-            disabled={busy}
-            onClick={() =>
-              void action(`/api/repositories/${repository.id}/setup`, {})
-            }
-          >
-            Finish setup
-          </button>
-        </div>
       )}
       {resumable && (
         <>
@@ -865,7 +848,7 @@ export function App() {
                     {
                       work.filter(
                         (item) =>
-                          !["draft", "delivered", "failed"].includes(
+                          !["draft", "delivered", "closed", "failed"].includes(
                             item.status,
                           ),
                       ).length
@@ -1372,8 +1355,8 @@ export function App() {
                   />
                 ) : (
                   <Empty title="One thoughtful step at a time">
-                    Choose a work item to see its plan, reviews, and
-                    verification evidence.
+                    Choose a work item to see its plan, reviews and pull
+                    request.
                   </Empty>
                 )}
               </section>
@@ -1964,13 +1947,8 @@ const stopLabels: Record<string, string> = {
   auth: "Sign-in expired",
   interrupted: "Interrupted",
   session_reset: "Fresh session",
-  dependency: "Waiting for a prerequisite",
 };
-const reviewRoles: Run["role"][] = [
-  "plan_review",
-  "code_review",
-  "verification",
-];
+const reviewRoles: Run["role"][] = ["plan_review", "code_review"];
 /** One line that says how a run went, without opening it. */
 function runOutcome(run: Run, state: WorkspaceState) {
   if (run.status === "queued") return "Waiting to start";
@@ -1992,15 +1970,8 @@ function runOutcome(run: Run, state: WorkspaceState) {
   }
   if (reviewRoles.includes(run.role)) {
     const report = parseReport(run.output, true);
-    // A succeeded verification and a recorded review verdict are authoritative.
-    if (!report)
-      return run.role === "verification" || run.reviewPassed
-        ? "Passed"
-        : "No structured verdict";
-    if (run.role === "verification")
-      return `${report.commands?.length ?? 0} checks · ${report.passed ? "passed" : "failed"}${
-        report.passed && report.findings.length ? ` · ${gaps(report)}` : ""
-      }`;
+    // A recorded review verdict is authoritative.
+    if (!report) return run.reviewPassed ? "Passed" : "No structured verdict";
     return report.passed && !report.findings.length
       ? "Passed"
       : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`;
@@ -2015,23 +1986,14 @@ function runOutcome(run: Run, state: WorkspaceState) {
     return `Committed ${run.headCommit.slice(0, 8)}`;
   return "Done";
 }
-/** A passing verification's findings are checks it could not run. */
-const gaps = (report: Report) =>
-  `${report.findings.length} ${report.findings.length === 1 ? "gap" : "gaps"} noted`;
-function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
+function ReportView({ report }: { report: Report }) {
   const clean = report.passed && !report.findings.length;
   return (
     <div className="report">
       <p className={`verdict ${clean ? "verdict-passed" : "verdict-findings"}`}>
         {clean
-          ? role === "verification"
-            ? "✓ Checks passed"
-            : "✓ No findings"
-          : role === "verification" && report.passed
-            ? `✓ Checks passed · ${gaps(report)}`
-            : role === "verification" && !report.findings.length
-              ? "✕ Checks failed"
-              : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
+          ? "✓ No findings"
+          : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
       </p>
       {report.findings.length > 0 && (
         <ol className="findings">
@@ -2041,24 +2003,6 @@ function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
             </li>
           ))}
         </ol>
-      )}
-      {report.commands && report.commands.length > 0 && (
-        <table className="checks">
-          <thead>
-            <tr>
-              <th>Check</th>
-              <th>Result</th>
-            </tr>
-          </thead>
-          <tbody>
-            {report.commands.map((item, index) => (
-              <tr key={index}>
-                <td className="mono">{item.command}</td>
-                <td>{item.result}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       )}
       {report.summary && <Markdown className="quiet" text={report.summary} />}
     </div>
@@ -2154,14 +2098,16 @@ function RunCard({
         <Badge value={run.status} />
       </summary>
       <p className="run-card-meta">
-        {run.harness} · {run.actualModel || run.model} · {run.effort}
+        {run.harness === "system"
+          ? "System · no model used"
+          : `${run.harness} · ${run.actualModel || run.model} · ${run.effort}`}
         {took && ` · took ${took}`}
         {run.finishedAt && ` · ${date(run.finishedAt)}`}
       </p>
       {run.status === "running" ? (
         <RunActivity run={run} />
       ) : report ? (
-        <ReportView report={report} role={run.role} />
+        <ReportView report={report} />
       ) : run.status === "succeeded" ? (
         <Markdown text={run.output || "No output recorded."} />
       ) : (
@@ -2765,10 +2711,10 @@ function BlockerBox({
         <div className="button-row">
           <button disabled={busy} onClick={() => void act("resume")}>
             {blocker.kind === "review_findings"
-              ? run?.role === "plan_review"
-                ? "Decide on the findings"
-                : "Repair the findings"
-              : "Resume"}
+              ? "Repair the findings"
+              : blocker.kind === "ci_failed"
+                ? "Repair the failures"
+                : "Resume"}
           </button>
           {run && ["failed", "paused"].includes(run.status) && (
             <SourceActions
@@ -2790,6 +2736,78 @@ function BlockerBox({
     </div>
   );
 }
+/** The work item's pull request: where to review it, its CI and its preview. */
+function PullRequestPanel({ item }: { item: WorkItem }) {
+  const pr = item.pullRequestState;
+  const failed = pr?.checks.filter((check) => check.status === "failed") || [];
+  const pending =
+    pr?.checks.filter((check) => check.status === "pending") || [];
+  const summary = !pr
+    ? ""
+    : pr.checks.length === 0
+      ? "No CI checks reported"
+      : failed.length
+        ? `${failed.length} of ${pr.checks.length} checks failed`
+        : pending.length
+          ? `${pending.length} of ${pr.checks.length} checks running`
+          : `All ${pr.checks.length} checks passed`;
+  return (
+    <div className="pull-request">
+      <div className="button-row">
+        <a
+          className="button"
+          href={item.pullRequest}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {item.status === "in_review" ? "Review" : "Open"} pull request
+          {item.pullRequestNumber ? ` #${item.pullRequestNumber}` : ""} ↗
+        </a>
+        {pr?.previewUrl && (
+          <a
+            className="button secondary"
+            href={pr.previewUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Open preview ↗
+          </a>
+        )}
+      </div>
+      {pr && (
+        <details className="pull-request-checks">
+          <summary>
+            {pr.draft ? "Draft · " : ""}
+            {summary}
+          </summary>
+          {pr.checks.length > 0 && (
+            <ul>
+              {pr.checks.map((check) => (
+                <li key={check.id} className={`check check-${check.status}`}>
+                  {check.status === "passed"
+                    ? "✓"
+                    : check.status === "failed"
+                      ? "✕"
+                      : "…"}{" "}
+                  {check.url ? (
+                    <a href={check.url} target="_blank" rel="noreferrer">
+                      {check.name}
+                    </a>
+                  ) : (
+                    check.name
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
+      )}
+      {pr?.error && (
+        <p className="error">Could not read the pull request: {pr.error}</p>
+      )}
+    </div>
+  );
+}
 /** A one-line status for the work list: what the item is waiting for. */
 function workHint(item: WorkItem, state: WorkspaceState) {
   const runs = state.runs.filter((run) => run.workItemId === item.id);
@@ -2807,6 +2825,8 @@ function workHint(item: WorkItem, state: WorkspaceState) {
         : "Waiting for your reply";
   }
   if (item.status === "awaiting_approval") return "Review done; your decision";
+  if (item.status === "in_review") return "Pull request ready for your review";
+  if (item.status === "checking") return "CI is running on the draft";
   return "";
 }
 /** Whether a work item is still being shaped in its plan chat. */
@@ -2853,11 +2873,6 @@ function WorkDetail({
   const evidence = runs
     .filter((run) => !["planning", "plan_review"].includes(run.role))
     .reverse();
-  const verified = parseReport(
-    evidence.find((run) => run.role === "verification")?.output || "",
-  );
-  const verificationGaps =
-    verified?.passed && verified.findings.length ? gaps(verified) : "";
   return (
     <>
       <div className="detail-heading">
@@ -2936,49 +2951,21 @@ function WorkDetail({
           {!blocker && (
             <div className="approval-box">
               <span className="eyebrow">YOUR NEXT DECISION</span>
-              {item.status === "awaiting_acceptance" ? (
-                <>
-                  <p>
-                    Verify the result and review the evidence below. Final
-                    acceptance authorizes delivery through a branch and pull
-                    request.
-                  </p>
-                  {verificationGaps && (
-                    <p className="quiet">
-                      Verification passed with {verificationGaps}: checks it
-                      could not run. Read them in its report below before
-                      accepting.
-                    </p>
-                  )}
-                  <button
-                    disabled={busy}
-                    onClick={() => void onAction("accept").catch(() => {})}
-                  >
-                    Accept and authorize delivery
-                  </button>
-                </>
-              ) : (
-                <p>
-                  {item.status === "delivered"
-                    ? "This work has been delivered."
-                    : item.status === "accepted"
-                      ? "Delivery is authorized and waiting for a slot."
-                      : "Work is moving through the agreed workflow. Follow the evidence below."}
-                </p>
-              )}
+              <p>
+                {item.status === "in_review"
+                  ? "Review the pull request on GitHub. Merging accepts the work; comments and requested changes go back to the agent."
+                  : item.status === "checking"
+                    ? "The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review."
+                    : item.status === "delivered"
+                      ? "The pull request was merged."
+                      : item.status === "closed"
+                        ? "The pull request was closed without merging."
+                        : "Work is moving through the agreed workflow. Follow the evidence below."}
+              </p>
             </div>
           )}
-          {item.pullRequest && (
-            <a
-              className="button secondary"
-              href={item.pullRequest}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open pull request ↗
-            </a>
-          )}
-          {item.status === "awaiting_acceptance" && (
+          {item.pullRequest && <PullRequestPanel item={item} />}
+          {["checking", "in_review"].includes(item.status) && (
             <form
               className="feedback-form"
               onSubmit={(event) => {
@@ -2988,7 +2975,10 @@ function WorkDetail({
                   .catch(() => {});
               }}
             >
-              <Field label="Feedback for the next pass">
+              <Field
+                label="Feedback for the next pass"
+                hint="Or comment on the pull request; the agent picks up comments there too."
+              >
                 <textarea
                   required
                   rows={3}
@@ -3016,8 +3006,7 @@ function WorkDetail({
           ))}
           {!evidence.length && (
             <p className="quiet">
-              Implementation, verification and code review will be recorded
-              here.
+              Implementation, code review and delivery will be recorded here.
             </p>
           )}
           <details className="disclosure">
@@ -3100,12 +3089,12 @@ function EditorDialog({
   const readyRepositories = state.repositories.filter(
     (repository) =>
       repository.projectId === project?.id &&
-      (!repository.setupStatus || repository.setupStatus === "ready"),
+      repository.setupStatus === "ready",
   );
   const conversationRepositories = state.repositories.filter(
     (repository) =>
       repository.projectId === conversationProjectId &&
-      (!repository.setupStatus || repository.setupStatus === "ready"),
+      repository.setupStatus === "ready",
   );
   const titles: Record<Exclude<Modal, null>, string> = {
     project: "Make space for a project",
@@ -3507,14 +3496,10 @@ function EditorDialog({
                     <option
                       key={item.id}
                       value={item.id}
-                      disabled={
-                        !!item.setupStatus && item.setupStatus !== "ready"
-                      }
+                      disabled={item.setupStatus !== "ready"}
                     >
                       {item.name}
-                      {item.setupStatus && item.setupStatus !== "ready"
-                        ? " (setting up)"
-                        : ""}
+                      {item.setupStatus !== "ready" ? " (setting up)" : ""}
                     </option>
                   ))}
               </select>
@@ -3544,7 +3529,7 @@ function EditorDialog({
                 .filter(
                   (item) =>
                     item.projectId === project?.id &&
-                    item.status !== "delivered" &&
+                    !["delivered", "closed"].includes(item.status) &&
                     item.id !== workItem?.id,
                 )
                 .map((item) => (
@@ -3560,7 +3545,8 @@ function EditorDialog({
                 ))}
               {!state.workItems.some(
                 (item) =>
-                  item.projectId === project?.id && item.status !== "delivered",
+                  item.projectId === project?.id &&
+                  !["delivered", "closed"].includes(item.status),
               ) && <small>No unfinished work to depend on.</small>}
             </fieldset>
             <Field label="Previously agreed next milestone (optional)">
@@ -3912,8 +3898,8 @@ function SettingsView({
             />
           </Field>
           <Field
-            label="Code review repair rounds"
-            hint="Plan reviews run once and come back to you; code review findings are repaired automatically up to this limit."
+            label="Automatic repair rounds"
+            hint="Plan reviews run once and come back to you. Code review findings and failed CI checks are repaired automatically, sharing this many rounds each time you start implementation."
           >
             <input
               type="number"

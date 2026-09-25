@@ -34,7 +34,7 @@ function setup() {
     path: "/selected/repo",
     remote: "https://github.com/example/workspace",
     defaultBranch: "main",
-    verification: [],
+    setupStatus: "ready",
   });
   const request = async (path: string, body?: unknown) => {
     const response = await app.request(`${config.origin}${path}`, {
@@ -178,9 +178,6 @@ test("monitor incidents become production-gated fixes through their attention it
     assert.equal(fix.body.status, "draft");
     assert.match(fix.body.notice, /reviewed plan/);
     assert.match(fix.body.sources[0].evidence, /HTTP 503 upstream/);
-    const legacy = await request(`/api/monitors/${monitor.id}/investigate`, {});
-    assert.equal(legacy.body.productionChange, true);
-    assert.match(legacy.body.sources[0].evidence, /HTTP 503 upstream/);
   } finally {
     store.close();
   }
@@ -308,7 +305,7 @@ test("implementing directly skips planning and agents can pause to ask", () => {
     });
     assert.notEqual(resumed.run.id, asked.run.id);
     assert.equal(resumed.run.checkpoint, "I need a decision.");
-    assert.equal(store.require("workItems", work.id).status, "verifying");
+    assert.equal(store.require("workItems", work.id).status, "code_review");
   } finally {
     store.close();
   }

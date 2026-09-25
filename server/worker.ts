@@ -9,6 +9,8 @@ import {
   type ExecutionResult,
 } from "./execution.ts";
 import { updateAgentImage, harnessCatalogs } from "./harnesses.ts";
+import { applyPullRequestActions, readPullRequest } from "./github-pulls.ts";
+import type { PullRequestActions, PullRequestTarget } from "./pull-requests.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3000";
 const token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
@@ -79,9 +81,6 @@ async function run(job: Job) {
         status: stopping ? "paused" : "failed",
         output: String(error),
         agentStarted: job.run.agentStarted || false,
-        stopReason: /prerequisite/i.test(String(error))
-          ? "dependency"
-          : undefined,
       };
     }
     if (stopping && result.status !== "succeeded") {
@@ -149,6 +148,35 @@ async function refreshHarnesses() {
     console.error(`Harness catalog: ${String(error)}`);
   }
 }
+// Pull requests are followed from here, with the delivery credential, so the
+// application never calls GitHub on a work item's behalf.
+const pullRequestInterval = 30_000;
+let pullRequestWatch: Promise<void> | undefined;
+let lastPullRequestWatch = 0;
+async function watchPullRequests() {
+  const targets = (await api("/pull-requests")) as PullRequestTarget[];
+  if (!targets.length) return;
+  const token =
+    config.deliveryToken ||
+    ((await api("/github/token")) as { token?: string }).token;
+  for (const target of targets) {
+    try {
+      if (!token)
+        throw new Error(
+          "Connect GitHub in the workspace to follow this pull request",
+        );
+      const { nodeId, ...observation } = await readPullRequest(target, token);
+      const actions = (await api(`/pull-requests/${target.workItemId}`, {
+        observation,
+      })) as PullRequestActions;
+      await applyPullRequestActions(target, nodeId, actions, token);
+    } catch (error) {
+      await api(`/pull-requests/${target.workItemId}`, {
+        error: String(error).slice(0, 1000),
+      }).catch((reported) => console.error(String(reported)));
+    }
+  }
+}
 process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
 while (!stopping) {
@@ -157,6 +185,17 @@ while (!stopping) {
     harnessCheck = refreshHarnesses().finally(() => {
       harnessCheck = undefined;
     });
+  }
+  if (
+    !pullRequestWatch &&
+    Date.now() - lastPullRequestWatch > pullRequestInterval
+  ) {
+    lastPullRequestWatch = Date.now();
+    pullRequestWatch = watchPullRequests()
+      .catch((error) => console.error(`Pull requests: ${String(error)}`))
+      .finally(() => {
+        pullRequestWatch = undefined;
+      });
   }
   try {
     const job = (await api("/claim")) as Job | null;

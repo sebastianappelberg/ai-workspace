@@ -437,89 +437,6 @@ test("durable successful results reconcile without starting a container or repea
   }
 });
 
-test("verification chooses checks during the work run and requires a passing verdict on the same commit", async () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-verification-"));
-  const head = "a".repeat(40);
-  const workId = "verification-work";
-  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
-  const auth = join(root, "codex-auth.json");
-  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
-  const context = {
-    work: { id: workId, headCommit: head },
-    repository: { verification: [] },
-  } as unknown as Job["context"];
-  const config = {
-    root,
-    repositoryRoot: root,
-    image: "fixture-image",
-    codexAuthFile: auth,
-  };
-  try {
-    const gap = "Browser tests could not run: Chromium is unavailable";
-    for (const [verdict, expected, executed, findings] of [
-      [undefined, "failed", true, []],
-      [false, "failed", true, ["npm test failed"]],
-      [true, "failed", false, []],
-      [true, "succeeded", true, []],
-      // A passing verdict lists checks it could not run as gaps.
-      [true, "succeeded", true, [gap]],
-    ] as const) {
-      const run: Job["run"] = {
-        ...entity(
-          `verification-${String(verdict)}-${String(executed)}-${findings.length}`,
-        ),
-        projectId: "workspace",
-        workItemId: workId,
-        role: "verification",
-        harness: "codex",
-        model: "chosen-model",
-        effort: "high",
-        status: "running",
-        attempt: 1,
-        checkpoint: "",
-        output: "",
-      };
-      const fakeDocker: typeof command = async (_executable, args) => {
-        if (args[0] === "inspect")
-          return args.includes("{{.State.ExitCode}}")
-            ? { code: 0, stdout: "0", stderr: "" }
-            : { code: 1, stdout: "", stderr: "missing" };
-        if (args[0] === "create") {
-          assert.ok(args.includes("chosen-model"));
-          assert.match(args.join(" "), /choose relevant noninteractive checks/);
-          assert.match(args.join(" "), /npx playwright install chromium/);
-        }
-        if (args[0] === "logs") {
-          const answer =
-            verdict === undefined
-              ? "Tests passed"
-              : JSON.stringify({
-                  passed: verdict,
-                  findings,
-                  commands: [
-                    { command: "npm test", result: "Observed result" },
-                  ],
-                  summary: "Ran npm test against the current commit.",
-                });
-          return {
-            code: 0,
-            stdout: `${executed ? `${JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "npm test" } })}\n` : ""}${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
-            stderr: "",
-          };
-        }
-        if (args.includes("rev-parse"))
-          return { code: 0, stdout: head, stderr: "" };
-        return { code: 0, stdout: "", stderr: "" };
-      };
-      const result = await executeJob({ run, context }, config, fakeDocker);
-      assert.equal(result.status, expected);
-      assert.equal(result.headCommit, head);
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("only a plain Playwright version from a real lockfile selects a prepared browser", () => {
   const repo = mkdtempSync(join(tmpdir(), "workspace-lockfile-"));
   const lock = (version: string, v1 = false) =>
@@ -563,6 +480,7 @@ test("the worker prepares browsers without checkout or credentials and agents mo
   const workId = "browser-work";
   const repo = join(root, workId, "repo");
   mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(root, workId, "base-commit"), head);
   writeFileSync(
     join(repo, "package-lock.json"),
     JSON.stringify({
@@ -578,15 +496,9 @@ test("the worker prepares browsers without checkout or credentials and agents mo
     codexAuthFile: auth,
   };
   const context = {
-    work: { id: workId, headCommit: head },
-    repository: { verification: [] },
+    work: { id: workId, plan: "" },
   } as unknown as Job["context"];
-  const answer = JSON.stringify({
-    passed: true,
-    findings: [],
-    commands: [{ command: "npm run test:browser", result: "passed" }],
-    summary: "Browser tests passed.",
-  });
+  const answer = "Browser tests passed.";
   try {
     // A failed preparation is retried only after a wait; a prepared version
     // is not installed again.
@@ -622,10 +534,10 @@ test("the worker prepares browsers without checkout or credentials and agents mo
         return { code: 0, stdout: "", stderr: "" };
       };
       const run: Job["run"] = {
-        ...entity(`browser-verification-${index}`),
+        ...entity(`browser-implementation-${index}`),
         projectId: "workspace",
         workItemId: workId,
-        role: "verification",
+        role: "implementation",
         harness: "codex",
         model: "chosen-model",
         effort: "high",
@@ -728,16 +640,466 @@ test("an agent question ends the run without implementation handover, keeping pa
     assert.equal(result.question, "Keep the old flag?");
     assert.equal(result.output, "Partial change made.");
     assert.equal(result.headCommit, undefined);
-    assert.ok(
-      commands.some((c) => c.includes("Checkpoint before owner question")),
-    );
-    assert.ok(
-      !commands.some((c) =>
-        c.includes("Implement approved workspace work item"),
-      ),
+    const commits = commands.filter((c) => c.includes("COMMIT_MESSAGE="));
+    assert.equal(commits.length, 1);
+    assert.match(
+      commits[0],
+      /COMMIT_MESSAGE=Checkpoint before owner question: Workspace work item\n\nWorkspace work item question-work, run question-run\./,
     );
     assert.ok(!result.artifacts?.some((a) => a.name === "handover.md"));
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a review without a verdict fails durably, so resuming reviews again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-verdict-"));
+  const workId = "verdict-work";
+  const head = "a".repeat(40);
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  try {
+    const fakeDocker: typeof command = async (_executable, args) => {
+      if (args[0] === "inspect")
+        return args.includes("{{.State.ExitCode}}")
+          ? { code: 0, stdout: "0", stderr: "" }
+          : { code: 1, stdout: "", stderr: "missing" };
+      if (args.includes("rev-parse"))
+        return { code: 0, stdout: head, stderr: "" };
+      if (args[0] === "logs")
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Looks mostly fine." } })}\n{"type":"turn.completed"}`,
+          stderr: "",
+        };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const run: Job["run"] = {
+      ...entity("verdict-run"),
+      projectId: "workspace",
+      workItemId: workId,
+      role: "code_review",
+      harness: "codex",
+      model: "chosen-model",
+      effort: "high",
+      status: "running",
+      attempt: 1,
+      checkpoint: "",
+      output: "",
+    };
+    const job = {
+      run,
+      context: {
+        work: { id: workId, plan: "", headCommit: head },
+      } as unknown as Job["context"],
+    };
+    const result = await executeJob(job, config, fakeDocker);
+    assert.equal(result.status, "failed");
+    assert.equal(result.reviewPassed, undefined);
+    assert.match(result.output, /no structured verdict/);
+    const durable = JSON.parse(
+      readFileSync(join(root, workId, "runs", run.id, "result.json"), "utf8"),
+    );
+    assert.equal(durable.status, "failed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a merge left unresolved by a stopped run is continued, not restarted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-merge-"));
+  const workId = "merge-work";
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  try {
+    const commands: string[] = [];
+    const fakeDocker: typeof command = async (_executable, args) => {
+      const line = args.join(" ");
+      commands.push(line);
+      if (args[0] === "inspect")
+        return args.includes("{{.State.ExitCode}}")
+          ? { code: 0, stdout: "0", stderr: "" }
+          : { code: 1, stdout: "", stderr: "missing" };
+      if (line.endsWith("--verify MERGE_HEAD"))
+        return { code: 0, stdout: "pending-upstream\n", stderr: "" };
+      if (line.endsWith("rev-parse origin/main"))
+        return { code: 0, stdout: "newer-upstream\n", stderr: "" };
+      if (args[0] === "create")
+        assert.match(line, /\/context\/integration\.txt exists/);
+      if (args[0] === "logs")
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Resolved." } })}\n{"type":"turn.completed"}`,
+          stderr: "",
+        };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const run: Job["run"] = {
+      ...entity("merge-run"),
+      projectId: "workspace",
+      workItemId: workId,
+      role: "implementation",
+      harness: "codex",
+      model: "chosen-model",
+      effort: "high",
+      status: "running",
+      attempt: 1,
+      checkpoint: "",
+      output: "",
+    };
+    const result = await executeJob(
+      {
+        run,
+        context: {
+          work: { id: workId, plan: "" },
+          repository: {
+            remote: "https://github.com/owner/repo",
+            defaultBranch: "main",
+          },
+        } as unknown as Job["context"],
+      },
+      config,
+      fakeDocker,
+    );
+    assert.equal(result.status, "succeeded");
+    assert.ok(!commands.some((c) => c.includes("checkout -B")));
+    assert.ok(!commands.some((c) => c.includes("merge --no-edit")));
+    assert.match(
+      readFileSync(
+        join(root, workId, "runs", "merge-run", "context", "integration.txt"),
+        "utf8",
+      ),
+      /stopped while merging upstream pending-upstream/,
+    );
+    // The review diff is taken against the upstream actually being merged.
+    assert.equal(result.baseCommit, "pending-upstream");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** An implementation run over a fixture checkout, with a scripted Docker. */
+async function implement(
+  work: Record<string, unknown>,
+  answer: string,
+  docker: (line: string) => { code: number; stdout: string } | undefined,
+  prepare?: (root: string) => void,
+) {
+  const root = mkdtempSync(join(tmpdir(), "workspace-implement-"));
+  const workId = String(work.id);
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  prepare?.(join(root, workId));
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const commands: string[] = [];
+  const fakeDocker: typeof command = async (_executable, args) => {
+    const line = args.join(" ");
+    commands.push(line);
+    const scripted = docker(line);
+    if (scripted) return { stderr: "", ...scripted };
+    if (args[0] === "inspect")
+      return args.includes("{{.State.ExitCode}}")
+        ? { code: 0, stdout: "0", stderr: "" }
+        : { code: 1, stdout: "", stderr: "missing" };
+    if (line.endsWith("--verify MERGE_HEAD"))
+      return { code: 1, stdout: "", stderr: "" };
+    if (args[0] === "logs")
+      return {
+        code: 0,
+        stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
+        stderr: "",
+      };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const run: Job["run"] = {
+    ...entity("implement-run"),
+    projectId: "workspace",
+    workItemId: workId,
+    role: "implementation",
+    harness: "codex",
+    model: "chosen-model",
+    effort: "high",
+    status: "running",
+    attempt: 1,
+    checkpoint: "",
+    output: "",
+  };
+  try {
+    const result = await executeJob(
+      {
+        run,
+        context: {
+          work: { plan: "", title: "Rename the flag", ...work },
+          repository: {
+            remote: "https://github.com/owner/repo",
+            defaultBranch: "main",
+          },
+        } as unknown as Job["context"],
+      },
+      {
+        root,
+        repositoryRoot: root,
+        image: "fixture-image",
+        codexAuthFile: auth,
+      },
+      fakeDocker,
+    );
+    return { result, commands };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("an unresolved upstream merge is never committed, whether the agent finishes or asks", async () => {
+  const pending = (line: string) =>
+    line.endsWith("--verify MERGE_HEAD")
+      ? { code: 0, stdout: "upstream-commit\n" }
+      : line.includes("conflict-check-index")
+        ? { code: 0, stdout: "Conflict markers remain:\n+<<<<<<< HEAD\n" }
+        : undefined;
+  const finished = await implement({ id: "conflict-work" }, "Done.", pending);
+  assert.equal(finished.result.status, "failed");
+  assert.match(
+    finished.result.output,
+    /unresolved conflicts, so nothing was committed/,
+  );
+  assert.match(finished.result.output, /<<<<<<< HEAD/);
+  assert.equal(finished.result.headCommit, undefined);
+  assert.ok(!finished.commands.some((c) => c.includes("COMMIT_MESSAGE=")));
+  const asked = await implement(
+    { id: "conflict-work" },
+    'Which side wins?\n```question\n{"question":"Keep both flags?"}\n```',
+    pending,
+  );
+  assert.equal(asked.result.question, "Keep both flags?");
+  assert.ok(!asked.commands.some((c) => c.includes("COMMIT_MESSAGE=")));
+  // A resolved merge is committed with the work item's name.
+  const resolved = await implement({ id: "conflict-work" }, "Done.", (line) =>
+    line.endsWith("--verify MERGE_HEAD")
+      ? { code: 0, stdout: "upstream-commit\n" }
+      : undefined,
+  );
+  assert.equal(resolved.result.status, "succeeded");
+  assert.ok(
+    resolved.commands.some((c) =>
+      c.includes(
+        "COMMIT_MESSAGE=Rename the flag\n\nWorkspace work item conflict-work, run implement-run.",
+      ),
+    ),
+  );
+});
+
+test("upstream is merged when a cycle starts, not during repair rounds", async () => {
+  const baseCommit = (dir: string) =>
+    writeFileSync(join(dir, "base-commit"), "earlier-upstream");
+  const upstream = (line: string) =>
+    line.endsWith("rev-parse origin/main")
+      ? { code: 0, stdout: "newer-upstream\n" }
+      : undefined;
+  const repair = await implement(
+    { id: "repair-work" },
+    "Fixed.",
+    upstream,
+    baseCommit,
+  );
+  assert.equal(repair.result.status, "succeeded");
+  assert.equal(repair.result.baseCommit, "earlier-upstream");
+  assert.ok(!repair.commands.some((c) => c.includes("upstream.bundle")));
+  assert.ok(!repair.commands.some((c) => c.includes("merge --no-edit")));
+  const cycle = await implement(
+    { id: "repair-work", integrateUpstream: true },
+    "Implemented.",
+    upstream,
+    baseCommit,
+  );
+  assert.equal(cycle.result.baseCommit, "newer-upstream");
+  assert.ok(cycle.commands.some((c) => c.includes("upstream.bundle")));
+  assert.ok(
+    cycle.commands.some((c) => c.endsWith("merge --no-edit newer-upstream")),
+  );
+});
+
+test("delivery pushes only the reviewed commit and keeps one draft pull request up to date", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-delivery-"));
+  const workId = "delivery-work";
+  const head = "b".repeat(40);
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const originalFetch = globalThis.fetch;
+  const requests: { method: string; url: string; body?: any }[] = [];
+  let existing: unknown[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit = {}) => {
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ method: init.method || "GET", url: String(url), body });
+    assert.equal(
+      (init.headers as Record<string, string>).Authorization,
+      "Bearer fixture-token",
+    );
+    if (String(url).includes("/pulls?state=open"))
+      return new Response(JSON.stringify(existing));
+    if (String(url).endsWith("/graphql"))
+      return new Response(JSON.stringify({ data: {} }));
+    return new Response(
+      JSON.stringify({
+        number: 7,
+        node_id: "PR_7",
+        html_url: "https://github.com/owner/repo/pull/7",
+        draft: true,
+      }),
+    );
+  }) as typeof fetch;
+  const context = (reviewedCommit = head) =>
+    ({
+      work: {
+        id: workId,
+        title: "Rename the flag",
+        description: "Rename the confusing flag.",
+        plan: "1. Rename it",
+        headCommit: head,
+        reviewedCommit,
+      },
+      repository: {
+        remote: "https://github.com/owner/repo",
+        defaultBranch: "main",
+      },
+      pullRequestNotes: {
+        implementation: [
+          "Renamed the flag. Read server/app.ts closely.",
+          "Kept the old flag as an alias, as the review asked.",
+        ],
+        review: "No remaining issues.",
+      },
+    }) as unknown as Job["context"];
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    deliveryToken: "fixture-token",
+  };
+  const run = (id: string): Job["run"] => ({
+    ...entity(id),
+    projectId: "workspace",
+    workItemId: workId,
+    role: "delivery",
+    harness: "system",
+    model: "system",
+    effort: "",
+    status: "running",
+    attempt: 1,
+    checkpoint: "",
+    output: "",
+  });
+  try {
+    const commands: string[] = [];
+    const fakeDocker: typeof command = async (_executable, args) => {
+      commands.push(args.join(" "));
+      if (args[0] === "inspect") return { code: 1, stdout: "", stderr: "" };
+      if (args.includes("rev-parse"))
+        return { code: 0, stdout: head, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    await assert.rejects(
+      executeJob(
+        { run: run("unreviewed"), context: context("c".repeat(40)) },
+        config,
+        fakeDocker,
+      ),
+      /reviewed current commit/,
+    );
+    assert.ok(!commands.some((c) => c.includes("DELIVERY_HEAD=")));
+    const created = await executeJob(
+      { run: run("first"), context: context() },
+      config,
+      fakeDocker,
+    );
+    assert.equal(created.status, "succeeded");
+    assert.equal(created.pullRequest, "https://github.com/owner/repo/pull/7");
+    assert.equal(created.pullRequestNumber, 7);
+    assert.equal(created.headCommit, head);
+    assert.ok(commands.some((c) => c.includes(`DELIVERY_HEAD=${head}`)));
+    assert.ok(!commands.some((c) => c.includes("--force")));
+    const opened = requests.find(
+      (r) => r.method === "POST" && r.url.endsWith("/pulls"),
+    )!;
+    assert.equal(opened.body.draft, true);
+    assert.equal(opened.body.head, `workspace/${workId}`);
+    assert.match(opened.body.body, /Rename the confusing flag/);
+    assert.match(
+      opened.body.body,
+      /## What changed\n\nRenamed the flag\. Read server\/app\.ts closely\.\n\n### Round 2\n\nKept the old flag as an alias/,
+    );
+    assert.match(
+      opened.body.body,
+      /## Independent review\n\nNo remaining issues\./,
+    );
+    assert.match(opened.body.body, /<summary>Approved plan<\/summary>/);
+    // The next push updates the same pull request and makes it a draft again.
+    requests.length = 0;
+    existing = [
+      {
+        number: 7,
+        node_id: "PR_7",
+        html_url: "https://github.com/owner/repo/pull/7",
+        draft: false,
+      },
+    ];
+    await executeJob(
+      { run: run("second"), context: context() },
+      config,
+      fakeDocker,
+    );
+    assert.ok(
+      !requests.some((r) => r.method === "POST" && r.url.endsWith("/pulls")),
+    );
+    assert.ok(
+      requests.some((r) => r.method === "PATCH" && r.url.endsWith("/pulls/7")),
+    );
+    const draft = requests.find((r) => r.url.endsWith("/graphql"))!;
+    assert.match(draft.body.query, /convertPullRequestToDraft/);
+    assert.equal(draft.body.variables.id, "PR_7");
+    // Commits pushed by someone else are never overwritten.
+    const rejected: typeof command = async (_executable, args) =>
+      args.some((a) => a.startsWith("DELIVERY_HEAD="))
+        ? { code: 1, stdout: "", stderr: " ! [rejected] (fetch first)" }
+        : fakeDocker(_executable, args);
+    await assert.rejects(
+      executeJob({ run: run("third"), context: context() }, config, rejected),
+      /has commits the workspace did not push/,
+    );
+    // A protected branch refuses the push for its own reason.
+    const protectedBranch: typeof command = async (_executable, args) =>
+      args.some((a) => a.startsWith("DELIVERY_HEAD="))
+        ? {
+            code: 1,
+            stdout: "",
+            stderr: " ! [remote rejected] (protected branch hook declined)",
+          }
+        : fakeDocker(_executable, args);
+    await assert.rejects(
+      executeJob(
+        { run: run("fourth"), context: context() },
+        config,
+        protectedBranch,
+      ),
+      (error: Error) =>
+        /protected branch hook declined/.test(error.message) &&
+        !/did not push/.test(error.message),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
     rmSync(root, { recursive: true, force: true });
   }
 });

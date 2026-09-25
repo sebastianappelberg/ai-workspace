@@ -40,27 +40,20 @@ test("stopped work explains itself in the owner's terms", () => {
     "question",
   );
   const review = blocker(
-    {},
-    { role: "planning", status: "succeeded" },
+    { repairRounds: 1 },
+    { role: "implementation", status: "succeeded" },
     {
-      role: "plan_review",
+      role: "code_review",
       status: "succeeded",
       reviewPassed: false,
       output:
-        '```json\n{"passed":false,"findings":["Name the tests","Handle cron"],"summary":"Two gaps."}\n```',
-    },
-    {
-      role: "plan_review",
-      status: "succeeded",
-      reviewPassed: false,
-      output:
-        '{"passed":false,"findings":["Name the tests"],"summary":"One gap."}',
+        '```json\n{"passed":false,"findings":["Name the tests"],"summary":"One gap."}\n```',
     },
   )!;
   assert.equal(review.kind, "review_findings");
   assert.equal(
     review.title,
-    "Independent plan review found 1 issue after 2 rounds",
+    "Independent code review found 1 issue after 2 rounds",
   );
   assert.deepEqual(review.findings, ["Name the tests"]);
   assert.equal(review.detail, "One gap.");
@@ -98,26 +91,15 @@ test("stopped work explains itself in the owner's terms", () => {
     )!.kind,
     "interrupted",
   );
-  assert.equal(
-    blocker(
-      { status: "failed" },
-      {
-        role: "implementation",
-        output:
-          "Error: Prerequisite dep must be merged into main before implementation.",
-      },
-    )!.kind,
-    "dependency",
-  );
   const failed = blocker(
     { status: "failed" },
     {
-      role: "verification",
+      role: "implementation",
       output: `${"noise\n".repeat(50)}npm test failed\nExpected 2 but received 1`,
     },
   )!;
   assert.equal(failed.kind, "failed");
-  assert.equal(failed.title, "The verification run failed");
+  assert.equal(failed.title, "The implementation run failed");
   assert.ok(failed.detail.endsWith("Expected 2 but received 1"));
   assert.ok(failed.detail.split("\n").length <= 6);
 });
@@ -127,10 +109,4 @@ test("verdicts gate strictly but display leniently", () => {
     'Here is my verdict: {"passed":true,"findings":[],"summary":"ok"}';
   assert.equal(parseReport(prose), undefined);
   assert.equal(parseReport(prose, true)?.passed, true);
-  const verification = parseReport(
-    '{"passed":true,"findings":[],"commands":[{"command":"npm test","result":"74 passed"}],"summary":"ok"}',
-  );
-  assert.deepEqual(verification?.commands, [
-    { command: "npm test", result: "74 passed" },
-  ]);
 });

@@ -566,8 +566,7 @@ main {
 .badge-healthy,
 .badge-succeeded,
 .badge-delivered,
-.badge-resolved,
-.badge-accepted {
+.badge-resolved {
   background: #e8f0e1;
   color: #5a8150;
 }
@@ -584,17 +583,17 @@ main {
   color: #9c824d;
 }
 .badge-awaiting_approval,
-.badge-awaiting_acceptance {
+.badge-in_review {
   background: #ede8d9;
   color: #968049;
 }
 .badge-running,
 .badge-implementing,
-.badge-verifying,
 .badge-planning,
 .badge-code_review,
 .badge-plan_review,
-.badge-delivering {
+.badge-delivering,
+.badge-checking {
   background: #e7eeec;
   color: #5b8375;
 }
@@ -2326,24 +2325,6 @@ dialog > .secondary {
 .findings .checkbox {
   align-items: flex-start;
 }
-.checks {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11px;
-  margin: 8px 0 12px;
-}
-.checks th,
-.checks td {
-  border-bottom: 1px solid #edf0e8;
-  padding: 6px 8px;
-  text-align: left;
-  vertical-align: top;
-}
-.checks th {
-  font-size: 10px;
-  color: #7d877d;
-  font-weight: 600;
-}
 
 /* Why work stopped */
 .blocker {
@@ -2508,4 +2489,23 @@ dialog > .secondary {
     max-height: none;
     padding-top: 4px;
   }
+}
+
+.pull-request {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.pull-request-checks ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.check-passed {
+  color: #5a8150;
+}
+.check-failed {
+  color: #a36543;
 }

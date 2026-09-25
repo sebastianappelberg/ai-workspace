@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import { Server } from "node:http";
 import { resolve } from "node:path";
 import { Store, entity, now } from "./store.ts";
 import { readConfig } from "./auth.ts";
@@ -91,6 +92,10 @@ const close = () => {
     store.close();
     process.exit(0);
   });
+  // Open browser tabs hold /api/events streams that never end on their own,
+  // so close() would wait forever. Let ordinary requests finish, then drop the rest.
+  if (server instanceof Server)
+    setTimeout(() => server.closeAllConnections(), 2_000);
 };
 process.on("SIGTERM", close);
 process.on("SIGINT", close);

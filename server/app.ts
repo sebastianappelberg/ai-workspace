@@ -13,7 +13,6 @@ import { projectDiagnostics, redactDiagnostics } from "./diagnostics.ts";
 import { createGitHubConnection, type GitHubConnection } from "./github.ts";
 import {
   connectRepository,
-  enqueueRepositorySetup,
   repositorySetupSchema,
   resolveRepositoryAttention,
 } from "./repositories.ts";
@@ -36,7 +35,7 @@ import {
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import { createMonitor, report } from "./monitoring.ts";
-import type { WorkItem } from "../shared/types.ts";
+import { observePullRequest, watchedPullRequests } from "./pull-requests.ts";
 const text = z.string().trim().min(1).max(200_000);
 const harnessModel = z.object({
   harness: z.enum(["codex", "claude"]),
@@ -157,6 +156,59 @@ export function createApp(
     await next();
   });
   app.post("/api/worker/claim", (c) => c.json(claimRun(store)));
+  app.post("/api/worker/pull-requests", (c) =>
+    c.json(watchedPullRequests(store)),
+  );
+  app.post("/api/worker/pull-requests/:id", async (c) => {
+    const bounded = (max: number) => z.string().max(max);
+    const input = z
+      .object({
+        error: bounded(1000).optional(),
+        observation: z
+          .object({
+            state: z.enum(["open", "merged", "closed"]),
+            draft: z.boolean(),
+            headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+            conflicting: z.boolean(),
+            checks: z
+              .array(
+                z.object({
+                  id: bounded(300),
+                  key: bounded(400),
+                  name: bounded(300),
+                  status: z.enum(["pending", "passed", "failed"]),
+                  url: bounded(2000).optional(),
+                  rerunnable: z.boolean().optional(),
+                  log: bounded(8000).optional(),
+                }),
+              )
+              .max(200),
+            feedback: z
+              .array(
+                z.object({
+                  id: bounded(100),
+                  author: bounded(100),
+                  createdAt: z.iso.datetime(),
+                  body: bounded(4000),
+                  path: bounded(1000).optional(),
+                  line: z.number().int().optional(),
+                }),
+              )
+              .max(300),
+            previewUrl: z.url().max(2000).optional(),
+          })
+          .optional(),
+      })
+      .refine((value) => !!value.error !== !!value.observation)
+      .parse(await c.req.json());
+    return c.json(
+      observePullRequest(
+        store,
+        c.req.param("id"),
+        input.observation || { error: input.error! },
+      ),
+    );
+  });
   app.post("/api/worker/github/token", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json({ token: await github.token() });
@@ -277,11 +329,11 @@ export function createApp(
         // Validated against the project when applied to the work item.
         details: z.unknown().optional(),
         stopReason: z
-          .enum(["quota", "interrupted", "session_reset", "auth", "dependency"])
+          .enum(["quota", "interrupted", "session_reset", "auth"])
           .optional(),
         retryAt: z.iso.datetime().optional(),
         pullRequest: z.url().optional(),
-        invalidated: z.boolean().optional(),
+        pullRequestNumber: z.number().int().positive().optional(),
         repositorySetup: repositorySetupSchema.optional(),
         artifacts: z
           .array(
@@ -769,7 +821,6 @@ export function createApp(
           "address_findings",
           "approve",
           "feedback",
-          "accept",
           "resume",
           "approve_production",
           "implement",
@@ -823,68 +874,13 @@ export function createApp(
     return c.json(continueWith(store, c.req.param("id"), input), 201);
   });
   app.post("/api/repositories", async (c) => {
-    const body = await c.req.json();
-    if (!("path" in body)) {
-      const input = z
-        .object({ projectId: id, remote: text.max(1000) })
-        .parse(body);
-      return c.json(
-        connectRepository(store, input.projectId, input.remote),
-        201,
-      );
-    }
-    // Preserve explicitly registered existing clones for older clients.
     const input = z
-      .object({
-        projectId: id,
-        name: title,
-        path: text.max(1000),
-        remote: z
-          .string()
-          .regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/),
-        defaultBranch: z
-          .string()
-          .regex(/^[A-Za-z0-9][\w./-]*$/)
-          .refine((s) => !s.includes(".."))
-          .default("main"),
-        verification: z.array(text.max(2000)).max(20).default([]),
-      })
-      .parse(body);
-    store.require("projects", input.projectId);
-    if (!input.path.startsWith("/"))
-      throw new Error("Repository path must be absolute");
-    if (
-      store
-        .list("repositories")
-        .some((r) => r.path === input.path || r.remote === input.remote)
-    )
-      throw new Error("Repository is already registered");
-    return c.json(store.put("repositories", { ...entity(), ...input }), 201);
-  });
-  app.post("/api/repositories/:id/setup", async (c) => {
-    return c.json(
-      store.transaction(() => {
-        const repo = store.require("repositories", c.req.param("id"));
-        if (repo.setupStatus !== "needs_input")
-          throw new Error("No setup question is pending");
-        return enqueueRepositorySetup(store, repo.id);
-      }),
-      201,
-    );
+      .object({ projectId: id, remote: text.max(1000) })
+      .parse(await c.req.json());
+    return c.json(connectRepository(store, input.projectId, input.remote), 201);
   });
   app.post("/api/monitors", async (c) =>
     c.json(createMonitor(store, await c.req.json()), 201),
-  );
-  app.post("/api/monitors/:id/investigate", (c) =>
-    c.json(
-      store.transaction(
-        () =>
-          createWorkItem(store, {
-            sources: [{ kind: "monitor", id: c.req.param("id") }],
-          }).workItem,
-      ),
-      201,
-    ),
   );
   app.post("/api/attention/:id/read", (c) =>
     c.json(
