@@ -12,7 +12,11 @@ import type {
   WorkStatus,
 } from "../shared/types.ts";
 import { parseReport } from "../shared/reports.ts";
-import { outputTail, workBlocker } from "../shared/blockers.ts";
+import {
+  continueProblem,
+  outputTail,
+  workBlocker,
+} from "../shared/blockers.ts";
 import { extractActionBlocks } from "./actions.ts";
 import {
   captureSources,
@@ -55,20 +59,36 @@ export function attention(
     readAt: undefined,
   });
 }
-function resolveAttention(store: Store, id: string) {
+function resolveAttention(
+  store: Store,
+  id: string,
+  kind?: "approval" | "acceptance" | "run" | "reply",
+) {
   for (const a of store
     .list("attention")
-    .filter((a) => a.subjectId === id && !a.resolvedAt))
+    .filter(
+      (a) => a.subjectId === id && !a.resolvedAt && (!kind || a.kind === kind),
+    ))
     store.put("attention", { ...a, resolvedAt: now() });
+}
+/** A one-off harness and model for a run that continues a stopped one. */
+export interface RunOverride {
+  harness: "codex" | "claude";
+  model: string;
+  effort: string;
+  /** The stopped run this one continues. */
+  supersedes: string;
 }
 export function enqueue(
   store: Store,
   role: RunRole,
   work?: WorkItem,
   conversationId?: string,
+  override?: RunOverride,
 ): Run {
   const settings = store.require("settings", "settings");
   const config =
+    override ||
     settings.roles[
       role === "plan_review" || role === "code_review"
         ? "review"
@@ -97,8 +117,13 @@ export function enqueue(
     throw new Error("This item already has an active run");
   const previous = store
     .list("runs")
-    .filter((r) =>
-      work ? r.workItemId === work.id : r.conversationId === conversationId,
+    .filter(
+      (r) =>
+        (work
+          ? r.workItemId === work.id
+          : r.conversationId === conversationId) &&
+        !r.supersededBy &&
+        r.id !== override?.supersedes,
     );
   if (work && role === "implementation" && !work.planApprovedAt)
     throw new Error("Implementation requires an approved plan");
@@ -113,31 +138,22 @@ export function enqueue(
     throw new Error(
       "Delivery requires acceptance of the verified and reviewed commit",
     );
-  if (role === "plan_review" || role === "code_review") {
-    const author = previous
-      .filter(
-        (r) =>
-          r.role === (role === "plan_review" ? "planning" : "implementation") &&
-          r.status === "succeeded",
-      )
-      .at(-1);
-    if (!author || author.harness === config.harness)
-      throw new Error("Review must use a harness independent of the author");
-  }
+  // Reviews may use any harness and model; a fresh session gives them fresh eyes.
   // Chat turns continue the same native session, so the agent keeps what it
-  // already explored. A missing session falls back to a fresh one.
-  const sessionId = ["planning", "conversation"].includes(role)
-    ? previous
-        .filter(
-          (r) =>
-            r.role === role &&
-            r.status === "succeeded" &&
-            !r.purpose &&
-            r.harness === config.harness &&
-            r.sessionId,
-        )
-        .at(-1)?.sessionId
-    : undefined;
+  // already explored. A missing session falls back to a fresh one. A run on a
+  // switched harness or model always starts fresh from the durable context,
+  // as does the turn after one continued elsewhere: an older session of this
+  // harness never saw that turn.
+  const lastTurn =
+    ["planning", "conversation"].includes(role) && !override
+      ? previous
+          .filter(
+            (r) => r.role === role && r.status === "succeeded" && !r.purpose,
+          )
+          .at(-1)
+      : undefined;
+  const sessionId =
+    lastTurn?.harness === config.harness ? lastTurn.sessionId : undefined;
   const run = store.put("runs", {
     ...entity(),
     workItemId: work?.id,
@@ -152,7 +168,9 @@ export function enqueue(
     effort: config.effort,
     status: "queued",
     attempt: previous.filter((r) => r.role === role).length + 1,
-    checkpoint: previous.slice(-1)[0]?.output || "",
+    checkpoint: override
+      ? store.require("runs", override.supersedes).checkpoint
+      : previous.slice(-1)[0]?.output || "",
     output: "",
   });
   if (work && roleState[role])
@@ -198,6 +216,52 @@ export interface WorkActionOptions {
   findings?: string[];
   /** Approves a plan although its independent review raised findings. */
   acknowledgeFindings?: boolean;
+}
+/**
+ * Continues a stopped run on another harness or model, for example after a
+ * usage limit. The stopped run is superseded rather than changed, so the new
+ * run gets its own execution record and a fresh native session, while the work
+ * item's checkout and plan carry over.
+ */
+export function continueWith(
+  store: Store,
+  runId: string,
+  choice: Omit<RunOverride, "supersedes">,
+) {
+  return store.transaction(() => {
+    const run = store.require("runs", runId);
+    const work = run.workItemId
+      ? store.require("workItems", run.workItemId)
+      : undefined;
+    const problem = continueProblem(run, store.list("runs"), work);
+    if (problem) throw new Error(problem);
+    if (!choice.model.trim()) throw new Error("Choose a model");
+    const stopped = store.put("runs", {
+      ...run,
+      status: "failed",
+      retryAt: undefined,
+      leaseToken: undefined,
+      leaseUntil: undefined,
+    });
+    const queued = enqueue(store, run.role, work, run.conversationId, {
+      ...choice,
+      supersedes: run.id,
+    });
+    // A continued wrap-up must still produce the draft, not a chat reply.
+    const next = run.purpose
+      ? store.put("runs", { ...queued, purpose: run.purpose })
+      : queued;
+    store.put("runs", { ...stopped, supersededBy: next.id });
+    if (work)
+      store.put("workItems", {
+        ...store.require("workItems", work.id),
+        status: roleState[run.role] || "queued",
+        resumeStatus: undefined,
+      });
+    // The owner has acted on the usage limit or sign-in notice.
+    resolveAttention(store, (work?.id || run.conversationId)!, "run");
+    return next;
+  });
 }
 export function workAction(
   store: Store,
@@ -1123,7 +1187,10 @@ export function completeRun(
     }
     const rounds = store
       .list("runs")
-      .filter((r) => r.workItemId === work.id && r.role === run.role).length;
+      .filter(
+        (r) =>
+          r.workItemId === work.id && r.role === run.role && !r.supersededBy,
+      ).length;
     // Code review repairs automatically within the approved plan, up to a limit.
     const retryCodeReview = () => {
       if (rounds >= store.require("settings", "settings").maxReviewAttempts) {

@@ -35,6 +35,7 @@ import {
 } from "../shared/models";
 import {
   workBlocker,
+  continueProblem,
   outputTail,
   stopReason,
   type Blocker,
@@ -590,6 +591,10 @@ export function App() {
   };
   const workAction = (id: string, action: string) =>
     void mutate(`/api/work-items/${id}/actions`, { action }).catch(() => {});
+  const continueRun: ContinueHandler = async (runId, choice) => {
+    const next = await mutate(`/api/runs/${runId}/continue-with`, choice);
+    setToast(`Continuing with ${next.harness} · ${next.model}`);
+  };
   function switchProject(id: string) {
     setProjectId(id);
     go("overview");
@@ -1188,6 +1193,14 @@ export function App() {
                                   handlers={sources}
                                 />
                               )}
+                              {canContinueElsewhere(run, state) && (
+                                <ContinueWith
+                                  run={run}
+                                  state={state}
+                                  busy={busy}
+                                  onContinue={continueRun}
+                                />
+                              )}
                             </div>
                           ),
                         )}
@@ -1322,6 +1335,7 @@ export function App() {
                     }}
                     state={state}
                     busy={busy}
+                    onContinue={continueRun}
                     onAction={async (action, feedback, options) => {
                       await mutate(`/api/work-items/${selected}/actions`, {
                         action,
@@ -1711,6 +1725,66 @@ type WorkActionHandler = (
   feedback?: string,
   options?: { findings?: string[]; acknowledgeFindings?: boolean },
 ) => Promise<void>;
+type ContinueHandler = (
+  runId: string,
+  choice: Settings["roles"]["planning"],
+) => Promise<void>;
+/** A usage limit or expired sign-in is tied to one harness, not the task. */
+const canContinueElsewhere = (run: Run, state: WorkspaceState) =>
+  !continueProblem(
+    run,
+    state.runs,
+    state.workItems.find((w) => w.id === run.workItemId),
+  );
+/** Continues a stopped run on another harness or model instead of waiting. */
+function ContinueWith({
+  run,
+  state,
+  busy,
+  onContinue,
+}: {
+  run: Run;
+  state: WorkspaceState;
+  busy: boolean;
+  onContinue: ContinueHandler;
+}) {
+  const other: Harness = run.harness === "claude" ? "codex" : "claude";
+  const roles = state.settings[0]?.roles;
+  // Start from how Settings already uses the other harness, if it does.
+  const config = (roles &&
+    Object.values(roles).find((role) => role.harness === other)) || {
+    harness: other,
+    model: "",
+    effort: "high",
+  };
+  return (
+    <details className="disclosure continue-with">
+      <summary>Continue with another model</summary>
+      <form
+        className="feedback-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          void onContinue(run.id, {
+            harness: form.get("continue.harness") as Harness,
+            model: String(form.get("continue.model") || ""),
+            effort: String(form.get("continue.effort") || ""),
+          }).catch(() => {});
+        }}
+      >
+        <p className="quiet">
+          A fresh session picks up from the saved context and working checkout.
+        </p>
+        <HarnessFields
+          role="continue"
+          config={config}
+          catalogs={state.harnesses || []}
+        />
+        <button disabled={busy}>Continue now</button>
+      </form>
+    </details>
+  );
+}
 const activeStatuses: Run["status"][] = ["queued", "running"];
 const stopLabels: Record<string, string> = {
   quota: "Usage limit",
@@ -1728,6 +1802,13 @@ const reviewRoles: Run["role"][] = [
 function runOutcome(run: Run, state: WorkspaceState) {
   if (run.status === "queued") return "Waiting to start";
   if (run.status === "running") return "In progress";
+  if (run.supersededBy) {
+    const reason = stopReason(run);
+    const next = state.runs.find((r) => r.id === run.supersededBy);
+    return `${reason ? stopLabels[reason] : "Stopped"} · continued with ${
+      next ? `${next.harness} · ${next.model}` : "another model"
+    }`;
+  }
   if (run.status !== "succeeded") {
     const reason = stopReason(run);
     return reason
@@ -1744,7 +1825,9 @@ function runOutcome(run: Run, state: WorkspaceState) {
         ? "Passed"
         : "No structured verdict";
     if (run.role === "verification")
-      return `${report.commands?.length ?? 0} checks · ${report.passed ? "passed" : "failed"}`;
+      return `${report.commands?.length ?? 0} checks · ${report.passed ? "passed" : "failed"}${
+        report.passed && report.findings.length ? ` · ${gaps(report)}` : ""
+      }`;
     return report.passed && !report.findings.length
       ? "Passed"
       : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`;
@@ -1759,6 +1842,9 @@ function runOutcome(run: Run, state: WorkspaceState) {
     return `Committed ${run.headCommit.slice(0, 8)}`;
   return "Done";
 }
+/** A passing verification's findings are checks it could not run. */
+const gaps = (report: Report) =>
+  `${report.findings.length} ${report.findings.length === 1 ? "gap" : "gaps"} noted`;
 function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
   const clean = report.passed && !report.findings.length;
   return (
@@ -1768,9 +1854,11 @@ function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
           ? role === "verification"
             ? "✓ Checks passed"
             : "✓ No findings"
-          : role === "verification" && !report.findings.length
-            ? "✕ Checks failed"
-            : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
+          : role === "verification" && report.passed
+            ? `✓ Checks passed · ${gaps(report)}`
+            : role === "verification" && !report.findings.length
+              ? "✕ Checks failed"
+              : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
       </p>
       {report.findings.length > 0 && (
         <ol className="findings">
@@ -2439,6 +2527,7 @@ function BlockerBox({
   busy,
   sources,
   onAction,
+  onContinue,
 }: {
   blocker: Blocker;
   item: WorkItem;
@@ -2446,6 +2535,7 @@ function BlockerBox({
   busy: boolean;
   sources: SourceHandlers;
   onAction: WorkActionHandler;
+  onContinue: ContinueHandler;
 }) {
   const [answer, setAnswer] = useState("");
   const run = state.runs.find((r) => r.id === blocker.runId);
@@ -2516,6 +2606,14 @@ function BlockerBox({
           )}
         </div>
       )}
+      {run && canContinueElsewhere(run, state) && (
+        <ContinueWith
+          run={run}
+          state={state}
+          busy={busy}
+          onContinue={onContinue}
+        />
+      )}
     </div>
   );
 }
@@ -2560,6 +2658,7 @@ function WorkDetail({
   state,
   busy,
   onAction,
+  onContinue,
   onEdit,
   onPreview,
 }: {
@@ -2570,6 +2669,7 @@ function WorkDetail({
   state: WorkspaceState;
   busy: boolean;
   onAction: WorkActionHandler;
+  onContinue: ContinueHandler;
 }) {
   const [feedback, setFeedback] = useState("");
   const [tab, setTab] = useState<"chat" | "plan">("chat");
@@ -2580,6 +2680,11 @@ function WorkDetail({
   const evidence = runs
     .filter((run) => !["planning", "plan_review"].includes(run.role))
     .reverse();
+  const verified = parseReport(
+    evidence.find((run) => run.role === "verification")?.output || "",
+  );
+  const verificationGaps =
+    verified?.passed && verified.findings.length ? gaps(verified) : "";
   return (
     <>
       <div className="detail-heading">
@@ -2596,6 +2701,7 @@ function WorkDetail({
           busy={busy}
           sources={sources}
           onAction={onAction}
+          onContinue={onContinue}
         />
       )}
       {planning ? (
@@ -2664,6 +2770,13 @@ function WorkDetail({
                     acceptance authorizes delivery through a branch and pull
                     request.
                   </p>
+                  {verificationGaps && (
+                    <p className="quiet">
+                      Verification passed with {verificationGaps}: checks it
+                      could not run. Read them in its report below before
+                      accepting.
+                    </p>
+                  )}
                   <button
                     disabled={busy}
                     onClick={() => void onAction("accept").catch(() => {})}

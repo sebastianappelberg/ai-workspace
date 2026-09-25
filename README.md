@@ -38,7 +38,7 @@ The server binds to loopback. Production requires GitHub OAuth and an allowed ow
 1. Capture a thought in Everyday or start a project conversation. Messages are saved before harness setup. Configure a model and use **Ask for a response** when ready.
 2. Use **Wrap up** to request a distilled draft or write one yourself. Review it, select its sources, and save a new document or revision. Earlier revisions and conversation sources remain available.
 3. Edit the AI Workspace project direction and add resource/visual-reference links. Connect a repository, then edit the seeded **Complete the first workspace improvement** draft with one small outcome.
-4. Configure exact subscription-supported model identifiers in Settings. Planning/implementation use Codex by default; independent reviews use Claude. The worker records requested model and effort, plus actual model identity when the native harness reports it.
+4. Configure exact subscription-supported model identifiers in Settings. Planning/implementation use Codex by default and reviews use Claude, but any harness and model can review any author: each review starts a fresh session. When a run hits a usage limit, its blocker offers **Continue with another model** to carry on immediately on another harness or model instead of waiting for the reset. The worker records requested model and effort, plus actual model identity when the native harness reports it.
 5. Use Attention for work failures and decisions, with optional browser notifications while the workspace is open.
 
 ## Enable native execution

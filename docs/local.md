@@ -38,7 +38,7 @@ Follow the CLI's browser/device-code instructions. Codex requests file-backed su
 
 Alternatively, set `CODEX_AUTH_FILE` and `CLAUDE_CREDENTIALS_FILE` in `.env.local` to existing compatible subscription credential files. A macOS Keychain login is not automatically available inside a Linux container. API-key-only credentials are rejected. Never paste credential contents into the workspace's conversations. See [official OpenAI documentation on headless login](https://developers.openai.com/codex/auth) and [Claude authentication](https://code.claude.com/docs/en/authentication) for browser/login troubleshooting.
 
-In the running workspace, open **Settings** and select explicit model identifiers available to your subscriptions for conversation, planning, implementation and review. Keep Codex for the first three and Claude for independent review. Models can differ by role. `CODEX_MODEL` and `CLAUDE_MODEL` in `.env.local` supply defaults only before the first database initialization; Settings controls subsequent changes.
+In the running workspace, open **Settings** and select explicit model identifiers available to your subscriptions for conversation, planning, implementation and review. Any role may use either harness; reviews always start a fresh session, so the same harness and model can review its own work. Models can differ by role. `CODEX_MODEL` and `CLAUDE_MODEL` in `.env.local` supply defaults only before the first database initialization; Settings controls subsequent changes.
 
 Check readiness:
 

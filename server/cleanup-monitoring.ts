@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import type { Store } from "./store.ts";
 import {
   capturedInvestigationWhere,
+  capturedMonitorSourceWhere,
   structuralOperationsWhere,
 } from "./legacy-operations.ts";
 
@@ -116,6 +117,11 @@ function copiedEvidencePaths(root: string, monitorIds: Set<string>): string[] {
   }
   return matches;
 }
+const sourceKinds: Record<string, string> = {
+  conversation: "conversations",
+  run: "runs",
+  attention: "attention",
+};
 export function inventoryMonitoring(
   store: Store,
   database: string,
@@ -135,7 +141,8 @@ export function inventoryMonitoring(
     for (const item of rows(store, kind)) mark(kind, item.id);
   for (const item of rows(store, "meta"))
     if (item.id.startsWith("monitoring:")) mark("meta", item.id);
-  for (const item of rows(store, "attention"))
+  const attention = rows(store, "attention");
+  for (const item of attention)
     if (item.kind === "incident" || has("monitors", item.subjectId))
       mark("attention", item.id);
   const review: CleanupManifest["review"] = [];
@@ -148,6 +155,19 @@ export function inventoryMonitoring(
       [...monitorIds].some((id) => content.includes(id))
     );
   };
+  const monitorSource = (value: unknown) =>
+    Array.isArray(value) &&
+    value.some((source) => {
+      if (!source || typeof source !== "object") return false;
+      if (source.kind === "monitor") return true;
+      if (source.kind !== "attention") return false;
+      const evidence = String(source.evidence || "");
+      return (
+        has("attention", source.id) ||
+        (evidence.includes("\nMonitor ") &&
+          evidence.includes("\nObserved status:"))
+      );
+    });
   const works = rows(store, "workItems");
   const cleanupComplete =
     store.get("meta", "cleanup:operations-removal")?.value === "complete";
@@ -159,6 +179,7 @@ export function inventoryMonitoring(
       !cleanupComplete;
     if (
       captured ||
+      monitorSource(item.sources) ||
       monitors.some(
         (monitor) =>
           item.projectId === monitor.projectId &&
@@ -180,6 +201,17 @@ export function inventoryMonitoring(
       });
     }
   }
+  const conversations = rows(store, "conversations");
+  for (const conversation of conversations)
+    if (monitorSource(conversation.sources)) {
+      mark("conversations", conversation.id);
+      review.push({
+        kind: "conversations",
+        id: conversation.id,
+        reason:
+          "Captured monitor source; export useful decisions and links before applying",
+      });
+    }
   const runs = rows(store, "runs");
   for (const run of runs)
     if (copiedEvidence(run.output) || copiedEvidence(run.checkpoint)) {
@@ -194,35 +226,77 @@ export function inventoryMonitoring(
           "Contains copied monitor evidence; export useful decisions and links",
       });
     }
+  // Fix / Ask agent sources copy the evidence of the conversation, run or
+  // attention item they reference, and plan chats belong to their work item.
+  const derived = (value: unknown) =>
+    Array.isArray(value) &&
+    value.some(
+      (source) =>
+        source &&
+        typeof source === "object" &&
+        has(sourceKinds[source.kind], source.id),
+    );
   let changed = true;
   while (changed) {
     changed = false;
     for (const item of works)
+      if (!has("workItems", item.id) && derived(item.sources)) {
+        mark("workItems", item.id);
+        changed = true;
+        review.push({
+          kind: "workItems",
+          id: item.id,
+          reason:
+            "Created from a monitor investigation source; export decisions and links",
+        });
+      }
+    for (const item of works)
       if (
+        has("workItems", item.id) &&
+        typeof item.conversationId === "string" &&
+        mark("conversations", item.conversationId)
+      )
+        changed = true;
+    for (const conv of conversations)
+      if (!has("conversations", conv.id) && derived(conv.sources)) {
+        mark("conversations", conv.id);
+        changed = true;
+        review.push({
+          kind: "conversations",
+          id: conv.id,
+          reason:
+            "Started from a monitor investigation source; export decisions and links",
+        });
+      }
+    for (const item of works)
+      if (
+        !has("workItems", item.id) &&
         Array.isArray(item.dependsOn) &&
         item.dependsOn.some((id) => has("workItems", id))
       ) {
-        if (mark("workItems", item.id)) {
-          changed = true;
-          review.push({
-            kind: "workItems",
-            id: item.id,
-            reason:
-              "Downstream of monitor investigation; export decisions and links",
-          });
-        }
+        mark("workItems", item.id);
+        changed = true;
+        review.push({
+          kind: "workItems",
+          id: item.id,
+          reason:
+            "Downstream of monitor investigation; export decisions and links",
+        });
       }
-  }
-  const conversations = rows(store, "conversations");
-  changed = true;
-  while (changed) {
-    changed = false;
     for (const run of runs)
       if (
         has("workItems", run.workItemId) ||
         has("conversations", run.conversationId)
       )
         if (mark("runs", run.id)) changed = true;
+    for (const item of attention)
+      if (
+        (has("workItems", item.subjectId) ||
+          has("runs", item.subjectId) ||
+          has("conversations", item.subjectId)) &&
+        mark("attention", item.id)
+      )
+        changed = true;
     for (const conv of conversations)
       if (has("runs", conv.diagnosticRunId))
         if (mark("conversations", conv.id)) {
@@ -322,7 +396,7 @@ export function inventoryMonitoring(
         });
     }
   }
-  for (const item of rows(store, "attention"))
+  for (const item of attention)
     if (
       has("workItems", item.subjectId) ||
       has("runs", item.subjectId) ||
@@ -562,16 +636,28 @@ export function applyMonitoringCleanup(
     )
   )
     linked.push("revisions");
+  const deletedSource = (value: unknown) =>
+    Array.isArray(value) &&
+    value.some(
+      (source) =>
+        source &&
+        typeof source === "object" &&
+        deleted(sourceKinds[source.kind], source.id),
+    );
   if (
     rows(store, "workItems").some(
       (r) =>
         (Array.isArray(r.dependsOn) &&
           r.dependsOn.some((id) => deleted("workItems", id))) ||
         (Array.isArray(r.documentIds) &&
-          r.documentIds.some((id) => deleted("documents", id))),
+          r.documentIds.some((id) => deleted("documents", id))) ||
+        deleted("conversations", r.conversationId) ||
+        deletedSource(r.sources),
     )
   )
     linked.push("workItems");
+  if (rows(store, "conversations").some((r) => deletedSource(r.sources)))
+    linked.push("conversations");
   if (
     rows(store, "artifacts").some(
       (r) => deleted("runs", r.runId) || deleted("workItems", r.workItemId),
@@ -588,7 +674,7 @@ export function applyMonitoringCleanup(
     linked.push("attention");
   const legacy = store.db
     .prepare(
-      `SELECT 1 FROM records WHERE ${structuralOperationsWhere}${wasComplete ? "" : ` OR (${capturedInvestigationWhere})`} LIMIT 1`,
+      `SELECT 1 FROM records WHERE ${structuralOperationsWhere} OR (${capturedMonitorSourceWhere})${wasComplete ? "" : ` OR (${capturedInvestigationWhere})`} LIMIT 1`,
     )
     .get();
   if (linked.length || legacy)

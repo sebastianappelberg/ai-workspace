@@ -8,6 +8,7 @@ import {
   cpSync,
   readFileSync,
   symlinkSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +23,8 @@ import {
   credentials,
   returnCredentials,
   readAgentFile,
+  playwrightVersion,
+  browserRetryMs,
   type Job,
 } from "../server/execution.ts";
 import { entity, Store } from "../server/store.ts";
@@ -452,14 +455,19 @@ test("verification chooses checks during the work run and requires a passing ver
     codexAuthFile: auth,
   };
   try {
-    for (const [verdict, expected, executed] of [
-      [undefined, "failed", true],
-      [false, "failed", true],
-      [true, "failed", false],
-      [true, "succeeded", true],
+    const gap = "Browser tests could not run: Chromium is unavailable";
+    for (const [verdict, expected, executed, findings] of [
+      [undefined, "failed", true, []],
+      [false, "failed", true, ["npm test failed"]],
+      [true, "failed", false, []],
+      [true, "succeeded", true, []],
+      // A passing verdict lists checks it could not run as gaps.
+      [true, "succeeded", true, [gap]],
     ] as const) {
       const run: Job["run"] = {
-        ...entity(`verification-${String(verdict)}-${String(executed)}`),
+        ...entity(
+          `verification-${String(verdict)}-${String(executed)}-${findings.length}`,
+        ),
         projectId: "workspace",
         workItemId: workId,
         role: "verification",
@@ -479,6 +487,7 @@ test("verification chooses checks during the work run and requires a passing ver
         if (args[0] === "create") {
           assert.ok(args.includes("chosen-model"));
           assert.match(args.join(" "), /choose relevant noninteractive checks/);
+          assert.match(args.join(" "), /npx playwright install chromium/);
         }
         if (args[0] === "logs") {
           const answer =
@@ -486,7 +495,7 @@ test("verification chooses checks during the work run and requires a passing ver
               ? "Tests passed"
               : JSON.stringify({
                   passed: verdict,
-                  findings: verdict ? [] : ["npm test failed"],
+                  findings,
                   commands: [
                     { command: "npm test", result: "Observed result" },
                   ],
@@ -505,6 +514,155 @@ test("verification chooses checks during the work run and requires a passing ver
       const result = await executeJob({ run, context }, config, fakeDocker);
       assert.equal(result.status, expected);
       assert.equal(result.headCommit, head);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("only a plain Playwright version from a real lockfile selects a prepared browser", () => {
+  const repo = mkdtempSync(join(tmpdir(), "workspace-lockfile-"));
+  const lock = (version: string, v1 = false) =>
+    writeFileSync(
+      join(repo, "package-lock.json"),
+      JSON.stringify(
+        v1
+          ? { dependencies: { "playwright-core": { version } } }
+          : { packages: { "node_modules/playwright-core": { version } } },
+      ),
+    );
+  try {
+    assert.equal(playwrightVersion(repo), undefined);
+    lock("1.58.2");
+    assert.equal(playwrightVersion(repo), "1.58.2");
+    lock("1.59.0-alpha.1", true);
+    assert.equal(playwrightVersion(repo), "1.59.0-alpha.1");
+    lock("1.58.2 && curl evil");
+    assert.equal(playwrightVersion(repo), undefined);
+    lock("latest");
+    assert.equal(playwrightVersion(repo), undefined);
+    const outside = join(repo, "..", `lock-${Date.now()}.json`);
+    writeFileSync(
+      outside,
+      JSON.stringify({
+        packages: { "node_modules/playwright-core": { version: "1.0.0" } },
+      }),
+    );
+    rmSync(join(repo, "package-lock.json"));
+    symlinkSync(outside, join(repo, "package-lock.json"));
+    assert.equal(playwrightVersion(repo), undefined, "links are not followed");
+    rmSync(outside);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("the worker prepares browsers without checkout or credentials and agents mount them read-only", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-browsers-"));
+  const head = "a".repeat(40);
+  const workId = "browser-work";
+  const repo = join(root, workId, "repo");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(
+    join(repo, "package-lock.json"),
+    JSON.stringify({
+      packages: { "node_modules/playwright-core": { version: "1.58.2" } },
+    }),
+  );
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture-image",
+    codexAuthFile: auth,
+  };
+  const context = {
+    work: { id: workId, headCommit: head },
+    repository: { verification: [] },
+  } as unknown as Job["context"];
+  const answer = JSON.stringify({
+    passed: true,
+    findings: [],
+    commands: [{ command: "npm run test:browser", result: "passed" }],
+    summary: "Browser tests passed.",
+  });
+  try {
+    // A failed preparation is retried only after a wait; a prepared version
+    // is not installed again.
+    for (const [index, [prepared, installs, waited, mounted]] of [
+      [false, true, false, false],
+      [true, false, false, false],
+      [true, true, true, true],
+      [true, false, false, true],
+    ].entries()) {
+      if (waited) {
+        const past = new Date(Date.now() - browserRetryMs - 1000);
+        utimesSync(join(root, ".browsers", ".failed-1.58.2"), past, past);
+      }
+      const calls: string[][] = [];
+      const fakeDocker: typeof command = async (_executable, args) => {
+        calls.push(args);
+        if (args.includes("PLAYWRIGHT_VERSION=1.58.2"))
+          return prepared
+            ? { code: 0, stdout: "", stderr: "" }
+            : { code: 1, stdout: "", stderr: "download failed" };
+        if (args[0] === "inspect")
+          return args.includes("{{.State.ExitCode}}")
+            ? { code: 0, stdout: "0", stderr: "" }
+            : { code: 1, stdout: "", stderr: "missing" };
+        if (args[0] === "logs")
+          return {
+            code: 0,
+            stdout: `${JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "npm run test:browser" } })}\n${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: answer } })}\n{"type":"turn.completed"}`,
+            stderr: "",
+          };
+        if (args.includes("rev-parse"))
+          return { code: 0, stdout: head, stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const run: Job["run"] = {
+        ...entity(`browser-verification-${index}`),
+        projectId: "workspace",
+        workItemId: workId,
+        role: "verification",
+        harness: "codex",
+        model: "chosen-model",
+        effort: "high",
+        status: "running",
+        attempt: 1,
+        checkpoint: "",
+        output: "",
+      };
+      const result = await executeJob({ run, context }, config, fakeDocker);
+      assert.equal(result.status, "succeeded");
+      const prepare = calls.find((args) =>
+        args.includes("PLAYWRIGHT_VERSION=1.58.2"),
+      );
+      assert.equal(!!prepare, installs);
+      const mounts = prepare?.join(" ") || "";
+      if (installs) {
+        assert.match(mounts, /PLAYWRIGHT_SKIP_BROWSER_GC=1/);
+        assert.match(
+          mounts,
+          new RegExp(`src=${join(root, ".browsers")},dst=/ms-playwright `),
+        );
+        assert.doesNotMatch(
+          mounts,
+          /dst=\/repo|dst=\/home\/agent|dst=\/context/,
+        );
+        assert.doesNotMatch(mounts, /TOKEN|auth/i);
+      }
+      const create = calls.find((args) => args[0] === "create")!.join(" ");
+      if (mounted) {
+        assert.match(create, /dst=\/ms-playwright,readonly/);
+        assert.match(create, /PLAYWRIGHT_BROWSERS_PATH=\/ms-playwright/);
+      } else
+        assert.doesNotMatch(
+          create,
+          /dst=\/ms-playwright|PLAYWRIGHT_BROWSERS_PATH=\/ms-playwright/,
+          "a failed preparation leaves agents their own download",
+        );
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

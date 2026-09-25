@@ -75,6 +75,26 @@ test("fresh databases preserve ordinary notes across reopen and deployment gates
     assert.deepEqual(counts(), [0, 0]);
     legacy(store, "monitors", "old-monitor", { name: "Old job" });
     assert.deepEqual(counts(), [1, 1]);
+    store.db
+      .prepare("DELETE FROM records WHERE kind='monitors' AND id='old-monitor'")
+      .run();
+    legacy(store, "workItems", "source-work", {
+      description: "Fix the failure described in the attached source",
+      sources: [{ kind: "monitor", id: "old-monitor" }],
+    });
+    assert.deepEqual(counts(), [1, 1]);
+    legacy(store, "conversations", "source-conversation", {
+      sources: [
+        {
+          kind: "attention",
+          id: "removed-incident",
+          evidence:
+            "Attention: Old job failed\n\nMonitor Old job (old-monitor)\nObserved status: failing",
+        },
+      ],
+    });
+    assert.deepEqual(counts(), [2, 2]);
+    assert.throws(() => new Store(database), /cleanup is required/);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });
@@ -217,6 +237,14 @@ test("clean backup verifies before an isolated restore; legacy backup is rejecte
     });
     legacyStore.close();
     const oldArchive = join(root, "legacy.tar.gz");
+    pack(oldArchive);
+    assert.throws(() => verifyCleanBackup(oldArchive), /legacy operations/);
+    const sourceStore = new Store(dbPath, { allowLegacy: true });
+    sourceStore.db.prepare("DELETE FROM records WHERE kind='monitors'").run();
+    legacy(sourceStore, "conversations", "old-source-conversation", {
+      sources: [{ kind: "monitor", id: "old-monitor" }],
+    });
+    sourceStore.close();
     pack(oldArchive);
     assert.throws(() => verifyCleanBackup(oldArchive), /legacy operations/);
   } finally {
@@ -374,6 +402,128 @@ test("cleanup removes progressed investigations and their descendants, retains g
     path: "copied-artifact",
     mime: "text/plain",
   });
+  const monitorEvidence =
+    "Monitor Old job (old-monitor)\nObserved status: failing\nRecent observations: failure";
+  const incidentEvidence = `Attention: Old job failed\n\n${monitorEvidence}`;
+  for (const [id, source] of [
+    [
+      "source-work",
+      { kind: "monitor", id: "old-monitor", evidence: monitorEvidence },
+    ],
+    [
+      "incident-work",
+      { kind: "attention", id: "old-incident", evidence: incidentEvidence },
+    ],
+  ] as const)
+    legacy(store, "workItems", id, {
+      projectId: "workspace",
+      title: `Fix: ${id}`,
+      description: "Fix the failure described in the attached source",
+      sources: [source],
+      dependsOn: [],
+      documentIds: [],
+    });
+  for (const [id, source] of [
+    [
+      "source-conversation",
+      { kind: "monitor", id: "old-monitor", evidence: monitorEvidence },
+    ],
+    [
+      "incident-conversation",
+      { kind: "attention", id: "old-incident", evidence: incidentEvidence },
+    ],
+  ] as const)
+    legacy(store, "conversations", id, {
+      projectId: "workspace",
+      title: `Ask agent: ${id}`,
+      sources: [source],
+    });
+  store.put("workItems", {
+    ...entity("source-descendant"),
+    projectId: "workspace",
+    title: "Source follow-up",
+    description: "Follow-up",
+    status: "draft",
+    documentIds: [],
+    dependsOn: ["source-work"],
+    plan: "",
+    productionChange: false,
+  });
+  // Downstream of the Ask-agent conversation, its run and a plan chat.
+  store.put("conversations", {
+    ...entity("draft-plan-chat"),
+    projectId: "workspace",
+    title: "Plan chat",
+  });
+  store.put("attention", {
+    ...entity("source-run-attention"),
+    projectId: "workspace",
+    kind: "run",
+    subjectId: "source-run",
+    title: "Run failed",
+    detail: "Failed",
+  });
+  for (const [id, source] of [
+    ["conversation-draft", { kind: "conversation", id: "source-conversation" }],
+    ["run-attention-fix", { kind: "attention", id: "source-run-attention" }],
+    ["clean-draft", { kind: "conversation", id: "mixed-conversation" }],
+  ] as const)
+    store.put("workItems", {
+      ...entity(id),
+      projectId: "workspace",
+      title: id,
+      description: "Drafted from a source",
+      status: "draft",
+      documentIds: [],
+      dependsOn: [],
+      plan: "",
+      productionChange: false,
+      conversationId:
+        id === "conversation-draft" ? "draft-plan-chat" : undefined,
+      sources: [
+        { ...source, title: id, evidence: "Earlier", capturedAt: "now" },
+      ],
+    });
+  store.put("runs", {
+    ...entity("source-run"),
+    projectId: "workspace",
+    conversationId: "source-conversation",
+    role: "conversation",
+    harness: "codex",
+    model: "test",
+    effort: "high",
+    status: "succeeded",
+    attempt: 1,
+    checkpoint: "",
+    output: "",
+  });
+  store.put("messages", {
+    ...entity("source-message"),
+    conversationId: "source-conversation",
+    role: "assistant",
+    content: "Decision from old monitor investigation",
+  });
+  store.put("documents", {
+    ...entity("source-document"),
+    projectId: "workspace",
+    title: "Old source decision",
+    revision: 1,
+  });
+  store.put("revisions", {
+    ...entity("source-revision"),
+    documentId: "source-document",
+    number: 1,
+    content: "Decision from old monitor investigation",
+    sourceMessageIds: ["source-message"],
+  });
+  store.put("artifacts", {
+    ...entity("source-artifact"),
+    projectId: "workspace",
+    runId: "source-run",
+    name: "source.txt",
+    path: "source-artifact",
+    mime: "text/plain",
+  });
   mkdirSync(join(data, "artifacts"));
   writeFileSync(
     join(data, "artifacts", "affected-artifact"),
@@ -383,6 +533,15 @@ test("cleanup removes progressed investigations and their descendants, retains g
     join(data, "artifacts", "copied-artifact"),
     "Old diagnostic for old-monitor",
   );
+  writeFileSync(join(data, "artifacts", "source-artifact"), monitorEvidence);
+  const sourceRunDir = join(
+    executions,
+    "source-conversation",
+    "runs",
+    "source-run",
+  );
+  mkdirSync(sourceRunDir, { recursive: true });
+  writeFileSync(join(sourceRunDir, "context.json"), monitorEvidence);
   const runDir = join(executions, "investigation", "runs", "affected-run");
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, "context.json"), "sensitive evidence");
@@ -406,6 +565,27 @@ test("cleanup removes progressed investigations and their descendants, retains g
   );
   assert.ok(manifest.records.workItems.includes("descendant"));
   assert.ok(manifest.records.workItems.includes("investigation"));
+  for (const id of [
+    "source-work",
+    "incident-work",
+    "source-descendant",
+    "conversation-draft",
+    "run-attention-fix",
+  ])
+    assert.ok(manifest.records.workItems.includes(id));
+  assert.ok(!manifest.records.workItems.includes("clean-draft"));
+  for (const id of [
+    "source-conversation",
+    "incident-conversation",
+    "draft-plan-chat",
+  ])
+    assert.ok(manifest.records.conversations.includes(id));
+  assert.ok(manifest.records.attention.includes("source-run-attention"));
+  assert.ok(manifest.records.runs.includes("source-run"));
+  assert.ok(manifest.records.messages.includes("source-message"));
+  assert.ok(manifest.records.revisions.includes("source-revision"));
+  assert.ok(manifest.records.artifacts.includes("source-artifact"));
+  assert.ok(manifest.files.includes(sourceRunDir));
   assert.throws(() => new Store(database), /cleanup is required/);
   assert.ok(manifest.records.revisions.includes("affected-revision"));
   assert.ok(manifest.records.messages.includes("copied-message"));
@@ -479,6 +659,26 @@ test("cleanup removes progressed investigations and their descendants, retains g
     assert.ok(store.get("messages", "clean-message"));
     assert.equal(store.get("messages", "copied-message"), undefined);
     assert.equal(store.get("documents", "copied-document"), undefined);
+    for (const id of [
+      "source-work",
+      "incident-work",
+      "source-descendant",
+      "conversation-draft",
+      "run-attention-fix",
+    ])
+      assert.equal(store.get("workItems", id), undefined);
+    assert.ok(store.get("workItems", "clean-draft"));
+    for (const id of [
+      "source-conversation",
+      "incident-conversation",
+      "draft-plan-chat",
+    ])
+      assert.equal(store.get("conversations", id), undefined);
+    assert.equal(store.get("runs", "source-run"), undefined);
+    assert.equal(store.get("messages", "source-message"), undefined);
+    assert.equal(store.get("documents", "source-document"), undefined);
+    assert.equal(store.get("artifacts", "source-artifact"), undefined);
+    assert.equal(existsSync(sourceRunDir), false);
     assert.ok(existsSync(join(home, "auth.json")));
     assert.equal(existsSync(nativeSession), false);
     assert.equal(

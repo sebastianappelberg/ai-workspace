@@ -40,6 +40,36 @@ export function stopReason(run: Run): StopReason | undefined {
     return "dependency";
   if (run.status === "paused" && run.retryAt) return "quota";
 }
+/**
+ * Why a stopped run cannot continue on another harness or model, or undefined
+ * when it can. Only a usage limit or expired sign-in, which are tied to one
+ * harness, qualify: other stops, such as an interrupted worker, may leave a
+ * container working on the checkout.
+ */
+export function continueProblem(
+  run: Run,
+  runs: Run[],
+  work?: WorkItem,
+): string | undefined {
+  if (run.harness === "system") return "System runs cannot switch harness";
+  if (run.supersededBy) return "This run was already continued";
+  if (!["paused", "failed"].includes(run.status))
+    return "Only paused or failed runs can continue elsewhere";
+  if (!run.workItemId && !run.conversationId)
+    return "This run cannot continue elsewhere";
+  if (!["quota", "auth"].includes(stopReason(run) || ""))
+    return "Only runs stopped by a usage limit or expired sign-in can continue elsewhere";
+  const latest = runs
+    .filter((r) =>
+      run.workItemId
+        ? r.workItemId === run.workItemId
+        : r.conversationId === run.conversationId,
+    )
+    .at(-1);
+  if (latest?.id !== run.id)
+    return "Only the latest run can continue elsewhere";
+  if (work?.question) return "Answer the agent's question first";
+}
 export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
   if (work.question)
     return {
@@ -63,8 +93,10 @@ export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
   ) {
     const report = parseReport(run.output, true);
     const findings = report?.findings ?? [];
+    // A review continued on another harness is one round, as in completeRun.
     const rounds = runs.filter(
-      (r) => r.workItemId === work.id && r.role === run.role,
+      (r) =>
+        r.workItemId === work.id && r.role === run.role && !r.supersededBy,
     ).length;
     const count = findings.length
       ? `${findings.length} ${findings.length === 1 ? "issue" : "issues"}`
@@ -88,8 +120,8 @@ export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
         kind: "quota",
         title: `${harnessName(run.harness)} usage limit reached`,
         detail: run.retryAt
-          ? "The run retries automatically when the limit resets."
-          : "Resume once the subscription limit has reset.",
+          ? "The run retries automatically when the limit resets, or continue now with another harness or model."
+          : "Resume once the subscription limit has reset, or continue now with another harness or model.",
         evidence,
       };
     case "auth":
@@ -97,7 +129,7 @@ export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
         ...base,
         kind: "auth",
         title: `${harnessName(run.harness)} sign-in needs renewal`,
-        detail: `The ${harnessName(run.harness)} subscription login expired or was rejected. This is a sign-in problem, not a repository permission problem. Sign in again (npm run local:login on the host), then resume.`,
+        detail: `The ${harnessName(run.harness)} subscription login expired or was rejected. This is a sign-in problem, not a repository permission problem. Sign in again (npm run local:login on the host), then resume, or continue now with another harness.`,
         evidence,
       };
     case "interrupted":

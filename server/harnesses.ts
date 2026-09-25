@@ -1,6 +1,7 @@
 // Keeps the agent image on the newest harness releases and reports what they offer.
 // A new image replaces the current one only after the adapter flags still parse.
-import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type {
   Effort,
@@ -31,6 +32,14 @@ const labels: Record<Harness, string> = {
   codex: "workspace.codex-version",
   claude: "workspace.claude-version",
 };
+const revisionLabel = "workspace.agent-revision";
+
+/** Identifies the image definition, so a changed Dockerfile is rebuilt. */
+export const agentRevision = (dockerfile: string) =>
+  createHash("sha256")
+    .update(readFileSync(dockerfile))
+    .digest("hex")
+    .slice(0, 12);
 const harnesses = Object.keys(packages) as Harness[];
 
 async function checked(runner: Runner, args: string[], timeout?: number) {
@@ -66,10 +75,7 @@ export async function latestVersions(
   return Object.fromEntries(versions) as HarnessVersions;
 }
 
-export async function imageVersions(
-  image: string,
-  runner: Runner = command,
-): Promise<HarnessVersions | undefined> {
+async function imageLabels(image: string, runner: Runner) {
   const result = await runner("docker", [
     "image",
     "inspect",
@@ -78,14 +84,20 @@ export async function imageVersions(
     image,
   ]);
   if (result.code) return undefined;
-  const found = (JSON.parse(result.stdout || "null") || {}) as Record<
-    string,
-    string
-  >;
-  return Object.fromEntries(
+  return (JSON.parse(result.stdout || "null") || {}) as Record<string, string>;
+}
+
+export async function imageVersions(
+  image: string,
+  runner: Runner = command,
+): Promise<HarnessVersions | undefined> {
+  const found = await imageLabels(image, runner);
+  return found && versionsFrom(found);
+}
+const versionsFrom = (found: Record<string, string>) =>
+  Object.fromEntries(
     harnesses.map((harness) => [harness, found[labels[harness]] || "unknown"]),
   ) as HarnessVersions;
-}
 
 // Every flag the worker passes must still be accepted by the new release.
 export async function verifyAdapters(image: string, runner: Runner = command) {
@@ -141,13 +153,22 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
 }
 
 export async function updateAgentImage(
-  config: Pick<WorkerConfig, "image"> & { dockerfile: string },
+  config: Pick<WorkerConfig, "image"> & {
+    dockerfile: string;
+    revision?: string;
+  },
   runner: Runner = command,
   fetcher: typeof fetch = fetch,
 ): Promise<{ updated: boolean; versions: HarnessVersions }> {
   const wanted = await latestVersions(fetcher);
-  const current = await imageVersions(config.image, runner);
-  if (current && harnesses.every((h) => current[h] === wanted[h]))
+  const revision = config.revision ?? agentRevision(config.dockerfile);
+  const found = await imageLabels(config.image, runner);
+  const current = found && versionsFrom(found);
+  if (
+    current &&
+    harnesses.every((h) => current[h] === wanted[h]) &&
+    found[revisionLabel] === revision
+  )
     return { updated: false, versions: current };
   const candidate = `${config.image}-candidate`;
   await checked(
@@ -161,6 +182,8 @@ export async function updateAgentImage(
       `CODEX_VERSION=${wanted.codex}`,
       "--build-arg",
       `CLAUDE_VERSION=${wanted.claude}`,
+      "--build-arg",
+      `AGENT_REVISION=${revision}`,
       "-t",
       candidate,
       resolve(config.dockerfile, ".."),
