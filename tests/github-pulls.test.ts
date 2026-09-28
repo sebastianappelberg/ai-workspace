@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyPullRequestActions,
+  githubFileLinks,
+  pullRequestBody,
   readPullRequest,
   repositoryPath,
 } from "../server/github-pulls.ts";
@@ -34,6 +36,63 @@ function github(routes: Record<string, unknown>) {
   return { fetcher, requests };
 }
 const user = (login: string, type = "User") => ({ login, type });
+
+test("published file citations use the delivered commit and GitHub line anchors", () => {
+  const base = `https://github.com/owner/repo/blob/${sha}/`;
+  const cases = [
+    [
+      "[rule](/repo/shared/work-archive.ts:12)",
+      `[rule](${base}shared/work-archive.ts#L12)`,
+    ],
+    [
+      "[test](/repo/tests/archive.test.ts:66-80)",
+      `[test](${base}tests/archive.test.ts#L66-L80)`,
+    ],
+    ["[app](/repo/web/App.tsx#L10-L20)", `[app](${base}web/App.tsx#L10-L20)`],
+    ["[style](/repo/web/style.css)", `[style](${base}web/style.css)`],
+    [
+      '[guide](</repo/docs/My Guide.md:3> "Guide")',
+      `[guide](<${base}docs/My%20Guide.md#L3> "Guide")`,
+    ],
+    ["[guide](/repo/docs/My%20Guide.md)", `[guide](${base}docs/My%20Guide.md)`],
+    [
+      "[page](/repo/app/(auth)/page.tsx:12)",
+      `[page](${base}app/%28auth%29/page.tsx#L12)`,
+    ],
+    [
+      '([page](/repo/app/(auth)/page.tsx "Page"))',
+      `([page](${base}app/%28auth%29/page.tsx "Page"))`,
+    ],
+  ];
+  for (const [source, expected] of cases)
+    assert.equal(githubFileLinks(source, target.remote, sha), expected);
+  const untouched =
+    "Read `/repo/server/app.ts:12`, [external](https://example.com/repo/file), [context](/context/context.json), and [relative](server/app.ts).";
+  assert.equal(githubFileLinks(untouched, target.remote, sha), untouched);
+});
+
+test("all pull request sections translate local citations", () => {
+  const body = pullRequestBody({
+    remote: target.remote,
+    headCommit: sha,
+    work: {
+      id: "work",
+      description: "See [request](/repo/README.md)",
+      plan: "Change [plan](/repo/server/app.ts:12)",
+    },
+    implementation: [
+      "Read [rule](/repo/shared/work-archive.ts:12)",
+      "Fixed [test](/repo/tests/archive.test.ts:66)",
+    ],
+    review: "Checked [UI](/repo/web/App.tsx:3010)",
+  });
+  assert.ok(!body.includes("](/repo/"));
+  assert.equal(
+    body.split(`https://github.com/owner/repo/blob/${sha}/`).length - 1,
+    5,
+  );
+  assert.ok(body.includes(`shared/work-archive.ts#L12)`));
+});
 
 test("a pull request read reports the newest run of each check, logs of failures and people's feedback", async () => {
   const checkRuns = [

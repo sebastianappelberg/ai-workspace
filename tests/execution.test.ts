@@ -221,7 +221,7 @@ test("a planning turn works in /plan, asks with choices and continues its sessio
       writeFileSync(join(planDir, "plan.md"), `${seeded}\n\n## Approach`);
       writeFileSync(
         join(planDir, "details.json"),
-        JSON.stringify({ title: "Sharper", productionChange: true }),
+        JSON.stringify({ title: "Sharper", nextMilestone: "Follow-up" }),
       );
     }
     if (args[0] === "logs")
@@ -255,7 +255,6 @@ test("a planning turn works in /plan, asks with choices and continues its sessio
             id: workId,
             title: "Work",
             plan: "# Plan",
-            productionChange: false,
             dependsOn: [],
             documentIds: [],
           },
@@ -289,9 +288,121 @@ test("a planning turn works in /plan, asks with choices and continues its sessio
     assert.equal(result.plan, "# Plan\n\n## Approach");
     assert.deepEqual(result.details, {
       title: "Sharper",
-      productionChange: true,
+      nextMilestone: "Follow-up",
     });
     assert.ok(!result.artifacts?.some((a) => a.name === "run-settings.json"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a planning turn for review findings sends the findings, not the owner's last message", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-revision-"));
+  const workId = "revision-work";
+  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+  const auth = join(root, "codex-auth.json");
+  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
+  let created = "";
+  const fakeDocker: typeof command = async (_executable, args) => {
+    if (args[0] === "inspect")
+      return args.includes("{{.State.ExitCode}}")
+        ? { code: 0, stdout: "0", stderr: "" }
+        : { code: 1, stdout: "", stderr: "missing" };
+    if (args[0] === "create") created = args.join(" ");
+    if (args[0] === "logs")
+      return {
+        code: 0,
+        stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Revised." } })}\n{"type":"turn.completed"}`,
+        stderr: "",
+      };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  try {
+    await executeJob(
+      {
+        run: {
+          ...entity("revision-run"),
+          projectId: "workspace",
+          workItemId: workId,
+          role: "planning",
+          harness: "codex",
+          model: "chosen-model",
+          effort: "high",
+          status: "running",
+          attempt: 2,
+          checkpoint: "",
+          output: "",
+          sessionId: "native-session",
+        },
+        context: {
+          work: {
+            id: workId,
+            title: "Work",
+            plan: "# Plan",
+            dependsOn: [],
+            documentIds: [],
+            feedback: "The independent review raised: Clarify authentication",
+          },
+          messages: [{ role: "user", content: "Keep it small." }],
+        } as unknown as Job["context"],
+      },
+      {
+        root,
+        repositoryRoot: root,
+        image: "fixture-image",
+        codexAuthFile: auth,
+      },
+      fakeDocker,
+    );
+    assert.match(created, /exec resume native-session/);
+    assert.match(created, /Clarify authentication/);
+    assert.doesNotMatch(created, /Keep it small\./);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a recovered review result still needs a structured verdict", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-review-recovery-"));
+  try {
+    const run: Job["run"] = {
+      ...entity("review-run"),
+      projectId: "workspace",
+      workItemId: "work",
+      role: "plan_review",
+      harness: "codex",
+      model: "fixture-model",
+      effort: "high",
+      status: "running",
+      attempt: 1,
+      checkpoint: "",
+      output: "",
+    };
+    const dir = join(root, "work/runs/review-run");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "result.json"),
+      JSON.stringify({
+        status: "paused",
+        output: "Looks fine.",
+        retryAt: "2026-09-22T21:00:00.000Z",
+      }),
+    );
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      '{"type":"item.completed","item":{"type":"agent_message","text":"Looks fine."}}\n{"type":"turn.completed"}\n',
+    );
+    const result = await executeJob(
+      { run, context: { work: { id: "work" } } as unknown as Job["context"] },
+      { root, repositoryRoot: "/not-mounted", image: "not-installed" },
+      async (_executable, args) => {
+        assert.equal(args[0], "inspect");
+        return { code: 1, stdout: "", stderr: "No such container" };
+      },
+    );
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "no_verdict");
+    assert.match(result.output, /plan review returned no structured verdict/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -652,66 +763,72 @@ test("an agent question ends the run without implementation handover, keeping pa
   }
 });
 
-test("a review without a verdict fails durably, so resuming reviews again", async () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-verdict-"));
-  const workId = "verdict-work";
-  const head = "a".repeat(40);
-  mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
-  const auth = join(root, "codex-auth.json");
-  writeFileSync(auth, JSON.stringify({ tokens: { access_token: "fixture" } }));
-  const config = {
-    root,
-    repositoryRoot: root,
-    image: "fixture-image",
-    codexAuthFile: auth,
-  };
-  try {
-    const fakeDocker: typeof command = async (_executable, args) => {
-      if (args[0] === "inspect")
-        return args.includes("{{.State.ExitCode}}")
-          ? { code: 0, stdout: "0", stderr: "" }
-          : { code: 1, stdout: "", stderr: "missing" };
-      if (args.includes("rev-parse"))
-        return { code: 0, stdout: head, stderr: "" };
-      if (args[0] === "logs")
-        return {
-          code: 0,
-          stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Looks mostly fine." } })}\n{"type":"turn.completed"}`,
-          stderr: "",
-        };
-      return { code: 0, stdout: "", stderr: "" };
-    };
-    const run: Job["run"] = {
-      ...entity("verdict-run"),
-      projectId: "workspace",
-      workItemId: workId,
-      role: "code_review",
-      harness: "codex",
-      model: "chosen-model",
-      effort: "high",
-      status: "running",
-      attempt: 1,
-      checkpoint: "",
-      output: "",
-    };
-    const job = {
-      run,
-      context: {
-        work: { id: workId, plan: "", headCommit: head },
-      } as unknown as Job["context"],
-    };
-    const result = await executeJob(job, config, fakeDocker);
-    assert.equal(result.status, "failed");
-    assert.equal(result.reviewPassed, undefined);
-    assert.match(result.output, /no structured verdict/);
-    const durable = JSON.parse(
-      readFileSync(join(root, workId, "runs", run.id, "result.json"), "utf8"),
+for (const role of ["code_review", "plan_review"] as const)
+  test(`a ${role.replace("_", " ")} without a verdict fails durably, so resuming reviews again`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "workspace-verdict-"));
+    const workId = "verdict-work";
+    const head = "a".repeat(40);
+    mkdirSync(join(root, workId, "repo", ".git"), { recursive: true });
+    const auth = join(root, "codex-auth.json");
+    writeFileSync(
+      auth,
+      JSON.stringify({ tokens: { access_token: "fixture" } }),
     );
-    assert.equal(durable.status, "failed");
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+    const config = {
+      root,
+      repositoryRoot: root,
+      image: "fixture-image",
+      codexAuthFile: auth,
+    };
+    try {
+      const fakeDocker: typeof command = async (_executable, args) => {
+        if (args[0] === "inspect")
+          return args.includes("{{.State.ExitCode}}")
+            ? { code: 0, stdout: "0", stderr: "" }
+            : { code: 1, stdout: "", stderr: "missing" };
+        if (args.includes("rev-parse"))
+          return { code: 0, stdout: head, stderr: "" };
+        if (args[0] === "logs")
+          return {
+            code: 0,
+            stdout: `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Looks mostly fine." } })}\n{"type":"turn.completed"}`,
+            stderr: "",
+          };
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const run: Job["run"] = {
+        ...entity("verdict-run"),
+        projectId: "workspace",
+        workItemId: workId,
+        role,
+        harness: "codex",
+        model: "chosen-model",
+        effort: "high",
+        status: "running",
+        attempt: 1,
+        checkpoint: "",
+        output: "",
+      };
+      const job = {
+        run,
+        context: {
+          work: { id: workId, plan: "", headCommit: head },
+        } as unknown as Job["context"],
+      };
+      const result = await executeJob(job, config, fakeDocker);
+      assert.equal(result.status, "failed");
+      assert.equal(result.reviewPassed, undefined);
+      assert.match(result.output, /no structured verdict/);
+      // Not left for the output to be mistaken for a sign-in failure.
+      assert.equal(result.stopReason, "no_verdict");
+      const durable = JSON.parse(
+        readFileSync(join(root, workId, "runs", run.id, "result.json"), "utf8"),
+      );
+      assert.equal(durable.status, "failed");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
 test("a merge left unresolved by a stopped run is continued, not restarted", async () => {
   const root = mkdtempSync(join(tmpdir(), "workspace-merge-"));
@@ -978,7 +1095,7 @@ test("delivery pushes only the reviewed commit and keeps one draft pull request 
       pullRequestNotes: {
         implementation: [
           "Renamed the flag. Read server/app.ts closely.",
-          "Kept the old flag as an alias, as the review asked.",
+          "Kept the old flag as an alias, as the review asked. Review [app](/repo/server/app.ts:12).",
         ],
         review: "No remaining issues.",
       },
@@ -1046,6 +1163,8 @@ test("delivery pushes only the reviewed commit and keeps one draft pull request 
       /## Independent review\n\nNo remaining issues\./,
     );
     assert.match(opened.body.body, /<summary>Approved plan<\/summary>/);
+    const reviewLink = `[app](https://github.com/owner/repo/blob/${head}/server/app.ts#L12)`;
+    assert.ok(opened.body.body.includes(reviewLink));
     // The next push updates the same pull request and makes it a draft again.
     requests.length = 0;
     existing = [
@@ -1066,6 +1185,11 @@ test("delivery pushes only the reviewed commit and keeps one draft pull request 
     );
     assert.ok(
       requests.some((r) => r.method === "PATCH" && r.url.endsWith("/pulls/7")),
+    );
+    assert.ok(
+      requests
+        .find((r) => r.method === "PATCH")!
+        .body.body.includes(reviewLink),
     );
     const draft = requests.find((r) => r.url.endsWith("/graphql"))!;
     assert.match(draft.body.query, /convertPullRequestToDraft/);

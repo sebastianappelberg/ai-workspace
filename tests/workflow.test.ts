@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { seed } from "../server/seed.ts";
 import {
+  archiveWork,
   buildContext,
   claimRun,
   clearModelChoice,
@@ -24,30 +25,11 @@ import {
   watchedPullRequests,
 } from "../server/pull-requests.ts";
 import { workBlocker } from "../shared/blockers.ts";
+import { createApp } from "../server/app.ts";
 
 const base = "a".repeat(40),
   head = "b".repeat(40);
 
-test("changing a production plan invalidates its previous production authorization", () => {
-  const store = setup();
-  store.put("workItems", {
-    ...store.require("workItems", "first-improvement"),
-    productionChange: true,
-  });
-  reviewedPlan(store);
-  workAction(store, "first-improvement", "approve_production");
-  workAction(store, "first-improvement", "message", "Use a smaller rollout.");
-  assert.equal(
-    store.require("workItems", "first-improvement").productionApprovedAt,
-    undefined,
-  );
-  reviewedPlan(store, "A smaller rollout");
-  assert.throws(
-    () => workAction(store, "first-improvement", "approve"),
-    /production change/,
-  );
-  store.close();
-});
 function setup() {
   const store = new Store();
   seed(store);
@@ -81,7 +63,7 @@ function finish(store: Store, role: RunRole, result: Partial<RunResult> = {}) {
   });
   return claimed.run;
 }
-/** Shapes a plan in the plan chat and has it reviewed once. */
+/** Shapes a plan in the plan chat; with no questions it goes to review. */
 function reviewedPlan(
   store: Store,
   plan = "The plan",
@@ -91,7 +73,6 @@ function reviewedPlan(
   if (store.require("workItems", id).status === "draft")
     workAction(store, id, "plan");
   finish(store, "planning", { plan, output: "I drafted the plan." });
-  workAction(store, id, "review");
   return finish(store, "plan_review", review);
 }
 function approve(store: Store) {
@@ -148,26 +129,20 @@ const check = (
   };
 };
 
-test("planning, production approval, implementation, and review gates hold", () => {
+test("planning, implementation, and review gates hold", () => {
   const store = setup();
   const work = store.require("workItems", "first-improvement");
   assert.throws(() => enqueue(store, "implementation", work), /approved plan/);
   assert.throws(() => workAction(store, work.id, "approve"), /review/);
   assert.throws(() => enqueue(store, "delivery", work), /independent review/);
-  store.put("workItems", { ...work, productionChange: true });
   assert.throws(() => workAction(store, work.id, "review"), /plan chat/);
   workAction(store, work.id, "plan");
   finish(store, "planning", { output: "Which rollout do you prefer?" });
   assert.throws(() => workAction(store, work.id, "review"), /not written/);
   workAction(store, work.id, "message", "A gradual one.");
   finish(store, "planning", { plan: "Gradual rollout" });
-  workAction(store, work.id, "review");
+  // A planner that needs nothing more sends its plan to review on its own.
   finish(store, "plan_review", { reviewPassed: true });
-  assert.throws(
-    () => workAction(store, work.id, "approve"),
-    /production change/,
-  );
-  workAction(store, work.id, "approve_production");
   workAction(store, work.id, "approve");
   finish(store, "implementation", { headCommit: head, baseCommit: base });
   // The implementer verifies as it works; review comes next, then the push.
@@ -242,14 +217,13 @@ test("context includes only selected documents, repository and conversation", ()
 
 test("a review may use the author's harness and always starts a fresh session", () => {
   const store = setup();
-  workAction(store, "first-improvement", "plan");
-  finish(store, "planning", { plan: "Plan", sessionId: "planner-session" });
   const settings = store.require("settings", "settings");
   store.put("settings", {
     ...settings,
     roles: { ...settings.roles, review: settings.roles.planning },
   });
-  workAction(store, "first-improvement", "review");
+  workAction(store, "first-improvement", "plan");
+  finish(store, "planning", { plan: "Plan", sessionId: "planner-session" });
   const review = claimRun(store)!.run;
   assert.equal(review.role, "plan_review");
   assert.equal(review.harness, "codex");
@@ -257,68 +231,269 @@ test("a review may use the author's harness and always starts a fresh session", 
   store.close();
 });
 
-test("plan review runs once and its findings go to the owner, not back to the planner", () => {
+const reviewWith = (...findings: string[]): Partial<RunResult> => ({
+  reviewPassed: false,
+  output: JSON.stringify({ passed: false, findings, summary: "Gaps." }),
+});
+const openAttention = (store: Store, id = "first-improvement") =>
+  store.list("attention").filter((a) => a.subjectId === id && !a.resolvedAt);
+
+test("plan review findings go back to the planner until the review passes", () => {
   const store = setup();
-  const findings = JSON.stringify({
-    passed: false,
-    findings: ["Clarify authentication"],
-    summary: "One gap.",
+  workAction(store, "first-improvement", "plan");
+  finish(store, "planning", {
+    plan: "The plan",
+    output: "I drafted the plan.",
+    sessionId: "planner-session",
   });
-  reviewedPlan(store, "The plan", { reviewPassed: false, output: findings });
-  const work = store.require("workItems", "first-improvement");
-  assert.equal(work.status, "awaiting_approval");
-  assert.equal(claimRun(store), null, "no automatic re-plan");
-  assert.throws(
-    () => workAction(store, work.id, "approve"),
-    /Acknowledge them/,
+  assert.deepEqual(openAttention(store), [], "the owner is not needed yet");
+  finish(store, "plan_review", reviewWith("Clarify authentication"));
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "planning");
+  assert.equal(work.planRounds, 1);
+  assert.deepEqual(openAttention(store), []);
+  const revision = claimRun(store)!;
+  assert.equal(revision.run.role, "planning");
+  assert.equal(revision.run.sessionId, "planner-session");
+  assert.match(revision.context.work!.feedback!, /Clarify authentication/);
+  assert.equal(
+    revision.context.messages.filter((m) => m.role === "user").length,
+    1,
+    "the findings are not put in the owner's mouth",
   );
-  const chat = store
-    .list("messages")
-    .filter((m) => m.conversationId === work.conversationId);
-  assert.equal(chat.at(-1)?.content, "One gap.");
-  assert.ok(
-    store
-      .list("attention")
-      .some((a) => a.subjectId === work.id && /1 finding/.test(a.title)),
-  );
-  workAction(store, work.id, "address_findings", undefined, {
-    findings: ["Clarify authentication"],
-  });
-  const next = claimRun(store)!;
-  assert.equal(next.run.role, "planning");
-  assert.match(next.context.messages.at(-1)!.content, /Clarify authentication/);
-  completeRun(store, next.run.id, next.run.leaseToken!, {
+  completeRun(store, revision.run.id, revision.run.leaseToken!, {
     status: "succeeded",
     output: "Covered authentication.",
     plan: "The plan, with authentication",
   });
   assert.equal(
-    store.require("workItems", work.id).planReviewRunId,
+    store.require("workItems", "first-improvement").feedback,
     undefined,
-    "a changed plan needs a new review",
   );
-  workAction(store, work.id, "review");
-  finish(store, "plan_review", { reviewPassed: true });
-  workAction(store, work.id, "approve");
-  finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "code_review", {
-    headCommit: head,
-    reviewPassed: false,
-    output: "Fix a race",
+  const second = claimRun(store)!;
+  assert.equal(second.run.role, "plan_review");
+  assert.equal(second.run.sessionId, undefined);
+  assert.deepEqual(second.context.previousFindings, ["Clarify authentication"]);
+  completeRun(store, second.run.id, second.run.leaseToken!, {
+    status: "succeeded",
+    output: "Covered.",
+    reviewPassed: true,
   });
-  const fixed = "c".repeat(40);
-  finish(store, "implementation", { headCommit: fixed, baseCommit: base });
-  assert.equal(
-    store.require("workItems", "first-improvement").reviewedCommit,
-    undefined,
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "awaiting_approval");
+  const [approval] = openAttention(store);
+  assert.match(approval.title, /Approve plan/);
+  assert.match(approval.detail, /after 1 automatic revision of the plan/);
+  workAction(store, work.id, "approve");
+  assert.equal(claimRun(store)!.run.role, "implementation");
+  store.close();
+});
+
+test("plan review findings reach the owner when the review rounds run out", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    maxReviewAttempts: 2,
+  });
+  reviewedPlan(store, "The plan", reviewWith("Clarify authentication"));
+  finish(store, "planning", { plan: "The plan, revised" });
+  finish(store, "plan_review", reviewWith("Name the test file"));
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "awaiting_approval");
+  assert.equal(claimRun(store), null, "no third review");
+  assert.throws(
+    () => workAction(store, work.id, "approve"),
+    /Acknowledge them/,
   );
-  finish(store, "code_review", { headCommit: fixed, reviewPassed: true });
-  assert.equal(claimRun(store)!.run.role, "delivery");
+  const [approval] = openAttention(store);
+  assert.match(approval.title, /1 finding/);
+  assert.match(approval.detail, /still raised findings after 1 automatic/);
+  // The owner's own turn starts a fresh loop with a full set of rounds.
+  workAction(store, work.id, "address_findings", undefined, {
+    findings: ["Name the test file"],
+  });
+  assert.equal(store.require("workItems", work.id).planRounds, undefined);
+  const next = claimRun(store)!;
+  assert.equal(next.run.role, "planning");
+  assert.match(next.context.messages.at(-1)!.content, /Name the test file/);
+  assert.equal(next.context.work!.feedback, undefined);
+  store.close();
+});
+
+test("a planner that disputes the review's findings leaves the decision to the owner", () => {
+  const store = setup();
+  const review = reviewedPlan(store, "The plan", reviewWith("Add a cache"));
+  finish(store, "planning", {
+    plan: "The plan",
+    output: "A cache is out of scope; the owner asked for the smallest change.",
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "awaiting_approval");
+  assert.equal(work.planReviewRunId, review.id);
+  assert.equal(claimRun(store), null);
+  const [approval] = openAttention(store);
+  assert.match(approval.detail, /left the plan unchanged/);
+  assert.match(approval.detail, /Add a cache/);
+  workAction(store, work.id, "approve", undefined, {
+    acknowledgeFindings: true,
+  });
+  store.close();
+});
+
+test("a revision that changes only the details goes back to review, not to the owner", () => {
+  const store = setup();
+  store.put("workItems", {
+    ...entity("dependency"),
+    projectId: "workspace",
+    title: "Dependency",
+    description: "First",
+    status: "delivered",
+    plan: "",
+    documentIds: [],
+    dependsOn: [],
+  });
+  reviewedPlan(store, "The plan", reviewWith("Depend on the dependency"));
+  finish(store, "planning", {
+    plan: "The plan",
+    output: "Added the prerequisite.",
+    details: { dependsOn: ["dependency"] },
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.deepEqual(work.dependsOn, ["dependency"]);
+  assert.equal(work.planReviewRunId, undefined);
+  const review = claimRun(store)!;
+  assert.equal(review.run.role, "plan_review");
+  assert.deepEqual(review.context.previousFindings, [
+    "Depend on the dependency",
+  ]);
+  store.close();
+});
+
+test("a review that did not pass needs acknowledgement even without listed findings", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    maxReviewAttempts: 1,
+  });
+  reviewedPlan(store, "The plan", {
+    reviewPassed: false,
+    output: JSON.stringify({ passed: false, findings: [], summary: "Unsure." }),
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "awaiting_approval");
+  assert.match(openAttention(store)[0].detail, /did not pass: Unsure/);
+  assert.throws(() => workAction(store, work.id, "approve"), /Acknowledge/);
+  // A review recorded before verdicts were required has none to show.
+  store.put("runs", {
+    ...store.require("runs", work.planReviewRunId!),
+    output: "Looks fine.",
+  });
+  assert.throws(() => workAction(store, work.id, "approve"), /Acknowledge/);
+  workAction(store, work.id, "approve", undefined, {
+    acknowledgeFindings: true,
+  });
+  store.close();
+});
+
+test("editing details of a reviewed plan reopens it for a new review", async () => {
+  const store = setup();
+  reviewedPlan(store);
+  const origin = "http://localhost:3080";
+  const app = createApp(store, {
+    origin,
+    devAuth: true,
+    dataDir: "/tmp/unused-workflow-edit-test",
+  });
+  const response = await app.request(
+    `${origin}/api/work-items/first-improvement`,
+    {
+      method: "PATCH",
+      headers: { Origin: origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "A sharper title" }),
+    },
+  );
+  assert.equal(response.status, 200);
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.title, "A sharper title");
+  assert.equal(work.status, "planning");
+  assert.equal(work.planReviewRunId, undefined);
+  assert.ok(!openAttention(store).some((a) => a.kind === "approval"));
+  assert.throws(() => workAction(store, work.id, "approve"), /review/);
+  workAction(store, work.id, "review");
+  assert.equal(claimRun(store)!.run.role, "plan_review");
+  store.close();
+});
+
+test("a finding that needs the owner's decision stops the loop with a question", () => {
+  const store = setup();
+  reviewedPlan(store, "The plan", reviewWith("Which browsers are supported?"));
+  finish(store, "planning", {
+    output: "The review asks about browser support.",
+    questions: [
+      {
+        question: "Which browsers?",
+        options: [{ label: "Evergreen" }, { label: "Including Safari 15" }],
+      },
+    ],
+  });
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "planning",
+  );
+  assert.equal(claimRun(store), null);
+  assert.ok(openAttention(store).some((a) => a.kind === "reply"));
+  workAction(store, "first-improvement", "message", "Evergreen.");
+  finish(store, "planning", { plan: "The plan, for evergreen browsers" });
+  const review = claimRun(store)!;
+  assert.equal(review.run.role, "plan_review");
+  assert.equal(
+    review.context.previousFindings,
+    undefined,
+    "the owner's answer starts a fresh review",
+  );
+  store.close();
+});
+
+test("a plan that cannot go to review keeps the planner's reply and asks the owner", () => {
+  const store = setup();
+  const settings = store.require("settings", "settings");
+  store.put("settings", {
+    ...settings,
+    roles: {
+      ...settings.roles,
+      review: { ...settings.roles.review, model: "" },
+    },
+  });
+  workAction(store, "first-improvement", "plan");
+  finish(store, "planning", { plan: "The plan", output: "Drafted." });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "planning");
+  assert.equal(work.plan, "The plan");
+  assert.equal(store.list("messages").at(-1)!.content, "Drafted.");
+  const [reply] = openAttention(store);
+  assert.match(
+    reply.detail,
+    /could not go to review: Configure an explicit model/,
+  );
+  store.close();
+});
+
+test("a planning reply without a plan waits for the owner instead of reviewing", () => {
+  const store = setup();
+  workAction(store, "first-improvement", "plan");
+  finish(store, "planning", { output: "What outcome do you want?" });
+  assert.equal(claimRun(store), null);
+  assert.ok(openAttention(store).some((a) => a.kind === "reply"));
   store.close();
 });
 
 test("the owner can approve a plan despite review findings by acknowledging them", () => {
   const store = setup();
+  // A single review round sends findings straight to the owner.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    maxReviewAttempts: 1,
+  });
   reviewedPlan(store, "The plan", {
     reviewPassed: false,
     output: JSON.stringify({
@@ -401,14 +576,12 @@ test("plan chat turns continue the native session and apply inferred details saf
     ],
     details: {
       title: "Sharper title",
-      productionChange: true,
       dependsOn: ["dependency", "missing"],
       documentIds: ["workspace-vision", "private-document"],
     },
   });
   let work = store.require("workItems", original.id);
   assert.equal(work.title, "Sharper title");
-  assert.equal(work.productionChange, true);
   assert.deepEqual(work.dependsOn, ["dependency"]);
   assert.deepEqual(work.documentIds, ["workspace-vision"]);
   const reply = store.list("messages").at(-1)!;
@@ -432,14 +605,14 @@ test("plan chat turns continue the native session and apply inferred details saf
     status: "succeeded",
     output: "Planned the small scope.",
     plan: "Small plan",
-    details: { productionChange: false, dependsOn: [] },
+    details: { dependsOn: [] },
   });
   work = store.require("workItems", original.id);
-  assert.equal(work.productionChange, true, "only the owner lowers it");
   assert.deepEqual(work.dependsOn, ["dependency"], "only the owner removes it");
   assert.equal(work.plan, "Small plan");
   assert.equal(work.planRevision, 1);
   assert.equal(store.list("messages").at(-1)!.planRevision, 1);
+  finish(store, "plan_review", { reviewPassed: true });
   // A different planning harness cannot continue another harness's session.
   const settings = store.require("settings", "settings");
   store.put("settings", {
@@ -1104,9 +1277,11 @@ test("a turn back on the original harness does not resume its older session", ()
   const store = setup();
   workAction(store, "first-improvement", "plan");
   finish(store, "planning", { plan: "Plan", sessionId: "codex-1" });
+  finish(store, "plan_review", { reviewPassed: true });
   workAction(store, "first-improvement", "message", "Change it.");
   continueWith(store, hitQuota(store).id, claude);
   finish(store, "planning", { plan: "Plan 2", sessionId: "claude-1" });
+  finish(store, "plan_review", { reviewPassed: true });
   clearModelChoice(store, "workItems", "first-improvement", "planning");
   workAction(store, "first-improvement", "message", "And this.");
   const next = claimRun(store)!.run;
@@ -1359,7 +1534,7 @@ test("a pull request closed without merging closes the work", () => {
   store.close();
 });
 
-test("merging the pull request delivers the work and prepares only the agreed next milestone", () => {
+test("merging the pull request delivers the work and drafts the recorded next milestone for the owner", () => {
   const store = setup();
   store.put("workItems", {
     ...store.require("workItems", "first-improvement"),
@@ -1381,7 +1556,17 @@ test("merging the pull request delivers the work and prepares only the agreed ne
   assert.equal(next[0].description, "Improve the attention filter");
   assert.deepEqual(next[0].dependsOn, ["first-improvement"]);
   assert.deepEqual(next[0].documentIds, ["workspace-vision"]);
-  assert.equal(next[0].status, "planning");
+  assert.equal(next[0].title, "Improve the attention filter");
+  // The planner records the milestone; only the owner starts it.
+  assert.equal(next[0].status, "draft");
+  assert.equal(claimRun(store), null, "nothing starts before the owner");
+  const notice = store
+    .list("attention")
+    .find((a) => a.subjectId === next[0].id && !a.resolvedAt)!;
+  assert.equal(notice.kind, "approval");
+  assert.match(notice.detail, /Plan it if you still want it, or archive it/);
+  workAction(store, next[0].id, "plan");
+  assert.ok(store.require("attention", notice.id).resolvedAt);
   reviewedPlan(store, "Next plan", { reviewPassed: true }, next[0].id);
   assert.equal(
     store.require("workItems", next[0].id).status,
@@ -1391,25 +1576,25 @@ test("merging the pull request delivers the work and prepares only the agreed ne
   store.close();
 });
 
-test("a next milestone that cannot be planned yet stays a draft without undoing the merge", () => {
+test("an unwanted next milestone can be archived without undoing the merge", () => {
   const store = setup();
   store.put("workItems", {
     ...store.require("workItems", "first-improvement"),
-    nextMilestone: "Improve the attention filter",
+    nextMilestone: "Independent review of this plan, then owner approval",
   });
   opened(store);
-  const work = store.require("workItems", "first-improvement");
-  store.put("repositories", {
-    ...store.require("repositories", work.repositoryId!),
-    setupStatus: "pending",
-  });
   observe(store, { state: "merged" });
-  assert.equal(store.require("workItems", work.id).status, "delivered");
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "delivered");
   const next = store.list("workItems").find((w) => w.id !== work.id)!;
   assert.equal(next.status, "draft");
-  const notice = store
-    .list("attention")
-    .find((a) => a.subjectId === next.id && !a.resolvedAt)!;
-  assert.match(notice.detail, /Repository setup must finish/);
+  archiveWork(store, next.id);
+  assert.ok(store.require("workItems", next.id).archivedAt);
+  assert.equal(store.require("workItems", work.id).status, "delivered");
+  assert.ok(
+    !store
+      .list("attention")
+      .some((a) => a.subjectId === next.id && !a.resolvedAt),
+  );
   store.close();
 });

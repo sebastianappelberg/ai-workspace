@@ -322,7 +322,8 @@ test("reviewed plans stop for approval and reviewed results reach the owner as a
   await expect(page.locator(".detail-heading h2")).toHaveText(
     "A helpful overview note",
   );
-  await page.getByRole("button", { name: "Request review" }).click();
+  // With nothing to ask, the plan goes to review without an owner step, and
+  // the findings go back to the planner.
   await complete("plan_review", {
     reviewPassed: false,
     output: JSON.stringify({
@@ -331,9 +332,19 @@ test("reviewed plans stop for approval and reviewed results reach the owner as a
       summary: "One gap.",
     }),
   });
-  // Findings come back to the owner; nothing re-plans on its own.
   await expect(page.locator(".message-review")).toContainText(
     "Name the test file",
+  );
+  await expect(page.locator(".plan-next-step")).toContainText(
+    "revising the plan for the review's findings",
+  );
+  // The planner disputes the finding, so the decision comes to the owner.
+  await complete("planning", {
+    output: "The test file follows from the change; naming it adds nothing.",
+    plan: "# Plan\n\n- Add the note to the overview",
+  });
+  await expect(page.locator(".plan-next-step")).toContainText(
+    "The planner disputed the review's finding and left the plan unchanged",
   );
   const approveAnyway = page.getByRole("button", { name: "Approve anyway" });
   await expect(approveAnyway).toBeDisabled();
@@ -396,6 +407,10 @@ test("reviewed plans stop for approval and reviewed results reach the owner as a
   });
   await expect(page.locator(".approval-box")).toContainText(
     "stays a draft while CI runs",
+  );
+  // A repository may have no CI; the wait for checks says when it ends.
+  await expect(page.locator(".approval-box")).toContainText(
+    "No CI checks yet; ready for your review at",
   );
   const auth = { Authorization: "Bearer browser-test-worker" };
   const observe = async (observation: Record<string, unknown>) => {
@@ -736,8 +751,8 @@ test("stopped work says why and what to do next", async ({ page, request }) => {
       auth,
     );
   };
+  // The drafted plan goes to review on its own.
   await finish({ status: "succeeded", output: "Drafted.", plan: "# Plan" });
-  await post(`/api/work-items/${work.id}/actions`, { action: "review" });
   await finish({
     status: "failed",
     output:

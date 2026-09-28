@@ -371,6 +371,8 @@ export async function applyPullRequestActions(
  * describe the repairs on top of it.
  */
 export function pullRequestBody(input: {
+  remote: string;
+  headCommit: string;
   work: Pick<WorkItem, "id" | "description" | "plan">;
   implementation?: string[];
   review?: string;
@@ -392,7 +394,58 @@ export function pullRequestBody(input: {
       `<details><summary>Approved plan</summary>\n\n${input.work.plan.trim().slice(0, 20_000)}\n\n</details>`,
     `---\nOpened by AI Workspace for work item \`${input.work.id}\`. It stays a draft while CI runs and the workspace repairs failures. Merging accepts the work; comments and requested changes go back to the agent.`,
   ];
-  return sections.filter(Boolean).join("\n\n").slice(0, 60_000);
+  return githubFileLinks(
+    sections.filter(Boolean).join("\n\n"),
+    input.remote,
+    input.headCommit,
+  ).slice(0, 60_000);
+}
+
+/** Translate container file citations at publication, keeping stored notes local. */
+export function githubFileLinks(
+  markdown: string,
+  remote: string,
+  commit: string,
+) {
+  const base = `https://github.com/${repositoryPath(remote)}/blob/${encodeURIComponent(commit)}/`;
+  // A plain destination may hold balanced parentheses, such as a route group.
+  return markdown.replace(
+    /(\]\(\s*)(?:<(\/repo\/[^<>\r\n]+)>|(\/repo\/(?:[^\s()]|\([^\s()]*\))+))(?=\s*(?:["'][^\r\n]*["']\s*)?\))/g,
+    (match, prefix: string, angled: string | undefined, plain: string) => {
+      const target = (angled || plain).slice("/repo/".length);
+      const [file, fragment = ""] = target.split("#", 2);
+      const location = file.match(/:([1-9]\d*)(?:-([1-9]\d*))?$/);
+      const path = location ? file.slice(0, location.index) : file;
+      let parts: string[];
+      try {
+        parts = path.split("/").map(decodeURIComponent);
+      } catch {
+        return match;
+      }
+      if (
+        parts.some(
+          (part) =>
+            !part || part === "." || part === ".." || /[/\\]/.test(part),
+        )
+      )
+        return match;
+      const anchor = location
+        ? `L${location[1]}${location[2] ? `-L${location[2]}` : ""}`
+        : fragment;
+      const url =
+        base +
+        parts
+          .map((part) =>
+            encodeURIComponent(part).replace(
+              /[!'()*]/g,
+              (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+            ),
+          )
+          .join("/") +
+        (anchor ? `#${anchor}` : "");
+      return `${prefix}${angled ? `<${url}>` : url}`;
+    },
+  );
 }
 
 /**

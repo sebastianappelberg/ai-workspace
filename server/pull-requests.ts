@@ -11,6 +11,7 @@ import {
   repairWork,
   resolveAttention,
 } from "./workflow.ts";
+import { noChecksAfterMs } from "../shared/pull-requests.ts";
 
 /** A pull request the worker should read, and what it needs to read it. */
 export interface PullRequestTarget {
@@ -31,8 +32,6 @@ export interface PullRequestActions {
   /** GitHub Actions jobs, by check id, to run again once. */
   rerun?: string[];
 }
-/** A repository without CI reports no checks; after this long, none are coming. */
-export const noChecksAfterMs = 3 * 60_000;
 /** A rerun that has not replaced the failed check by then did not start. */
 export const rerunStartMs = 10 * 60_000;
 /** Work whose CI and review comments the workspace acts on. */
@@ -238,8 +237,9 @@ export function observePullRequest(
 }
 
 /**
- * Merged work is delivered, and only an agreed next milestone follows it. A
- * milestone that cannot be planned yet stays a draft; the merge still counts.
+ * Merged work is delivered. A recorded next milestone becomes a draft that the
+ * owner plans or archives: it is the planner's record, and a planner can
+ * mistake the work's own remaining steps for a follow-up.
  */
 function deliver(store: Store, work: WorkItem) {
   store.put("workItems", {
@@ -250,18 +250,20 @@ function deliver(store: Store, work: WorkItem) {
   });
   resolveAttention(store, work.id);
   if (!work.nextMilestone?.trim()) return;
-  const { workItem, notice } = createWorkItem(store, {
+  const { workItem } = createWorkItem(store, {
     projectId: work.projectId,
-    title: "Next milestone",
     description: work.nextMilestone,
     repositoryId: work.repositoryId,
     documentIds: work.documentIds,
     dependsOn: [work.id],
-    productionChange: work.productionChange,
-    start: "plan",
   });
-  if (notice)
-    attention(store, workItem, "run", "Plan the next milestone", notice);
+  attention(
+    store,
+    workItem,
+    "approval",
+    "Plan the next milestone?",
+    `"${work.title}" was merged with this follow-up recorded. Plan it if you still want it, or archive it.`,
+  );
 }
 
 function ownerFeedback(items: PullRequestObservation["feedback"]) {

@@ -51,7 +51,6 @@ export interface PlanQuestion {
 /** What a planning agent infers about a work item while shaping its plan. */
 export interface PlanDetails {
   title?: string;
-  productionChange?: boolean;
   dependsOn?: string[];
   documentIds?: string[];
   nextMilestone?: string;
@@ -112,8 +111,6 @@ export interface WorkItem extends Entity {
   feedback?: string;
   nextMilestone?: string;
   resumeStatus?: WorkStatus;
-  productionChange: boolean;
-  productionApprovedAt?: string;
   sources?: SourceRef[];
   /** An agent's open question; the paused run continues once it is answered. */
   question?: string;
@@ -122,6 +119,8 @@ export interface WorkItem extends Entity {
   planRevision?: number;
   /** The independent review of the current plan; cleared when the plan changes. */
   planReviewRunId?: string;
+  /** Automatic plan revisions for review findings since the owner's last turn. */
+  planRounds?: number;
   findingsAcknowledgedAt?: string;
   /** Automatic repairs since the owner last started implementation. */
   repairRounds?: number;
@@ -220,7 +219,12 @@ export interface Run extends Entity {
   /** The run that continued this one on another harness or model. */
   supersededBy?: string;
 }
-export type StopReason = "quota" | "interrupted" | "session_reset" | "auth";
+export type StopReason =
+  | "quota"
+  | "interrupted"
+  | "session_reset"
+  | "auth"
+  | "no_verdict";
 /** A bounded, human-readable summary of what a running agent is doing. */
 export interface RunProgress {
   steps: string[];

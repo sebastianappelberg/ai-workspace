@@ -139,7 +139,7 @@ test("a fix without a ready repository stays a draft and explains why", async ()
   }
 });
 
-test("monitor incidents become production-gated fixes through their attention item", async () => {
+test("monitor incidents become fixes through their attention item", async () => {
   const { store, request } = setup();
   try {
     const monitor = store.put("monitors", {
@@ -174,9 +174,8 @@ test("monitor incidents become production-gated fixes through their attention it
       sources: [{ kind: "attention", id: incident.id }],
       start: "implement",
     });
-    assert.equal(fix.body.productionChange, true);
-    assert.equal(fix.body.status, "draft");
-    assert.match(fix.body.notice, /reviewed plan/);
+    assert.equal(fix.body.status, "implementing");
+    assert.equal(fix.body.notice, undefined);
     assert.match(fix.body.sources[0].evidence, /HTTP 503 upstream/);
   } finally {
     store.close();
@@ -306,27 +305,6 @@ test("implementing directly skips planning and agents can pause to ask", () => {
     assert.notEqual(resumed.run.id, asked.run.id);
     assert.equal(resumed.run.checkpoint, "I need a decision.");
     assert.equal(store.require("workItems", work.id).status, "code_review");
-  } finally {
-    store.close();
-  }
-});
-
-test("production changes cannot skip their reviewed plan", () => {
-  const { store } = setup();
-  try {
-    const work = store.put("workItems", {
-      ...store.require("workItems", "first-improvement"),
-      repositoryId: "repo",
-      productionChange: true,
-    });
-    assert.throws(
-      () => workAction(store, work.id, "implement"),
-      /reviewed plan/,
-    );
-    assert.throws(
-      () => enqueue(store, "implementation", work),
-      /approved plan/,
-    );
   } finally {
     store.close();
   }

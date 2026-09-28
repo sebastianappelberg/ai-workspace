@@ -41,3 +41,20 @@ export function parseReport(text: string, lenient = false): Report | undefined {
     return;
   }
 }
+/**
+ * A review that did not pass always has a finding to acknowledge, even when it
+ * listed none or, recorded before verdicts were required, returned no verdict.
+ */
+export function reviewFindings(review: {
+  reviewPassed?: boolean;
+  output: string;
+}) {
+  if (review.reviewPassed) return [];
+  const report = parseReport(review.output, true);
+  if (report?.findings.length) return report.findings;
+  return [
+    report?.summary
+      ? `The review did not pass: ${report.summary}`
+      : "The review did not return a structured verdict.",
+  ];
+}

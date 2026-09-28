@@ -36,6 +36,7 @@ import {
   startConversation,
   continueWith,
   clearModelChoice,
+  resolveAttention,
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import type { WorkItem } from "../shared/types.ts";
@@ -346,7 +347,7 @@ export function createApp(
         // Validated against the project when applied to the work item.
         details: z.unknown().optional(),
         stopReason: z
-          .enum(["quota", "interrupted", "session_reset", "auth"])
+          .enum(["quota", "interrupted", "session_reset", "auth", "no_verdict"])
           .optional(),
         retryAt: z.iso.datetime().optional(),
         pullRequest: z.url().optional(),
@@ -804,14 +805,12 @@ export function createApp(
     repositoryId: id.optional(),
     documentIds: z.array(id).default([]),
     dependsOn: z.array(id).default([]),
-    productionChange: z.boolean().default(false),
     nextMilestone: z.string().max(20_000).optional(),
   });
   app.post("/api/work-items", async (c) => {
     const input = workInput
       .partial({ projectId: true, title: true, description: true })
       .extend({
-        productionChange: z.boolean().optional(),
         sources,
         start: z.enum(["plan", "implement"]).optional(),
       })
@@ -830,7 +829,7 @@ export function createApp(
       store.transaction(() => {
         const work = store.require("workItems", c.req.param("id"));
         if (work.archivedAt) throw new Error("Archived work is read-only");
-        if (!["draft", "planning"].includes(work.status))
+        if (!["draft", "planning", "awaiting_approval"].includes(work.status))
           throw new Error("Scope can be edited only while it is being planned");
         if (
           store
@@ -844,8 +843,20 @@ export function createApp(
           throw new Error(
             "Wait for the planner's reply before editing details",
           );
-        const result = { ...work, ...input };
+        // The review covered the scope as it was; a changed scope reopens the plan.
+        const reopen = work.status === "awaiting_approval";
+        const result: WorkItem = {
+          ...work,
+          ...input,
+          ...(reopen && {
+            status: "planning",
+            planReviewRunId: undefined,
+            planRounds: undefined,
+            findingsAcknowledgedAt: undefined,
+          }),
+        };
         validateScope(store, result);
+        if (reopen) resolveAttention(store, work.id, "approval");
         return store.put("workItems", result);
       }),
     );
@@ -861,7 +872,6 @@ export function createApp(
           "approve",
           "feedback",
           "resume",
-          "approve_production",
           "implement",
           "archive",
           "answer",

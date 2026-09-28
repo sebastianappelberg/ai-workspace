@@ -14,7 +14,6 @@ const work: WorkItem = {
   documentIds: [],
   dependsOn: [],
   plan: "",
-  productionChange: false,
 };
 const run = (fields: Partial<Run>): Run => ({
   ...entity(),

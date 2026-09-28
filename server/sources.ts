@@ -14,7 +14,6 @@ export interface CapturedSource {
   repositoryId?: string;
   /** The run whose output the evidence describes, if any. */
   runId?: string;
-  productionChange: boolean;
   ref: SourceRef;
 }
 
@@ -100,7 +99,6 @@ function describe(
       const run = store.require("runs", source.id);
       return {
         projectId: run.projectId,
-        productionChange: false,
         ...describeRun(store, run),
       };
     }
@@ -111,7 +109,6 @@ function describe(
         projectId: repo.projectId,
         repositoryId: repo.id,
         runId: run?.id,
-        productionChange: false,
         title: `Repository setup: ${repo.name}`,
         evidence: [
           `Repository ${repo.name} (${repo.id}) ${repo.remote}`,
@@ -132,7 +129,6 @@ function describe(
         .join("\n\n");
       return {
         projectId: monitor.projectId,
-        productionChange: true,
         title: `${monitor.name} is ${monitor.status}`,
         evidence: `Monitor ${monitor.name} (${monitor.id})\nObserved status: ${monitor.status}\nEndpoint / schedule: ${monitor.url || monitor.schedule || "heartbeat"}\nTimezone: ${monitor.timezone}\n\nRecent observations:\n${observations || "No observations yet."}`,
       };
@@ -154,11 +150,7 @@ function describe(
       const nested = inner
         ? describe(store, inner)
         : run
-          ? {
-              projectId: run.projectId,
-              productionChange: false,
-              ...describeRun(store, run),
-            }
+          ? { projectId: run.projectId, ...describeRun(store, run) }
           : undefined;
       if (nested && nested.projectId !== item.projectId)
         throw new Error("Source belongs to another project");
@@ -166,7 +158,6 @@ function describe(
         projectId: item.projectId,
         repositoryId: nested?.repositoryId,
         runId: nested?.runId,
-        productionChange: nested?.productionChange || false,
         title: nested?.title || item.title,
         evidence: `Attention: ${item.title}\n${tail(item.detail, 2_000)}${nested ? `\n\n${nested.evidence}` : ""}`,
       };
@@ -186,7 +177,6 @@ function describe(
       return {
         projectId: conv.projectId,
         repositoryId: conv.repositoryId,
-        productionChange: false,
         title: conv.title,
         evidence: `Conversation ${conv.title} (${conv.id})${earlier.length ? `\nStarted from:\n${earlier.join("\n")}` : ""}\n\n${transcript || "No messages yet."}`,
       };
@@ -204,7 +194,6 @@ export function captureSource(
     projectId: described.projectId,
     repositoryId: described.repositoryId,
     runId: described.runId,
-    productionChange: described.productionChange,
     ref: {
       kind: source.kind,
       id: source.id,

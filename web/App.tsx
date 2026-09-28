@@ -44,8 +44,9 @@ import {
   stopReason,
   type Blocker,
 } from "../shared/blockers";
-import { parseReport, type Report } from "../shared/reports";
+import { parseReport, reviewFindings, type Report } from "../shared/reports";
 import { archiveProblem, associatedWorkRuns } from "../shared/work-archive";
+import { checkingWait } from "../shared/pull-requests";
 
 type View =
   | "overview"
@@ -1195,17 +1196,15 @@ export function App() {
                                           >
                                             Plan
                                           </button>
-                                          {!draft.productionChange && (
-                                            <button
-                                              className="secondary"
-                                              disabled={busy}
-                                              onClick={() =>
-                                                workAction(id, "implement")
-                                              }
-                                            >
-                                              Implement directly
-                                            </button>
-                                          )}
+                                          <button
+                                            className="secondary"
+                                            disabled={busy}
+                                            onClick={() =>
+                                              workAction(id, "implement")
+                                            }
+                                          >
+                                            Implement directly
+                                          </button>
                                         </>
                                       )}
                                   </div>
@@ -2088,6 +2087,7 @@ const stopLabels: Record<string, string> = {
   auth: "Sign-in expired",
   interrupted: "Interrupted",
   session_reset: "Fresh session",
+  no_verdict: "No verdict",
 };
 const reviewRoles: Run["role"][] = ["plan_review", "code_review"];
 /** One line that says how a run went, without opening it. */
@@ -2373,11 +2373,7 @@ function ReviewMessage({
   onAction: WorkActionHandler;
 }) {
   const report = parseReport(run.output, true);
-  const findings = report
-    ? report.findings
-    : run.reviewPassed
-      ? []
-      : ["The review did not return a structured verdict."];
+  const findings = reviewFindings(run);
   const [selected, setSelected] = useState<boolean[]>(findings.map(() => true));
   if (!findings.length)
     return (
@@ -2552,6 +2548,8 @@ function PlanChat({
     </div>
   );
 }
+const revisions = (count: number) =>
+  `${count} automatic ${count === 1 ? "revision" : "revisions"}`;
 /** The next decision in the planning phase, in one place. */
 function PlanNextStep({
   item,
@@ -2567,17 +2565,16 @@ function PlanNextStep({
   const [acknowledged, setAcknowledged] = useState(false);
   const runs = associatedWorkRuns(item, state.runs);
   const active = runs.some((run) => activeStatuses.includes(run.status));
-  const review =
-    runs.find((run) => run.id === item.planReviewRunId) ||
-    (item.status === "awaiting_approval" && !item.planReviewRunId
-      ? runs.filter((run) => run.role === "plan_review").at(-1)
-      : undefined);
-  const findings =
-    review && !review.reviewPassed
-      ? parseReport(review.output, true)?.findings || [
-          "The review did not return a structured verdict.",
-        ]
-      : [];
+  const review = runs.find((run) => run.id === item.planReviewRunId);
+  const findings = review ? reviewFindings(review) : [];
+  // The planner answered the review's findings without changing the plan.
+  const disputed = !!review && runs.at(-1)?.role === "planning";
+  const lastReply = state.messages
+    .filter(
+      (m) => m.conversationId === item.conversationId && m.role === "assistant",
+    )
+    .at(-1);
+  const asked = !!lastReply?.questions?.length;
   const act = (action: string, options?: Parameters<WorkActionHandler>[2]) =>
     void onAction(action, undefined, options).catch(() => {});
   const reviewer = state.settings[0]?.roles.review.harness;
@@ -2590,51 +2587,80 @@ function PlanNextStep({
         <>
           <p>
             Shape the plan with the planner. It asks questions, offers options
-            and keeps the plan here.
+            and keeps the plan here. Small changes can skip planning.
           </p>
           <div className="button-row">
             <button disabled={busy} onClick={() => act("plan")}>
               Start planning
             </button>
-            {!item.productionChange && (
-              <button
-                className="secondary"
-                disabled={busy}
-                onClick={() => act("implement")}
-              >
-                Implement directly
-              </button>
-            )}
+            <button
+              className="secondary"
+              disabled={busy}
+              onClick={() => act("implement")}
+            >
+              Implement directly
+            </button>
           </div>
         </>
       )}
       {item.status === "planning" &&
         (active ? (
-          <p>The planner is working on its reply.</p>
+          <p>
+            {item.planRounds
+              ? "The planner is revising the plan for the review's findings."
+              : "The planner is working on its reply."}{" "}
+            Once it needs nothing from you, an independent review
+            {reviewer ? ` by ${reviewer}` : ""} checks the plan and sends its
+            findings back to the planner. You are asked when the plan is ready
+            to approve.
+          </p>
         ) : item.plan.trim() ? (
-          <>
-            <p>
-              When the plan looks right, request one independent review
-              {reviewer ? ` by ${reviewer}` : ""}. Its findings come back to
-              you.
-            </p>
-            <button disabled={busy} onClick={() => act("review")}>
-              Request review
-            </button>
-          </>
+          asked ? (
+            <>
+              <p>
+                The planner needs your answer. When it has what it needs, the
+                plan goes to independent review on its own.
+              </p>
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => act("review")}
+              >
+                Review the plan as it stands
+              </button>
+            </>
+          ) : (
+            <>
+              <p>
+                This plan has not been reviewed yet. Request an independent
+                review{reviewer ? ` by ${reviewer}` : ""}, or reply to the
+                planner to keep shaping it.
+              </p>
+              <button disabled={busy} onClick={() => act("review")}>
+                Request review
+              </button>
+            </>
+          )
         ) : (
           <p>Reply to the planner to keep shaping the plan.</p>
         ))}
       {item.status === "plan_review" && (
-        <p>The independent review is reading the plan.</p>
+        <p>
+          The independent review is reading the plan
+          {item.planRounds ? ` after ${revisions(item.planRounds)}` : ""}. Its
+          findings go back to the planner; you are asked when the plan is ready
+          to approve.
+        </p>
       )}
       {item.status === "awaiting_approval" &&
         (findings.length ? (
           <>
             <p>
-              The review raised {findings.length}{" "}
-              {findings.length === 1 ? "finding" : "findings"}. Ask the planner
-              to address them in the chat, or approve the plan as written.
+              {disputed
+                ? `The planner disputed the review's ${findings.length === 1 ? "finding" : `${findings.length} findings`} and left the plan unchanged; the chat shows why.`
+                : `The review ${item.planRounds ? "still " : ""}raised ${findings.length} ${findings.length === 1 ? "finding" : "findings"}${item.planRounds ? ` after ${revisions(item.planRounds)}` : ""}.`}{" "}
+              Reply to settle {findings.length === 1 ? "it" : "them"}, or
+              approve the plan as written.
             </p>
             <label className="checkbox">
               <input
@@ -2655,31 +2681,15 @@ function PlanNextStep({
         ) : (
           <>
             <p>
-              The independent review passed. Approval authorizes implementation
-              of this plan.
+              The independent review passed
+              {item.planRounds ? ` after ${revisions(item.planRounds)}` : ""}.
+              Approval authorizes implementation of this plan.
             </p>
             <button disabled={busy} onClick={() => act("approve")}>
               Approve plan
             </button>
           </>
         ))}
-      {item.productionChange &&
-        !item.productionApprovedAt &&
-        item.status === "awaiting_approval" && (
-          <div className="production-gate">
-            <p>
-              This work includes a production change and requires your explicit
-              approval.
-            </p>
-            <button
-              className="secondary"
-              disabled={busy}
-              onClick={() => act("approve_production")}
-            >
-              Approve production change
-            </button>
-          </div>
-        )}
     </div>
   );
 }
@@ -2716,10 +2726,6 @@ function PlanDetails({
             {state.repositories.find((repo) => repo.id === item.repositoryId)
               ?.name ?? "No repository selected"}
           </dd>
-        </div>
-        <div>
-          <dt>Production change</dt>
-          <dd>{item.productionChange ? "Yes, needs your approval" : "No"}</dd>
         </div>
         <div>
           <dt>Depends on</dt>
@@ -2776,7 +2782,10 @@ function PlanPane({
         item={item}
         state={state}
         onEdit={onEdit}
-        canEdit={["draft", "planning"].includes(item.status) && !active}
+        canEdit={
+          ["draft", "planning", "awaiting_approval"].includes(item.status) &&
+          !active
+        }
       />
     </aside>
   );
@@ -2957,7 +2966,13 @@ function workHint(item: WorkItem, state: WorkspaceState) {
   const blocker = workBlocker(item, runs);
   if (blocker) return blocker.title;
   if (runs.some((run) => activeStatuses.includes(run.status)))
-    return item.status === "planning" ? "The planner is replying…" : "";
+    return item.status === "planning"
+      ? item.planRounds
+        ? "The planner is addressing review findings…"
+        : "The planner is replying…"
+      : item.status === "plan_review"
+        ? "The plan is under independent review…"
+        : "";
   if (item.status === "planning") {
     const last = state.messages
       .filter((m) => m.conversationId === item.conversationId)
@@ -2969,7 +2984,10 @@ function workHint(item: WorkItem, state: WorkspaceState) {
   }
   if (item.status === "awaiting_approval") return "Review done; your decision";
   if (item.status === "in_review") return "Pull request ready for your review";
-  if (item.status === "checking") return "CI is running on the draft";
+  if (item.status === "checking")
+    return item.pullRequestState
+      ? checkingWait(item.pullRequestState)
+      : "CI is running on the draft";
   return "";
 }
 /** Whether a work item is still being shaped in its plan chat. */
@@ -3167,7 +3185,7 @@ function WorkDetail({
                       }
                       hint={
                         item.status === "awaiting_approval"
-                          ? "Replying reopens the plan; it will need a new review."
+                          ? "Replying reopens the plan; the planner and the review take it from there."
                           : "The planner can read this project's repository, read-only."
                       }
                       onSend={(content) => onAction("message", content)}
@@ -3187,7 +3205,7 @@ function WorkDetail({
                     {item.status === "in_review"
                       ? "Review the pull request on GitHub. Merging accepts the work; comments and requested changes go back to the agent."
                       : item.status === "checking"
-                        ? "The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review."
+                        ? `The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review.${item.pullRequestState ? ` ${checkingWait(item.pullRequestState)}.` : ""}`
                         : item.status === "delivered"
                           ? "The pull request was merged."
                           : item.status === "closed"
@@ -3430,7 +3448,6 @@ function EditorDialog({
         repositoryId: text("repositoryId") || undefined,
         documentIds: form.getAll("documentIds"),
         dependsOn: form.getAll("dependsOn"),
-        productionChange: form.has("productionChange"),
         nextMilestone: text("nextMilestone") || undefined,
       };
     }
@@ -3797,18 +3814,11 @@ function EditorDialog({
                 placeholder="After delivery, prepare a plan for this agreed next outcome."
               />
             </Field>
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                name="productionChange"
-                defaultChecked={workItem?.productionChange}
-              />{" "}
-              Includes a production change
-            </label>
             <p className="quiet">
               The planner keeps these current as you discuss the plan. It can
-              mark a production change or add a prerequisite, but only you can
-              remove one.
+              add a prerequisite, but only you can remove one.
+              {workItem?.status === "awaiting_approval" &&
+                " Saving reopens the plan: it needs a new review before approval."}
             </p>
           </>
         )}
@@ -3920,7 +3930,7 @@ function EditorDialog({
                 value="implement"
                 className="secondary"
                 disabled={busy}
-                title="Skip planning for small, clear, non-production work"
+                title="Skip planning and go straight to implementation"
               >
                 Implement directly
               </button>
@@ -4172,7 +4182,7 @@ function SettingsView({
           </Field>
           <Field
             label="Automatic repair rounds"
-            hint="Plan reviews run once and come back to you. Code review findings and failed CI checks are repaired automatically, sharing this many rounds each time you start implementation."
+            hint="Plan review findings go back to the planner automatically; the plan comes to you after at most this many reviews. Code review findings and failed CI checks are repaired automatically, sharing this many rounds each time you start implementation. With 1, findings always come to you."
           >
             <input
               type="number"

@@ -16,7 +16,7 @@ import type {
   WorkItem,
   WorkStatus,
 } from "../shared/types.ts";
-import { parseReport } from "../shared/reports.ts";
+import { parseReport, reviewFindings } from "../shared/reports.ts";
 import { settingsRole } from "../shared/models.ts";
 import {
   continueProblem,
@@ -449,12 +449,6 @@ export function currentPlanReview(store: Store, work: WorkItem) {
     work.planReviewRunId && store.get("runs", work.planReviewRunId);
   return review && review.status === "succeeded" ? review : undefined;
 }
-const reviewFindings = (review: Run) =>
-  review.reviewPassed
-    ? []
-    : parseReport(review.output, true)?.findings || [
-        "The review did not return a structured verdict.",
-      ];
 /**
  * Instructions for an automatic repair: the findings of a failed check, not
  * the whole agent answer.
@@ -506,6 +500,43 @@ function reviewSummary(review: Run) {
       : "The independent review raised findings.")
   );
 }
+/** What the planner receives when the review's findings come back to it. */
+function revisionRequest(findings: string[]) {
+  return `The independent review raised these findings on the plan. They come to you before the owner is asked to approve:\n\n${findings
+    .map((f) => `- ${f}`)
+    .join(
+      "\n",
+    )}\n\nAddress each finding in the plan. If you disagree with a finding, leave that part of the plan as it is and say why in your reply. If a finding needs a decision only the owner can make, such as scope or intent that the context does not settle, ask with a questions block instead of guessing. The revised plan goes back to the review; the owner is asked only to approve it or to answer your questions.`;
+}
+/** Hands the reviewed plan to the owner, who approves it or replies. */
+function awaitPlanApproval(
+  store: Store,
+  work: WorkItem,
+  review: Run,
+  note = "",
+) {
+  work = store.put("workItems", {
+    ...work,
+    status: "awaiting_approval",
+    planReviewRunId: review.id,
+  });
+  const findings = reviewFindings(review);
+  attention(
+    store,
+    work,
+    "approval",
+    findings.length
+      ? `Review raised ${findings.length} ${findings.length === 1 ? "finding" : "findings"}: ${work.title}`
+      : `Approve plan: ${work.title}`,
+    [note, reviewSummary(review), ...findings.map((f) => `- ${f}`)]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 1500),
+  );
+  return work;
+}
+const revisions = (count: number) =>
+  `${count} automatic ${count === 1 ? "revision" : "revisions"}`;
 /** Whether the owner can keep shaping the plan in the plan chat. */
 function planOpen(store: Store, work: WorkItem) {
   if (["draft", "planning", "awaiting_approval"].includes(work.status))
@@ -533,8 +564,8 @@ function planTurn(store: Store, work: WorkItem, content?: string) {
   const next = store.put("workItems", {
     ...chat.work,
     planApprovedAt: undefined,
-    productionApprovedAt: undefined,
     planReviewRunId: undefined,
+    planRounds: undefined,
     findingsAcknowledgedAt: undefined,
     question: undefined,
     feedback: undefined,
@@ -588,14 +619,16 @@ export function applyWorkAction(
         if (!work.plan.trim())
           throw new Error("The planner has not written a plan yet");
         requireReadyRepository(store, work, "review");
-        enqueue(store, "plan_review", work);
+        enqueue(
+          store,
+          "plan_review",
+          store.put("workItems", { ...work, planRounds: undefined }),
+        );
         break;
       case "implement":
         // The owner's instructions are the approved scope; review, CI and the owner's merge still apply.
         if (work.status !== "draft")
           throw new Error("Only a draft can be implemented directly");
-        if (work.productionChange)
-          throw new Error("Production changes need a reviewed plan");
         requireReadyRepository(store, work, "implementation");
         work = store.put("workItems", {
           ...work,
@@ -637,8 +670,6 @@ export function applyWorkAction(
           throw new Error(
             "The review raised findings. Acknowledge them to approve anyway, or ask the planner to address them",
           );
-        if (work.productionChange && !work.productionApprovedAt)
-          throw new Error("Approve the production change explicitly first");
         work = store.put("workItems", {
           ...work,
           ...newCycle,
@@ -656,15 +687,6 @@ export function applyWorkAction(
         enqueue(store, "implementation", work);
         break;
       }
-      case "approve_production":
-        if (
-          work.status !== "awaiting_approval" ||
-          !work.productionChange ||
-          !currentPlanReview(store, work)
-        )
-          throw new Error("No production approval is pending");
-        store.put("workItems", { ...work, productionApprovedAt: now() });
-        break;
       case "feedback":
         if (work.status === "awaiting_approval") {
           if (!feedback?.trim()) throw new Error("Feedback cannot be empty");
@@ -725,7 +747,7 @@ export function applyWorkAction(
       default:
         throw new Error("Unknown action");
     }
-    if (action !== "approve_production") resolveAttention(store, id);
+    resolveAttention(store, id);
     return store.require("workItems", id);
   }
 }
@@ -738,7 +760,6 @@ type WorkInput = Partial<
     | "repositoryId"
     | "documentIds"
     | "dependsOn"
-    | "productionChange"
     | "nextMilestone"
   >
 > & { sources?: SourceInput[]; start?: "plan" | "implement" };
@@ -777,8 +798,6 @@ export function createWorkItem(store: Store, input: WorkInput) {
   }
   if (!input.description?.trim() && !primary)
     throw new Error("Describe the work item");
-  const productionChange =
-    input.productionChange ?? captured.some((c) => c.productionChange);
   const work: WorkItem = {
     ...entity(),
     projectId,
@@ -790,7 +809,7 @@ export function createWorkItem(store: Store, input: WorkInput) {
         : provisionalTitle(input.description!)),
     description:
       input.description?.trim() ||
-      `Fix the failure described in the attached source "${primary!.title}". Find the cause from the evidence, fix it within this project's scope, and add a regression check where practical.${productionChange ? " Do not change production without explicit approval." : ""}`,
+      `Fix the failure described in the attached source "${primary!.title}". Find the cause from the evidence, fix it within this project's scope, and add a regression check where practical.`,
     status: "draft",
     plan: "",
     repositoryId:
@@ -799,7 +818,6 @@ export function createWorkItem(store: Store, input: WorkInput) {
       soleReadyRepository(store, projectId),
     documentIds: input.documentIds || [],
     dependsOn: input.dependsOn || [],
-    productionChange,
     nextMilestone: input.nextMilestone,
     sources: captured.length ? captured.map((c) => c.ref) : undefined,
   };
@@ -951,13 +969,17 @@ export function buildContext(store: Store, run: Run) {
         )
         .map(({ id, title, status }) => ({ id, title, status }))
     : undefined;
-  // A code review round first checks that the previous round's findings were fixed.
+  // A review round first checks that the previous round's findings were
+  // addressed. A plan review has previous findings only within one automatic
+  // revision loop; an owner turn starts afresh.
   const lastReview =
-    run.role === "code_review" && work
+    work &&
+    (run.role === "code_review" ||
+      (run.role === "plan_review" && work.planRounds))
       ? workRuns(store, work.id)
           .filter(
             (r) =>
-              r.role === "code_review" &&
+              r.role === run.role &&
               r.status === "succeeded" &&
               r.id !== run.id,
           )
@@ -1173,15 +1195,14 @@ export function blockerAttention(store: Store, work: WorkItem, runs: Run[]) {
 }
 const planDetailsSchema = z.object({
   title: z.string().trim().min(1).max(200).optional().catch(undefined),
-  productionChange: z.boolean().optional().catch(undefined),
   dependsOn: z.array(z.string().max(100)).max(20).optional().catch(undefined),
   documentIds: z.array(z.string().max(100)).max(20).optional().catch(undefined),
   nextMilestone: z.string().trim().max(20_000).optional().catch(undefined),
 });
 /**
- * Applies what the planner inferred about the work item. The planner can mark
- * a production change or add a prerequisite, but never remove either: those
- * are safety gates only the owner lowers.
+ * Applies what the planner inferred about the work item. The planner can add
+ * a prerequisite but never remove one: that is a safety gate only the owner
+ * lowers.
  */
 export function applyPlanDetails(
   store: Store,
@@ -1200,7 +1221,6 @@ export function applyPlanDetails(
   const next: WorkItem = {
     ...work,
     title: input.title || work.title,
-    productionChange: work.productionChange || input.productionChange === true,
     documentIds: input.documentIds
       ? [...new Set(input.documentIds)].filter((id) =>
           inProject("documents", id),
@@ -1360,15 +1380,26 @@ export function completeRun(
     switch (run.role) {
       case "planning": {
         const chat = ensurePlanConversation(store, work);
+        // This turn answered the review's findings rather than the owner.
+        const revising = !!chat.work.planRounds;
         work = applyPlanDetails(store, chat.work, details);
         const changed = !!plan?.trim() && plan.trim() !== work.plan.trim();
+        // A finding can be addressed in the details alone, such as a missing prerequisite.
+        const scope = ({
+          title,
+          dependsOn,
+          documentIds,
+          nextMilestone,
+        }: WorkItem) =>
+          JSON.stringify([title, dependsOn, documentIds, nextMilestone || ""]);
+        const rescoped = scope(work) !== scope(chat.work);
         if (changed)
           work = {
             ...work,
             plan: plan!.trim(),
             planRevision: (work.planRevision || 0) + 1,
-            planReviewRunId: undefined,
           };
+        if (changed || rescoped) work = { ...work, planReviewRunId: undefined };
         work = store.put("workItems", {
           ...work,
           status: "planning",
@@ -1386,6 +1417,29 @@ export function completeRun(
           questions,
           planRevision: changed ? work.planRevision : undefined,
         });
+        // The owner is needed for the planner's questions, or before there is a
+        // plan. Otherwise the plan goes to independent review on its own.
+        let unreviewed = "";
+        if (!questions?.length && work.plan.trim()) {
+          const review = revising && !changed && currentPlanReview(store, work);
+          if (review) {
+            // The planner disputed the findings; the owner settles it.
+            awaitPlanApproval(
+              store,
+              work,
+              review,
+              "The planner left the plan unchanged and explained why in the plan chat.",
+            );
+            break;
+          }
+          try {
+            enqueue(store, "plan_review", work);
+            break;
+          } catch (error) {
+            // For example, no review model is configured: keep the reply.
+            unreviewed = `The plan could not go to review: ${(error as Error).message}.`;
+          }
+        }
         const firstLine = reply.split("\n").find((line) => line.trim()) || "";
         attention(
           store,
@@ -1397,6 +1451,7 @@ export function completeRun(
               ? `${questions.length} ${questions.length === 1 ? "question" : "questions"}: ${questions[0].question}`
               : "",
             changed ? `Plan updated (revision ${work.planRevision}).` : "",
+            unreviewed,
             questions?.length ? "" : firstLine,
           ]
             .filter(Boolean)
@@ -1407,12 +1462,7 @@ export function completeRun(
       }
       case "plan_review": {
         const chat = ensurePlanConversation(store, work);
-        work = store.put("workItems", {
-          ...chat.work,
-          status: "awaiting_approval",
-          planReviewRunId: run.id,
-        });
-        const findings = reviewFindings(completed);
+        work = chat.work;
         store.put("messages", {
           ...entity(`reply-${run.id}`),
           conversationId: chat.conversation.id,
@@ -1420,17 +1470,31 @@ export function completeRun(
           content: reviewSummary(completed),
           runId: run.id,
         });
-        attention(
-          store,
-          work,
-          "approval",
-          findings.length
-            ? `Review raised ${findings.length} ${findings.length === 1 ? "finding" : "findings"}: ${work.title}`
-            : `Approve plan: ${work.title}`,
-          [reviewSummary(completed), ...findings.map((f) => `- ${f}`)]
-            .join("\n")
-            .slice(0, 1500),
-        );
+        // Findings go back to the planner until the review passes or the
+        // rounds run out, as code review findings go to the implementer.
+        const findings = reviewFindings(completed);
+        const rounds = (work.planRounds || 0) + 1;
+        let note = work.planRounds
+          ? findings.length
+            ? `The review still raised findings after ${revisions(work.planRounds)} of the plan.`
+            : `The review passed after ${revisions(work.planRounds)} of the plan.`
+          : "";
+        if (
+          findings.length &&
+          rounds < store.require("settings", "settings").maxReviewAttempts
+        )
+          try {
+            enqueue(store, "planning", {
+              ...work,
+              planReviewRunId: run.id,
+              planRounds: rounds,
+              feedback: revisionRequest(findings),
+            });
+            break;
+          } catch (error) {
+            note = `The findings could not go back to the planner: ${(error as Error).message}.`;
+          }
+        awaitPlanApproval(store, work, completed, note);
         break;
       }
       case "implementation":
