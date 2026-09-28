@@ -12,3 +12,4 @@ repositories/
 __pycache__/
 *.pyc
 .local/
+.idea

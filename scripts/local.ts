@@ -19,7 +19,12 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const action = process.argv[2] || "start";
 const config = loadLocal(root);
 const env = localEnvironments(config);
-const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+// Node refuses to spawn npm.cmd directly on Windows (EINVAL), so prefer the npm
+// CLI script npm run exposes and fall back to a shell there.
+const npmCli = process.env.npm_execpath;
+const npm = npmCli?.endsWith(".js")
+  ? { executable: process.execPath, args: [npmCli] }
+  : { executable: "npm", args: [] };
 function foreground(
   executable: string,
   args: string[],
@@ -30,6 +35,7 @@ function foreground(
       cwd: root,
       env: environment,
       stdio: "inherit",
+      shell: process.platform === "win32" && executable === "npm",
     });
     child.once("error", reject);
     child.once("exit", (code) =>
@@ -68,7 +74,7 @@ async function start(withAgents: boolean) {
   }
   if (!existsSync(resolve(root, "dist/index.html"))) {
     console.log("Building the local application…");
-    await foreground(npm, ["run", "build"], env.app);
+    await foreground(npm.executable, [...npm.args, "run", "build"], env.app);
   }
   let app: ChildProcess | undefined;
   let worker: ChildProcess | undefined;
