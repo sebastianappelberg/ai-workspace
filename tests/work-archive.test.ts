@@ -63,6 +63,56 @@ test("an untouched queued implementation can be archived and never claimed", () 
   }
 });
 
+test("acknowledged plan review findings do not block archiving before implementation starts", () => {
+  const store = setup();
+  try {
+    const review = addRun(store, {
+      role: "plan_review",
+      status: "succeeded",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      reviewPassed: false,
+      output: JSON.stringify({
+        passed: false,
+        findings: ["Name the test files"],
+        summary: "Minor gap.",
+      }),
+    });
+    store.put("workItems", {
+      ...store.require("workItems", "first-improvement"),
+      status: "awaiting_approval",
+      plan: "Approved plan",
+      planReviewRunId: review.id,
+    });
+    workAction(store, "first-improvement", "approve", undefined, {
+      acknowledgeFindings: true,
+    });
+    const approved = store.require("workItems", "first-improvement");
+    const implementation = store
+      .list("runs")
+      .find(
+        (run) =>
+          run.workItemId === approved.id && run.role === "implementation",
+      );
+    assert.ok(approved.findingsAcknowledgedAt);
+    assert.match(approved.feedback!, /Name the test files/);
+    assert.equal(implementation?.status, "queued");
+    assert.equal(implementation?.startedAt, undefined);
+    assert.equal(
+      archiveProblem(approved, store.list("runs"), store.list("workItems")),
+      undefined,
+    );
+    assert.ok(archiveWork(store, approved.id).archivedAt);
+    assert.equal(claimRun(store), null);
+    assert.match(
+      store.require("workItems", approved.id).feedback!,
+      /Name the test files/,
+    );
+  } finally {
+    store.close();
+  }
+});
+
 test("planning history and source attention are retained while attention resolves", () => {
   const store = setup();
   try {

@@ -58,7 +58,6 @@ export function archiveProblem(
     work.pullRequestNumber ||
     work.pullRequestState ||
     work.feedbackCursor ||
-    work.feedback ||
     [
       "code_review",
       "delivering",
