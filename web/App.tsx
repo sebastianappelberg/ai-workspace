@@ -3027,16 +3027,18 @@ function WorkDetail({
             <button
               className="text-button"
               disabled={busy || !!archiveUnavailable}
-              title={archiveUnavailable}
-              aria-label={
-                archiveUnavailable
-                  ? `Archive unavailable: ${archiveUnavailable}`
-                  : "Archive"
+              aria-describedby={
+                archiveUnavailable ? `archive-reason-${item.id}` : undefined
               }
               onClick={() => void onArchive().catch(() => {})}
             >
               Archive
             </button>
+            {archiveUnavailable && (
+              <small id={`archive-reason-${item.id}`}>
+                {archiveUnavailable}
+              </small>
+            )}
           </div>
         )}
       </div>

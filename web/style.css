@@ -700,7 +700,16 @@ footer {
 }
 .archive-action {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  max-width: 180px;
+}
+.archive-action small {
+  color: #7d877d;
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: right;
 }
 .archived-history {
   padding: 24px;
