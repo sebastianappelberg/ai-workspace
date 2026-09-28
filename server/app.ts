@@ -26,6 +26,9 @@ import {
 import {
   enqueue,
   workAction,
+  archiveWork,
+  runWork,
+  conversationWork,
   validateScope,
   claimRun,
   completeRun,
@@ -35,6 +38,7 @@ import {
   clearModelChoice,
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
+import type { WorkItem } from "../shared/types.ts";
 import { createMonitor, report } from "./monitoring.ts";
 import { observePullRequest, watchedPullRequests } from "./pull-requests.ts";
 const text = z.string().trim().min(1).max(200_000);
@@ -280,6 +284,8 @@ export function createApp(
     const run = store.require("runs", c.req.param("id"));
     if (run.status !== "running" || run.leaseToken !== input.leaseToken)
       return c.json({ error: "Stale lease" }, 409);
+    if (runWork(store, run)?.archivedAt)
+      return c.json({ error: "Archived work is read-only" }, 409);
     store.put("runs", {
       ...run,
       leaseUntil: new Date(Date.now() + 90_000).toISOString(),
@@ -582,9 +588,12 @@ export function createApp(
     const input = z.object({ content: text }).parse(await c.req.json());
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
-    if (conv.workItemId) throw new Error("Continue this plan in its work item");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     return c.json(
       store.transaction(() => {
         const message = store.put("messages", {
@@ -616,6 +625,10 @@ export function createApp(
   app.post("/api/conversations/:id/respond", async (c) => {
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
     return c.json(
@@ -628,6 +641,10 @@ export function createApp(
   app.post("/api/conversations/:id/distill", (c) => {
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
     return c.json(
@@ -672,6 +689,10 @@ export function createApp(
   app.post("/api/conversations/:id/wrap", async (c) => {
     const input = docInput.parse(await c.req.json());
     const conv = store.require("conversations", c.req.param("id"));
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       return c.json(store.require("documents", conv.documentId!));
     if (
@@ -805,22 +826,29 @@ export function createApp(
       .omit({ projectId: true })
       .partial()
       .parse(await c.req.json());
-    const work = store.require("workItems", c.req.param("id"));
-    if (!["draft", "planning"].includes(work.status))
-      throw new Error("Scope can be edited only while it is being planned");
-    if (
-      store
-        .list("runs")
-        .some(
-          (r) =>
-            r.workItemId === work.id &&
-            ["queued", "running", "paused"].includes(r.status),
+    return c.json(
+      store.transaction(() => {
+        const work = store.require("workItems", c.req.param("id"));
+        if (work.archivedAt) throw new Error("Archived work is read-only");
+        if (!["draft", "planning"].includes(work.status))
+          throw new Error("Scope can be edited only while it is being planned");
+        if (
+          store
+            .list("runs")
+            .some(
+              (r) =>
+                r.workItemId === work.id &&
+                ["queued", "running", "paused"].includes(r.status),
+            )
         )
-    )
-      throw new Error("Wait for the planner's reply before editing details");
-    const result = { ...work, ...input };
-    validateScope(store, result);
-    return c.json(store.put("workItems", result));
+          throw new Error(
+            "Wait for the planner's reply before editing details",
+          );
+        const result = { ...work, ...input };
+        validateScope(store, result);
+        return store.put("workItems", result);
+      }),
+    );
   });
   app.post("/api/work-items/:id/actions", async (c) => {
     const input = z
@@ -835,6 +863,7 @@ export function createApp(
           "resume",
           "approve_production",
           "implement",
+          "archive",
           "answer",
         ]),
         feedback: z.string().max(20_000).optional(),
@@ -842,6 +871,8 @@ export function createApp(
         acknowledgeFindings: z.boolean().optional(),
       })
       .parse(await c.req.json());
+    if (input.action === "archive")
+      return c.json(archiveWork(store, c.req.param("id")));
     return c.json(
       workAction(store, c.req.param("id"), input.action, input.feedback, {
         findings: input.findings,
@@ -851,6 +882,8 @@ export function createApp(
   });
   app.post("/api/runs/:id/resume", (c) => {
     const run = store.require("runs", c.req.param("id"));
+    if (runWork(store, run)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (run.workItemId)
       return c.json(workAction(store, run.workItemId, "resume"));
     if (!["paused", "failed"].includes(run.status))

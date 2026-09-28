@@ -894,3 +894,55 @@ test("settings offer the reported models and reasoning levels of each harness", 
   await page.getByRole("button", { name: "Save settings" }).click();
   await expect.poll(async () => (await fallbacks())?.review).toBeUndefined();
 });
+
+test("archive confirmation and read-only history persist across reloads", async ({
+  page,
+  request,
+}) => {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const projectResponse = await request.post("/api/projects", {
+    headers,
+    data: { name: "Archive browser" },
+  });
+  expect(projectResponse.ok()).toBeTruthy();
+  const project = await projectResponse.json();
+  const workResponse = await request.post("/api/work-items", {
+    headers,
+    data: {
+      projectId: project.id,
+      title: "Obsolete draft",
+      description: "Preserve this decision",
+    },
+  });
+  expect(workResponse.ok()).toBeTruthy();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Archive browser", exact: true })
+    .click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: /Obsolete draft/ }).click();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(page.locator(".item-card")).toContainText("Obsolete draft");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(page.locator(".item-card")).toHaveCount(0);
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await page.getByRole("button", { name: /Obsolete draft/ }).click();
+  await expect(page.locator(".archived-history")).toContainText(
+    "Preserve this decision",
+  );
+  await expect(page.locator(".archived-history")).toContainText("read-only");
+  await expect(
+    page.getByRole("button", { name: "Archive", exact: true }),
+  ).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator(".archived-history")).toBeVisible();
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Archive browser", exact: true })
+    .click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(page.locator(".item-card")).toContainText("Obsolete draft");
+});

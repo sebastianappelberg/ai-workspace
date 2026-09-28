@@ -25,12 +25,32 @@ export function projectDiagnostics(
     : undefined;
   if (selected && selected.projectId !== projectId)
     throw new Error("Diagnostic run belongs to another project");
+  const workItems = store.list("workItems");
+  const byId = new Map(workItems.map((item) => [item.id, item]));
+  const byConversation = new Map<string, (typeof workItems)[number]>();
+  for (const item of workItems)
+    if (
+      item.conversationId &&
+      (!byConversation.has(item.conversationId) || item.archivedAt)
+    )
+      byConversation.set(item.conversationId, item);
+  const archivedAt = (run: NonNullable<typeof selected>) =>
+    (run.workItemId
+      ? byId.get(run.workItemId)
+      : run.conversationId
+        ? byConversation.get(run.conversationId) ||
+          byId.get(
+            store.get("conversations", run.conversationId)?.workItemId || "",
+          )
+        : undefined
+    )?.archivedAt;
   const describeRun = (run: NonNullable<typeof selected>) => ({
     id: run.id,
     role: run.role,
     status: run.status,
     repositoryId: run.repositoryId,
     workItemId: run.workItemId,
+    archivedAt: archivedAt(run),
     conversationId: run.conversationId,
     harness: run.harness,
     requestedModel: run.model,
@@ -51,11 +71,14 @@ export function projectDiagnostics(
     project: { id: project.id, name: project.name },
     source: `/api/projects/${encodeURIComponent(projectId)}/diagnostics`,
     selectedRun: selected ? describeRun(selected) : undefined,
+    // Archived runs remain available through an explicit selection.
     failedRuns: store
       .list("runs")
       .filter(
         (r) =>
-          r.projectId === projectId && ["failed", "paused"].includes(r.status),
+          r.projectId === projectId &&
+          ["failed", "paused"].includes(r.status) &&
+          !archivedAt(r),
       )
       .slice(-10)
       .map(describeRun),

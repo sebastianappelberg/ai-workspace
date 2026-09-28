@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { projectDiagnostics } from "./diagnostics.ts";
 import { Store, entity, now } from "./store.ts";
+import { archiveProblem, associatedWorkRuns } from "../shared/work-archive.ts";
 import type {
   Conversation,
   ModelChoice,
@@ -98,6 +99,11 @@ export function enqueue(
   conversationId?: string,
   override?: RunOverride,
 ): Run {
+  if (
+    work?.archivedAt ||
+    (conversationId && conversationWork(store, conversationId)?.archivedAt)
+  )
+    throw new Error("Archived work is read-only");
   const settings = store.require("settings", "settings");
   // A model chosen for this item's role outlasts the run it was chosen for.
   const config =
@@ -180,6 +186,7 @@ export function enqueue(
   return run;
 }
 export function validateScope(store: Store, work: WorkItem) {
+  if (work.archivedAt) throw new Error("Archived work is read-only");
   store.require("projects", work.projectId);
   for (const id of work.documentIds)
     if (store.require("documents", id).projectId !== work.projectId)
@@ -192,7 +199,9 @@ export function validateScope(store: Store, work: WorkItem) {
     throw new Error("Repository belongs to another project");
   for (const id of work.dependsOn) {
     if (id === work.id) throw new Error("Dependency cycle");
-    store.require("workItems", id);
+    const dependency = store.require("workItems", id);
+    if (dependency.archivedAt)
+      throw new Error("Archived work cannot be a dependency");
   }
   const visit = (id: string, trail: Set<string>) => {
     if (trail.has(id)) throw new Error("Dependency cycle");
@@ -236,6 +245,12 @@ function continueStopped(
   const work = run.workItemId
     ? store.require("workItems", run.workItemId)
     : undefined;
+  if (
+    work?.archivedAt ||
+    (run.conversationId &&
+      conversationWork(store, run.conversationId)?.archivedAt)
+  )
+    throw new Error("Archived work is read-only");
   const problem = continueProblem(run, store.list("runs"), work);
   if (problem) throw new Error(problem);
   if (!choice.model.trim()) throw new Error("Choose a model");
@@ -301,6 +316,11 @@ export function clearModelChoice(
 ) {
   return store.transaction(() => {
     const item = store.require(kind, id);
+    if (
+      (kind === "workItems" && (item as WorkItem).archivedAt) ||
+      (kind === "conversations" && conversationWork(store, id)?.archivedAt)
+    )
+      throw new Error("Archived work is read-only");
     const { [role]: _, ...rest } = item.modelChoices || {};
     return store.put(kind, {
       ...item,
@@ -342,8 +362,62 @@ export function workAction(
     applyWorkAction(store, id, action, feedback, options),
   );
 }
+export function archiveWork(store: Store, id: string) {
+  return store.transaction(() => {
+    const work = store.require("workItems", id);
+    if (work.archivedAt) return work;
+    const problem = archiveProblem(
+      work,
+      store.list("runs"),
+      store.list("workItems"),
+    );
+    if (problem) throw new Error(problem);
+    const archived = store.put("workItems", { ...work, archivedAt: now() });
+    const exclusiveChat =
+      work.conversationId &&
+      !!store.get("conversations", work.conversationId) &&
+      (!store.require("conversations", work.conversationId).workItemId ||
+        store.require("conversations", work.conversationId).workItemId ===
+          work.id) &&
+      !store
+        .list("workItems")
+        .some(
+          (other) =>
+            other.id !== work.id &&
+            other.conversationId === work.conversationId,
+        );
+    for (const item of store.list("attention"))
+      if (
+        !item.resolvedAt &&
+        item.projectId === work.projectId &&
+        (item.subjectId === work.id ||
+          (exclusiveChat && item.subjectId === work.conversationId))
+      )
+        store.put("attention", { ...item, resolvedAt: now() });
+    return archived;
+  });
+}
 const workRuns = (store: Store, id: string) =>
   store.list("runs").filter((r) => r.workItemId === id);
+export const runWork = (store: Store, run: Run) =>
+  run.workItemId
+    ? store.get("workItems", run.workItemId)
+    : run.conversationId
+      ? conversationWork(store, run.conversationId)
+      : undefined;
+export const conversationWork = (store: Store, conversationId: string) =>
+  store
+    .list("workItems")
+    .find(
+      (item) => item.conversationId === conversationId && item.archivedAt,
+    ) ||
+  store.get(
+    "workItems",
+    store.get("conversations", conversationId)?.workItemId || "",
+  ) ||
+  store
+    .list("workItems")
+    .find((item) => item.conversationId === conversationId);
 /** The work item's plan chat, which opens with its description. */
 export function ensurePlanConversation(store: Store, work: WorkItem) {
   if (work.conversationId)
@@ -479,6 +553,7 @@ export function applyWorkAction(
 ) {
   {
     let work = store.require("workItems", id);
+    if (work.archivedAt) throw new Error("Archived work is read-only");
     validateScope(store, work);
     switch (action) {
       case "plan": {
@@ -694,6 +769,7 @@ export function createWorkItem(store: Store, input: WorkInput) {
       .find(
         (w) =>
           w.projectId === projectId &&
+          !w.archivedAt &&
           w.status !== "delivered" &&
           sameSource(w.sources, sources[0]),
       );
@@ -869,6 +945,7 @@ export function buildContext(store: Store, run: Run) {
         .filter(
           (item) =>
             item.projectId === work.projectId &&
+            !item.archivedAt &&
             item.id !== work.id &&
             !["delivered", "closed"].includes(item.status),
         )
@@ -948,7 +1025,29 @@ export function claimRun(store: Store) {
   return store.transaction(() => {
     const time = Date.now();
     store.put("meta", { ...entity("worker:lastSeen"), value: now() });
+    const workItems = store.list("workItems");
+    const byId = new Map(workItems.map((work) => [work.id, work]));
+    const byConversation = new Map<string, WorkItem>();
+    for (const work of workItems)
+      if (
+        work.conversationId &&
+        (!byConversation.has(work.conversationId) || work.archivedAt)
+      )
+        byConversation.set(work.conversationId, work);
+    const conversations = new Map(
+      store
+        .list("conversations")
+        .map((conversation) => [conversation.id, conversation]),
+    );
+    const workForRun = (run: Run) =>
+      run.workItemId
+        ? byId.get(run.workItemId)
+        : run.conversationId
+          ? byConversation.get(run.conversationId) ||
+            byId.get(conversations.get(run.conversationId)?.workItemId || "")
+          : undefined;
     for (const run of store.list("runs")) {
+      if (workForRun(run)?.archivedAt) continue;
       if (run.status === "running" && Date.parse(run.leaseUntil || "") < time) {
         const interrupted = store.put("runs", {
           ...run,
@@ -987,12 +1086,21 @@ export function claimRun(store: Store) {
       store.require("settings", "settings").concurrency
     )
       return null;
+    const lockedWorkIds = new Map<string | undefined, Set<string>>();
+    for (const other of runs) {
+      if (!["running", "paused"].includes(other.status)) continue;
+      const otherWork = workForRun(other);
+      if (!otherWork || (otherWork.archivedAt && !other.startedAt)) continue;
+      const ids =
+        lockedWorkIds.get(otherWork.repositoryId) || new Set<string>();
+      ids.add(otherWork.id);
+      lockedWorkIds.set(otherWork.repositoryId, ids);
+    }
     const run = runs.find((r) => {
       if (r.status !== "queued") return false;
-      const work = r.workItemId
-        ? store.require("workItems", r.workItemId)
-        : undefined;
+      const work = workForRun(r);
       if (!work) return true;
+      if (work.archivedAt) return false;
       if (
         work.dependsOn.some(
           (id) => store.require("workItems", id).status !== "delivered",
@@ -1000,15 +1108,8 @@ export function claimRun(store: Store) {
       )
         return false;
       // Paused executions retain their repository lock until reconciled.
-      return !runs.some(
-        (other) =>
-          other.id !== r.id &&
-          ["running", "paused"].includes(other.status) &&
-          other.workItemId &&
-          other.workItemId !== work.id &&
-          store.require("workItems", other.workItemId).repositoryId ===
-            work.repositoryId,
-      );
+      const locked = lockedWorkIds.get(work.repositoryId);
+      return !locked || (locked.size === 1 && locked.has(work.id));
     });
     if (!run) return null;
     const claimed = store.put("runs", {
@@ -1093,7 +1194,9 @@ export function applyPlanDetails(
   const inProject = <K extends "documents" | "workItems">(
     kind: K,
     id: string,
-  ) => store.get(kind, id)?.projectId === work.projectId;
+  ) =>
+    store.get(kind, id)?.projectId === work.projectId &&
+    (kind !== "workItems" || !store.get("workItems", id)?.archivedAt);
   const next: WorkItem = {
     ...work,
     title: input.title || work.title,
@@ -1132,6 +1235,8 @@ export function completeRun(
 ) {
   return store.transaction(() => {
     const run = store.require("runs", id);
+    if (runWork(store, run)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (run.leaseToken !== lease) throw new Error("Stale execution lease");
     if (run.status === "succeeded") return run; // repeated delivery of the same result is harmless
     if (run.status !== "running") throw new Error("Run is not running");

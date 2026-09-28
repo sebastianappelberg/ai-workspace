@@ -90,6 +90,8 @@ export type WorkStatus =
 export interface WorkItem extends Entity {
   projectId: string;
   title: string;
+  /** Archived work stays available as read-only history. */
+  archivedAt?: string;
   description: string;
   status: WorkStatus;
   repositoryId?: string;

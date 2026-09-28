@@ -45,6 +45,7 @@ import {
   type Blocker,
 } from "../shared/blockers";
 import { parseReport, type Report } from "../shared/reports";
+import { archiveProblem, associatedWorkRuns } from "../shared/work-archive";
 
 type View =
   | "overview"
@@ -420,6 +421,7 @@ export function App() {
   const [projectId, setProjectId] = useState("");
   const [view, setView] = useState<View>("overview");
   const [selected, setSelected] = useState("");
+  const [workFilter, setWorkFilter] = useState<"active" | "archived">("active");
   const [modal, setModal] = useState<Modal>(null);
   const [toast, setToast] = useState("");
   const [token, setToken] = useState("");
@@ -537,6 +539,12 @@ export function App() {
     }
   }
   function go(next: View, id = "") {
+    if (next === "work" && id)
+      setWorkFilter(
+        state?.workItems.find((item) => item.id === id)?.archivedAt
+          ? "archived"
+          : "active",
+      );
     setView(next);
     setSelected(id);
     setError("");
@@ -599,12 +607,23 @@ export function App() {
   // Plan chats live in their work item, not in the conversation list.
   const conversations =
     state?.conversations.filter(
-      (item) => item.projectId === projectId && !item.workItemId,
+      (item) =>
+        item.projectId === projectId &&
+        !item.workItemId &&
+        !state.workItems.some((work) => work.conversationId === item.id),
     ) ?? [];
   const documents =
     state?.documents.filter((item) => item.projectId === projectId) ?? [];
   const work =
-    state?.workItems.filter((item) => item.projectId === projectId) ?? [];
+    state?.workItems.filter(
+      (item) => item.projectId === projectId && !item.archivedAt,
+    ) ?? [];
+  const visibleWork =
+    state?.workItems.filter(
+      (item) =>
+        item.projectId === projectId &&
+        !!item.archivedAt === (workFilter === "archived"),
+    ) ?? [];
   const monitors =
     state?.monitors.filter((item) => item.projectId === projectId) ?? [];
   const attention = state?.attention.filter((item) => !item.resolvedAt) ?? [];
@@ -615,7 +634,7 @@ export function App() {
       r.conversationId === selected && ["queued", "running"].includes(r.status),
   );
   const document = documents.find((item) => item.id === selected);
-  const workItem = work.find((item) => item.id === selected);
+  const workItem = visibleWork.find((item) => item.id === selected);
   const titles: Record<View, string> = {
     overview: project?.name ?? "Your workspace",
     conversations: "Conversations",
@@ -1127,29 +1146,38 @@ export function App() {
                                     >
                                       ◆ {draft.title}
                                     </button>
-                                    <Badge value={draft.status} />
-                                    {draft.status === "draft" && (
-                                      <>
-                                        <button
-                                          className="secondary"
-                                          disabled={busy}
-                                          onClick={() => workAction(id, "plan")}
-                                        >
-                                          Plan
-                                        </button>
-                                        {!draft.productionChange && (
+                                    <Badge
+                                      value={
+                                        draft.archivedAt
+                                          ? "Archived"
+                                          : draft.status
+                                      }
+                                    />
+                                    {!draft.archivedAt &&
+                                      draft.status === "draft" && (
+                                        <>
                                           <button
                                             className="secondary"
                                             disabled={busy}
                                             onClick={() =>
-                                              workAction(id, "implement")
+                                              workAction(id, "plan")
                                             }
                                           >
-                                            Implement directly
+                                            Plan
                                           </button>
-                                        )}
-                                      </>
-                                    )}
+                                          {!draft.productionChange && (
+                                            <button
+                                              className="secondary"
+                                              disabled={busy}
+                                              onClick={() =>
+                                                workAction(id, "implement")
+                                              }
+                                            >
+                                              Implement directly
+                                            </button>
+                                          )}
+                                        </>
+                                      )}
                                   </div>
                                 )
                               );
@@ -1316,7 +1344,33 @@ export function App() {
           {view === "work" && (
             <div className="split-view">
               <section className="item-list">
-                {work
+                <div
+                  className="work-filter"
+                  role="group"
+                  aria-label="Work items filter"
+                >
+                  <button
+                    className={workFilter === "active" ? "active" : "secondary"}
+                    onClick={() => {
+                      setWorkFilter("active");
+                      setSelected("");
+                    }}
+                  >
+                    Active
+                  </button>
+                  <button
+                    className={
+                      workFilter === "archived" ? "active" : "secondary"
+                    }
+                    onClick={() => {
+                      setWorkFilter("archived");
+                      setSelected("");
+                    }}
+                  >
+                    Archived
+                  </button>
+                </div>
+                {visibleWork
                   .slice()
                   .reverse()
                   .map((item) => (
@@ -1325,7 +1379,9 @@ export function App() {
                       key={item.id}
                       onClick={() => setSelected(item.id)}
                     >
-                      <Badge value={item.status} />
+                      <Badge
+                        value={item.archivedAt ? "Archived" : item.status}
+                      />
                       <h3>{item.title}</h3>
                       <p>
                         {workHint(item, state) ||
@@ -1334,10 +1390,17 @@ export function App() {
                       <small>{date(item.updatedAt)}</small>
                     </button>
                   ))}
-                {!work.length && (
-                  <Empty title="Make room for progress">
-                    Describe an outcome and shape the plan with the planner
-                    before implementation begins.
+                {!visibleWork.length && (
+                  <Empty
+                    title={
+                      workFilter === "archived"
+                        ? "No archived work"
+                        : "Make room for progress"
+                    }
+                  >
+                    {workFilter === "archived"
+                      ? "Archived items retain their plans, discussion and run history."
+                      : "Describe an outcome and shape the plan with the planner before implementation begins."}
                   </Empty>
                 )}
               </section>
@@ -1359,6 +1422,19 @@ export function App() {
                     busy={busy}
                     onContinue={continueRun}
                     onClearModel={clearModel("work-items", workItem.id)}
+                    onArchive={async () => {
+                      if (
+                        !window.confirm(
+                          `Archive “${workItem.title}”? Its plan, discussion, evidence and run history will remain available in Archived work.`,
+                        )
+                      )
+                        return;
+                      await mutate(`/api/work-items/${workItem.id}/actions`, {
+                        action: "archive",
+                      });
+                      setSelected("");
+                      setToast("Work item archived");
+                    }}
                     onAction={async (action, feedback, options) => {
                       await mutate(`/api/work-items/${selected}/actions`, {
                         action,
@@ -2390,12 +2466,14 @@ function PlanChat({
   const messages = item.conversationId
     ? state.messages.filter((m) => m.conversationId === item.conversationId)
     : [];
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
-  const active = runs.find(
-    (run) =>
-      activeStatuses.includes(run.status) &&
-      ["planning", "plan_review"].includes(run.role),
-  );
+  const runs = associatedWorkRuns(item, state.runs);
+  const active = readOnly
+    ? undefined
+    : runs.find(
+        (run) =>
+          activeStatuses.includes(run.status) &&
+          ["planning", "plan_review"].includes(run.role),
+      );
   const end = useRef<HTMLDivElement>(null);
   const latest = `${messages.length}:${active?.id}:${active?.progress?.updatedAt}`;
   useEffect(() => {
@@ -2483,7 +2561,7 @@ function PlanNextStep({
   onAction: WorkActionHandler;
 }) {
   const [acknowledged, setAcknowledged] = useState(false);
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const active = runs.some((run) => activeStatuses.includes(run.status));
   const review =
     runs.find((run) => run.id === item.planReviewRunId) ||
@@ -2666,7 +2744,7 @@ function PlanPane({
   state: WorkspaceState;
   onEdit: () => void;
 }) {
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const active = runs.find((run) => activeStatuses.includes(run.status));
   const live = active?.role === "planning" ? active.progress?.plan : undefined;
   const plan = live ?? item.plan;
@@ -2871,7 +2949,7 @@ function PullRequestPanel({ item }: { item: WorkItem }) {
 }
 /** A one-line status for the work list: what the item is waiting for. */
 function workHint(item: WorkItem, state: WorkspaceState) {
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const blocker = workBlocker(item, runs);
   if (blocker) return blocker.title;
   if (runs.some((run) => activeStatuses.includes(run.status)))
@@ -2914,6 +2992,7 @@ function WorkDetail({
   onAction,
   onContinue,
   onClearModel,
+  onArchive,
   onEdit,
   onPreview,
 }: {
@@ -2926,172 +3005,50 @@ function WorkDetail({
   onAction: WorkActionHandler;
   onContinue: ContinueHandler;
   onClearModel: ClearModelHandler;
+  onArchive: () => Promise<void>;
 }) {
   const [feedback, setFeedback] = useState("");
   const [tab, setTab] = useState<"chat" | "plan">("chat");
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const blocker = workBlocker(item, runs);
   const planning = inPlanning(item, runs);
   const active = runs.some((run) => activeStatuses.includes(run.status));
   const evidence = runs
     .filter((run) => !["planning", "plan_review"].includes(run.role))
     .reverse();
+  const archiveUnavailable = item.archivedAt
+    ? undefined
+    : archiveProblem(item, state.runs, state.workItems);
   return (
     <>
       <div className="detail-heading">
         <div>
-          <Badge value={item.status} />
+          <Badge value={item.archivedAt ? "Archived" : item.status} />
           <h2>{item.title}</h2>
         </div>
-      </div>
-      <ModelChoiceList
-        choices={item.modelChoices}
-        busy={busy}
-        onClear={onClearModel}
-      />
-      {blocker && (
-        <BlockerBox
-          blocker={blocker}
-          item={item}
-          state={state}
-          busy={busy}
-          sources={sources}
-          onAction={onAction}
-          onContinue={onContinue}
-        />
-      )}
-      {planning ? (
-        <>
-          {/* The next decision stays in view whichever tab is open. */}
-          <PlanNextStep
-            item={item}
-            state={state}
-            busy={busy}
-            onAction={onAction}
-          />
-          <div className="plan-tabs" role="tablist">
-            {(["chat", "plan"] as const).map((value) => (
-              <button
-                key={value}
-                role="tab"
-                aria-selected={tab === value}
-                className={tab === value ? "active" : ""}
-                onClick={() => setTab(value)}
-              >
-                {value === "chat" ? "Discussion" : "Plan"}
-              </button>
-            ))}
-          </div>
-          <div className={`plan-workspace show-${tab}`}>
-            <section className="plan-chat">
-              <SourceList sources={item.sources} />
-              <PlanChat
-                item={item}
-                state={state}
-                busy={busy}
-                onAction={onAction}
-              />
-              {item.status !== "plan_review" && (
-                <MessageComposer
-                  key={item.id}
-                  draftKey={`plan-draft:${item.id}`}
-                  busy={busy || active}
-                  placeholder={
-                    item.status === "draft"
-                      ? "Add anything the planner should know, then send to start planning."
-                      : "Answer, push back, or ask for an alternative."
-                  }
-                  hint={
-                    item.status === "awaiting_approval"
-                      ? "Replying reopens the plan; it will need a new review."
-                      : "The planner can read this project's repository, read-only."
-                  }
-                  onSend={(content) => onAction("message", content)}
-                />
-              )}
-            </section>
-            <PlanPane item={item} state={state} onEdit={onEdit} />
-          </div>
-        </>
-      ) : (
-        <div className="work-body">
-          {/* A stopped item's decision is in the box above. */}
-          {!blocker && (
-            <div className="approval-box">
-              <span className="eyebrow">YOUR NEXT DECISION</span>
-              <p>
-                {item.status === "in_review"
-                  ? "Review the pull request on GitHub. Merging accepts the work; comments and requested changes go back to the agent."
-                  : item.status === "checking"
-                    ? "The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review."
-                    : item.status === "delivered"
-                      ? "The pull request was merged."
-                      : item.status === "closed"
-                        ? "The pull request was closed without merging."
-                        : "Work is moving through the agreed workflow. Follow the evidence below."}
-              </p>
-            </div>
-          )}
-          {item.pullRequest && <PullRequestPanel item={item} />}
-          {["checking", "in_review"].includes(item.status) && (
-            <form
-              className="feedback-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void onAction("feedback", feedback)
-                  .then(() => setFeedback(""))
-                  .catch(() => {});
-              }}
+        {!item.archivedAt && (
+          <div className="archive-action">
+            <button
+              className="secondary"
+              disabled={busy || !!archiveUnavailable}
+              title={archiveUnavailable}
+              onClick={() => void onArchive().catch(() => {})}
             >
-              <Field
-                label="Feedback for the next pass"
-                hint="Or comment on the pull request; the agent picks up comments there too."
-              >
-                <textarea
-                  required
-                  rows={3}
-                  value={feedback}
-                  onChange={(event) => setFeedback(event.target.value)}
-                  placeholder="What should change?"
-                />
-              </Field>
-              <button className="secondary" disabled={busy || !feedback.trim()}>
-                Request changes
-              </button>
-            </form>
-          )}
-          <h3>Evidence</h3>
-          {evidence.map((run, index) => (
-            <RunCard
-              key={run.id}
-              run={run}
-              state={state}
-              open={index === 0}
-              busy={busy}
-              sources={sources}
-              onPreview={onPreview}
-            />
-          ))}
-          {!evidence.length && (
-            <p className="quiet">
-              Implementation, code review and delivery will be recorded here.
-            </p>
-          )}
-          <details className="disclosure">
-            <summary>
-              {item.plan ? "Approved plan" : "Owner's instructions"}
-            </summary>
-            <Markdown text={item.plan || item.description} />
-            {item.findingsAcknowledgedAt && (
-              <p className="quiet">
-                Approved {date(item.findingsAcknowledgedAt)} with review
-                findings acknowledged.
-              </p>
-            )}
-          </details>
+              Archive
+            </button>
+            {archiveUnavailable && <small>{archiveUnavailable}</small>}
+          </div>
+        )}
+      </div>
+      {item.archivedAt ? (
+        <div className="archived-history">
+          <p className="quiet">
+            Archived {date(item.archivedAt)}. This history is read-only.
+          </p>
+          <SourceList sources={item.sources} />
           {item.conversationId && (
-            <details className="disclosure">
-              <summary>Planning discussion</summary>
+            <>
+              <h3>Planning discussion</h3>
               <PlanChat
                 item={item}
                 state={state}
@@ -3099,15 +3056,203 @@ function WorkDetail({
                 readOnly
                 onAction={onAction}
               />
-            </details>
+            </>
           )}
+          <h3>Plan</h3>
+          <Markdown text={item.plan || item.description} />
           <PlanDetails
             item={item}
             state={state}
             canEdit={false}
             onEdit={onEdit}
           />
+          <h3>Run history</h3>
+          {runs.map((run) => (
+            <details className="disclosure" key={run.id}>
+              <summary>
+                {label(run.role)} ·{" "}
+                {run.status === "queued" || run.status === "paused"
+                  ? `${run.status} when archived`
+                  : run.status}{" "}
+                · {date(run.createdAt)}
+              </summary>
+              {run.output && <pre className="output-tail">{run.output}</pre>}
+            </details>
+          ))}
+          {!runs.length && <p className="quiet">No runs were started.</p>}
         </div>
+      ) : (
+        <>
+          <ModelChoiceList
+            choices={item.modelChoices}
+            busy={busy}
+            onClear={onClearModel}
+          />
+          {blocker && (
+            <BlockerBox
+              blocker={blocker}
+              item={item}
+              state={state}
+              busy={busy}
+              sources={sources}
+              onAction={onAction}
+              onContinue={onContinue}
+            />
+          )}
+          {planning ? (
+            <>
+              {/* The next decision stays in view whichever tab is open. */}
+              <PlanNextStep
+                item={item}
+                state={state}
+                busy={busy}
+                onAction={onAction}
+              />
+              <div className="plan-tabs" role="tablist">
+                {(["chat", "plan"] as const).map((value) => (
+                  <button
+                    key={value}
+                    role="tab"
+                    aria-selected={tab === value}
+                    className={tab === value ? "active" : ""}
+                    onClick={() => setTab(value)}
+                  >
+                    {value === "chat" ? "Discussion" : "Plan"}
+                  </button>
+                ))}
+              </div>
+              <div className={`plan-workspace show-${tab}`}>
+                <section className="plan-chat">
+                  <SourceList sources={item.sources} />
+                  <PlanChat
+                    item={item}
+                    state={state}
+                    busy={busy}
+                    onAction={onAction}
+                  />
+                  {item.status !== "plan_review" && (
+                    <MessageComposer
+                      key={item.id}
+                      draftKey={`plan-draft:${item.id}`}
+                      busy={busy || active}
+                      placeholder={
+                        item.status === "draft"
+                          ? "Add anything the planner should know, then send to start planning."
+                          : "Answer, push back, or ask for an alternative."
+                      }
+                      hint={
+                        item.status === "awaiting_approval"
+                          ? "Replying reopens the plan; it will need a new review."
+                          : "The planner can read this project's repository, read-only."
+                      }
+                      onSend={(content) => onAction("message", content)}
+                    />
+                  )}
+                </section>
+                <PlanPane item={item} state={state} onEdit={onEdit} />
+              </div>
+            </>
+          ) : (
+            <div className="work-body">
+              {/* A stopped item's decision is in the box above. */}
+              {!blocker && (
+                <div className="approval-box">
+                  <span className="eyebrow">YOUR NEXT DECISION</span>
+                  <p>
+                    {item.status === "in_review"
+                      ? "Review the pull request on GitHub. Merging accepts the work; comments and requested changes go back to the agent."
+                      : item.status === "checking"
+                        ? "The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review."
+                        : item.status === "delivered"
+                          ? "The pull request was merged."
+                          : item.status === "closed"
+                            ? "The pull request was closed without merging."
+                            : "Work is moving through the agreed workflow. Follow the evidence below."}
+                  </p>
+                </div>
+              )}
+              {item.pullRequest && <PullRequestPanel item={item} />}
+              {["checking", "in_review"].includes(item.status) && (
+                <form
+                  className="feedback-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void onAction("feedback", feedback)
+                      .then(() => setFeedback(""))
+                      .catch(() => {});
+                  }}
+                >
+                  <Field
+                    label="Feedback for the next pass"
+                    hint="Or comment on the pull request; the agent picks up comments there too."
+                  >
+                    <textarea
+                      required
+                      rows={3}
+                      value={feedback}
+                      onChange={(event) => setFeedback(event.target.value)}
+                      placeholder="What should change?"
+                    />
+                  </Field>
+                  <button
+                    className="secondary"
+                    disabled={busy || !feedback.trim()}
+                  >
+                    Request changes
+                  </button>
+                </form>
+              )}
+              <h3>Evidence</h3>
+              {evidence.map((run, index) => (
+                <RunCard
+                  key={run.id}
+                  run={run}
+                  state={state}
+                  open={index === 0}
+                  busy={busy}
+                  sources={sources}
+                  onPreview={onPreview}
+                />
+              ))}
+              {!evidence.length && (
+                <p className="quiet">
+                  Implementation, code review and delivery will be recorded
+                  here.
+                </p>
+              )}
+              <details className="disclosure">
+                <summary>
+                  {item.plan ? "Approved plan" : "Owner's instructions"}
+                </summary>
+                <Markdown text={item.plan || item.description} />
+                {item.findingsAcknowledgedAt && (
+                  <p className="quiet">
+                    Approved {date(item.findingsAcknowledgedAt)} with review
+                    findings acknowledged.
+                  </p>
+                )}
+              </details>
+              {item.conversationId && (
+                <details className="disclosure">
+                  <summary>Planning discussion</summary>
+                  <PlanChat
+                    item={item}
+                    state={state}
+                    busy={busy}
+                    readOnly
+                    onAction={onAction}
+                  />
+                </details>
+              )}
+              <PlanDetails
+                item={item}
+                state={state}
+                canEdit={false}
+                onEdit={onEdit}
+              />
+            </div>
+          )}
+        </>
       )}
     </>
   );
@@ -3597,6 +3742,7 @@ function EditorDialog({
                 .filter(
                   (item) =>
                     item.projectId === project?.id &&
+                    !item.archivedAt &&
                     !["delivered", "closed"].includes(item.status) &&
                     item.id !== workItem?.id,
                 )
@@ -3614,6 +3760,7 @@ function EditorDialog({
               {!state.workItems.some(
                 (item) =>
                   item.projectId === project?.id &&
+                  !item.archivedAt &&
                   !["delivered", "closed"].includes(item.status),
               ) && <small>No unfinished work to depend on.</small>}
             </fieldset>

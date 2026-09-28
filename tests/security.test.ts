@@ -429,3 +429,88 @@ test("concurrent document edits reject the stale revision without losing history
     s.close();
   }
 });
+
+test("only the owner can archive; retained plan chats reject direct mutation routes", async () => {
+  const s = setup();
+  try {
+    const path = "/api/work-items/first-improvement/actions";
+    assert.equal((await s.request(path, { action: "archive" })).status, 401);
+    assert.equal(
+      (
+        await s.request(
+          path,
+          { action: "archive" },
+          { Authorization: "Bearer worker-secret" },
+        )
+      ).status,
+      401,
+    );
+    s.store.put("meta", {
+      ...entity(`session:${digest("archive-owner")}`),
+      value: JSON.stringify({ login: "owner", expires: Date.now() + 60000 }),
+    });
+    const cookie = { Cookie: "workspace_session=archive-owner" };
+    const work = s.store.require("workItems", "first-improvement");
+    const chat = s.store.put("conversations", {
+      ...entity(),
+      projectId: work.projectId,
+      title: work.title,
+    });
+    s.store.put("workItems", { ...work, conversationId: chat.id });
+    const paused = s.store.put("runs", {
+      ...entity(),
+      projectId: work.projectId,
+      conversationId: chat.id,
+      role: "planning",
+      harness: "codex",
+      model: "test",
+      effort: "high",
+      status: "paused",
+      attempt: 1,
+      checkpoint: "",
+      output: "",
+    });
+    assert.equal(
+      (await s.request(path, { action: "archive" }, cookie)).status,
+      200,
+    );
+    for (const route of ["messages", "respond", "distill", "wrap"])
+      assert.equal(
+        (
+          await s.request(
+            `/api/conversations/${chat.id}/${route}`,
+            route === "messages"
+              ? { content: "New" }
+              : route === "wrap"
+                ? { title: "New", content: "New" }
+                : {},
+            cookie,
+          )
+        ).status,
+        409,
+      );
+    assert.equal(
+      (
+        await s.request(
+          "/api/work-items/first-improvement",
+          { title: "Edited" },
+          cookie,
+          "PATCH",
+        )
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await s.request(path, { action: "plan" }, cookie)).status,
+      409,
+    );
+    assert.equal(
+      (await s.request(`/api/runs/${paused.id}/resume`, {}, cookie)).status,
+      409,
+    );
+    assert.equal(s.store.require("runs", paused.id).status, "paused");
+    assert.ok(s.store.require("workItems", work.id).archivedAt);
+  } finally {
+    s.close();
+  }
+});
