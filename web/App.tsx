@@ -1349,25 +1349,21 @@ export function App() {
                   role="group"
                   aria-label="Work items filter"
                 >
+                  <span className="work-list-label">
+                    {workFilter === "archived"
+                      ? "Archived work"
+                      : "Active work"}
+                  </span>
                   <button
-                    className={workFilter === "active" ? "active" : "secondary"}
+                    className="text-button"
                     onClick={() => {
-                      setWorkFilter("active");
+                      setWorkFilter(
+                        workFilter === "archived" ? "active" : "archived",
+                      );
                       setSelected("");
                     }}
                   >
-                    Active
-                  </button>
-                  <button
-                    className={
-                      workFilter === "archived" ? "active" : "secondary"
-                    }
-                    onClick={() => {
-                      setWorkFilter("archived");
-                      setSelected("");
-                    }}
-                  >
-                    Archived
+                    {workFilter === "archived" ? "Active" : "Archived"}
                   </button>
                 </div>
                 {visibleWork
@@ -3029,14 +3025,18 @@ function WorkDetail({
         {!item.archivedAt && (
           <div className="archive-action">
             <button
-              className="secondary"
+              className="text-button"
               disabled={busy || !!archiveUnavailable}
               title={archiveUnavailable}
+              aria-label={
+                archiveUnavailable
+                  ? `Archive unavailable: ${archiveUnavailable}`
+                  : "Archive"
+              }
               onClick={() => void onArchive().catch(() => {})}
             >
               Archive
             </button>
-            {archiveUnavailable && <small>{archiveUnavailable}</small>}
           </div>
         )}
       </div>
