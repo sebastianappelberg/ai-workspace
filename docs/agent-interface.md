@@ -2,13 +2,13 @@
 
 The product direction is to make workspace actions available to agents inside the interface, so maintaining this workspace can happen through the workspace itself.
 
-The first implemented step is diagnostic access. Every project conversation receives a bounded, project-scoped snapshot of failed/paused runs, repository connection state, unresolved attention items.
+The first implemented step is diagnostic access. Every project conversation receives a bounded, project-scoped snapshot of failed/paused runs, repository connection state, unresolved attention items and monitoring evidence.
 
 ## Sources
 
-Anything that can fail is a **source**: a run, a repository, an attention item, or a conversation. `captureSource` (`server/sources.ts`) freezes bounded, redacted evidence about a source. Work items and conversations keep captured sources in `sources`, and `context.json` carries them to every agent working on that item.
+Anything that can fail is a **source**: a run, a repository, a monitor, an attention item, or a conversation. `captureSource` (`server/sources.ts`) freezes bounded, redacted evidence about a source. Work items and conversations keep captured sources in `sources`, and `context.json` carries them to every agent working on that item.
 
-Wherever a failure appears (failed repository, work or conversation runs, and run attention rows), the UI offers the same three actions:
+Wherever a failure appears (failed repository, work or conversation runs, monitor cards, and incident/run attention rows), the UI offers the same three actions:
 
 - **Fix** creates a work item with the source attached and starts planning. `POST /api/work-items {sources:[{kind,id}], start:"plan"}`. Without a ready repository it stays a draft, and the response's `notice` says why. Repeated clicks return the open fix.
 - **Ask agent** opens a conversation about the source. `POST /api/conversations {sources:[{kind,id}]}`. Later responses also receive current diagnostics. Repeated clicks reuse the open conversation.

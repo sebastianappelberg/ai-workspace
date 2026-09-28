@@ -79,7 +79,7 @@ test("capture, wrap, document revision and source links work in the browser", as
   expect(errors).toEqual([]);
 });
 
-test("project setup, editable work scope and failure attention remain actionable", async ({
+test("project setup, editable work scope and reporting incidents remain actionable", async ({
   page,
   request,
 }) => {
@@ -165,35 +165,43 @@ test("project setup, editable work scope and failure attention remain actionable
   await page
     .getByLabel("Scope and success criteria")
     .fill(
-      "Add a count of unread work decisions to the project overview. Verify its behavior with a focused test.",
+      "Add a count of unread incidents to the project overview. Verify its behavior with a focused test.",
     );
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.locator(".plan-details")).toContainText("workspace");
+  await page
+    .getByRole("button", { name: "Operations", exact: false })
+    .first()
+    .click();
+  await page.getByRole("button", { name: "＋ Monitor" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Existing nightly job");
+  await page.getByLabel("Monitor type").selectOption("job");
+  await page.getByLabel("Expected schedule").fill("0 9 * * *");
+  await page.getByLabel("Timezone", { exact: true }).fill("Europe/Stockholm");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const token = await page.locator(".token").innerText();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   const state = await (await request.get("/api/state")).json();
-  const repository = await (
-    await request.post("/api/repositories", {
-      headers: { Origin: "http://127.0.0.1:4173" },
-      data: {
-        projectId: state.projects.find(
-          (p: { name: string }) => p.name === "AI Workspace",
-        ).id,
-        remote: "owner/failing-setup",
-      },
-    })
-  ).json();
-  expect(repository.id).toBeTruthy();
-  const failedJob = await (
-    await request.post("/api/worker/claim", { headers: auth, data: {} })
-  ).json();
-  expect(failedJob.run.role).toBe("repository_setup");
+  const monitor = state.monitors.find(
+    (m: { name: string }) => m.name === "Existing nightly job",
+  );
+  const headers = { Authorization: `Bearer ${token}` };
   expect(
     (
-      await request.post(`/api/worker/runs/${failedJob.run.id}/complete`, {
-        headers: auth,
+      await request.post(`/api/reports/${monitor.id}`, {
+        headers,
+        data: { event: "start", runId: "nightly-1" },
+      })
+    ).ok(),
+  ).toBeTruthy();
+  expect(
+    (
+      await request.post(`/api/reports/${monitor.id}`, {
+        headers,
         data: {
-          leaseToken: failedJob.run.leaseToken,
-          status: "failed",
-          output: "Repository setup needs a decision.",
+          event: "failure",
+          runId: "nightly-1",
+          output: "The backup target was unavailable.",
         },
       })
     ).ok(),
@@ -201,13 +209,8 @@ test("project setup, editable work scope and failure attention remain actionable
   await page.reload();
   await page.getByRole("button", { name: /Attention/ }).click();
   await expect(
-    page.getByText("Repository setup needs a decision."),
+    page.getByRole("heading", { name: "Existing nightly job: failing" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Review ↗" }).first().click();
-  await expect(
-    page.locator(".repository-card").filter({ hasText: "failing-setup" }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: /Attention/ }).click();
   await page.screenshot({
     path: "test-results/attention-desktop.png",
     fullPage: true,
@@ -554,7 +557,7 @@ test("GitHub access can be authorized and disconnected through the UI", async ({
   connection = { status: "connected", login: "fixture-owner" };
   await expect(
     page.getByRole("heading", { name: "GitHub connected as fixture-owner" }),
-  ).toBeVisible({ timeout: 12_000 });
+  ).toBeVisible();
   await page.getByRole("button", { name: "Disconnect GitHub" }).click();
   await expect(
     page.getByRole("button", { name: "Connect GitHub", exact: true }),

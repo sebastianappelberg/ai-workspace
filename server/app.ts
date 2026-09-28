@@ -39,6 +39,7 @@ import {
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import type { WorkItem } from "../shared/types.ts";
+import { createMonitor, report } from "./monitoring.ts";
 import { observePullRequest, watchedPullRequests } from "./pull-requests.ts";
 const text = z.string().trim().min(1).max(200_000);
 const harnessModel = z.object({
@@ -145,6 +146,18 @@ export function createApp(
   app.get("/api/health", (c) => {
     store.db.prepare("SELECT 1").get();
     return c.json({ ok: true });
+  });
+  app.post("/api/reports/:id", async (c) => {
+    const token = c.req.header("authorization")?.replace(/^Bearer /, "") || "";
+    try {
+      return c.json(
+        report(store, c.req.param("id"), token, await c.req.json()),
+      );
+    } catch (error) {
+      if (/token|auth/i.test(String(error)))
+        return c.json({ error: "Unauthorized" }, 401);
+      throw error;
+    }
   });
   app.use("/api/worker/*", async (c, next) => {
     if (
@@ -484,6 +497,9 @@ export function createApp(
       "repositories",
       "runs",
       "attention",
+      "monitors",
+      "observations",
+      "gaps",
       "artifacts",
       "settings",
       "harnesses",
@@ -491,6 +507,9 @@ export function createApp(
     const data = Object.fromEntries(
       kinds.map((kind) => [kind, store.list(kind)]),
     );
+    data.monitors = store
+      .list("monitors")
+      .map(({ tokenHash: _, ...monitor }) => monitor);
     data.runs = store.list("runs").map(({ leaseToken: _, ...run }) => run);
     return c.json({
       ...data,
@@ -919,6 +938,9 @@ export function createApp(
       .parse(await c.req.json());
     return c.json(connectRepository(store, input.projectId, input.remote), 201);
   });
+  app.post("/api/monitors", async (c) =>
+    c.json(createMonitor(store, await c.req.json()), 201),
+  );
   app.post("/api/attention/:id/read", (c) =>
     c.json(
       store.put("attention", {

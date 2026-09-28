@@ -1,5 +1,5 @@
 [Unit]
-Description=AI Workspace application
+Description=AI Workspace application and monitoring
 After=network-online.target
 Wants=network-online.target
 

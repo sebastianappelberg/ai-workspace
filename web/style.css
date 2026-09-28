@@ -627,7 +627,8 @@ main {
 .resources {
   margin-top: 23px;
 }
-.resources > .quiet {
+.resources > .quiet,
+.gap-panel > .quiet {
   padding: 0 23px 14px;
   font-size: 11px;
 }
@@ -981,7 +982,8 @@ footer {
 .run-detail > .source-actions {
   margin: 12px 15px 0;
 }
-.run-detail pre {
+.run-detail pre,
+.observation pre {
   background: #f4f6ee;
   color: #6c7d5b;
   font-size: 10px;
@@ -1012,6 +1014,63 @@ dd {
   margin: 0;
   text-align: right;
   overflow-wrap: anywhere;
+}
+.info-note {
+  background: #eef2e6;
+  color: #7f8d70;
+  border-radius: 6px;
+  padding: 15px 19px;
+  font-size: 11px;
+  line-height: 1.7;
+  margin-bottom: 23px;
+}
+.monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.monitor-card {
+  padding: 24px;
+}
+.monitor-card .section-heading {
+  padding: 0;
+  margin-bottom: 20px;
+}
+.monitor-card h2 {
+  font-size: 17px;
+  margin-bottom: 8px;
+}
+.monitor-card > .mono {
+  font-size: 10px;
+  color: #8c977d;
+  min-height: 18px;
+}
+.monitor-card details {
+  border-top: 1px solid #e7ecdf;
+  padding-top: 16px;
+  margin-top: 19px;
+}
+.monitor-card summary {
+  font-size: 11px;
+  color: #749061;
+  cursor: pointer;
+}
+.observation {
+  padding-top: 18px;
+}
+.observation > strong {
+  display: block;
+  font-size: 10px;
+  text-transform: capitalize;
+  font-weight: 550;
+}
+.observation > small {
+  display: block;
+  margin: 4px 0 8px;
+  font-size: 9px;
+}
+.gap-panel {
+  margin-top: 24px;
 }
 .attention-toolbar {
   display: flex;
@@ -1271,6 +1330,16 @@ legend {
   font-size: 11px;
   margin: 0;
 }
+.token {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  background: #edf2e6;
+  border: 1px solid #d9e3cc;
+  border-radius: 6px;
+  padding: 18px;
+  user-select: all;
+}
 dialog > .secondary {
   margin-left: 10px;
 }
@@ -1420,6 +1489,9 @@ dialog > .secondary {
     font-size: 80px;
     padding: 0;
   }
+  .monitor-grid {
+    grid-template-columns: 1fr;
+  }
   .toast {
     left: calc(50% + 100px);
   }
@@ -1457,6 +1529,11 @@ dialog > .secondary {
   .worker-status {
     font-size: 8px;
     margin-left: 10px;
+  }
+  .work-filter {
+    min-width: 145px;
+    flex-direction: column;
+    justify-content: flex-start;
   }
   .topbar {
     padding: 0 23px;
@@ -1527,11 +1604,6 @@ dialog > .secondary {
     overflow-x: auto;
     max-height: 190px;
     padding-bottom: 5px;
-  }
-  .work-filter {
-    min-width: 145px;
-    flex-direction: column;
-    justify-content: flex-start;
   }
   .item-card {
     min-width: 200px;
@@ -1847,6 +1919,15 @@ dialog > .secondary {
   }
   dt {
     max-width: 45%;
+  }
+  .monitor-card {
+    padding: 20px;
+  }
+  .monitor-card .eyebrow {
+    font-size: 8px;
+  }
+  .info-note {
+    font-size: 10px;
   }
   .attention-toolbar {
     font-size: 10px;

@@ -1,6 +1,6 @@
 # AI Workspace
 
-A private, single-owner workspace for projects, conversations, documents and work items. TypeScript, Hono, React/Vite, Node.js 24 SQLite, and local artifacts. The development workflow uses durable local state.
+A private, single-owner workspace for projects, conversations, documents and work items. TypeScript, Hono, React/Vite, Node.js 24 SQLite, and local artifacts. Monitoring and the development workflow share the same durable state.
 
 ## Run locally
 
@@ -22,7 +22,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open **http://localhost:5173**. Use this exact origin; mutations reject other origins. This checkout already has a local-only `.env` with development authentication enabled. No account, Docker, API key or model is needed to capture conversations, edit documents, define work. Data persists in `data/workspace.sqlite`; artifacts are in `data/artifacts`.
+Open **http://localhost:5173**. Use this exact origin; mutations reject other origins. This checkout already has a local-only `.env` with development authentication enabled. No account, Docker, API key or model is needed to capture conversations, edit documents, define work, and register monitors. Data persists in `data/workspace.sqlite`; artifacts are in `data/artifacts`.
 
 For the compiled application:
 
@@ -39,7 +39,7 @@ The server binds to loopback. Production requires GitHub OAuth and an allowed ow
 2. Use **Wrap up** to request a distilled draft or write one yourself. Review it, select its sources, and save a new document or revision. Earlier revisions and conversation sources remain available.
 3. Edit the AI Workspace project direction and add resource/visual-reference links. Connect a repository, then edit the seeded **Complete the first workspace improvement** draft with one small outcome.
 4. Configure exact subscription-supported model identifiers in Settings. Planning/implementation use Codex by default and reviews use Claude, but any harness and model can review any author: each review starts a fresh session. When a run hits a usage limit, its blocker offers **Continue with another model** to carry on immediately on another harness or model instead of waiting for the reset. The item's later runs of that role keep the chosen model until you select **Use Settings**. A role can also name a fallback in Settings: a run stopped by a usage limit or expired sign-in then continues there automatically. The worker records requested model and effort, plus actual model identity when the native harness reports it.
-5. Use Attention for work failures and decisions, with optional browser notifications while the workspace is open.
+5. Register an HTTP endpoint or a heartbeat/job monitor. Job tokens appear once. Keep the existing scheduler and invoke `scripts/report-job.py` around its command. Attention shows incidents and decisions, with optional browser notifications while the workspace is open.
 
 ## Enable native execution
 
@@ -64,7 +64,7 @@ The adapters accept Codex `auth.json` containing ChatGPT OAuth `tokens`, and Cla
 
 The workflow is plan chat → one independent plan review → owner approval → implementation → independent code review → draft pull request → CI → your review and merge on GitHub. A new work item starts from one sentence: the planner explores the repository read-only, asks questions with options, and keeps a live plan beside the chat, like plan mode in a terminal harness. When the plan looks right, **Request review** runs one independent review; its findings come back to you to address in the chat or to approve anyway with acknowledgement. Only a commit the independent review passed is pushed. The pull request stays a draft while CI runs; a failed Actions job runs once more, then code review findings and CI failures share one bounded budget of automatic fixes, renewed each time you start implementation. A review that could not run stops for you instead. When CI is green the pull request becomes ready for your review, with a description of what changed and where to look, and the work item links it and any preview deployment. Merging it is the acceptance. Comments and requested changes on the pull request go back to the agent, and a conflict with upstream goes to the implementer to integrate. The workspace never merges, force-pushes or bypasses repository protections. Only an explicitly recorded next milestone is automatically planned.
 
-Every failure (failed runs, repository setup, attention items) offers **Fix**, **Ask agent** and **Copy context**. **Fix** creates a work item carrying the captured evidence and starts planning. **Ask agent** opens a conversation with the evidence. In any conversation, ask the agent to "make this a work item" to get a linked draft, then **Plan** it or **Implement directly** for small non-production changes. Implementation agents pause with a question instead of guessing; planners ask in the plan chat. Stopped work states its reason (usage limit, sign-in, interruption, review findings, a failed check) instead of a generic pause. Agents receive refreshed project diagnostics automatically. Development agents can read the same evidence through `GET /api/projects/:id/diagnostics`; see [agent interface direction](docs/agent-interface.md) and [repository agent instructions](AGENTS.md).
+Every failure (failed runs, repository setup, monitors, attention items) offers **Fix**, **Ask agent** and **Copy context**. **Fix** creates a work item carrying the captured evidence and starts planning. **Ask agent** opens a conversation with the evidence. In any conversation, ask the agent to "make this a work item" to get a linked draft, then **Plan** it or **Implement directly** for small non-production changes. Implementation agents pause with a question instead of guessing; planners ask in the plan chat. Stopped work states its reason (usage limit, sign-in, interruption, review findings, a failed check) instead of a generic pause. Agents receive refreshed project diagnostics automatically. Development agents can read the same evidence through `GET /api/projects/:id/diagnostics`; see [agent interface direction](docs/agent-interface.md) and [repository agent instructions](AGENTS.md).
 
 ## Verification
 
@@ -77,10 +77,10 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Browser tests launch an isolated temporary workspace and use synthetic worker results. They do not modify your local workspace data. See [verification and remaining acceptance checks](docs/verification.md) for evidence and limitations. Node 24 may print an experimental warning for its built-in SQLite module.
+Browser tests launch an isolated temporary workspace and use synthetic reports. They do not modify your local workspace data. See [verification and remaining acceptance checks](docs/verification.md) for evidence and limitations. Node 24 may print an experimental warning for its built-in SQLite module.
 
 ## Deployment handoff
 
 Use [the Hetzner/Caddy deployment runbook](docs/deployment.md) for provisioning, GitHub authentication, updates, rollback, backups, and snapshot restoration. The snapshot tool verifies an available snapshot before deletion and requires an explicit restoration-rehearsal acknowledgment. It removes only the recorded server and its unassigned primary IPs. Snapshot restoration and subscription/container integration still require rehearsal on the target host.
 
-See [architecture and trust boundaries](docs/architecture.md) and the [operations removal checklist](docs/operations-removal.md). This local delivery does not provision a server, configure DNS, or complete a real GitHub delivery.
+See [architecture and trust boundaries](docs/architecture.md). This local delivery does not provision a server, configure DNS, register your existing production services, or complete a real GitHub delivery.

@@ -4,7 +4,7 @@ import { Store, now } from "./store.ts";
 import type { Run, SourceRef } from "../shared/types.ts";
 
 export const sourceInput = z.object({
-  kind: z.enum(["run", "repository", "attention", "conversation"]),
+  kind: z.enum(["run", "repository", "monitor", "attention", "conversation"]),
   id: z.string().min(1).max(100),
 });
 export type SourceInput = z.infer<typeof sourceInput>;
@@ -122,12 +122,29 @@ function describe(
           .join("\n"),
       };
     }
+    case "monitor": {
+      const monitor = store.require("monitors", source.id);
+      const observations = store
+        .list("observations")
+        .filter((o) => o.monitorId === monitor.id)
+        .slice(-10)
+        .map((o) => `${o.createdAt} ${o.event}\n${tail(o.output, 500)}`)
+        .join("\n\n");
+      return {
+        projectId: monitor.projectId,
+        productionChange: true,
+        title: `${monitor.name} is ${monitor.status}`,
+        evidence: `Monitor ${monitor.name} (${monitor.id})\nObserved status: ${monitor.status}\nEndpoint / schedule: ${monitor.url || monitor.schedule || "heartbeat"}\nTimezone: ${monitor.timezone}\n\nRecent observations:\n${observations || "No observations yet."}`,
+      };
+    }
     case "attention": {
       const item = store.require("attention", source.id);
       const subject = item.subjectId;
-      const inner: SourceInput | undefined = store.get("repositories", subject)
-        ? { kind: "repository", id: subject }
-        : undefined;
+      const inner: SourceInput | undefined = store.get("monitors", subject)
+        ? { kind: "monitor", id: subject }
+        : store.get("repositories", subject)
+          ? { kind: "repository", id: subject }
+          : undefined;
       const run = inner
         ? undefined
         : latestRun(

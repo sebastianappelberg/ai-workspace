@@ -139,6 +139,50 @@ test("a fix without a ready repository stays a draft and explains why", async ()
   }
 });
 
+test("monitor incidents become production-gated fixes through their attention item", async () => {
+  const { store, request } = setup();
+  try {
+    const monitor = store.put("monitors", {
+      ...entity("monitor"),
+      projectId: "workspace",
+      name: "Homepage",
+      kind: "http",
+      url: "https://example.com/health",
+      timezone: "UTC",
+      graceSeconds: 60,
+      maxRuntimeSeconds: 60,
+      intervalSeconds: 300,
+      status: "failing",
+      consecutiveFailures: 2,
+      enabled: true,
+    });
+    store.put("observations", {
+      ...entity(),
+      monitorId: monitor.id,
+      event: "failure",
+      output: "HTTP 503 upstream unavailable",
+    });
+    const incident = store.put("attention", {
+      ...entity(),
+      projectId: "workspace",
+      kind: "incident",
+      subjectId: monitor.id,
+      title: "Homepage: failing",
+      detail: "Two consecutive failures",
+    });
+    const fix = await request("/api/work-items", {
+      sources: [{ kind: "attention", id: incident.id }],
+      start: "implement",
+    });
+    assert.equal(fix.body.productionChange, true);
+    assert.equal(fix.body.status, "draft");
+    assert.match(fix.body.notice, /reviewed plan/);
+    assert.match(fix.body.sources[0].evidence, /HTTP 503 upstream/);
+  } finally {
+    store.close();
+  }
+});
+
 test("conversation replies create linked drafts from work-item blocks", async () => {
   const { store, request } = setup();
   try {

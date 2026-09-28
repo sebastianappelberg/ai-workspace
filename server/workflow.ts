@@ -1025,8 +1025,29 @@ export function claimRun(store: Store) {
   return store.transaction(() => {
     const time = Date.now();
     store.put("meta", { ...entity("worker:lastSeen"), value: now() });
+    const workItems = store.list("workItems");
+    const byId = new Map(workItems.map((work) => [work.id, work]));
+    const byConversation = new Map<string, WorkItem>();
+    for (const work of workItems)
+      if (
+        work.conversationId &&
+        (!byConversation.has(work.conversationId) || work.archivedAt)
+      )
+        byConversation.set(work.conversationId, work);
+    const conversations = new Map(
+      store
+        .list("conversations")
+        .map((conversation) => [conversation.id, conversation]),
+    );
+    const workForRun = (run: Run) =>
+      run.workItemId
+        ? byId.get(run.workItemId)
+        : run.conversationId
+          ? byConversation.get(run.conversationId) ||
+            byId.get(conversations.get(run.conversationId)?.workItemId || "")
+          : undefined;
     for (const run of store.list("runs")) {
-      if (runWork(store, run)?.archivedAt) continue;
+      if (workForRun(run)?.archivedAt) continue;
       if (run.status === "running" && Date.parse(run.leaseUntil || "") < time) {
         const interrupted = store.put("runs", {
           ...run,
@@ -1065,9 +1086,19 @@ export function claimRun(store: Store) {
       store.require("settings", "settings").concurrency
     )
       return null;
+    const lockedWorkIds = new Map<string | undefined, Set<string>>();
+    for (const other of runs) {
+      if (!["running", "paused"].includes(other.status)) continue;
+      const otherWork = workForRun(other);
+      if (!otherWork || (otherWork.archivedAt && !other.startedAt)) continue;
+      const ids =
+        lockedWorkIds.get(otherWork.repositoryId) || new Set<string>();
+      ids.add(otherWork.id);
+      lockedWorkIds.set(otherWork.repositoryId, ids);
+    }
     const run = runs.find((r) => {
       if (r.status !== "queued") return false;
-      const work = runWork(store, r);
+      const work = workForRun(r);
       if (!work) return true;
       if (work.archivedAt) return false;
       if (
@@ -1077,17 +1108,8 @@ export function claimRun(store: Store) {
       )
         return false;
       // Paused executions retain their repository lock until reconciled.
-      return !runs.some((other) => {
-        const otherWork = runWork(store, other);
-        return (
-          other.id !== r.id &&
-          ["running", "paused"].includes(other.status) &&
-          otherWork &&
-          otherWork.id !== work.id &&
-          (!otherWork.archivedAt || !!other.startedAt) &&
-          otherWork.repositoryId === work.repositoryId
-        );
-      });
+      const locked = lockedWorkIds.get(work.repositoryId);
+      return !locked || (locked.size === 1 && locked.has(work.id));
     });
     if (!run) return null;
     const claimed = store.put("runs", {

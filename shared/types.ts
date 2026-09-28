@@ -12,7 +12,7 @@ export interface Project extends Entity {
 }
 /** Something that can fail or be discussed, frozen as evidence for later work. */
 export interface SourceRef {
-  kind: "run" | "repository" | "attention" | "conversation";
+  kind: "run" | "repository" | "monitor" | "attention" | "conversation";
   id: string;
   title: string;
   evidence: string;
@@ -81,8 +81,6 @@ export type WorkStatus =
   | "checking"
   /** Ready for the owner's review on GitHub; merging accepts it. */
   | "in_review"
-  /** Retained for historical records from the earlier acceptance workflow. */
-  | "accepted"
   /** The pull request was merged. */
   | "delivered"
   /** The pull request was closed without merging. */
@@ -90,10 +88,10 @@ export type WorkStatus =
   | "paused"
   | "failed";
 export interface WorkItem extends Entity {
-  /** Archived work stays available as read-only history. */
-  archivedAt?: string;
   projectId: string;
   title: string;
+  /** Archived work stays available as read-only history. */
+  archivedAt?: string;
   description: string;
   status: WorkStatus;
   repositoryId?: string;
@@ -235,12 +233,51 @@ export interface RunProgress {
 }
 export interface Attention extends Entity {
   projectId: string;
-  kind: "approval" | "acceptance" | "run" | "reply";
+  kind: "incident" | "approval" | "acceptance" | "run" | "reply";
   subjectId: string;
   title: string;
   detail: string;
   readAt?: string;
   resolvedAt?: string;
+}
+export type Health =
+  | "unknown"
+  | "healthy"
+  | "failing"
+  | "missing"
+  | "stale"
+  | "running";
+export interface Monitor extends Entity {
+  projectId: string;
+  name: string;
+  kind: "http" | "heartbeat" | "job";
+  url?: string;
+  schedule?: string;
+  timezone: string;
+  graceSeconds: number;
+  maxRuntimeSeconds: number;
+  intervalSeconds: number;
+  tokenHash?: string;
+  status: Health;
+  consecutiveFailures: number;
+  lastObservedAt?: string;
+  lastSuccessAt?: string;
+  lastStartedAt?: string;
+  lastRunId?: string;
+  nextExpectedAt?: string;
+  enabled: boolean;
+}
+export interface Observation extends Entity {
+  monitorId: string;
+  event: "success" | "failure" | "heartbeat" | "start" | "complete";
+  runId?: string;
+  output: string;
+  statusCode?: number;
+}
+export interface Gap extends Entity {
+  start: string;
+  end?: string;
+  reason: string;
 }
 export interface Artifact extends Entity {
   projectId: string;
@@ -303,6 +340,9 @@ export interface Tables {
   repositories: Repository;
   runs: Run;
   attention: Attention;
+  monitors: Monitor;
+  observations: Observation;
+  gaps: Gap;
   artifacts: Artifact;
   settings: Settings;
   harnesses: HarnessCatalog;

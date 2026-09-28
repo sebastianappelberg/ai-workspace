@@ -26,17 +26,23 @@ export function projectDiagnostics(
   if (selected && selected.projectId !== projectId)
     throw new Error("Diagnostic run belongs to another project");
   const workItems = store.list("workItems");
+  const byId = new Map(workItems.map((item) => [item.id, item]));
+  const byConversation = new Map<string, (typeof workItems)[number]>();
+  for (const item of workItems)
+    if (
+      item.conversationId &&
+      (!byConversation.has(item.conversationId) || item.archivedAt)
+    )
+      byConversation.set(item.conversationId, item);
   const archivedAt = (run: NonNullable<typeof selected>) =>
     (run.workItemId
-      ? store.get("workItems", run.workItemId)
-      : store.get(
-          "workItems",
-          store.get("conversations", run.conversationId || "")?.workItemId ||
-            "",
-        ) ||
-        (run.conversationId
-          ? workItems.find((item) => item.conversationId === run.conversationId)
-          : undefined)
+      ? byId.get(run.workItemId)
+      : run.conversationId
+        ? byConversation.get(run.conversationId) ||
+          byId.get(
+            store.get("conversations", run.conversationId)?.workItemId || "",
+          )
+        : undefined
     )?.archivedAt;
   const describeRun = (run: NonNullable<typeof selected>) => ({
     id: run.id,
@@ -56,19 +62,24 @@ export function projectDiagnostics(
     updatedAt: run.updatedAt,
     output: redactDiagnostics(run.output).slice(-12_000),
   });
+  const monitors = store
+    .list("monitors")
+    .filter((m) => m.projectId === projectId);
+  const monitorIds = new Set(monitors.map((m) => m.id));
   return {
     generatedAt: now(),
     project: { id: project.id, name: project.name },
     source: `/api/projects/${encodeURIComponent(projectId)}/diagnostics`,
     selectedRun: selected ? describeRun(selected) : undefined,
+    // Archived runs remain available through an explicit selection.
     failedRuns: store
       .list("runs")
       .filter(
         (r) =>
-          r.projectId === projectId && ["failed", "paused"].includes(r.status),
-        // Archived runs remain available through an explicit selection.
+          r.projectId === projectId &&
+          ["failed", "paused"].includes(r.status) &&
+          !archivedAt(r),
       )
-      .filter((r) => !archivedAt(r))
       .slice(-10)
       .map(describeRun),
     repositories: store
@@ -92,6 +103,24 @@ export function projectDiagnostics(
         subjectId: a.subjectId,
         title: redactDiagnostics(a.title),
         detail: redactDiagnostics(a.detail).slice(-2000),
+      })),
+    monitors: monitors.slice(-20).map((m) => ({
+      id: m.id,
+      name: m.name,
+      kind: m.kind,
+      status: m.status,
+      lastObservedAt: m.lastObservedAt,
+    })),
+    observations: store
+      .list("observations")
+      .filter((o) => monitorIds.has(o.monitorId))
+      .slice(-10)
+      .map((o) => ({
+        id: o.id,
+        monitorId: o.monitorId,
+        event: o.event,
+        createdAt: o.createdAt,
+        output: redactDiagnostics(o.output).slice(-2000),
       })),
   };
 }

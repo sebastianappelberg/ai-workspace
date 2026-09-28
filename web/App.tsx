@@ -52,6 +52,7 @@ type View =
   | "conversations"
   | "documents"
   | "work"
+  | "operations"
   | "attention"
   | "settings";
 type Modal =
@@ -61,6 +62,7 @@ type Modal =
   | "document"
   | "work"
   | "editWork"
+  | "monitor"
   | "repository"
   | "wrap"
   | "revision"
@@ -74,7 +76,7 @@ const date = (value?: string) =>
         hour: "2-digit",
         minute: "2-digit",
       })
-    : "Date unavailable";
+    : "No observation yet";
 function GitHubConnectionCard({
   connection,
   busy,
@@ -422,6 +424,7 @@ export function App() {
   const [workFilter, setWorkFilter] = useState<"active" | "archived">("active");
   const [modal, setModal] = useState<Modal>(null);
   const [toast, setToast] = useState("");
+  const [token, setToken] = useState("");
   const [notificationStatus, setNotificationStatus] = useState(
     typeof Notification === "undefined"
       ? "unsupported"
@@ -621,6 +624,8 @@ export function App() {
         item.projectId === projectId &&
         !!item.archivedAt === (workFilter === "archived"),
     ) ?? [];
+  const monitors =
+    state?.monitors.filter((item) => item.projectId === projectId) ?? [];
   const attention = state?.attention.filter((item) => !item.resolvedAt) ?? [];
   const unread = attention.filter((item) => !item.readAt).length;
   const conversation = conversations.find((item) => item.id === selected);
@@ -635,6 +640,7 @@ export function App() {
     conversations: "Conversations",
     documents: "Documents",
     work: "Work items",
+    operations: "Operations",
     attention: "Needs your attention",
     settings: "Workspace settings",
   };
@@ -643,6 +649,7 @@ export function App() {
     conversations: "Room to think, explore, and make a decision.",
     documents: "The context worth carrying forward.",
     work: "From an agreed plan to a reviewed result.",
+    operations: "What is running, what changed, and what needs care.",
     attention: "Decisions and changes across your projects.",
     settings: "Your models, review limits, and execution capacity.",
   };
@@ -743,6 +750,7 @@ export function App() {
               ["conversations", "◌", "Conversations"],
               ["documents", "▤", "Documents"],
               ["work", "✓", "Work items"],
+              ["operations", "⌁", "Operations"],
             ] as const
           ).map(([id, icon, title]) => (
             <button
@@ -828,6 +836,9 @@ export function App() {
               {view === "work" && (
                 <button onClick={() => setModal("work")}>＋ Work item</button>
               )}
+              {view === "operations" && (
+                <button onClick={() => setModal("monitor")}>＋ Monitor</button>
+              )}
             </div>
           </header>
           {error && (
@@ -881,6 +892,19 @@ export function App() {
                   <span>Living documents</span>
                   <strong>{documents.length}</strong>
                   <small>Decisions with a history</small>
+                </button>
+                <button onClick={() => go("operations")}>
+                  <span>Observed health</span>
+                  <strong>
+                    {monitors.length
+                      ? `${monitors.filter((item) => item.status === "healthy").length}/${monitors.length}`
+                      : "—"}
+                  </strong>
+                  <small>
+                    {monitors.length
+                      ? "Monitors reporting healthy"
+                      : "No monitors registered"}
+                  </small>
                 </button>
               </div>
               <div className="overview-grid">
@@ -1086,7 +1110,7 @@ export function App() {
                     />
                     <p className="quiet conversation-diagnostics">
                       The agent can see this project's recent failures and
-                      repository setup and work failures.{" "}
+                      monitoring evidence.{" "}
                       <a
                         href={`/api/projects/${encodeURIComponent(projectId)}/diagnostics`}
                         target="_blank"
@@ -1122,29 +1146,38 @@ export function App() {
                                     >
                                       ◆ {draft.title}
                                     </button>
-                                    <Badge value={draft.status} />
-                                    {draft.status === "draft" && (
-                                      <>
-                                        <button
-                                          className="secondary"
-                                          disabled={busy}
-                                          onClick={() => workAction(id, "plan")}
-                                        >
-                                          Plan
-                                        </button>
-                                        {!draft.productionChange && (
+                                    <Badge
+                                      value={
+                                        draft.archivedAt
+                                          ? "Archived"
+                                          : draft.status
+                                      }
+                                    />
+                                    {!draft.archivedAt &&
+                                      draft.status === "draft" && (
+                                        <>
                                           <button
                                             className="secondary"
                                             disabled={busy}
                                             onClick={() =>
-                                              workAction(id, "implement")
+                                              workAction(id, "plan")
                                             }
                                           >
-                                            Implement directly
+                                            Plan
                                           </button>
-                                        )}
-                                      </>
-                                    )}
+                                          {!draft.productionChange && (
+                                            <button
+                                              className="secondary"
+                                              disabled={busy}
+                                              onClick={() =>
+                                                workAction(id, "implement")
+                                              }
+                                            >
+                                              Implement directly
+                                            </button>
+                                          )}
+                                        </>
+                                      )}
                                   </div>
                                 )
                               );
@@ -1421,6 +1454,128 @@ export function App() {
               </section>
             </div>
           )}
+          {view === "operations" && (
+            <>
+              <div className="info-note">
+                HTTP endpoints are checked every five minutes. Two consecutive
+                failures open an incident. Process and job reports retain their
+                output for review.
+              </div>
+              <div className="monitor-grid">
+                {monitors.map((monitor) => (
+                  <article className="panel monitor-card" key={monitor.id}>
+                    <div className="section-heading">
+                      <span className="eyebrow">
+                        {monitor.kind === "http"
+                          ? "HTTP ENDPOINT"
+                          : monitor.kind === "job"
+                            ? "SCHEDULED JOB"
+                            : "PROCESS HEARTBEAT"}
+                      </span>
+                      <Badge value={monitor.status} />
+                    </div>
+                    <h2>{monitor.name}</h2>
+                    <SourceActions
+                      source={{ kind: "monitor", id: monitor.id }}
+                      busy={busy}
+                      handlers={sources}
+                    />
+                    <p className="mono overflow">
+                      {monitor.url ||
+                        (monitor.schedule
+                          ? `${monitor.schedule} · ${monitor.timezone}`
+                          : `Expected every ${monitor.intervalSeconds}s`)}
+                    </p>
+                    <dl>
+                      <div>
+                        <dt>Last observed</dt>
+                        <dd>{date(monitor.lastObservedAt)}</dd>
+                      </div>
+                      <div>
+                        <dt>Last success</dt>
+                        <dd>{date(monitor.lastSuccessAt)}</dd>
+                      </div>
+                      {monitor.nextExpectedAt && (
+                        <div>
+                          <dt>Next expected</dt>
+                          <dd>{date(monitor.nextExpectedAt)}</dd>
+                        </div>
+                      )}
+                      <div>
+                        <dt>Grace / maximum runtime</dt>
+                        <dd>
+                          {monitor.graceSeconds}s / {monitor.maxRuntimeSeconds}s
+                        </dd>
+                      </div>
+                    </dl>
+                    <details>
+                      <summary>Observation history</summary>
+                      {state.observations
+                        .filter((item) => item.monitorId === monitor.id)
+                        .slice()
+                        .reverse()
+                        .slice(0, 20)
+                        .map((item) => (
+                          <div className="observation" key={item.id}>
+                            <strong>{label(item.event)}</strong>
+                            <small>
+                              {date(item.createdAt)}
+                              {item.statusCode
+                                ? ` · HTTP ${item.statusCode}`
+                                : ""}
+                            </small>
+                            <pre>{item.output || "No output reported."}</pre>
+                          </div>
+                        ))}
+                      {!state.observations.some(
+                        (item) => item.monitorId === monitor.id,
+                      ) && (
+                        <p className="quiet">
+                          Waiting for the first observation.
+                        </p>
+                      )}
+                    </details>
+                  </article>
+                ))}
+              </div>
+              {!monitors.length && (
+                <section className="panel">
+                  <Empty title="Know how your project is doing">
+                    Register a web endpoint, process heartbeat, or scheduled
+                    job.
+                  </Empty>
+                </section>
+              )}
+              <section className="panel gap-panel">
+                <div className="section-heading">
+                  <h2>Observation gaps</h2>
+                  <span className="quiet">Workspace-wide</span>
+                </div>
+                {state.gaps.length ? (
+                  state.gaps
+                    .slice()
+                    .reverse()
+                    .map((gap) => (
+                      <div className="list-row" key={gap.id}>
+                        <div>
+                          <h3>{gap.reason}</h3>
+                          <p>
+                            {date(gap.start)} →{" "}
+                            {gap.end ? date(gap.end) : "Ongoing"}
+                          </p>
+                        </div>
+                        <Badge value={gap.end ? "resolved" : "unknown"} />
+                      </div>
+                    ))
+                ) : (
+                  <p className="quiet">
+                    No recorded deployment gaps. Status during downtime cannot
+                    be observed.
+                  </p>
+                )}
+              </section>
+            </>
+          )}
           {view === "attention" && (
             <>
               <div className="attention-toolbar">
@@ -1477,15 +1632,17 @@ export function App() {
                           onClick={() => {
                             setProjectId(item.projectId);
                             go(
-                              state.conversations.some(
-                                (c) => c.id === item.subjectId,
-                              )
-                                ? "conversations"
-                                : state.repositories.some(
-                                      (r) => r.id === item.subjectId,
+                              item.kind === "incident"
+                                ? "operations"
+                                : state.conversations.some(
+                                      (c) => c.id === item.subjectId,
                                     )
-                                  ? "overview"
-                                  : "work",
+                                  ? "conversations"
+                                  : state.repositories.some(
+                                        (r) => r.id === item.subjectId,
+                                      )
+                                    ? "overview"
+                                    : "work",
                               item.subjectId,
                             );
                             void mutate(
@@ -1496,7 +1653,7 @@ export function App() {
                         >
                           Review ↗
                         </button>
-                        {item.kind === "run" &&
+                        {["incident", "run"].includes(item.kind) &&
                           !state.workItems.find((w) => w.id === item.subjectId)
                             ?.question && (
                             <SourceActions
@@ -1524,7 +1681,7 @@ export function App() {
                   ))}
                 {!attention.length && (
                   <Empty title="Nothing needs your attention">
-                    Work failures and decisions will appear here.
+                    New incidents and decisions will appear here.
                   </Empty>
                 )}
               </section>
@@ -1581,6 +1738,7 @@ export function App() {
           onClose={() => setModal(null)}
           onSubmit={async (path, values, method) => {
             const result = await mutate(path, values, method);
+            if (result.token) setToken(result.token);
             setModal(null);
             setToast("Saved to your workspace");
             if (modal === "conversation") {
@@ -1603,6 +1761,30 @@ export function App() {
             }
           }}
         />
+      )}
+      {token && (
+        <Dialog title="Save your reporting token" onClose={() => setToken("")}>
+          <p>
+            This token is shown once. Store it securely and pass it as the
+            reporter’s bearer token.
+          </p>
+          <pre className="token">{token}</pre>
+          <button
+            onClick={() => {
+              void navigator.clipboard
+                .writeText(token)
+                .then(() => setToast("Token copied"))
+                .catch(() =>
+                  setError("Copy failed. Select and copy the token manually."),
+                );
+            }}
+          >
+            Copy token
+          </button>
+          <button className="secondary" onClick={() => setToken("")}>
+            Done
+          </button>
+        </Dialog>
       )}
     </div>
   );
@@ -3099,6 +3281,7 @@ function EditorDialog({
   onClose: () => void;
   onSubmit: (path: string, values: unknown, method?: string) => Promise<void>;
 }) {
+  const [kind, setKind] = useState("http");
   const [localError, setLocalError] = useState("");
   const [conversationProjectId, setConversationProjectId] = useState(
     project?.id || state.projects[0]?.id || "",
@@ -3133,6 +3316,7 @@ function EditorDialog({
     document: "Create a document",
     work: "What should happen next?",
     editWork: "Edit details",
+    monitor: "Register a monitor",
     repository: "Connect a repository",
     wrap: "Wrap up the conversation",
     revision: "Write the next revision",
@@ -3232,6 +3416,20 @@ function EditorDialog({
         remote: text("remote"),
       };
     }
+    if (modal === "monitor") {
+      path = "/api/monitors";
+      values = {
+        projectId,
+        name: text("name"),
+        kind,
+        ...(kind === "http" ? { url: text("url") } : {}),
+        ...(kind === "job" ? { schedule: text("schedule") } : {}),
+        timezone: text("timezone"),
+        graceSeconds: number("graceSeconds"),
+        maxRuntimeSeconds: number("maxRuntimeSeconds"),
+        intervalSeconds: number("intervalSeconds"),
+      };
+    }
     try {
       await onSubmit(path, values, method);
     } catch (failure) {
@@ -3290,7 +3488,7 @@ function EditorDialog({
             )}
           </>
         )}
-        {["project", "editProject"].includes(modal) && (
+        {["project", "editProject", "monitor"].includes(modal) && (
           <Field label="Name">
             <input
               name="name"
@@ -3607,6 +3805,83 @@ function EditorDialog({
               planning agent to discover how to install dependencies, test and
               build it. Setup continues in the background.
             </p>
+          </>
+        )}
+        {modal === "monitor" && (
+          <>
+            <Field label="Monitor type">
+              <select
+                name="kind"
+                value={kind}
+                onChange={(e) => setKind(e.target.value)}
+              >
+                <option value="http">HTTP endpoint</option>
+                <option value="heartbeat">Process heartbeat</option>
+                <option value="job">Scheduled job</option>
+              </select>
+            </Field>
+            {kind === "http" && (
+              <Field label="Endpoint URL">
+                <input
+                  name="url"
+                  type="url"
+                  required
+                  placeholder="https://example.com/health"
+                />
+              </Field>
+            )}
+            {kind === "job" && (
+              <Field
+                label="Expected schedule"
+                hint="Five-field cron expression, interpreted in the timezone below."
+              >
+                <input name="schedule" required placeholder="0 9 * * *" />
+              </Field>
+            )}
+            <Field label="Timezone">
+              <input
+                name="timezone"
+                required
+                defaultValue={
+                  Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+                }
+              />
+            </Field>
+            <div className="form-columns">
+              <Field label="Interval (seconds)">
+                <input
+                  type="number"
+                  name="intervalSeconds"
+                  min="30"
+                  required
+                  defaultValue={300}
+                />
+              </Field>
+              <Field label="Grace (seconds)">
+                <input
+                  type="number"
+                  name="graceSeconds"
+                  min="0"
+                  required
+                  defaultValue={300}
+                />
+              </Field>
+              <Field label="Maximum runtime (seconds)">
+                <input
+                  type="number"
+                  name="maxRuntimeSeconds"
+                  min="1"
+                  required
+                  defaultValue={3600}
+                />
+              </Field>
+            </div>
+            {kind !== "http" && (
+              <p className="quiet">
+                A reporting token will be shown once after registration. Keep
+                your existing scheduler and send authenticated reports.
+              </p>
+            )}
           </>
         )}
         <div className="form-actions">
