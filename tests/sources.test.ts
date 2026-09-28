@@ -34,7 +34,7 @@ function setup() {
     path: "/selected/repo",
     remote: "https://github.com/example/workspace",
     defaultBranch: "main",
-    verification: [],
+    setupStatus: "ready",
   });
   const request = async (path: string, body?: unknown) => {
     const response = await app.request(`${config.origin}${path}`, {
@@ -261,7 +261,7 @@ test("implementing directly skips planning and agents can pause to ask", () => {
     });
     assert.notEqual(resumed.run.id, asked.run.id);
     assert.equal(resumed.run.checkpoint, "I need a decision.");
-    assert.equal(store.require("workItems", work.id).status, "verifying");
+    assert.equal(store.require("workItems", work.id).status, "code_review");
   } finally {
     store.close();
   }

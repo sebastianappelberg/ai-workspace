@@ -5,6 +5,7 @@ import { seed } from "../server/seed.ts";
 import {
   buildContext,
   claimRun,
+  clearModelChoice,
   completeRun,
   continueWith,
   enqueue,
@@ -13,7 +14,15 @@ import {
   workAction,
   type RunResult,
 } from "../server/workflow.ts";
-import type { WorkItem, RunRole } from "../shared/types.ts";
+import type {
+  WorkItem,
+  RunRole,
+  PullRequestObservation,
+} from "../shared/types.ts";
+import {
+  observePullRequest,
+  watchedPullRequests,
+} from "../server/pull-requests.ts";
 import { workBlocker } from "../shared/blockers.ts";
 
 const base = "a".repeat(40),
@@ -53,7 +62,7 @@ function setup() {
     path: "/selected/repo",
     remote: "https://github.com/example/workspace",
     defaultBranch: "main",
-    verification: ["npm test"],
+    setupStatus: "ready",
   });
   store.put("workItems", {
     ...store.require("workItems", "first-improvement"),
@@ -92,16 +101,59 @@ function approve(store: Store) {
 function ready(store: Store) {
   approve(store);
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
   finish(store, "code_review", { headCommit: head, reviewPassed: true });
 }
+const pullRequest = "https://github.com/example/workspace/pull/7";
+/** Takes the reviewed work to a draft pull request whose CI is running. */
+function opened(store: Store) {
+  ready(store);
+  deliver(store);
+}
+/** Pushes the reviewed commit to the draft pull request. */
+function deliver(store: Store, commit = head) {
+  finish(store, "delivery", {
+    headCommit: commit,
+    pullRequest,
+    pullRequestNumber: 7,
+  });
+}
+/** Reports one read of the pull request, as the worker would. */
+function observe(
+  store: Store,
+  observation: Partial<PullRequestObservation> = {},
+  id = "first-improvement",
+) {
+  return observePullRequest(store, id, {
+    state: "open",
+    draft: true,
+    headCommit: store.require("workItems", id).headCommit!,
+    conflicting: false,
+    checks: [],
+    feedback: [],
+    ...observation,
+  });
+}
+const check = (
+  status: "pending" | "passed" | "failed",
+  fields: Partial<PullRequestObservation["checks"][number]> = {},
+) => {
+  const name = fields.name || "test";
+  return {
+    id: "11",
+    key: `1/${name}`,
+    name,
+    status,
+    rerunnable: true,
+    ...fields,
+  };
+};
 
-test("planning, production approval, implementation, and acceptance gates hold", () => {
+test("planning, production approval, implementation, and review gates hold", () => {
   const store = setup();
   const work = store.require("workItems", "first-improvement");
   assert.throws(() => enqueue(store, "implementation", work), /approved plan/);
   assert.throws(() => workAction(store, work.id, "approve"), /review/);
-  assert.throws(() => workAction(store, work.id, "accept"), /Acceptance/);
+  assert.throws(() => enqueue(store, "delivery", work), /independent review/);
   store.put("workItems", { ...work, productionChange: true });
   assert.throws(() => workAction(store, work.id, "review"), /plan chat/);
   workAction(store, work.id, "plan");
@@ -118,12 +170,17 @@ test("planning, production approval, implementation, and acceptance gates hold",
   workAction(store, work.id, "approve_production");
   workAction(store, work.id, "approve");
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
-  assert.throws(() => workAction(store, work.id, "accept"), /Acceptance/);
-  finish(store, "code_review", { headCommit: head, reviewPassed: true });
-  workAction(store, work.id, "accept");
-  assert.equal(store.require("workItems", work.id).status, "delivering");
+  // The implementer verifies as it works; review comes next, then the push.
+  assert.equal(claimRun(store)!.run.role, "code_review");
   store.close();
+  const reviewed = setup();
+  ready(reviewed);
+  assert.equal(
+    reviewed.require("workItems", work.id).status,
+    "delivering",
+    "a reviewed commit is pushed without waiting for the owner",
+  );
+  reviewed.close();
 });
 
 test("context includes only selected documents, repository and conversation", () => {
@@ -244,7 +301,6 @@ test("plan review runs once and its findings go to the owner, not back to the pl
   finish(store, "plan_review", { reviewPassed: true });
   workAction(store, work.id, "approve");
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
   finish(store, "code_review", {
     headCommit: head,
     reviewPassed: false,
@@ -253,15 +309,11 @@ test("plan review runs once and its findings go to the owner, not back to the pl
   const fixed = "c".repeat(40);
   finish(store, "implementation", { headCommit: fixed, baseCommit: base });
   assert.equal(
-    store.require("workItems", "first-improvement").verifiedCommit,
+    store.require("workItems", "first-improvement").reviewedCommit,
     undefined,
   );
-  finish(store, "verification", { headCommit: fixed });
   finish(store, "code_review", { headCommit: fixed, reviewPassed: true });
-  assert.equal(
-    store.require("workItems", "first-improvement").status,
-    "awaiting_acceptance",
-  );
+  assert.equal(claimRun(store)!.run.role, "delivery");
   store.close();
 });
 
@@ -294,7 +346,6 @@ test("bounded code reviews pause for input and can resume repairs explicitly", (
   });
   approve(store);
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
   finish(store, "code_review", {
     headCommit: head,
     reviewPassed: false,
@@ -312,49 +363,6 @@ test("bounded code reviews pause for input and can resume repairs explicitly", (
   );
   assert.equal(claimRun(store), null);
   workAction(store, "first-improvement", "resume");
-  assert.equal(claimRun(store)?.run.role, "implementation");
-  store.close();
-});
-
-test("a plan left paused by the old review loop reaches the owner's decision", () => {
-  const store = setup();
-  const work = store.require("workItems", "first-improvement");
-  workAction(store, work.id, "plan");
-  finish(store, "planning", { plan: "Old plan" });
-  workAction(store, work.id, "review");
-  finish(store, "plan_review", {
-    reviewPassed: false,
-    output:
-      '```json\n{"passed":false,"findings":["Handle cron"],"summary":"s"}\n```',
-  });
-  // Recreate the state before plan chats: no chat and paused after the loop.
-  store.put("workItems", {
-    ...store.require("workItems", work.id),
-    status: "paused",
-    conversationId: undefined,
-    planRevision: undefined,
-    planReviewRunId: undefined,
-  });
-  const blocker = workBlocker(
-    store.require("workItems", work.id),
-    store.list("runs"),
-  )!;
-  assert.equal(blocker.kind, "review_findings");
-  assert.deepEqual(blocker.findings, ["Handle cron"]);
-  workAction(store, work.id, "resume");
-  const resumed = store.require("workItems", work.id);
-  assert.equal(resumed.status, "awaiting_approval");
-  assert.equal(claimRun(store), null);
-  const chat = store
-    .list("messages")
-    .filter((m) => m.conversationId === resumed.conversationId);
-  assert.deepEqual(
-    chat.map((m) => m.role),
-    ["user", "assistant", "assistant"],
-  );
-  workAction(store, work.id, "approve", undefined, {
-    acknowledgeFindings: true,
-  });
   assert.equal(claimRun(store)?.run.role, "implementation");
   store.close();
 });
@@ -446,18 +454,207 @@ test("plan chat turns continue the native session and apply inferred details saf
   store.close();
 });
 
-test("failed verification triggers a bounded repair within the approved scope", () => {
+test("a review that could not run stops for the owner instead of repairing", () => {
   const store = setup();
   approve(store);
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", {
+  finish(store, "code_review", {
     status: "failed",
-    output: "Expected 2 but received 1",
+    output: "Failed to authenticate. Please run /login",
+    stopReason: "auth",
   });
-  const next = claimRun(store)!;
-  assert.equal(next.run.role, "implementation");
-  assert.match(next.context.work!.feedback!, /Expected 2/);
-  assert.ok(next.context.work!.planApprovedAt);
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "failed");
+  assert.equal(work.feedback, undefined);
+  assert.equal(workBlocker(work, store.list("runs"))!.kind, "auth");
+  assert.equal(claimRun(store), null, "no implementation run");
+  workAction(store, work.id, "resume");
+  assert.equal(claimRun(store)!.run.role, "code_review");
+  store.close();
+});
+
+test("code review findings and CI failures share one repair budget per cycle", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    maxReviewAttempts: 2,
+  });
+  approve(store);
+  finish(store, "implementation", { headCommit: head, baseCommit: base });
+  finish(store, "code_review", {
+    headCommit: head,
+    reviewPassed: false,
+    output: JSON.stringify({ passed: false, findings: ["Race"], summary: "" }),
+  });
+  const fixed = "c".repeat(40);
+  finish(store, "implementation", { headCommit: fixed, baseCommit: base });
+  finish(store, "code_review", { headCommit: fixed, reviewPassed: true });
+  deliver(store, fixed);
+  observe(store, { checks: [check("failed", { rerunnable: false })] });
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(
+    work.status,
+    "paused",
+    "the second round pauses at a limit of 2",
+  );
+  const blocker = workBlocker(work, store.list("runs"))!;
+  assert.equal(blocker.kind, "ci_failed");
+  assert.match(blocker.title, /CI checks failed after 2 rounds/);
+  assert.deepEqual(blocker.findings, ["test"]);
+  assert.equal(claimRun(store), null);
+  // The owner grants a fresh budget.
+  workAction(store, work.id, "resume");
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.repairRounds, 0);
+  assert.equal(claimRun(store)!.run.role, "implementation");
+  store.close();
+});
+
+test("work paused at the repair limit still notices the owner merging the pull request", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    maxReviewAttempts: 1,
+  });
+  opened(store);
+  observe(store, { checks: [check("failed", { rerunnable: false })] });
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "paused",
+  );
+  const [target] = watchedPullRequests(store);
+  assert.equal(target.readLogs, false, "no repair follows, so no logs");
+  // The owner fixes CI on the branch; the workspace does not act on it.
+  const owners = "f".repeat(40);
+  assert.deepEqual(
+    observe(store, { headCommit: owners, checks: [check("passed")] }),
+    {},
+  );
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "paused",
+  );
+  assert.equal(claimRun(store), null);
+  observe(store, { state: "merged", headCommit: owners });
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "delivered",
+  );
+  assert.ok(
+    !store
+      .list("attention")
+      .some((a) => a.subjectId === "first-improvement" && !a.resolvedAt),
+  );
+  store.close();
+});
+
+test("a pull request is not watched while a run of its work is active", () => {
+  const store = setup();
+  opened(store);
+  workAction(store, "first-improvement", "feedback", "Rename the flag.");
+  assert.deepEqual(watchedPullRequests(store), []);
+  store.close();
+});
+
+test("a failed job is run again only once its workflow has finished", () => {
+  const store = setup();
+  opened(store);
+  const failing = check("failed", { log: "Flaky" });
+  const lint = (status: "pending" | "passed") =>
+    check(status, { id: "13", name: "lint" });
+  assert.deepEqual(observe(store, { checks: [failing, lint("pending")] }), {});
+  assert.deepEqual(observe(store, { checks: [failing, lint("passed")] }), {
+    rerun: ["11"],
+  });
+  store.close();
+});
+
+test("feedback given while the pull request was being opened is not missed", () => {
+  const store = setup();
+  ready(store);
+  const delivery = finish(store, "delivery", {
+    headCommit: head,
+    pullRequest,
+    pullRequestNumber: 7,
+  });
+  assert.equal(
+    store.require("workItems", "first-improvement").feedbackCursor,
+    delivery.startedAt,
+  );
+  store.close();
+});
+
+test("the pull request description covers every round that changed the code", () => {
+  const store = setup();
+  approve(store);
+  finish(store, "implementation", { question: "Keep the old flag?" });
+  workAction(store, "first-improvement", "answer", "Yes, as an alias.");
+  finish(store, "implementation", {
+    headCommit: head,
+    baseCommit: base,
+    output: "Renamed the flag.",
+  });
+  finish(store, "code_review", {
+    headCommit: head,
+    reviewPassed: false,
+    output: JSON.stringify({ passed: false, findings: ["Race"], summary: "" }),
+  });
+  const fixed = "c".repeat(40);
+  finish(store, "implementation", {
+    headCommit: fixed,
+    baseCommit: base,
+    output: "Fixed the race.",
+  });
+  finish(store, "code_review", { headCommit: fixed, reviewPassed: true });
+  const delivery = claimRun(store)!;
+  assert.equal(delivery.run.role, "delivery");
+  assert.deepEqual(delivery.context.pullRequestNotes?.implementation, [
+    "Renamed the flag.",
+    "Fixed the race.",
+  ]);
+  store.close();
+});
+
+test("the owner starting a cycle resets repairs and asks for an upstream merge once", () => {
+  const store = setup();
+  approve(store);
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.integrateUpstream, true);
+  assert.equal(work.repairRounds, 0);
+  finish(store, "implementation", { headCommit: head, baseCommit: base });
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.integrateUpstream, undefined, "repairs keep the base");
+  finish(store, "code_review", { headCommit: head, reviewPassed: true });
+  deliver(store);
+  observe(store, { checks: [check("passed")] });
+  workAction(store, work.id, "feedback", "Also rename the flag.");
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.integrateUpstream, true);
+  assert.equal(work.repairRounds, 0);
+  store.close();
+});
+
+test("a code review round receives the findings of the previous round", () => {
+  const store = setup();
+  approve(store);
+  finish(store, "implementation", { headCommit: head, baseCommit: base });
+  const first = claimRun(store)!;
+  assert.equal(first.context.previousFindings, undefined);
+  completeRun(store, first.run.id, first.run.leaseToken!, {
+    status: "succeeded",
+    headCommit: head,
+    reviewPassed: false,
+    output: JSON.stringify({
+      passed: false,
+      findings: ["Handle the empty list"],
+      summary: "",
+    }),
+  });
+  const fixed = "c".repeat(40);
+  finish(store, "implementation", { headCommit: fixed, baseCommit: base });
+  const second = claimRun(store)!;
+  assert.equal(second.run.role, "code_review");
+  assert.deepEqual(second.context.previousFindings, ["Handle the empty list"]);
   store.close();
 });
 
@@ -629,10 +826,133 @@ test("a quota-paused run continues at once on another harness in a fresh session
     "planning",
   );
   assert.equal(claimRun(store)!.run.id, next.id);
-  // Settings are untouched: the switch applies to this run only.
+  // Settings are untouched: the choice belongs to this work item.
   assert.equal(
     store.require("settings", "settings").roles.planning.harness,
     "codex",
+  );
+  store.close();
+});
+
+test("later turns of a continued step keep its model until the owner clears it", () => {
+  const store = setup();
+  workAction(store, "first-improvement", "plan");
+  const continued = continueWith(store, hitQuota(store).id, claude);
+  assert.deepEqual(
+    store.require("workItems", "first-improvement").modelChoices?.planning
+      ?.model,
+    "claude-test",
+  );
+  finish(store, "planning", { sessionId: "claude-session" });
+  workAction(store, "first-improvement", "message", "Keep it small.");
+  const turn = claimRun(store)!.run;
+  assert.equal(turn.harness, "claude");
+  assert.equal(turn.model, "claude-test");
+  assert.equal(turn.effort, "max");
+  // The chosen model resumes the session of the run that continued the step.
+  assert.equal(turn.sessionId, "claude-session");
+  assert.notEqual(turn.id, continued.id);
+  completeRun(store, turn.id, turn.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    sessionId: "claude-session",
+  });
+  // Other roles and other work items still use Settings.
+  const other = store.put("workItems", {
+    ...store.require("workItems", "first-improvement"),
+    ...entity("other"),
+    modelChoices: undefined,
+    status: "draft",
+    conversationId: undefined,
+  });
+  workAction(store, other.id, "plan");
+  assert.equal(finish(store, "planning").harness, "codex");
+  clearModelChoice(store, "workItems", "first-improvement", "planning");
+  assert.equal(
+    store.require("workItems", "first-improvement").modelChoices,
+    undefined,
+  );
+  workAction(store, "first-improvement", "message", "Back to Codex.");
+  const back = claimRun(store)!.run;
+  assert.equal(back.harness, "codex");
+  // That older harness never saw the switched turns, so it starts fresh.
+  assert.equal(back.sessionId, undefined);
+  store.close();
+});
+
+test("a continued conversation keeps its model for later turns", () => {
+  const store = setup();
+  const conversation = startConversation(store, {
+    projectId: "workspace",
+    title: "Next steps",
+    message: "What should we build next?",
+  });
+  continueWith(store, hitQuota(store).id, claude);
+  finish(store, "conversation");
+  enqueue(store, "conversation", undefined, conversation.id);
+  assert.equal(claimRun(store)!.run.harness, "claude");
+  store.close();
+});
+
+test("a role's fallback continues a stopped run at once and keeps it for the step", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    fallbacks: { planning: claude },
+  });
+  workAction(store, "first-improvement", "plan");
+  const stopped = hitQuota(store);
+  assert.equal(stopped.status, "failed");
+  const next = store.require("runs", stopped.supersededBy!);
+  assert.equal(next.status, "queued");
+  assert.equal(next.harness, "claude");
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "planning");
+  assert.equal(work.modelChoices?.planning?.fallback, true);
+  assert.ok(
+    !store
+      .list("attention")
+      .some(
+        (a) => a.subjectId === work.id && a.kind === "run" && !a.resolvedAt,
+      ),
+  );
+  // The fallback reaching its own limit stops for the owner instead of looping.
+  const again = hitQuota(store);
+  assert.equal(again.id, next.id);
+  assert.equal(again.status, "paused");
+  assert.equal(again.supersededBy, undefined);
+  work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "paused");
+  assert.equal(workBlocker(work, store.list("runs"))!.kind, "quota");
+  store.close();
+});
+
+test("a fallback on the same harness does not replace an expired sign-in", () => {
+  const store = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    fallbacks: {
+      planning: { harness: "codex", model: "codex-other", effort: "high" },
+    },
+  });
+  workAction(store, "first-improvement", "plan");
+  const claimed = claimRun(store)!;
+  completeRun(store, claimed.run.id, claimed.run.leaseToken!, {
+    status: "failed",
+    output: "Not logged in",
+    stopReason: "auth",
+  });
+  assert.equal(store.require("runs", claimed.run.id).supersededBy, undefined);
+  // A usage limit on one model can still move to another of the same harness.
+  continueWith(store, claimed.run.id, {
+    harness: "codex",
+    model: "codex-test",
+    effort: "high",
+  });
+  const limited = hitQuota(store);
+  assert.equal(
+    store.require("runs", limited.supersededBy!).model,
+    "codex-other",
   );
   store.close();
 });
@@ -668,7 +988,6 @@ test("continuing a code review elsewhere does not use up a repair round", () => 
   });
   approve(store);
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
   const paused = hitQuota(store);
   assert.equal(paused.role, "code_review");
   const next = continueWith(store, paused.id, {
@@ -711,7 +1030,6 @@ test("a continued review reports the rounds that count toward the limit", () => 
   });
   approve(store);
   finish(store, "implementation", { headCommit: head, baseCommit: base });
-  finish(store, "verification", { headCommit: head });
   continueWith(store, hitQuota(store).id, claude);
   finish(store, "code_review", {
     headCommit: head,
@@ -782,13 +1100,14 @@ test("an interrupted run must be resumed, not continued elsewhere", () => {
   store.close();
 });
 
-test("the turn after one continued elsewhere does not resume an older session", () => {
+test("a turn back on the original harness does not resume its older session", () => {
   const store = setup();
   workAction(store, "first-improvement", "plan");
   finish(store, "planning", { plan: "Plan", sessionId: "codex-1" });
   workAction(store, "first-improvement", "message", "Change it.");
   continueWith(store, hitQuota(store).id, claude);
   finish(store, "planning", { plan: "Plan 2", sessionId: "claude-1" });
+  clearModelChoice(store, "workItems", "first-improvement", "planning");
   workAction(store, "first-improvement", "message", "And this.");
   const next = claimRun(store)!.run;
   assert.equal(next.harness, "codex");
@@ -796,36 +1115,265 @@ test("the turn after one continued elsewhere does not resume an older session", 
   store.close();
 });
 
-test("upstream change invalidates acceptance, verification and review before delivery", () => {
+test("a draft pull request becomes ready for review once CI passes", () => {
   const store = setup();
-  ready(store);
-  workAction(store, "first-improvement", "accept");
-  finish(store, "delivery", { invalidated: true });
-  const work = store.require("workItems", "first-improvement");
-  assert.equal(work.acceptedAt, undefined);
-  assert.equal(work.verifiedCommit, undefined);
-  assert.equal(work.reviewedCommit, undefined);
-  assert.equal(work.status, "implementing");
-  assert.throws(() => workAction(store, work.id, "accept"), /Acceptance/);
+  opened(store);
+  let work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "checking");
+  assert.equal(work.pullRequest, pullRequest);
+  assert.deepEqual(watchedPullRequests(store), [
+    {
+      workItemId: work.id,
+      remote: "https://github.com/example/workspace",
+      number: 7,
+      since: work.feedbackCursor,
+      readLogs: true,
+    },
+  ]);
+  assert.deepEqual(observe(store, { checks: [check("pending")] }), {});
+  assert.equal(store.require("workItems", work.id).status, "checking");
+  const preview = "https://preview.example.dev";
+  assert.deepEqual(
+    observe(store, { checks: [check("passed")], previewUrl: preview }),
+    { ready: true },
+  );
+  // The owner is asked only once GitHub shows the pull request as ready.
+  assert.equal(store.require("workItems", work.id).status, "checking");
+  assert.deepEqual(
+    observe(store, { checks: [check("passed")], previewUrl: preview }),
+    { ready: true },
+    "a failed ready request is made again",
+  );
+  assert.deepEqual(
+    observe(store, { draft: false, checks: [check("passed")] }),
+    {},
+  );
+  work = store.require("workItems", work.id);
+  assert.equal(work.status, "in_review");
+  assert.equal(work.pullRequestState!.previewUrl, preview);
+  const notice = store
+    .list("attention")
+    .find((a) => a.subjectId === work.id && !a.resolvedAt)!;
+  assert.equal(notice.kind, "acceptance");
+  assert.match(notice.detail, /merging accepts the work/);
+  assert.match(notice.detail, /preview\.example\.dev/);
+  // Nothing changes while the owner reviews.
+  assert.deepEqual(
+    observe(store, { draft: false, checks: [check("passed")] }),
+    {},
+  );
+  assert.equal(claimRun(store), null);
   store.close();
 });
 
-test("successful delivery prepares only the previously agreed next milestone once", () => {
+test("a repository without CI is ready for review once no checks have appeared for a while", () => {
+  const store = setup();
+  opened(store);
+  assert.deepEqual(observe(store), {}, "checks may still be starting");
+  const work = store.require("workItems", "first-improvement");
+  store.put("workItems", {
+    ...work,
+    pullRequestState: {
+      ...work.pullRequestState!,
+      pushedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+    },
+  });
+  assert.deepEqual(observe(store), { ready: true });
+  observe(store, { draft: false });
+  assert.equal(store.require("workItems", work.id).status, "in_review");
+  store.close();
+});
+
+test("a failed Actions job runs once more before the agent repairs CI failures", () => {
+  const store = setup();
+  opened(store);
+  const failing = check("failed", { log: "AssertionError: expected 2" });
+  assert.deepEqual(observe(store, { checks: [failing] }), { rerun: ["11"] });
+  // The failure from before the rerun is waiting on the rerun.
+  assert.deepEqual(observe(store, { checks: [failing] }), {});
+  assert.equal(
+    store.require("workItems", "first-improvement").pullRequestState!.checks[0]
+      .status,
+    "pending",
+  );
+  assert.equal(claimRun(store), null);
+  const again = check("failed", {
+    id: "12",
+    log: "AssertionError: expected 2",
+  });
+  // Other checks still running are waited for, so failures come in one round.
+  observe(store, {
+    checks: [again, check("pending", { id: "13", name: "lint" })],
+  });
+  assert.equal(claimRun(store), null);
+  observe(store, {
+    checks: [
+      again,
+      check("failed", {
+        id: "14",
+        name: "lint",
+        rerunnable: false,
+        log: "Unformatted file",
+      }),
+    ],
+  });
+  const repair = claimRun(store)!;
+  assert.equal(repair.run.role, "implementation");
+  const feedback = repair.context.work!.feedback!;
+  assert.match(feedback, /CI checks failed/);
+  assert.match(feedback, /## test[\s\S]*expected 2/);
+  assert.match(feedback, /## lint[\s\S]*Unformatted file/);
+  assert.equal(repair.context.work!.repairRounds, 1);
+  store.close();
+});
+
+test("a rerun that never starts does not keep the pull request waiting", () => {
+  const store = setup();
+  opened(store);
+  const failing = check("failed", { log: "Runner lost" });
+  assert.deepEqual(observe(store, { checks: [failing] }), { rerun: ["11"] });
+  const work = store.require("workItems", "first-improvement");
+  store.put("workItems", {
+    ...work,
+    pullRequestState: {
+      ...work.pullRequestState!,
+      rerun: [
+        {
+          id: "11",
+          key: "1/test",
+          at: new Date(Date.now() - 20 * 60_000).toISOString(),
+        },
+      ],
+    },
+  });
+  observe(store, { checks: [failing] });
+  assert.equal(claimRun(store)!.run.role, "implementation");
+  store.close();
+});
+
+test("owner comments on the pull request go back to the implementer", () => {
+  const store = setup();
+  opened(store);
+  observe(store, { checks: [check("passed")] });
+  const cursor = store.require(
+    "workItems",
+    "first-improvement",
+  ).feedbackCursor!;
+  const later = new Date(Date.parse(cursor) + 60_000).toISOString();
+  const actions = observe(store, {
+    draft: false,
+    checks: [check("passed")],
+    feedback: [
+      {
+        id: "comment:1",
+        author: "owner",
+        createdAt: new Date(Date.parse(cursor) - 60_000).toISOString(),
+        body: "Already handled",
+      },
+      {
+        id: "line:2",
+        author: "owner",
+        createdAt: later,
+        body: "Rename this flag",
+        path: "server/app.ts",
+        line: 12,
+      },
+    ],
+  });
+  assert.deepEqual(actions, { draft: true });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "implementing");
+  assert.equal(work.feedbackCursor, later);
+  assert.equal(work.repairRounds, 0);
+  assert.match(work.feedback!, /owner on server\/app\.ts:12: Rename this flag/);
+  assert.doesNotMatch(work.feedback!, /Already handled/);
+  assert.ok(
+    !store
+      .list("attention")
+      .some(
+        (a) =>
+          a.subjectId === work.id && a.kind === "acceptance" && !a.resolvedAt,
+      ),
+  );
+  // The repair is reviewed and pushed to the same pull request again.
+  const fixed = "c".repeat(40);
+  finish(store, "implementation", { headCommit: fixed, baseCommit: base });
+  finish(store, "code_review", { headCommit: fixed, reviewPassed: true });
+  deliver(store, fixed);
+  assert.equal(store.require("workItems", work.id).status, "checking");
+  store.close();
+});
+
+test("a conflicting pull request goes to the implementer to integrate upstream", () => {
+  const store = setup();
+  opened(store);
+  assert.deepEqual(observe(store, { conflicting: true }), {});
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.integrateUpstream, true);
+  assert.equal(work.reviewedCommit, undefined);
+  assert.match(work.feedback!, /conflicts with the upstream branch/);
+  assert.equal(work.status, "implementing");
+  store.close();
+});
+
+test("the workspace leaves a pull request head it did not push alone", () => {
+  const store = setup();
+  opened(store);
+  observe(store, {
+    headCommit: "f".repeat(40),
+    checks: [check("failed", { rerunnable: false })],
+  });
+  const work = store.require("workItems", "first-improvement");
+  assert.equal(work.status, "checking");
+  assert.equal(claimRun(store), null);
+  store.close();
+});
+
+test("an unreadable pull request is reported without changing the work", () => {
+  const store = setup();
+  opened(store);
+  observe(store, { checks: [check("pending")] });
+  const before = store.require("workItems", "first-improvement");
+  // An unchanged pull request is not written again.
+  observe(store, { checks: [check("pending")] });
+  assert.equal(
+    store.require("workItems", before.id).updatedAt,
+    before.updatedAt,
+  );
+  observePullRequest(store, before.id, { error: "GitHub answered 404" });
+  const work = store.require("workItems", before.id);
+  assert.equal(work.pullRequestState!.error, "GitHub answered 404");
+  assert.equal(work.status, "checking");
+  store.close();
+});
+
+test("a pull request closed without merging closes the work", () => {
+  const store = setup();
+  opened(store);
+  observe(store, { state: "closed" });
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "closed",
+  );
+  assert.deepEqual(watchedPullRequests(store), []);
+  store.close();
+});
+
+test("merging the pull request delivers the work and prepares only the agreed next milestone", () => {
   const store = setup();
   store.put("workItems", {
     ...store.require("workItems", "first-improvement"),
     nextMilestone: "Improve the attention filter",
   });
-  ready(store);
-  workAction(store, "first-improvement", "accept");
-  const run = finish(store, "delivery", {
-    pullRequest: "https://github.com/example/workspace/pull/1",
-  });
-  completeRun(store, run.id, run.leaseToken!, {
-    status: "succeeded",
-    output: "Already delivered",
-    pullRequest: "https://github.com/example/workspace/pull/1",
-  });
+  opened(store);
+  observe(store, { checks: [check("passed")] });
+  observe(store, { state: "merged" });
+  assert.equal(
+    store.require("workItems", "first-improvement").status,
+    "delivered",
+  );
+  // Later reads of a delivered item change nothing.
+  observe(store, { state: "merged" });
   const next = store
     .list("workItems")
     .filter((w) => w.id !== "first-improvement");
@@ -840,5 +1388,28 @@ test("successful delivery prepares only the previously agreed next milestone onc
     "awaiting_approval",
   );
   assert.equal(claimRun(store), null, "next scope still needs owner approval");
+  store.close();
+});
+
+test("a next milestone that cannot be planned yet stays a draft without undoing the merge", () => {
+  const store = setup();
+  store.put("workItems", {
+    ...store.require("workItems", "first-improvement"),
+    nextMilestone: "Improve the attention filter",
+  });
+  opened(store);
+  const work = store.require("workItems", "first-improvement");
+  store.put("repositories", {
+    ...store.require("repositories", work.repositoryId!),
+    setupStatus: "pending",
+  });
+  observe(store, { state: "merged" });
+  assert.equal(store.require("workItems", work.id).status, "delivered");
+  const next = store.list("workItems").find((w) => w.id !== work.id)!;
+  assert.equal(next.status, "draft");
+  const notice = store
+    .list("attention")
+    .find((a) => a.subjectId === next.id && !a.resolvedAt)!;
+  assert.match(notice.detail, /Repository setup must finish/);
   store.close();
 });

@@ -22,6 +22,11 @@ import { extractActionBlocks } from "./actions.ts";
 import { parseReport } from "../shared/reports.ts";
 import { authFailure } from "../shared/blockers.ts";
 import {
+  pullRequestBody,
+  repositoryPath,
+  upsertPullRequest,
+} from "./github-pulls.ts";
+import {
   repositoryCloneScript,
   repositoryCloneEnvironment,
   repositoryCloneError,
@@ -785,48 +790,6 @@ function hasCompletedHarnessTurn(harness: Run["harness"], logs: string) {
     }
   });
 }
-function hasVerificationEvidence(
-  harness: Run["harness"],
-  logs: string,
-  output: string,
-) {
-  let report;
-  try {
-    report = JSON.parse(
-      output.replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""),
-    );
-  } catch {
-    return false;
-  }
-  const reported =
-    Array.isArray(report.commands) &&
-    report.commands.length > 0 &&
-    report.commands.every(
-      (item: { command?: unknown; result?: unknown }) =>
-        typeof item.command === "string" &&
-        !!item.command.trim() &&
-        typeof item.result === "string" &&
-        !!item.result.trim(),
-    ) &&
-    typeof report.summary === "string" &&
-    !!report.summary.trim();
-  if (!reported) return false;
-  return logs.split("\n").some((line) => {
-    try {
-      const event = JSON.parse(line);
-      return harness === "codex"
-        ? event.item?.type === "command_execution" &&
-            event.type === "item.completed"
-        : event.type === "assistant" &&
-            event.message?.content?.some(
-              (block: { type?: string; name?: string }) =>
-                block.type === "tool_use" && block.name === "Bash",
-            );
-    } catch {
-      return false;
-    }
-  });
-}
 const planningInstruction =
   "You are in plan mode for this work item: shape a plan together with the owner, turn by turn, as in a planning session in a terminal harness. /repo is a read-only checkout; explore it enough to ground the plan in the real code, and never implement. The work item and the discussion so far are in /context/context.json (work, messages); answer the latest owner message. " +
   "Keep the plan in /plan/plan.md; it is shown live beside the chat. Edit it in place as the discussion moves rather than rewriting it each turn. A good plan has: Context (why this change, what outcome), Approach (only the recommended one), Files to change and existing code to reuse, Verification, and Risks. Carry forward project purpose, decisions, references and feedback. " +
@@ -875,15 +838,11 @@ function promptFor(job: Job) {
       (job.context.work?.plan?.trim()
         ? "Implement the approved plan in /repo."
         : "Implement the owner's instructions in the work item description in /repo; no separate plan was requested.") +
-      " Incorporate feedback and review findings without expanding scope. Inspect existing work before resuming. Run applicable verification." +
+      " Incorporate feedback and review findings without expanding scope. For each review finding, also check the rest of the change for the same kind of problem and fix those instances too. Inspect existing work before resuming. If /context/integration.txt exists, the upstream merge into /repo has conflicts: resolve them first, preserving both sides' intent. Verify as you work: run the repository's relevant checks (its instructions, package scripts and CI configuration) and fix failures before finishing; CI runs on the pull request after an independent review." +
       tooling +
-      " Do not create git commits (the runner checkpoints changes). End with result, verification evidence/instructions, artifacts and the few code changes worth reviewing.",
+      " Do not create git commits (the runner checkpoints changes). Your final message becomes the pull request description: what changed and why, how you verified it (commands and results), and the few places a reviewer should read closely.",
     code_review:
-      'Independently review the change from work.baseCommit to work.headCommit in /context/context.json. Inspect git diff. Focus on correctness, scope, tests, secrets and security. Do not edit files. Return ONLY JSON {"passed":boolean,"findings":["actionable finding with location"],"summary":"review rationale"}. Pass only when no actionable findings remain.',
-    verification:
-      "Verify the current implementation in /repo. Inspect repository instructions, manifests and CI workflows to choose relevant noninteractive checks for this change. Run the checks and report each command with its result. If the repository has no applicable checks, run a safe Git check and explain the limit. Do not edit source files or invoke production services." +
-      tooling +
-      ' If a check still cannot run, explain why and whether that prevents verification. Return ONLY JSON {"passed":boolean,"findings":["failed check or verification gap"],"commands":[{"command":"command actually run","result":"observed result"}],"summary":"evidence and limits"}. Pass only when the available checks pass and any unavailable checks do not prevent verification; list those gaps as findings of a passing verdict.',
+      'Independently review the change from work.baseCommit to work.headCommit in /context/context.json. Inspect git diff. If the context has previousFindings from the last review round, first check each one and repeat any that is not resolved. Focus on correctness, scope, tests for changed behavior, secrets and security; raise a new finding only for a defect that matters, not a style preference. Review the entire diff in one pass and report every actionable finding you find, not only the first blocking one; each round costs a full implementation and CI cycle. Do not edit files. Return ONLY JSON {"passed":boolean,"findings":["actionable finding with location"],"summary":"review rationale"}. Pass only when no actionable findings remain.',
     delivery: "",
   }[job.run.role];
   const instruction =
@@ -1112,109 +1071,164 @@ export async function executeJob(
       "core.hooksPath=/dev/null",
       ...args,
     ]);
+  // Writes to the checkout run as the agent would: no credentials, no hooks.
+  const writeGit = (...args: string[]) =>
+    runner("docker", [
+      "run",
+      "--rm",
+      ...isolationArgs(config, repo, home, ctx, true),
+      config.image,
+      "git",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "user.name=Workspace",
+      "-c",
+      "user.email=workspace@localhost",
+      ...args,
+    ]);
+  // Fetch into a clean Git directory before touching agent-controlled configuration.
+  // The credential is removed before the new objects are imported into the writable checkout.
+  const fetchUpstream = async (
+    repository: NonNullable<typeof context.repository>,
+  ) => {
+    await systemRun(
+      `git init --bare /tmp/upstream.git
+cd /tmp/upstream.git
+${gitCredentialSetup}
+git_with_credentials fetch "$SOURCE_REMOTE" "$SOURCE_BRANCH"
+git bundle create /tmp/upstream.bundle FETCH_HEAD
+${gitCredentialCleanup}
+cd /repo
+git -c core.hooksPath=/dev/null fetch /tmp/upstream.bundle FETCH_HEAD
+git -c core.hooksPath=/dev/null update-ref "refs/remotes/origin/$SOURCE_BRANCH" FETCH_HEAD`,
+      [
+        "-e",
+        `DELIVERY_TOKEN=${config.deliveryToken || ""}`,
+        "-e",
+        `SOURCE_REMOTE=${repository.remote.replace("https://github.com/", "https://x-access-token@github.com/")}`,
+        "-e",
+        `SOURCE_BRANCH=${repository.defaultBranch}`,
+      ],
+    );
+    return git("rev-parse", `origin/${repository.defaultBranch}`);
+  };
+  // Merges upstream into the work item's branch; a conflicted merge stays in the checkout.
+  const mergeUpstream = async (workId: string, upstream: string) => {
+    await checked([
+      "run",
+      "--rm",
+      ...isolationArgs(config, repo, home, ctx, true),
+      config.image,
+      "git",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "checkout",
+      "-B",
+      `workspace/${workId}`,
+    ]);
+    return writeGit("merge", "--no-edit", upstream);
+  };
+  // Describes unmerged paths and conflict markers added since HEAD, or returns
+  // "". Staging happens in a scratch index, so the checkout's own index keeps
+  // its unmerged entries for the next run.
+  const unresolvedConflicts = async () => {
+    const check = await runner("docker", [
+      "run",
+      "--rm",
+      ...isolationArgs(config, repo, home, ctx, true),
+      config.image,
+      "sh",
+      "-eu",
+      "-c",
+      `unmerged=$(git diff --name-only --diff-filter=U)
+if [ -n "$unmerged" ]; then printf 'Unmerged paths:\\n%s\\n' "$unmerged"; exit 0; fi
+index=$(git rev-parse --git-path index)
+export GIT_INDEX_FILE=/tmp/conflict-check-index
+cp "$index" "$GIT_INDEX_FILE"
+git add -A
+markers=$(git -c core.hooksPath=/dev/null diff --cached --no-ext-diff --no-textconv --no-color -U0 HEAD | grep -E '^\\+(<{7}|>{7})( |$)' | head -20 || true)
+if [ -n "$markers" ]; then printf 'Conflict markers remain:\\n%s\\n' "$markers"; fi`,
+    ]);
+    if (check.code)
+      throw new Error(
+        `Cannot check the upstream merge for conflicts: ${check.stderr || check.stdout}`,
+      );
+    return check.stdout.trim();
+  };
   const headBefore = setup ? "" : await git("rev-parse", "HEAD");
   if (run.role === "delivery") {
+    // Only the commit the independent review passed leaves the sandbox.
     if (
-      !context.work?.acceptedAt ||
+      !context.work?.headCommit ||
       context.work.headCommit !== context.work.reviewedCommit ||
-      context.work.headCommit !== context.work.verifiedCommit ||
       headBefore !== context.work.headCommit
     )
-      throw new Error(
-        "Delivery requires accepted, verified, reviewed current commit",
-      );
+      throw new Error("Delivery requires the reviewed current commit");
     if (!config.deliveryToken || !context.repository)
       throw new Error(
-        "Configure a repository-scoped DELIVERY_TOKEN outside agent containers",
+        "Connect GitHub in the workspace, or configure DELIVERY_TOKEN, to open pull requests",
       );
-    const remote = context.repository.remote.replace(/\.git$/, "");
-    const parts = new URL(remote).pathname.slice(1).split("/");
-    if (new URL(remote).hostname !== "github.com" || parts.length !== 2)
-      throw new Error("Delivery requires a GitHub repository");
-    const headers = {
-      Authorization: `Bearer ${config.deliveryToken}`,
-      Accept: "application/vnd.github+json",
-      "Content-Type": "application/json",
-      "X-GitHub-Api-Version": "2022-11-28",
-    };
-    const upstreamResponse = await fetch(
-      `https://api.github.com/repos/${parts.join("/")}/commits/${encodeURIComponent(context.repository.defaultBranch)}`,
-      { headers, signal: AbortSignal.timeout(30_000) },
-    );
-    if (!upstreamResponse.ok)
-      throw new Error(`Cannot verify upstream: ${upstreamResponse.status}`);
-    const upstream = (await upstreamResponse.json()) as { sha: string };
-    if (upstream.sha !== context.work.baseCommit)
-      return {
-        status: "succeeded",
-        output:
-          "Upstream changed after review; integration and renewed verification are required.",
-        invalidated: true,
-      };
+    const repository = repositoryPath(context.repository.remote);
     const branch = `workspace/${context.work.id}`;
     // Build a clean bare repository so agent-controlled Git config/hooks never see delivery credentials.
+    // The push never forces: commits someone else pushed to the branch are theirs to keep.
     const script = `git -c core.hooksPath=/dev/null clone --bare --no-local /repo /tmp/delivery.git
 cd /tmp/delivery.git
 ${gitCredentialSetup}
 git_with_credentials -c core.hooksPath=/dev/null push "$DELIVERY_REMOTE" "$DELIVERY_HEAD:refs/heads/$DELIVERY_BRANCH"
 ${gitCredentialCleanup}`;
-    await systemRun(
-      script,
-      [
-        "-e",
-        `DELIVERY_TOKEN=${config.deliveryToken}`,
-        "-e",
-        `DELIVERY_REMOTE=https://x-access-token@github.com/${parts.join("/")}.git`,
-        "-e",
-        `DELIVERY_HEAD=${headBefore}`,
-        "-e",
-        `DELIVERY_BRANCH=${branch}`,
-      ],
-      false,
-    );
-    const pullsUrl = `https://api.github.com/repos/${parts.join("/")}/pulls`;
-    const existingResponse = await fetch(
-      `${pullsUrl}?state=all&head=${encodeURIComponent(`${parts[0]}:${branch}`)}`,
-      { headers, signal: AbortSignal.timeout(30_000) },
-    );
-    if (!existingResponse.ok)
-      throw new Error("Cannot reconcile existing pull request");
-    const pulls = (await existingResponse.json()) as {
-      html_url: string;
-      base: { ref: string };
-    }[];
-    let pullRequest = pulls.find(
-      (p) => p.base.ref === context.repository!.defaultBranch,
-    )?.html_url;
-    if (!pullRequest) {
-      const response = await fetch(pullsUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          title: context.work.title,
-          head: branch,
-          base: context.repository.defaultBranch,
-          body: `${context.work.description}\n\nVerified and independently reviewed commit: ${headBefore}\n\n${context.work.plan}\n\nAccepted in AI Workspace. Merge remains subject to repository protections.`,
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!response.ok)
-        throw new Error(
-          `Pull request creation failed (${response.status}); resume reconciles the existing branch and PR`,
-        );
-      pullRequest = ((await response.json()) as { html_url: string }).html_url;
+    try {
+      await systemRun(
+        script,
+        [
+          "-e",
+          `DELIVERY_TOKEN=${config.deliveryToken}`,
+          "-e",
+          `DELIVERY_REMOTE=https://x-access-token@github.com/${repository}.git`,
+          "-e",
+          `DELIVERY_HEAD=${headBefore}`,
+          "-e",
+          `DELIVERY_BRANCH=${branch}`,
+        ],
+        false,
+      );
+    } catch (error) {
+      const detail = String(error)
+        .split(config.deliveryToken)
+        .join("[redacted]");
+      throw new Error(
+        // Branch protection and permission refusals are "remote rejected"
+        // and keep their own explanation.
+        /\[rejected\].*\((non-fast-forward|fetch first)\)/.test(detail)
+          ? `The pull request branch ${branch} has commits the workspace did not push, so it was not overwritten. Merge or close the pull request on GitHub.\n\n${detail}`
+          : detail,
+      );
     }
+    const pull = await upsertPullRequest(
+      {
+        remote: context.repository.remote,
+        branch,
+        base: context.repository.defaultBranch,
+        title: context.work.title,
+        body: pullRequestBody({
+          work: context.work,
+          implementation: context.pullRequestNotes?.implementation,
+          review: context.pullRequestNotes?.review,
+        }),
+      },
+      config.deliveryToken,
+    );
     const result: ExecutionResult = {
       status: "succeeded",
-      output: `Delivered ${headBefore} through ${pullRequest}. Repository protections remain in force.`,
+      output: `Pushed ${headBefore} to ${pull.html_url} as a draft. CI runs next; repository protections remain in force.`,
       headCommit: headBefore,
-      pullRequest,
+      pullRequest: pull.html_url,
+      pullRequestNumber: pull.number,
     };
     writeAtomic(resultPath, result);
     return result;
   }
-  if (run.role === "verification" && headBefore !== context.work?.headCommit)
-    throw new Error("Checkout changed since implementation");
   if (setup) {
     const defaultBranch = (
       await git("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
@@ -1228,7 +1242,7 @@ ${gitCredentialCleanup}`;
     return result;
   }
   if (!reconciling) credentials(config, run.harness, home);
-  const writable = run.role === "implementation" || run.role === "verification";
+  const writable = run.role === "implementation";
   // An existing container keeps the mounts it was created with.
   const browsers =
     writable && !reconciling
@@ -1240,84 +1254,42 @@ ${gitCredentialCleanup}`;
     context.work &&
     context.repository
   ) {
-    // Update only at implementation boundaries; any integration requires new verification and review.
-    // Fetch into a clean Git directory before touching agent-controlled configuration.
-    // The credential is removed before the new objects are imported into the writable checkout.
-    const fetchScript = `git init --bare /tmp/upstream.git
-cd /tmp/upstream.git
-${gitCredentialSetup}
-git_with_credentials fetch "$SOURCE_REMOTE" "$SOURCE_BRANCH"
-git bundle create /tmp/upstream.bundle FETCH_HEAD
-${gitCredentialCleanup}
-cd /repo
-git -c core.hooksPath=/dev/null fetch /tmp/upstream.bundle FETCH_HEAD
-git -c core.hooksPath=/dev/null update-ref "refs/remotes/origin/$SOURCE_BRANCH" FETCH_HEAD`;
-    await systemRun(fetchScript, [
-      "-e",
-      `DELIVERY_TOKEN=${config.deliveryToken || ""}`,
-      "-e",
-      `SOURCE_REMOTE=${context.repository.remote.replace("https://github.com/", "https://x-access-token@github.com/")}`,
-      "-e",
-      `SOURCE_BRANCH=${context.repository.defaultBranch}`,
-    ]);
-    const upstream = await git(
+    const basePath = resolve(root, "base-commit");
+    // A run that stopped mid-resolution leaves its merge in the durable checkout;
+    // switching branches would fail on the unmerged index and discard the agent's progress.
+    const pending = await runner("docker", [
+      "run",
+      "--rm",
+      ...isolationArgs(config, repo, home, ctx, false),
+      config.image,
+      "git",
       "rev-parse",
-      `origin/${context.repository.defaultBranch}`,
-    );
-    for (const dependency of context.dependencyCommits || []) {
-      if (!dependency.headCommit)
-        throw new Error(
-          "A prerequisite has no delivered commit. Resolve it before resuming.",
-        );
-      try {
-        await git(
-          "merge-base",
-          "--is-ancestor",
-          dependency.headCommit,
-          upstream,
-        );
-      } catch {
-        throw new Error(
-          `Prerequisite ${dependency.id} must be merged into ${context.repository.defaultBranch} before implementation. Resume after its protected PR is merged.`,
-        );
-      }
-    }
-    writeFileSync(resolve(root, "base-commit"), upstream, { mode: 0o600 });
-    const branch = `workspace/${context.work.id}`;
-    await checked([
-      "run",
-      "--rm",
-      ...isolationArgs(config, repo, home, ctx, true),
-      config.image,
-      "git",
-      "-c",
-      "core.hooksPath=/dev/null",
-      "checkout",
-      "-B",
-      branch,
+      "-q",
+      "--verify",
+      "MERGE_HEAD",
     ]);
-    // The implementation agent resolves integration conflicts with its durable checkout.
-    const merged = await runner("docker", [
-      "run",
-      "--rm",
-      ...isolationArgs(config, repo, home, ctx, true),
-      config.image,
-      "git",
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "user.name=Workspace",
-      "-c",
-      "user.email=workspace@localhost",
-      "merge",
-      "--no-edit",
-      upstream,
-    ]);
-    if (merged.code)
+    const unfinished = pending.code ? "" : pending.stdout.trim();
+    if (unfinished) {
+      writeFileSync(basePath, unfinished, { mode: 0o600 });
       writeFileSync(
         resolve(ctx, "integration.txt"),
-        merged.stdout + merged.stderr,
+        `An earlier run stopped while merging upstream ${unfinished} into this branch. Continue resolving the conflicts in /repo; do not abort the merge.\n`,
       );
+    } else if (context.work.integrateUpstream || !existsSync(basePath)) {
+      // Upstream is merged when the owner starts a cycle and after a conflicting
+      // delivery, not during repair rounds, so each round's diff stays about its
+      // findings. Any integration requires a new review and CI run.
+      // Prerequisites are merged by now: runs wait until they are delivered.
+      const upstream = await fetchUpstream(context.repository);
+      writeFileSync(basePath, upstream, { mode: 0o600 });
+      // The implementation agent resolves integration conflicts with its durable checkout.
+      const merged = await mergeUpstream(context.work.id, upstream);
+      if (merged.code)
+        writeFileSync(
+          resolve(ctx, "integration.txt"),
+          merged.stdout + merged.stderr,
+        );
+    }
   }
   if (reconciling) {
     if (inspect.stdout.trim() === "created") await checked(["start", name]);
@@ -1428,39 +1400,40 @@ git -c core.hooksPath=/dev/null update-ref "refs/remotes/origin/$SOURCE_BRANCH" 
       result.output = blocks.text || result.question;
     }
   }
-  if (run.role === "verification") {
-    const after = await git("rev-parse", "HEAD");
-    const dirty = await git("status", "--porcelain");
-    if (result.status === "succeeded" && (after !== headBefore || dirty)) {
+  if (run.role === "code_review" && result.status === "succeeded") {
+    if (!parseReport(parsed.output)) {
+      // A reviewer that returned no verdict is run again, not repaired against.
+      // The durable result says so too, or a resume would return it unchanged.
       result.status = "failed";
-      result.output = `Verification changed the checkout. Incorporate changes and re-verify.\n\n${result.output}`;
-    } else if (
-      result.status === "succeeded" &&
-      // Findings of a passing verification are noted gaps, not failures.
-      (parseReport(parsed.output)?.passed !== true ||
-        !hasVerificationEvidence(run.harness, logs, parsed.output))
-    ) {
-      result.status = "failed";
-      result.output = `Verification did not provide a passing verdict backed by executed commands.\n\n${result.output}`;
+      result.reviewPassed = undefined;
+      result.output = `The code review returned no structured verdict. Resume to review again.\n\n${result.output}`;
     }
-    result.headCommit = after;
-    result.artifacts = [
-      {
-        name: "verification.txt",
-        content: result.output,
-        mime: "text/plain",
-      },
-    ];
   }
-  if (result.question && run.role === "implementation")
-    // Keep partial work committed so the next run can integrate upstream cleanly.
-    await systemRun(
-      'git add -A && if ! git diff --cached --quiet; then git -c core.hooksPath=/dev/null -c user.name=Workspace -c user.email=workspace@localhost commit -m "Checkpoint before owner question"; fi',
+  const title = context.work?.title || "Workspace work item";
+  // Committing with `git add -A` would conclude a conflicted upstream merge
+  // with its markers in place, so a merge handed to this run is checked first.
+  const conflicts =
+    run.role === "implementation" &&
+    (result.question || result.status === "succeeded") &&
+    existsSync(resolve(ctx, "integration.txt"))
+      ? await unresolvedConflicts()
+      : "";
+  const commit = (message: string) =>
+    systemRun(
+      'git add -A && if ! git diff --cached --quiet; then git -c core.hooksPath=/dev/null -c user.name=Workspace -c user.email=workspace@localhost commit -m "$COMMIT_MESSAGE"; fi',
+      ["-e", `COMMIT_MESSAGE=${message}`],
     );
-  else if (result.status === "succeeded" && run.role === "implementation") {
-    await systemRun(
-      'git add -A && if ! git diff --cached --quiet; then git -c core.hooksPath=/dev/null -c user.name=Workspace -c user.email=workspace@localhost commit -m "Implement approved workspace work item"; fi',
-    );
+  const trailer = `Workspace work item ${context.work?.id}, run ${run.id}.`;
+  if (result.question && run.role === "implementation") {
+    // Keep partial work committed so the next run can integrate upstream cleanly;
+    // an unresolved merge stays in the checkout for the next run to continue.
+    if (!conflicts)
+      await commit(`Checkpoint before owner question: ${title}\n\n${trailer}`);
+  } else if (conflicts) {
+    result.status = "failed";
+    result.output = `The upstream merge still has unresolved conflicts, so nothing was committed. Resume to continue resolving them.\n\n${conflicts}\n\n${result.output}`;
+  } else if (result.status === "succeeded" && run.role === "implementation") {
+    await commit(`${title}\n\n${trailer}`);
     result.headCommit = await git("rev-parse", "HEAD");
     result.baseCommit = readFileSync(resolve(root, "base-commit"), "utf8");
     const diff = await git(

@@ -1,6 +1,6 @@
 # Run the full workspace on your computer
 
-Local hosting keeps the browser app, Hono server, SQLite database and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; accepted work still goes to GitHub through a branch and pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
+Local hosting keeps the browser app, Hono server, SQLite database and execution worker on your computer. Agent tasks run in local Docker containers. Codex and Claude still connect to their online services using your subscriptions; reviewed work goes to GitHub through a branch and pull request. Hetzner, Caddy, a domain and GitHub OAuth are unnecessary for this mode.
 
 ## Open the application
 

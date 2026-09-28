@@ -3,7 +3,13 @@ import { parseReport } from "./reports.ts";
 
 /** Why a work item cannot move on without the owner, in the owner's terms. */
 export interface Blocker {
-  kind: StopReason | "question" | "review_findings" | "failed" | "unknown";
+  kind:
+    | StopReason
+    | "question"
+    | "review_findings"
+    | "ci_failed"
+    | "failed"
+    | "unknown";
   title: string;
   detail: string;
   runId?: string;
@@ -36,8 +42,6 @@ export function stopReason(run: Run): StopReason | undefined {
   if (/Worker (interrupted|stopped before execution)/i.test(output))
     return "interrupted";
   if (authFailure.test(output)) return "auth";
-  if (/prerequisite/i.test(output) && /merged|delivered commit/i.test(output))
-    return "dependency";
   if (run.status === "paused" && run.retryAt) return "quota";
 }
 /**
@@ -86,30 +90,43 @@ export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
       detail: "No run explains the pause. Resume to continue.",
     };
   const base = { runId: run.id, retryAt: run.retryAt };
+  // Review findings and CI failures stop here after the automatic repair
+  // rounds of the current cycle, as in repairWork.
+  const rounds = (work.repairRounds || 0) + 1;
+  const after = rounds > 1 ? ` after ${rounds} rounds` : "";
   if (
     run.status === "succeeded" &&
-    ["plan_review", "code_review"].includes(run.role) &&
+    run.role === "code_review" &&
     run.reviewPassed !== true
   ) {
     const report = parseReport(run.output, true);
     const findings = report?.findings ?? [];
-    // A review continued on another harness is one round, as in completeRun.
-    const rounds = runs.filter(
-      (r) =>
-        r.workItemId === work.id && r.role === run.role && !r.supersededBy,
-    ).length;
     const count = findings.length
       ? `${findings.length} ${findings.length === 1 ? "issue" : "issues"}`
       : "issues";
     return {
       ...base,
       kind: "review_findings",
-      title: `Independent ${run.role === "plan_review" ? "plan" : "code"} review found ${count}${rounds > 1 ? ` after ${rounds} rounds` : ""}`,
+      title: `Independent code review found ${count}${after}`,
       detail:
         report?.summary ||
         (report ? "" : outputTail(run.output)) ||
         "Decide how to address the review before continuing.",
       findings,
+    };
+  }
+  // CI kept failing on the pull request after the automatic repair rounds.
+  if (run.status === "succeeded" && run.role === "delivery") {
+    const failed = (work.pullRequestState?.checks || []).filter(
+      (check) => check.status === "failed",
+    );
+    return {
+      ...base,
+      kind: "ci_failed",
+      title: `CI checks failed${after}`,
+      detail:
+        "Resume to let the agent try again, or fix it on the pull request yourself.",
+      findings: failed.map((check) => check.name),
     };
   }
   const evidence = outputTail(run.output || "");
@@ -147,13 +164,6 @@ export function workBlocker(work: WorkItem, runs: Run[]): Blocker | undefined {
         title: "Starting a fresh agent session",
         detail:
           "The previous native session could not be resumed. The run continues in a fresh session with the saved context.",
-      };
-    case "dependency":
-      return {
-        ...base,
-        kind: "dependency",
-        title: "Waiting for a prerequisite to be merged",
-        detail: evidence,
       };
   }
   return {

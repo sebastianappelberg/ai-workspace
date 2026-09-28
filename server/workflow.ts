@@ -2,19 +2,26 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { projectDiagnostics } from "./diagnostics.ts";
 import { Store, entity, now } from "./store.ts";
+import { archiveProblem, associatedWorkRuns } from "../shared/work-archive.ts";
 import type {
   Conversation,
+  ModelChoice,
+  ModelChoices,
   PlanQuestion,
+  RoleConfig,
   Run,
   RunRole,
+  SettingsRole,
   StopReason,
   WorkItem,
   WorkStatus,
 } from "../shared/types.ts";
 import { parseReport } from "../shared/reports.ts";
+import { settingsRole } from "../shared/models.ts";
 import {
   continueProblem,
   outputTail,
+  stopReason,
   workBlocker,
 } from "../shared/blockers.ts";
 import { extractActionBlocks } from "./actions.ts";
@@ -35,7 +42,6 @@ const roleState: Partial<Record<RunRole, WorkStatus>> = {
   planning: "planning",
   plan_review: "plan_review",
   implementation: "implementing",
-  verification: "verifying",
   code_review: "code_review",
   delivery: "delivering",
 };
@@ -59,7 +65,7 @@ export function attention(
     readAt: undefined,
   });
 }
-function resolveAttention(
+export function resolveAttention(
   store: Store,
   id: string,
   kind?: "approval" | "acceptance" | "run" | "reply",
@@ -71,13 +77,20 @@ function resolveAttention(
     ))
     store.put("attention", { ...a, resolvedAt: now() });
 }
-/** A one-off harness and model for a run that continues a stopped one. */
-export interface RunOverride {
-  harness: "codex" | "claude";
-  model: string;
-  effort: string;
+/** The harness and model for a run that continues a stopped one. */
+export interface RunOverride extends RoleConfig {
   /** The stopped run this one continues. */
   supersedes: string;
+}
+/** The model choices of the work item or conversation a run belongs to. */
+function modelChoices(
+  store: Store,
+  workItemId?: string,
+  conversationId?: string,
+): ModelChoices | undefined {
+  if (workItemId) return store.get("workItems", workItemId)?.modelChoices;
+  if (conversationId)
+    return store.get("conversations", conversationId)?.modelChoices;
 }
 export function enqueue(
   store: Store,
@@ -86,18 +99,17 @@ export function enqueue(
   conversationId?: string,
   override?: RunOverride,
 ): Run {
+  if (
+    work?.archivedAt ||
+    (conversationId && conversationWork(store, conversationId)?.archivedAt)
+  )
+    throw new Error("Archived work is read-only");
   const settings = store.require("settings", "settings");
+  // A model chosen for this item's role outlasts the run it was chosen for.
   const config =
     override ||
-    settings.roles[
-      role === "plan_review" || role === "code_review"
-        ? "review"
-        : role === "implementation" || role === "verification"
-          ? "implementation"
-          : role === "conversation"
-            ? "conversation"
-            : "planning"
-    ];
+    modelChoices(store, work?.id, conversationId)?.[settingsRole(role)] ||
+    settings.roles[settingsRole(role)];
   const system = role === "delivery";
   if (!system && !config.model.trim())
     throw new Error(
@@ -127,23 +139,19 @@ export function enqueue(
     );
   if (work && role === "implementation" && !work.planApprovedAt)
     throw new Error("Implementation requires an approved plan");
+  // Nothing leaves the sandbox before an independent review of that exact commit.
   if (
     work &&
     role === "delivery" &&
-    (!work.acceptedAt ||
-      !work.headCommit ||
-      work.headCommit !== work.verifiedCommit ||
-      work.headCommit !== work.reviewedCommit)
+    (!work.headCommit || work.headCommit !== work.reviewedCommit)
   )
-    throw new Error(
-      "Delivery requires acceptance of the verified and reviewed commit",
-    );
+    throw new Error("Delivery requires an independent review of the commit");
   // Reviews may use any harness and model; a fresh session gives them fresh eyes.
   // Chat turns continue the same native session, so the agent keeps what it
-  // already explored. A missing session falls back to a fresh one. A run on a
-  // switched harness or model always starts fresh from the durable context,
-  // as does the turn after one continued elsewhere: an older session of this
-  // harness never saw that turn.
+  // already explored. A missing session falls back to a fresh one. A run that
+  // continues a stopped one always starts fresh from the durable context. The
+  // turns after it keep its choice and resume its session; a turn back on an
+  // older harness starts fresh, as that session never saw the switched turns.
   const lastTurn =
     ["planning", "conversation"].includes(role) && !override
       ? previous
@@ -178,6 +186,7 @@ export function enqueue(
   return run;
 }
 export function validateScope(store: Store, work: WorkItem) {
+  if (work.archivedAt) throw new Error("Archived work is read-only");
   store.require("projects", work.projectId);
   for (const id of work.documentIds)
     if (store.require("documents", id).projectId !== work.projectId)
@@ -190,7 +199,9 @@ export function validateScope(store: Store, work: WorkItem) {
     throw new Error("Repository belongs to another project");
   for (const id of work.dependsOn) {
     if (id === work.id) throw new Error("Dependency cycle");
-    store.require("workItems", id);
+    const dependency = store.require("workItems", id);
+    if (dependency.archivedAt)
+      throw new Error("Archived work cannot be a dependency");
   }
   const visit = (id: string, trail: Set<string>) => {
     if (trail.has(id)) throw new Error("Dependency cycle");
@@ -204,11 +215,7 @@ export function validateScope(store: Store, work: WorkItem) {
 function requireReadyRepository(store: Store, work: WorkItem, step: string) {
   if (!work.repositoryId)
     throw new Error(`Select one repository before ${step}`);
-  if (
-    ![undefined, "ready"].includes(
-      store.require("repositories", work.repositoryId).setupStatus,
-    )
-  )
+  if (store.require("repositories", work.repositoryId).setupStatus !== "ready")
     throw new Error(`Repository setup must finish before ${step}`);
 }
 export interface WorkActionOptions {
@@ -221,47 +228,128 @@ export interface WorkActionOptions {
  * Continues a stopped run on another harness or model, for example after a
  * usage limit. The stopped run is superseded rather than changed, so the new
  * run gets its own execution record and a fresh native session, while the work
- * item's checkout and plan carry over.
+ * item's checkout and plan carry over. The choice holds for the item's later
+ * runs of the same role until the owner clears it.
  */
-export function continueWith(
+export function continueWith(store: Store, runId: string, choice: RoleConfig) {
+  return store.transaction(() =>
+    continueStopped(store, store.require("runs", runId), choice),
+  );
+}
+function continueStopped(
   store: Store,
-  runId: string,
-  choice: Omit<RunOverride, "supersedes">,
+  run: Run,
+  choice: RoleConfig,
+  fallback = false,
+) {
+  const work = run.workItemId
+    ? store.require("workItems", run.workItemId)
+    : undefined;
+  if (
+    work?.archivedAt ||
+    (run.conversationId &&
+      conversationWork(store, run.conversationId)?.archivedAt)
+  )
+    throw new Error("Archived work is read-only");
+  const problem = continueProblem(run, store.list("runs"), work);
+  if (problem) throw new Error(problem);
+  if (!choice.model.trim()) throw new Error("Choose a model");
+  const stopped = store.put("runs", {
+    ...run,
+    status: "failed",
+    retryAt: undefined,
+    leaseToken: undefined,
+    leaseUntil: undefined,
+  });
+  const config = {
+    harness: choice.harness,
+    model: choice.model.trim(),
+    effort: choice.effort,
+  };
+  const queued = enqueue(store, run.role, work, run.conversationId, {
+    ...config,
+    supersedes: run.id,
+  });
+  chooseModel(store, run, {
+    ...config,
+    chosenAt: now(),
+    fallback: fallback || undefined,
+  });
+  // A continued wrap-up must still produce the draft, not a chat reply.
+  const next = run.purpose
+    ? store.put("runs", { ...queued, purpose: run.purpose })
+    : queued;
+  store.put("runs", { ...stopped, supersededBy: next.id });
+  if (work)
+    store.put("workItems", {
+      ...store.require("workItems", work.id),
+      status: roleState[run.role] || "queued",
+      resumeStatus: undefined,
+    });
+  // The usage limit or sign-in notice has been acted on.
+  resolveAttention(store, (work?.id || run.conversationId)!, "run");
+  return next;
+}
+/** Keeps a continued run's choice for the later runs of its role. */
+function chooseModel(store: Store, run: Run, choice: ModelChoice) {
+  const role = settingsRole(run.role);
+  if (run.workItemId) {
+    const work = store.require("workItems", run.workItemId);
+    store.put("workItems", {
+      ...work,
+      modelChoices: { ...work.modelChoices, [role]: choice },
+    });
+  } else if (run.conversationId) {
+    const conv = store.require("conversations", run.conversationId);
+    store.put("conversations", {
+      ...conv,
+      modelChoices: { ...conv.modelChoices, [role]: choice },
+    });
+  }
+}
+/** Returns a role of a work item or conversation to the model in Settings. */
+export function clearModelChoice(
+  store: Store,
+  kind: "workItems" | "conversations",
+  id: string,
+  role: SettingsRole,
 ) {
   return store.transaction(() => {
-    const run = store.require("runs", runId);
-    const work = run.workItemId
-      ? store.require("workItems", run.workItemId)
-      : undefined;
-    const problem = continueProblem(run, store.list("runs"), work);
-    if (problem) throw new Error(problem);
-    if (!choice.model.trim()) throw new Error("Choose a model");
-    const stopped = store.put("runs", {
-      ...run,
-      status: "failed",
-      retryAt: undefined,
-      leaseToken: undefined,
-      leaseUntil: undefined,
+    const item = store.require(kind, id);
+    if (
+      (kind === "workItems" && (item as WorkItem).archivedAt) ||
+      (kind === "conversations" && conversationWork(store, id)?.archivedAt)
+    )
+      throw new Error("Archived work is read-only");
+    const { [role]: _, ...rest } = item.modelChoices || {};
+    return store.put(kind, {
+      ...item,
+      modelChoices: Object.keys(rest).length ? rest : undefined,
     });
-    const queued = enqueue(store, run.role, work, run.conversationId, {
-      ...choice,
-      supersedes: run.id,
-    });
-    // A continued wrap-up must still produce the draft, not a chat reply.
-    const next = run.purpose
-      ? store.put("runs", { ...queued, purpose: run.purpose })
-      : queued;
-    store.put("runs", { ...stopped, supersededBy: next.id });
-    if (work)
-      store.put("workItems", {
-        ...store.require("workItems", work.id),
-        status: roleState[run.role] || "queued",
-        resumeStatus: undefined,
-      });
-    // The owner has acted on the usage limit or sign-in notice.
-    resolveAttention(store, (work?.id || run.conversationId)!, "run");
-    return next;
   });
+}
+/**
+ * The role's fallback for a run stopped by a usage limit or expired sign-in,
+ * if it could get further than the stopped run did.
+ */
+function fallbackFor(store: Store, run: Run): RoleConfig | undefined {
+  if (run.harness === "system") return;
+  const reason = stopReason(run);
+  if (reason !== "quota" && reason !== "auth") return;
+  const fallback = store.require("settings", "settings").fallbacks?.[
+    settingsRole(run.role)
+  ];
+  if (!fallback?.model.trim()) return;
+  // A sign-in belongs to the harness; a usage limit may be per model.
+  if (
+    fallback.harness === run.harness &&
+    (reason === "auth" || fallback.model === run.model)
+  )
+    return;
+  const work = run.workItemId
+    ? store.require("workItems", run.workItemId)
+    : undefined;
+  if (!continueProblem(run, store.list("runs"), work)) return fallback;
 }
 export function workAction(
   store: Store,
@@ -274,12 +362,63 @@ export function workAction(
     applyWorkAction(store, id, action, feedback, options),
   );
 }
+export function archiveWork(store: Store, id: string) {
+  return store.transaction(() => {
+    const work = store.require("workItems", id);
+    if (work.archivedAt) return work;
+    const problem = archiveProblem(
+      work,
+      store.list("runs"),
+      store.list("workItems"),
+    );
+    if (problem) throw new Error(problem);
+    const archived = store.put("workItems", { ...work, archivedAt: now() });
+    const exclusiveChat =
+      work.conversationId &&
+      !!store.get("conversations", work.conversationId) &&
+      (!store.require("conversations", work.conversationId).workItemId ||
+        store.require("conversations", work.conversationId).workItemId ===
+          work.id) &&
+      !store
+        .list("workItems")
+        .some(
+          (other) =>
+            other.id !== work.id &&
+            other.conversationId === work.conversationId,
+        );
+    for (const item of store.list("attention"))
+      if (
+        !item.resolvedAt &&
+        item.projectId === work.projectId &&
+        (item.subjectId === work.id ||
+          (exclusiveChat && item.subjectId === work.conversationId))
+      )
+        store.put("attention", { ...item, resolvedAt: now() });
+    return archived;
+  });
+}
 const workRuns = (store: Store, id: string) =>
   store.list("runs").filter((r) => r.workItemId === id);
-/**
- * The work item's plan chat, created on first use. Items planned before plan
- * chats existed get their goal, current plan and latest review as a start.
- */
+export const runWork = (store: Store, run: Run) =>
+  run.workItemId
+    ? store.get("workItems", run.workItemId)
+    : run.conversationId
+      ? conversationWork(store, run.conversationId)
+      : undefined;
+export const conversationWork = (store: Store, conversationId: string) =>
+  store
+    .list("workItems")
+    .find(
+      (item) => item.conversationId === conversationId && item.archivedAt,
+    ) ||
+  store.get(
+    "workItems",
+    store.get("conversations", conversationId)?.workItemId || "",
+  ) ||
+  store
+    .list("workItems")
+    .find((item) => item.conversationId === conversationId);
+/** The work item's plan chat, which opens with its description. */
 export function ensurePlanConversation(store: Store, work: WorkItem) {
   if (work.conversationId)
     return {
@@ -293,51 +432,22 @@ export function ensurePlanConversation(store: Store, work: WorkItem) {
     title: work.title,
     workItemId: work.id,
   });
-  const say = (role: "user" | "assistant", content: string, runId?: string) =>
-    store.put("messages", {
-      ...entity(),
-      conversationId: conversation.id,
-      role,
-      content,
-      runId,
-    });
-  say("user", work.description);
-  const planRevision = work.plan.trim() ? 1 : 0;
-  if (planRevision)
-    store.put("messages", {
-      ...say(
-        "assistant",
-        "This is the plan so far. Tell me what to change, or request the independent review when it looks right.",
-      ),
-      planRevision,
-    });
-  const review = currentPlanReview(store, work);
-  if (review) say("assistant", reviewSummary(review), review.id);
+  store.put("messages", {
+    ...entity(),
+    conversationId: conversation.id,
+    role: "user",
+    content: work.description,
+  });
   return {
-    work: store.put("workItems", {
-      ...work,
-      conversationId: conversation.id,
-      planRevision,
-      planReviewRunId: review?.id,
-    }),
+    work: store.put("workItems", { ...work, conversationId: conversation.id }),
     conversation,
   };
 }
 /** The independent review of the current plan, if there is one. */
 export function currentPlanReview(store: Store, work: WorkItem) {
-  const runs = workRuns(store, work.id);
-  if (work.planReviewRunId) {
-    const review = runs.find((r) => r.id === work.planReviewRunId);
-    return review?.status === "succeeded" ? review : undefined;
-  }
-  // Before plan chats, a review always followed the plan it reviewed.
-  if (work.planRevision !== undefined) return;
-  const last = runs
-    .filter((r) => ["planning", "plan_review"].includes(r.role))
-    .at(-1);
-  return last?.role === "plan_review" && last.status === "succeeded"
-    ? last
-    : undefined;
+  const review =
+    work.planReviewRunId && store.get("runs", work.planReviewRunId);
+  return review && review.status === "succeeded" ? review : undefined;
 }
 const reviewFindings = (review: Run) =>
   review.reviewPassed
@@ -345,6 +455,47 @@ const reviewFindings = (review: Run) =>
     : parseReport(review.output, true)?.findings || [
         "The review did not return a structured verdict.",
       ];
+/**
+ * Instructions for an automatic repair: the findings of a failed check, not
+ * the whole agent answer.
+ */
+function repairFeedback(heading: string, output: string) {
+  const report = parseReport(output, true);
+  const findings = report?.findings.length
+    ? report.findings.map((f) => `- ${f}`).join("\n")
+    : outputTail(output, 40, 8000);
+  return [heading, findings, report?.summary].filter(Boolean).join("\n\n");
+}
+/**
+ * The owner starts an implementation cycle: automatic repairs get a fresh
+ * budget and the checkout is brought up to date with upstream.
+ */
+const newCycle = {
+  repairRounds: 0,
+  integrateUpstream: true,
+} satisfies Partial<WorkItem>;
+/**
+ * Sends a change back to the implementer after review findings or failed CI.
+ * Automatic repairs draw on one budget per implementation cycle; at the limit
+ * the work stops for the owner.
+ */
+export function repairWork(store: Store, work: WorkItem, feedback: string) {
+  const rounds = (work.repairRounds || 0) + 1;
+  work = store.put("workItems", {
+    ...work,
+    feedback,
+    reviewedCommit: undefined,
+  });
+  if (rounds >= store.require("settings", "settings").maxReviewAttempts) {
+    work = store.put("workItems", { ...work, status: "paused" });
+    blockerAttention(store, work, workRuns(store, work.id));
+  } else
+    enqueue(
+      store,
+      "implementation",
+      store.put("workItems", { ...work, repairRounds: rounds }),
+    );
+}
 function reviewSummary(review: Run) {
   const report = parseReport(review.output, true);
   return (
@@ -402,6 +553,7 @@ export function applyWorkAction(
 ) {
   {
     let work = store.require("workItems", id);
+    if (work.archivedAt) throw new Error("Archived work is read-only");
     validateScope(store, work);
     switch (action) {
       case "plan": {
@@ -439,7 +591,7 @@ export function applyWorkAction(
         enqueue(store, "plan_review", work);
         break;
       case "implement":
-        // The owner's instructions are the approved scope; verification, review and acceptance still apply.
+        // The owner's instructions are the approved scope; review, CI and the owner's merge still apply.
         if (work.status !== "draft")
           throw new Error("Only a draft can be implemented directly");
         if (work.productionChange)
@@ -447,6 +599,7 @@ export function applyWorkAction(
         requireReadyRepository(store, work, "implementation");
         work = store.put("workItems", {
           ...work,
+          ...newCycle,
           plan: "",
           planApprovedAt: now(),
           status: "queued",
@@ -475,14 +628,7 @@ export function applyWorkAction(
       }
       case "approve": {
         const review = currentPlanReview(store, work);
-        if (
-          !review ||
-          !(
-            work.status === "awaiting_approval" ||
-            (["paused", "failed"].includes(work.status) &&
-              workRuns(store, id).at(-1)?.id === review.id)
-          )
-        )
+        if (!review || work.status !== "awaiting_approval")
           throw new Error(
             "Independent plan review must run on this plan first",
           );
@@ -495,6 +641,7 @@ export function applyWorkAction(
           throw new Error("Approve the production change explicitly first");
         work = store.put("workItems", {
           ...work,
+          ...newCycle,
           planApprovedAt: now(),
           planReviewRunId: review.id,
           findingsAcknowledgedAt: findings.length ? now() : undefined,
@@ -511,7 +658,7 @@ export function applyWorkAction(
       }
       case "approve_production":
         if (
-          !["awaiting_approval", "paused"].includes(work.status) ||
+          work.status !== "awaiting_approval" ||
           !work.productionChange ||
           !currentPlanReview(store, work)
         )
@@ -524,62 +671,38 @@ export function applyWorkAction(
           planTurn(store, work, feedback);
           break;
         }
-        if (work.status !== "awaiting_acceptance" || !feedback?.trim())
+        if (
+          !["checking", "in_review"].includes(work.status) ||
+          !feedback?.trim()
+        )
           throw new Error(
             "Feedback is available at a review gate and cannot be empty",
           );
         work = store.put("workItems", {
           ...work,
+          ...newCycle,
           feedback,
-          acceptedAt: undefined,
-          verifiedCommit: undefined,
           reviewedCommit: undefined,
         });
         enqueue(store, "implementation", work);
-        break;
-      case "accept":
-        if (
-          work.status !== "awaiting_acceptance" ||
-          !work.headCommit ||
-          work.headCommit !== work.verifiedCommit ||
-          work.headCommit !== work.reviewedCommit
-        )
-          throw new Error(
-            "Acceptance requires verification and independent review of the current commit",
-          );
-        work = store.put("workItems", {
-          ...work,
-          status: "accepted",
-          acceptedAt: now(),
-        });
-        enqueue(store, "delivery", work);
         break;
       case "resume": {
         if (!["paused", "failed"].includes(work.status))
           throw new Error("Work is not paused or failed");
         if (work.question) throw new Error("Answer the agent's question first");
         const run = workRuns(store, id).at(-1);
-        // A plan review with findings goes to the owner, never back to the planner.
+        // Review findings or CI failures stopped at the repair limit.
         if (
           run?.status === "succeeded" &&
-          run.role === "plan_review" &&
-          run.reviewPassed !== true
+          ((run.role === "code_review" && run.reviewPassed !== true) ||
+            run.role === "delivery")
         ) {
-          const chat = ensurePlanConversation(store, work);
-          store.put("workItems", {
-            ...chat.work,
-            status: "awaiting_approval",
-            planReviewRunId: run.id,
-            resumeStatus: undefined,
-          });
-          break;
-        }
-        if (
-          run?.status === "succeeded" &&
-          run.role === "code_review" &&
-          run.reviewPassed !== true
-        ) {
-          enqueue(store, "implementation", work);
+          // The owner grants another set of automatic repair rounds.
+          enqueue(
+            store,
+            "implementation",
+            store.put("workItems", { ...work, repairRounds: 0 }),
+          );
           break;
         }
         if (!run || !["paused", "failed"].includes(run.status))
@@ -646,6 +769,7 @@ export function createWorkItem(store: Store, input: WorkInput) {
       .find(
         (w) =>
           w.projectId === projectId &&
+          !w.archivedAt &&
           w.status !== "delivered" &&
           sameSource(w.sources, sources[0]),
       );
@@ -731,16 +855,14 @@ export function startConversation(
     const repository = store.require("repositories", input.repositoryId);
     if (
       repository.projectId !== projectId ||
-      (repository.setupStatus && repository.setupStatus !== "ready")
+      repository.setupStatus !== "ready"
     )
       throw new Error("Select a ready repository in this project");
   }
   const sourceRepository = captured.find((c) => c.repositoryId)?.repositoryId;
   const readySource =
     sourceRepository &&
-    [undefined, "ready"].includes(
-      store.require("repositories", sourceRepository).setupStatus,
-    )
+    store.require("repositories", sourceRepository).setupStatus === "ready"
       ? sourceRepository
       : undefined;
   const conv = store.put("conversations", {
@@ -823,26 +945,53 @@ export function buildContext(store: Store, run: Run) {
         .filter(
           (item) =>
             item.projectId === work.projectId &&
+            !item.archivedAt &&
             item.id !== work.id &&
-            item.status !== "delivered",
+            !["delivered", "closed"].includes(item.status),
         )
         .map(({ id, title, status }) => ({ id, title, status }))
     : undefined;
-  const dependencyCommits = (work?.dependsOn || [])
-    .map((id) => store.require("workItems", id))
-    .filter((dependency) => dependency.repositoryId === work?.repositoryId)
-    .map((dependency) => ({
-      id: dependency.id,
-      headCommit: dependency.headCommit,
-      pullRequest: dependency.pullRequest,
-    }));
+  // A code review round first checks that the previous round's findings were fixed.
+  const lastReview =
+    run.role === "code_review" && work
+      ? workRuns(store, work.id)
+          .filter(
+            (r) =>
+              r.role === "code_review" &&
+              r.status === "succeeded" &&
+              r.id !== run.id,
+          )
+          .at(-1)
+      : undefined;
+  const previousFindings =
+    lastReview && lastReview.reviewPassed !== true
+      ? parseReport(lastReview.output, true)?.findings
+      : undefined;
+  // The pull request description draws on the implementer's summary and the review.
+  const delivered =
+    run.role === "delivery" && work ? workRuns(store, work.id) : undefined;
+  const lastPassedReview = delivered
+    ?.filter((r) => r.role === "code_review" && r.reviewPassed === true)
+    .at(-1);
+  const pullRequestNotes = delivered && {
+    // Every round that committed a change, not the turns that asked a question.
+    implementation: delivered
+      .filter(
+        (r) =>
+          r.role === "implementation" &&
+          r.status === "succeeded" &&
+          r.headCommit,
+      )
+      .map((r) => r.output),
+    review:
+      lastPassedReview && parseReport(lastPassedReview.output, true)?.summary,
+  };
   const readyRepositories = conversation
     ? store
         .list("repositories")
         .filter(
           (repo) =>
-            repo.projectId === run.projectId &&
-            (!repo.setupStatus || repo.setupStatus === "ready"),
+            repo.projectId === run.projectId && repo.setupStatus === "ready",
         )
     : [];
   const repositoryId =
@@ -862,10 +1011,11 @@ export function buildContext(store: Store, run: Run) {
     conversation,
     messages,
     handover: run.checkpoint,
-    dependencyCommits,
     repository,
     sources: work?.sources || conversation?.sources || [],
     ...(projectDocuments ? { projectDocuments, projectWorkItems } : {}),
+    ...(previousFindings?.length ? { previousFindings } : {}),
+    ...(pullRequestNotes ? { pullRequestNotes } : {}),
     diagnostics: conversation
       ? projectDiagnostics(store, run.projectId, conversation.diagnosticRunId)
       : undefined,
@@ -876,6 +1026,7 @@ export function claimRun(store: Store) {
     const time = Date.now();
     store.put("meta", { ...entity("worker:lastSeen"), value: now() });
     for (const run of store.list("runs")) {
+      if (runWork(store, run)?.archivedAt) continue;
       if (run.status === "running" && Date.parse(run.leaseUntil || "") < time) {
         const interrupted = store.put("runs", {
           ...run,
@@ -916,10 +1067,9 @@ export function claimRun(store: Store) {
       return null;
     const run = runs.find((r) => {
       if (r.status !== "queued") return false;
-      const work = r.workItemId
-        ? store.require("workItems", r.workItemId)
-        : undefined;
+      const work = runWork(store, r);
       if (!work) return true;
+      if (work.archivedAt) return false;
       if (
         work.dependsOn.some(
           (id) => store.require("workItems", id).status !== "delivered",
@@ -927,15 +1077,17 @@ export function claimRun(store: Store) {
       )
         return false;
       // Paused executions retain their repository lock until reconciled.
-      return !runs.some(
-        (other) =>
+      return !runs.some((other) => {
+        const otherWork = runWork(store, other);
+        return (
           other.id !== r.id &&
           ["running", "paused"].includes(other.status) &&
-          other.workItemId &&
-          other.workItemId !== work.id &&
-          store.require("workItems", other.workItemId).repositoryId ===
-            work.repositoryId,
-      );
+          otherWork &&
+          otherWork.id !== work.id &&
+          (!otherWork.archivedAt || !!other.startedAt) &&
+          otherWork.repositoryId === work.repositoryId
+        );
+      });
     });
     if (!run) return null;
     const claimed = store.put("runs", {
@@ -969,7 +1121,7 @@ export interface RunResult {
   reviewPassed?: boolean;
   retryAt?: string;
   pullRequest?: string;
-  invalidated?: boolean;
+  pullRequestNumber?: number;
   /** Set when an implementation agent stopped to ask the owner. */
   question?: string;
   stopReason?: StopReason;
@@ -979,7 +1131,7 @@ export interface RunResult {
   questions?: PlanQuestion[];
 }
 /** Tells the owner, in plain terms, why this work stopped. */
-function blockerAttention(store: Store, work: WorkItem, runs: Run[]) {
+export function blockerAttention(store: Store, work: WorkItem, runs: Run[]) {
   const blocker = workBlocker(work, runs);
   if (!blocker) return;
   attention(
@@ -1020,7 +1172,9 @@ export function applyPlanDetails(
   const inProject = <K extends "documents" | "workItems">(
     kind: K,
     id: string,
-  ) => store.get(kind, id)?.projectId === work.projectId;
+  ) =>
+    store.get(kind, id)?.projectId === work.projectId &&
+    (kind !== "workItems" || !store.get("workItems", id)?.archivedAt);
   const next: WorkItem = {
     ...work,
     title: input.title || work.title,
@@ -1059,6 +1213,8 @@ export function completeRun(
 ) {
   return store.transaction(() => {
     const run = store.require("runs", id);
+    if (runWork(store, run)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (run.leaseToken !== lease) throw new Error("Stale execution lease");
     if (run.status === "succeeded") return run; // repeated delivery of the same result is harmless
     if (run.status !== "running") throw new Error("Run is not running");
@@ -1072,7 +1228,7 @@ export function completeRun(
       ...outcome,
       // Asking is a completed turn; the answer starts a new run with it as handover.
       status: asked ? "succeeded" : outcome.status,
-      output: result.output.slice(-200_000),
+      output: outcome.output.slice(-200_000),
       finishedAt: now(),
       leaseUntil: undefined,
       // The streamed reply and live plan are superseded by the result.
@@ -1090,14 +1246,17 @@ export function completeRun(
           ...repo,
           path: setup.path,
           defaultBranch: setup.defaultBranch,
-          verification: [],
-          setupSummary: undefined,
-          setupQuestion: undefined,
           setupStatus: "ready",
         });
         resolveRepositoryAttention(store, repo.id);
       } else repositoryAttention(store, repo.id, result.output);
       return completed;
+    }
+    // A configured fallback continues at once instead of waiting for the owner.
+    const fallback = fallbackFor(store, completed);
+    if (fallback) {
+      continueStopped(store, completed, fallback, true);
+      return store.require("runs", completed.id);
     }
     if (run.conversationId) {
       if (result.status === "succeeded") {
@@ -1161,51 +1320,20 @@ export function completeRun(
       attention(store, work, "run", `Question: ${work.title}`, question!);
       return completed;
     }
-    if (result.status !== "succeeded") {
-      if (
-        result.status === "failed" &&
-        run.role === "verification" &&
-        run.attempt < store.require("settings", "settings").maxReviewAttempts
-      ) {
-        work = store.put("workItems", {
-          ...work,
-          feedback: `Automated verification failed. Fix this within the approved scope:\n${result.output}`,
-          verifiedCommit: undefined,
-          reviewedCommit: undefined,
-          acceptedAt: undefined,
-        });
-        enqueue(store, "implementation", work);
-        return completed;
-      }
+    // A run that did not finish, including a check that could not run, stops
+    // for the owner. Only a check's verdict sends the implementer to repair.
+    if (outcome.status !== "succeeded") {
       work = store.put("workItems", {
         ...work,
-        status: result.status,
+        status: outcome.status,
         resumeStatus: work.status,
       });
       blockerAttention(store, work, workRuns(store, work.id));
       return completed;
     }
-    const rounds = store
-      .list("runs")
-      .filter(
-        (r) =>
-          r.workItemId === work.id && r.role === run.role && !r.supersededBy,
-      ).length;
-    // Code review repairs automatically within the approved plan, up to a limit.
-    const retryCodeReview = () => {
-      if (rounds >= store.require("settings", "settings").maxReviewAttempts) {
-        work = store.put("workItems", {
-          ...work,
-          status: "paused",
-          feedback: result.output,
-        });
-        blockerAttention(store, work, workRuns(store, work.id));
-      } else
-        enqueue(
-          store,
-          "implementation",
-          store.put("workItems", { ...work, feedback: result.output }),
-        );
+    const repair = (feedback: string) => {
+      work = store.require("workItems", work.id);
+      repairWork(store, work, feedback);
     };
     switch (run.role) {
       case "planning": {
@@ -1290,77 +1418,61 @@ export function completeRun(
           ...work,
           headCommit: result.headCommit,
           baseCommit: result.baseCommit,
-          verifiedCommit: undefined,
           reviewedCommit: undefined,
-          acceptedAt: undefined,
           branch: `workspace/${work.id}`,
+          integrateUpstream: undefined,
         });
-        enqueue(store, "verification", work);
-        break;
-      case "verification":
-        if (result.headCommit !== work.headCommit)
-          throw new Error("Verification commit changed");
-        work = store.put("workItems", {
-          ...work,
-          verifiedCommit: result.headCommit,
-        });
+        // The implementer verifies as it works; CI on the pull request is the gate.
         enqueue(store, "code_review", work);
         break;
       case "code_review":
         if (result.headCommit !== work.headCommit)
           throw new Error("Review commit changed");
-        if (result.reviewPassed !== true) retryCodeReview();
-        else {
-          store.put("workItems", {
-            ...work,
-            reviewedCommit: result.headCommit,
-            status: "awaiting_acceptance",
-          });
-          attention(
-            store,
-            work,
-            "acceptance",
-            `Accept result: ${work.title}`,
-            "Verification and independent review passed. Acceptance authorizes a branch and pull request.",
+        if (outcome.reviewPassed !== true)
+          repair(
+            repairFeedback(
+              "The independent code review raised these findings. Address them within the approved scope:",
+              outcome.output,
+            ),
           );
-        }
+        else
+          // A reviewed commit may leave the sandbox as a draft pull request.
+          enqueue(
+            store,
+            "delivery",
+            store.put("workItems", {
+              ...work,
+              reviewedCommit: result.headCommit,
+            }),
+          );
         break;
       case "delivery":
-        if (result.invalidated) {
-          work = store.put("workItems", {
-            ...work,
-            acceptedAt: undefined,
-            reviewedCommit: undefined,
-            verifiedCommit: undefined,
-            feedback:
-              "The upstream branch changed. Integrate current upstream, then verify and review again.",
-          });
-          enqueue(store, "implementation", work);
-        } else {
-          if (!result.pullRequest?.startsWith("https://github.com/"))
-            throw new Error("Delivery requires a pull request");
-          store.put("workItems", {
-            ...work,
-            status: "delivered",
-            pullRequest: result.pullRequest,
-          });
-          resolveAttention(store, work.id);
-          if (work.nextMilestone?.trim()) {
-            const next = store.put("workItems", {
-              ...entity(),
-              projectId: work.projectId,
-              title: "Next milestone",
-              description: work.nextMilestone,
-              status: "draft",
-              repositoryId: work.repositoryId,
-              documentIds: work.documentIds,
-              dependsOn: [work.id],
-              plan: "",
-              productionChange: work.productionChange,
-            });
-            applyWorkAction(store, next.id, "plan");
-          }
-        }
+        if (
+          !result.pullRequest?.startsWith("https://github.com/") ||
+          !result.pullRequestNumber ||
+          !result.headCommit ||
+          result.headCommit !== work.headCommit
+        )
+          throw new Error("Delivery requires a pull request for the commit");
+        // CI now runs on the draft; the pull request watcher takes it from here.
+        store.put("workItems", {
+          ...work,
+          status: "checking",
+          pullRequest: result.pullRequest,
+          pullRequestNumber: result.pullRequestNumber,
+          pullRequestState: {
+            state: "open",
+            draft: true,
+            headCommit: result.headCommit,
+            conflicting: false,
+            checks: [],
+            pushedAt: now(),
+            previewUrl: work.pullRequestState?.previewUrl,
+          },
+          // The pull request did not exist before this run, so no earlier
+          // feedback is missed.
+          feedbackCursor: work.feedbackCursor || run.startedAt || now(),
+        });
         break;
     }
     return completed;

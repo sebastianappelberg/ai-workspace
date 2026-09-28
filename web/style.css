@@ -566,8 +566,7 @@ main {
 .badge-healthy,
 .badge-succeeded,
 .badge-delivered,
-.badge-resolved,
-.badge-accepted {
+.badge-resolved {
   background: #e8f0e1;
   color: #5a8150;
 }
@@ -584,17 +583,17 @@ main {
   color: #9c824d;
 }
 .badge-awaiting_approval,
-.badge-awaiting_acceptance {
+.badge-in_review {
   background: #ede8d9;
   color: #968049;
 }
 .badge-running,
 .badge-implementing,
-.badge-verifying,
 .badge-planning,
 .badge-code_review,
 .badge-plan_review,
-.badge-delivering {
+.badge-delivering,
+.badge-checking {
   background: #e7eeec;
   color: #5b8375;
 }
@@ -681,6 +680,37 @@ footer {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.work-filter {
+  display: flex;
+  gap: 7px;
+}
+.work-filter button {
+  flex: 1;
+  font-size: 11px;
+  padding: 9px;
+}
+.archive-action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  max-width: 220px;
+}
+.archive-action small {
+  color: #8c967f;
+  font-size: 10px;
+  text-align: right;
+}
+.archived-history {
+  padding: 24px;
+}
+.archived-history .messages {
+  padding: 0;
+}
+.badge-archived {
+  background: #edf0e9;
+  color: #637268;
 }
 .item-card {
   display: block;
@@ -1498,6 +1528,11 @@ dialog > .secondary {
     max-height: 190px;
     padding-bottom: 5px;
   }
+  .work-filter {
+    min-width: 145px;
+    flex-direction: column;
+    justify-content: flex-start;
+  }
   .item-card {
     min-width: 200px;
     max-width: 230px;
@@ -2245,24 +2280,6 @@ dialog > .secondary {
 .findings .checkbox {
   align-items: flex-start;
 }
-.checks {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11px;
-  margin: 8px 0 12px;
-}
-.checks th,
-.checks td {
-  border-bottom: 1px solid #edf0e8;
-  padding: 6px 8px;
-  text-align: left;
-  vertical-align: top;
-}
-.checks th {
-  font-size: 10px;
-  color: #7d877d;
-  font-weight: 600;
-}
 
 /* Why work stopped */
 .blocker {
@@ -2427,4 +2444,39 @@ dialog > .secondary {
     max-height: none;
     padding-top: 4px;
   }
+}
+
+.pull-request {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.pull-request-checks ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.check-passed {
+  color: #5a8150;
+}
+.check-failed {
+  color: #a36543;
+}
+
+.model-choices {
+  padding: 12px 24px 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.model-choices p {
+  margin: 0;
+}
+.model-choices .text-button {
+  padding: 0;
+}
+.fallback-hint {
+  margin: 16px 0 8px;
+  font-size: 12px;
 }

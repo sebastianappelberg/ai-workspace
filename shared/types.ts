@@ -29,6 +29,7 @@ export interface Conversation extends Entity {
   wrapDraft?: string;
   /** Set on a work item's plan chat, which is hidden from the conversation list. */
   workItemId?: string;
+  modelChoices?: ModelChoices;
 }
 export interface Message extends Entity {
   conversationId: string;
@@ -74,15 +75,23 @@ export type WorkStatus =
   | "awaiting_approval"
   | "queued"
   | "implementing"
-  | "verifying"
   | "code_review"
-  | "awaiting_acceptance"
-  | "accepted"
   | "delivering"
+  /** A draft pull request while its CI checks run. */
+  | "checking"
+  /** Ready for the owner's review on GitHub; merging accepts it. */
+  | "in_review"
+  /** Retained for historical records from the earlier acceptance workflow. */
+  | "accepted"
+  /** The pull request was merged. */
   | "delivered"
+  /** The pull request was closed without merging. */
+  | "closed"
   | "paused"
   | "failed";
 export interface WorkItem extends Entity {
+  /** Archived work stays available as read-only history. */
+  archivedAt?: string;
   projectId: string;
   title: string;
   description: string;
@@ -92,13 +101,16 @@ export interface WorkItem extends Entity {
   dependsOn: string[];
   plan: string;
   planApprovedAt?: string;
-  acceptedAt?: string;
   baseCommit?: string;
   headCommit?: string;
-  verifiedCommit?: string;
   reviewedCommit?: string;
   branch?: string;
   pullRequest?: string;
+  pullRequestNumber?: number;
+  /** What the workspace last observed on the pull request. */
+  pullRequestState?: PullRequestState;
+  /** Pull request feedback up to this time has been handed to the implementer. */
+  feedbackCursor?: string;
   feedback?: string;
   nextMilestone?: string;
   resumeStatus?: WorkStatus;
@@ -113,6 +125,54 @@ export interface WorkItem extends Entity {
   /** The independent review of the current plan; cleared when the plan changes. */
   planReviewRunId?: string;
   findingsAcknowledgedAt?: string;
+  /** Automatic repairs since the owner last started implementation. */
+  repairRounds?: number;
+  /** The next implementation run merges current upstream first. */
+  integrateUpstream?: boolean;
+  modelChoices?: ModelChoices;
+}
+export interface PullRequestCheck {
+  id: string;
+  /** The same check across reruns, where the id changes. */
+  key: string;
+  name: string;
+  status: "pending" | "passed" | "failed";
+  url?: string;
+  /** A GitHub Actions job, which the workspace can run again. */
+  rerunnable?: boolean;
+}
+export interface PullRequestState {
+  state: "open" | "merged" | "closed";
+  draft: boolean;
+  headCommit: string;
+  conflicting: boolean;
+  checks: PullRequestCheck[];
+  previewUrl?: string;
+  /** When the workspace pushed the head commit it is waiting on. */
+  pushedAt: string;
+  /** Failed checks run again once for this head commit: check id, key and when. */
+  rerun?: { id: string; key: string; at: string }[];
+  observedAt?: string;
+  /** Why the pull request could not be read, when it could not. */
+  error?: string;
+}
+/** One read of a pull request by the worker, as it reports it. */
+export interface PullRequestObservation {
+  state: PullRequestState["state"];
+  draft: boolean;
+  headCommit: string;
+  conflicting: boolean;
+  checks: (PullRequestCheck & { log?: string })[];
+  /** Comments and reviews by people, not bots. */
+  feedback: {
+    id: string;
+    author: string;
+    createdAt: string;
+    body: string;
+    path?: string;
+    line?: number;
+  }[];
+  previewUrl?: string;
 }
 export interface Repository extends Entity {
   projectId: string;
@@ -120,10 +180,7 @@ export interface Repository extends Entity {
   path: string;
   remote: string;
   defaultBranch: string;
-  verification: string[];
-  setupStatus?: "pending" | "ready" | "needs_input";
-  setupSummary?: string;
-  setupQuestion?: string;
+  setupStatus: "pending" | "ready";
 }
 export type RunRole =
   | "repository_setup"
@@ -131,7 +188,6 @@ export type RunRole =
   | "planning"
   | "plan_review"
   | "implementation"
-  | "verification"
   | "code_review"
   | "delivery";
 export interface Run extends Entity {
@@ -166,12 +222,7 @@ export interface Run extends Entity {
   /** The run that continued this one on another harness or model. */
   supersededBy?: string;
 }
-export type StopReason =
-  | "quota"
-  | "interrupted"
-  | "session_reset"
-  | "auth"
-  | "dependency";
+export type StopReason = "quota" | "interrupted" | "session_reset" | "auth";
 /** A bounded, human-readable summary of what a running agent is doing. */
 export interface RunProgress {
   steps: string[];
@@ -199,12 +250,32 @@ export interface Artifact extends Entity {
   path: string;
   mime: string;
 }
+/** A role as Settings configures it; both review kinds share "review". */
+export type SettingsRole =
+  | "conversation"
+  | "planning"
+  | "implementation"
+  | "review";
+export interface RoleConfig {
+  harness: "codex" | "claude";
+  model: string;
+  effort: string;
+}
+/**
+ * A harness and model chosen for one role of a work item or conversation,
+ * used for its later runs of that role instead of Settings.
+ */
+export interface ModelChoice extends RoleConfig {
+  chosenAt: string;
+  /** Chosen automatically by the role's fallback, not by the owner. */
+  fallback?: boolean;
+}
+export type ModelChoices = Partial<Record<SettingsRole, ModelChoice>>;
 export interface Settings extends Entity {
   concurrency: number;
-  roles: Record<
-    "conversation" | "planning" | "implementation" | "review",
-    { harness: "codex" | "claude"; model: string; effort: string }
-  >;
+  roles: Record<SettingsRole, RoleConfig>;
+  /** Where a role continues when its harness hits a usage limit or sign-in expires. */
+  fallbacks?: Partial<Record<SettingsRole, RoleConfig>>;
   maxReviewAttempts: number;
 }
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";

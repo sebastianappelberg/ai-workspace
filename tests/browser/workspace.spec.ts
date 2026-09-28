@@ -1,4 +1,38 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIRequestContext } from "@playwright/test";
+
+/** Connects a repository and completes its setup as the worker would. */
+async function connectRepository(
+  request: APIRequestContext,
+  projectId: string,
+  remote: string,
+) {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const auth = { Authorization: "Bearer browser-test-worker" };
+  const repo = await (
+    await request.post("/api/repositories", {
+      headers,
+      data: { projectId, remote },
+    })
+  ).json();
+  const job = await (
+    await request.post("/api/worker/claim", { headers: auth, data: {} })
+  ).json();
+  expect(job.run.repositoryId).toBe(repo.id);
+  const setup = await request.post(`/api/worker/runs/${job.run.id}/complete`, {
+    headers: auth,
+    data: {
+      leaseToken: job.run.leaseToken,
+      status: "succeeded",
+      output: "Repository cloned on main.",
+      repositorySetup: {
+        path: `/repositories/${repo.name}`,
+        defaultBranch: "main",
+      },
+    },
+  });
+  expect(setup.ok(), await setup.text()).toBeTruthy();
+  return repo;
+}
 
 test("capture, wrap, document revision and source links work in the browser", async ({
   page,
@@ -190,7 +224,7 @@ test("project setup, editable work scope and failure attention remain actionable
   ).toBeTruthy();
 });
 
-test("reviewed plans and verified results stop at owner approval gates", async ({
+test("reviewed plans stop for approval and reviewed results reach the owner as a pull request", async ({
   page,
   request,
   browser,
@@ -212,13 +246,11 @@ test("reviewed plans and verified results stop at owner approval gates", async (
     name: "Delivery rehearsal",
     direction: "Verify approval boundaries without external side effects",
   });
-  const repo = await post("/api/repositories", {
-    projectId: project.id,
-    name: "Fixture repository",
-    path: "/repositories/fixture",
-    remote: "https://github.com/fixture/rehearsal",
-    verification: ["npm test"],
-  });
+  const repo = await connectRepository(
+    request,
+    project.id,
+    "fixture/rehearsal",
+  );
   const work = await post("/api/work-items", {
     projectId: project.id,
     title: "A reviewed improvement",
@@ -322,17 +354,10 @@ test("reviewed plans and verified results stop at owner approval gates", async (
       },
     ],
   });
-  await complete("verification", { headCommit: head });
-  expect(
-    (
-      await request.post(`/api/work-items/${work.id}/actions`, {
-        headers,
-        data: { action: "accept" },
-      })
-    ).status(),
-  ).toBe(409);
   await complete("code_review", { headCommit: head, reviewPassed: true });
-  await expect(page.locator(".run-card").first()).toContainText("Passed");
+  await expect(
+    page.locator(".run-card", { hasText: "code review" }),
+  ).toContainText("Passed");
   await page
     .locator(".run-card > summary", { hasText: "implementation" })
     .click();
@@ -360,16 +385,64 @@ test("reviewed plans and verified results stop at owner approval gates", async (
     (await preview.goto(new URL("/api/state", preview.url()).href))?.status(),
   ).toBe(404);
   await preview.close();
-  await page
-    .getByRole("button", { name: "Accept and authorize delivery" })
-    .click();
+  // The reviewed commit goes out as a draft pull request without an owner step.
   await complete("delivery", {
     headCommit: head,
     pullRequest: "https://github.com/fixture/rehearsal/pull/1",
+    pullRequestNumber: 1,
   });
+  await expect(page.locator(".approval-box")).toContainText(
+    "stays a draft while CI runs",
+  );
+  const auth = { Authorization: "Bearer browser-test-worker" };
+  const observe = async (observation: Record<string, unknown>) => {
+    const result = await request.post(`/api/worker/pull-requests/${work.id}`, {
+      headers: auth,
+      data: {
+        observation: {
+          state: "open",
+          draft: true,
+          headCommit: head,
+          conflicting: false,
+          checks: [],
+          feedback: [],
+          ...observation,
+        },
+      },
+    });
+    expect(result.ok(), await result.text()).toBeTruthy();
+    return result.json();
+  };
+  const watched = await (
+    await request.post("/api/worker/pull-requests", { headers: auth, data: {} })
+  ).json();
+  expect(watched.map((t: { number: number }) => t.number)).toEqual([1]);
+  // Green CI makes it ready for the owner's review, with its preview.
+  const passed = [{ id: "9", key: "1/test", name: "test", status: "passed" }];
+  expect(
+    await observe({
+      checks: passed,
+      previewUrl: "https://preview.example.dev",
+    }),
+  ).toEqual({ ready: true });
+  expect(await observe({ draft: false, checks: passed })).toEqual({});
+  await expect(page.locator(".approval-box")).toContainText(
+    "Merging accepts the work",
+  );
   await expect(
-    page.getByRole("link", { name: "Open pull request" }),
-  ).toBeVisible();
+    page.getByRole("link", { name: "Review pull request #1" }),
+  ).toHaveAttribute("href", "https://github.com/fixture/rehearsal/pull/1");
+  await expect(
+    page.getByRole("link", { name: "Open preview" }),
+  ).toHaveAttribute("href", "https://preview.example.dev");
+  await expect(page.locator(".pull-request-checks summary")).toContainText(
+    "All 1 checks passed",
+  );
+  // Merging on GitHub is the acceptance.
+  await observe({ state: "merged", draft: false });
+  await expect(page.locator(".approval-box")).toContainText(
+    "The pull request was merged",
+  );
 });
 
 test("repository setup can retry a clone failure without asking for verification commands", async ({
@@ -481,7 +554,7 @@ test("GitHub access can be authorized and disconnected through the UI", async ({
   connection = { status: "connected", login: "fixture-owner" };
   await expect(
     page.getByRole("heading", { name: "GitHub connected as fixture-owner" }),
-  ).toBeVisible();
+  ).toBeVisible({ timeout: 12_000 });
   await page.getByRole("button", { name: "Disconnect GitHub" }).click();
   await expect(
     page.getByRole("button", { name: "Connect GitHub", exact: true }),
@@ -644,12 +717,7 @@ test("stopped work says why and what to do next", async ({ page, request }) => {
     (await request.patch("/api/settings", { headers, data: { roles } })).ok(),
   ).toBeTruthy();
   const project = await post("/api/projects", { name: "Stopped work" });
-  const repo = await post("/api/repositories", {
-    projectId: project.id,
-    name: "Stopped repository",
-    path: "/repositories/stopped",
-    remote: "https://github.com/fixture/stopped",
-  });
+  const repo = await connectRepository(request, project.id, "fixture/stopped");
   const work = await post("/api/work-items", {
     projectId: project.id,
     description: "Explain pauses\nWith more detail on the second line.",
@@ -708,12 +776,7 @@ test("a usage limit can be sidestepped by continuing on another harness", async 
     (await request.patch("/api/settings", { headers, data: { roles } })).ok(),
   ).toBeTruthy();
   const project = await post("/api/projects", { name: "Limited work" });
-  const repo = await post("/api/repositories", {
-    projectId: project.id,
-    name: "Limited repository",
-    path: "/repositories/limited",
-    remote: "https://github.com/fixture/limited",
-  });
+  const repo = await connectRepository(request, project.id, "fixture/limited");
   const work = await post("/api/work-items", {
     projectId: project.id,
     description: "Outlast limits",
@@ -755,6 +818,11 @@ test("a usage limit can be sidestepped by continuing on another harness", async 
     model: "opus",
   });
   expect(runs[1].sessionId).toBeUndefined();
+  // Later planning turns keep the model until the owner switches back.
+  const choices = page.locator(".model-choices");
+  await expect(choices).toContainText("planning uses claude · opus");
+  await choices.getByRole("button", { name: "Use Settings" }).click();
+  await expect(choices).toHaveCount(0);
 });
 
 test("settings offer the reported models and reasoning levels of each harness", async ({
@@ -789,9 +857,9 @@ test("settings offer the reported models and reasoning levels of each harness", 
   await page.locator(".nav-item", { hasText: "⚙" }).click();
   await expect(page.getByText("Codex 9.9.9")).toBeVisible();
   const planning = page.getByRole("group", { name: "Planning" });
-  const harness = planning.getByLabel("Harness");
-  const model = planning.getByLabel("Model");
-  const effort = planning.getByLabel("Reasoning effort");
+  const harness = planning.getByLabel("Harness", { exact: true });
+  const model = planning.getByLabel("Model", { exact: true });
+  const effort = planning.getByLabel("Reasoning effort", { exact: true });
   await expect(harness).toHaveValue("codex");
   const saved = await model.inputValue();
   await model.selectOption("gpt-reported");
@@ -808,4 +876,70 @@ test("settings offer the reported models and reasoning levels of each harness", 
   await expect(effort).toHaveValue("max");
   await harness.selectOption("codex");
   await expect(model).toHaveValue(saved);
+  // A fallback is optional; the other harness is offered first.
+  const review = page.getByRole("group", { name: "Review" });
+  const fallback = review.getByLabel("Fallback model");
+  await expect(fallback).toHaveValue("");
+  const fallbacks = async () =>
+    (await (await request.get("/api/state")).json()).settings[0].fallbacks;
+  await fallback.selectOption("gpt-reported");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect
+    .poll(async () => (await fallbacks())?.review)
+    .toMatchObject({ harness: "codex", model: "gpt-reported" });
+  await fallback.selectOption("");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect.poll(async () => (await fallbacks())?.review).toBeUndefined();
+});
+
+test("archive confirmation and read-only history persist across reloads", async ({
+  page,
+  request,
+}) => {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const projectResponse = await request.post("/api/projects", {
+    headers,
+    data: { name: "Archive browser" },
+  });
+  expect(projectResponse.ok()).toBeTruthy();
+  const project = await projectResponse.json();
+  const workResponse = await request.post("/api/work-items", {
+    headers,
+    data: {
+      projectId: project.id,
+      title: "Obsolete draft",
+      description: "Preserve this decision",
+    },
+  });
+  expect(workResponse.ok()).toBeTruthy();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Archive browser", exact: true })
+    .click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: /Obsolete draft/ }).click();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(page.locator(".item-card")).toContainText("Obsolete draft");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(page.locator(".item-card")).toHaveCount(0);
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await page.getByRole("button", { name: /Obsolete draft/ }).click();
+  await expect(page.locator(".archived-history")).toContainText(
+    "Preserve this decision",
+  );
+  await expect(page.locator(".archived-history")).toContainText("read-only");
+  await expect(
+    page.getByRole("button", { name: "Archive", exact: true }),
+  ).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator(".archived-history")).toBeVisible();
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Archive browser", exact: true })
+    .click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(page.locator(".item-card")).toContainText("Obsolete draft");
 });

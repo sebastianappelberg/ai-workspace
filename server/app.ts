@@ -13,7 +13,6 @@ import { projectDiagnostics, redactDiagnostics } from "./diagnostics.ts";
 import { createGitHubConnection, type GitHubConnection } from "./github.ts";
 import {
   connectRepository,
-  enqueueRepositorySetup,
   repositorySetupSchema,
   resolveRepositoryAttention,
 } from "./repositories.ts";
@@ -27,21 +26,36 @@ import {
 import {
   enqueue,
   workAction,
+  archiveWork,
+  runWork,
+  conversationWork,
   validateScope,
   claimRun,
   completeRun,
   createWorkItem,
   startConversation,
   continueWith,
+  clearModelChoice,
 } from "./workflow.ts";
 import { captureSource, sourceInput, sourceMarkdown } from "./sources.ts";
 import type { WorkItem } from "../shared/types.ts";
+import { observePullRequest, watchedPullRequests } from "./pull-requests.ts";
 const text = z.string().trim().min(1).max(200_000);
 const harnessModel = z.object({
   harness: z.enum(["codex", "claude"]),
   model: text.max(200),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
 });
+const settingsRole = z.enum([
+  "conversation",
+  "planning",
+  "implementation",
+  "review",
+]);
+// An empty model leaves the role without a fallback.
+const fallback = harnessModel
+  .extend({ model: z.string().trim().max(200) })
+  .optional();
 const title = text.max(200);
 const id = z.string().min(1).max(100);
 const projectInput = z.object({
@@ -144,6 +158,59 @@ export function createApp(
     await next();
   });
   app.post("/api/worker/claim", (c) => c.json(claimRun(store)));
+  app.post("/api/worker/pull-requests", (c) =>
+    c.json(watchedPullRequests(store)),
+  );
+  app.post("/api/worker/pull-requests/:id", async (c) => {
+    const bounded = (max: number) => z.string().max(max);
+    const input = z
+      .object({
+        error: bounded(1000).optional(),
+        observation: z
+          .object({
+            state: z.enum(["open", "merged", "closed"]),
+            draft: z.boolean(),
+            headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+            conflicting: z.boolean(),
+            checks: z
+              .array(
+                z.object({
+                  id: bounded(300),
+                  key: bounded(400),
+                  name: bounded(300),
+                  status: z.enum(["pending", "passed", "failed"]),
+                  url: bounded(2000).optional(),
+                  rerunnable: z.boolean().optional(),
+                  log: bounded(8000).optional(),
+                }),
+              )
+              .max(200),
+            feedback: z
+              .array(
+                z.object({
+                  id: bounded(100),
+                  author: bounded(100),
+                  createdAt: z.iso.datetime(),
+                  body: bounded(4000),
+                  path: bounded(1000).optional(),
+                  line: z.number().int().optional(),
+                }),
+              )
+              .max(300),
+            previewUrl: z.url().max(2000).optional(),
+          })
+          .optional(),
+      })
+      .refine((value) => !!value.error !== !!value.observation)
+      .parse(await c.req.json());
+    return c.json(
+      observePullRequest(
+        store,
+        c.req.param("id"),
+        input.observation || { error: input.error! },
+      ),
+    );
+  });
   app.post("/api/worker/github/token", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json({ token: await github.token() });
@@ -204,6 +271,8 @@ export function createApp(
     const run = store.require("runs", c.req.param("id"));
     if (run.status !== "running" || run.leaseToken !== input.leaseToken)
       return c.json({ error: "Stale lease" }, 409);
+    if (runWork(store, run)?.archivedAt)
+      return c.json({ error: "Archived work is read-only" }, 409);
     store.put("runs", {
       ...run,
       leaseUntil: new Date(Date.now() + 90_000).toISOString(),
@@ -264,11 +333,11 @@ export function createApp(
         // Validated against the project when applied to the work item.
         details: z.unknown().optional(),
         stopReason: z
-          .enum(["quota", "interrupted", "session_reset", "auth", "dependency"])
+          .enum(["quota", "interrupted", "session_reset", "auth"])
           .optional(),
         retryAt: z.iso.datetime().optional(),
         pullRequest: z.url().optional(),
-        invalidated: z.boolean().optional(),
+        pullRequestNumber: z.number().int().positive().optional(),
         repositorySetup: repositorySetupSchema.optional(),
         artifacts: z
           .array(
@@ -500,9 +569,12 @@ export function createApp(
     const input = z.object({ content: text }).parse(await c.req.json());
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
-    if (conv.workItemId) throw new Error("Continue this plan in its work item");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     return c.json(
       store.transaction(() => {
         const message = store.put("messages", {
@@ -534,6 +606,10 @@ export function createApp(
   app.post("/api/conversations/:id/respond", async (c) => {
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
     return c.json(
@@ -546,6 +622,10 @@ export function createApp(
   app.post("/api/conversations/:id/distill", (c) => {
     const conversationId = c.req.param("id");
     const conv = store.require("conversations", conversationId);
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       throw new Error("This conversation has been wrapped up");
     return c.json(
@@ -590,6 +670,10 @@ export function createApp(
   app.post("/api/conversations/:id/wrap", async (c) => {
     const input = docInput.parse(await c.req.json());
     const conv = store.require("conversations", c.req.param("id"));
+    if (conversationWork(store, conv.id)?.archivedAt)
+      throw new Error("Archived work is read-only");
+    if (conversationWork(store, conv.id))
+      throw new Error("Continue this plan in its work item");
     if (conv.wrappedAt)
       return c.json(store.require("documents", conv.documentId!));
     if (
@@ -723,22 +807,29 @@ export function createApp(
       .omit({ projectId: true })
       .partial()
       .parse(await c.req.json());
-    const work = store.require("workItems", c.req.param("id"));
-    if (!["draft", "planning"].includes(work.status))
-      throw new Error("Scope can be edited only while it is being planned");
-    if (
-      store
-        .list("runs")
-        .some(
-          (r) =>
-            r.workItemId === work.id &&
-            ["queued", "running", "paused"].includes(r.status),
+    return c.json(
+      store.transaction(() => {
+        const work = store.require("workItems", c.req.param("id"));
+        if (work.archivedAt) throw new Error("Archived work is read-only");
+        if (!["draft", "planning"].includes(work.status))
+          throw new Error("Scope can be edited only while it is being planned");
+        if (
+          store
+            .list("runs")
+            .some(
+              (r) =>
+                r.workItemId === work.id &&
+                ["queued", "running", "paused"].includes(r.status),
+            )
         )
-    )
-      throw new Error("Wait for the planner's reply before editing details");
-    const result = { ...work, ...input };
-    validateScope(store, result);
-    return c.json(store.put("workItems", result));
+          throw new Error(
+            "Wait for the planner's reply before editing details",
+          );
+        const result = { ...work, ...input };
+        validateScope(store, result);
+        return store.put("workItems", result);
+      }),
+    );
   });
   app.post("/api/work-items/:id/actions", async (c) => {
     const input = z
@@ -750,10 +841,10 @@ export function createApp(
           "address_findings",
           "approve",
           "feedback",
-          "accept",
           "resume",
           "approve_production",
           "implement",
+          "archive",
           "answer",
         ]),
         feedback: z.string().max(20_000).optional(),
@@ -761,6 +852,8 @@ export function createApp(
         acknowledgeFindings: z.boolean().optional(),
       })
       .parse(await c.req.json());
+    if (input.action === "archive")
+      return c.json(archiveWork(store, c.req.param("id")));
     return c.json(
       workAction(store, c.req.param("id"), input.action, input.feedback, {
         findings: input.findings,
@@ -770,6 +863,8 @@ export function createApp(
   });
   app.post("/api/runs/:id/resume", (c) => {
     const run = store.require("runs", c.req.param("id"));
+    if (runWork(store, run)?.archivedAt)
+      throw new Error("Archived work is read-only");
     if (run.workItemId)
       return c.json(workAction(store, run.workItemId, "resume"));
     if (!["paused", "failed"].includes(run.status))
@@ -803,55 +898,26 @@ export function createApp(
     const input = harnessModel.parse(await c.req.json());
     return c.json(continueWith(store, c.req.param("id"), input), 201);
   });
-  app.post("/api/repositories", async (c) => {
-    const body = await c.req.json();
-    if (!("path" in body)) {
-      const input = z
-        .object({ projectId: id, remote: text.max(1000) })
-        .parse(body);
-      return c.json(
-        connectRepository(store, input.projectId, input.remote),
-        201,
-      );
-    }
-    // Preserve explicitly registered existing clones for older clients.
-    const input = z
-      .object({
-        projectId: id,
-        name: title,
-        path: text.max(1000),
-        remote: z
-          .string()
-          .regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/),
-        defaultBranch: z
-          .string()
-          .regex(/^[A-Za-z0-9][\w./-]*$/)
-          .refine((s) => !s.includes(".."))
-          .default("main"),
-        verification: z.array(text.max(2000)).max(20).default([]),
-      })
-      .parse(body);
-    store.require("projects", input.projectId);
-    if (!input.path.startsWith("/"))
-      throw new Error("Repository path must be absolute");
-    if (
-      store
-        .list("repositories")
-        .some((r) => r.path === input.path || r.remote === input.remote)
-    )
-      throw new Error("Repository is already registered");
-    return c.json(store.put("repositories", { ...entity(), ...input }), 201);
-  });
-  app.post("/api/repositories/:id/setup", async (c) => {
-    return c.json(
-      store.transaction(() => {
-        const repo = store.require("repositories", c.req.param("id"));
-        if (repo.setupStatus !== "needs_input")
-          throw new Error("No setup question is pending");
-        return enqueueRepositorySetup(store, repo.id);
-      }),
-      201,
+  // Later runs of the role use Settings again.
+  for (const [path, kind] of [
+    ["work-items", "workItems"],
+    ["conversations", "conversations"],
+  ] as const)
+    app.delete(`/api/${path}/:id/model-choices/:role`, (c) =>
+      c.json(
+        clearModelChoice(
+          store,
+          kind,
+          c.req.param("id"),
+          settingsRole.parse(c.req.param("role")),
+        ),
+      ),
     );
+  app.post("/api/repositories", async (c) => {
+    const input = z
+      .object({ projectId: id, remote: text.max(1000) })
+      .parse(await c.req.json());
+    return c.json(connectRepository(store, input.projectId, input.remote), 201);
   });
   app.post("/api/attention/:id/read", (c) =>
     c.json(
@@ -874,9 +940,26 @@ export function createApp(
             review: harnessModel,
           })
           .optional(),
+        fallbacks: z
+          .object({
+            conversation: fallback,
+            planning: fallback,
+            implementation: fallback,
+            review: fallback,
+          })
+          .optional(),
       })
       .parse(await c.req.json());
-    const settings = { ...store.require("settings", "settings"), ...input };
+    const { fallbacks, ...rest } = input;
+    const settings = {
+      ...store.require("settings", "settings"),
+      ...rest,
+      ...(fallbacks && {
+        fallbacks: Object.fromEntries(
+          Object.entries(fallbacks).filter(([, config]) => config?.model),
+        ),
+      }),
+    };
     return c.json(store.put("settings", settings));
   });
   app.get("/api/artifacts/:id/download", (c) => {

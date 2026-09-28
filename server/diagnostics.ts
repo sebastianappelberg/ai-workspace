@@ -25,12 +25,26 @@ export function projectDiagnostics(
     : undefined;
   if (selected && selected.projectId !== projectId)
     throw new Error("Diagnostic run belongs to another project");
+  const workItems = store.list("workItems");
+  const archivedAt = (run: NonNullable<typeof selected>) =>
+    (run.workItemId
+      ? store.get("workItems", run.workItemId)
+      : store.get(
+          "workItems",
+          store.get("conversations", run.conversationId || "")?.workItemId ||
+            "",
+        ) ||
+        (run.conversationId
+          ? workItems.find((item) => item.conversationId === run.conversationId)
+          : undefined)
+    )?.archivedAt;
   const describeRun = (run: NonNullable<typeof selected>) => ({
     id: run.id,
     role: run.role,
     status: run.status,
     repositoryId: run.repositoryId,
     workItemId: run.workItemId,
+    archivedAt: archivedAt(run),
     conversationId: run.conversationId,
     harness: run.harness,
     requestedModel: run.model,
@@ -52,7 +66,9 @@ export function projectDiagnostics(
       .filter(
         (r) =>
           r.projectId === projectId && ["failed", "paused"].includes(r.status),
+        // Archived runs remain available through an explicit selection.
       )
+      .filter((r) => !archivedAt(r))
       .slice(-10)
       .map(describeRun),
     repositories: store
@@ -64,7 +80,7 @@ export function projectDiagnostics(
         name: r.name,
         remote: r.remote,
         defaultBranch: r.defaultBranch,
-        setupStatus: r.setupStatus || "ready",
+        setupStatus: r.setupStatus,
       })),
     attention: store
       .list("attention")

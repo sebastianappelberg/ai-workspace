@@ -1,6 +1,22 @@
-import type { Effort, HarnessCatalog, HarnessModel, Settings } from "./types";
+import type {
+  Effort,
+  HarnessCatalog,
+  HarnessModel,
+  RunRole,
+  Settings,
+  SettingsRole,
+} from "./types";
 
 export type Harness = Settings["roles"]["planning"]["harness"];
+/** The Settings role that configures a run role. */
+export const settingsRole = (role: RunRole): SettingsRole =>
+  role === "plan_review" || role === "code_review"
+    ? "review"
+    : role === "implementation"
+      ? "implementation"
+      : role === "conversation"
+        ? "conversation"
+        : "planning";
 
 export const efforts: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 export const effortNames: Record<Effort, string> = {
@@ -30,6 +46,8 @@ export const claudeCatalog = (supported: Effort[] = efforts): HarnessModel[] =>
 export const fallbackModels: Record<Harness, HarnessModel[]> = {
   codex: [
     ["gpt-6-astra", "GPT-6-Astra"],
+    ["gpt-6-sol", "GPT-6-Sol"],
+    ["gpt-6-luna", "GPT-6-Luna"],
     ["gpt-5.6-sol", "GPT-5.6-Sol"],
     ["gpt-5.6-terra", "GPT-5.6-Terra"],
     ["gpt-5.6-luna", "GPT-5.6-Luna"],

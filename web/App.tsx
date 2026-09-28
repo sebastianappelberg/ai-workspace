@@ -26,11 +26,15 @@ import type {
   SourceRef,
   Artifact,
   PlanQuestion,
+  ModelChoice,
+  ModelChoices,
+  SettingsRole,
 } from "../shared/types";
 import {
   harnessModels,
   efforts,
   effortNames,
+  settingsRole,
   type Harness,
 } from "../shared/models";
 import {
@@ -41,6 +45,7 @@ import {
   type Blocker,
 } from "../shared/blockers";
 import { parseReport, type Report } from "../shared/reports";
+import { archiveProblem, associatedWorkRuns } from "../shared/work-archive";
 
 type View =
   | "overview"
@@ -165,13 +170,9 @@ function RepositoryCard({
   sources: SourceHandlers;
 }) {
   const [error, setError] = useState("");
-  const ready = !repository.setupStatus || repository.setupStatus === "ready";
+  const ready = repository.setupStatus === "ready";
   const resumable = run && ["paused", "failed"].includes(run.status);
-  const status = ready
-    ? "ready"
-    : repository.setupStatus === "needs_input"
-      ? "pending"
-      : run?.status || "queued";
+  const status = ready ? "ready" : run?.status || "queued";
   async function action(path: string, values: unknown) {
     setError("");
     try {
@@ -203,19 +204,6 @@ function RepositoryCard({
         <p role="status">
           Cloning the repository and detecting its default branch…
         </p>
-      )}
-      {repository.setupQuestion && (
-        <div>
-          <p>Finish connecting this repository with the new setup flow.</p>
-          <button
-            disabled={busy}
-            onClick={() =>
-              void action(`/api/repositories/${repository.id}/setup`, {})
-            }
-          >
-            Finish setup
-          </button>
-        </div>
       )}
       {resumable && (
         <>
@@ -431,6 +419,7 @@ export function App() {
   const [projectId, setProjectId] = useState("");
   const [view, setView] = useState<View>("overview");
   const [selected, setSelected] = useState("");
+  const [workFilter, setWorkFilter] = useState<"active" | "archived">("active");
   const [modal, setModal] = useState<Modal>(null);
   const [toast, setToast] = useState("");
   const [notificationStatus, setNotificationStatus] = useState(
@@ -547,6 +536,12 @@ export function App() {
     }
   }
   function go(next: View, id = "") {
+    if (next === "work" && id)
+      setWorkFilter(
+        state?.workItems.find((item) => item.id === id)?.archivedAt
+          ? "archived"
+          : "active",
+      );
     setView(next);
     setSelected(id);
     setError("");
@@ -595,6 +590,12 @@ export function App() {
     const next = await mutate(`/api/runs/${runId}/continue-with`, choice);
     setToast(`Continuing with ${next.harness} · ${next.model}`);
   };
+  const clearModel =
+    (kind: "work-items" | "conversations", id: string): ClearModelHandler =>
+    async (role) => {
+      await mutate(`/api/${kind}/${id}/model-choices/${role}`, {}, "DELETE");
+      setToast(`${label(role)} uses Settings again`);
+    };
   function switchProject(id: string) {
     setProjectId(id);
     go("overview");
@@ -603,12 +604,23 @@ export function App() {
   // Plan chats live in their work item, not in the conversation list.
   const conversations =
     state?.conversations.filter(
-      (item) => item.projectId === projectId && !item.workItemId,
+      (item) =>
+        item.projectId === projectId &&
+        !item.workItemId &&
+        !state.workItems.some((work) => work.conversationId === item.id),
     ) ?? [];
   const documents =
     state?.documents.filter((item) => item.projectId === projectId) ?? [];
   const work =
-    state?.workItems.filter((item) => item.projectId === projectId) ?? [];
+    state?.workItems.filter(
+      (item) => item.projectId === projectId && !item.archivedAt,
+    ) ?? [];
+  const visibleWork =
+    state?.workItems.filter(
+      (item) =>
+        item.projectId === projectId &&
+        !!item.archivedAt === (workFilter === "archived"),
+    ) ?? [];
   const attention = state?.attention.filter((item) => !item.resolvedAt) ?? [];
   const unread = attention.filter((item) => !item.readAt).length;
   const conversation = conversations.find((item) => item.id === selected);
@@ -617,7 +629,7 @@ export function App() {
       r.conversationId === selected && ["queued", "running"].includes(r.status),
   );
   const document = documents.find((item) => item.id === selected);
-  const workItem = work.find((item) => item.id === selected);
+  const workItem = visibleWork.find((item) => item.id === selected);
   const titles: Record<View, string> = {
     overview: project?.name ?? "Your workspace",
     conversations: "Conversations",
@@ -854,7 +866,7 @@ export function App() {
                     {
                       work.filter(
                         (item) =>
-                          !["draft", "delivered", "failed"].includes(
+                          !["draft", "delivered", "closed", "failed"].includes(
                             item.status,
                           ),
                       ).length
@@ -1067,6 +1079,11 @@ export function App() {
                       </div>
                     </div>
                     <SourceList sources={conversation.sources} />
+                    <ModelChoiceList
+                      choices={conversation.modelChoices}
+                      busy={busy}
+                      onClear={clearModel("conversations", conversation.id)}
+                    />
                     <p className="quiet conversation-diagnostics">
                       The agent can see this project's recent failures and
                       repository setup and work failures.{" "}
@@ -1294,7 +1311,33 @@ export function App() {
           {view === "work" && (
             <div className="split-view">
               <section className="item-list">
-                {work
+                <div
+                  className="work-filter"
+                  role="group"
+                  aria-label="Work items filter"
+                >
+                  <button
+                    className={workFilter === "active" ? "active" : "secondary"}
+                    onClick={() => {
+                      setWorkFilter("active");
+                      setSelected("");
+                    }}
+                  >
+                    Active
+                  </button>
+                  <button
+                    className={
+                      workFilter === "archived" ? "active" : "secondary"
+                    }
+                    onClick={() => {
+                      setWorkFilter("archived");
+                      setSelected("");
+                    }}
+                  >
+                    Archived
+                  </button>
+                </div>
+                {visibleWork
                   .slice()
                   .reverse()
                   .map((item) => (
@@ -1303,7 +1346,9 @@ export function App() {
                       key={item.id}
                       onClick={() => setSelected(item.id)}
                     >
-                      <Badge value={item.status} />
+                      <Badge
+                        value={item.archivedAt ? "Archived" : item.status}
+                      />
                       <h3>{item.title}</h3>
                       <p>
                         {workHint(item, state) ||
@@ -1312,10 +1357,17 @@ export function App() {
                       <small>{date(item.updatedAt)}</small>
                     </button>
                   ))}
-                {!work.length && (
-                  <Empty title="Make room for progress">
-                    Describe an outcome and shape the plan with the planner
-                    before implementation begins.
+                {!visibleWork.length && (
+                  <Empty
+                    title={
+                      workFilter === "archived"
+                        ? "No archived work"
+                        : "Make room for progress"
+                    }
+                  >
+                    {workFilter === "archived"
+                      ? "Archived items retain their plans, discussion and run history."
+                      : "Describe an outcome and shape the plan with the planner before implementation begins."}
                   </Empty>
                 )}
               </section>
@@ -1336,6 +1388,20 @@ export function App() {
                     state={state}
                     busy={busy}
                     onContinue={continueRun}
+                    onClearModel={clearModel("work-items", workItem.id)}
+                    onArchive={async () => {
+                      if (
+                        !window.confirm(
+                          `Archive “${workItem.title}”? Its plan, discussion, evidence and run history will remain available in Archived work.`,
+                        )
+                      )
+                        return;
+                      await mutate(`/api/work-items/${workItem.id}/actions`, {
+                        action: "archive",
+                      });
+                      setSelected("");
+                      setToast("Work item archived");
+                    }}
                     onAction={async (action, feedback, options) => {
                       await mutate(`/api/work-items/${selected}/actions`, {
                         action,
@@ -1348,8 +1414,8 @@ export function App() {
                   />
                 ) : (
                   <Empty title="One thoughtful step at a time">
-                    Choose a work item to see its plan, reviews, and
-                    verification evidence.
+                    Choose a work item to see its plan, reviews and pull
+                    request.
                   </Empty>
                 )}
               </section>
@@ -1729,6 +1795,49 @@ type ContinueHandler = (
   runId: string,
   choice: Settings["roles"]["planning"],
 ) => Promise<void>;
+type ClearModelHandler = (role: SettingsRole) => Promise<void>;
+/**
+ * Roles that keep a model chosen when a run continued elsewhere, with the way
+ * back to Settings.
+ */
+function ModelChoiceList({
+  choices,
+  busy,
+  onClear,
+}: {
+  choices?: ModelChoices;
+  busy: boolean;
+  onClear: ClearModelHandler;
+}) {
+  const entries = Object.entries(choices || {}) as [
+    SettingsRole,
+    ModelChoice,
+  ][];
+  if (!entries.length) return null;
+  return (
+    <div className="model-choices">
+      {entries.map(([role, choice]) => (
+        <p className="quiet" key={role}>
+          <span>
+            {label(role)} uses {choice.harness} · {choice.model} ·{" "}
+            {choice.effort}
+            {choice.fallback
+              ? ", its fallback after a usage limit or expired sign-in"
+              : ""}
+            .
+          </span>{" "}
+          <button
+            className="text-button"
+            disabled={busy}
+            onClick={() => void onClear(role).catch(() => {})}
+          >
+            Use Settings
+          </button>
+        </p>
+      ))}
+    </div>
+  );
+}
 /** A usage limit or expired sign-in is tied to one harness, not the task. */
 const canContinueElsewhere = (run: Run, state: WorkspaceState) =>
   !continueProblem(
@@ -1774,6 +1883,8 @@ function ContinueWith({
       >
         <p className="quiet">
           A fresh session picks up from the saved context and working checkout.
+          Later {label(settingsRole(run.role))} runs here keep this model until
+          you switch back to Settings.
         </p>
         <HarnessFields
           role="continue"
@@ -1791,13 +1902,8 @@ const stopLabels: Record<string, string> = {
   auth: "Sign-in expired",
   interrupted: "Interrupted",
   session_reset: "Fresh session",
-  dependency: "Waiting for a prerequisite",
 };
-const reviewRoles: Run["role"][] = [
-  "plan_review",
-  "code_review",
-  "verification",
-];
+const reviewRoles: Run["role"][] = ["plan_review", "code_review"];
 /** One line that says how a run went, without opening it. */
 function runOutcome(run: Run, state: WorkspaceState) {
   if (run.status === "queued") return "Waiting to start";
@@ -1819,15 +1925,8 @@ function runOutcome(run: Run, state: WorkspaceState) {
   }
   if (reviewRoles.includes(run.role)) {
     const report = parseReport(run.output, true);
-    // A succeeded verification and a recorded review verdict are authoritative.
-    if (!report)
-      return run.role === "verification" || run.reviewPassed
-        ? "Passed"
-        : "No structured verdict";
-    if (run.role === "verification")
-      return `${report.commands?.length ?? 0} checks · ${report.passed ? "passed" : "failed"}${
-        report.passed && report.findings.length ? ` · ${gaps(report)}` : ""
-      }`;
+    // A recorded review verdict is authoritative.
+    if (!report) return run.reviewPassed ? "Passed" : "No structured verdict";
     return report.passed && !report.findings.length
       ? "Passed"
       : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`;
@@ -1842,23 +1941,14 @@ function runOutcome(run: Run, state: WorkspaceState) {
     return `Committed ${run.headCommit.slice(0, 8)}`;
   return "Done";
 }
-/** A passing verification's findings are checks it could not run. */
-const gaps = (report: Report) =>
-  `${report.findings.length} ${report.findings.length === 1 ? "gap" : "gaps"} noted`;
-function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
+function ReportView({ report }: { report: Report }) {
   const clean = report.passed && !report.findings.length;
   return (
     <div className="report">
       <p className={`verdict ${clean ? "verdict-passed" : "verdict-findings"}`}>
         {clean
-          ? role === "verification"
-            ? "✓ Checks passed"
-            : "✓ No findings"
-          : role === "verification" && report.passed
-            ? `✓ Checks passed · ${gaps(report)}`
-            : role === "verification" && !report.findings.length
-              ? "✕ Checks failed"
-              : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
+          ? "✓ No findings"
+          : `${report.findings.length} ${report.findings.length === 1 ? "finding" : "findings"}`}
       </p>
       {report.findings.length > 0 && (
         <ol className="findings">
@@ -1868,24 +1958,6 @@ function ReportView({ report, role }: { report: Report; role: Run["role"] }) {
             </li>
           ))}
         </ol>
-      )}
-      {report.commands && report.commands.length > 0 && (
-        <table className="checks">
-          <thead>
-            <tr>
-              <th>Check</th>
-              <th>Result</th>
-            </tr>
-          </thead>
-          <tbody>
-            {report.commands.map((item, index) => (
-              <tr key={index}>
-                <td className="mono">{item.command}</td>
-                <td>{item.result}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       )}
       {report.summary && <Markdown className="quiet" text={report.summary} />}
     </div>
@@ -1981,14 +2053,16 @@ function RunCard({
         <Badge value={run.status} />
       </summary>
       <p className="run-card-meta">
-        {run.harness} · {run.actualModel || run.model} · {run.effort}
+        {run.harness === "system"
+          ? "System · no model used"
+          : `${run.harness} · ${run.actualModel || run.model} · ${run.effort}`}
         {took && ` · took ${took}`}
         {run.finishedAt && ` · ${date(run.finishedAt)}`}
       </p>
       {run.status === "running" ? (
         <RunActivity run={run} />
       ) : report ? (
-        <ReportView report={report} role={run.role} />
+        <ReportView report={report} />
       ) : run.status === "succeeded" ? (
         <Markdown text={run.output || "No output recorded."} />
       ) : (
@@ -2210,12 +2284,14 @@ function PlanChat({
   const messages = item.conversationId
     ? state.messages.filter((m) => m.conversationId === item.conversationId)
     : [];
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
-  const active = runs.find(
-    (run) =>
-      activeStatuses.includes(run.status) &&
-      ["planning", "plan_review"].includes(run.role),
-  );
+  const runs = associatedWorkRuns(item, state.runs);
+  const active = readOnly
+    ? undefined
+    : runs.find(
+        (run) =>
+          activeStatuses.includes(run.status) &&
+          ["planning", "plan_review"].includes(run.role),
+      );
   const end = useRef<HTMLDivElement>(null);
   const latest = `${messages.length}:${active?.id}:${active?.progress?.updatedAt}`;
   useEffect(() => {
@@ -2303,7 +2379,7 @@ function PlanNextStep({
   onAction: WorkActionHandler;
 }) {
   const [acknowledged, setAcknowledged] = useState(false);
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const active = runs.some((run) => activeStatuses.includes(run.status));
   const review =
     runs.find((run) => run.id === item.planReviewRunId) ||
@@ -2486,7 +2562,7 @@ function PlanPane({
   state: WorkspaceState;
   onEdit: () => void;
 }) {
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const active = runs.find((run) => activeStatuses.includes(run.status));
   const live = active?.role === "planning" ? active.progress?.plan : undefined;
   const plan = live ?? item.plan;
@@ -2592,10 +2668,10 @@ function BlockerBox({
         <div className="button-row">
           <button disabled={busy} onClick={() => void act("resume")}>
             {blocker.kind === "review_findings"
-              ? run?.role === "plan_review"
-                ? "Decide on the findings"
-                : "Repair the findings"
-              : "Resume"}
+              ? "Repair the findings"
+              : blocker.kind === "ci_failed"
+                ? "Repair the failures"
+                : "Resume"}
           </button>
           {run && ["failed", "paused"].includes(run.status) && (
             <SourceActions
@@ -2617,9 +2693,81 @@ function BlockerBox({
     </div>
   );
 }
+/** The work item's pull request: where to review it, its CI and its preview. */
+function PullRequestPanel({ item }: { item: WorkItem }) {
+  const pr = item.pullRequestState;
+  const failed = pr?.checks.filter((check) => check.status === "failed") || [];
+  const pending =
+    pr?.checks.filter((check) => check.status === "pending") || [];
+  const summary = !pr
+    ? ""
+    : pr.checks.length === 0
+      ? "No CI checks reported"
+      : failed.length
+        ? `${failed.length} of ${pr.checks.length} checks failed`
+        : pending.length
+          ? `${pending.length} of ${pr.checks.length} checks running`
+          : `All ${pr.checks.length} checks passed`;
+  return (
+    <div className="pull-request">
+      <div className="button-row">
+        <a
+          className="button"
+          href={item.pullRequest}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {item.status === "in_review" ? "Review" : "Open"} pull request
+          {item.pullRequestNumber ? ` #${item.pullRequestNumber}` : ""} ↗
+        </a>
+        {pr?.previewUrl && (
+          <a
+            className="button secondary"
+            href={pr.previewUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Open preview ↗
+          </a>
+        )}
+      </div>
+      {pr && (
+        <details className="pull-request-checks">
+          <summary>
+            {pr.draft ? "Draft · " : ""}
+            {summary}
+          </summary>
+          {pr.checks.length > 0 && (
+            <ul>
+              {pr.checks.map((check) => (
+                <li key={check.id} className={`check check-${check.status}`}>
+                  {check.status === "passed"
+                    ? "✓"
+                    : check.status === "failed"
+                      ? "✕"
+                      : "…"}{" "}
+                  {check.url ? (
+                    <a href={check.url} target="_blank" rel="noreferrer">
+                      {check.name}
+                    </a>
+                  ) : (
+                    check.name
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
+      )}
+      {pr?.error && (
+        <p className="error">Could not read the pull request: {pr.error}</p>
+      )}
+    </div>
+  );
+}
 /** A one-line status for the work list: what the item is waiting for. */
 function workHint(item: WorkItem, state: WorkspaceState) {
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const blocker = workBlocker(item, runs);
   if (blocker) return blocker.title;
   if (runs.some((run) => activeStatuses.includes(run.status)))
@@ -2634,6 +2782,8 @@ function workHint(item: WorkItem, state: WorkspaceState) {
         : "Waiting for your reply";
   }
   if (item.status === "awaiting_approval") return "Review done; your decision";
+  if (item.status === "in_review") return "Pull request ready for your review";
+  if (item.status === "checking") return "CI is running on the draft";
   return "";
 }
 /** Whether a work item is still being shaped in its plan chat. */
@@ -2659,6 +2809,8 @@ function WorkDetail({
   busy,
   onAction,
   onContinue,
+  onClearModel,
+  onArchive,
   onEdit,
   onPreview,
 }: {
@@ -2670,198 +2822,51 @@ function WorkDetail({
   busy: boolean;
   onAction: WorkActionHandler;
   onContinue: ContinueHandler;
+  onClearModel: ClearModelHandler;
+  onArchive: () => Promise<void>;
 }) {
   const [feedback, setFeedback] = useState("");
   const [tab, setTab] = useState<"chat" | "plan">("chat");
-  const runs = state.runs.filter((run) => run.workItemId === item.id);
+  const runs = associatedWorkRuns(item, state.runs);
   const blocker = workBlocker(item, runs);
   const planning = inPlanning(item, runs);
   const active = runs.some((run) => activeStatuses.includes(run.status));
   const evidence = runs
     .filter((run) => !["planning", "plan_review"].includes(run.role))
     .reverse();
-  const verified = parseReport(
-    evidence.find((run) => run.role === "verification")?.output || "",
-  );
-  const verificationGaps =
-    verified?.passed && verified.findings.length ? gaps(verified) : "";
+  const archiveUnavailable = item.archivedAt
+    ? undefined
+    : archiveProblem(item, state.runs, state.workItems);
   return (
     <>
       <div className="detail-heading">
         <div>
-          <Badge value={item.status} />
+          <Badge value={item.archivedAt ? "Archived" : item.status} />
           <h2>{item.title}</h2>
         </div>
+        {!item.archivedAt && (
+          <div className="archive-action">
+            <button
+              className="secondary"
+              disabled={busy || !!archiveUnavailable}
+              title={archiveUnavailable}
+              onClick={() => void onArchive().catch(() => {})}
+            >
+              Archive
+            </button>
+            {archiveUnavailable && <small>{archiveUnavailable}</small>}
+          </div>
+        )}
       </div>
-      {blocker && (
-        <BlockerBox
-          blocker={blocker}
-          item={item}
-          state={state}
-          busy={busy}
-          sources={sources}
-          onAction={onAction}
-          onContinue={onContinue}
-        />
-      )}
-      {planning ? (
-        <>
-          {/* The next decision stays in view whichever tab is open. */}
-          <PlanNextStep
-            item={item}
-            state={state}
-            busy={busy}
-            onAction={onAction}
-          />
-          <div className="plan-tabs" role="tablist">
-            {(["chat", "plan"] as const).map((value) => (
-              <button
-                key={value}
-                role="tab"
-                aria-selected={tab === value}
-                className={tab === value ? "active" : ""}
-                onClick={() => setTab(value)}
-              >
-                {value === "chat" ? "Discussion" : "Plan"}
-              </button>
-            ))}
-          </div>
-          <div className={`plan-workspace show-${tab}`}>
-            <section className="plan-chat">
-              <SourceList sources={item.sources} />
-              <PlanChat
-                item={item}
-                state={state}
-                busy={busy}
-                onAction={onAction}
-              />
-              {item.status !== "plan_review" && (
-                <MessageComposer
-                  key={item.id}
-                  draftKey={`plan-draft:${item.id}`}
-                  busy={busy || active}
-                  placeholder={
-                    item.status === "draft"
-                      ? "Add anything the planner should know, then send to start planning."
-                      : "Answer, push back, or ask for an alternative."
-                  }
-                  hint={
-                    item.status === "awaiting_approval"
-                      ? "Replying reopens the plan; it will need a new review."
-                      : "The planner can read this project's repository, read-only."
-                  }
-                  onSend={(content) => onAction("message", content)}
-                />
-              )}
-            </section>
-            <PlanPane item={item} state={state} onEdit={onEdit} />
-          </div>
-        </>
-      ) : (
-        <div className="work-body">
-          {/* A stopped item's decision is in the box above. */}
-          {!blocker && (
-            <div className="approval-box">
-              <span className="eyebrow">YOUR NEXT DECISION</span>
-              {item.status === "awaiting_acceptance" ? (
-                <>
-                  <p>
-                    Verify the result and review the evidence below. Final
-                    acceptance authorizes delivery through a branch and pull
-                    request.
-                  </p>
-                  {verificationGaps && (
-                    <p className="quiet">
-                      Verification passed with {verificationGaps}: checks it
-                      could not run. Read them in its report below before
-                      accepting.
-                    </p>
-                  )}
-                  <button
-                    disabled={busy}
-                    onClick={() => void onAction("accept").catch(() => {})}
-                  >
-                    Accept and authorize delivery
-                  </button>
-                </>
-              ) : (
-                <p>
-                  {item.status === "delivered"
-                    ? "This work has been delivered."
-                    : item.status === "accepted"
-                      ? "Delivery is authorized and waiting for a slot."
-                      : "Work is moving through the agreed workflow. Follow the evidence below."}
-                </p>
-              )}
-            </div>
-          )}
-          {item.pullRequest && (
-            <a
-              className="button secondary"
-              href={item.pullRequest}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open pull request ↗
-            </a>
-          )}
-          {item.status === "awaiting_acceptance" && (
-            <form
-              className="feedback-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void onAction("feedback", feedback)
-                  .then(() => setFeedback(""))
-                  .catch(() => {});
-              }}
-            >
-              <Field label="Feedback for the next pass">
-                <textarea
-                  required
-                  rows={3}
-                  value={feedback}
-                  onChange={(event) => setFeedback(event.target.value)}
-                  placeholder="What should change?"
-                />
-              </Field>
-              <button className="secondary" disabled={busy || !feedback.trim()}>
-                Request changes
-              </button>
-            </form>
-          )}
-          <h3>Evidence</h3>
-          {evidence.map((run, index) => (
-            <RunCard
-              key={run.id}
-              run={run}
-              state={state}
-              open={index === 0}
-              busy={busy}
-              sources={sources}
-              onPreview={onPreview}
-            />
-          ))}
-          {!evidence.length && (
-            <p className="quiet">
-              Implementation, verification and code review will be recorded
-              here.
-            </p>
-          )}
-          <details className="disclosure">
-            <summary>
-              {item.plan ? "Approved plan" : "Owner's instructions"}
-            </summary>
-            <Markdown text={item.plan || item.description} />
-            {item.findingsAcknowledgedAt && (
-              <p className="quiet">
-                Approved {date(item.findingsAcknowledgedAt)} with review
-                findings acknowledged.
-              </p>
-            )}
-          </details>
+      {item.archivedAt ? (
+        <div className="archived-history">
+          <p className="quiet">
+            Archived {date(item.archivedAt)}. This history is read-only.
+          </p>
+          <SourceList sources={item.sources} />
           {item.conversationId && (
-            <details className="disclosure">
-              <summary>Planning discussion</summary>
+            <>
+              <h3>Planning discussion</h3>
               <PlanChat
                 item={item}
                 state={state}
@@ -2869,15 +2874,203 @@ function WorkDetail({
                 readOnly
                 onAction={onAction}
               />
-            </details>
+            </>
           )}
+          <h3>Plan</h3>
+          <Markdown text={item.plan || item.description} />
           <PlanDetails
             item={item}
             state={state}
             canEdit={false}
             onEdit={onEdit}
           />
+          <h3>Run history</h3>
+          {runs.map((run) => (
+            <details className="disclosure" key={run.id}>
+              <summary>
+                {label(run.role)} ·{" "}
+                {run.status === "queued" || run.status === "paused"
+                  ? `${run.status} when archived`
+                  : run.status}{" "}
+                · {date(run.createdAt)}
+              </summary>
+              {run.output && <pre className="output-tail">{run.output}</pre>}
+            </details>
+          ))}
+          {!runs.length && <p className="quiet">No runs were started.</p>}
         </div>
+      ) : (
+        <>
+          <ModelChoiceList
+            choices={item.modelChoices}
+            busy={busy}
+            onClear={onClearModel}
+          />
+          {blocker && (
+            <BlockerBox
+              blocker={blocker}
+              item={item}
+              state={state}
+              busy={busy}
+              sources={sources}
+              onAction={onAction}
+              onContinue={onContinue}
+            />
+          )}
+          {planning ? (
+            <>
+              {/* The next decision stays in view whichever tab is open. */}
+              <PlanNextStep
+                item={item}
+                state={state}
+                busy={busy}
+                onAction={onAction}
+              />
+              <div className="plan-tabs" role="tablist">
+                {(["chat", "plan"] as const).map((value) => (
+                  <button
+                    key={value}
+                    role="tab"
+                    aria-selected={tab === value}
+                    className={tab === value ? "active" : ""}
+                    onClick={() => setTab(value)}
+                  >
+                    {value === "chat" ? "Discussion" : "Plan"}
+                  </button>
+                ))}
+              </div>
+              <div className={`plan-workspace show-${tab}`}>
+                <section className="plan-chat">
+                  <SourceList sources={item.sources} />
+                  <PlanChat
+                    item={item}
+                    state={state}
+                    busy={busy}
+                    onAction={onAction}
+                  />
+                  {item.status !== "plan_review" && (
+                    <MessageComposer
+                      key={item.id}
+                      draftKey={`plan-draft:${item.id}`}
+                      busy={busy || active}
+                      placeholder={
+                        item.status === "draft"
+                          ? "Add anything the planner should know, then send to start planning."
+                          : "Answer, push back, or ask for an alternative."
+                      }
+                      hint={
+                        item.status === "awaiting_approval"
+                          ? "Replying reopens the plan; it will need a new review."
+                          : "The planner can read this project's repository, read-only."
+                      }
+                      onSend={(content) => onAction("message", content)}
+                    />
+                  )}
+                </section>
+                <PlanPane item={item} state={state} onEdit={onEdit} />
+              </div>
+            </>
+          ) : (
+            <div className="work-body">
+              {/* A stopped item's decision is in the box above. */}
+              {!blocker && (
+                <div className="approval-box">
+                  <span className="eyebrow">YOUR NEXT DECISION</span>
+                  <p>
+                    {item.status === "in_review"
+                      ? "Review the pull request on GitHub. Merging accepts the work; comments and requested changes go back to the agent."
+                      : item.status === "checking"
+                        ? "The pull request stays a draft while CI runs. The agent repairs failures, then it becomes ready for your review."
+                        : item.status === "delivered"
+                          ? "The pull request was merged."
+                          : item.status === "closed"
+                            ? "The pull request was closed without merging."
+                            : "Work is moving through the agreed workflow. Follow the evidence below."}
+                  </p>
+                </div>
+              )}
+              {item.pullRequest && <PullRequestPanel item={item} />}
+              {["checking", "in_review"].includes(item.status) && (
+                <form
+                  className="feedback-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void onAction("feedback", feedback)
+                      .then(() => setFeedback(""))
+                      .catch(() => {});
+                  }}
+                >
+                  <Field
+                    label="Feedback for the next pass"
+                    hint="Or comment on the pull request; the agent picks up comments there too."
+                  >
+                    <textarea
+                      required
+                      rows={3}
+                      value={feedback}
+                      onChange={(event) => setFeedback(event.target.value)}
+                      placeholder="What should change?"
+                    />
+                  </Field>
+                  <button
+                    className="secondary"
+                    disabled={busy || !feedback.trim()}
+                  >
+                    Request changes
+                  </button>
+                </form>
+              )}
+              <h3>Evidence</h3>
+              {evidence.map((run, index) => (
+                <RunCard
+                  key={run.id}
+                  run={run}
+                  state={state}
+                  open={index === 0}
+                  busy={busy}
+                  sources={sources}
+                  onPreview={onPreview}
+                />
+              ))}
+              {!evidence.length && (
+                <p className="quiet">
+                  Implementation, code review and delivery will be recorded
+                  here.
+                </p>
+              )}
+              <details className="disclosure">
+                <summary>
+                  {item.plan ? "Approved plan" : "Owner's instructions"}
+                </summary>
+                <Markdown text={item.plan || item.description} />
+                {item.findingsAcknowledgedAt && (
+                  <p className="quiet">
+                    Approved {date(item.findingsAcknowledgedAt)} with review
+                    findings acknowledged.
+                  </p>
+                )}
+              </details>
+              {item.conversationId && (
+                <details className="disclosure">
+                  <summary>Planning discussion</summary>
+                  <PlanChat
+                    item={item}
+                    state={state}
+                    busy={busy}
+                    readOnly
+                    onAction={onAction}
+                  />
+                </details>
+              )}
+              <PlanDetails
+                item={item}
+                state={state}
+                canEdit={false}
+                onEdit={onEdit}
+              />
+            </div>
+          )}
+        </>
       )}
     </>
   );
@@ -2926,12 +3119,12 @@ function EditorDialog({
   const readyRepositories = state.repositories.filter(
     (repository) =>
       repository.projectId === project?.id &&
-      (!repository.setupStatus || repository.setupStatus === "ready"),
+      repository.setupStatus === "ready",
   );
   const conversationRepositories = state.repositories.filter(
     (repository) =>
       repository.projectId === conversationProjectId &&
-      (!repository.setupStatus || repository.setupStatus === "ready"),
+      repository.setupStatus === "ready",
   );
   const titles: Record<Exclude<Modal, null>, string> = {
     project: "Make space for a project",
@@ -3318,14 +3511,10 @@ function EditorDialog({
                     <option
                       key={item.id}
                       value={item.id}
-                      disabled={
-                        !!item.setupStatus && item.setupStatus !== "ready"
-                      }
+                      disabled={item.setupStatus !== "ready"}
                     >
                       {item.name}
-                      {item.setupStatus && item.setupStatus !== "ready"
-                        ? " (setting up)"
-                        : ""}
+                      {item.setupStatus !== "ready" ? " (setting up)" : ""}
                     </option>
                   ))}
               </select>
@@ -3355,7 +3544,8 @@ function EditorDialog({
                 .filter(
                   (item) =>
                     item.projectId === project?.id &&
-                    item.status !== "delivered" &&
+                    !item.archivedAt &&
+                    !["delivered", "closed"].includes(item.status) &&
                     item.id !== workItem?.id,
                 )
                 .map((item) => (
@@ -3371,7 +3561,9 @@ function EditorDialog({
                 ))}
               {!state.workItems.some(
                 (item) =>
-                  item.projectId === project?.id && item.status !== "delivered",
+                  item.projectId === project?.id &&
+                  !item.archivedAt &&
+                  !["delivered", "closed"].includes(item.status),
               ) && <small>No unfinished work to depend on.</small>}
             </fieldset>
             <Field label="Previously agreed next milestone (optional)">
@@ -3477,16 +3669,28 @@ function HarnessVersions({ catalogs }: { catalogs: HarnessCatalog[] }) {
     </>
   );
 }
+const settingsRoles: SettingsRole[] = [
+  "conversation",
+  "planning",
+  "implementation",
+  "review",
+];
 const preferredEffort = (supported: Effort[], fallback?: Effort) =>
   fallback || (supported.includes("high") ? "high" : supported[0]);
 function HarnessFields({
   role,
   config,
   catalogs,
+  optional,
+  prefix,
 }: {
   role: string;
   config: Settings["roles"]["planning"];
   catalogs: HarnessCatalog[];
+  /** Leaving the model unchosen is allowed, e.g. for no fallback. */
+  optional?: string;
+  /** Names these fields apart from others in the same form. */
+  prefix?: string;
 }) {
   const [harness, setHarness] = useState(config.harness);
   const [model, setModel] = useState(config.model);
@@ -3513,7 +3717,7 @@ function HarnessFields({
   }
   return (
     <>
-      <Field label="Harness">
+      <Field label={prefix ? `${prefix} harness` : "Harness"}>
         <select
           name={`${role}.harness`}
           value={harness}
@@ -3527,14 +3731,14 @@ function HarnessFields({
           <option value="claude">Claude Code</option>
         </select>
       </Field>
-      <Field label="Model">
+      <Field label={prefix ? `${prefix} model` : "Model"}>
         <select
           name={`${role}.model`}
           value={model}
-          required
+          required={!optional}
           onChange={(event) => chooseModel(event.target.value)}
         >
-          <option value="">Choose a model</option>
+          <option value="">{optional || "Choose a model"}</option>
           {models.map((option) => (
             <option key={option.id} value={option.id}>
               {option.name} ({option.id})
@@ -3543,7 +3747,7 @@ function HarnessFields({
           {saved && <option value={saved}>{saved}</option>}
         </select>
       </Field>
-      <Field label="Reasoning effort">
+      <Field label={prefix ? `${prefix} reasoning effort` : "Reasoning effort"}>
         <select
           name={`${role}.effort`}
           value={effort}
@@ -3582,21 +3786,21 @@ function SettingsView({
     event.preventDefault();
     setError("");
     const form = new FormData(event.currentTarget);
-    const roles = Object.fromEntries(
-      ["conversation", "planning", "implementation", "review"].map((role) => [
-        role,
-        {
-          harness: form.get(`${role}.harness`),
-          model: form.get(`${role}.model`),
-          effort: form.get(`${role}.effort`),
-        },
-      ]),
-    );
+    const config = (prefix: string) => ({
+      harness: form.get(`${prefix}.harness`),
+      model: form.get(`${prefix}.model`),
+      effort: form.get(`${prefix}.effort`),
+    });
+    const configs = (suffix: string) =>
+      Object.fromEntries(
+        settingsRoles.map((role) => [role, config(`${role}${suffix}`)]),
+      );
     try {
       await onSave({
         concurrency: Number(form.get("concurrency")),
         maxReviewAttempts: Number(form.get("maxReviewAttempts")),
-        roles,
+        roles: configs(""),
+        fallbacks: configs(".fallback"),
       });
     } catch (failure) {
       setError((failure as Error).message);
@@ -3617,9 +3821,7 @@ function SettingsView({
         </p>
         <HarnessVersions catalogs={catalogs} />
         {error && <div className="error">{error}</div>}
-        {(
-          ["conversation", "planning", "implementation", "review"] as const
-        ).map((role) => (
+        {settingsRoles.map((role) => (
           <fieldset className="role-settings" key={role}>
             <legend>{label(role)}</legend>
             <div className="form-columns">
@@ -3627,6 +3829,29 @@ function SettingsView({
                 role={role}
                 config={settings.roles[role]}
                 catalogs={catalogs}
+              />
+            </div>
+            <p className="quiet fallback-hint">
+              Fallback: on a usage limit or expired sign-in, continue here at
+              once instead of waiting. The item keeps it for later {label(role)}{" "}
+              runs.
+            </p>
+            <div className="form-columns">
+              <HarnessFields
+                role={`${role}.fallback`}
+                config={
+                  settings.fallbacks?.[role] || {
+                    harness:
+                      settings.roles[role].harness === "claude"
+                        ? "codex"
+                        : "claude",
+                    model: "",
+                    effort: "high",
+                  }
+                }
+                catalogs={catalogs}
+                optional="No fallback"
+                prefix="Fallback"
               />
             </div>
           </fieldset>
@@ -3646,8 +3871,8 @@ function SettingsView({
             />
           </Field>
           <Field
-            label="Code review repair rounds"
-            hint="Plan reviews run once and come back to you; code review findings are repaired automatically up to this limit."
+            label="Automatic repair rounds"
+            hint="Plan reviews run once and come back to you. Code review findings and failed CI checks are repaired automatically, sharing this many rounds each time you start implementation."
           >
             <input
               type="number"

@@ -36,7 +36,6 @@ test("project conversations select the sole ready repository and reject a reposi
     path: "/managed/selected",
     remote: "https://github.com/example/selected",
     defaultBranch: "main",
-    verification: ["npm test"],
     setupStatus: "ready",
   });
   store.put("repositories", {
@@ -193,7 +192,6 @@ test("conversation agent mounts the selected repository read-only without clonin
           },
           documents: [],
           messages: [],
-          dependencyCommits: [],
           handover: "",
           diagnostics: undefined,
           repository: {
@@ -203,7 +201,6 @@ test("conversation agent mounts the selected repository read-only without clonin
             path: repo,
             remote: "https://github.com/example/selected",
             defaultBranch: "main",
-            verification: ["npm test"],
             setupStatus: "ready",
           },
         },

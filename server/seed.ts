@@ -76,7 +76,7 @@ export function seed(store: Store) {
       number: 1,
       sourceMessageIds: [],
       content:
-        "# A workspace that remembers\n\nProjects, conversations, documents, and work items share one durable home. Everyday catches ad hoc work. Explicit conversation wrap-up creates revisable documents with traceable sources.\n\n## Development\nExplore → plan → independent review → approve → implement → verify → review → accept → branch and pull request. Agents may propose additional work; only the owner approves scope. Production changes require separate approval.\n\n## Milestones\n1. Workspace foundation and deployment.\n2. Native harness integration and a workspace improvement delivered through the workflow.\n\n## Boundaries\nNo paid API fallback, automatic production repair, visual pipeline editor, or multi-repository restoration.",
+        "# A workspace that remembers\n\nProjects, conversations, documents, and work items share one durable home. Everyday catches ad hoc work. Explicit conversation wrap-up creates revisable documents with traceable sources.\n\n## Development\nExplore → plan → independent review → approve → implement → independent review → draft pull request → CI → owner review and merge. Agents may propose additional work; only the owner approves scope. Production changes require separate approval.\n\n## Milestones\n1. Workspace foundation and deployment.\n2. Native harness integration and a workspace improvement delivered through the workflow.\n\n## Boundaries\nNo paid API fallback, automatic production repair, visual pipeline editor, or multi-repository restoration.",
     });
     store.put("workItems", {
       ...entity("first-improvement"),

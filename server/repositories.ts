@@ -43,11 +43,7 @@ export function enqueueRepositorySetup(store: Store, repositoryId: string) {
     checkpoint: "",
     output: "",
   });
-  store.put("repositories", {
-    ...repository,
-    setupStatus: "pending",
-    setupQuestion: undefined,
-  });
+  store.put("repositories", { ...repository, setupStatus: "pending" });
   resolveRepositoryAttention(store, repositoryId);
   return run;
 }
@@ -76,7 +72,6 @@ export function connectRepository(
       ...source,
       path: "",
       defaultBranch: "",
-      verification: [],
       setupStatus: "pending",
     });
     enqueueRepositorySetup(store, repo.id);
