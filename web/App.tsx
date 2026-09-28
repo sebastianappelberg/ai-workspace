@@ -539,9 +539,9 @@ export function App() {
     }
   }
   function go(next: View, id = "") {
-    if (next === "work" && id)
+    if (next === "work")
       setWorkFilter(
-        state?.workItems.find((item) => item.id === id)?.archivedAt
+        id && state?.workItems.find((item) => item.id === id)?.archivedAt
           ? "archived"
           : "active",
       );
@@ -639,7 +639,7 @@ export function App() {
     overview: project?.name ?? "Your workspace",
     conversations: "Conversations",
     documents: "Documents",
-    work: "Work items",
+    work: workFilter === "archived" ? "Archived work" : "Work items",
     operations: "Operations",
     attention: "Needs your attention",
     settings: "Workspace settings",
@@ -833,9 +833,39 @@ export function App() {
                   ＋ Document
                 </button>
               )}
-              {view === "work" && (
-                <button onClick={() => setModal("work")}>＋ Work item</button>
-              )}
+              {view === "work" &&
+                (workFilter === "archived" ? (
+                  <button className="secondary" onClick={() => go("work")}>
+                    Back to work items
+                  </button>
+                ) : (
+                  <>
+                    <details className="work-more">
+                      <summary
+                        aria-label="More work item options"
+                        title="More work item options"
+                      >
+                        ⋯
+                      </summary>
+                      <div className="work-more-menu">
+                        <button
+                          onClick={(event) => {
+                            event.currentTarget
+                              .closest("details")
+                              ?.removeAttribute("open");
+                            setWorkFilter("archived");
+                            setSelected("");
+                          }}
+                        >
+                          View archived work
+                        </button>
+                      </div>
+                    </details>
+                    <button onClick={() => setModal("work")}>
+                      ＋ Work item
+                    </button>
+                  </>
+                ))}
               {view === "operations" && (
                 <button onClick={() => setModal("monitor")}>＋ Monitor</button>
               )}
@@ -1344,32 +1374,6 @@ export function App() {
           {view === "work" && (
             <div className="split-view">
               <section className="item-list">
-                <div
-                  className="work-filter"
-                  role="group"
-                  aria-label="Work items filter"
-                >
-                  <button
-                    className={workFilter === "active" ? "active" : "secondary"}
-                    onClick={() => {
-                      setWorkFilter("active");
-                      setSelected("");
-                    }}
-                  >
-                    Active
-                  </button>
-                  <button
-                    className={
-                      workFilter === "archived" ? "active" : "secondary"
-                    }
-                    onClick={() => {
-                      setWorkFilter("archived");
-                      setSelected("");
-                    }}
-                  >
-                    Archived
-                  </button>
-                </div>
                 {visibleWork
                   .slice()
                   .reverse()
@@ -1425,7 +1429,7 @@ export function App() {
                     onArchive={async () => {
                       if (
                         !window.confirm(
-                          `Archive “${workItem.title}”? Its plan, discussion, evidence and run history will remain available in Archived work.`,
+                          `Archive “${workItem.title}”? Its plan, discussion, evidence and run history will remain available from Work items → More → View archived work.`,
                         )
                       )
                         return;
@@ -3029,14 +3033,35 @@ function WorkDetail({
         {!item.archivedAt && (
           <div className="archive-action">
             <button
-              className="secondary"
+              className="icon-button archive-icon-button"
+              aria-label="Archive work item"
+              title={archiveUnavailable || "Archive work item"}
               disabled={busy || !!archiveUnavailable}
-              title={archiveUnavailable}
+              aria-describedby={
+                archiveUnavailable ? `archive-reason-${item.id}` : undefined
+              }
               onClick={() => void onArchive().catch(() => {})}
             >
-              Archive
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="4" width="18" height="4" rx="1" />
+                <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" />
+              </svg>
             </button>
-            {archiveUnavailable && <small>{archiveUnavailable}</small>}
+            {archiveUnavailable && (
+              <small id={`archive-reason-${item.id}`}>
+                {archiveUnavailable}
+              </small>
+            )}
           </div>
         )}
       </div>

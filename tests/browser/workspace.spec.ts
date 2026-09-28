@@ -921,20 +921,27 @@ test("archive confirmation and read-only history persist across reloads", async 
     .click();
   await page.locator(".nav-item", { hasText: "Work items" }).click();
   await page.getByRole("button", { name: /Obsolete draft/ }).click();
+  await expect(
+    page.getByRole("button", { name: "View archived work" }),
+  ).toBeHidden();
   page.once("dialog", (dialog) => dialog.dismiss());
-  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await page.getByRole("button", { name: "Archive work item" }).click();
   await expect(page.locator(".item-card")).toContainText("Obsolete draft");
   page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await page.getByRole("button", { name: "Archive work item" }).click();
   await expect(page.locator(".item-card")).toHaveCount(0);
-  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await page.getByLabel("More work item options").click();
+  await page.getByRole("button", { name: "View archived work" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Archived work" }),
+  ).toBeVisible();
   await page.getByRole("button", { name: /Obsolete draft/ }).click();
   await expect(page.locator(".archived-history")).toContainText(
     "Preserve this decision",
   );
   await expect(page.locator(".archived-history")).toContainText("read-only");
   await expect(
-    page.getByRole("button", { name: "Archive", exact: true }),
+    page.getByRole("button", { name: "Archive work item" }),
   ).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator(".archived-history")).toBeVisible();
@@ -943,6 +950,59 @@ test("archive confirmation and read-only history persist across reloads", async 
     .getByRole("button", { name: "Archive browser", exact: true })
     .click();
   await page.locator(".nav-item", { hasText: "Work items" }).click();
-  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(page.locator(".item-card")).toHaveCount(0);
+  await page.getByLabel("More work item options").click();
+  await page.getByRole("button", { name: "View archived work" }).click();
   await expect(page.locator(".item-card")).toContainText("Obsolete draft");
+  await page.getByRole("button", { name: "Back to work items" }).click();
+  await expect(page.locator(".item-card")).toHaveCount(0);
+});
+
+test("unavailable archive reason is visible on mobile", async ({
+  page,
+  request,
+}) => {
+  const headers = { Origin: "http://127.0.0.1:4173" };
+  const projectResponse = await request.post("/api/projects", {
+    headers,
+    data: { name: "Archive reason" },
+  });
+  expect(projectResponse.ok()).toBeTruthy();
+  const project = await projectResponse.json();
+  const originalResponse = await request.post("/api/work-items", {
+    headers,
+    data: {
+      projectId: project.id,
+      title: "Original work",
+      description: "Keep this while dependent work is active",
+    },
+  });
+  expect(originalResponse.ok()).toBeTruthy();
+  const original = await originalResponse.json();
+  const dependentResponse = await request.post("/api/work-items", {
+    headers,
+    data: {
+      projectId: project.id,
+      title: "Dependent work",
+      description: "Needs the original work",
+      dependsOn: [original.id],
+    },
+  });
+  expect(dependentResponse.ok()).toBeTruthy();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Archive reason", exact: true })
+    .click();
+  await page.locator(".nav-item", { hasText: "Work items" }).click();
+  await page.getByRole("button", { name: /Original work/ }).click();
+  const archive = page.getByRole("button", { name: "Archive work item" });
+  const reason = page.getByText("Required by Dependent work", { exact: true });
+  await expect(archive).toBeDisabled();
+  await expect(reason).toBeVisible();
+  await expect(reason).toHaveAttribute("id", `archive-reason-${original.id}`);
+  await expect(archive).toHaveAttribute(
+    "aria-describedby",
+    `archive-reason-${original.id}`,
+  );
 });
