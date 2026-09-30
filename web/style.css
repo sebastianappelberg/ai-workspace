@@ -791,6 +791,9 @@ footer {
   font-weight: 400;
   font-size: 9px;
 }
+.item-card-turn-count {
+  color: #9ba59a;
+}
 .item-card > .badge {
   margin-bottom: 11px;
 }

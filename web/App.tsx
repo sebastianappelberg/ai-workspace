@@ -1093,8 +1093,11 @@ export function App() {
                           : "Open conversation"}
                       </p>
                       <small>
-                        {date(item.updatedAt)} ·{" "}
-                        {conversationTurnLabel(state.messages, item.id)}
+                        {date(item.updatedAt)}
+                        <span className="item-card-turn-count">
+                          {" "}
+                          · {conversationTurnLabel(state.messages, item.id)}
+                        </span>
                       </small>
                     </button>
                   ))}
