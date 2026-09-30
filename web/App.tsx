@@ -78,8 +78,11 @@ const date = (value?: string) =>
         minute: "2-digit",
       })
     : "No observation yet";
-const turnLabel = (count: number) =>
-  `${count} ${count === 1 ? "turn" : "turns"}`;
+const conversationTurnLabel = (
+  messages: WorkspaceState["messages"],
+  conversationId: string,
+) =>
+  `Turn ${messages.filter((message) => message.conversationId === conversationId && message.role === "assistant").length}`;
 function GitHubConnectionCard({
   connection,
   busy,
@@ -1091,11 +1094,7 @@ export function App() {
                       </p>
                       <small>
                         {date(item.updatedAt)} ·{" "}
-                        {turnLabel(
-                          state.messages.filter(
-                            (message) => message.conversationId === item.id,
-                          ).length,
-                        )}
+                        {conversationTurnLabel(state.messages, item.id)}
                       </small>
                     </button>
                   ))}
@@ -1114,7 +1113,12 @@ export function App() {
                         <small>
                           {conversation.wrappedAt
                             ? "Wrapped " + date(conversation.wrappedAt)
-                            : "Project conversation"}
+                            : "Project conversation"}{" "}
+                          ·{" "}
+                          {conversationTurnLabel(
+                            state.messages,
+                            conversation.id,
+                          )}
                         </small>
                       </div>
                       <div className="heading-actions">

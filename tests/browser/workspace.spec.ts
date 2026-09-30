@@ -50,7 +50,8 @@ test("capture, wrap, document revision and source links work in the browser", as
     .locator(".item-list .item-card")
     .filter({ hasText: "A small garden" })
     .locator("small");
-  await expect(threadDate).toContainText("0 turns");
+  await expect(threadDate).toContainText("Turn 0");
+  await expect(page.locator(".detail-heading small")).toContainText("Turn 0");
   await page
     .getByLabel("Your message")
     .fill(
@@ -58,7 +59,8 @@ test("capture, wrap, document revision and source links work in the browser", as
     );
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.locator(".message-user")).toContainText("plant thyme");
-  await expect(threadDate).toContainText("1 turn");
+  await expect(threadDate).toContainText("Turn 0");
+  await expect(page.locator(".detail-heading small")).toContainText("Turn 0");
   await page.getByRole("button", { name: "Wrap up" }).click();
   await page
     .getByLabel("Distilled document")
@@ -83,6 +85,56 @@ test("capture, wrap, document revision and source links work in the browser", as
   await expect(page.locator(".message-user")).toContainText("Reference:");
   await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();
   expect(errors).toEqual([]);
+});
+
+test("thread card and detail heading count every agent reply", async ({
+  page,
+}) => {
+  const conversationId = "turn-count-fixture";
+  const timestamp = new Date().toISOString();
+  let replyCount = 0;
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.conversations.push({
+      id: conversationId,
+      projectId: "everyday",
+      title: "Turn count fixture",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    state.messages.push({
+      id: "turn-count-question",
+      conversationId,
+      role: "user",
+      content: "Question",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    for (let index = 1; index <= replyCount; index++)
+      state.messages.push({
+        id: `turn-count-reply-${index}`,
+        conversationId,
+        role: "assistant",
+        content: `Reply ${index}`,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+    await route.fulfill({ response, json: state });
+  });
+  for (let count = 0; count <= 2; count++) {
+    replyCount = count;
+    await page.goto("/");
+    await page.getByRole("button", { name: /Conversations/ }).click();
+    const card = page.locator(".item-list .item-card").filter({
+      hasText: "Turn count fixture",
+    });
+    await expect(card.locator("small")).toContainText(`Turn ${count}`);
+    await card.click();
+    await expect(page.locator(".detail-heading small")).toContainText(
+      `Turn ${count}`,
+    );
+  }
 });
 
 test("project setup, editable work scope and reporting incidents remain actionable", async ({
