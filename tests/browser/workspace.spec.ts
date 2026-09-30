@@ -46,6 +46,11 @@ test("capture, wrap, document revision and source links work in the browser", as
   await page.getByRole("button", { name: "Capture a thought" }).click();
   await page.getByLabel("Title", { exact: true }).fill("A small garden");
   await page.getByRole("button", { name: "Save", exact: true }).click();
+  const threadDate = page
+    .locator(".item-list .item-card")
+    .filter({ hasText: "A small garden" })
+    .locator("small");
+  await expect(threadDate).toContainText("0 turns");
   await page
     .getByLabel("Your message")
     .fill(
@@ -53,6 +58,7 @@ test("capture, wrap, document revision and source links work in the browser", as
     );
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.locator(".message-user")).toContainText("plant thyme");
+  await expect(threadDate).toContainText("1 turn");
   await page.getByRole("button", { name: "Wrap up" }).click();
   await page
     .getByLabel("Distilled document")

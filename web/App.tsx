@@ -78,6 +78,8 @@ const date = (value?: string) =>
         minute: "2-digit",
       })
     : "No observation yet";
+const turnLabel = (count: number) =>
+  `${count} ${count === 1 ? "turn" : "turns"}`;
 function GitHubConnectionCard({
   connection,
   busy,
@@ -1087,7 +1089,14 @@ export function App() {
                           ? "↗ Document created"
                           : "Open conversation"}
                       </p>
-                      <small>{date(item.updatedAt)}</small>
+                      <small>
+                        {date(item.updatedAt)} ·{" "}
+                        {turnLabel(
+                          state.messages.filter(
+                            (message) => message.conversationId === item.id,
+                          ).length,
+                        )}
+                      </small>
                     </button>
                   ))}
                 {!conversations.length && (
