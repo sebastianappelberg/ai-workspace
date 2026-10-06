@@ -204,10 +204,9 @@ test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume an
     ids = ["acceptance-" + Date.now(), "parallel-" + Date.now()];
   try {
     const definition = JSON.parse(
-      readFileSync("examples/database/.workbench.json", "utf8"),
+      readFileSync("examples/database.environment.json", "utf8"),
     );
     definition.image = image;
-    definition.services[0].image = "postgres:latest";
     const project = {
       ...entity("project"),
       ownerId: "owner",
@@ -509,6 +508,67 @@ test("terminal shell survives reconnect and manual release terminates it", async
   }
 });
 
+test("refresh-only changes are validated during preparation in a running container", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-refresh-config-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "refresh-config-" + Date.now();
+  try {
+    const definition = {
+      ...defaultDefinition(),
+      image,
+      ports: [],
+      setup: "printf retained >> setup-marker",
+      start: "sleep infinity",
+      refresh: "true",
+    };
+    const target = {
+      session: { id } as any,
+      environment: { definition, branch: "workbench/" + id } as any,
+      project: { repositories: [] } as any,
+    };
+    const initial = await r.prepareChecked(target);
+    assert.equal(initial.error, undefined);
+    assert.equal(initial.state.status, "ready");
+    const container = await r.docker([
+      "inspect",
+      "--format",
+      "{{.Id}}",
+      r.name(id),
+    ]);
+    await r.configure(id, {
+      ...definition,
+      refresh: "echo broken-refresh >&2; exit 1",
+    });
+    const failed = await r.prepareChecked(target);
+    assert.equal(failed.state.status, "failed");
+    assert.equal(r.state(id)?.status, "failed");
+    assert.match(failed.error!, /Preview rebuild failed:[\s\S]*broken-refresh/);
+    await r.configure(id, {
+      ...definition,
+      refresh: "printf validated > refresh-marker",
+    });
+    const recovered = await r.prepareChecked(target);
+    assert.equal(recovered.error, undefined);
+    assert.equal(recovered.state.status, "ready");
+    assert.equal(
+      readFileSync(resolve(r.repo(id), "refresh-marker"), "utf8"),
+      "validated",
+    );
+    assert.equal(
+      readFileSync(resolve(r.repo(id), "setup-marker"), "utf8"),
+      "retained",
+    );
+    assert.equal(recovered.state.generation, initial.state.generation);
+    assert.equal(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(id)]),
+      container,
+    );
+  } finally {
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("compiled preview refresh serves edited source without recreating runtime or development data", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-compiled-")),
     r = new Runtime({ root, repositoryRoot: root, image }),
@@ -518,7 +578,7 @@ test("compiled preview refresh serves edited source without recreating runtime o
       ...defaultDefinition(),
       start: "exec python3 -u server.py",
       refresh:
-        "mkdir -p tmp; cp label.txt tmp/compiled; printf x >> tmp/build-count",
+        "test ! -e tmp/refresh-failure && mkdir -p tmp && cp label.txt tmp/compiled && printf x >> tmp/build-count",
       setup: "",
       test: "",
     };
@@ -575,6 +635,24 @@ test("compiled preview refresh serves edited source without recreating runtime o
       count,
     );
     await r.configure(id, { ...definition, refresh: "false" });
+    const failed = await r.prepareChecked({ session, environment, project });
+    assert.equal(failed.state.status, "failed");
+    assert.equal(r.state(id)?.status, "failed");
+    assert.match(failed.error!, /Preview rebuild failed/);
+    await r.configure(id, definition);
+    const recovered = await r.prepareChecked({ session, environment, project });
+    assert.equal(recovered.error, undefined);
+    assert.equal(recovered.state.status, "ready");
+    assert.equal(await (await fetch(target)).text(), "Online");
+    assert.equal(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(id)]),
+      container,
+    );
+    assert.equal(
+      readFileSync(resolve(r.repo(id), "tmp", "development-data"), "utf8"),
+      "retain me",
+    );
+    writeFileSync(resolve(r.repo(id), "tmp", "refresh-failure"), "fail");
     await assert.rejects(r.refreshPreview(id, true), /Preview rebuild failed/);
     assert.equal(await (await fetch(target)).text(), "Online");
   } finally {

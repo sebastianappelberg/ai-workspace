@@ -7,10 +7,13 @@ import {
   readFileSync,
   symlinkSync,
   rmSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Runtime, hash } from "../server/runtime.ts";
+import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { definitionSchema } from "../server/validation.ts";
@@ -62,6 +65,199 @@ test("checkpoints restore code without resetting backing database state", async 
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("repository checkout runs host git without needing sh on PATH", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-clone-"));
+  const path = process.env.PATH;
+  try {
+    const source = resolve(root, "source");
+    const r = new Runtime({ root, repositoryRoot: root, image: "test" });
+    mkdirSync(source);
+    writeFileSync(resolve(source, "hello.txt"), "from source\n");
+    for (const args of [
+      ["init", "-q", "-b", "main"],
+      ["add", "hello.txt"],
+      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+    ])
+      assert.equal((await r.run("git", args, { cwd: source })).code, 0);
+    // Git for Windows launched from PowerShell or cmd exposes git.exe but no sh.
+    if (process.platform === "win32")
+      process.env.PATH = path
+        ?.split(";")
+        .filter((dir) => dir && !existsSync(resolve(dir, "sh.exe")))
+        .join(";");
+    const project = {
+      repositories: [
+        { id: "repo", name: "source", remote: pathToFileURL(source).href },
+      ],
+    } as any;
+    await r.initialize("session", project, "repo", "token");
+    assert.equal(
+      readFileSync(resolve(r.repo("session"), "hello.txt"), "utf8"),
+      "from source\n",
+    );
+  } finally {
+    process.env.PATH = path;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("environment failures after checkout are reported, while a failed checkout still stops the turn", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-prepare-"));
+  try {
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "test" },
+      async (cmd, args, options) =>
+        cmd === "docker"
+          ? { code: 1, stdout: "", stderr: "preview container failed" }
+          : command(cmd, args, options),
+    );
+    const target = (id: string, repositories: any[] = []) => ({
+      session: { id, repositoryId: "repo" } as any,
+      environment: {
+        definition: defaultDefinition(),
+        branch: `workbench/${id}`,
+      } as any,
+      project: { repositories } as any,
+    });
+    const reported = await r.prepareChecked(target("session"));
+    assert.equal(reported.state.status, "failed");
+    assert.equal(r.state("session")?.status, "failed");
+    assert.ok(reported.state.baseRevision);
+    assert.match(reported.error!, /preview container failed/);
+    await assert.rejects(
+      r.prepareChecked(
+        target("missing", [
+          {
+            id: "repo",
+            name: "missing",
+            remote: pathToFileURL(resolve(root, "missing")).href,
+          },
+        ]),
+      ),
+    );
+    assert.equal(r.state("missing"), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+for (const start of ["preview", ""]) {
+  test(`refresh-only configuration changes must prepare successfully ${start ? "with" : "without"} a preview`, async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-refresh-config-"));
+    try {
+      const scripts: string[] = [];
+      const r = new Runtime(
+        { root, repositoryRoot: root, image: "test" },
+        async (cmd, args) => {
+          if (cmd === "docker" && args[0] === "exec" && args[2] === "sh") {
+            scripts.push(args[4]);
+            if (args[4] === "exit 1")
+              return { code: 1, stdout: "", stderr: "invalid refresh command" };
+          }
+          return {
+            code: 0,
+            stdout: cmd === "git" ? "tree" : "true",
+            stderr: "",
+          };
+        },
+      );
+      const definition = {
+        ...defaultDefinition(),
+        start,
+        refresh: "build",
+        ports: [],
+      };
+      mkdirSync(r.repo("session"), { recursive: true });
+      writeFileSync(resolve(r.directory("session"), "setup.done"), "done");
+      r.save("session", {
+        definition,
+        baseRevision: "base",
+        revision: "base",
+        branch: "workbench/session",
+        services: [],
+        generation: 3,
+        status: "ready",
+      });
+      const target = {
+        session: { id: "session" } as any,
+        environment: { definition, branch: "workbench/session" } as any,
+        project: { repositories: [] } as any,
+      };
+      await r.configure("session", definition);
+      assert.equal((await r.prepareChecked(target)).state.status, "ready");
+      assert.deepEqual(scripts, []);
+      await r.configure("session", { ...definition, refresh: "exit 1" });
+      assert.equal(r.state("session")?.status, "sleeping");
+      const failed = await r.prepareChecked(target);
+      assert.deepEqual(scripts, ["exit 1"]);
+      assert.equal(failed.state.status, "failed");
+      assert.equal(r.state("session")?.status, "failed");
+      assert.match(
+        failed.error!,
+        /Preview rebuild failed:[\s\S]*invalid refresh command/,
+      );
+      await r.configure("session", { ...definition, refresh: "fixed build" });
+      const recovered = await r.prepareChecked(target);
+      assert.equal(recovered.error, undefined);
+      assert.equal(recovered.state.status, "ready");
+      assert.deepEqual(scripts, ["exit 1", "fixed build"]);
+      assert.equal(recovered.state.generation, 3);
+      assert.ok(existsSync(resolve(r.directory("session"), "setup.done")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const failure of ["network inspect", "network create", "ready inspect"]) {
+  test(`${failure} failure persists failed status and preserves the causal error`, async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-network-failure-"));
+    try {
+      const cause = `Docker ${failure} unavailable`;
+      const r = new Runtime(
+        { root, repositoryRoot: root, image: "test" },
+        async (_cmd, args) => {
+          if (failure === "ready inspect" || failure === "network inspect")
+            throw new Error(cause);
+          return {
+            code: 1,
+            stdout: "",
+            stderr: args[1] === "create" ? cause : "network missing",
+          };
+        },
+      );
+      const definition = defaultDefinition();
+      mkdirSync(r.repo("session"), { recursive: true });
+      r.save("session", {
+        definition,
+        baseRevision: "base",
+        revision: "base",
+        branch: "workbench/session",
+        services: [],
+        generation: 0,
+        status: failure === "ready inspect" ? "ready" : "sleeping",
+      });
+      const target = {
+        session: { id: "session" } as any,
+        environment: { definition, branch: "workbench/session" } as any,
+        project: { repositories: [] } as any,
+      };
+      if (failure !== "ready inspect") {
+        await assert.rejects(
+          r.prepare(target.session, target.environment, target.project),
+          { message: cause },
+        );
+        assert.equal(r.state("session")?.status, "failed");
+      }
+      const result = await r.prepareChecked(target);
+      assert.equal(result.state.status, "failed");
+      assert.equal(r.state("session")?.status, "failed");
+      assert.equal(result.error, `Error: ${cause}`);
+      assert.equal(result.state.baseRevision, "base");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("provider adapters preserve continuation and fail closed on absent review verdicts or limits", () => {
   const codex = parseProvider(
     "codex",

@@ -31,6 +31,7 @@ import {
 import { parseProvider, progressEvent, reviewVerdict } from "./providers.ts";
 import { loadProviderPhase, saveProviderPhase } from "./provider-phase.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
+import { definitionSchema } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
 import {
@@ -219,6 +220,7 @@ app.post("/tools", async (c) => {
         "command",
       ]),
       command: z.string().max(20_000).optional(),
+      definition: definitionSchema.optional(),
       artifact: z
         .object({
           kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
@@ -250,21 +252,39 @@ app.post("/tools", async (c) => {
       });
       return c.json(result);
     }
-    const definition = runtime.infer(
-      s.id,
-      runtime.state(s.id)?.definition ?? state.environment.definition,
-    );
+    const definition =
+      b.definition ??
+      runtime.infer(
+        s.id,
+        runtime.state(s.id)?.definition ?? state.environment.definition,
+      );
     await runtime.configure(s.id, definition);
-    const result = await runtime.prepare(
-      state.session,
-      state.environment,
-      state.project,
-    );
+    const { state: result, error } = await runtime.prepareChecked(state);
     await api(`/executions/${e.id}/evidence`, {
       leaseToken: e.leaseToken,
-      environment: pickEnvironment(result),
+      environment: { ...pickEnvironment(result), error },
     });
-    return c.json(pickEnvironment(result));
+    if (error) return c.json({ ...pickEnvironment(result), error }, 422);
+    // Only a definition that prepared successfully becomes the project default.
+    if (b.definition) {
+      await api(`/executions/${e.id}/project-definition`, {
+        leaseToken: e.leaseToken,
+        definition: result.definition,
+      });
+      await api(`/executions/${e.id}/evidence`, {
+        leaseToken: e.leaseToken,
+        artifact: {
+          kind: "log",
+          name: "Project environment",
+          content: JSON.stringify(result.definition, null, 2),
+          mime: "application/json",
+        },
+      });
+    }
+    return c.json({
+      ...pickEnvironment(result),
+      savedToProject: !!b.definition,
+    });
   }
   if (b.operation === "diagnostics")
     return c.json(
@@ -386,13 +406,13 @@ async function execute(job: Job) {
           services: [],
         },
       });
-    let state = await runtime.prepare(
-      job.session,
-      job.environment,
-      job.project,
+    let { state, error: environmentError } = await runtime.prepareChecked(
+      job,
       config.deliveryToken || (await api("/github/token")).token,
     );
-    await evidence({ environment: pickEnvironment(state) });
+    await evidence({
+      environment: { ...pickEnvironment(state), error: environmentError },
+    });
     ensure(!stopped, "Agent was interrupted during environment preparation");
     const checkpoint = await runtime.checkpoint(
       id,
@@ -415,7 +435,7 @@ async function execute(job: Job) {
         contextFor(
           job,
           diagnostics.diagnostics,
-          runtime.state(id),
+          { ...runtime.state(id), error: environmentError },
           continuation?.history,
         ),
         null,
@@ -582,16 +602,23 @@ async function execute(job: Job) {
       const inferred = runtime.infer(id, state.definition);
       if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
         await runtime.configure(id, inferred);
-        state = await runtime.prepare(
-          job.session,
-          job.environment,
-          job.project,
-        );
-        await evidence({ environment: pickEnvironment(state) });
+        ({ state, error: environmentError } =
+          await runtime.prepareChecked(job));
+        await evidence({
+          environment: { ...pickEnvironment(state), error: environmentError },
+        });
       }
     }
+    // The agent may have repaired or reconfigured the environment through its tool.
+    state = runtime.state(id) ?? state;
     const changed = revision !== checkpoint.revision;
-    if (e.editable && changed && state.definition.refresh && !stopped) {
+    if (
+      e.editable &&
+      changed &&
+      state.definition.refresh &&
+      state.status === "ready" &&
+      !stopped
+    ) {
       state = await runtime.refreshPreview(id);
       await evidence({ environment: pickEnvironment(state) });
     }

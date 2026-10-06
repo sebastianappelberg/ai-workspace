@@ -26,7 +26,7 @@ import type {
   Project,
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
-import { gitCredentialSetup } from "./repository-clone.ts";
+import { gitCredentialArgs } from "./repository-clone.ts";
 import { definitionSchema, idSchema } from "./validation.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
@@ -145,11 +145,17 @@ export class Runtime {
       if (source) {
         const bare = resolve(root, "source.git");
         const r = await this.run(
-          "sh",
+          "git",
           [
-            "-eu",
+            ...gitCredentialArgs,
             "-c",
-            `${gitCredentialSetup}\ngit_with_credentials -c core.hooksPath=/dev/null -c http.followRedirects=false clone --bare "$CLONE_REMOTE" "$CLONE_PATH"`,
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "clone",
+            "--bare",
+            source.remote,
+            bare,
           ],
           {
             env: {
@@ -157,8 +163,7 @@ export class Runtime {
               HOME: root,
               GIT_CONFIG_NOSYSTEM: "1",
               GIT_CONFIG_GLOBAL: "/dev/null",
-              CLONE_REMOTE: source.remote,
-              CLONE_PATH: bare,
+              GIT_TERMINAL_PROMPT: "0",
               DELIVERY_TOKEN: token || "",
             },
           },
@@ -236,22 +241,6 @@ export class Runtime {
         /* Keep missing setup visible. */
       }
     }
-    const declared = resolve(this.repo(id), ".workbench.json");
-    if (existsSync(declared)) {
-      try {
-        return definitionSchema.parse(
-          JSON.parse(readFileSync(declared, "utf8")),
-        );
-      } catch (error) {
-        const issues =
-          (error as any).issues
-            ?.map((i: any) => `${i.path.join(".")}: ${i.message}`)
-            .join("; ") ?? String(error);
-        throw new Error(
-          `Repository .workbench.json is invalid: ${issues}. Correct the session environment definition or repository file.`,
-        );
-      }
-    }
     return d;
   }
   async prepare(
@@ -288,9 +277,9 @@ export class Runtime {
       };
       this.save(id, state);
       const network = this.name(id, "network");
-      const found = await this.run("docker", ["network", "inspect", network]);
-      if (found.code) await this.docker(["network", "create", network]);
       try {
+        const found = await this.run("docker", ["network", "inspect", network]);
+        if (found.code) await this.docker(["network", "create", network]);
         for (const service of definition.services) {
           const name = this.name(id, service.name);
           const check = await this.run("docker", ["inspect", name]);
@@ -454,7 +443,7 @@ export class Runtime {
             );
           writeFileSync(resolve(this.directory(id), "setup.done"), "done");
         }
-        if (definition.start && definition.refresh) {
+        if (definition.refresh) {
           const rebuilt = await this.exec(id, definition.refresh);
           ensure(
             rebuilt.code === 0,
@@ -505,6 +494,30 @@ export class Runtime {
         throw error;
       }
     });
+  }
+  // A session needs its checkout; it does not need a working preview. Once the
+  // repository is in place, setup/start/service failures are reported so the
+  // agent can repair the environment instead of the turn being blocked.
+  async prepareChecked(
+    target: { session: Session; environment: Environment; project: Project },
+    token?: string,
+  ): Promise<{ state: RuntimeState; error?: string }> {
+    try {
+      return {
+        state: await this.prepare(
+          target.session,
+          target.environment,
+          target.project,
+          token,
+        ),
+      };
+    } catch (error) {
+      const state = this.state(target.session.id);
+      if (!state?.baseRevision) throw error;
+      state.status = "failed";
+      this.save(target.session.id, state);
+      return { state, error: redact(String(error)).slice(-5000) };
+    }
   }
   async startPreview(id: string, start: string) {
     const check = await this.run("docker", [
@@ -650,7 +663,8 @@ export class Runtime {
         state.generation++;
       } else if (
         state.definition.start !== definition.start ||
-        state.definition.setup !== definition.setup
+        state.definition.setup !== definition.setup ||
+        state.definition.refresh !== definition.refresh
       ) {
         await this.stopPreview(id);
         state.status = "sleeping";

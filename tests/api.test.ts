@@ -223,6 +223,67 @@ test("environment schemas reject injected mounts, infrastructure variables and d
       400,
     );
 });
+test("only a leased writable agent turn saves an environment definition to its project", async () => {
+  const { request, domain, session, project, store } = setup();
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  const definition = {
+    ...defaultDefinition(),
+    start: "vite --host 0.0.0.0",
+    variables: { DEV_AUTH: "true" },
+  };
+  const save = (id: string, leaseToken: string) =>
+    request(
+      `/api/worker/executions/${id}/project-definition`,
+      "POST",
+      { leaseToken, definition },
+      worker,
+    );
+  const discuss = domain.claim()!;
+  assert.equal(discuss.execution.editable, false);
+  assert.equal(
+    (await save(discuss.execution.id, discuss.execution.leaseToken!)).status,
+    409,
+  );
+  domain.complete(discuss.execution.id, discuss.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  domain.message(session.id, "local-owner", {
+    content: "Change the start command",
+    attachments: [],
+    requestId: "edit",
+    mode: "build",
+  });
+  const edit = domain.claim()!;
+  assert.equal(edit.execution.editable, true);
+  assert.equal((await save(edit.execution.id, "stale")).status, 409);
+  assert.notEqual(
+    store.require("projects", project.id).definition.start,
+    definition.start,
+  );
+  assert.equal(
+    (await save(edit.execution.id, edit.execution.leaseToken!)).status,
+    200,
+  );
+  assert.deepEqual(
+    store.require("projects", project.id).definition,
+    definition,
+  );
+  const evidence = (environment: unknown) =>
+    request(
+      `/api/worker/executions/${edit.execution.id}/evidence`,
+      "POST",
+      { leaseToken: edit.execution.leaseToken, environment },
+      worker,
+    );
+  await evidence({ status: "failed", services: [], error: "Preview failed" });
+  assert.equal(
+    store.require("environments", session.id).error,
+    "Preview failed",
+  );
+  await evidence({ status: "ready", services: [] });
+  assert.equal(store.require("environments", session.id).error, undefined);
+});
 test("paginated reads are bounded and session view never includes a lease", async () => {
   const { request, domain, session } = setup();
   const job = domain.claim()!;

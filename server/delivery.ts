@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { command } from "./execution.ts";
 import { ensure, redact } from "./domain.ts";
-import { gitCredentialSetup } from "./repository-clone.ts";
+import { gitCredentialArgs } from "./repository-clone.ts";
 import type {
   Delivery,
   Session,
@@ -99,11 +99,18 @@ export async function publish(
     "[core]\n repositoryformatversion = 0\n bare = true\n",
   );
   const push = await command(
-    "sh",
+    "git",
     [
-      "-eu",
+      ...gitCredentialArgs,
       "-c",
-      `${gitCredentialSetup}\ngit_with_credentials -c core.hooksPath=/dev/null -c http.followRedirects=false --git-dir "$DELIVERY_GIT" push "$DELIVERY_REMOTE" "$DELIVERY_REVISION:refs/heads/$DELIVERY_BRANCH"`,
+      "core.hooksPath=/dev/null",
+      "-c",
+      "http.followRedirects=false",
+      "--git-dir",
+      temp,
+      "push",
+      repository.remote,
+      `${d.reviewedRevision}:refs/heads/${target.environment.branch}`,
     ],
     {
       env: {
@@ -111,11 +118,8 @@ export async function publish(
         HOME: runtime.directory(s.id),
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_TERMINAL_PROMPT: "0",
         DELIVERY_TOKEN: token,
-        DELIVERY_GIT: temp,
-        DELIVERY_REMOTE: repository.remote,
-        DELIVERY_REVISION: d.reviewedRevision,
-        DELIVERY_BRANCH: target.environment.branch,
       },
     },
   );

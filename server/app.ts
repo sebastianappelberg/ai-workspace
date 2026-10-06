@@ -1003,6 +1003,11 @@ export function createApp(
           store.put("environments", {
             ...env(s),
             ...b.environment,
+            // A recovered environment must not keep reporting its last failure.
+            error:
+              b.environment.status === "failed"
+                ? (b.environment.error ?? env(s).error)
+                : undefined,
             lastUsedAt: now(),
           });
           event(s, "environment.updated", {
@@ -1024,6 +1029,28 @@ export function createApp(
         if (b.artifact)
           domain.artifact(s, { ...b.artifact, executionId: e.id });
         return { ok: true };
+      }),
+    );
+  });
+  // An agent's environment definition reaches the project only after the worker
+  // has prepared it successfully in the session, and only from a writable turn.
+  app.post("/api/worker/executions/:id/project-definition", async (c) => {
+    const b = z
+      .object({ leaseToken: z.string(), definition: definitionSchema })
+      .parse(await c.req.json());
+    const e = domain.leased(c.req.param("id"), b.leaseToken),
+      s = store.require("sessions", e.sessionId);
+    ensure(
+      e.editable && !s.readOnly && s.writer === "agent",
+      "This execution does not hold a writable session capability",
+      409,
+    );
+    return c.json(
+      store.transaction(() => {
+        const p = store.require("projects", s.projectId);
+        const value = store.put("projects", { ...p, definition: b.definition });
+        store.event("project.updated", { id: p.id }, p.id);
+        return value.definition;
       }),
     );
   });

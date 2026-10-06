@@ -2,9 +2,18 @@
 // Credentials are removed before the checkout is populated. The model never gets them.
 // Git runs shell credential helpers through its installed shell, so no temporary
 // executable is needed on /tmp (which remains noexec). The secret stays in env.
+const credentialHelper = `!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$DELIVERY_TOKEN"; fi; }; f`;
+// Host-side git takes the helper directly, since the host may have no sh on PATH
+// (Git for Windows exposes only git.exe but runs helpers through its bundled shell).
+export const gitCredentialArgs = [
+  "-c",
+  "credential.helper=",
+  "-c",
+  `credential.helper=${credentialHelper}`,
+];
 export const gitCredentialSetup = `
 git_with_credentials() {
-  git -c credential.helper= -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$DELIVERY_TOKEN"; fi; }; f' "$@"
+  git -c credential.helper= -c 'credential.helper=${credentialHelper}' "$@"
 }
 export GIT_TERMINAL_PROMPT=0
 `;
