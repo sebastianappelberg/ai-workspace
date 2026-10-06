@@ -1,6 +1,6 @@
 # Local operation
 
-Use Node.js 24+, Docker, and the repository's launcher. `npm run local` runs the application on loopback without a worker. `npm run local:agents` checks Docker/image, both subscription credential formats, and explicit model choices before starting the application and worker. Ctrl+C stops the worker first and saves paused execution state before closing SQLite. Do not start another app or worker against the same data/runtime directories.
+Use Node.js 24+, Docker, and the repository's launcher. `npm run local` runs the application on loopback without a worker. `npm run local:agents` checks Docker/image, and both subscription credential formats before starting the application and worker. Ctrl+C stops the worker first and saves paused execution state before closing SQLite. Do not start another app or worker against the same data/runtime directories.
 
 `.env.local` is independent of `.env` and shell API keys. New profiles use:
 
@@ -24,7 +24,7 @@ npm run local:login -- claude
 npm run local
 ```
 
-Use the model dropdowns in Settings to choose models for each provider and independent review. Choices come from the agent worker’s reported catalog, and effort options follow the selected model. `CODEX_MODEL` and `CLAUDE_MODEL` initialize new data only. Provider/model changes in a session apply to subsequent turns; interrupt the active turn first. Login commands mount only the dedicated login home. Refreshed native credentials are saved for future turns; raw credentials are never shown in diagnostics.
+Use the model dropdowns in Settings to choose models for each provider and independent review. Choices come from the agent worker’s reported catalog, and effort options follow the selected model. `CODEX_MODEL` and `CLAUDE_MODEL` initialize new data only. Any model still unset when the worker reports its catalog defaults to Claude `opus` and Codex's first listed model; explicit choices are never replaced. Provider/model changes in a session apply to subsequent turns; interrupt the active turn first. Login commands mount only the dedicated login home. Refreshed native credentials are saved for future turns; raw credentials are never shown in diagnostics.
 
 Claude choices are the family aliases reported by the installed harness, named by the version they currently resolve to; they follow harness updates. Completed responses display the actual model when the provider reports it. Model discovery uses the CLI's initialization handshake without sending a prompt.
 

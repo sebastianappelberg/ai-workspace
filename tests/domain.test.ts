@@ -803,3 +803,65 @@ test("resume never replays a failure superseded by later work or a finished deli
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
   assert.equal(domain.claim()!.execution.id, review.execution.id);
 });
+test("unset models default to the reported catalog without replacing explicit choices", () => {
+  const store = new Store(),
+    domain = new Domain(store),
+    project = domain.createProject("local-owner", "Example");
+  const unset = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "What are our options?",
+    requestId: "unset",
+  });
+  const catalog = (harness: "codex" | "claude", ids: string[]) =>
+    store.put("harnesses", {
+      ...entity(harness),
+      harness,
+      version: "1",
+      checkedAt: new Date().toISOString(),
+      models: ids.map((id) => ({
+        id,
+        name: id,
+        efforts: ["low", "medium"] as ("low" | "medium")[],
+      })),
+    });
+  assert.equal(domain.claim(), null);
+  catalog("codex", ["codex-first", "codex-second"]);
+  catalog("claude", ["sonnet", "opus"]);
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    review: { harness: "claude", model: "chosen", effort: "high" },
+  });
+  domain.applyCatalogDefaults();
+  const settings = store.require("settings", "settings");
+  assert.deepEqual(settings.providers.codex, {
+    harness: "codex",
+    model: "codex-first",
+    effort: "low",
+  });
+  assert.equal(settings.providers.claude.model, "opus");
+  assert.deepEqual(settings.review, {
+    harness: "claude",
+    model: "chosen",
+    effort: "high",
+  });
+  const first = domain.claim()!;
+  assert.equal(first.execution.model, "codex-first");
+  assert.equal(store.require("sessions", unset.id).model.model, "");
+  finish(domain, first);
+  store.put("settings", {
+    ...settings,
+    review: { harness: "codex", model: "", effort: "high" },
+  });
+  domain.requestDelivery(unset.id, "local-owner");
+  store.put("settings", {
+    ...settings,
+    providers: {
+      ...settings.providers,
+      codex: { harness: "codex", model: "provider-choice", effort: "high" },
+    },
+    review: { harness: "codex", model: "review-choice", effort: "high" },
+  });
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.execution.model, "review-choice");
+});

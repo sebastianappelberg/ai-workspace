@@ -30,7 +30,7 @@ export function setupLocal(root: string): string {
     const token = randomBytes(32).toString("hex");
     writeFileSync(
       path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; choose provider and review models in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n`,
+      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n`,
       { flag: "wx", mode: 0o600 },
     );
   }
@@ -222,10 +222,10 @@ export async function localChecks(
   checks.push({
     name: "Models",
     ok: models,
-    required: true,
+    required: false,
     detail: models
       ? "Both providers and independent review have explicit models."
-      : "Open npm run local and set provider and review models in Settings; or set initial CODEX_MODEL and CLAUDE_MODEL before first launch.",
+      : "Unset models default to the worker's catalog (Claude opus, Codex's first listed model); change them in Settings.",
   });
   checks.push({
     name: "GitHub delivery",

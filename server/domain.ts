@@ -92,6 +92,44 @@ export class Domain {
         capacity: 2,
       });
   }
+  // Turns requested before any model was configured follow the Settings default.
+  resolveModel(model: Model, kind?: Execution["kind"]): Model {
+    if (model.model.trim()) return model;
+    const settings = this.store.require("settings", "settings");
+    const fallback =
+      kind === "review" ? settings.review : settings.providers[model.harness];
+    return fallback.model.trim() ? fallback : model;
+  }
+  // Unset models default to the worker-reported catalog so agents can run
+  // before the owner visits Settings. Explicit choices are never replaced.
+  applyCatalogDefaults() {
+    const settings = this.store.require("settings", "settings");
+    const fill = (role: Model): Model => {
+      if (role.model.trim()) return role;
+      const models = this.store.get("harnesses", role.harness)?.models || [];
+      const choice =
+        (role.harness === "claude" && models.find((m) => m.id === "opus")) ||
+        models[0];
+      if (!choice) return role;
+      return {
+        ...role,
+        model: choice.id,
+        effort: choice.efforts.includes(role.effort)
+          ? role.effort
+          : choice.efforts[0],
+      };
+    };
+    const next = {
+      ...settings,
+      providers: {
+        codex: fill(settings.providers.codex),
+        claude: fill(settings.providers.claude),
+      },
+      review: fill(settings.review),
+    };
+    if (JSON.stringify(next) !== JSON.stringify(settings))
+      this.store.put("settings", next);
+  }
   project(id: string, owner: string): Project {
     const p = this.store.get("projects", id);
     ensure(p && p.ownerId === owner, "Project not found", 404);
@@ -270,7 +308,10 @@ export class Domain {
     reviewAndFix = false,
   ) {
     const settings = this.store.require("settings", "settings");
-    const model = kind === "review" ? settings.review : s.model;
+    const model = this.resolveModel(
+      kind === "review" ? settings.review : s.model,
+      kind,
+    );
     const execution = this.store.put("executions", {
       ...entity(),
       projectId: s.projectId,
@@ -433,8 +474,16 @@ export class Domain {
             (load.get(a.projectId) || 0) - (load.get(b.projectId) || 0) ||
             a.createdAt.localeCompare(b.createdAt),
         );
+      // Sessions whose next turn has no model yet keep their order until
+      // the worker's catalog or Settings supplies one.
+      const awaitingModel = new Set<string>();
       for (let e of queue) {
         const s = this.store.require("sessions", e.sessionId);
+        const resolved = this.resolveModel(e, e.kind);
+        if (awaitingModel.has(s.id) || !resolved.model.trim()) {
+          awaitingModel.add(s.id);
+          continue;
+        }
         if (
           s.writer ||
           s.activeExecutionId ||
@@ -453,8 +502,12 @@ export class Domain {
           continue;
         }
         if (e.editable) this.invalidate(s);
+        const { harness, model, effort } = resolved;
         e = {
           ...e,
+          harness,
+          model,
+          effort,
           status: "running",
           attempt: e.attempt + 1,
           leaseToken: randomBytes(32).toString("hex"),

@@ -14,9 +14,22 @@ const config: Config = {
   workerToken: "worker-test-secret",
   dataDir: "/tmp/test",
 };
+const model = (harness: "codex" | "claude") => ({
+  harness,
+  model: "test-model",
+  effort: "high" as const,
+});
+function configured(store: Store) {
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model("codex"), claude: model("claude") },
+    review: model("codex"),
+  });
+  return store;
+}
 function setup() {
-  const store = new Store(),
-    domain = new Domain(store),
+  const domain = new Domain(new Store()),
+    store = configured(domain.store),
     project = domain.createProject("local-owner", "Test"),
     session = domain.createSession("local-owner", {
       projectId: project.id,

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,8 +45,39 @@ function foreground(
     );
   });
 }
-async function freePort(withAgents:boolean) {
-  for(const port of [config.port,...(withAgents?[config.port+1]:[])])await new Promise<void>((done,reject)=>{const probe=createServer();probe.once('error',error=>reject(new Error(`Port ${port} is unavailable. Stop the existing instance or change PORT in .env.local. (${(error as NodeJS.ErrnoException).code})`)));probe.listen(port,'127.0.0.1',()=>probe.close(()=>done()));});
+async function freePort(withAgents: boolean) {
+  for (const port of [config.port, ...(withAgents ? [config.port + 1] : [])])
+    await new Promise<void>((done, reject) => {
+      const probe = createServer();
+      probe.once("error", (error) =>
+        reject(
+          new Error(
+            `Port ${port} is unavailable. Stop the existing instance or change PORT in .env.local. (${(error as NodeJS.ErrnoException).code})`,
+          ),
+        ),
+      );
+      probe.listen(port, "127.0.0.1", () => probe.close(() => done()));
+    });
+}
+// A build older than its frontend sources serves a UI that no longer matches
+// the API (for example after a pull), so rebuild rather than reuse it.
+function buildStale() {
+  const built = resolve(root, "dist/index.html");
+  if (!existsSync(built)) return true;
+  const builtAt = statSync(built).mtimeMs;
+  const newer = (path: string): boolean => {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isDirectory()) return stat.mtimeMs > builtAt;
+    return readdirSync(path).some((name) => newer(resolve(path, name)));
+  };
+  return [
+    "web",
+    "shared",
+    "index.html",
+    "vite.config.ts",
+    "package-lock.json",
+  ].some((path) => newer(resolve(root, path)));
 }
 async function start(withAgents: boolean) {
   // Check before touching the database or launching a worker belonging to another instance.
@@ -62,7 +93,7 @@ async function start(withAgents: boolean) {
         "Agent setup is incomplete. Run npm run local for the workspace, finish setup, then retry npm run local:agents.",
       );
   }
-  if (!existsSync(resolve(root, "dist/index.html"))) {
+  if (buildStale()) {
     console.log("Building the local application…");
     await foreground(npm.executable, [...npm.args, "run", "build"], env.app);
   }

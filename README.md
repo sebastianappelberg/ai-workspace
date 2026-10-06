@@ -14,7 +14,7 @@ npm run build
 npm run local
 ```
 
-Open **http://localhost:3080**. For agent execution and hosted development environments, start Docker, prepare subscription logins, configure explicit provider/review models in Settings, then run:
+Open **http://localhost:3080**. For agent execution and hosted development environments, start Docker, and prepare subscription logins, then run:
 
 ```sh
 npm run local:image
@@ -24,7 +24,7 @@ npm run local:doctor
 npm run local:agents
 ```
 
-Stop the launcher with Ctrl+C; it stops the worker before the application. Never run two launchers against one database. New profiles use `.local/workbench-data/workbench.sqlite` and `.local/workbench-runtime`. This rebuild starts with fresh data and has no migration or import path. Older storage can be kept offline as a backup.
+Until you choose models in Settings, Claude uses `opus` and Codex (including independent review) uses the first model its catalog lists. The launcher rebuilds the UI whenever frontend sources are newer than `dist`. Stop the launcher with Ctrl+C; it stops the worker before the application. Never run two launchers against one database. New profiles use `.local/workbench-data/workbench.sqlite` and `.local/workbench-runtime`. This rebuild starts with fresh data and has no migration or import path. Older storage can be kept offline as a backup.
 
 ## Work in a session
 

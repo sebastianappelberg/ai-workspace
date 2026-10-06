@@ -1053,6 +1053,8 @@ export function createApp(
       for (const row of rows)
         store.put("harnesses", { ...entity(row.harness), ...row });
       store.event("harnesses.updated", {});
+      domain.applyCatalogDefaults();
+      store.event("settings.updated", { id: "settings" });
     });
     return c.json({ ok: true });
   });
