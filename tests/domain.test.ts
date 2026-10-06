@@ -1,0 +1,805 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Store, entity } from "../server/store.ts";
+import { Domain, inferIntent, DomainError } from "../server/domain.ts";
+import { defaultDefinition } from "../shared/types.ts";
+const model = {
+  harness: "codex" as const,
+  model: "test-model",
+  effort: "high" as const,
+};
+function setup() {
+  const store = new Store(),
+    domain = new Domain(store),
+    project = domain.createProject("local-owner", "Example");
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model, claude: { ...model, harness: "claude" } },
+    review: model,
+  });
+  const session = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "What are our options?",
+    requestId: "initial",
+    model,
+  });
+  return { store, domain, project, session };
+}
+function finish(
+  domain: Domain,
+  job: NonNullable<ReturnType<Domain["claim"]>>,
+  options: object = {},
+) {
+  return domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    revision: "a".repeat(40),
+    ...options,
+  });
+}
+test("one conversation moves from exploration into implementation; follow-ups remain queued", () => {
+  const { domain, session, store } = setup();
+  const a = domain.claim()!;
+  assert.equal(a.execution.editable, false);
+  domain.message(session.id, "local-owner", {
+    content: "Implement a live experiment",
+    attachments: [],
+    requestId: "followup",
+  });
+  assert.equal(domain.claim(), null);
+  finish(domain, a);
+  const b = domain.claim()!;
+  assert.equal(b.session.id, session.id);
+  assert.equal(b.execution.editable, true);
+  assert.equal(
+    store
+      .list("messages", { sessionId: session.id })
+      .filter((m) => m.role === "user").length,
+    2,
+  );
+  store.close();
+});
+test("question wording stays exploratory and explicit code requests authorize edits", () => {
+  for (const s of [
+    "How would you implement this?",
+    "What should we change?",
+    "Can you explain the bug?",
+    "How do I start a writable turn?",
+    "Should we proceed with implementation?",
+    "I would like to discuss alternatives",
+  ])
+    assert.equal(inferIntent(s), "discuss");
+  for (const s of [
+    "Implement this",
+    "Can you fix the bug?",
+    "Please add a live experiment",
+    "I would like to add a filter for online events",
+    "I would like you to implement the filter",
+    "Go ahead with implementation",
+    "Please proceed with the code changes",
+  ])
+    assert.equal(inferIntent(s), "edit");
+  assert.equal(inferIntent("Review this"), "review");
+  assert.equal(inferIntent("Open a PR"), "deliver");
+});
+test("natural edit requests and implementation approvals create writable turns while the lock still fences edits", () => {
+  const { store, domain, project } = setup();
+  const session = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "I would like to add a filter for online events",
+    requestId: "natural-request",
+  });
+  const first = domain.claim()!;
+  finish(domain, first);
+  const implementation = domain.claim()!;
+  assert.equal(implementation.session.id, session.id);
+  assert.equal(implementation.execution.editable, true);
+  finish(domain, implementation);
+  domain.message(session.id, "local-owner", {
+    content: "Go ahead with implementation",
+    attachments: [],
+    requestId: "approval",
+  });
+  const approval = domain.claim()!;
+  assert.equal(approval.execution.editable, true);
+  finish(domain, approval);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.throws(
+    () =>
+      domain.message(session.id, "local-owner", {
+        content: "Go ahead with implementation",
+        attachments: [],
+        requestId: "locked-approval",
+      }),
+    /read-only lock/,
+  );
+  store.close();
+});
+test("create and send are idempotent, with atomic events and rollback", () => {
+  const { store, domain, project, session } = setup();
+  assert.equal(
+    domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "What are our options?",
+      requestId: "initial",
+    }).id,
+    session.id,
+  );
+  const a = domain.message(session.id, "local-owner", {
+      content: "Discuss",
+      attachments: [],
+      requestId: "same",
+    }),
+    cursor = store.cursor();
+  assert.equal(
+    domain.message(session.id, "local-owner", {
+      content: "Discuss",
+      attachments: [],
+      requestId: "same",
+    }).id,
+    a.id,
+  );
+  assert.equal(store.cursor(), cursor);
+  assert.throws(() =>
+    store.transaction(() => {
+      store.put("projects", { ...project, name: "Rolled back" });
+      store.event("test", {}, project.id);
+      throw new Error("rollback");
+    }),
+  );
+  assert.equal(store.require("projects", project.id).name, "Example");
+  assert.equal(store.cursor(), cursor);
+});
+test("durable cursor resumes events without duplication", () => {
+  const { store, domain, session } = setup();
+  const initial = store.events(0, 500),
+    cursor = initial.at(-1)!.cursor;
+  domain.message(session.id, "local-owner", {
+    content: "A follow-up",
+    attachments: [],
+    requestId: "later",
+  });
+  const later = store.events(cursor, 500);
+  assert.ok(later.length > 0);
+  assert.ok(later.every((x) => x.cursor > cursor));
+  assert.deepEqual(store.events(later.at(-1)!.cursor), []);
+});
+test("ownership rejects cross-project sessions, context and attachments", () => {
+  const { store, domain, session, project } = setup();
+  const other = domain.createProject("different-owner", "Private");
+  assert.throws(
+    () => domain.session(session.id, "different-owner"),
+    DomainError,
+  );
+  assert.throws(() =>
+    domain.createSession("local-owner", {
+      projectId: other.id,
+      prompt: "Inspect",
+      requestId: "bad",
+    }),
+  );
+  const s2 = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Discuss",
+    requestId: "second",
+  });
+  const attachment = domain.artifact(s2, {
+    kind: "attachment",
+    name: "Private",
+    content: "YQ==",
+    mime: "text/plain",
+  });
+  assert.throws(() =>
+    domain.message(session.id, "local-owner", {
+      content: "Inspect",
+      requestId: "cross",
+      attachments: [attachment.id],
+    }),
+  );
+  assert.equal(store.list("executions", { sessionId: session.id }).length, 1);
+});
+test("multiple repositories need visible selection, single repository is automatic", () => {
+  const { store, domain, project } = setup();
+  const repo = {
+    id: "repository",
+    remote: "https://github.com/example/app",
+    name: "app",
+  };
+  store.put("projects", { ...project, repositories: [repo] });
+  assert.equal(
+    domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "Discuss",
+      requestId: "one",
+    }).repositoryId,
+    repo.id,
+  );
+  store.put("projects", {
+    ...project,
+    repositories: [repo, { ...repo, id: "other" }],
+  });
+  assert.throws(() =>
+    domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "Discuss",
+      requestId: "two",
+    }),
+  );
+  assert.throws(() =>
+    domain.createSession("local-owner", {
+      projectId: project.id,
+      repositoryId: "not-in-project",
+      prompt: "Discuss",
+      requestId: "three",
+    }),
+  );
+});
+test("interruption pauses only the agent and leaves environment ready", () => {
+  const { store, domain, session } = setup();
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+  });
+  const job = domain.claim()!;
+  domain.interrupt(session.id, "local-owner");
+  assert.equal(
+    domain.heartbeat(job.execution.id, job.execution.leaseToken!).interrupt,
+    true,
+  );
+  finish(domain, job, { status: "paused" });
+  assert.equal(store.require("environments", session.id).status, "ready");
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  domain.resume(session.id, "local-owner");
+  assert.equal(domain.claim()!.execution.id, job.execution.id);
+});
+test("handoff fences queued work until manual control is released", () => {
+  const { store, domain, session } = setup();
+  const job = domain.claim()!;
+  domain.interrupt(session.id, "local-owner", true);
+  finish(domain, job, { status: "paused" });
+  assert.equal(store.require("sessions", session.id).writer, "handoff");
+  assert.equal(domain.claim(), null);
+  assert.throws(() => domain.resume(session.id, "local-owner"));
+});
+test("read-only lock prevents new implementation and delivery", () => {
+  const { store, domain, session } = setup();
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.throws(() =>
+    domain.message(session.id, "local-owner", {
+      content: "Fix it",
+      attachments: [],
+      requestId: "fix",
+    }),
+  );
+  assert.throws(() => domain.requestDelivery(session.id, "local-owner"));
+});
+test("project capacity distributes slots across independent projects", () => {
+  const { domain, store, session } = setup();
+  const p = domain.createProject("local-owner", "Other");
+  domain.createSession("local-owner", {
+    projectId: p.id,
+    prompt: "Discuss other project",
+    requestId: "other",
+  });
+  const first = domain.claim()!,
+    second = domain.claim()!;
+  assert.notEqual(first.session.projectId, second.session.projectId);
+  assert.equal(domain.claim(), null);
+  assert.equal(store.require("sessions", session.id).writer, "agent");
+});
+test("expired worker lease pauses recoverably and rejects stale completion", () => {
+  const { domain, store, session } = setup();
+  const job = domain.claim()!;
+  store.put("executions", {
+    ...store.require("executions", job.execution.id),
+    leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
+  });
+  store.transaction(() => domain.recover());
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  assert.throws(() => finish(domain, job));
+  domain.resume(session.id, "local-owner");
+  const resumed = domain.claim()!;
+  assert.equal(resumed.execution.id, job.execution.id);
+  assert.notEqual(resumed.execution.leaseToken, job.execution.leaseToken);
+});
+test("background events do not reorder projects or sessions", () => {
+  const { domain, store, session, project } = setup();
+  const s2 = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Second session",
+    requestId: "second",
+  });
+  const order = store.list("sessions").map((s) => s.id);
+  const job = domain.claim()!;
+  domain.heartbeat(
+    job.execution.id,
+    job.execution.leaseToken!,
+    "Running a test",
+    "Streaming reply",
+  );
+  domain.artifact(session, {
+    kind: "test",
+    name: "Result",
+    content: "passed",
+    mime: "text/plain",
+  });
+  assert.deepEqual(
+    store.list("sessions").map((s) => s.id),
+    order,
+  );
+  assert.ok(order.includes(s2.id));
+});
+test("review alone produces findings and never requests publication", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  domain.message(session.id, "local-owner", {
+    content: "Review this",
+    attachments: [],
+    requestId: "review",
+  });
+  const review = domain.claim()!;
+  assert.equal(review.execution.editable, false);
+  finish(domain, review, { review: { passed: true, findings: [] } });
+  assert.equal(store.list("deliveries").length, 0);
+  assert.equal(
+    store.list("artifacts", { sessionId: session.id }).at(-1)?.kind,
+    "review",
+  );
+});
+test("requested delivery requires independent structured verdict on exact revision", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.execution.deliveryId, d.id);
+  assert.equal(review.execution.editable, false);
+  finish(domain, review, {
+    review: {
+      passed: true,
+      findings: [],
+      notes: ["Tests passed; optional venue decision remains."],
+    },
+    revision: "b".repeat(40),
+  });
+  const ready = store.require("deliveries", d.id);
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.reviewedRevision, "b".repeat(40));
+  assert.deepEqual(ready.notes, [
+    "Tests passed; optional venue decision remains.",
+  ]);
+  assert.equal(ready.repairs, 0);
+  domain.invalidate(store.require("sessions", session.id));
+  assert.equal(store.require("deliveries", d.id).reviewedRevision, undefined);
+});
+test("missing or inconsistent verdict stops delivery without spending a repair", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  finish(domain, domain.claim()!);
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(store.require("deliveries", d.id).repairs, 0);
+  assert.match(
+    store.require("deliveries", d.id).error!,
+    /incomplete or inconsistent/,
+  );
+  domain.retryDeliveryReview(session.id, "local-owner", "retry-invalid");
+  finish(domain, domain.claim()!, {
+    review: { passed: true, findings: ["Contradictory verdict"] },
+  });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(store.require("deliveries", d.id).repairs, 0);
+  assert.equal(domain.claim(), null);
+});
+test("delivery allows one repair and verification, with an explicit repeatable cycle", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  finish(domain, review, {
+    review: { passed: false, findings: ["file:1: broken filter"] },
+  });
+  const repair = domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  assert.equal(repair.execution.editable, true);
+  assert.equal(repair.execution.parentExecutionId, review.execution.id);
+  finish(domain, repair, { revision: "b".repeat(40) });
+  const verification = domain.claim()!;
+  assert.equal(verification.execution.kind, "review");
+  assert.equal(verification.execution.editable, false);
+  assert.equal(verification.execution.parentExecutionId, repair.execution.id);
+  finish(domain, verification, {
+    revision: "b".repeat(40),
+    review: { passed: false, findings: ["file:2: remaining defect"] },
+  });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(store.require("deliveries", d.id).repairs, 1);
+  assert.equal(store.require("deliveries", d.id).reviewedRevision, undefined);
+  assert.equal(domain.claim(), null);
+  const repeated = domain.retryDeliveryReview(
+    session.id,
+    "local-owner",
+    "another-cycle",
+  );
+  assert.equal(repeated.repairs, 0);
+  assert.deepEqual(
+    domain.retryDeliveryReview(session.id, "local-owner", "another-cycle"),
+    JSON.parse(JSON.stringify(repeated)),
+  );
+  assert.throws(() =>
+    domain.retryDeliveryReview(session.id, "intruder", "another-cycle"),
+  );
+  assert.throws(
+    () =>
+      domain.retryDeliveryReview(session.id, "local-owner", "duplicate-cycle"),
+    /finish queued/,
+  );
+  finish(domain, domain.claim()!, {
+    revision: "b".repeat(40),
+    review: { passed: true, findings: [] },
+  });
+  assert.equal(
+    store.require("deliveries", d.id).reviewedRevision,
+    "b".repeat(40),
+  );
+  assert.equal(store.require("deliveries", d.id).status, "ready");
+});
+test("on-demand review and fix is repeatable, bounded, and never requests publication", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const message = domain.requestReviewFix(
+    session.id,
+    "local-owner",
+    "cycle-one",
+  );
+  assert.deepEqual(
+    domain.requestReviewFix(session.id, "local-owner", "cycle-one"),
+    JSON.parse(JSON.stringify(message)),
+  );
+  assert.throws(() =>
+    domain.requestReviewFix(session.id, "intruder", "cycle-one"),
+  );
+  assert.throws(
+    () => domain.requestReviewFix(session.id, "local-owner", "cycle-two"),
+    /finish queued/,
+  );
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.execution.editable, false);
+  finish(domain, review, {
+    review: {
+      passed: false,
+      findings: ["file:1: bug"],
+      notes: ["Optional idea; leave unchanged"],
+    },
+  });
+  const repair = domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  assert.equal(repair.execution.editable, true);
+  assert.equal(repair.execution.parentExecutionId, review.execution.id);
+  assert.ok(!repair.messages.at(-1)!.content.includes("Optional idea"));
+  finish(domain, repair, { revision: "b".repeat(40) });
+  const verification = domain.claim()!;
+  assert.equal(verification.execution.kind, "review");
+  assert.equal(verification.execution.parentExecutionId, repair.execution.id);
+  finish(domain, verification, {
+    review: { passed: false, findings: ["file:1: still a bug"] },
+  });
+  assert.equal(domain.claim(), null);
+  assert.equal(store.list("deliveries").length, 0);
+  domain.requestReviewFix(session.id, "local-owner", "cycle-two");
+  finish(domain, domain.claim()!, {
+    review: { passed: true, findings: [], notes: ["Nothing blocking"] },
+  });
+  assert.equal(domain.claim(), null);
+  assert.equal(store.list("deliveries").length, 0);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.throws(
+    () => domain.requestReviewFix(session.id, "local-owner", "locked"),
+    /read-only lock/,
+  );
+});
+test("chat can request a review-and-fix cycle without changing exploratory review permissions", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  assert.equal(
+    inferIntent("Review this and fix blocking findings"),
+    "review_fix",
+  );
+  domain.message(session.id, "local-owner", {
+    content: "Review and fix the current changes",
+    mode: "build",
+    requestId: "chat-cycle",
+    attachments: [],
+  });
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.execution.reviewAndFix, true);
+  finish(domain, review);
+  assert.equal(domain.claim(), null);
+  assert.equal(store.list("deliveries").length, 0);
+  assert.throws(
+    () =>
+      domain.message(session.id, "local-owner", {
+        content: "Review and fix",
+        mode: "plan",
+        requestId: "plan-cycle",
+        attachments: [],
+      }),
+    /Switch to Build/,
+  );
+});
+test("diagnostics redact logs and exclude credentials and worker leases", () => {
+  const { domain, store, project } = setup();
+  const job = domain.claim()!;
+  domain.heartbeat(
+    job.execution.id,
+    job.execution.leaseToken!,
+    "Bearer private-secret",
+  );
+  const d = JSON.stringify(domain.diagnostics(project.id, "local-owner"));
+  assert.ok(!d.includes(job.execution.leaseToken!));
+  assert.ok(!d.includes("private-secret"));
+  assert.ok(d.includes("[redacted]"));
+});
+test("persistent sessions page recent messages and exclude queued follow-ups from an earlier turn", () => {
+  const { store, domain, session } = setup();
+  for (let n = 0; n < 120; n++)
+    domain.message(session.id, "local-owner", {
+      content: "Discuss " + n,
+      attachments: [],
+      requestId: "page-" + n,
+    });
+  const view = domain.view(session.id, "local-owner");
+  assert.equal(view.messages.length, 100);
+  assert.equal(view.messageOffset, 21);
+  assert.ok(view.messages.at(-1)?.content.endsWith("119"));
+  const job = domain.claim()!;
+  assert.equal(job.messages.filter((m) => m.role === "user").length, 1);
+});
+test("locking a session fences queued edits and delivery feedback repairs remain bounded", () => {
+  const { store, domain, session } = setup();
+  finish(domain, domain.claim()!);
+  domain.message(session.id, "local-owner", {
+    content: "Fix the bug",
+    attachments: [],
+    requestId: "edit",
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.equal(domain.claim(), null);
+  assert.equal(store.require("sessions", session.id).status, "paused");
+});
+test("JSON credential fields and diagnostic bearer tokens are redacted", async () => {
+  const { redact } = await import("../server/domain.ts");
+  const value = redact(
+    '{"access_token":"opaque-fixture-access", "refreshToken":"opaque-fixture-refresh", "password":"private-password"}',
+  );
+  assert.ok(!value.includes("opaque-fixture"));
+  assert.ok(!value.includes("private-password"));
+});
+
+test("manual mode belongs to each queued turn, so a follow-up cannot change active write permissions", () => {
+  const { store, domain, session } = setup();
+  try {
+    finish(domain, domain.claim()!);
+    domain.message(session.id, "local-owner", {
+      content: "Go ahead",
+      mode: "build",
+      attachments: [],
+      requestId: "build-mode",
+    });
+    const active = domain.claim()!;
+    assert.equal(active.execution.editable, true);
+    domain.message(session.id, "local-owner", {
+      content: "Fix the bug",
+      mode: "plan",
+      attachments: [],
+      requestId: "plan-mode",
+    });
+    assert.equal(
+      store.require("executions", active.execution.id).editable,
+      true,
+    );
+    assert.equal(domain.claim(), null);
+    finish(domain, active);
+    const next = domain.claim()!;
+    assert.equal(next.execution.editable, false);
+    assert.equal(
+      next.messages.find((m) => m.id === next.execution.messageId)!.mode,
+      "plan",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("Plan cannot publish, while an explicit Build PR request retains independent review requirements", () => {
+  const { store, domain, session } = setup();
+  try {
+    finish(domain, domain.claim()!);
+    domain.message(session.id, "local-owner", {
+      content: "Open a PR",
+      mode: "plan",
+      attachments: [],
+      requestId: "plan-pr",
+    });
+    const plan = domain.claim()!;
+    assert.equal(plan.execution.editable, false);
+    assert.equal(store.list("deliveries", { sessionId: session.id }).length, 0);
+    finish(domain, plan);
+    domain.message(session.id, "local-owner", {
+      content: "Open a PR",
+      mode: "build",
+      attachments: [],
+      requestId: "build-pr",
+    });
+    const review = domain.claim()!;
+    assert.equal(review.execution.kind, "review");
+    assert.equal(review.execution.editable, false);
+    assert.equal(store.list("deliveries", { sessionId: session.id }).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test("releasing a handoff resumes precisely the interrupted turn, while idle handoffs never restart old failures", () => {
+  const { store, domain, session } = setup();
+  const job = domain.claim()!;
+  domain.interrupt(session.id, "local-owner", true);
+  finish(domain, job, { status: "paused" });
+  // A retry while waiting for manual control must preserve the interrupted ID.
+  domain.interrupt(session.id, "local-owner", true);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+  });
+  const released = domain.releaseControl(session.id, "local-owner");
+  assert.equal(released.status, "queued");
+  assert.equal(released.writer, null);
+  assert.equal(released.handoffExecutionId, undefined);
+  const resumed = domain.claim()!;
+  assert.equal(resumed.execution.id, job.execution.id);
+  finish(domain, resumed, { status: "failed" });
+  domain.message(session.id, "local-owner", {
+    content: "Discuss another idea",
+    attachments: [],
+    requestId: "new-work",
+  });
+  finish(domain, domain.claim()!);
+  domain.interrupt(session.id, "local-owner", true);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+  });
+  assert.equal(domain.releaseControl(session.id, "local-owner").status, "idle");
+  assert.equal(domain.claim(), null);
+  assert.equal(store.require("executions", job.execution.id).status, "failed");
+});
+test("releasing control unblocks queued follow-ups and preserves explicit read-only locks", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  domain.interrupt(session.id, "local-owner", true);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+  });
+  domain.message(session.id, "local-owner", {
+    content: "Add a label",
+    attachments: [],
+    requestId: "queued-owner",
+  });
+  assert.equal(
+    domain.releaseControl(session.id, "local-owner").status,
+    "queued",
+  );
+  const edit = domain.claim()!;
+  domain.interrupt(session.id, "local-owner", true);
+  finish(domain, edit, { status: "paused" });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+    readOnly: true,
+  });
+  assert.equal(
+    domain.releaseControl(session.id, "local-owner").status,
+    "paused",
+  );
+  assert.equal(domain.claim(), null);
+});
+
+test("a paused current turn can be edited manually and continues on release", () => {
+  const { domain, store, session } = setup();
+  const job = domain.claim()!;
+  domain.interrupt(session.id, "local-owner");
+  finish(domain, job, { status: "paused" });
+  domain.interrupt(session.id, "local-owner", true);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+  });
+  assert.equal(
+    domain.releaseControl(session.id, "local-owner").status,
+    "queued",
+  );
+  assert.equal(domain.claim()!.execution.id, job.execution.id);
+});
+
+test("edits after a merged delivery leave it merged and allow a new delivery", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const merged = domain.requestDelivery(session.id, "local-owner");
+  finish(domain, domain.claim()!, { review: { passed: true, findings: [] } });
+  store.put("deliveries", {
+    ...store.require("deliveries", merged.id),
+    status: "merged",
+    prNumber: 1,
+  });
+  domain.message(session.id, "local-owner", {
+    content: "Fix the follow-up bug",
+    attachments: [],
+    requestId: "after-merge",
+  });
+  const edit = domain.claim()!;
+  assert.ok(edit.execution.editable);
+  assert.equal(store.require("deliveries", merged.id).status, "merged");
+  finish(domain, edit, { revision: "b".repeat(40) });
+  const next = domain.requestDelivery(session.id, "local-owner");
+  assert.notEqual(next.id, merged.id);
+  assert.equal(next.prNumber, undefined);
+});
+
+test("resume never replays a failure superseded by later work or a finished delivery", () => {
+  const { domain, store, session } = setup();
+  const failed = domain.claim()!;
+  finish(domain, failed, { status: "failed", error: "boom" });
+  domain.message(session.id, "local-owner", {
+    content: "Try a different approach",
+    attachments: [],
+    requestId: "later",
+  });
+  finish(domain, domain.claim()!);
+  domain.interrupt(session.id, "local-owner");
+  assert.equal(domain.resume(session.id, "local-owner").status, "idle");
+  assert.equal(
+    store.require("executions", failed.execution.id).status,
+    "failed",
+  );
+  assert.equal(domain.claim(), null);
+
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  finish(domain, review, { status: "failed", error: "Reviewer crashed" });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    status: "closed",
+  });
+  domain.resume(session.id, "local-owner");
+  assert.equal(
+    store.require("executions", review.execution.id).status,
+    "failed",
+  );
+  assert.equal(store.require("deliveries", d.id).status, "closed");
+  assert.equal(domain.claim(), null);
+
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    status: "blocked",
+  });
+  assert.equal(domain.resume(session.id, "local-owner").status, "queued");
+  assert.equal(store.require("deliveries", d.id).status, "reviewing");
+  assert.equal(domain.claim()!.execution.id, review.execution.id);
+});

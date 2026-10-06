@@ -77,7 +77,7 @@ export function authenticated(
   return value.login;
 }
 export function installAuth(
-  app: Hono,
+  app: Hono<any>,
   store: Store,
   config: Config,
   fetcher = fetch,

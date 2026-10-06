@@ -36,7 +36,8 @@ NODE_ENV=production
 PORT=3000
 APP_ORIGIN=https://$1
 PREVIEW_ORIGIN=https://$2
-DATA_DIR=/var/lib/ai-workspace
+DATA_DIR=/var/lib/ai-workspace/workbench
+WORKER_URL=http://127.0.0.1:3081
 GITHUB_CLIENT_ID=REPLACE
 GITHUB_CLIENT_SECRET=REPLACE
 GITHUB_ALLOWED_LOGIN=REPLACE
@@ -48,13 +49,14 @@ cat > /etc/ai-workspace/worker.env <<EOF
 NODE_ENV=production
 WORKSPACE_URL=http://127.0.0.1:3000
 WORKER_TOKEN=$worker_token
-EXECUTION_DIR=/var/lib/workspace-executions
+WORKER_PORT=3081
+EXECUTION_DIR=/var/lib/workspace-executions/workbench
 REPOSITORY_ROOT=/var/lib/workspace-repositories
 CODEX_AUTH_FILE=/var/lib/workspace-worker/codex-auth.json
 CLAUDE_CREDENTIALS_FILE=/var/lib/workspace-worker/claude-credentials.json
 AGENT_IMAGE=workspace-agent:local
 EOF
-printf 'APP_HOST=%s\nPREVIEW_HOST=%s\n' "$1" "$2" > /etc/ai-workspace/caddy.env
+printf 'APP_HOST=%s\nPREVIEW_HOST=%s\nPREVIEW_CERT_FILE=/etc/caddy/preview-fullchain.pem\nPREVIEW_KEY_FILE=/etc/caddy/preview-key.pem\n' "$1" "$2" > /etc/ai-workspace/caddy.env
 install -m 0644 "$source_dir/deploy/ai-workspace.service" /etc/systemd/system/
 install -m 0644 "$source_dir/deploy/ai-workspace-worker.service" /etc/systemd/system/
 install -d /etc/systemd/system/caddy.service.d

@@ -1,0 +1,122 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { WebSocket } from "ws";
+import { Runtime } from "./runtime.ts";
+import { redact } from "./domain.ts";
+// The PTY lives in the development container. Docker stdin transports resize and input messages.
+export const terminalScript = `import os,pty,sys,select,json,fcntl,termios,struct,signal
+pid,fd=pty.fork()
+if pid==0:
+ os.environ['TERM']='xterm-256color'
+ os.execl('/bin/bash','bash','--noprofile','--norc')
+buf=b''
+try:
+ while True:
+  ready,_,_=select.select([fd,sys.stdin.buffer],[],[])
+  if fd in ready:
+   try: data=os.read(fd,65536)
+   except OSError: break
+   if not data: break
+   sys.stdout.buffer.write(data);sys.stdout.buffer.flush()
+  if sys.stdin.buffer in ready:
+   data=os.read(sys.stdin.fileno(),65536)
+   if not data: break
+   buf+=data
+   while b'\\n' in buf:
+    line,buf=buf.split(b'\\n',1)
+    try:
+     msg=json.loads(line)
+     if 'input' in msg: os.write(fd,msg['input'].encode())
+     if 'cols' in msg: fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',msg['rows'],msg['cols'],0,0))
+    except Exception: pass
+finally:
+ try: os.killpg(pid,signal.SIGHUP)
+ except ProcessLookupError: pass
+`;
+interface TerminalState {
+  child: ChildProcessWithoutNullStreams;
+  clients: Set<WebSocket>;
+  output: string;
+}
+export class Terminals {
+  private states = new Map<string, TerminalState>();
+  constructor(private runtime: Runtime) {}
+  active(id: string) {
+    return this.states.has(id);
+  }
+  attach(id: string, ws: WebSocket) {
+    let s = this.states.get(id);
+    if (!s) {
+      const child = spawn(
+        "docker",
+        [
+          "exec",
+          "-i",
+          this.runtime.name(id),
+          "python3",
+          "-u",
+          "-c",
+          terminalScript,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      s = { child, clients: new Set(), output: "" };
+      this.states.set(id, s);
+      const state = s;
+      const chunk = (v: Buffer) => {
+        state.output = (state.output + v.toString()).slice(-100_000);
+        for (const client of state.clients)
+          if (client.readyState === 1) client.send(v);
+      };
+      child.stdout.on("data", chunk);
+      child.stderr.on("data", chunk);
+      child.on("error", (e) => chunk(Buffer.from(String(e))));
+      child.on("close", () => {
+        for (const client of state.clients) client.close();
+        writeFileSync(
+          resolve(this.runtime.directory(id), "logs", "terminal.log"),
+          redact(state.output),
+        );
+        this.states.delete(id);
+      });
+    }
+    ws.send(s.output);
+    s.clients.add(ws);
+    const state = s;
+    ws.on("message", (data) => {
+      try {
+        const b = JSON.parse(data.toString());
+        if (typeof b.input === "string" && b.input.length <= 16384)
+          state.child.stdin.write(JSON.stringify({ input: b.input }) + "\n");
+        else if (
+          Number.isInteger(b.cols) &&
+          Number.isInteger(b.rows) &&
+          b.cols > 0 &&
+          b.cols <= 500 &&
+          b.rows > 0 &&
+          b.rows <= 200
+        )
+          state.child.stdin.write(
+            JSON.stringify({ cols: b.cols, rows: b.rows }) + "\n",
+          );
+      } catch {
+        ws.close(1008);
+      }
+    });
+    ws.on("close", () => state.clients.delete(ws));
+  }
+  async close(id: string) {
+    const s = this.states.get(id);
+    if (!s) return;
+    for (const client of s.clients) client.close();
+    s.child.stdin.end();
+    s.child.kill("SIGTERM");
+    await new Promise<void>((resolve) =>
+      s.child.once("close", () => resolve()),
+    );
+  }
+  async stop() {
+    for (const id of this.states.keys()) await this.close(id);
+  }
+}

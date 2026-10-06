@@ -1,0 +1,697 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Store, entity } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { createApp, previewAccess, previewHost } from "../server/app.ts";
+import { digest } from "../server/auth.ts";
+import type { Config } from "../server/auth.ts";
+import type { Gateway } from "../server/gateway.ts";
+import { defaultDefinition } from "../shared/types.ts";
+const config: Config = {
+  origin: "http://localhost:3080",
+  previewOrigin: "http://preview.localhost:3080",
+  devAuth: true,
+  workerToken: "worker-test-secret",
+  dataDir: "/tmp/test",
+};
+function setup() {
+  const store = new Store(),
+    domain = new Domain(store),
+    project = domain.createProject("local-owner", "Test"),
+    session = domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "Discuss",
+      requestId: "initial",
+    });
+  const calls: any[] = [];
+  const gateway: Gateway = {
+    async call(op, s, e, input) {
+      calls.push({ op, id: s.id, input });
+      if (op === "checkpoint")
+        return { label: "Manual", revision: "a".repeat(40) };
+      if (op === "read") return { content: "file", version: "v" };
+      if (op === "prepare")
+        return {
+          status: "ready",
+          services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+        };
+      return { ok: true };
+    },
+  };
+  const app = createApp(store, config, gateway);
+  const request = (
+    path: string,
+    method = "GET",
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    app.request(config.origin + path, {
+      method,
+      headers: {
+        origin: config.origin,
+        "content-type": "application/json",
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  return { store, domain, project, session, calls, app, request };
+}
+test("owner mutations require origin and worker routes require a distinct credential", async () => {
+  const { request } = setup();
+  assert.equal(
+    (
+      await request(
+        "/api/projects",
+        "POST",
+        { name: "X" },
+        { origin: "http://evil.example" },
+      )
+    ).status,
+    403,
+  );
+  assert.equal((await request("/api/worker/claim", "POST", {})).status, 401);
+  assert.equal(
+    (
+      await request(
+        "/api/worker/claim",
+        "POST",
+        {},
+        { Authorization: "Bearer worker-test-secret" },
+      )
+    ).status,
+    200,
+  );
+});
+test("cross-owner reads and writes are hidden, cross-project docs are rejected", async () => {
+  const { request, domain, session } = setup();
+  const p = domain.createProject("other-owner", "Secret");
+  const s = domain.createSession("other-owner", {
+    projectId: p.id,
+    prompt: "Private",
+    requestId: "private",
+  });
+  assert.equal((await request(`/api/sessions/${s.id}`)).status, 404);
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}`, "PATCH", {
+        contextDocumentIds: ["unknown"],
+      })
+    ).status,
+    400,
+  );
+});
+test("manual writes require handoff, and checkpoints fence editing periods", async () => {
+  const { request, session, calls, store } = setup();
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/file`, "PUT", {
+        path: "a",
+        content: "b",
+        version: "v",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/control`, "POST")).status,
+    200,
+  );
+  assert.equal(store.require("sessions", session.id).writer, "owner");
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/file`, "PUT", {
+        path: "a",
+        content: "b",
+        version: "v",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/control`, "DELETE")).status,
+    200,
+  );
+  assert.equal(store.list("checkpoints", { sessionId: session.id }).length, 2);
+  assert.equal(calls.filter((c) => c.op === "write").length, 1);
+});
+test("preview tokens bind a session and port, expire, and use separate hosts", async () => {
+  const { request, session, store, app } = setup();
+  await request(`/api/sessions/${session.id}/environment/prepare`, "POST");
+  const r = await request(`/api/sessions/${session.id}/preview`, "POST", {
+      port: 5173,
+    }),
+    v = await r.json();
+  const u = new URL(v.url),
+    token = u.searchParams.get("token")!;
+  assert.notEqual(u.hostname, new URL(config.origin).hostname);
+  assert.equal(previewAccess(store, session.id, 5173, token), true);
+  assert.equal(previewAccess(store, "other", 5173, token), false);
+  assert.equal(previewAccess(store, session.id, 9999, token), false);
+  const exchange = await app.request(u.toString());
+  assert.equal(exchange.status, 302);
+  assert.match(exchange.headers.get("set-cookie")!, /SameSite=None/i);
+  assert.match(exchange.headers.get("set-cookie")!, /Secure/);
+  assert.match(exchange.headers.get("set-cookie")!, /Partitioned/);
+  store.put("meta", {
+    ...store.require("meta", `preview:${digest(token)}`),
+    value: JSON.stringify({ sessionId: session.id, port: 5173, expires: 0 }),
+  });
+  assert.equal(previewAccess(store, session.id, 5173, token), false);
+});
+test("development authentication never permits a preview to call workspace APIs", async () => {
+  const { app, session } = setup();
+  const u = previewHost(config, session.id, 5173);
+  u.pathname = "/api/state";
+  const r = await app.request(u.toString());
+  assert.ok([403, 404].includes(r.status));
+});
+test("environment schemas reject injected mounts, infrastructure variables and duplicate services", async () => {
+  const { request, project } = setup();
+  for (const definition of [
+    { ...defaultDefinition(), variables: { WORKER_TOKEN: "bad" } },
+    {
+      ...defaultDefinition(),
+      services: [
+        {
+          name: "db",
+          image: "postgres",
+          port: 5432,
+          environment: {},
+          volumes: ["postgres:/var/lib/postgresql/data"],
+        },
+      ],
+    },
+    {
+      ...defaultDefinition(),
+      services: [
+        { name: "runtime", image: "postgres", port: 5432, environment: {} },
+      ],
+    },
+    {
+      ...defaultDefinition(),
+      build: { dockerfile: "../../Dockerfile", context: "." },
+    },
+    {
+      ...defaultDefinition(),
+      services: [
+        {
+          name: "bad",
+          image: "redis",
+          port: 6379,
+          environment: {},
+          mount: "/var/run/docker.sock",
+        },
+      ],
+    },
+  ])
+    assert.equal(
+      (await request(`/api/projects/${project.id}`, "PATCH", { definition }))
+        .status,
+      400,
+    );
+});
+test("paginated reads are bounded and session view never includes a lease", async () => {
+  const { request, domain, session } = setup();
+  const job = domain.claim()!;
+  const r = await request(`/api/sessions/${session.id}`),
+    body = await r.text();
+  assert.ok(!body.includes(job.execution.leaseToken!));
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/messages?limit=501`)).status,
+    400,
+  );
+});
+test("review-and-fix APIs enforce ownership, writer locks, request deduplication and read-only mode", async () => {
+  const { request, domain, session, store } = setup();
+  const job = domain.claim()!;
+  const path = `/api/sessions/${session.id}/review-fix`;
+  assert.equal(
+    (await request(path, "POST", { requestId: "busy" })).status,
+    409,
+  );
+  domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.equal(
+    (await request(path, "POST", { requestId: "locked" })).status,
+    409,
+  );
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: false,
+    writer: "owner",
+  });
+  assert.equal(
+    (await request(path, "POST", { requestId: "writer" })).status,
+    409,
+  );
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: null,
+  });
+  assert.equal((await request(path, "POST", {})).status, 400);
+  const response = await request(path, "POST", { requestId: "cycle" });
+  assert.equal(response.status, 201);
+  assert.deepEqual(
+    await (await request(path, "POST", { requestId: "cycle" })).json(),
+    await response.json(),
+  );
+  assert.equal(
+    (await request(path, "POST", { requestId: "overlap" })).status,
+    409,
+  );
+  assert.equal(
+    (
+      await request("/api/sessions/missing/review-fix", "POST", {
+        requestId: "cycle",
+      })
+    ).status,
+    404,
+  );
+  assert.equal(store.list("deliveries").length, 0);
+});
+test("only an explicitly requested delivery can claim publication and stale reviews cannot publish", async () => {
+  const { request, domain, session, store } = setup();
+  const j = domain.claim()!;
+  domain.complete(j.execution.id, j.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const d = domain.requestDelivery(session.id, "local-owner"),
+    review = domain.claim()!;
+  domain.complete(review.execution.id, review.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Review",
+    revision: "a".repeat(40),
+    review: { passed: true, findings: [] },
+  });
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  assert.equal(
+    (await request(`/api/worker/deliveries/${d.id}/claim`, "POST", {}, worker))
+      .status,
+    200,
+  );
+  assert.equal(store.require("sessions", session.id).writer, "delivery");
+  assert.equal(
+    (
+      await request(
+        `/api/worker/deliveries/${d.id}`,
+        "POST",
+        {
+          status: "draft",
+          prUrl: "https://github.com/example/app/pull/1",
+          revision: "b".repeat(40),
+        },
+        worker,
+      )
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await request(
+        `/api/worker/deliveries/${d.id}`,
+        "POST",
+        {
+          status: "draft",
+          prUrl: "https://github.com/example/app/pull/1",
+          revision: "a".repeat(40),
+        },
+        worker,
+      )
+    ).status,
+    200,
+  );
+  assert.equal(store.require("sessions", session.id).writer, null);
+});
+test("project documents keep immutable revisions and reject duplicate identities", async () => {
+  const { request, project, store } = setup();
+  const document = {
+    id: "document",
+    name: "Notes",
+    content: "First",
+    version: 1,
+  };
+  assert.equal(
+    (
+      await request(`/api/projects/${project.id}`, "PATCH", {
+        documents: [document],
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await request(`/api/projects/${project.id}`, "PATCH", {
+        documents: [{ ...document, content: "Second", version: 99 }],
+      })
+    ).status,
+    200,
+  );
+  const response = await request(
+    `/api/projects/${project.id}/documents/document/revisions`,
+  );
+  const rows = await response.json();
+  assert.deepEqual(
+    rows.map((r: any) => [r.version, r.content]),
+    [
+      [1, "First"],
+      [2, "Second"],
+    ],
+  );
+  assert.equal(
+    (
+      await request(`/api/projects/${project.id}`, "PATCH", {
+        documents: [document, document],
+      })
+    ).status,
+    400,
+  );
+});
+
+test("manual turn modes control permissions through both owner APIs and never override the session lock", async () => {
+  const { store, project, request } = setup();
+  try {
+    const created = await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Fix this bug",
+      mode: "plan",
+      requestId: "plan-session",
+    });
+    assert.equal(created.status, 201);
+    const s = await created.json();
+    assert.equal(
+      store.list("executions", { sessionId: s.id })[0].editable,
+      false,
+    );
+    assert.equal(store.list("messages", { sessionId: s.id })[0].mode, "plan");
+    const build = await request(`/api/sessions/${s.id}/messages`, "POST", {
+      content: "Go ahead",
+      mode: "build",
+      requestId: "explicit-build",
+    });
+    assert.equal(build.status, 201);
+    const m = await build.json();
+    assert.equal(m.intent, "edit");
+    assert.equal(
+      store
+        .list("executions", { sessionId: s.id })
+        .find((e) => e.messageId === m.id)!.editable,
+      true,
+    );
+    const invalid = await request(`/api/sessions/${s.id}/messages`, "POST", {
+      content: "Fix it",
+      mode: "other",
+      requestId: "invalid-mode",
+    });
+    assert.equal(invalid.status, 400);
+    const contradictory = await request(
+      `/api/sessions/${s.id}/messages`,
+      "POST",
+      {
+        content: "Open a PR",
+        mode: "plan",
+        intent: "deliver",
+        requestId: "plan-deliver",
+      },
+    );
+    assert.equal(contradictory.status, 409);
+    assert.equal(store.list("deliveries", { sessionId: s.id }).length, 0);
+    assert.equal(
+      (await request(`/api/sessions/${s.id}`, "PATCH", { readOnly: true }))
+        .status,
+      200,
+    );
+    assert.equal(
+      (
+        await request(`/api/sessions/${s.id}/messages`, "POST", {
+          content: "Go ahead",
+          mode: "build",
+          requestId: "locked-build",
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await request(`/api/sessions/${s.id}/messages`, "POST", {
+          content: "Fix it",
+          mode: "plan",
+          requestId: "locked-plan",
+        })
+      ).status,
+      201,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("only the authenticated worker reports quota; failed refreshes preserve snapshots and publish durable updates", async () => {
+  const { store, request } = setup();
+  const checkedAt = "2026-10-06T09:00:00.000Z";
+  const report = {
+    provider: "codex",
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 36,
+            windowMinutes: 300,
+            resetsAt: "2026-10-06T14:00:00.000Z",
+          },
+        ],
+      },
+    ],
+    checkedAt,
+  };
+  const headers = { Authorization: "Bearer worker-test-secret" };
+  try {
+    assert.equal(
+      (await request("/api/worker/quotas", "POST", report)).status,
+      401,
+    );
+    assert.equal(
+      (await request("/api/worker/quotas", "POST", report, headers)).status,
+      200,
+    );
+    const state = await (await request("/api/state")).json();
+    assert.equal(state.quotas[0].buckets[0].windows[0].usedPercent, 36);
+    assert.equal(store.events(0).at(-1)!.type, "quota.updated");
+    assert.equal(
+      (
+        await request(
+          "/api/worker/quotas",
+          "POST",
+          { provider: "codex", buckets: [], error: "private-internal-error" },
+          headers,
+        )
+      ).status,
+      200,
+    );
+    const snapshot = store.require("quotas", "codex");
+    assert.equal(snapshot.checkedAt, checkedAt);
+    assert.deepEqual(snapshot.buckets, report.buckets);
+    assert.ok(!JSON.stringify(snapshot).includes("private-internal-error"));
+    const invalid = {
+      ...report,
+      buckets: [
+        { id: "codex", windows: [{ usedPercent: -1, windowMinutes: 300 }] },
+      ],
+    };
+    assert.equal(
+      (await request("/api/worker/quotas", "POST", invalid, headers)).status,
+      400,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("release continues queued work without a separate resume, and PR summary updates do not publish unreviewed code", async () => {
+  const { request, domain, store, session } = setup();
+  const initial = domain.claim()!;
+  domain.complete(initial.execution.id, initial.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  await request(`/api/sessions/${session.id}/control`, "POST");
+  domain.message(session.id, "local-owner", {
+    content: "Add a filter",
+    requestId: "queued-edit",
+    attachments: [],
+  });
+  const released = await request(
+    `/api/sessions/${session.id}/control`,
+    "DELETE",
+  );
+  assert.equal(released.status, 200);
+  assert.equal((await released.json()).status, "queued");
+  const edit = domain.claim()!;
+  domain.complete(edit.execution.id, edit.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  domain.complete(review.execution.id, review.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Review",
+    revision: "a".repeat(40),
+    review: {
+      passed: true,
+      findings: [],
+      summary: "Add a filter excluding hybrids",
+      validation: ["Targeted test passed"],
+    },
+  });
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    revision: "a".repeat(40),
+    prNumber: 1,
+    prUrl: "https://github.com/owner/app/pull/1",
+    status: "blocked",
+    reviewedRevision: undefined,
+  });
+  const path = `/api/sessions/${session.id}/delivery/description`;
+  const result = await request(path, "POST", {
+    summary: "Self-contained summary",
+    requestId: "summary",
+  });
+  assert.equal(result.status, 200);
+  const described = await result.json();
+  assert.equal(described.status, "blocked");
+  assert.equal(described.reviewedRevision, undefined);
+  assert.equal(described.descriptionUpdateRequested, true);
+  assert.equal(described.summary, "Self-contained summary");
+  assert.deepEqual(
+    await (
+      await request(path, "POST", {
+        summary: "Self-contained summary",
+        requestId: "summary",
+      })
+    ).json(),
+    described,
+  );
+  assert.throws(
+    () =>
+      domain.retryDeliveryReview(
+        session.id,
+        "local-owner",
+        "overlapping-delivery",
+      ),
+    /summary update/,
+  );
+});
+
+test("explicit preview refresh reaches the worker and rejects active execution", async () => {
+  const { request, domain, session, calls } = setup();
+  const job = domain.claim()!;
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
+      .status,
+    409,
+  );
+  domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
+      .status,
+    200,
+  );
+  assert.equal(calls.at(-1)!.op, "refresh");
+  assert.equal(calls.at(-1)!.input.force, true);
+});
+
+test("prepare waits for agent and delivery writers but stays available under manual control", async () => {
+  const { request, store, session } = setup();
+  const path = `/api/sessions/${session.id}/environment/prepare`;
+  const claimed = store.require("sessions", session.id);
+  for (const writer of ["agent", "delivery"] as const) {
+    store.put("sessions", { ...claimed, writer });
+    assert.equal((await request(path, "POST")).status, 409);
+  }
+  store.put("sessions", { ...claimed, writer: null, activeExecutionId: "x" });
+  assert.equal((await request(path, "POST")).status, 409);
+  assert.equal(store.require("environments", session.id).status, "new");
+  store.put("sessions", {
+    ...claimed,
+    writer: "owner",
+    activeExecutionId: undefined,
+  });
+  assert.equal((await request(path, "POST")).status, 200);
+});
+
+test("publication renews its lease, and PR summary updates never change delivery status or writer", async () => {
+  const { request, domain, session, store } = setup();
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  const j = domain.claim()!;
+  domain.complete(j.execution.id, j.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const d = domain.requestDelivery(session.id, "local-owner"),
+    review = domain.claim()!;
+  domain.complete(review.execution.id, review.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Review",
+    revision: "a".repeat(40),
+    review: { passed: true, findings: [] },
+  });
+  const heartbeat = `/api/worker/deliveries/${d.id}/heartbeat`;
+  assert.equal((await request(heartbeat, "POST", {}, worker)).status, 409);
+  await request(`/api/worker/deliveries/${d.id}/claim`, "POST", {}, worker);
+  const lease = store.require("meta", `delivery-lease:${d.id}`);
+  store.put("meta", {
+    ...lease,
+    value: JSON.stringify({ expires: Date.now() + 1000 }),
+  });
+  assert.equal((await request(heartbeat, "POST", {}, worker)).status, 200);
+  assert.ok(
+    JSON.parse(store.require("meta", `delivery-lease:${d.id}`).value).expires >
+      Date.now() + 60_000,
+  );
+  const update = (body: unknown) =>
+    request(`/api/worker/deliveries/${d.id}`, "POST", body, worker);
+  assert.equal(
+    (await update({ descriptionUpdateRequested: false, error: "x" })).status,
+    400,
+  );
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    descriptionUpdateRequested: true,
+    descriptionError: "Earlier failure",
+  });
+  assert.equal(
+    (await update({ descriptionUpdateRequested: false })).status,
+    200,
+  );
+  const after = store.require("deliveries", d.id);
+  assert.equal(after.status, "ready");
+  assert.equal(after.descriptionUpdateRequested, false);
+  assert.equal(after.descriptionError, undefined);
+  assert.equal(store.require("sessions", session.id).writer, "delivery");
+  assert.ok(store.get("meta", `delivery-lease:${d.id}`));
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    status: "reviewing",
+  });
+  assert.equal(
+    (
+      await update({
+        descriptionUpdateRequested: false,
+        descriptionError: "PR head changed",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(store.require("deliveries", d.id).status, "reviewing");
+});

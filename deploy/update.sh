@@ -26,6 +26,7 @@ install -m 0644 "$release/deploy/ai-workspace.service" /etc/systemd/system/
 install -m 0644 "$release/deploy/ai-workspace-worker.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable ai-workspace ai-workspace-worker caddy
+systemctl stop ai-workspace-worker
 systemctl restart ai-workspace
 healthy=false
 for attempt in $(seq 1 30); do

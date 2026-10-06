@@ -1,215 +1,871 @@
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { createServer } from "node:http";
+import { getRequestListener } from "@hono/node-server";
+import { Hono } from "hono";
+import { WebSocketServer } from "ws";
+import { spawn } from "node:child_process";
 import {
-  executeJob,
-  containerName,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  readdirSync,
+  lstatSync,
+} from "node:fs";
+import { resolve } from "node:path";
+import { randomUUID, randomBytes } from "node:crypto";
+import { z } from "zod";
+import { Runtime, hash } from "./runtime.ts";
+import {
   command,
-  type Job,
+  credentials,
+  returnCredentials,
+  harnessArgs,
   type WorkerConfig,
-  type ExecutionResult,
 } from "./execution.ts";
-import { updateAgentImage, harnessCatalogs } from "./harnesses.ts";
-import { applyPullRequestActions, readPullRequest } from "./github-pulls.ts";
-import type { PullRequestActions, PullRequestTarget } from "./pull-requests.ts";
-const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3000";
-const token = process.env.WORKER_TOKEN;
+import {
+  contextFor,
+  promptFor,
+  turnCommitMessage,
+  shouldRunFullTests,
+} from "./turn-context.ts";
+import { parseProvider, progressEvent, reviewVerdict } from "./providers.ts";
+import { loadProviderPhase, saveProviderPhase } from "./provider-phase.ts";
+import { DomainError, ensure, redact } from "./domain.ts";
+import { secureEqual } from "./auth.ts";
+import { Terminals } from "./terminal.ts";
+import {
+  publish,
+  observe,
+  updateDescription,
+  type DeliveryTarget,
+} from "./delivery.ts";
+import { harnessCatalogs } from "./harnesses.ts";
+import { readCodexQuota } from "./quotas.ts";
+import type { Job, Session, Environment, Project } from "../shared/types.ts";
+const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
+  token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
 const config: WorkerConfig = {
-  root: resolve(process.env.EXECUTION_DIR || "./data/executions"),
+  root: resolve(process.env.EXECUTION_DIR || "./data/workbench-runtime"),
   repositoryRoot: resolve(process.env.REPOSITORY_ROOT || "./repositories"),
   image: process.env.AGENT_IMAGE || "workspace-agent:local",
   codexAuthFile: process.env.CODEX_AUTH_FILE,
   claudeCredentialsFile: process.env.CLAUDE_CREDENTIALS_FILE,
   deliveryToken: process.env.DELIVERY_TOKEN,
 };
-mkdirSync(config.root, { recursive: true, mode: 0o700 });
+const runtime = new Runtime(config),
+  terminals = new Terminals(runtime),
+  workerId = randomUUID(),
+  scope = hash(config.root).slice(0, 16);
 async function api(path: string, body: unknown = {}) {
-  const response = await fetch(`${url}/api/worker${path}`, {
+  const r = await fetch(`${url}/api/worker${path}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(30_000),
   });
-  if (!response.ok)
-    throw new Error(`Worker API ${response.status}: ${await response.text()}`);
-  return response.json();
+  const v = await r.json();
+  if (!r.ok)
+    throw new DomainError(
+      v.error || `Worker API returned ${r.status}`,
+      r.status,
+    );
+  return v;
 }
 let stopping = false;
-const active = new Map<string, Promise<void>>();
-async function run(job: Job) {
-  const heartbeat = setInterval(() => {
-    void api(`/runs/${job.run.id}/heartbeat`, {
-      leaseToken: job.run.leaseToken,
-    }).catch((error) => console.error(String(error)));
-  }, 20_000);
-  try {
-    let result: ExecutionResult;
-    try {
-      const github =
-        config.deliveryToken || !job.context.repository
-          ? undefined
-          : ((await api("/github/token")) as { token?: string });
-      result = await executeJob(
-        job,
-        { ...config, deliveryToken: config.deliveryToken || github?.token },
-        command,
-        async () => {
-          job.run.agentStarted = true;
-          await api(`/runs/${job.run.id}/heartbeat`, {
-            leaseToken: job.run.leaseToken,
-            agentStarted: true,
-          });
-        },
-        (progress) =>
-          api(`/runs/${job.run.id}/heartbeat`, {
-            leaseToken: job.run.leaseToken,
-            progress,
-          }),
+const active = new Map<
+  string,
+  { job: Job; promise: Promise<void>; interrupt: () => Promise<void> }
+>();
+const capabilities = new Map<string, { job: Job; expires: number }>();
+async function current(
+  id: string,
+): Promise<{ session: Session; environment: Environment; project: Project }> {
+  return api(`/session/${id}`);
+}
+async function interruptSession(id: string) {
+  await Promise.all(
+    [...active.values()]
+      .filter((x) => x.job.session.id === id)
+      .map((x) => x.interrupt()),
+  );
+  await Promise.all(
+    [...active.values()]
+      .filter((x) => x.job.session.id === id)
+      .map((x) => x.promise),
+  );
+}
+async function operate(operation: string, id: string, input: any) {
+  const { session: s, environment: e, project: p } = await current(id);
+  if (["write", "command", "restore"].includes(operation))
+    ensure(
+      s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
+      "Manual writer required",
+      409,
+    );
+  switch (operation) {
+    case "configure":
+      ensure(
+        !s.activeExecutionId &&
+          s.writer !== "delivery" &&
+          s.writer !== "handoff",
+        "Stop active work before configuration",
+        409,
       );
-    } catch (error) {
-      await command("docker", [
-        "stop",
-        "--time",
-        "20",
-        containerName(job.run.id),
-        `${containerName(job.run.id)}-system`,
-      ]);
-      result = {
-        status: stopping ? "paused" : "failed",
-        output: String(error),
-        agentStarted: job.run.agentStarted || false,
-      };
-    }
-    if (stopping && result.status !== "succeeded") {
-      result.status = "paused";
-      result.retryAt = undefined;
-      result.stopReason = "interrupted";
-    }
-    // A failed response never starts new execution: executeJob reconciles the durable result on resume.
-    await api(`/runs/${job.run.id}/complete`, {
-      ...result,
-      output: result.output.slice(-200_000),
-      leaseToken: job.run.leaseToken,
-    });
-  } catch (error) {
-    console.error(`Run ${job.run.id}: ${String(error)}`);
-  } finally {
-    clearInterval(heartbeat);
-    active.delete(job.run.id);
+      await terminals.close(id);
+      return runtime.configure(id, input.definition);
+    case "prepare":
+      ensure(
+        !s.activeExecutionId && s.writer !== "agent" && s.writer !== "delivery",
+        "Stop active work before preparing the environment",
+        409,
+      );
+      return runtime.prepare(
+        s,
+        e,
+        p,
+        config.deliveryToken || (await api("/github/token")).token,
+      );
+    case "files":
+      return runtime.files(
+        id,
+        z.boolean().optional().parse(input.includeIgnored) ?? false,
+      );
+    case "refresh":
+      ensure(
+        !s.activeExecutionId && (!s.writer || s.writer === "owner"),
+        "Stop active work before rebuilding preview",
+        409,
+      );
+      return runtime.refreshPreview(id, input.force === true);
+    case "read":
+      return runtime.read(id, z.string().parse(input.path));
+    case "write":
+      return runtime.write(
+        id,
+        z.string().parse(input.path),
+        z.string().max(1_000_000).parse(input.content),
+        z.string().parse(input.version),
+      );
+    case "diff":
+      return runtime.diff(id);
+    case "logs":
+      return runtime.logs(id);
+    case "checkpoint":
+      ensure(!s.activeExecutionId, "Agent still holds writer", 409);
+      return runtime.checkpoint(id, z.string().max(200).parse(input.label));
+    case "restore":
+      return runtime.restore(id, z.string().parse(input.revision));
+    case "command":
+      return runtime.exec(id, z.string().max(20_000).parse(input.script));
+    case "interrupt":
+      await interruptSession(id);
+      return { ok: true };
+    case "terminal-close":
+      await terminals.close(id);
+      return { ok: true };
+    case "sleep":
+      ensure(!s.writer && !s.activeExecutionId, "Environment is busy", 409);
+      return runtime.sleep(id);
+    case "reset-data":
+      ensure(!s.writer && !s.activeExecutionId, "Environment is busy", 409);
+      await runtime.sleep(id);
+      return runtime.resetData(id);
+    default:
+      throw new DomainError("Unsupported environment operation");
   }
 }
-async function shutdown() {
+const app = new Hono();
+app.onError((e, c) =>
+  c.json(
+    { error: redact(e.message) },
+    (e instanceof DomainError ? e.status : 400) as any,
+  ),
+);
+app.post("/rpc", async (c) => {
+  ensure(
+    secureEqual(c.req.header("authorization") || "", `Bearer ${token}`),
+    "Worker authorization required",
+    401,
+  );
+  const b = z
+    .object({
+      operation: z.string(),
+      session: z.object({ id: z.string() }),
+      input: z.unknown().optional(),
+    })
+    .parse(await c.req.json());
+  return c.json(await operate(b.operation, b.session.id, b.input || {}));
+});
+// Short-lived capabilities bind agent tools to exactly one active execution; no infrastructure credential is exposed.
+app.post("/tools", async (c) => {
+  const cap = capabilities.get(
+    (c.req.header("authorization") || "").replace(/^Bearer /, ""),
+  );
+  ensure(cap && cap.expires > Date.now(), "Session capability expired", 401);
+  const { execution: e, session: s } = cap.job;
+  await api(`/executions/${e.id}/context`, { leaseToken: e.leaseToken });
+  const b = z
+    .object({
+      operation: z.enum([
+        "diagnostics",
+        "logs",
+        "diff",
+        "artifact",
+        "environment",
+        "command",
+      ]),
+      command: z.string().max(20_000).optional(),
+      artifact: z
+        .object({
+          kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
+          name: z.string().max(200),
+          content: z.string().max(6_000_000),
+          mime: z.string().max(100),
+        })
+        .optional(),
+    })
+    .parse(await c.req.json());
+  if (b.operation === "environment" || b.operation === "command") {
+    const state = await current(s.id);
+    ensure(
+      e.editable && !state.session.readOnly && state.session.writer === "agent",
+      "This execution does not hold a writable session capability",
+      409,
+    );
+    if (b.operation === "command") {
+      ensure(b.command, "Command is required");
+      const result = await runtime.exec(s.id, b.command);
+      await api(`/executions/${e.id}/evidence`, {
+        leaseToken: e.leaseToken,
+        artifact: {
+          kind: "test",
+          name: b.command.slice(0, 100),
+          content: `Exit code: ${result.code}\n${result.output}`,
+          mime: "text/plain",
+        },
+      });
+      return c.json(result);
+    }
+    const definition = runtime.infer(
+      s.id,
+      runtime.state(s.id)?.definition ?? state.environment.definition,
+    );
+    await runtime.configure(s.id, definition);
+    const result = await runtime.prepare(
+      state.session,
+      state.environment,
+      state.project,
+    );
+    await api(`/executions/${e.id}/evidence`, {
+      leaseToken: e.leaseToken,
+      environment: pickEnvironment(result),
+    });
+    return c.json(pickEnvironment(result));
+  }
+  if (b.operation === "diagnostics")
+    return c.json(
+      await api(`/executions/${e.id}/context`, { leaseToken: e.leaseToken }),
+    );
+  if (b.operation === "logs") return c.json(await runtime.logs(s.id));
+  if (b.operation === "diff") return c.json(await runtime.diff(s.id));
+  ensure(b.artifact, "Artifact content is required");
+  return c.json(
+    await api(`/executions/${e.id}/evidence`, {
+      leaseToken: e.leaseToken,
+      artifact: b.artifact,
+    }),
+  );
+});
+const server = createServer(getRequestListener(app.fetch)),
+  sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+server.on("upgrade", async (req, socket, head) => {
+  try {
+    ensure(
+      secureEqual(req.headers.authorization || "", `Bearer ${token}`),
+      "Unauthorized",
+      401,
+    );
+    const m = /^\/terminal\/([a-zA-Z0-9-]+)$/.exec(req.url || "");
+    ensure(m, "Unknown terminal");
+    const { session: s } = await current(m[1]);
+    ensure(
+      s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
+      "Manual writer required",
+    );
+    sockets.handleUpgrade(req, socket, head, (ws) => {
+      terminals.attach(s.id, ws);
+      const timer = setInterval(() => {
+        void current(s.id)
+          .then((v) => {
+            if (v.session.writer !== "owner" || v.session.activeExecutionId)
+              void terminals.close(s.id);
+          })
+          .catch(() => ws.close());
+      }, 2000);
+      ws.on("close", () => clearInterval(timer));
+    });
+  } catch {
+    socket.destroy();
+  }
+});
+server.listen(
+  Number(process.env.WORKER_PORT || 3081),
+  process.env.WORKER_HOST || "0.0.0.0",
+);
+function executionName(job: Job) {
+  return `workbench-exec-${job.execution.id}`;
+}
+async function execute(job: Job) {
+  const e = job.execution,
+    id = job.session.id,
+    runDir = resolve(runtime.directory(id), "executions", e.id);
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const saved = resolve(runDir, "result.json");
+  let stopped = false;
+  const cap = randomBytes(32).toString("hex");
+  const interrupt = async () => {
+    stopped = true;
+    await command("docker", ["stop", "--time", "10", executionName(job)]);
+  };
+  const activeEntry = active.get(e.id);
+  if (activeEntry) activeEntry.interrupt = interrupt;
+  let latestReply = "",
+    latestProgress = "Preparing environment",
+    dirty = false,
+    reporting = false;
+  const heartbeat = async () => {
+    if (reporting) return;
+    reporting = true;
+    try {
+      const r = await api(`/executions/${e.id}/heartbeat`, {
+        leaseToken: e.leaseToken,
+        ...(dirty ? { progress: latestProgress, reply: latestReply } : {}),
+      });
+      dirty = false;
+      if (r.interrupt) await interrupt();
+    } catch (error) {
+      if (error instanceof DomainError && error.status === 409)
+        await interrupt();
+    } finally {
+      reporting = false;
+    }
+  };
+  const timer = setInterval(() => void heartbeat(), 3000);
+  const evidence = (body: unknown) =>
+    api(`/executions/${e.id}/evidence`, {
+      leaseToken: e.leaseToken,
+      ...(body as object),
+    });
+  try {
+    if (existsSync(saved)) {
+      const result = JSON.parse(readFileSync(saved, "utf8"));
+      if (
+        e.kind !== "review" ||
+        result.revision === (await runtime.revision(id))
+      ) {
+        await api(`/executions/${e.id}/complete`, {
+          ...result,
+          leaseToken: e.leaseToken,
+        });
+        return;
+      }
+    }
+    ensure(
+      e.model.trim(),
+      "Choose an explicit model in Settings before running this provider",
+    );
+    if (runtime.state(id)?.status !== "ready")
+      await evidence({
+        environment: {
+          ...pickEnvironment(runtime.state(id)),
+          status: "preparing",
+          services: [],
+        },
+      });
+    let state = await runtime.prepare(
+      job.session,
+      job.environment,
+      job.project,
+      config.deliveryToken || (await api("/github/token")).token,
+    );
+    await evidence({ environment: pickEnvironment(state) });
+    ensure(!stopped, "Agent was interrupted during environment preparation");
+    const checkpoint = await runtime.checkpoint(
+      id,
+      `Before ${e.kind}`,
+      "Save manual changes",
+    );
+    await evidence({ checkpoint });
+    const continuation =
+      e.kind === "review" || e.attempt > 1
+        ? undefined
+        : await nativeContinuation(job);
+    const ctx = resolve(runDir, "context");
+    mkdirSync(ctx, { recursive: true, mode: 0o755 });
+    const diagnostics = await api(`/executions/${e.id}/context`, {
+      leaseToken: e.leaseToken,
+    });
+    writeFileSync(
+      resolve(ctx, "context.json"),
+      JSON.stringify(
+        contextFor(
+          job,
+          diagnostics.diagnostics,
+          runtime.state(id),
+          continuation?.history,
+        ),
+        null,
+        2,
+      ),
+      { mode: 0o644 },
+    );
+    const attachmentDir = resolve(ctx, "attachments");
+    mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
+    for (const a of job.artifacts.filter(
+      (a) => a.kind === "attachment" || a.kind === "screenshot",
+    ))
+      writeFileSync(
+        resolve(attachmentDir, a.id),
+        Buffer.from(a.content, "base64"),
+        { mode: 0o644 },
+      );
+    const home = resolve(
+      runtime.directory(id),
+      "agent-homes",
+      e.kind === "review" ? e.id : e.harness,
+    );
+    mkdirSync(home, { recursive: true, mode: 0o755 });
+    let parsed = loadProviderPhase(
+      runDir,
+      e.harness,
+      e.kind,
+      checkpoint.revision,
+    );
+    let code = 0,
+      stderr = "";
+    if (!parsed) {
+      writeFileSync(
+        resolve(runDir, "context-state.json"),
+        JSON.stringify({
+          messageIds: job.messages.map((m) => m.id),
+          artifactIds: job.artifacts.map((a) => a.id),
+        }),
+        { mode: 0o600 },
+      );
+      credentials(config, e.harness, home);
+      const before = await api(`/executions/${e.id}/context`, {
+        leaseToken: e.leaseToken,
+      });
+      if (before.session.readOnly || before.session.writer !== "agent")
+        ensure(!e.editable, "Session no longer authorizes writes", 409);
+      const native = continuation?.nativeId;
+      capabilities.set(cap, { job, expires: Date.now() + 2 * 3600_000 });
+      const snapshot =
+        e.kind === "review"
+          ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
+          : {
+              repo: runtime.repo(id),
+              git: resolve(runtime.directory(id), "git"),
+            };
+      const args = [
+        "run",
+        "--rm",
+        "--name",
+        executionName(job),
+        "--label",
+        `workbench.worker=${scope}`,
+        "--label",
+        "workbench.role=agent",
+        "--label",
+        `workbench.session=${id}`,
+        "--init",
+        "--user",
+        `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2048m",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,noexec,size=512m",
+        "--network",
+        runtime.name(id, "network"),
+        "--add-host",
+        "host.docker.internal:host-gateway",
+        "-e",
+        "HOME=/home/agent",
+        "-e",
+        "CODEX_HOME=/home/agent/.codex",
+        "-e",
+        "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+        ...Object.entries(state.definition.variables).flatMap(
+          ([key, value]) => ["-e", `${key}=${value}`],
+        ),
+        "-e",
+        `WORKBENCH_CAPABILITY=${cap}`,
+        "-e",
+        `WORKBENCH_TOOLS_URL=http://host.docker.internal:${process.env.WORKER_PORT || 3081}/tools`,
+        "--mount",
+        `type=bind,src=${snapshot.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
+        "--mount",
+        `type=bind,src=${snapshot.git},dst=/repo/.git,readonly`,
+        "--mount",
+        `type=bind,src=${home},dst=/home/agent`,
+        "--mount",
+        `type=bind,src=${ctx},dst=/context,readonly`,
+        "-w",
+        "/repo",
+        config.image,
+        ...harnessArgs({ ...e, sessionId: native }, promptFor(job)),
+      ];
+      let log = "",
+        lineBuffer = "";
+      code = await new Promise<number>((done, reject) => {
+        const child = spawn("docker", args, {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.on("error", reject);
+        child.stdout.on("data", (b) => {
+          log = (log + b).slice(-2_000_000);
+          lineBuffer += b.toString();
+          const lines = lineBuffer.split("\n");
+          lineBuffer = lines.pop() || "";
+          for (const line of lines) {
+            const p = progressEvent(e.harness, line);
+            if (p.reply !== undefined) {
+              latestReply =
+                e.harness === "claude" ? latestReply + p.reply : p.reply;
+              dirty = true;
+            }
+            if (p.progress) {
+              latestProgress = p.progress;
+              dirty = true;
+            }
+          }
+        });
+        child.stderr.on("data", (b) => (stderr = (stderr + b).slice(-50_000)));
+        child.on("close", (code) => done(code ?? 1));
+      });
+      returnCredentials(config, e.harness, home);
+      parsed = parseProvider(e.harness, log);
+      saveProviderPhase(
+        runDir,
+        e.harness,
+        e.kind,
+        checkpoint.revision,
+        parsed,
+        code,
+        stopped,
+      );
+      writeFileSync(
+        resolve(runDir, "provider.log"),
+        redact(log + "\n" + stderr),
+        { mode: 0o600 },
+      );
+    }
+    let revision = checkpoint.revision;
+    if (e.editable) {
+      const after = await runtime.checkpoint(
+        id,
+        "After changes",
+        turnCommitMessage(job),
+      );
+      revision = after.revision;
+      await evidence({ checkpoint: after });
+    }
+    if (e.editable && !stopped) {
+      state = runtime.state(id) ?? state;
+      const inferred = runtime.infer(id, state.definition);
+      if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
+        await runtime.configure(id, inferred);
+        state = await runtime.prepare(
+          job.session,
+          job.environment,
+          job.project,
+        );
+        await evidence({ environment: pickEnvironment(state) });
+      }
+    }
+    const changed = revision !== checkpoint.revision;
+    if (e.editable && changed && state.definition.refresh && !stopped) {
+      state = await runtime.refreshPreview(id);
+      await evidence({ environment: pickEnvironment(state) });
+    }
+    const diff = await runtime.diff(id);
+    await evidence({
+      artifact: {
+        kind: "diff",
+        name: "Current changes",
+        mime: "text/plain",
+        content: diff.content.slice(-200_000),
+        revision,
+      },
+    });
+    let validationFailed = false;
+    if (
+      e.editable &&
+      shouldRunFullTests(job, changed, state.definition) &&
+      !stopped
+    ) {
+      const test = await runtime.exec(id, state.definition.test);
+      validationFailed = test.code !== 0;
+      await evidence({
+        artifact: {
+          kind: "test",
+          name: state.definition.test,
+          mime: "text/plain",
+          content: `Exit code: ${test.code}\n${test.output}`,
+          revision,
+        },
+      });
+    }
+    const review =
+      e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
+    const result = {
+      status: stopped
+        ? "paused"
+        : parsed.limited
+          ? "paused"
+          : code === 0 && !parsed.failed && !validationFailed
+            ? "succeeded"
+            : "failed",
+      output: redact(parsed.output).slice(-200_000),
+      sessionId: parsed.nativeId,
+      actualModel: parsed.actualModel,
+      error: stopped
+        ? "Interrupted by owner or worker shutdown"
+        : parsed.limited
+          ? "Provider limit reached; resume after the limit resets"
+          : validationFailed
+            ? "Configured validation command failed; inspect the test artifact"
+            : code !== 0 || parsed.failed
+              ? redact(stderr || parsed.output).slice(-5000)
+              : undefined,
+      retryAt: parsed.limited
+        ? new Date(Date.now() + 60 * 60_000).toISOString()
+        : undefined,
+      revision,
+      review,
+      question: e.kind === "turn" && /\?\s*$/.test(parsed.output),
+    };
+    if (result.status === "succeeded") {
+      writeFileSync(saved, JSON.stringify(result), { mode: 0o600 });
+      writeFileSync(
+        resolve(runDir, "native.json"),
+        JSON.stringify({
+          harness: e.harness,
+          kind: e.kind,
+          nativeId: parsed.nativeId,
+        }),
+        { mode: 0o600 },
+      );
+    }
+    await api(`/executions/${e.id}/complete`, {
+      ...result,
+      leaseToken: e.leaseToken,
+    });
+  } catch (error) {
+    if (runtime.state(id)?.status === "failed")
+      await evidence({
+        environment: {
+          ...pickEnvironment(runtime.state(id)),
+          error: redact(String(error)).slice(-5000),
+        },
+      }).catch(() => {});
+    await command("docker", ["stop", "--time", "10", executionName(job)]);
+    await api(`/executions/${e.id}/complete`, {
+      leaseToken: e.leaseToken,
+      status: stopped || stopping ? "paused" : "failed",
+      output: redact(String(error)),
+      error: redact(String(error)).slice(-5000),
+    }).catch(() => {});
+  } finally {
+    clearInterval(timer);
+    capabilities.delete(cap);
+    active.delete(e.id);
+  }
+}
+function pickEnvironment(state: any) {
+  if (!state) return {};
+  return {
+    status: state.status,
+    definition: state.definition,
+    baseRevision: state.baseRevision,
+    revision: state.revision,
+    services: state.services,
+    generation: state.generation,
+    previewRevision: state.previewRevision,
+  };
+}
+async function nativeContinuation(job: Job) {
+  const root = resolve(runtime.directory(job.session.id), "executions");
+  if (!existsSync(root)) return;
+  const dirs = readdirSync(root)
+    .filter((id) => id !== job.execution.id)
+    .map((id) => resolve(root, id))
+    .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
+  for (const dir of dirs) {
+    try {
+      const r = JSON.parse(readFileSync(resolve(dir, "native.json"), "utf8"));
+      if (
+        r.harness === job.execution.harness &&
+        r.kind !== "review" &&
+        typeof r.nativeId === "string" &&
+        r.nativeId
+      ) {
+        let history;
+        try {
+          history = JSON.parse(
+            readFileSync(resolve(dir, "context-state.json"), "utf8"),
+          );
+        } catch {}
+        return { nativeId: r.nativeId as string, history };
+      }
+    } catch {}
+  }
+}
+let lastMaintenance = 0;
+let nextQuotaRefresh = 0,
+  quotaRefresh: Promise<unknown> | undefined;
+function refreshQuota() {
+  if (quotaRefresh || stopping) return;
+  nextQuotaRefresh = Date.now() + 120_000;
+  quotaRefresh = readCodexQuota(config)
+    .then((report) => api("/quotas", report))
+    .catch(() =>
+      api("/quotas", {
+        provider: "codex",
+        buckets: [],
+        error: "Quota refresh failed",
+      }).catch(() => {}),
+    )
+    .finally(() => {
+      quotaRefresh = undefined;
+    });
+}
+async function maintenance() {
+  if (Date.now() >= nextQuotaRefresh) refreshQuota();
+  await api("/status", { id: workerId, status: "ready" });
+  const environments = await api("/environments");
+  for (const { environment: e, session: s } of environments)
+    if (
+      e.status === "ready" &&
+      !s.writer &&
+      !s.activeExecutionId &&
+      !terminals.active(s.id) &&
+      Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000
+    ) {
+      await runtime.sleep(s.id);
+      await api(`/environments/${s.id}/sleep`);
+    }
+  const targets: DeliveryTarget[] = await api("/deliveries");
+  for (const target of targets) {
+    const { delivery: d } = target;
+    try {
+      const secret = config.deliveryToken || (await api("/github/token")).token;
+      ensure(secret, "Connect GitHub to deliver or follow a pull request");
+      if (d.descriptionUpdateRequested) {
+        await updateDescription(target, secret);
+        await api(`/deliveries/${d.id}`, { descriptionUpdateRequested: false });
+      } else if (d.status === "ready") {
+        let claimed: DeliveryTarget;
+        try {
+          claimed = await api(`/deliveries/${d.id}/claim`);
+        } catch (error) {
+          // The session is briefly busy or the delivery changed; reconsider it on the next maintenance pass.
+          if (error instanceof DomainError && error.status === 409) continue;
+          throw error;
+        }
+        const lease = setInterval(
+          () => void api(`/deliveries/${d.id}/heartbeat`).catch(() => {}),
+          30_000,
+        );
+        try {
+          const result = await publish(runtime, claimed, secret);
+          await api(`/deliveries/${d.id}`, result);
+        } finally {
+          clearInterval(lease);
+        }
+      } else if (d.prNumber) {
+        const result = await observe(target, secret);
+        if ("feedback" in result)
+          await api(`/deliveries/${d.id}/feedback`, {
+            content: result.feedback,
+            at: "at" in result ? result.at : undefined,
+            checks: "checks" in result ? result.checks : undefined,
+          });
+        else await api(`/deliveries/${d.id}`, result);
+      }
+    } catch (error) {
+      await api(`/deliveries/${d.id}`, {
+        ...(d.descriptionUpdateRequested
+          ? {
+              descriptionUpdateRequested: false,
+              descriptionError: redact(String(error)).slice(-5000),
+            }
+          : { status: "blocked", error: redact(String(error)).slice(-5000) }),
+      }).catch(() => {});
+    }
+  }
+}
+async function stop() {
   if (stopping) return;
   stopping = true;
-  await Promise.all(
-    [...active.keys()].map((id) =>
-      command("docker", [
-        "stop",
-        "--time",
-        "20",
-        containerName(id),
-        `${containerName(id)}-system`,
-      ]),
-    ),
-  );
-  await Promise.all(active.values());
+  await api("/status", { id: workerId, status: "stopping" }).catch(() => {});
+  await Promise.all([...active.values()].map((x) => x.interrupt()));
+  await Promise.all([...active.values()].map((x) => x.promise));
+  await quotaRefresh;
+  await terminals.stop();
+  for (const ws of sockets.clients) ws.close();
+  server.close();
+  server.closeAllConnections();
 }
-// New runs pick up a newer harness as soon as it is verified; running
-// containers keep the image they started with.
-const harnessCheckInterval = 6 * 3600_000;
-let harnessCheck: Promise<void> | undefined;
-let lastHarnessCheck = 0;
-async function refreshHarnesses() {
-  let updateError: string | undefined;
-  try {
-    const { updated, versions } = await updateAgentImage({
-      image: config.image,
-      dockerfile: resolve("deploy/agent.Dockerfile"),
-    });
-    if (updated)
-      console.log(
-        `Agent image now has Codex ${versions.codex} and Claude Code ${versions.claude}`,
-      );
-  } catch (error) {
-    updateError = String(error);
-    console.error(
-      `Harness update failed; keeping the current image: ${updateError}`,
-    );
-  }
-  try {
-    const catalogs = await harnessCatalogs(config);
-    await api("/harnesses", {
-      catalogs: catalogs.map((catalog) => ({ ...catalog, updateError })),
-    });
-  } catch (error) {
-    console.error(`Harness catalog: ${String(error)}`);
-  }
-}
-// Pull requests are followed from here, with the delivery credential, so the
-// application never calls GitHub on a work item's behalf.
-const pullRequestInterval = 30_000;
-let pullRequestWatch: Promise<void> | undefined;
-let lastPullRequestWatch = 0;
-async function watchPullRequests() {
-  const targets = (await api("/pull-requests")) as PullRequestTarget[];
-  if (!targets.length) return;
-  const token =
-    config.deliveryToken ||
-    ((await api("/github/token")) as { token?: string }).token;
-  for (const target of targets) {
-    try {
-      if (!token)
-        throw new Error(
-          "Connect GitHub in the workspace to follow this pull request",
-        );
-      const { nodeId, ...observation } = await readPullRequest(target, token);
-      const actions = (await api(`/pull-requests/${target.workItemId}`, {
-        observation,
-      })) as PullRequestActions;
-      await applyPullRequestActions(target, nodeId, actions, token);
-    } catch (error) {
-      await api(`/pull-requests/${target.workItemId}`, {
-        error: String(error).slice(0, 1000),
-      }).catch((reported) => console.error(String(reported)));
-    }
-  }
-}
-process.on("SIGTERM", () => void shutdown());
-process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void stop());
+process.on("SIGINT", () => void stop());
+// Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
+const orphans = await command("docker", [
+  "ps",
+  "-q",
+  "--filter",
+  `label=workbench.worker=${scope}`,
+  "--filter",
+  "label=workbench.role=agent",
+]);
+if (orphans.stdout.trim())
+  await command("docker", [
+    "stop",
+    "--time",
+    "10",
+    ...orphans.stdout.trim().split("\n"),
+  ]);
+void harnessCatalogs(config)
+  .then((v) => api("/harnesses", v))
+  .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
 while (!stopping) {
-  if (!harnessCheck && Date.now() - lastHarnessCheck > harnessCheckInterval) {
-    lastHarnessCheck = Date.now();
-    harnessCheck = refreshHarnesses().finally(() => {
-      harnessCheck = undefined;
-    });
-  }
-  if (
-    !pullRequestWatch &&
-    Date.now() - lastPullRequestWatch > pullRequestInterval
-  ) {
-    lastPullRequestWatch = Date.now();
-    pullRequestWatch = watchPullRequests()
-      .catch((error) => console.error(`Pull requests: ${String(error)}`))
-      .finally(() => {
-        pullRequestWatch = undefined;
-      });
-  }
   try {
-    const job = (await api("/claim")) as Job | null;
-    if (job && stopping) {
-      await api(`/runs/${job.run.id}/complete`, {
-        leaseToken: job.run.leaseToken,
-        status: "paused",
-        stopReason: "interrupted",
-        output: "Worker stopped before execution began. Resume when ready.",
-      });
-    } else if (job && !active.has(job.run.id)) active.set(job.run.id, run(job));
+    if (Date.now() - lastMaintenance > 20_000) {
+      lastMaintenance = Date.now();
+      await maintenance();
+    }
+    if (stopping) break;
+    const job: Job | null = await api("/claim");
+    if (job) {
+      const entry = {
+        job,
+        promise: Promise.resolve(),
+        interrupt: async () => {
+          await command("docker", ["stop", "--time", "10", executionName(job)]);
+        },
+      };
+      active.set(job.execution.id, entry);
+      entry.promise = execute(job);
+    }
   } catch (error) {
-    console.error(String(error));
+    console.error(redact(String(error)));
   }
-  // A short idle wait keeps chat turns responsive; claiming is one cheap request.
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await new Promise((r) => setTimeout(r, 500));
 }

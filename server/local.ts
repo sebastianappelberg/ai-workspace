@@ -30,7 +30,7 @@ export function setupLocal(root: string): string {
     const token = randomBytes(32).toString("hex");
     writeFileSync(
       path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/data\nEXECUTION_DIR=.local/executions\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; edit roles in Settings after first launch.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n`,
+      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; choose provider and review models in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n`,
       { flag: "wx", mode: 0o600 },
     );
   }
@@ -41,8 +41,8 @@ export function loadLocal(root: string): LocalConfig {
   const envFile = setupLocal(root);
   const env = parseEnv(readFileSync(envFile, "utf8"));
   const port = Number(env.PORT || "3080");
-  if (!Number.isInteger(port) || port < 1024 || port > 65535)
-    throw new Error("PORT in .env.local must be an integer from 1024 to 65535");
+  if (!Number.isInteger(port) || port < 1024 || port > 65534)
+    throw new Error("PORT in .env.local must be an integer from 1024 to 65534");
   if (!/^[a-f0-9]{64}$/.test(env.WORKER_TOKEN || ""))
     throw new Error(
       "WORKER_TOKEN in .env.local must contain 64 random hexadecimal characters",
@@ -53,8 +53,11 @@ export function loadLocal(root: string): LocalConfig {
     port,
     origin: `http://localhost:${port}`,
     previewOrigin: `http://preview.localhost:${port}`,
-    dataDir: resolve(root, env.DATA_DIR || ".local/data"),
-    executionDir: resolve(root, env.EXECUTION_DIR || ".local/executions"),
+    dataDir: resolve(root, env.DATA_DIR || ".local/workbench-data"),
+    executionDir: resolve(
+      root,
+      env.EXECUTION_DIR || ".local/workbench-runtime",
+    ),
     repositoryRoot: resolve(root, env.REPOSITORY_ROOT || ".local/repositories"),
     loginHome: resolve(root, ".local/login"),
     image: env.AGENT_IMAGE || "workspace-agent:local",
@@ -111,12 +114,14 @@ export function localEnvironments(
     PORT: String(config.port),
     DATA_DIR: config.dataDir,
     WORKER_TOKEN: config.workerToken,
+    WORKER_URL: `http://127.0.0.1:${config.port + 1}`,
     CODEX_MODEL: config.codexModel,
     CLAUDE_MODEL: config.claudeModel,
   };
   const worker: NodeJS.ProcessEnv = {
     ...base,
     WORKSPACE_URL: `http://127.0.0.1:${config.port}`,
+    WORKER_PORT: String(config.port + 1),
     WORKER_TOKEN: config.workerToken,
     EXECUTION_DIR: config.executionDir,
     REPOSITORY_ROOT: config.repositoryRoot,
@@ -200,14 +205,14 @@ export async function localChecks(
   }
   let models = !!config.codexModel && !!config.claudeModel;
   let githubConnected = false;
-  const database = resolve(config.dataDir, "workspace.sqlite");
+  const database = resolve(config.dataDir, "workbench.sqlite");
   if (existsSync(database)) {
     const store = new Store(database);
     try {
       const settings = store.get("settings", "settings");
       githubConnected = !!store.get("meta", "github:credential");
       if (settings)
-        models = Object.values(settings.roles).every(
+        models = [...Object.values(settings.providers), settings.review].every(
           (role) => !!role.model.trim(),
         );
     } finally {
@@ -219,8 +224,8 @@ export async function localChecks(
     ok: models,
     required: true,
     detail: models
-      ? "Every role has an explicit model."
-      : "Open npm run local and set the four models in Settings; or set initial CODEX_MODEL and CLAUDE_MODEL before first launch.",
+      ? "Both providers and independent review have explicit models."
+      : "Open npm run local and set provider and review models in Settings; or set initial CODEX_MODEL and CLAUDE_MODEL before first launch.",
   });
   checks.push({
     name: "GitHub delivery",

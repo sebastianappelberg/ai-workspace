@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Entity, Tables } from "../shared/types.ts";
+import type { Entity, Tables, Event } from "../shared/types.ts";
 export const now = () => new Date().toISOString();
 export const entity = (id: string = randomUUID()): Entity => ({
   id,
@@ -11,35 +11,102 @@ export const entity = (id: string = randomUUID()): Entity => ({
 });
 export class Store {
   db: DatabaseSync;
-  /** Notified after every write, so open pages can refresh promptly. */
-  readonly listeners = new Set<() => void>();
-  notify() {
-    for (const listener of this.listeners) listener();
-  }
+  listeners = new Set<() => void>();
+  private depth = 0;
+  private changed = false;
   constructor(path = ":memory:") {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
-    this.db.exec(
-      "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);",
-    );
-  }
-  list<K extends keyof Tables>(kind: K): Tables[K][] {
-    return this.db
-      .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
-      .all(kind)
-      .map((r) => JSON.parse(String(r.data)));
+    this.db
+      .exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL CHECK(json_valid(data)),PRIMARY KEY(kind,id));
+      CREATE INDEX IF NOT EXISTS project_records ON records(kind,json_extract(data,'$.projectId'),json_extract(data,'$.createdAt'),id);
+      CREATE INDEX IF NOT EXISTS session_records ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.createdAt'),id);
+      CREATE INDEX IF NOT EXISTS owner_sessions ON records(kind,json_extract(data,'$.ownerId'),json_extract(data,'$.lastInteractionAt') DESC,id);
+      CREATE INDEX IF NOT EXISTS execution_status ON records(kind,json_extract(data,'$.status'),json_extract(data,'$.createdAt'));
+      CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT,session_id TEXT,type TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS session_events ON events(session_id,cursor);
+      CREATE INDEX IF NOT EXISTS project_events ON events(project_id,cursor);
+      CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));`);
   }
   get<K extends keyof Tables>(kind: K, id: string): Tables[K] | undefined {
-    const row = this.db
+    const r = this.db
       .prepare("SELECT data FROM records WHERE kind=? AND id=?")
       .get(kind, id);
-    return row ? JSON.parse(String(row.data)) : undefined;
+    return r ? JSON.parse(String(r.data)) : undefined;
   }
   require<K extends keyof Tables>(kind: K, id: string): Tables[K] {
-    const result = this.get(kind, id);
-    if (!result) throw new Error(`${kind} not found`);
-    return result;
+    const r = this.get(kind, id);
+    if (!r) throw new Error(`${kind} not found`);
+    return r;
+  }
+  list<K extends keyof Tables>(
+    kind: K,
+    filter: {
+      projectId?: string;
+      sessionId?: string;
+      ownerId?: string;
+      documentId?: string;
+      status?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Tables[K][] {
+    const clauses = ["kind=?"];
+    const values: (string | number)[] = [kind];
+    for (const k of [
+      "projectId",
+      "sessionId",
+      "ownerId",
+      "documentId",
+      "status",
+    ] as const)
+      if (filter[k] !== undefined) {
+        clauses.push(`json_extract(data,'$.${k}')=?`);
+        values.push(filter[k]!);
+      }
+    const order =
+      kind === "sessions" || kind === "projects"
+        ? "json_extract(data,'$.lastInteractionAt') DESC,id"
+        : "rowid";
+    return this.db
+      .prepare(
+        `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
+      )
+      .all(...values, Math.min(filter.limit ?? 100, 500), filter.offset ?? 0)
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  count(kind: keyof Tables, sessionId: string): number {
+    return Number(
+      this.db
+        .prepare(
+          "SELECT COUNT(*) n FROM records WHERE kind=? AND json_extract(data,'$.sessionId')=?",
+        )
+        .get(kind, sessionId)!.n,
+    );
+  }
+  recent<K extends keyof Tables>(
+    kind: K,
+    sessionId: string,
+    limit = 100,
+  ): Tables[K][] {
+    return this.db
+      .prepare(
+        "SELECT data FROM records WHERE kind=? AND json_extract(data,'$.sessionId')=? ORDER BY rowid DESC LIMIT ?",
+      )
+      .all(kind, sessionId, limit)
+      .map((r) => JSON.parse(String(r.data)))
+      .reverse();
+  }
+  transcript(sessionId: string, messageId: string): Tables["messages"][] {
+    return this.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='messages' AND json_extract(data,'$.sessionId')=? AND (rowid<=(SELECT rowid FROM records WHERE kind='messages' AND id=?) OR json_extract(data,'$.role')!='user') ORDER BY rowid DESC LIMIT 200",
+      )
+      .all(sessionId, messageId)
+      .map((r) => JSON.parse(String(r.data)))
+      .reverse();
   }
   put<K extends keyof Tables>(kind: K, value: Tables[K]): Tables[K] {
     value = { ...value, updatedAt: now() };
@@ -48,24 +115,95 @@ export class Store {
         "INSERT INTO records(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
       )
       .run(kind, value.id, JSON.stringify(value));
-    // Metadata writes (sessions, worker liveness) are not workspace changes.
-    if (kind !== "meta") this.notify();
     return value;
   }
   remove(kind: keyof Tables, id: string) {
     this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id);
-    if (kind !== "meta") this.notify();
+  }
+  event(
+    type: string,
+    data: unknown,
+    projectId?: string,
+    sessionId?: string,
+  ): void {
+    if (!this.depth)
+      return this.transaction(() =>
+        this.event(type, data, projectId, sessionId),
+      );
+    this.db
+      .prepare(
+        "INSERT INTO events(project_id,session_id,type,data,created_at) VALUES(?,?,?,?,?)",
+      )
+      .run(
+        projectId ?? null,
+        sessionId ?? null,
+        type,
+        JSON.stringify(data),
+        now(),
+      );
+    this.changed = true;
+  }
+  cursor(): number {
+    return Number(
+      this.db.prepare("SELECT COALESCE(MAX(cursor),0) n FROM events").get()!.n,
+    );
+  }
+  events(after: number, limit = 100, sessionId?: string): Event[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM events WHERE cursor>? ${sessionId ? "AND session_id=?" : ""} ORDER BY cursor LIMIT ?`,
+      )
+      .all(
+        ...(sessionId
+          ? [after, sessionId, Math.min(limit, 500)]
+          : [after, Math.min(limit, 500)]),
+      )
+      .map((r) => ({
+        cursor: Number(r.cursor),
+        projectId: r.project_id as string | undefined,
+        sessionId: r.session_id as string | undefined,
+        type: String(r.type),
+        data: JSON.parse(String(r.data)),
+        createdAt: String(r.created_at),
+      }));
+  }
+  dedupe<T>(scope: string, key: string, fn: () => T): T {
+    return this.transaction(() => {
+      const saved = this.db
+        .prepare("SELECT result FROM requests WHERE scope=? AND key=?")
+        .get(scope, key);
+      if (saved) return JSON.parse(String(saved.result));
+      const result = fn();
+      this.db
+        .prepare("INSERT INTO requests VALUES(?,?,?)")
+        .run(scope, key, JSON.stringify(result));
+      return result;
+    });
   }
   transaction<T>(fn: () => T): T {
+    if (this.depth) return fn();
     this.db.exec("BEGIN IMMEDIATE");
+    this.depth++;
+    this.changed = false;
     try {
       const result = fn();
       this.db.exec("COMMIT");
+      this.depth--;
+      if (this.changed) this.notify();
       return result;
-    } catch (error) {
+    } catch (e) {
       this.db.exec("ROLLBACK");
-      throw error;
+      this.depth--;
+      this.changed = false;
+      throw e;
     }
+  }
+  notify() {
+    if (this.depth) {
+      this.changed = true;
+      return;
+    }
+    for (const l of this.listeners) l();
   }
   close() {
     this.db.close();

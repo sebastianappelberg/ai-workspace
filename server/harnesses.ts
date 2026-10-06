@@ -9,7 +9,7 @@ import type {
   HarnessCatalog,
   HarnessModel,
 } from "../shared/types.ts";
-import { claudeCatalog, efforts } from "../shared/models.ts";
+import { modelDisplayName, efforts } from "../shared/models.ts";
 import {
   command,
   credentials,
@@ -120,7 +120,7 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
   const run = {
     model: "probe",
     effort: "high",
-    role: "planning",
+    harness: "codex",
   } as Parameters<typeof harnessArgs>[0];
   for (const sessionId of [undefined, "probe-session"]) {
     const args = harnessArgs({ ...run, harness: "codex", sessionId }, "--help");
@@ -237,6 +237,82 @@ export function parseClaudeEfforts(help: string): Effort[] {
   return supported.length ? supported : efforts;
 }
 
+// The SDK initialize handshake returns the installed CLI's model catalog without
+// sending a user message or starting an inference. Only models leave the container;
+// the initialize response also contains account metadata that we do not retain.
+export const claudeCatalogProbe = `import subprocess,json,signal
+def timed_out(*_):
+ raise TimeoutError("Claude model catalog timed out")
+signal.signal(signal.SIGALRM,timed_out)
+signal.alarm(30)
+p=subprocess.Popen(["claude","-p","--input-format","stream-json","--output-format","stream-json","--verbose","--strict-mcp-config","--mcp-config",'{"mcpServers":{}}',"--setting-sources","","--no-session-persistence"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+try:
+ p.stdin.write(json.dumps({"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}})+"\\n");p.stdin.flush()
+ for line in p.stdout:
+  event=json.loads(line)
+  if event.get("type")=="control_response" and event.get("response",{}).get("request_id")=="catalog":
+   response=event["response"]
+   if response.get("subtype")!="success": raise RuntimeError("Claude model catalog initialization failed: "+str(response.get("error","Unknown error")))
+   print(json.dumps(response.get("response",{}).get("models",[])))
+   break
+ else: raise RuntimeError("Claude exited before reporting models")
+finally:
+ signal.alarm(0)
+ p.terminate()
+ try:p.wait(timeout=3)
+ except subprocess.TimeoutExpired:p.kill();p.wait()
+`;
+
+export function parseClaudeModels(
+  output: string,
+  supported = efforts,
+): HarnessModel[] {
+  const catalog = JSON.parse(output) as {
+    value: string;
+    resolvedModel?: string;
+    displayName: string;
+    description?: string;
+    supportedEffortLevels?: string[];
+  }[];
+  if (!Array.isArray(catalog) || !catalog.length)
+    throw new Error("Claude reported an empty model catalog");
+  const models = new Map<string, HarnessModel>();
+  for (const model of catalog) {
+    if (
+      typeof model.value !== "string" ||
+      typeof model.displayName !== "string"
+    )
+      throw new Error("Claude reported an invalid model catalog");
+    if (model.value === "default") continue;
+    const levels = model.supportedEffortLevels?.filter(
+      (level): level is Effort => efforts.includes(level as Effort),
+    );
+    const available = levels?.length ? levels : supported;
+    // Only family aliases are offered so sessions follow Claude updates. A
+    // signed-in CLI can report a version (e.g. claude-fable-5-1[1m]) where
+    // it would otherwise report the alias, so it is offered as that alias.
+    const versioned = /^claude-([a-z]+)-\d+(?:-\d+)*(\[1m\])?$/.exec(
+      model.value,
+    );
+    const id = versioned ? `${versioned[1]}${versioned[2] || ""}` : model.value;
+    if (id !== model.value && models.has(id)) continue;
+    const resolved = model.resolvedModel || (versioned && model.value);
+    let name = resolved
+      ? modelDisplayName(resolved)
+      : /\b(?:Opus|Sonnet|Haiku|Fable)\s+\d+(?:\.\d+)+/.exec(
+          `${model.displayName} ${model.description || ""}`,
+        )?.[0] || model.displayName;
+    if (id.endsWith("[1m]") && !name.includes("1M")) name += " (1M context)";
+    models.set(id, {
+      id,
+      name,
+      efforts: available,
+    });
+  }
+  if (!models.size) throw new Error("Claude reported no selectable models");
+  return [...models.values()];
+}
+
 // Codex serves the catalog for the signed-in subscription, so the probe uses
 // the same credentials and isolation as a run, in a home reserved for it.
 export async function harnessCatalogs(
@@ -257,13 +333,17 @@ export async function harnessCatalogs(
       // Without a login the harness still lists the models it ships with.
     }
     try {
-      return await checked(runner, [
-        "run",
-        "--rm",
-        ...isolationArgs(config, empty, home, empty, false),
-        config.image,
-        ...args,
-      ]);
+      return await checked(
+        runner,
+        [
+          "run",
+          "--rm",
+          ...isolationArgs(config, empty, home, empty, false),
+          config.image,
+          ...args,
+        ],
+        45_000,
+      );
     } finally {
       returnCredentials(config, harness, home);
     }
@@ -281,7 +361,8 @@ export async function harnessCatalogs(
     {
       harness: "claude",
       version: versions.claude,
-      models: claudeCatalog(
+      models: parseClaudeModels(
+        await inImage("claude", ["python3", "-c", claudeCatalogProbe]),
         parseClaudeEfforts(await inImage("claude", ["claude", "--help"])),
       ),
       checkedAt,

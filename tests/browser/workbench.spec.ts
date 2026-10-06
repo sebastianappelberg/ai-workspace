@@ -1,0 +1,1015 @@
+import { test, expect } from "@playwright/test";
+test("GitHub connection gives immediate feedback, selects the code, and streams completion", async ({
+  page,
+  request,
+}) => {
+  let releaseConnect!: () => void;
+  const connectResponse = new Promise<void>((resolve) => {
+    releaseConnect = resolve;
+  });
+  await page.route("**/api/github/connect", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    await connectResponse;
+    await route.fulfill({ response });
+  });
+  const advance = async (step: string) => {
+    const response = await request.post("/api/test/github", {
+      headers: { origin: "http://127.0.0.1:4173" },
+      data: { step },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  try {
+    await dialog.getByRole("button", { name: "Connect GitHub" }).click();
+    await expect(dialog.getByRole("status")).toHaveText(
+      "Requesting authorization code…",
+      { timeout: 1000 },
+    );
+    await expect(
+      dialog.getByRole("button", { name: "Please wait…" }),
+    ).toBeDisabled();
+    releaseConnect();
+    await expect(
+      dialog.getByRole("button", { name: "Cancel connection" }),
+    ).toBeVisible();
+    await advance("code");
+    const code = dialog.getByLabel("GitHub authorization code");
+    await expect(code).toHaveValue("ABCD-1234", { timeout: 3000 });
+    await code.click();
+    expect(
+      await code.evaluate((input: HTMLInputElement) => ({
+        start: input.selectionStart,
+        end: input.selectionEnd,
+        length: input.value.length,
+      })),
+    ).toEqual({ start: 0, end: 9, length: 9 });
+    await advance("authorized");
+    await expect(dialog.getByRole("status")).toHaveText(
+      "Verifying GitHub connection…",
+      { timeout: 3000 },
+    );
+    await advance("verified");
+    await expect(dialog.getByRole("status")).toHaveText(
+      "Connected as fixture-owner",
+      { timeout: 3000 },
+    );
+    await dialog.getByRole("button", { name: "Disconnect GitHub" }).click();
+    await expect(
+      dialog.getByRole("button", { name: "Connect GitHub" }),
+    ).toBeVisible();
+  } finally {
+    releaseConnect();
+  }
+});
+test("separate-origin embedded preview supports interaction and authenticated WebSockets", async ({
+  page,
+  browser,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Start environment", exact: true })
+    .click();
+  const frame = page.frameLocator("iframe");
+  await expect(
+    frame.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  await expect(frame.locator("#socket")).toHaveText(
+    "Preview WebSocket connected",
+  );
+  await frame.getByRole("button", { name: "Add note" }).click();
+  await expect(frame.locator("#notes")).toHaveText("1");
+  const host = new URL(
+    (await page.locator("iframe").getAttribute("src")) as string,
+  ).origin;
+  const anonymous = await browser.newContext();
+  const anonymousPage = await anonymous.newPage();
+  expect((await anonymousPage.goto(host))!.status()).toBe(403);
+  await anonymous.close();
+});
+test("quiet overview, visible project selection, and continuous queued conversation", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "A place to work things out." }),
+  ).toBeVisible();
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  await page
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  await page
+    .getByLabel("What would you like to work on?")
+    .fill("Could we experiment with a seasonal calendar?");
+  await page
+    .getByRole("button", { name: "Start session", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Could we experiment with a seasonal calendar?",
+    }),
+  ).toBeVisible();
+  await page
+    .getByLabel("Message", { exact: true })
+    .fill("Implement a small experiment");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(
+    page
+      .getByRole("article")
+      .filter({ hasText: "Implement a small experiment" }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+});
+test("session switching and reconnect preserve drafts and pinned panel", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page
+    .getByLabel("Message", { exact: true })
+    .fill("Draft feedback that should survive switching");
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Find a session", { exact: true }).fill("writing");
+  await page
+    .getByRole("dialog")
+    .getByRole("option", { name: /Think through a writing tool/ })
+    .click();
+  await page.getByLabel("Message", { exact: true }).fill("A separate draft");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(
+    "Draft feedback that should survive switching",
+  );
+  await expect(
+    page.getByRole("tab", { name: "Context", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page.reload();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(
+    "Draft feedback that should survive switching",
+  );
+  await expect(page.getByLabel("Unpin supporting panel")).toBeVisible();
+});
+test("background progress preserves ordering, focus and pinned result", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  const initial = await page.locator(".session-link").allTextContents();
+  await page.getByLabel("Message", { exact: true }).focus();
+  const claim = await request.post("/api/worker/claim", {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {},
+  });
+  const job = await claim.json();
+  await request.post(`/api/worker/executions/${job.execution.id}/heartbeat`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: job.execution.leaseToken,
+      progress: "Background test",
+      reply: "Exploring the experiment",
+    },
+  });
+  await request.post(`/api/worker/executions/${job.execution.id}/evidence`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: job.execution.leaseToken,
+      artifact: {
+        kind: "test",
+        name: "Test evidence",
+        content: "Passed",
+        mime: "text/plain",
+      },
+    },
+  });
+  await expect(page.getByLabel("Message", { exact: true })).toBeFocused();
+  await expect(
+    page.getByRole("tab", { name: "Context", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  expect(await page.locator(".session-link").allTextContents()).toEqual(
+    initial,
+  );
+  await request.post(`/api/worker/executions/${job.execution.id}/complete`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: job.execution.leaseToken,
+      status: "succeeded",
+      output: "Completed",
+    },
+  });
+});
+test("manual editor creates checkpoints and retains an unsaved file draft", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  await page.getByRole("button", { name: "Take control", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Release", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Session file").selectOption("README.md");
+  const editor = page.locator(".cm-content");
+  await expect(editor).toContainText("Garden");
+  await editor.click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" An owner edit");
+  await page.getByRole("button", { name: "Save file" }).click();
+  await expect(page.getByText("Saved · README.md")).toBeVisible();
+  await page.getByRole("button", { name: "Release", exact: true }).click();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await page.getByText(/Code checkpoints/).click();
+  await expect(page.getByText("Before manual editing")).toBeVisible();
+  await expect(page.getByText("After manual editing")).toBeVisible();
+});
+test("narrow screen tabs and keyboard switcher keep both workbench panels usable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Find a session", { exact: true }).fill("garden");
+  await page.getByLabel("Find a session", { exact: true }).press("Enter");
+  await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+  await page.locator(".mobile-tabs").getByRole("button").nth(1).click();
+  await expect(
+    page.getByLabel("Supporting panel", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Review this", exact: true }),
+  ).toBeVisible();
+  await page
+    .locator(".mobile-tabs")
+    .getByRole("button", { name: "Conversation" })
+    .click();
+  await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
+
+test("model dropdowns persist choices and keep provider and effort selections valid", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const defaults = dialog.locator("section").filter({
+    has: page.getByRole("heading", { name: "Codex default", exact: true }),
+  });
+  await expect(
+    defaults.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toBeDisabled();
+  const model = defaults.getByRole("combobox", { name: "Model", exact: true });
+  await expect(model.locator("option")).toHaveText([
+    "Codex Standard",
+    "Codex Fast",
+  ]);
+  await model.selectOption("fixture-codex-fast");
+  await expect(
+    defaults.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+  await expect(
+    defaults
+      .getByRole("combobox", { name: "Effort", exact: true })
+      .locator("option"),
+  ).toHaveText(["low", "medium"]);
+  await defaults
+    .getByRole("combobox", { name: "Effort", exact: true })
+    .selectOption("medium");
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  const state = await (await request.get("/api/state")).json();
+  expect(state.settings.providers.codex).toEqual({
+    harness: "codex",
+    model: "fixture-codex-fast",
+    effort: "medium",
+  });
+
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  await dialog
+    .getByLabel("What would you like to work on?")
+    .fill("Explore selectable models");
+  await dialog.getByText("Model settings", { exact: true }).click();
+  await expect(
+    dialog.getByRole("checkbox", { name: /read-only/i }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-codex-fast");
+  await dialog
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await expect(
+    dialog
+      .getByRole("combobox", { name: "Model", exact: true })
+      .locator("option"),
+  ).toHaveText(["Opus 4.6", "Haiku 4.5"]);
+  await expect(
+    dialog.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-claude");
+  await expect(
+    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await dialog
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-claude-fast");
+  await expect(
+    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+  await dialog
+    .getByRole("button", { name: "Start session", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Explore selectable models",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: /claude Haiku 4.5/ }).click();
+  const switcher = page.locator(".session-model");
+  await switcher
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("codex");
+  await expect(
+    switcher.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-codex");
+  await expect(
+    switcher.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await expect(
+    switcher.getByRole("button", { name: "Use model", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /codex Codex Standard/ }),
+  ).toBeVisible();
+  await expect(
+    switcher.getByRole("checkbox", { name: "Read-only lock" }),
+  ).toHaveCount(0);
+  const finalState = await (await request.get("/api/state")).json();
+  expect(
+    finalState.sessions.find(
+      (s: { title: string }) => s.title === "Explore selectable models",
+    ).model,
+  ).toEqual({ harness: "codex", model: "fixture-codex", effort: "high" });
+  const session = finalState.sessions.find(
+    (s: { title: string }) => s.title === "Explore selectable models",
+  );
+  await request.post("/api/test/review-step", {
+    headers: { origin: "http://127.0.0.1:4173" },
+    data: { sessionId: session.id },
+  });
+  await expect(page.locator(".message-model")).toHaveText("Haiku 4.5");
+});
+
+test("Enter sends chat while Shift+Enter and Ctrl+Enter insert newlines and composition does not send", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const state = await (await request.get("/api/state")).json();
+  const session = state.sessions.find(
+    (s: { title: string }) => s.title === "Explore a better garden planner",
+  );
+  const before = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  const message = page.getByLabel("Message", { exact: true });
+  await message.fill("First line");
+  await message.press("Shift+Enter");
+  await page.keyboard.type("Second line");
+  await message.press("Control+Enter");
+  await expect(message).toHaveValue("First line\nSecond line\n");
+  await page.keyboard.type("Third line");
+  await message.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await expect(message).toHaveValue("First line\nSecond line\nThird line");
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await message.press("Enter");
+  await expect(message).toHaveValue("");
+  const after = await (await request.get(`/api/sessions/${session.id}`)).json();
+  expect(after.messages.length).toBe(before.messages.length + 1);
+  expect(after.messages.at(-1).content).toBe(
+    "First line\nSecond line\nThird line",
+  );
+});
+
+test("new-session and switcher shortcuts focus content, toggle closed, and navigate results with arrows", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.keyboard.press("Meta+Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Start a session" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByLabel("What would you like to work on?"),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await page.keyboard.press("Control+Enter");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Meta+k");
+  const search = page.getByRole("combobox", {
+    name: "Find a session",
+    exact: true,
+  });
+  await expect(search).toBeFocused();
+  const options = dialog.getByRole("option");
+  await expect(options.first()).toHaveAttribute("aria-selected", "true");
+  await search.press("ArrowDown");
+  await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+  await search.press("ArrowUp");
+  await expect(options.first()).toHaveAttribute("aria-selected", "true");
+  await search.press("ArrowUp");
+  await expect(options.last()).toHaveAttribute("aria-selected", "true");
+  const title = (await options.last().locator("span").nth(1).innerText()).split(
+    "\n",
+  )[0];
+  await search.press("Enter");
+  await expect(
+    page.getByRole("heading", { name: title, exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("Meta+k");
+  await expect(dialog).not.toBeVisible();
+  await page.keyboard.press("Control+k");
+  const prevented = await page.evaluate(() => {
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.activeElement!.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(prevented).toBe(true);
+  await expect(dialog).not.toBeVisible();
+});
+
+test("divider drags in the pointer direction and compact sidebar preferences survive reload", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const divider = page.getByRole("separator", {
+    name: "Resize workbench panels",
+  });
+  const before = (await divider.boundingBox())!;
+  await page.mouse.move(before.x + before.width / 2, before.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(before.x + before.width / 2 + 100, before.y + 100, {
+    steps: 10,
+  });
+  await page.mouse.up();
+  const moved = (await divider.boundingBox())!;
+  expect(moved.x - before.x).toBeGreaterThan(90);
+  await divider.press("ArrowLeft");
+  expect((await divider.boundingBox())!.x).toBeLessThan(moved.x);
+  const savedWidth = await divider.getAttribute("aria-valuenow");
+  const initialSidebar = (await page.locator(".sidebar").boundingBox())!;
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  const collapsed = (await page.locator(".sidebar").boundingBox())!;
+  expect(collapsed.width).toBeLessThan(initialSidebar.width / 2);
+  await expect(
+    page.getByRole("button", { name: "New session", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Switch sessions", exact: true }),
+  ).toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Expand sidebar" }),
+  ).toBeVisible();
+  await expect(divider).toHaveAttribute("aria-valuenow", savedWidth!);
+  await page.getByRole("button", { name: "Expand sidebar" }).click();
+  expect((await page.locator(".sidebar").boundingBox())!.width).toBe(
+    initialSidebar.width,
+  );
+});
+
+test("manual modes persist from session creation, Shift+Tab keeps draft focus, and the session lock wins", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  const prompt = dialog.getByLabel("What would you like to work on?");
+  await prompt.fill("Fix the sample app with manual modes");
+  await prompt.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await expect(prompt).toBeFocused();
+  await dialog
+    .getByRole("button", { name: "Start session", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Fix the sample app with manual modes",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  const id = await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  );
+  const initial = await (await request.get(`/api/sessions/${id}`)).json();
+  expect(initial.executions[0].editable).toBe(false);
+  expect(initial.messages[0].mode).toBe("plan");
+  const message = page.getByLabel("Message", { exact: true });
+  await message.fill("Go ahead");
+  await message.press("Shift+Tab");
+  await expect(message).toBeFocused();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeVisible();
+  await expect(message).toHaveValue("Go ahead");
+  await message.press("Enter");
+  await expect(message).toHaveValue("");
+  const next = await (await request.get(`/api/sessions/${id}`)).json();
+  const sent = next.messages.find(
+    (m: { content: string }) => m.content === "Go ahead",
+  );
+  expect(sent.mode).toBe("build");
+  expect(
+    next.executions.find((e: { messageId: string }) => e.messageId === sent.id)
+      .editable,
+  ).toBe(true);
+  await message.press("Shift+Tab");
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Turn mode: Plan" }).click();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  const context = page.locator(".context-panel");
+  const lock = context.getByRole("checkbox", { name: "Read-only lock" });
+  await expect(lock).toBeHidden();
+  await context.getByText("Advanced settings", { exact: true }).click();
+  await lock.click();
+  await expect(lock).toBeChecked();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toHaveAttribute("title", /Advanced settings/);
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Take manual control", exact: true }),
+  ).toBeDisabled();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeDisabled();
+  await context.getByText("Advanced settings", { exact: true }).click();
+  await expect(lock).toBeChecked();
+  await lock.click();
+  await expect(lock).not.toBeChecked();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeEnabled();
+  const unlocked = await (await request.get(`/api/sessions/${id}`)).json();
+  expect(unlocked.session.readOnly).toBe(false);
+});
+
+test("navigation uses visible SVG icons with consistent sizing and a panel icon for collapse", async ({
+  page,
+}) => {
+  await page.goto("/");
+  for (const name of [
+    "New session",
+    "Switch sessions",
+    "Settings",
+    "Collapse sidebar",
+  ]) {
+    const button = page.getByRole("button", { name, exact: true });
+    const bounds = (await button.locator("svg").boundingBox())!;
+    expect(bounds.width).toBeGreaterThanOrEqual(20);
+    expect(bounds.height).toBeGreaterThanOrEqual(20);
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(32);
+  }
+  await expect(
+    page.locator(".sidebar-toggle svg.lucide-panel-left-close"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  await expect(
+    page.locator(".sidebar-toggle svg.lucide-panel-left-open"),
+  ).toBeVisible();
+});
+
+test("account quota displays remaining windows and resets, labels stale data, and never guesses after a reset", async ({
+  page,
+  request,
+}) => {
+  const report = {
+    provider: "codex",
+    checkedAt: new Date().toISOString(),
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 36,
+            windowMinutes: 300,
+            resetsAt: new Date(Date.now() + 3600000).toISOString(),
+          },
+          {
+            usedPercent: 38,
+            windowMinutes: 10080,
+            resetsAt: new Date(Date.now() + 86400000).toISOString(),
+          },
+        ],
+      },
+    ],
+  };
+  const publish = async (body: unknown) => {
+    const response = await request.post("/api/worker/quotas", {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: body,
+    });
+    expect(response.ok()).toBe(true);
+  };
+  await publish(report);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const dialog = page.getByRole("dialog");
+  const codex = dialog.getByRole("region", { name: "Codex quota" });
+  await expect(codex.getByText("64% remaining", { exact: true })).toBeVisible();
+  await expect(codex.getByText("62% remaining", { exact: true })).toBeVisible();
+  await expect(
+    codex.getByRole("progressbar", { name: "codex 5-hour remaining quota" }),
+  ).toHaveAttribute("aria-valuenow", "64");
+  await expect(codex.getByText(/^Resets /)).toHaveCount(2);
+  await expect(
+    dialog.getByText(
+      /Quota data is not available from the hosted Claude harness/,
+    ),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Close dialog" }),
+  ).not.toBeFocused();
+  await publish({
+    provider: "codex",
+    buckets: [],
+    error: "internal probe failed",
+  });
+  await expect(
+    codex.getByText("64% last reported remaining", { exact: true }),
+  ).toBeVisible();
+  await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  await publish({
+    ...report,
+    checkedAt: new Date().toISOString(),
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 36,
+            windowMinutes: 300,
+            resetsAt: new Date(Date.now() - 1000).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  await expect(codex.getByText("Awaiting reset update")).toBeVisible();
+  await expect(codex.getByRole("progressbar")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+});
+
+test("on-demand review and fix allows one repair, separates notes, and can be repeated without a PR", async ({
+  page,
+  request,
+}) => {
+  const headers = { origin: "http://127.0.0.1:4173" };
+  const state = await (await request.get("/api/state")).json();
+  const created = await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: state.projects[0].id,
+      prompt: "Review cycle browser journey",
+      requestId: "review-browser-session",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const session = await created.json();
+  const step = async (review?: {
+    passed: boolean;
+    findings: string[];
+    notes?: string[];
+  }) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, review },
+    });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  await step();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Review cycle browser journey", exact: true })
+    .click();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  const reviewFix = page.getByRole("button", {
+    name: "Review and fix",
+    exact: true,
+  });
+  await reviewFix.click();
+  await expect(reviewFix).toBeDisabled();
+  const initial = await step({
+    passed: false,
+    findings: ["app.ts:10: broken filter"],
+    notes: ["Validation passed"],
+  });
+  expect(initial.kind).toBe("review");
+  expect(initial.editable).toBe(false);
+  expect((await step()).kind).toBe("repair");
+  await step({
+    passed: false,
+    findings: ["app.ts:10: remaining defect"],
+    notes: ["One optional improvement"],
+  });
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect(reviewFix).toBeEnabled();
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  expect(view.delivery).toBeUndefined();
+  expect(
+    view.executions.filter((e: { kind: string }) => e.kind === "repair"),
+  ).toHaveLength(1);
+  expect(
+    view.executions.filter((e: { status: string }) => e.status === "queued"),
+  ).toHaveLength(0);
+  await reviewFix.click();
+  await expect(reviewFix).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Unpin supporting panel", exact: true })
+    .click();
+  await step({
+    passed: true,
+    findings: [],
+    notes: ["All checks passed; optional owner decision remains"],
+  });
+  const supporting = page.getByLabel("Supporting panel", { exact: true });
+  await expect(
+    supporting.getByText("Independent review passed", { exact: true }),
+  ).toBeVisible();
+  await supporting
+    .getByText("Review notes and validation", { exact: true })
+    .click();
+  await expect(
+    supporting.getByText("All checks passed; optional owner decision remains", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Open a draft PR", exact: true })
+    .click();
+  await step(); // Missing verdict stops without editing.
+  const retry = page.getByRole("button", {
+    name: "Review and retry PR",
+    exact: true,
+  });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await step({ passed: true, findings: [], notes: ["No blocking findings"] });
+  await expect(
+    page.locator(".delivery-bar").getByText("ready", { exact: true }),
+  ).toBeVisible();
+  const delivered = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  expect(delivered.delivery.repairs).toBe(0);
+  expect(delivered.delivery.maxRepairs).toBe(1);
+});
+
+test("file tools hide ignored build output, support searching, and release without an extra resume", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .click();
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  const files = page.getByLabel("Session file", { exact: true });
+  await expect(files.locator("option")).not.toContainText([
+    "tmp/build-cache.txt",
+  ]);
+  await page.getByLabel("Show ignored files", { exact: true }).check();
+  await expect(
+    files.locator('option[value="tmp/build-cache.txt"]'),
+  ).toHaveCount(1);
+  await page.getByLabel("Find a file", { exact: true }).fill("README");
+  await expect(
+    files.locator('option[value="tmp/build-cache.txt"]'),
+  ).toHaveCount(0);
+  await page.getByLabel("Show ignored files", { exact: true }).uncheck();
+  await page.getByRole("button", { name: "Take control", exact: true }).click();
+  await page.getByRole("button", { name: "Release", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Resume", exact: true }),
+  ).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
+test("preview rebuild refreshes the already open iframe and PR descriptions are editable without publishing code", async ({
+  page,
+  request,
+}) => {
+  const headers = { origin: "http://127.0.0.1:4173" };
+  const state = await (await request.get("/api/state")).json();
+  const response = await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: state.projects[0].id,
+      prompt: "Preview and description browser journey",
+      requestId: "preview-description",
+    },
+  });
+  const session = await response.json();
+  await request.post("/api/test/review-step", {
+    headers,
+    data: { sessionId: session.id },
+  });
+  const before = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  await request.patch(`/api/sessions/${session.id}/environment`, {
+    headers,
+    data: {
+      definition: {
+        ...before.environment.definition,
+        refresh: "fixture rebuild",
+      },
+    },
+  });
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: session.title, exact: true }).click();
+  const frame = page.frameLocator('iframe[title="Live application preview"]');
+  await expect(frame.locator("#revision")).toHaveText("Preview revision 0");
+  await page
+    .getByRole("button", { name: "Reload preview", exact: true })
+    .click();
+  await expect(frame.locator("#revision")).toHaveText("Preview revision 0");
+  await expect(
+    page.getByRole("button", { name: "Rebuild preview", exact: true }),
+  ).toBeHidden();
+  const actions = page.getByLabel("Preview actions", { exact: true });
+  await actions.click();
+  await expect(
+    page.getByRole("button", { name: "Rebuild preview", exact: true }),
+  ).toBeVisible();
+  await actions.press("Escape");
+  await expect(
+    page.getByRole("button", { name: "Rebuild preview", exact: true }),
+  ).toBeHidden();
+  await actions.click();
+  await page
+    .getByRole("button", { name: "Rebuild preview", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Rebuild preview", exact: true }),
+  ).toBeHidden();
+  await expect(frame.locator("#revision")).toHaveText("Preview revision 1");
+  const requested = await request.post(`/api/sessions/${session.id}/delivery`, {
+    headers,
+  });
+  const delivery = await requested.json();
+  await request.post("/api/test/review-step", {
+    headers,
+    data: {
+      sessionId: session.id,
+      review: {
+        passed: true,
+        findings: [],
+        summary: "Add an online event filter excluding hybrids.",
+        validation: ["Targeted filter checks passed"],
+      },
+    },
+  });
+  const worker = { Authorization: "Bearer browser-worker" };
+  await request.post(`/api/worker/deliveries/${delivery.id}/claim`, {
+    headers: worker,
+  });
+  await request.post(`/api/worker/deliveries/${delivery.id}`, {
+    headers: worker,
+    data: {
+      status: "draft",
+      revision: "a".repeat(40),
+      prNumber: 3,
+      prUrl: "https://github.com/owner/app/pull/3",
+    },
+  });
+  const bar = page.locator(".delivery-bar");
+  await bar.locator("summary").click();
+  const summary = bar.getByRole("textbox", { name: "PR summary", exact: true });
+  await expect(summary).toHaveValue(
+    "Add an online event filter excluding hybrids.",
+  );
+  await summary.fill("Self-contained summary with the resulting behavior.");
+  await bar
+    .getByRole("button", { name: "Update PR summary", exact: true })
+    .click();
+  await expect(
+    bar.getByRole("button", { name: "Updating summary…", exact: true }),
+  ).toBeDisabled();
+  const pending = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  expect(pending.delivery.summary).toBe(
+    "Self-contained summary with the resulting behavior.",
+  );
+  expect(pending.delivery.descriptionUpdateRequested).toBe(true);
+  expect(pending.delivery.status).toBe("draft");
+});

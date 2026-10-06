@@ -1,0 +1,119 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  contextFor,
+  promptFor,
+  turnCommitMessage,
+  shouldRunFullTests,
+} from "../server/turn-context.ts";
+import type { Job } from "../shared/types.ts";
+const job = (): Job =>
+  ({
+    environment: {} as Job["environment"],
+    execution: {
+      id: "execution",
+      kind: "turn",
+      editable: true,
+      messageId: "new",
+    },
+    session: {
+      id: "session",
+      title: "Add filter",
+      contextDocumentIds: ["doc"],
+      readOnly: false,
+    },
+    project: {
+      id: "project",
+      name: "Project",
+      instructions: "Keep scope",
+      documents: [{ id: "doc", version: 2, content: "Current instructions" }],
+    },
+    messages: [
+      { id: "old", role: "user", content: "Previous request", attachments: [] },
+      {
+        id: "new",
+        role: "user",
+        content: 'Rename "Online only" to "Online"',
+        attachments: [],
+      },
+    ],
+    artifacts: [
+      {
+        id: "old-diff",
+        kind: "diff",
+        name: "Current changes",
+        content: "Old diff",
+      },
+      {
+        id: "new-diff",
+        kind: "diff",
+        name: "Current changes",
+        content: "Current diff",
+      },
+    ],
+  }) as unknown as Job;
+test("resumed turns receive new conversation and artifacts, with current instructions and environment; recovery receives full history", () => {
+  const j = job(),
+    diagnostics = {
+      evidence: [{ content: "Duplicate large artifact" }],
+      executions: [],
+      environments: [],
+    };
+  const resumed = contextFor(
+    j,
+    diagnostics,
+    { revision: "current" },
+    { messageIds: ["old"], artifactIds: ["old-diff"] },
+  );
+  assert.deepEqual(
+    resumed.messages.map((m) => m.id),
+    ["new"],
+  );
+  assert.deepEqual(
+    resumed.artifacts.map((a) => a.id),
+    ["new-diff"],
+  );
+  assert.equal(resumed.project.documents[0].version, 2);
+  assert.equal(resumed.continuation, true);
+  assert.equal("history" in resumed, false);
+  assert.equal("evidence" in resumed.diagnostics, false);
+  const recovered = contextFor(j, diagnostics, { revision: "current" });
+  assert.deepEqual(
+    recovered.messages.map((m) => m.id),
+    ["old", "new"],
+  );
+  assert.equal(recovered.continuation, false);
+  assert.deepEqual(
+    recovered.artifacts.map((a) => a.id),
+    ["new-diff"],
+  );
+});
+test("small changes need no generated plan or automatic full suite; requested repairs retain validation", () => {
+  const j = job();
+  assert.match(promptFor(j), /Do not create a plan document/);
+  assert.match(promptFor(j), /run a targeted check/);
+  assert.equal(shouldRunFullTests(j, true, { test: "expensive suite" }), false);
+  assert.equal(
+    shouldRunFullTests(j, true, { test: "suite", testOnTurn: true }),
+    true,
+  );
+  assert.equal(
+    shouldRunFullTests(j, false, { test: "suite", testOnTurn: true }),
+    false,
+  );
+  j.execution.kind = "repair";
+  assert.equal(shouldRunFullTests(j, true, { test: "suite" }), true);
+  assert.equal(shouldRunFullTests(j, false, { test: "suite" }), false);
+});
+test("commit subjects describe the request and PR reviews produce reusable summaries without another invocation", () => {
+  const j = job();
+  assert.equal(turnCommitMessage(j), 'Rename "Online only" to "Online"');
+  j.messages[1].content =
+    "I would like to add an online filter\nLong explanation";
+  assert.equal(turnCommitMessage(j), "Add an online filter");
+  j.execution.kind = "repair";
+  assert.equal(turnCommitMessage(j), "Fix review findings");
+  j.execution.kind = "review";
+  assert.match(promptFor(j), /self-contained/);
+  assert.match(promptFor(j), /"validation"/);
+});

@@ -1,10 +1,235 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-process.env.DEV_AUTH = "true";
-process.env.APP_ORIGIN = "http://127.0.0.1:4173";
-process.env.PREVIEW_ORIGIN = "http://preview.localhost:4173";
-process.env.PORT = "4173";
-process.env.DATA_DIR = mkdtempSync(join(tmpdir(), "workspace-browser-"));
-process.env.WORKER_TOKEN = "browser-test-worker";
-await import("../server/index.ts");
+import { resolve } from "node:path";
+import { createServer } from "node:http";
+import { getRequestListener } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { Store } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { createApp } from "../server/app.ts";
+import type { Gateway } from "../server/gateway.ts";
+import { previewGateway } from "../server/preview.ts";
+import { WebSocketServer } from "ws";
+import { createGitHubConnection } from "../server/github.ts";
+const root = mkdtempSync(resolve(tmpdir(), "workbench-browser-"));
+const store = new Store(resolve(root, "workbench.sqlite")),
+  domain = new Domain(store);
+const settings = store.require("settings", "settings");
+store.put("settings", {
+  ...settings,
+  providers: {
+    codex: { harness: "codex", model: "fixture-codex", effort: "high" },
+    claude: { harness: "claude", model: "fixture-claude", effort: "high" },
+  },
+  review: { harness: "claude", model: "fixture-review", effort: "high" },
+});
+store.put("harnesses", {
+  id: "codex",
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  harness: "codex",
+  version: "fixture",
+  checkedAt: new Date().toISOString(),
+  models: [
+    { id: "fixture-codex", name: "Codex Standard", efforts: ["high", "xhigh"] },
+    {
+      id: "fixture-codex-fast",
+      name: "Codex Fast",
+      efforts: ["low", "medium"],
+    },
+  ],
+});
+store.put("harnesses", {
+  id: "claude",
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  harness: "claude",
+  version: "fixture",
+  checkedAt: new Date().toISOString(),
+  models: [
+    { id: "fixture-claude", name: "Opus 4.6", efforts: ["high", "max"] },
+    { id: "fixture-claude-fast", name: "Haiku 4.5", efforts: ["low"] },
+  ],
+});
+const project = domain.createProject("local-owner", "Garden"),
+  other = domain.createProject("local-owner", "Notebook");
+const s = domain.createSession("local-owner", {
+  projectId: project.id,
+  prompt: "Explore a better garden planner",
+  requestId: "garden",
+});
+domain.createSession("local-owner", {
+  projectId: other.id,
+  prompt: "Think through a writing tool",
+  requestId: "notebook",
+});
+const files = new Map<string, { content: string; version: string }>([
+  ["README.md", { content: "# Garden\n", version: "initial" }],
+  ["tmp/build-cache.txt", { content: "Generated output", version: "fixture" }],
+]);
+let previewVersion = 0;
+const gateway: Gateway = {
+  async call(op, session, e, input: any) {
+    if (op === "prepare")
+      return {
+        status: "ready",
+        services: [{ port: 5173, target: "http://127.0.0.1:4175" }],
+        definition: e.definition,
+      };
+    if (op === "checkpoint")
+      return { label: input.label, revision: "a".repeat(40) };
+    if (op === "files")
+      return [...files.keys()].filter(
+        (path) => input?.includeIgnored || !path.startsWith("tmp/"),
+      );
+    if (op === "refresh")
+      return {
+        status: "ready",
+        definition: e.definition,
+        services: e.services,
+        previewRevision: String(++previewVersion),
+      };
+    if (op === "read") {
+      const f = files.get(input.path);
+      if (!f) throw new Error("File not found");
+      return { path: input.path, ...f };
+    }
+    if (op === "write") {
+      const old = files.get(input.path);
+      if (old?.version !== input.version) throw new Error("Stale write");
+      const f = { content: input.content, version: String(Date.now()) };
+      files.set(input.path, f);
+      return { path: input.path, ...f };
+    }
+    if (op === "diff") return { content: "+ A garden change" };
+    return { ok: true };
+  },
+};
+const config = {
+  origin: "http://127.0.0.1:4173",
+  previewOrigin: "http://preview.localhost:4173",
+  devAuth: true,
+  dataDir: root,
+  workerToken: "browser-worker",
+};
+let githubOutput: ((chunk: string) => void) | undefined,
+  authorizeGithub: (() => void) | undefined,
+  verifyGithub: ((response: Response) => void) | undefined;
+const github = createGitHubConnection(
+  store,
+  root,
+  async (args, _env, signal, output) => {
+    if (args[1] === "login") {
+      githubOutput = output;
+      await new Promise<void>((done, fail) => {
+        authorizeGithub = done;
+        signal.addEventListener("abort", () => fail(new Error("Cancelled")), {
+          once: true,
+        });
+      });
+      return "";
+    }
+    return "browser-fixture-private-credential";
+  },
+  async (_url, init) =>
+    new Promise<Response>((done, fail) => {
+      verifyGithub = done;
+      init!.signal!.addEventListener(
+        "abort",
+        () => fail(new Error("Cancelled")),
+        { once: true },
+      );
+    }),
+);
+const app = createApp(store, config, gateway, github);
+// Simulate a worker completion for one disposable session without draining
+// unrelated sessions used by other browser journeys.
+app.post("/api/test/review-step", async (c) => {
+  const { sessionId, review } = await c.req.json();
+  const session = domain.session(sessionId, "local-owner");
+  const execution = store
+    .list("executions", { sessionId, status: "queued" })
+    .at(0);
+  if (!execution) return c.json({ error: "No queued execution" }, 409);
+  store.put("executions", {
+    ...execution,
+    status: "running",
+    leaseToken: "fixture-review-lease",
+    leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
+  });
+  store.put("sessions", {
+    ...session,
+    writer: "agent",
+    activeExecutionId: execution.id,
+  });
+  domain.complete(execution.id, "fixture-review-lease", {
+    status: "succeeded",
+    output: review ? JSON.stringify(review) : "Fixture completed",
+    actualModel:
+      execution.harness === "claude"
+        ? execution.model === "fixture-claude-fast"
+          ? "claude-haiku-4-5-20251001"
+          : "claude-opus-4-6"
+        : undefined,
+    revision: (execution.kind === "repair" ? "b" : "a").repeat(40),
+    review,
+  });
+  return c.json({
+    kind: execution.kind,
+    editable: execution.editable,
+    parentExecutionId: execution.parentExecutionId,
+  });
+});
+app.post("/api/test/github", async (c) => {
+  const { step } = await c.req.json();
+  if (step === "code") githubOutput?.("First copy your code: ABCD-1234\n");
+  if (step === "authorized") authorizeGithub?.();
+  if (step === "verified")
+    verifyGithub?.(Response.json({ login: "fixture-owner" }));
+  return c.json({ ok: true });
+});
+app.use("/*", serveStatic({ root: "./dist" }));
+app.get("*", serveStatic({ path: "./dist/index.html" }));
+const preview = previewGateway(store, config),
+  listener = getRequestListener(app.fetch);
+const server = createServer((req, res) => {
+  if (!preview.http(req, res)) void listener(req, res);
+});
+server.on("upgrade", (req, socket, head) => {
+  if (!preview.upgrade(req, socket, head)) socket.destroy();
+});
+let notes = 0;
+const application = createServer((req, res) => {
+  if (req.url === "/note") {
+    notes++;
+    res.end(String(notes));
+    return;
+  }
+  res.setHeader("content-type", "text/html");
+  res.end(`<h1>Interactive preview</h1><p id="revision">Preview revision ${previewVersion}</p><button id="add">Add note</button><p id="notes">0</p><p id="socket">Connecting</p><script>
+    document.querySelector('#add').onclick = async () => document.querySelector('#notes').textContent = await (await fetch('/note', {method:'POST'})).text();
+    const ws = new WebSocket('ws://'+location.host+'/socket');
+    ws.onopen=()=>ws.send('warm');ws.onmessage=e=>document.querySelector('#socket').textContent=e.data;
+  </script>`);
+});
+const ws = new WebSocketServer({ server: application });
+ws.on("connection", (socket) =>
+  socket.on("message", () => socket.send("Preview WebSocket connected")),
+);
+application.listen(4175, "127.0.0.1");
+server.listen(4173, "127.0.0.1");
+const stop = async () => {
+  await github.stop();
+  for (const socket of ws.clients) socket.terminate();
+  ws.close();
+  application.closeAllConnections();
+  application.close();
+  preview.close();
+  server.closeAllConnections();
+  server.close();
+  store.close();
+  rmSync(root, { recursive: true, force: true });
+  process.exit(0);
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);

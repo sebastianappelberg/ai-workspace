@@ -66,12 +66,13 @@ export function createGitHubConnection(
     | { id: string; controller: AbortController; finished?: Promise<void> }
     | undefined;
   const save = (value: GitHubConnectionState) => {
-    store.put("meta", {
-      ...entity("github:status"),
-      value: JSON.stringify(value),
+    store.transaction(() => {
+      store.put("meta", {
+        ...entity("github:status"),
+        value: JSON.stringify(value),
+      });
+      store.event("github.connection.updated", value);
     });
-    // The connection is shown on open pages; tell them it changed.
-    store.notify();
   };
   const storedId = () => {
     const value = store.get("meta", "github:credential")?.value;
@@ -83,7 +84,9 @@ export function createGitHubConnection(
       ? JSON.parse(record.value)
       : { status: "disconnected" };
     if (
-      ["connecting", "awaiting_authorization"].includes(value.status) &&
+      ["connecting", "awaiting_authorization", "verifying"].includes(
+        value.status,
+      ) &&
       !active
     )
       return {
@@ -144,7 +147,7 @@ export function createGitHubConnection(
             (chunk) => {
               buffer = (buffer + chunk).slice(-4000);
               const code = /\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/.exec(buffer)?.[0];
-              if (code && active === task)
+              if (code && active === task && status().userCode !== code)
                 save({
                   status: "awaiting_authorization",
                   userCode: code,
@@ -152,6 +155,8 @@ export function createGitHubConnection(
                 });
             },
           );
+          if (active !== task || task.controller.signal.aborted) return;
+          save({ status: "verifying" });
           const secret = await runner(
             ["auth", "token", "--hostname", "github.com"],
             githubEnvironment(directory),
@@ -171,8 +176,13 @@ export function createGitHubConnection(
           if (!response.ok || !profile.login || !/^[\w-]+$/.test(profile.login))
             throw new Error("Could not confirm GitHub account");
           if (active !== task || task.controller.signal.aborted) return;
-          store.put("meta", { ...entity("github:credential"), value: task.id });
-          save({ status: "connected", login: profile.login });
+          store.transaction(() => {
+            store.put("meta", {
+              ...entity("github:credential"),
+              value: task.id,
+            });
+            save({ status: "connected", login: profile.login });
+          });
         } catch (error) {
           if (active === task)
             save({

@@ -11,9 +11,27 @@ umask 077
 # Services stay stopped after success or failure; the caller explicitly resumes them.
 # Include WAL/SHM files alongside the stopped database, all artifacts, harness secrets,
 # current release code, certificates and unfinished execution state.
+# Export only managed backing volumes after all session processes have stopped.
+mapfile -t volume_names < <(docker volume ls --filter 'name=^workbench-' --format '{{.Name}}')
+volume_paths=()
+if (( ${#volume_names[@]} )); then
+    docker volume inspect "${volume_names[@]}" > /var/lib/ai-workspace/backing-volumes.json
+    volume_list=$(python3 - /var/lib/ai-workspace/backing-volumes.json <<'PYVOL'
+import json, re, sys
+for volume in json.load(open(sys.argv[1])):
+    name=volume['Name']; path=volume['Mountpoint']
+    if not re.fullmatch(r'workbench-[A-Za-z0-9-]+',name) or path != '/var/lib/docker/volumes/'+name+'/_data':
+        raise SystemExit('Only managed local Docker volumes can be backed up automatically')
+    print(path.lstrip('/'))
+PYVOL
+)
+    if [[ -n $volume_list ]]; then mapfile -t volume_paths <<< "$volume_list"; else volume_paths=(); fi
+else
+    printf '[]\n' > /var/lib/ai-workspace/backing-volumes.json
+fi
 tar --acls --xattrs --numeric-owner -C / -czf "$backup_path.partial" \
     etc/ai-workspace etc/caddy var/lib/ai-workspace var/lib/workspace-executions \
-    var/lib/workspace-worker var/lib/workspace-repositories var/lib/caddy opt/ai-workspace
+    var/lib/workspace-worker var/lib/workspace-repositories var/lib/caddy opt/ai-workspace "${volume_paths[@]}"
 gzip -t "$backup_path.partial"
 mv "$backup_path.partial" "$backup_path"
 sha256sum "$backup_path" > "$backup_path.sha256"

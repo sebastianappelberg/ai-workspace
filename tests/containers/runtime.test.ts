@@ -1,0 +1,584 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  cpSync,
+  writeFileSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { Runtime } from "../../server/runtime.ts";
+import { command } from "../../server/execution.ts";
+import { gitCredentialSetup } from "../../server/repository-clone.ts";
+import { defaultDefinition } from "../../shared/types.ts";
+import { entity } from "../../server/store.ts";
+import {
+  verifyAdapters,
+  claudeCatalogProbe,
+  parseClaudeModels,
+} from "../../server/harnesses.ts";
+import { Terminals } from "../../server/terminal.ts";
+import { chromium } from "@playwright/test";
+const image = process.env.AGENT_IMAGE || "workspace-agent:local";
+test("installed Claude reports model versions through initialization without inference or credentials", async () => {
+  const result = await command(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "--init",
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,nosuid,noexec,size=128m",
+      "-e",
+      "HOME=/tmp",
+      image,
+      "python3",
+      "-c",
+      claudeCatalogProbe,
+    ],
+    { timeout: 45_000 },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  const models = parseClaudeModels(result.stdout);
+  assert.ok(models.some((model) => /\d+\.\d+/.test(model.name)));
+  assert.ok(models.some((model) => model.id === "opus"));
+});
+test("Vite hot reload observes atomic editor saves through a warm runtime", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-vite-"));
+  const r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "vite-" + Date.now();
+  const definition = {
+    ...defaultDefinition(),
+    setup: "npm install",
+    start: "npm run dev",
+    test: "",
+    ports: [5173],
+  };
+  const project = {
+    ...entity("vite-project"),
+    ownerId: "owner",
+    name: "Vite",
+    instructions: "",
+    documents: [],
+    repositories: [],
+    definition,
+    lastInteractionAt: new Date().toISOString(),
+  };
+  const session = {
+    ...entity(id),
+    ownerId: "owner",
+    projectId: project.id,
+    title: "Vite",
+    status: "idle" as const,
+    model: {
+      harness: "codex" as const,
+      model: "fixture",
+      effort: "high" as const,
+    },
+    readOnly: false,
+    writer: null,
+    lastInteractionAt: new Date().toISOString(),
+    panelRevision: 0,
+    contextDocumentIds: [],
+  };
+  const environment = {
+    ...entity(id),
+    projectId: project.id,
+    sessionId: id,
+    status: "new" as const,
+    definition,
+    branch: "workbench/" + id,
+    services: [],
+    generation: 0,
+    lastUsedAt: new Date().toISOString(),
+  };
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    await r.initialize(id, project);
+    writeFileSync(
+      resolve(r.repo(id), "package.json"),
+      JSON.stringify({
+        private: true,
+        type: "module",
+        scripts: { dev: "vite --host 0.0.0.0 --port 5173" },
+        devDependencies: { vite: "7.3.6" },
+      }),
+    );
+    writeFileSync(
+      resolve(r.repo(id), "index.html"),
+      "<h1>Initial warm preview</h1>",
+    );
+    const state = await r.prepare(session, environment, project);
+    browser = await chromium.launch();
+    const page = await browser.newPage();
+    let connected = false;
+    page.on("websocket", (socket) =>
+      socket.on("framereceived", (frame) => {
+        try {
+          if (JSON.parse(String(frame.payload)).type === "connected")
+            connected = true;
+        } catch {}
+      }),
+    );
+    await page.goto(state.services[0].target);
+    await eventually(async () => connected, "actual Vite HMR connection");
+    const before = await r.docker([
+      "inspect",
+      "--format",
+      "{{.Id}}",
+      r.name(id),
+    ]);
+    const file = r.read(id, "index.html");
+    await r.write(
+      id,
+      "index.html",
+      "<h1>Updated warm preview</h1>",
+      file.version,
+    );
+    await eventually(
+      async () =>
+        (await page.locator("h1").textContent()) === "Updated warm preview",
+      "Vite reload following atomic save",
+    );
+    assert.equal(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(id)]),
+      before,
+    );
+  } finally {
+    await browser?.close();
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+async function eventually(fn: () => Promise<boolean>, label: string) {
+  for (let n = 0; n < 80; n++) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`Timed out: ${label}`);
+}
+async function cleanup(runtime: Runtime, ids: string[]) {
+  for (const id of ids) {
+    for (const suffix of ["runtime", "db", "cache"])
+      await command("docker", ["rm", "-f", runtime.name(id, suffix)]);
+    await command("docker", ["network", "rm", runtime.name(id, "network")]);
+    for (const suffix of ["data-postgres", "data-redis"])
+      await command("docker", ["volume", "rm", runtime.name(id, suffix)]);
+  }
+}
+test("installed native providers accept the execution flags", async () => {
+  await verifyAdapters(image);
+});
+test("credential helper works with noexec /tmp and leaves credentials outside the repository", async () => {
+  const r = await command("docker", [
+    "run",
+    "--rm",
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--tmpfs",
+    "/tmp:rw,nosuid,noexec,size=64m",
+    "-e",
+    "HOME=/tmp",
+    "-e",
+    "DELIVERY_TOKEN=fixture-secret",
+    image,
+    "bash",
+    "-eu",
+    "-c",
+    `${gitCredentialSetup}\nprintf 'protocol=https\\nhost=github.com\\n\\n' | git_with_credentials credential fill\n! test -e /tmp/askpass\n`,
+  ]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /password=fixture-secret/);
+});
+test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume and runtime credential boundaries", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-container-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    ids = ["acceptance-" + Date.now(), "parallel-" + Date.now()];
+  try {
+    const definition = JSON.parse(
+      readFileSync("examples/database/.workbench.json", "utf8"),
+    );
+    definition.image = image;
+    definition.services[0].image = "postgres:latest";
+    const project = {
+      ...entity("project"),
+      ownerId: "owner",
+      name: "Acceptance",
+      instructions: "",
+      documents: [],
+      repositories: [],
+      definition,
+      lastInteractionAt: new Date().toISOString(),
+    };
+    const states = [];
+    for (const id of ids) {
+      await r.initialize(id, project);
+      cpSync("examples/database", r.repo(id), { recursive: true });
+      const session = {
+        ...entity(id),
+        ownerId: "owner",
+        projectId: "project",
+        title: "Acceptance",
+        status: "idle" as const,
+        model: {
+          harness: "codex" as const,
+          model: "fixture",
+          effort: "high" as const,
+        },
+        readOnly: false,
+        writer: null,
+        lastInteractionAt: new Date().toISOString(),
+        panelRevision: 0,
+        contextDocumentIds: [],
+      };
+      const environment = {
+        ...entity(id),
+        projectId: "project",
+        sessionId: id,
+        status: "new" as const,
+        definition,
+        branch: "workbench/" + id,
+        services: [],
+        lastUsedAt: new Date().toISOString(),
+        generation: 0,
+      };
+      states.push(await r.prepare(session, environment, project));
+    }
+    const first = states[0].services[0].target,
+      second = states[1].services[0].target;
+    await eventually(async () => {
+      try {
+        return (await fetch(first + "/api/notes")).ok;
+      } catch {
+        return false;
+      }
+    }, "first preview");
+    await eventually(async () => {
+      try {
+        return (await fetch(second + "/api/notes")).ok;
+      } catch {
+        return false;
+      }
+    }, "parallel preview");
+    await fetch(first + "/api/notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Persistent feedback" }),
+    });
+    assert.equal((await (await fetch(first + "/api/notes")).json()).length, 1);
+    assert.equal((await (await fetch(second + "/api/notes")).json()).length, 0);
+    const before = await r.docker([
+      "inspect",
+      "--format",
+      "{{.Id}}",
+      r.name(ids[0]),
+    ]);
+    const file = r.read(ids[0], "server.js");
+    await r.write(
+      ids[0],
+      "server.js",
+      file.content.replace(
+        "res.end('Session notes')",
+        "res.end('Revised notes')",
+      ),
+      file.version,
+    );
+    await eventually(async () => {
+      try {
+        return (
+          (await (await fetch(first + "/api/title")).text()) === "Revised notes"
+        );
+      } catch {
+        return false;
+      }
+    }, "warm code reload");
+    assert.equal(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(ids[0])]),
+      before,
+    );
+    const environment = await r.docker([
+      "inspect",
+      "--format",
+      "{{json .Config.Env}}",
+      r.name(ids[0]),
+    ]);
+    assert.ok(
+      !/WORKER_TOKEN|DELIVERY_TOKEN|CODEX_AUTH|CLAUDE_CREDENTIALS/.test(
+        environment,
+      ),
+    );
+    const mounts = await r.docker([
+      "inspect",
+      "--format",
+      "{{json .Mounts}}",
+      r.name(ids[0]),
+    ]);
+    assert.ok(!mounts.includes("docker.sock"));
+    assert.ok(!mounts.includes("/agent-homes/"));
+    const probe = await r.exec(
+      ids[0],
+      "test ! -S /var/run/docker.sock && test ! -e /home/agent/.codex/auth.json && test ! -e /home/agent/.claude/.credentials.json && ! touch /repo/.git/credential-probe",
+    );
+    assert.equal(probe.code, 0, probe.output);
+    const testResult = await r.exec(ids[0], "npm test");
+    assert.equal(testResult.code, 0, testResult.output);
+    await r.sleep(ids[0]);
+    assert.equal(r.state(ids[0])?.status, "sleeping");
+    const existing = r.state(ids[0])!;
+    const s = {
+      ...entity(ids[0]),
+      ownerId: "owner",
+      projectId: "project",
+      title: "A",
+      status: "idle" as const,
+      model: {
+        harness: "codex" as const,
+        model: "test",
+        effort: "high" as const,
+      },
+      readOnly: false,
+      writer: null,
+      lastInteractionAt: new Date().toISOString(),
+      panelRevision: 0,
+      contextDocumentIds: [],
+    };
+    const resumed = await r.prepare(
+      s,
+      {
+        ...entity(ids[0]),
+        ...existing,
+        projectId: "project",
+        sessionId: ids[0],
+        lastUsedAt: new Date().toISOString(),
+      },
+      project,
+    );
+    assert.equal(
+      (await fetch(resumed.services[0].target + "/api/notes")).status,
+      200,
+      "ready means the HTTP application is already available",
+    );
+    assert.equal(
+      (await (await fetch(resumed.services[0].target + "/api/notes")).json())
+        .length,
+      1,
+    );
+    await r.configure(ids[0], {
+      ...existing.definition,
+      variables: { ...existing.definition.variables, APP_REVISION: "changed" },
+    });
+    // A stale PID from a destroyed container must not suppress its new preview.
+    writeFileSync(resolve(r.directory(ids[0]), "logs", "preview.pid"), "2");
+    const replaced = await r.prepare(
+      s,
+      {
+        ...entity(ids[0]),
+        ...existing,
+        projectId: "project",
+        sessionId: ids[0],
+        lastUsedAt: new Date().toISOString(),
+      },
+      project,
+    );
+    assert.equal(
+      (await fetch(replaced.services[0].target + "/api/notes")).status,
+      200,
+    );
+    assert.equal(
+      (await (await fetch(replaced.services[0].target + "/api/notes")).json())
+        .length,
+      1,
+    );
+    assert.notEqual(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(ids[0])]),
+      before,
+    );
+  } finally {
+    await cleanup(r, ids);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("terminal shell survives reconnect and manual release terminates it", async () => {
+  const { WebSocket, WebSocketServer } = await import("ws");
+  const { createServer } = await import("node:http");
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-terminal-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "terminal-" + Date.now(),
+    terminals = new Terminals(r);
+  const server = createServer(),
+    sockets = new WebSocketServer({ server });
+  try {
+    const definition = { ...defaultDefinition(), image, ports: [] };
+    const project = {
+      ...entity("project"),
+      ownerId: "owner",
+      name: "Shell",
+      instructions: "",
+      documents: [],
+      repositories: [],
+      definition,
+      lastInteractionAt: new Date().toISOString(),
+    };
+    const s = {
+      ...entity(id),
+      ownerId: "owner",
+      projectId: "project",
+      title: "Shell",
+      status: "paused" as const,
+      model: {
+        harness: "codex" as const,
+        model: "fixture",
+        effort: "high" as const,
+      },
+      readOnly: false,
+      writer: "owner" as const,
+      lastInteractionAt: new Date().toISOString(),
+      panelRevision: 0,
+      contextDocumentIds: [],
+    };
+    await r.prepare(
+      s,
+      {
+        ...entity(id),
+        projectId: "project",
+        sessionId: id,
+        status: "new",
+        definition,
+        branch: "workbench/" + id,
+        services: [],
+        lastUsedAt: new Date().toISOString(),
+        generation: 0,
+      },
+      project,
+    );
+    sockets.on("connection", (ws) => terminals.attach(id, ws));
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address() as { port: number };
+    let output = "";
+    const connect = async () => {
+      const ws = new WebSocket(`ws://127.0.0.1:${address.port}`);
+      ws.on("message", (d) => (output += d.toString()));
+      await new Promise<void>((done, reject) => {
+        ws.on("open", done);
+        ws.on("error", reject);
+      });
+      return ws;
+    };
+    const first = await connect();
+    first.send(
+      JSON.stringify({ input: "export WORKBENCH_SHELL_MARKER=persistent\r" }),
+    );
+    await eventually(
+      async () => output.includes("persistent"),
+      "terminal command",
+    );
+    first.close();
+    await new Promise((r) => setTimeout(r, 150));
+    const second = await connect();
+    second.send(JSON.stringify({ cols: 90, rows: 30 }));
+    second.send(
+      JSON.stringify({
+        input: 'printf "RESULT:%s\\n" "$WORKBENCH_SHELL_MARKER"\r',
+      }),
+    );
+    await eventually(
+      async () => output.includes("RESULT:persistent"),
+      "reconnected shell state",
+    );
+    await terminals.close(id);
+    assert.equal(terminals.active(id), false);
+    assert.match(
+      (await r.logs(id)).find((x) => x.name === "terminal.log")?.content || "",
+      /RESULT:persistent/,
+    );
+  } finally {
+    await terminals.stop();
+    for (const ws of sockets.clients) ws.terminate();
+    await new Promise<void>((done) => sockets.close(() => done()));
+    server.close();
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("compiled preview refresh serves edited source without recreating runtime or development data", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-compiled-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "compiled-" + Date.now();
+  try {
+    const definition = {
+      ...defaultDefinition(),
+      start: "exec python3 -u server.py",
+      refresh:
+        "mkdir -p tmp; cp label.txt tmp/compiled; printf x >> tmp/build-count",
+      setup: "",
+      test: "",
+    };
+    const project = {
+      ...entity("project"),
+      repositories: [],
+      definition,
+    } as any;
+    await r.initialize(id, project);
+    writeFileSync(resolve(r.repo(id), ".gitignore"), "tmp/\n");
+    writeFileSync(resolve(r.repo(id), "label.txt"), "Online only");
+    writeFileSync(
+      resolve(r.repo(id), "server.py"),
+      "from http.server import BaseHTTPRequestHandler,HTTPServer\ntext=open('tmp/compiled','rb').read()\nclass Handler(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(text)\nHTTPServer(('0.0.0.0',5173),Handler).serve_forever()\n",
+    );
+    const session = {
+      id,
+      projectId: "project",
+      repositoryId: undefined,
+    } as any;
+    const environment = { definition, branch: "workbench/" + id } as any;
+    const state = await r.prepare(session, environment, project);
+    const target = state.services[0].target;
+    const container = await r.docker([
+      "inspect",
+      "--format",
+      "{{.Id}}",
+      r.name(id),
+    ]);
+    assert.equal(await (await fetch(target)).text(), "Online only");
+    writeFileSync(resolve(r.repo(id), "tmp", "development-data"), "retain me");
+    const file = r.read(id, "label.txt");
+    await r.write(id, "label.txt", "Online", file.version);
+    assert.equal(await (await fetch(target)).text(), "Online only");
+    const refreshed = await r.refreshPreview(id);
+    assert.equal(await (await fetch(target)).text(), "Online");
+    assert.ok(refreshed.previewRevision);
+    assert.equal(
+      readFileSync(resolve(r.repo(id), "tmp", "development-data"), "utf8"),
+      "retain me",
+    );
+    assert.equal(
+      await r.docker(["inspect", "--format", "{{.Id}}", r.name(id)]),
+      container,
+    );
+    const count = readFileSync(
+      resolve(r.repo(id), "tmp", "build-count"),
+      "utf8",
+    );
+    await r.checkpoint(id, "After changes", "Rename label");
+    await r.refreshPreview(id); // A checkpoint does not cause another rebuild.
+    assert.equal(
+      readFileSync(resolve(r.repo(id), "tmp", "build-count"), "utf8"),
+      count,
+    );
+    await r.configure(id, { ...definition, refresh: "false" });
+    await assert.rejects(r.refreshPreview(id, true), /Preview rebuild failed/);
+    assert.equal(await (await fetch(target)).text(), "Online");
+  } finally {
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

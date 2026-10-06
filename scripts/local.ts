@@ -45,22 +45,12 @@ function foreground(
     );
   });
 }
-async function freePort() {
-  await new Promise<void>((done, reject) => {
-    const probe = createServer();
-    probe.once("error", (error) =>
-      reject(
-        new Error(
-          `Port ${config.port} is unavailable. Stop the existing instance or change PORT in .env.local. (${(error as NodeJS.ErrnoException).code})`,
-        ),
-      ),
-    );
-    probe.listen(config.port, "127.0.0.1", () => probe.close(() => done()));
-  });
+async function freePort(withAgents:boolean) {
+  for(const port of [config.port,...(withAgents?[config.port+1]:[])])await new Promise<void>((done,reject)=>{const probe=createServer();probe.once('error',error=>reject(new Error(`Port ${port} is unavailable. Stop the existing instance or change PORT in .env.local. (${(error as NodeJS.ErrnoException).code})`)));probe.listen(port,'127.0.0.1',()=>probe.close(()=>done()));});
 }
 async function start(withAgents: boolean) {
   // Check before touching the database or launching a worker belonging to another instance.
-  await freePort();
+  await freePort(withAgents);
   if (withAgents) {
     const checks = await localChecks(config);
     for (const check of checks)

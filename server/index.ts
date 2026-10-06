@@ -1,101 +1,107 @@
-import { serve } from "@hono/node-server";
-import { Server } from "node:http";
+import { getRequestListener } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
-import { Store, entity, now } from "./store.ts";
-import { readConfig } from "./auth.ts";
+import { previewGateway } from "./preview.ts";
+import { WebSocket, WebSocketServer } from "ws";
+import { Store } from "./store.ts";
+import { readConfig, authenticated } from "./auth.ts";
 import { createApp } from "./app.ts";
+import { WorkerGateway } from "./gateway.ts";
 import { createGitHubConnection } from "./github.ts";
-import {
-  checkHttpMonitors,
-  evaluateMonitors,
-  recordStartupGap,
-  recordTick,
-  createMonitor,
-} from "./monitoring.ts";
-const config = readConfig();
-const store = new Store(resolve(config.dataDir, "workspace.sqlite"));
+import { Domain } from "./domain.ts";
+export const config = readConfig();
+export const store = new Store(resolve(config.dataDir, "workbench.sqlite"));
+const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
 const github = createGitHubConnection(store, config.dataDir);
-const app = createApp(store, config, fetch, github);
-const selfHealthUrl = `http://127.0.0.1:${process.env.PORT || 3000}/api/health`;
-const existingSelfMonitor = store
-  .list("monitors")
-  .find(
-    (m) =>
-      m.projectId === "workspace" &&
-      m.name === "Workspace" &&
-      m.kind === "http" &&
-      /^http:\/\/127\.0\.0\.1:\d+\/api\/health$/.test(m.url || ""),
-  );
-if (existingSelfMonitor && existingSelfMonitor.url !== selfHealthUrl)
-  store.put("monitors", {
-    ...existingSelfMonitor,
-    url: selfHealthUrl,
-    status: "unknown",
-    lastObservedAt: undefined,
-    consecutiveFailures: 0,
-  });
-if (
-  !store
-    .list("monitors")
-    .some((m) => m.id === "workspace-health" || m.name === "Workspace")
-)
-  createMonitor(store, {
-    projectId: "workspace",
-    name: "Workspace",
-    kind: "http",
-    url: selfHealthUrl,
-    timezone: "UTC",
-    intervalSeconds: 300,
-    graceSeconds: 60,
-    maxRuntimeSeconds: 300,
-  });
-recordStartupGap(store);
-let checking = false;
-const tick = async () => {
-  if (checking) return;
-  checking = true;
+const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
+const app = createApp(store, config, gateway, github),
+  domain = new Domain(store);
+app.use("/*", serveStatic({ root: "./dist" }));
+app.get("*", serveStatic({ path: "./dist/index.html" }));
+const listener = getRequestListener(app.fetch);
+const preview = previewGateway(store, config);
+export const server = createServer((req, res) => {
+  if (preview.http(req, res)) return;
+  void listener(req, res);
+});
+const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+server.on("upgrade", async (req, socket, head) => {
+  if (preview.upgrade(req, socket, head)) return;
   try {
-    await checkHttpMonitors(store);
-    evaluateMonitors(store);
-    recordTick(store);
-  } catch (error) {
-    console.error("Monitoring tick failed", error);
-  } finally {
-    checking = false;
-  }
-};
-const timer = setInterval(tick, 30_000);
-const server = serve(
-  {
-    fetch: app.fetch,
-    hostname: "127.0.0.1",
-    port: Number(process.env.PORT || 3000),
-  },
-  () => {
-    console.log(`Workspace listening on ${config.origin}`);
-    void tick();
-  },
-);
-let closing = false;
-const close = () => {
-  if (closing) return;
-  closing = true;
-  clearInterval(timer);
-  server.close(async () => {
-    await github.stop();
-    recordTick(store);
-    store.put("gaps", {
-      ...entity(),
-      start: now(),
-      reason: "Deployment stopped; monitoring unavailable until restart.",
+    if (req.headers.origin !== config.origin) throw new Error("Origin denied");
+    const path = /^\/api\/sessions\/([a-zA-Z0-9-]+)\/terminal$/.exec(
+      req.url || "",
+    );
+    if (!path) throw new Error("Unknown socket");
+    const c = {
+      req: {
+        url: config.origin + (req.url || ""),
+        raw: new Request(config.origin + (req.url || ""), {
+          headers: req.headers as HeadersInit,
+        }),
+      },
+    } as any;
+    const owner = authenticated(c, store, config);
+    if (!owner) throw new Error("Unauthorized");
+    const session = domain.session(path[1], owner);
+    if (
+      session.writer !== "owner" ||
+      session.activeExecutionId ||
+      session.readOnly
+    )
+      throw new Error("Manual control required");
+    const upstream = new WebSocket(
+      workerUrl.replace(/^http/, "ws") + `/terminal/${session.id}`,
+      { headers: { Authorization: `Bearer ${config.workerToken}` } },
+    );
+    upstream.once("error", () => socket.destroy());
+    upstream.once("open", () => {
+      sockets.handleUpgrade(req, socket, head, (ws) => {
+        const timer = setInterval(() => {
+          const s = store.get("sessions", session.id);
+          if (s?.writer !== "owner" || s.activeExecutionId) {
+            ws.close(1008, "Manual control released");
+            upstream.close();
+          }
+        }, 1000);
+        ws.on("message", (data) => {
+          const s = store.get("sessions", session.id);
+          if (s?.writer !== "owner" || s.readOnly || s.activeExecutionId) {
+            ws.close(1008);
+            return;
+          }
+          upstream.send(data);
+        });
+        upstream.on("message", (data) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(data);
+        });
+        ws.on("close", () => {
+          clearInterval(timer);
+          upstream.close();
+        });
+        upstream.on("close", () => ws.close());
+      });
     });
+  } catch {
+    socket.destroy();
+  }
+});
+server.listen(Number(process.env.PORT || 3080), "127.0.0.1", () =>
+  console.log(`Workbench listening on ${config.origin}`),
+);
+let stopping = false;
+async function stop() {
+  if (stopping) return;
+  stopping = true;
+  for (const ws of sockets.clients) ws.close();
+  server.close();
+  setTimeout(() => server.closeAllConnections(), 500);
+  await github.stop();
+  setTimeout(() => {
     store.close();
     process.exit(0);
-  });
-  // Open browser tabs hold /api/events streams that never end on their own,
-  // so close() would wait forever. Let ordinary requests finish, then drop the rest.
-  if (server instanceof Server)
-    setTimeout(() => server.closeAllConnections(), 2_000);
-};
-process.on("SIGTERM", close);
-process.on("SIGINT", close);
+  }, 1000);
+}
+process.on("SIGTERM", () => void stop());
+process.on("SIGINT", () => void stop());

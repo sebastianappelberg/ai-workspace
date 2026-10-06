@@ -3,160 +3,75 @@ import assert from "node:assert/strict";
 import {
   mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
-  statSync,
+  mkdirSync,
+  symlinkSync,
+  rmSync,
 } from "node:fs";
+import { resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  loadLocal,
-  localEnvironments,
-  localChecks,
-  loginArgs,
-} from "../server/local.ts";
-import { Store } from "../server/store.ts";
-import { seed } from "../server/seed.ts";
-
-test("local setup is private, idempotent and independent of deployment configuration", () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-local-"));
+import { loadLocal, localEnvironments, loginArgs } from "../server/local.ts";
+import { credentials, returnCredentials } from "../server/execution.ts";
+test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
   try {
-    writeFileSync(
-      join(root, ".env"),
-      "DEV_AUTH=false\nAPP_ORIGIN=https://production.example\n",
-    );
-    const before = readFileSync(join(root, ".env"), "utf8");
-    const first = loadLocal(root),
-      second = loadLocal(root);
-    assert.equal(first.workerToken.length, 64);
-    assert.equal(first.workerToken, second.workerToken);
-    assert.equal(statSync(first.envFile).mode & 0o777, 0o600);
-    assert.equal(first.origin, "http://localhost:3080");
-    assert.notEqual(
-      new URL(first.origin).hostname,
-      new URL(first.previewOrigin).hostname,
-    );
-    assert.equal(first.dataDir, join(root, ".local/data"));
-    assert.equal(readFileSync(join(root, ".env"), "utf8"), before);
-    const environments = localEnvironments(first, {
+    const c = loadLocal(root);
+    assert.ok(c.dataDir.endsWith("/.local/workbench-data"));
+    assert.ok(c.executionDir.endsWith("/.local/workbench-runtime"));
+    const env = localEnvironments(c, {
       PATH: "/bin",
-      HOME: "/user",
-      ANTHROPIC_API_KEY: "paid-key",
-      OPENAI_API_KEY: "paid-key",
-      HCLOUD_TOKEN: "cloud-secret",
-      GITHUB_CLIENT_SECRET: "oauth-secret",
-      DOCKER_CONTEXT: "desktop-linux",
-      NODE_ENV: "production",
+      HOME: "/home/owner",
+      OPENAI_API_KEY: "paid",
+      GH_TOKEN: "github",
+      AWS_SECRET_ACCESS_KEY: "cloud",
+      DOCKER_HOST: "unix:///socket",
     });
-    assert.equal(environments.app.DEV_AUTH, "true");
-    assert.equal(
-      environments.app.WORKER_TOKEN,
-      environments.worker.WORKER_TOKEN,
-    );
-    assert.equal(environments.worker.DOCKER_CONTEXT, "desktop-linux");
-    assert.equal(environments.app.DOCKER_CONTEXT, undefined);
-    assert.ok(!JSON.stringify(environments).includes("paid-key"));
-    assert.ok(!JSON.stringify(environments).includes("cloud-secret"));
-    assert.ok(!JSON.stringify(environments).includes("oauth-secret"));
-    const withDelivery = localEnvironments(
-      { ...first, deliveryToken: "github-delivery" },
-      {},
-    );
-    assert.equal(withDelivery.app.DELIVERY_TOKEN, undefined);
-    assert.equal(withDelivery.worker.DELIVERY_TOKEN, "github-delivery");
-  } finally {
-    rmSync(root, { recursive: true });
-  }
-});
-
-test("local configuration rejects unusable ports and weak worker credentials", () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-local-invalid-"));
-  try {
-    const config = loadLocal(root);
-    const contents = readFileSync(config.envFile, "utf8");
-    writeFileSync(
-      config.envFile,
-      contents.replace("PORT=3080", "PORT=invalid"),
-    );
-    assert.throws(() => loadLocal(root), /PORT/);
-    writeFileSync(config.envFile, contents.replace(config.workerToken, "weak"));
-    assert.throws(() => loadLocal(root), /WORKER_TOKEN/);
-  } finally {
-    rmSync(root, { recursive: true });
-  }
-});
-
-test("doctor distinguishes missing Docker, subscription credentials and persisted model settings", async () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-local-doctor-"));
-  try {
-    const config = loadLocal(root);
-    const unavailable = await localChecks(config, async () => ({
-      code: 1,
-      stdout: "",
-      stderr: "daemon unavailable",
-    }));
-    assert.ok(unavailable.filter((c) => c.required).every((c) => !c.ok));
-    writeFileSync(
-      config.codexAuthFile,
-      JSON.stringify({ OPENAI_API_KEY: "DO-NOT-PRINT" }),
-    );
-    writeFileSync(
-      config.claudeCredentialsFile,
-      JSON.stringify({ apiKey: "DO-NOT-PRINT" }),
-    );
-    const docker = async () => ({ code: 0, stdout: "test-docker", stderr: "" });
-    let checks = await localChecks(config, docker);
-    assert.equal(
-      checks.find((c) => c.name === "Codex subscription")?.ok,
-      false,
-    );
-    assert.ok(!JSON.stringify(checks).includes("DO-NOT-PRINT"));
-    writeFileSync(
-      config.codexAuthFile,
-      JSON.stringify({ tokens: { access_token: "synthetic-codex" } }),
-    );
-    writeFileSync(
-      config.claudeCredentialsFile,
-      JSON.stringify({ claudeAiOauth: { accessToken: "synthetic-claude" } }),
-    );
-    const store = new Store(join(config.dataDir, "workspace.sqlite"));
-    seed(store);
-    const settings = store.require("settings", "settings");
-    for (const role of Object.values(settings.roles))
-      role.model = "explicit-model";
-    store.put("settings", settings);
-    store.close();
-    checks = await localChecks(config, docker);
-    assert.ok(checks.filter((c) => c.required).every((c) => c.ok));
-    assert.equal(
-      checks.find((c) => c.name === "GitHub delivery")?.required,
-      false,
-    );
-    assert.ok(!JSON.stringify(checks).includes("synthetic-codex"));
-  } finally {
-    rmSync(root, { recursive: true });
-  }
-});
-
-test("container login shares only a dedicated home and explicitly selects subscriptions", () => {
-  const root = mkdtempSync(join(tmpdir(), "workspace-local-login-"));
-  try {
-    const config = loadLocal(root);
-    const codex = loginArgs(config, "codex", false),
-      claude = loginArgs(config, "claude", true);
-    assert.equal(codex.filter((value) => value === "--mount").length, 1);
-    assert.ok(codex.includes("--device-auth"));
-    assert.ok(codex.includes('cli_auth_credentials_store="file"'));
-    assert.ok(claude.includes("--claudeai"));
-    assert.ok(!claude.includes("--console"));
-    assert.ok(!codex.includes("-t"));
-    assert.ok(claude.includes("-t"));
-    for (const args of [codex, claude]) {
-      assert.ok(!args.join(" ").includes(config.workerToken));
-      assert.ok(!args.join(" ").includes(config.repositoryRoot));
-      assert.ok(!args.join(" ").includes("docker.sock"));
+    assert.equal(env.app.OPENAI_API_KEY, undefined);
+    assert.equal(env.worker.AWS_SECRET_ACCESS_KEY, undefined);
+    assert.equal(env.app.GH_TOKEN, undefined);
+    assert.equal(env.worker.DOCKER_HOST, "unix:///socket");
+    assert.equal(env.app.DOCKER_HOST, undefined);
+    for (const provider of ["codex", "claude"] as const) {
+      const args = loginArgs(c, provider, false).join(" ");
+      assert.ok(!args.includes("WORKER_TOKEN"));
+      assert.ok(!args.includes(c.executionDir));
+      assert.ok(args.includes(c.loginHome));
     }
   } finally {
-    rmSync(root, { recursive: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("provider homes cannot use a symlink to redirect credential adoption or writes", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-auth-"));
+  try {
+    const source = resolve(root, "source.json"),
+      home = resolve(root, "home"),
+      outside = resolve(root, "outside");
+    mkdirSync(home);
+    mkdirSync(outside);
+    const original = {
+      tokens: { access_token: "fixture-token", account_id: "fixture-account" },
+      last_refresh: new Date(Date.now() - 10000).toISOString(),
+    };
+    writeFileSync(source, JSON.stringify(original));
+    writeFileSync(
+      resolve(outside, "auth.json"),
+      JSON.stringify({ ...original, last_refresh: new Date().toISOString() }),
+    );
+    symlinkSync(outside, resolve(home, ".codex"));
+    const config = {
+      root,
+      repositoryRoot: root,
+      image: "fixture",
+      codexAuthFile: source,
+    };
+    returnCredentials(config, "codex", home);
+    assert.equal(readFileSync(source, "utf8"), JSON.stringify(original));
+    assert.throws(
+      () => credentials(config, "codex", home),
+      /Unsafe provider credential path/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
