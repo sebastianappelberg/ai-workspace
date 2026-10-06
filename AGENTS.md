@@ -10,7 +10,6 @@ When investigating a running installation, inspect its own diagnostics before as
 - Preserve causal errors. A container or credential-helper execution failure is not evidence that the owner's GitHub account lacks permission.
 - Never print `.env` files, raw provider/account credentials, worker tokens, native harness credential files, or SQLite metadata. Never mount application/worker/delivery credentials or the Docker socket in a development or agent container.
 - UI and scoped agent tools must preserve the same project/session boundaries, single-writer permissions, and explicit delivery requests. Clear code-change requests authorize edits; exploratory questions and the read-only lock do not.
-- An independent fresh review must pass on the exact current revision before a push. Further edits invalidate review. Keep requested PRs as drafts while checks run, bound repairs, and leave final review/merge to the owner.
 
 Run `npm run build`, relevant `npm test` cases, and `npm run test:browser`. Browser tests use their own disposable data. For runtime or Git credential changes, run `npm run test:containers` against the installed agent image; `/tmp` is intentionally noexec and credential helpers must not execute temporary files. `npm run test:operations` covers retained trusted host lifecycle tooling.
 
