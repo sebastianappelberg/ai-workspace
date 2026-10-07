@@ -230,7 +230,11 @@ export function createApp(
     }));
     return c.json({
       projects: store.list("projects", { ownerId: o, limit: 100 }),
-      sessions: store.list("sessions", { ownerId: o, limit: 100 }),
+      sessions: store.list("sessions", {
+        ownerId: o,
+        archived: false,
+        limit: 100,
+      }),
       cursor: store.cursor(),
       settings: store.require("settings", "settings"),
       harnesses: store.list("harnesses"),
@@ -319,6 +323,11 @@ export function createApp(
       }),
     );
   });
+  app.get("/api/sessions/archived", (c) =>
+    c.json(
+      store.list("sessions", { ownerId: owner(c), archived: true, ...page(c) }),
+    ),
+  );
   app.post("/api/sessions", async (c) => {
     const b = z
       .object({
@@ -391,6 +400,12 @@ export function createApp(
         .parse(await c.req.json());
     return c.json(domain.message(s.id, owner(c), b), 201);
   });
+  app.post("/api/sessions/:id/archive", (c) =>
+    c.json(domain.archive(c.req.param("id"), owner(c), true)),
+  );
+  app.delete("/api/sessions/:id/archive", (c) =>
+    c.json(domain.archive(c.req.param("id"), owner(c), false)),
+  );
   app.post("/api/sessions/:id/interrupt", (c) =>
     c.json(domain.interrupt(c.req.param("id"), owner(c))),
   );
@@ -772,6 +787,7 @@ export function createApp(
       .object({
         providers: z.object({ codex: modelSchema, claude: modelSchema }),
         review: modelSchema,
+        defaultProvider: z.enum(["codex", "claude"]).optional(),
         capacity: z.number().int().min(1).max(16),
       })
       .parse(await c.req.json());

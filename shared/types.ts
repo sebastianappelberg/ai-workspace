@@ -67,6 +67,7 @@ export interface Session extends Entity {
   handoffExecutionId?: string;
   panelRevision: number;
   contextDocumentIds: string[];
+  archivedAt?: string;
 }
 export interface Message extends Entity {
   projectId: string;
@@ -186,6 +187,8 @@ export interface Delivery extends Entity {
 }
 export interface Settings extends Entity {
   providers: Record<Provider, Model>;
+  /** Provider whose default model new sessions start with. */
+  defaultProvider: Provider;
   review: Model;
   capacity: number;
 }

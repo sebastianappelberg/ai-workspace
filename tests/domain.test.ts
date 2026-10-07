@@ -886,3 +886,15 @@ test("checkpoint history records each code state once", () => {
     ["Session start", "Add default session model setting", "Restored"],
   );
 });
+test("settings saved before a default provider existed start new sessions with Codex", () => {
+  const store = new Store();
+  new Domain(store);
+  const { defaultProvider, ...legacy } = store.require("settings", "settings");
+  store.put("settings", legacy as any);
+  assert.deepEqual(
+    new Domain(store).defaultModel(),
+    store.require("settings", "settings").providers.codex,
+  );
+  assert.equal(store.require("settings", "settings").defaultProvider, "codex");
+  store.close();
+});

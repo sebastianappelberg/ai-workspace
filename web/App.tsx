@@ -31,6 +31,8 @@ import {
   MessageSquare,
   Hammer,
   Gauge,
+  Archive,
+  ArchiveRestore,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -842,9 +844,11 @@ function Switcher({
   onClose: () => void;
 }) {
   const [search, setSearch] = useState(""),
-    [activeIndex, setActiveIndex] = useState(0);
+    [activeIndex, setActiveIndex] = useState(0),
+    [archived, setArchived] = useState<Session[]>(),
+    [archivedError, setArchivedError] = useState("");
   const listId = useId();
-  const results = state.sessions.filter((s) =>
+  const results = (archived ?? state.sessions).filter((s) =>
     (s.title + " " + state.projects.find((p) => p.id === s.projectId)?.name)
       .toLowerCase()
       .includes(search.toLowerCase()),
@@ -919,8 +923,34 @@ function Switcher({
             <kbd>↵</kbd>
           </button>
         ))}
-        {!results.length && <p className="hint">No matching sessions.</p>}
+        {!results.length && (
+          <p className="hint">
+            {archived
+              ? "No matching archived sessions."
+              : "No matching sessions."}
+          </p>
+        )}
+        {archivedError && (
+          <p role="alert" className="error-text">
+            {archivedError}
+          </p>
+        )}
       </div>
+      <button
+        type="button"
+        className="text-button switch-archived"
+        onClick={() => {
+          setActiveIndex(0);
+          setArchivedError("");
+          if (archived) setArchived(undefined);
+          else
+            void api<Session[]>("/sessions/archived").then(setArchived, (e) =>
+              setArchivedError((e as Error).message),
+            );
+        }}
+      >
+        {archived ? "Show active sessions" : "Show archived sessions"}
+      </button>
     </Modal>
   );
 }
@@ -930,12 +960,15 @@ function ModelFields({
   catalogs = [],
   fixedProvider = false,
   disabled = false,
+  defaults,
 }: {
   value: Model;
   onChange: (m: Model) => void;
   catalogs?: HarnessCatalog[];
   fixedProvider?: boolean;
   disabled?: boolean;
+  /** Configured defaults to use when the provider changes. */
+  defaults?: Settings["providers"];
 }) {
   const models =
     catalogs.find((c) => c.harness === value.harness)?.models || [];
@@ -967,6 +1000,7 @@ function ModelFields({
           disabled={fixedProvider || disabled}
           onChange={(e) => {
             const harness = e.target.value as Model["harness"];
+            if (defaults?.[harness].model) return onChange(defaults[harness]);
             const alternatives =
               catalogs.find((c) => c.harness === harness)?.models || [];
             choose(harness, alternatives[0]?.id || "");
@@ -1045,7 +1079,9 @@ function NewSession({
   const [pid, setPid] = useState(projectId || state.projects[0]?.id || ""),
     [rid, setRid] = useState(""),
     [prompt, setPrompt] = useState(""),
-    [model, setModel] = useState(state.settings.providers.codex),
+    [model, setModel] = useState(
+      state.settings.providers[state.settings.defaultProvider],
+    ),
     [busy, setBusy] = useState(false),
     [mode, setMode] = useState<TurnMode>("build");
   const p = state.projects.find((p) => p.id === pid);
@@ -1136,6 +1172,7 @@ function NewSession({
             value={model}
             onChange={setModel}
             catalogs={state.harnesses}
+            defaults={state.settings.providers}
           />
         </details>
         <div className="dialog-actions">
@@ -1479,6 +1516,7 @@ function SettingsDialog({
             await api("/settings", "PATCH", {
               providers: settings.providers,
               review: settings.review,
+              defaultProvider: settings.defaultProvider,
               capacity: settings.capacity,
             });
             onClose();
@@ -1488,6 +1526,21 @@ function SettingsDialog({
         <p className="hint">
           Choose from the models available to your subscriptions.
         </p>
+        <label>
+          New sessions start with
+          <select
+            value={settings.defaultProvider}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                defaultProvider: e.target.value as Model["harness"],
+              })
+            }
+          >
+            <option value="codex">Codex default</option>
+            <option value="claude">Claude default</option>
+          </select>
+        </label>
         {(["codex", "claude"] as const).map((provider) => (
           <section key={provider}>
             <h3>{provider === "codex" ? "Codex" : "Claude"} default</h3>
@@ -1768,6 +1821,9 @@ function Workbench({
   function select(panel: Panel) {
     update({ panel, pinned: true, mobile: "panel" });
   }
+  function archive(archived: boolean) {
+    return action(() => api(path + "/archive", archived ? "POST" : "DELETE"));
+  }
   return (
     <div className="workbench">
       <header className="session-header">
@@ -1793,6 +1849,21 @@ function Workbench({
                 "Choose model"}
             </span>
             <Icon icon={ChevronDown} />
+          </button>
+          <button
+            className="icon-button"
+            aria-label={s.archivedAt ? "Restore session" : "Archive session"}
+            title={
+              s.archivedAt
+                ? "Restore session"
+                : s.activeExecutionId || s.writer
+                  ? "Finish or interrupt active work before archiving"
+                  : "Archive session"
+            }
+            disabled={!s.archivedAt && (!!s.activeExecutionId || !!s.writer)}
+            onClick={() => void archive(!s.archivedAt)}
+          >
+            <Icon icon={s.archivedAt ? ArchiveRestore : Archive} />
           </button>
           <button aria-label="Project settings" onClick={setup}>
             <Icon icon={MoreHorizontal} />
@@ -1932,110 +2003,119 @@ function Workbench({
               </p>
             )}
           </div>
-          <form className="composer" onSubmit={submit}>
-            {attachments.length > 0 && (
-              <div className="attachment-list">
-                {attachments.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    onClick={() =>
-                      setAttachments(attachments.filter((x) => x.id !== a.id))
-                    }
-                  >
-                    {a.name} <Icon icon={X} />
-                  </button>
-                ))}
-              </div>
-            )}
-            <textarea
-              aria-label="Message"
-              ref={composer}
-              placeholder={
-                s.activeExecutionId
-                  ? "Add a follow-up while work continues…"
-                  : "Discuss an idea or ask for a change…"
-              }
-              value={memory.draft}
-              onChange={(ev) => update({ draft: ev.target.value })}
-              onKeyDown={(ev) => {
-                if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
-                  ev.preventDefault();
-                  update({ mode: memory.mode === "plan" ? "build" : "plan" });
-                  return;
-                }
-                if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-                if (ev.ctrlKey) {
-                  ev.preventDefault();
-                  const input = ev.currentTarget,
-                    start = input.selectionStart,
-                    end = input.selectionEnd;
-                  nextCaret.current = start + 1;
-                  update({
-                    draft:
-                      input.value.slice(0, start) +
-                      "\n" +
-                      input.value.slice(end),
-                  });
-                } else if (!ev.shiftKey && !ev.altKey) {
-                  ev.preventDefault();
-                  ev.currentTarget.form?.requestSubmit();
-                }
-              }}
-            />
-            <div className="composer-footer">
-              <div>
-                <input
-                  type="file"
-                  ref={fileUpload}
-                  hidden
-                  multiple
-                  accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
-                  onChange={(e) => void attach(e.target.files)}
-                />
-                <button
-                  type="button"
-                  aria-label="Attach files"
-                  onClick={() => fileUpload.current?.click()}
-                >
-                  <Icon icon={Plus} />
-                </button>
-                <ModeToggle
-                  mode={s.readOnly ? "plan" : memory.mode}
-                  locked={s.readOnly}
-                  onChange={(mode) => update({ mode })}
-                />
-              </div>
-              <div>
-                {s.activeExecutionId ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void action(() => api(path + "/interrupt", "POST"))
-                    }
-                  >
-                    <Icon icon={Square} /> Stop
-                  </button>
-                ) : s.status === "paused" && s.writer !== "owner" ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void action(() => api(path + "/resume", "POST"))
-                    }
-                  >
-                    Resume
-                  </button>
-                ) : null}
-                <button
-                  className="primary send"
-                  disabled={!memory.draft.trim() || sending}
-                >
-                  {s.activeExecutionId ? "Queue" : "Send"}{" "}
-                  <Icon icon={ArrowUp} />
-                </button>
-              </div>
+          {s.archivedAt ? (
+            <div className="archived-bar">
+              <span>This session is archived.</span>
+              <button type="button" onClick={() => void archive(false)}>
+                <Icon icon={ArchiveRestore} /> Restore to continue
+              </button>
             </div>
-          </form>
+          ) : (
+            <form className="composer" onSubmit={submit}>
+              {attachments.length > 0 && (
+                <div className="attachment-list">
+                  {attachments.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() =>
+                        setAttachments(attachments.filter((x) => x.id !== a.id))
+                      }
+                    >
+                      {a.name} <Icon icon={X} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              <textarea
+                aria-label="Message"
+                ref={composer}
+                placeholder={
+                  s.activeExecutionId
+                    ? "Add a follow-up while work continues…"
+                    : "Discuss an idea or ask for a change…"
+                }
+                value={memory.draft}
+                onChange={(ev) => update({ draft: ev.target.value })}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
+                    ev.preventDefault();
+                    update({ mode: memory.mode === "plan" ? "build" : "plan" });
+                    return;
+                  }
+                  if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
+                  if (ev.ctrlKey) {
+                    ev.preventDefault();
+                    const input = ev.currentTarget,
+                      start = input.selectionStart,
+                      end = input.selectionEnd;
+                    nextCaret.current = start + 1;
+                    update({
+                      draft:
+                        input.value.slice(0, start) +
+                        "\n" +
+                        input.value.slice(end),
+                    });
+                  } else if (!ev.shiftKey && !ev.altKey) {
+                    ev.preventDefault();
+                    ev.currentTarget.form?.requestSubmit();
+                  }
+                }}
+              />
+              <div className="composer-footer">
+                <div>
+                  <input
+                    type="file"
+                    ref={fileUpload}
+                    hidden
+                    multiple
+                    accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
+                    onChange={(e) => void attach(e.target.files)}
+                  />
+                  <button
+                    type="button"
+                    aria-label="Attach files"
+                    onClick={() => fileUpload.current?.click()}
+                  >
+                    <Icon icon={Plus} />
+                  </button>
+                  <ModeToggle
+                    mode={s.readOnly ? "plan" : memory.mode}
+                    locked={s.readOnly}
+                    onChange={(mode) => update({ mode })}
+                  />
+                </div>
+                <div>
+                  {s.activeExecutionId ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void action(() => api(path + "/interrupt", "POST"))
+                      }
+                    >
+                      <Icon icon={Square} /> Stop
+                    </button>
+                  ) : s.status === "paused" && s.writer !== "owner" ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void action(() => api(path + "/resume", "POST"))
+                      }
+                    >
+                      Resume
+                    </button>
+                  ) : null}
+                  <button
+                    className="primary send"
+                    disabled={!memory.draft.trim() || sending}
+                  >
+                    {s.activeExecutionId ? "Queue" : "Send"}{" "}
+                    <Icon icon={ArrowUp} />
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
         </section>
         <div
           className="resize"

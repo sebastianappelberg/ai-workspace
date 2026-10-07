@@ -69,7 +69,10 @@ export function inferIntent(text: string): Message["intent"] {
 }
 export class Domain {
   constructor(public store: Store) {
-    if (!store.get("settings", "settings"))
+    const saved = store.get("settings", "settings");
+    if (saved && !saved.defaultProvider)
+      store.put("settings", { ...saved, defaultProvider: "codex" });
+    if (!saved)
       store.put("settings", {
         ...entity("settings"),
         providers: {
@@ -89,6 +92,7 @@ export class Domain {
           model: process.env.CODEX_MODEL || "",
           effort: "high",
         },
+        defaultProvider: "codex",
         capacity: 2,
       });
   }
@@ -129,6 +133,39 @@ export class Domain {
     };
     if (JSON.stringify(next) !== JSON.stringify(settings))
       this.store.put("settings", next);
+  }
+  defaultModel(): Model {
+    const settings = this.store.require("settings", "settings");
+    return settings.providers[settings.defaultProvider];
+  }
+  // Archiving only hides a session; its history and environment are kept.
+  archive(id: string, owner: string, archived: boolean): Session {
+    const s = this.session(id, owner);
+    return this.store.transaction(() => {
+      if (archived)
+        ensure(
+          !s.activeExecutionId &&
+            !s.writer &&
+            !this.store.list("executions", {
+              sessionId: s.id,
+              status: "queued",
+              limit: 1,
+            }).length,
+          "Finish or interrupt active work and release control before archiving",
+          409,
+        );
+      const value = this.store.put("sessions", {
+        ...s,
+        archivedAt: archived ? (s.archivedAt ?? now()) : undefined,
+      });
+      this.store.event(
+        archived ? "session.archived" : "session.restored",
+        { id: s.id },
+        s.projectId,
+        s.id,
+      );
+      return value;
+    });
   }
   project(id: string, owner: string): Project {
     const p = this.store.get("projects", id);
@@ -186,9 +223,7 @@ export class Domain {
         repositoryId,
         title: input.prompt.slice(0, 90),
         status: "idle",
-        model:
-          input.model ??
-          this.store.require("settings", "settings").providers.codex,
+        model: input.model ?? this.defaultModel(),
         readOnly: input.readOnly ?? false,
         writer: null,
         lastInteractionAt: now(),
@@ -237,6 +272,7 @@ export class Domain {
     },
   ): Message {
     const s = this.session(id, owner);
+    ensure(!s.archivedAt, "Restore this session to continue it", 409);
     for (const a of input.attachments) {
       const artifact = this.store.get("artifacts", a);
       ensure(
@@ -349,6 +385,7 @@ export class Domain {
   }
   requestDelivery(id: string, owner: string, messageId?: string) {
     const s = this.session(id, owner);
+    ensure(!s.archivedAt, "Restore this session to continue it", 409);
     ensure(!s.readOnly, "Disable the read-only lock to deliver", 409);
     return this.store.transaction(() => {
       const existing = this.store

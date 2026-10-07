@@ -775,3 +775,85 @@ test("publication renews its lease, and PR summary updates never change delivery
   );
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
 });
+test("new sessions start with the model of the configured default provider", async () => {
+  const { request, store, project } = setup();
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      codex: model("codex"),
+      claude: { ...model("claude"), model: "opus" },
+    },
+  });
+  const settings = store.require("settings", "settings");
+  assert.equal(settings.defaultProvider, "codex");
+  const r = await request("/api/settings", "PATCH", {
+    providers: settings.providers,
+    review: settings.review,
+    defaultProvider: "claude",
+    capacity: settings.capacity,
+  });
+  assert.equal(r.status, 200);
+  const created = await request("/api/sessions", "POST", {
+    projectId: project.id,
+    prompt: "Explore",
+    requestId: "default-provider",
+  });
+  assert.deepEqual((await created.json()).model, {
+    harness: "claude",
+    model: "opus",
+    effort: "high",
+  });
+  assert.equal(
+    (
+      await request("/api/settings", "PATCH", {
+        providers: settings.providers,
+        review: settings.review,
+        defaultProvider: "other",
+        capacity: settings.capacity,
+      })
+    ).status,
+    400,
+  );
+});
+test("archived sessions leave the workspace list, reject new turns and can be restored", async () => {
+  const { request, domain, session } = setup();
+  const path = `/api/sessions/${session.id}`;
+  assert.equal((await request(path + "/archive", "POST")).status, 409);
+  const job = domain.claim()!;
+  assert.equal((await request(path + "/archive", "POST")).status, 409);
+  domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    revision: "a".repeat(40),
+  });
+  const archived = await request(path + "/archive", "POST");
+  assert.equal(archived.status, 200);
+  assert.ok((await archived.json()).archivedAt);
+  const state = await (await request("/api/state")).json();
+  assert.ok(!state.sessions.some((s: any) => s.id === session.id));
+  const list = await (await request("/api/sessions/archived")).json();
+  assert.deepEqual(
+    list.map((s: any) => s.id),
+    [session.id],
+  );
+  assert.equal((await request(path)).status, 200);
+  assert.equal(
+    (
+      await request(path + "/messages", "POST", {
+        content: "Continue",
+        requestId: "archived",
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await request(path + "/delivery", "POST")).status, 409);
+  const restored = await request(path + "/archive", "DELETE");
+  assert.equal(restored.status, 200);
+  assert.equal((await restored.json()).archivedAt, undefined);
+  assert.ok(
+    (await (await request("/api/state")).json()).sessions.some(
+      (s: any) => s.id === session.id,
+    ),
+  );
+  assert.deepEqual(await (await request("/api/sessions/archived")).json(), []);
+});

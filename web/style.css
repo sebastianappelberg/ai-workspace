@@ -861,6 +861,22 @@ details[open] > summary {
   padding: 15px;
   box-shadow: 0 2px 5px #2b432808;
 }
+.archived-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  margin: 0 24px 24px;
+  padding: 12px 15px;
+  border: 1px dashed #dce3d4;
+  border-radius: 11px;
+  font-size: 12px;
+  color: #6f7a65;
+}
+.archived-bar button {
+  font-size: 11px;
+  padding: 6px 9px;
+}
 .composer textarea {
   border: 0;
   padding: 0;
@@ -1418,6 +1434,18 @@ dialog textarea {
 }
 .switch-results kbd {
   margin-left: auto;
+}
+.switch-archived {
+  margin-top: 12px;
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  font-size: 11px;
+  color: #6f7a65;
+}
+.switch-archived:hover {
+  background: none;
+  text-decoration: underline;
 }
 .settings-dialog h3 {
   margin-top: 20px;

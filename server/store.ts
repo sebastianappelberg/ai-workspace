@@ -49,6 +49,7 @@ export class Store {
       ownerId?: string;
       documentId?: string;
       status?: string;
+      archived?: boolean;
       limit?: number;
       offset?: number;
     } = {},
@@ -66,6 +67,10 @@ export class Store {
         clauses.push(`json_extract(data,'$.${k}')=?`);
         values.push(filter[k]!);
       }
+    if (filter.archived !== undefined)
+      clauses.push(
+        `json_extract(data,'$.archivedAt') IS ${filter.archived ? "NOT " : ""}NULL`,
+      );
     const order =
       kind === "sessions" || kind === "projects"
         ? "json_extract(data,'$.lastInteractionAt') DESC,id"
