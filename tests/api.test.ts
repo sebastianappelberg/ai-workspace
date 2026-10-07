@@ -37,11 +37,17 @@ function setup() {
       requestId: "initial",
     });
   const calls: any[] = [];
+  // Like a real checkout, written files produce a new revision.
+  let writes = 0;
   const gateway: Gateway = {
     async call(op, s, e, input) {
       calls.push({ op, id: s.id, input });
+      if (op === "write") writes++;
       if (op === "checkpoint")
-        return { label: "Manual", revision: "a".repeat(40) };
+        return {
+          label: "Manual",
+          revision: writes ? String(writes).padStart(40, "0") : "a".repeat(40),
+        };
       if (op === "read") return { content: "file", version: "v" };
       if (op === "prepare")
         return {

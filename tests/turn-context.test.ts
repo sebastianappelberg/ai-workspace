@@ -111,6 +111,13 @@ test("commit subjects describe the request and PR reviews produce reusable summa
   j.messages[1].content =
     "I would like to add an online filter\nLong explanation";
   assert.equal(turnCommitMessage(j), "Add an online filter");
+  j.messages[1].content =
+    "I want to be able to set the default session model in the global settings.";
+  assert.equal(
+    turnCommitMessage(j),
+    "Set the default session model in the global settings",
+  );
+  assert.match(promptFor(j), /operation commit_message/);
   j.execution.kind = "repair";
   assert.equal(turnCommitMessage(j), "Fix review findings");
   j.execution.kind = "review";

@@ -1,5 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  statSync,
+  watch as watchFiles,
+} from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +13,7 @@ import {
   localChecks,
   localEnvironments,
   loginArgs,
+  sourceGraph,
 } from "../server/local.ts";
 import {
   agentRevision,
@@ -79,7 +85,7 @@ function buildStale() {
     "package-lock.json",
   ].some((path) => newer(resolve(root, path)));
 }
-async function start(withAgents: boolean) {
+async function start(withAgents: boolean, develop = false) {
   // Check before touching the database or launching a worker belonging to another instance.
   await freePort(withAgents);
   if (withAgents) {
@@ -93,7 +99,12 @@ async function start(withAgents: boolean) {
         "Agent setup is incomplete. Run npm run local for the workspace, finish setup, then retry npm run local:agents.",
       );
   }
-  if (buildStale()) {
+  // Development serves the UI through Vite with hot module replacement instead
+  // of the built bundle.
+  const appEnvironment = develop
+    ? { ...env.app, WORKBENCH_DEV_UI: "true" }
+    : env.app;
+  if (!develop && buildStale()) {
     console.log("Building the local application…");
     await foreground(npm.executable, [...npm.args, "run", "build"], env.app);
   }
@@ -101,23 +112,32 @@ async function start(withAgents: boolean) {
   let worker: ChildProcess | undefined;
   let stopping = false;
   let exitCode = 0;
+  let finished!: () => void;
+  const done = new Promise<void>((resolve) => (finished = resolve));
+  // Children replaced on purpose; their exit is not a failure.
+  const replaced = new WeakSet<ChildProcess>();
   const spawnService = (entry: string, environment: NodeJS.ProcessEnv) =>
     spawn(process.execPath, ["--import", "tsx", entry], {
       cwd: root,
       env: environment,
-      stdio: "inherit",
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
       detached: process.platform !== "win32",
     });
+  const running = (child?: ChildProcess): child is ChildProcess =>
+    !!child && child.exitCode === null && child.signalCode === null;
   const waitExit = (child?: ChildProcess) =>
     new Promise<void>((done) => {
-      if (!child || child.exitCode !== null || child.signalCode !== null)
-        done();
+      if (!running(child)) done();
       else child.once("exit", () => done());
     });
+  // Signals cannot request a graceful exit on Windows, so ask over IPC.
   const stopChild = async (child?: ChildProcess) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGTERM");
+    if (!running(child)) return;
+    if (child.connected) child.send("stop");
+    else child.kill("SIGTERM");
+    const force = setTimeout(() => child.kill("SIGTERM"), 60_000);
     await waitExit(child);
+    clearTimeout(force);
   };
   const shutdown = async () => {
     if (stopping) return;
@@ -128,6 +148,7 @@ async function start(withAgents: boolean) {
     await stopChild(worker);
     await stopChild(app);
     process.exitCode = exitCode;
+    finished();
   };
   // npm or the controlling terminal may end the launcher before its async
   // shutdown finishes. Never leave a detached app or worker behind.
@@ -147,15 +168,90 @@ async function start(withAgents: boolean) {
       void shutdown();
     });
     child.once("exit", (code) => {
-      if (!stopping) {
-        console.error(`${name} stopped unexpectedly (${code}).`);
-        exitCode = 1;
-        void shutdown();
+      if (stopping || replaced.has(child)) return;
+      // While developing, a crash is usually a half-saved edit: wait for the fix.
+      if (develop) {
+        console.error(
+          `${name} stopped (${code}). It restarts after the next code change.`,
+        );
+        return;
       }
+      console.error(`${name} stopped unexpectedly (${code}).`);
+      exitCode = 1;
+      void shutdown();
     });
   };
-  app = spawnService("server/index.ts", env.app);
-  watch(app, "Application");
+  const startApp = () => {
+    app = spawnService("server/index.ts", appEnvironment);
+    watch(app, "Application");
+  };
+  const startWorker = () => {
+    worker = spawnService("server/worker.ts", env.worker);
+    watch(worker, "Worker");
+  };
+  // Never run two applications or workers against the same database: each
+  // replacement starts only after its predecessor has exited.
+  let appRestart = Promise.resolve();
+  const restartApp = () =>
+    (appRestart = appRestart.then(async () => {
+      if (running(app)) {
+        replaced.add(app);
+        await stopChild(app);
+      }
+      if (stopping) return;
+      startApp();
+      console.log("Application restarted with the changed code.");
+    }));
+  let draining = false;
+  const restartWorker = () => {
+    if (draining || stopping) return;
+    if (!running(worker)) {
+      startWorker();
+      console.log("Worker restarted with the changed code.");
+      return;
+    }
+    // An agent turn is never interrupted: the worker claims nothing new and
+    // exits once idle. The replacement loads whatever code exists by then.
+    const previous = worker;
+    draining = true;
+    replaced.add(previous);
+    previous.once("exit", () => {
+      draining = false;
+      if (stopping) return;
+      startWorker();
+      console.log("Worker restarted with the changed code.");
+    });
+    previous.send("drain");
+    console.log(
+      "Worker code changed; it restarts as soon as no agent turn is running.",
+    );
+  };
+  const watchSources = () => {
+    const changed = new Set<string>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      const files = [...changed];
+      changed.clear();
+      const touches = (entry: string) => {
+        const graph = sourceGraph(resolve(root, entry));
+        return files.some((file) => graph.has(file));
+      };
+      if (touches("server/index.ts")) void restartApp();
+      if (withAgents && touches("server/worker.ts")) restartWorker();
+    };
+    for (const directory of ["server", "shared"])
+      watchFiles(
+        resolve(root, directory),
+        { recursive: true },
+        (_event, name) => {
+          if (!name || !/\.tsx?$/.test(name)) return;
+          changed.add(resolve(root, directory, name));
+          clearTimeout(timer);
+          timer = setTimeout(flush, 300);
+        },
+      ).unref();
+  };
+  startApp();
   try {
     let ready = false;
     for (let i = 0; i < 100 && !stopping; i++) {
@@ -175,14 +271,12 @@ async function start(withAgents: boolean) {
     }
     if (stopping) return;
     if (!ready) throw new Error("The local application did not become ready.");
-    if (withAgents) {
-      worker = spawnService("server/worker.ts", env.worker);
-      watch(worker, "Worker");
-    }
+    if (withAgents) startWorker();
+    if (develop) watchSources();
     console.log(
-      `\nWorkspace: ${config.origin}\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\nPress Ctrl+C to stop.\n`,
+      `\nWorkspace: ${config.origin}\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}Press Ctrl+C to stop.\n`,
     );
-    await waitExit(app);
+    await done;
   } catch (error) {
     exitCode = 1;
     await shutdown();
@@ -238,6 +332,7 @@ try {
     );
   } else if (action === "start") await start(false);
   else if (action === "agents") await start(true);
+  else if (action === "dev") await start(true, true);
   else throw new Error(`Unknown local command: ${action}`);
 } catch (error) {
   console.error(

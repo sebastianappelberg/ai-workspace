@@ -10,6 +10,7 @@ import { createApp } from "./app.ts";
 import { WorkerGateway } from "./gateway.ts";
 import { createGitHubConnection } from "./github.ts";
 import { Domain } from "./domain.ts";
+import { developmentUi } from "./dev-ui.ts";
 export const config = readConfig();
 export const store = new Store(resolve(config.dataDir, "workbench.sqlite"));
 const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
@@ -17,17 +18,24 @@ const github = createGitHubConnection(store, config.dataDir);
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 const app = createApp(store, config, gateway, github),
   domain = new Domain(store);
-app.use("/*", serveStatic({ root: "./dist" }));
-app.get("*", serveStatic({ path: "./dist/index.html" }));
+const developing = process.env.WORKBENCH_DEV_UI === "true";
+if (!developing) {
+  app.use("/*", serveStatic({ root: "./dist" }));
+  app.get("*", serveStatic({ path: "./dist/index.html" }));
+}
 const listener = getRequestListener(app.fetch);
 const preview = previewGateway(store, config);
 export const server = createServer((req, res) => {
   if (preview.http(req, res)) return;
+  if (ui?.handles(req))
+    return ui.middlewares(req, res, () => void listener(req, res));
   void listener(req, res);
 });
+const ui = developing ? await developmentUi(server, config) : undefined;
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 server.on("upgrade", async (req, socket, head) => {
   if (preview.upgrade(req, socket, head)) return;
+  if (ui?.socket(req)) return;
   try {
     if (req.headers.origin !== config.origin) throw new Error("Origin denied");
     const path = /^\/api\/sessions\/([a-zA-Z0-9-]+)\/terminal$/.exec(
@@ -97,6 +105,7 @@ async function stop() {
   for (const ws of sockets.clients) ws.close();
   server.close();
   setTimeout(() => server.closeAllConnections(), 500);
+  await ui?.close();
   await github.stop();
   setTimeout(() => {
     store.close();
@@ -105,3 +114,9 @@ async function stop() {
 }
 process.on("SIGTERM", () => void stop());
 process.on("SIGINT", () => void stop());
+// The local launcher stops children over IPC because signals cannot request a
+// graceful exit on Windows. The channel must not keep the process alive.
+process.channel?.unref();
+process.on("message", (message) => {
+  if (message === "stop") void stop();
+});

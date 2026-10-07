@@ -874,6 +874,25 @@ export class Domain {
       intent,
     });
   }
+  // A checkpoint marks a distinct code state. Recording the revision the
+  // latest checkpoint already marks would only repeat it in the history.
+  checkpoint(
+    s: Session,
+    input: { revision: string; label: string; executionId?: string },
+  ) {
+    return this.store.transaction(() => {
+      const latest = this.store.recent("checkpoints", s.id, 1)[0];
+      if (latest?.revision === input.revision) return latest;
+      const cp = this.store.put("checkpoints", {
+        ...entity(),
+        ...input,
+        projectId: s.projectId,
+        sessionId: s.id,
+      });
+      this.store.event("checkpoint.created", cp, s.projectId, s.id);
+      return cp;
+    });
+  }
   artifact(
     s: Session,
     input: Omit<

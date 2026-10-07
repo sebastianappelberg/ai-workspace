@@ -2693,9 +2693,17 @@ function Changes({
           .reverse()
           .map((cp) => (
             <div key={cp.id}>
-              <span>
+              <span title={cp.label}>
                 {cp.label}
-                <small>{cp.revision.slice(0, 8)}</small>
+                <small>
+                  {new Date(cp.createdAt).toLocaleString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}{" "}
+                  · {cp.revision.slice(0, 8)}
+                </small>
               </span>
               <button
                 disabled={view.session.writer !== "owner"}

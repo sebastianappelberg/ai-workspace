@@ -435,3 +435,41 @@ test("a retried review snapshot follows newer revisions without stale files", as
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("checkpoints are labelled by the commit they create, or by the moment when nothing changed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-labels-"));
+  try {
+    const r = new Runtime({ root, repositoryRoot: root, image: "test" });
+    const base = await r.initialize("session", { repositories: [] } as any);
+    r.save("session", {
+      definition: defaultDefinition(),
+      baseRevision: base,
+      revision: base,
+      branch: "workbench/session",
+      generation: 0,
+      status: "ready",
+      services: [],
+    });
+    const start = await r.checkpoint("session", "Session start", "Unused");
+    assert.deepEqual(start, { revision: base, label: "Session start" });
+    writeFileSync(resolve(r.repo("session"), "a.txt"), "a");
+    const named = await r.checkpoint("session", "After changes", "Add a\nfile");
+    assert.equal(named.label, "Add a file");
+    writeFileSync(resolve(r.repo("session"), "b.txt"), "b");
+    const manual = await r.checkpoint("session", "Before turn");
+    assert.equal(manual.label, "Update b.txt");
+    assert.equal(
+      (
+        await r.run("git", [
+          "--git-dir",
+          resolve(r.directory("session"), "git"),
+          "log",
+          "-1",
+          "--format=%s",
+        ])
+      ).stdout.trim(),
+      "Update b.txt",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

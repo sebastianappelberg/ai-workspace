@@ -13,6 +13,7 @@
     "local:image": "node --import tsx scripts/local.ts image",
     "local:login": "node --import tsx scripts/local.ts login",
     "local:agents": "node --import tsx scripts/local.ts agents",
+    "local:dev": "node --import tsx scripts/local.ts dev",
     "dev": "concurrently -k 'node --env-file-if-exists=.env --watch --import tsx server/index.ts' 'vite --host 127.0.0.1'",
     "build": "tsc --noEmit && vite build",
     "start": "node --env-file-if-exists=.env --import tsx server/index.ts",

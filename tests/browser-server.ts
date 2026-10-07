@@ -68,6 +68,9 @@ const files = new Map<string, { content: string; version: string }>([
   ["tmp/build-cache.txt", { content: "Generated output", version: "fixture" }],
 ]);
 let previewVersion = 0;
+// Like the runtime, saved files become a commit labelled by what changed.
+const unsaved = new Set<string>();
+let commits = 0;
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
     if (op === "prepare")
@@ -76,8 +79,21 @@ const gateway: Gateway = {
         services: [{ port: 5173, target: "http://127.0.0.1:4175" }],
         definition: e.definition,
       };
-    if (op === "checkpoint")
-      return { label: input.label, revision: "a".repeat(40) };
+    if (op === "checkpoint") {
+      if (!unsaved.size)
+        return {
+          label: input.label,
+          revision: commits
+            ? String(commits).padStart(40, "0")
+            : "a".repeat(40),
+        };
+      const label =
+        unsaved.size === 1
+          ? `Update ${[...unsaved][0]}`
+          : `Update ${unsaved.size} files`;
+      unsaved.clear();
+      return { label, revision: String(++commits).padStart(40, "0") };
+    }
     if (op === "files")
       return [...files.keys()].filter(
         (path) => input?.includeIgnored || !path.startsWith("tmp/"),
@@ -99,6 +115,7 @@ const gateway: Gateway = {
       if (old?.version !== input.version) throw new Error("Stale write");
       const f = { content: input.content, version: String(Date.now()) };
       files.set(input.path, f);
+      unsaved.add(input.path);
       return { path: input.path, ...f };
     }
     if (op === "diff") return { content: "+ A garden change" };

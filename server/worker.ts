@@ -59,15 +59,30 @@ const runtime = new Runtime(config),
   workerId = randomUUID(),
   scope = hash(config.root).slice(0, 16);
 async function api(path: string, body: unknown = {}) {
-  const r = await fetch(`${url}/api/worker${path}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
-  });
+  let r: Response;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      r = await fetch(`${url}/api/worker${path}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      break;
+    } catch (error) {
+      // A refused connection never reached the application, so it is safe to
+      // retry while the application restarts during local development.
+      if (
+        attempt >= 30 ||
+        (error as { cause?: { code?: string } }).cause?.code !== "ECONNREFUSED"
+      )
+        throw error;
+      await new Promise((done) => setTimeout(done, 500));
+    }
+  }
   const v = await r.json();
   if (!r.ok)
     throw new DomainError(
@@ -82,6 +97,8 @@ const active = new Map<
   { job: Job; promise: Promise<void>; interrupt: () => Promise<void> }
 >();
 const capabilities = new Map<string, { job: Job; expires: number }>();
+// Commit subjects agents give for their own changes, by execution.
+const commitMessages = new Map<string, string>();
 async function current(
   id: string,
 ): Promise<{ session: Session; environment: Environment; project: Project }> {
@@ -218,8 +235,10 @@ app.post("/tools", async (c) => {
         "artifact",
         "environment",
         "command",
+        "commit_message",
       ]),
       command: z.string().max(20_000).optional(),
+      message: z.string().trim().min(1).max(120).optional(),
       definition: definitionSchema.optional(),
       artifact: z
         .object({
@@ -231,6 +250,12 @@ app.post("/tools", async (c) => {
         .optional(),
     })
     .parse(await c.req.json());
+  if (b.operation === "commit_message") {
+    ensure(e.editable, "Only a writable turn changes code", 409);
+    ensure(b.message, "Message is required");
+    commitMessages.set(e.id, b.message.replace(/\s+/g, " "));
+    return c.json({ ok: true });
+  }
   if (b.operation === "environment" || b.operation === "command") {
     const state = await current(s.id);
     ensure(
@@ -416,8 +441,9 @@ async function execute(job: Job) {
     ensure(!stopped, "Agent was interrupted during environment preparation");
     const checkpoint = await runtime.checkpoint(
       id,
-      `Before ${e.kind}`,
-      "Save manual changes",
+      (await runtime.revision(id)) === runtime.state(id)?.baseRevision
+        ? "Session start"
+        : `Before ${e.kind}`,
     );
     await evidence({ checkpoint });
     const continuation =
@@ -592,7 +618,7 @@ async function execute(job: Job) {
       const after = await runtime.checkpoint(
         id,
         "After changes",
-        turnCommitMessage(job),
+        commitMessages.get(e.id) ?? turnCommitMessage(job),
       );
       revision = after.revision;
       await evidence({ checkpoint: after });
@@ -713,6 +739,7 @@ async function execute(job: Job) {
   } finally {
     clearInterval(timer);
     capabilities.delete(cap);
+    commitMessages.delete(e.id);
     active.delete(e.id);
   }
 }
@@ -853,6 +880,15 @@ async function stop() {
 }
 process.on("SIGTERM", () => void stop());
 process.on("SIGINT", () => void stop());
+// The local development launcher restarts the worker after code changes by
+// asking it to drain: claim nothing new, then exit once no turn is running, so
+// a reload never interrupts an agent. IPC also allows a graceful stop on Windows.
+let draining = false;
+process.channel?.unref();
+process.on("message", (message) => {
+  if (message === "stop") void stop();
+  else if (message === "drain") draining = true;
+});
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
 const orphans = await command("docker", [
   "ps",
@@ -873,6 +909,14 @@ void harnessCatalogs(config)
   .then((v) => api("/harnesses", v))
   .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
 while (!stopping) {
+  if (draining) {
+    if (active.size === 0) {
+      await stop();
+      process.exit(0);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    continue;
+  }
   try {
     if (Date.now() - lastMaintenance > 20_000) {
       lastMaintenance = Date.now();

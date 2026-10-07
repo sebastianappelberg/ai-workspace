@@ -24,7 +24,9 @@ npm run local:doctor
 npm run local:agents
 ```
 
-Until you choose models in Settings, Claude uses `opus` and Codex (including independent review) uses the first model its catalog lists. The launcher rebuilds the UI whenever frontend sources are newer than `dist`. Stop the launcher with Ctrl+C; it stops the worker before the application. Never run two launchers against one database. New profiles use `.local/workbench-data/workbench.sqlite` and `.local/workbench-runtime`. This rebuild starts with fresh data and has no migration or import path. Older storage can be kept offline as a backup.
+Until you choose models in Settings, Claude uses `opus` and Codex (including independent review) uses the first model its catalog lists. The launcher rebuilds the UI whenever frontend sources are newer than `dist`. Stop the launcher with Ctrl+C; it stops the worker before the application. Never run two launchers against one database.
+
+When working on the workbench itself, run `npm run local:dev` instead of `npm run local:agents`. The UI hot-reloads through Vite, the application restarts when its server code changes, and the worker restarts after its code changes once no agent turn is running, so a reload never interrupts an agent. Each service restarts only for changes in files it imports, and a replacement starts only after its predecessor has exited. New profiles use `.local/workbench-data/workbench.sqlite` and `.local/workbench-runtime`. This rebuild starts with fresh data and has no migration or import path. Older storage can be kept offline as a backup.
 
 ## Work in a session
 

@@ -785,17 +785,18 @@ export class Runtime {
       )
         .split("\0")
         .filter(Boolean);
+      // A new commit is labelled by what changed; otherwise the caller's label
+      // describes the moment, such as the start of the session.
       if (paths.length) {
-        const subject =
+        label = (
           message ||
           (paths.length === 1
             ? `Update ${paths[0]}`
-            : `Update ${paths.length} files`);
-        await this.git(id, [
-          "commit",
-          "-m",
-          subject.replace(/[\r\n]/g, " ").slice(0, 120),
-        ]);
+            : `Update ${paths.length} files`)
+        )
+          .replace(/[\r\n]/g, " ")
+          .slice(0, 120);
+        await this.git(id, ["commit", "-m", label]);
       }
       const revision = await this.git(id, ["rev-parse", "HEAD"]);
       const state = this.state(id)!;

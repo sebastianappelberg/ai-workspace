@@ -550,12 +550,7 @@ export function createApp(
     });
     return c.json(
       store.transaction(() => {
-        store.put("checkpoints", {
-          ...entity(),
-          ...checkpoint,
-          projectId: s.projectId,
-          sessionId: s.id,
-        });
+        domain.checkpoint(s, checkpoint);
         if (checkpoint.revision !== env(s).revision) domain.invalidate(s);
         store.put("environments", { ...env(s), revision: checkpoint.revision });
         s = store.put("sessions", { ...s, writer: "owner", status: "paused" });
@@ -585,12 +580,7 @@ export function createApp(
     }
     return c.json(
       store.transaction(() => {
-        store.put("checkpoints", {
-          ...entity(),
-          ...checkpoint,
-          projectId: s.projectId,
-          sessionId: s.id,
-        });
+        domain.checkpoint(s, checkpoint);
         if (checkpoint.revision !== priorRevision) domain.invalidate(s);
         store.put("environments", { ...env(s), revision: checkpoint.revision });
         return domain.releaseControl(s.id, owner(c));
@@ -634,18 +624,7 @@ export function createApp(
         .object({ label: z.string().min(1).max(100) })
         .parse(await c.req.json()),
       r = await call(s, "checkpoint", b);
-    return c.json(
-      store.transaction(() => {
-        const cp = store.put("checkpoints", {
-          ...entity(),
-          ...r,
-          projectId: s.projectId,
-          sessionId: s.id,
-        });
-        event(s, "checkpoint.created", cp);
-        return cp;
-      }),
-    );
+    return c.json(domain.checkpoint(s, r));
   });
   app.post("/api/sessions/:id/checkpoints/:checkpoint/restore", async (c) => {
     const s = session(c);
@@ -1016,15 +995,11 @@ export function createApp(
           });
         }
         if (b.checkpoint) {
-          const cp = store.put("checkpoints", {
-            ...entity(),
+          const cp = domain.checkpoint(s, {
             ...b.checkpoint,
-            projectId: s.projectId,
-            sessionId: s.id,
             executionId: e.id,
           });
           store.put("executions", { ...e, checkpointId: cp.id });
-          event(s, "checkpoint.created", cp);
         }
         if (b.artifact)
           domain.artifact(s, { ...b.artifact, executionId: e.id });

@@ -259,7 +259,8 @@ test("manual editor creates checkpoints and retains an unsaved file draft", asyn
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
   await page.getByText(/Code checkpoints/).click();
   await expect(page.getByText("Before manual editing")).toBeVisible();
-  await expect(page.getByText("After manual editing")).toBeVisible();
+  // The checkpoint after editing is named by the change it commits.
+  await expect(page.getByText("Update README.md")).toBeVisible();
 });
 test("narrow screen tabs and keyboard switcher keep both workbench panels usable", async ({
   page,

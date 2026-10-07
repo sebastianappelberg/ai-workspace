@@ -865,3 +865,24 @@ test("unset models default to the reported catalog without replacing explicit ch
   assert.equal(review.execution.kind, "review");
   assert.equal(review.execution.model, "review-choice");
 });
+test("checkpoint history records each code state once", () => {
+  const { domain, store, session } = setup();
+  const start = domain.checkpoint(session, {
+    revision: "a".repeat(40),
+    label: "Session start",
+  });
+  const repeated = domain.checkpoint(session, {
+    revision: "a".repeat(40),
+    label: "Before turn",
+  });
+  assert.equal(repeated.id, start.id);
+  domain.checkpoint(session, {
+    revision: "b".repeat(40),
+    label: "Add default session model setting",
+  });
+  domain.checkpoint(session, { revision: "a".repeat(40), label: "Restored" });
+  assert.deepEqual(
+    store.list("checkpoints", { sessionId: session.id }).map((c) => c.label),
+    ["Session start", "Add default session model setting", "Restored"],
+  );
+});

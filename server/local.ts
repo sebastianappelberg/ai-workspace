@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
 import { command } from "./execution.ts";
@@ -282,4 +282,18 @@ export function loginArgs(
         ]
       : ["claude", "auth", "login", "--claudeai"]),
   ];
+}
+
+// Source files reachable through relative imports from an entry point. The
+// development launcher restarts a service only when one of these changes.
+export function sourceGraph(entry: string, seen = new Set<string>()) {
+  const file = resolve(entry);
+  if (seen.has(file) || !existsSync(file)) return seen;
+  seen.add(file);
+  const source = readFileSync(file, "utf8");
+  for (const match of source.matchAll(
+    /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+\.tsx?)["']/g,
+  ))
+    sourceGraph(resolve(dirname(file), match[1]), seen);
+  return seen;
 }

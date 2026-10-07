@@ -10,7 +10,12 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { loadLocal, localEnvironments, loginArgs } from "../server/local.ts";
+import {
+  loadLocal,
+  localEnvironments,
+  loginArgs,
+  sourceGraph,
+} from "../server/local.ts";
 import { credentials, returnCredentials } from "../server/execution.ts";
 test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
@@ -70,6 +75,34 @@ test("provider homes cannot use a symlink to redirect credential adoption or wri
     assert.throws(
       () => credentials(config, "codex", home),
       /Unsafe provider credential path/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("development reload restarts only the service whose source graph changed", () => {
+  const graph = (entry: string) => sourceGraph(resolve(entry));
+  const app = graph("server/index.ts"),
+    worker = graph("server/worker.ts");
+  assert.ok(app.has(resolve("server/app.ts")));
+  assert.ok(!worker.has(resolve("server/app.ts")));
+  assert.ok(worker.has(resolve("server/runtime.ts")));
+  assert.ok(!app.has(resolve("server/runtime.ts")));
+  for (const shared of [app, worker])
+    assert.ok(shared.has(resolve("shared/types.ts")));
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-graph-"));
+  try {
+    mkdirSync(resolve(root, "lib"));
+    writeFileSync(
+      resolve(root, "entry.ts"),
+      'import type { B } from "./lib/b.ts";\nconst c = await import("./c.ts");\nimport "node:fs";\n',
+    );
+    writeFileSync(resolve(root, "lib/b.ts"), 'export * from "../entry.ts";\n');
+    writeFileSync(resolve(root, "c.ts"), "export {};\n");
+    writeFileSync(resolve(root, "unused.ts"), "export {};\n");
+    assert.deepEqual(
+      [...sourceGraph(resolve(root, "entry.ts"))].sort(),
+      ["c.ts", "entry.ts", "lib/b.ts"].map((f) => resolve(root, f)).sort(),
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
