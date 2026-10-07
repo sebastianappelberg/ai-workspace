@@ -229,10 +229,15 @@ export function createApp(
       message: `${provider} subscription access needs attention. Sign in again, then retry affected sessions.`,
     }));
     return c.json({
-      projects: store.list("projects", { ownerId: o, limit: 100 }),
+      projects: store.list("projects", {
+        ownerId: o,
+        archived: false,
+        limit: 100,
+      }),
       sessions: store.list("sessions", {
         ownerId: o,
         archived: false,
+        projectArchived: false,
         limit: 100,
       }),
       cursor: store.cursor(),
@@ -252,6 +257,17 @@ export function createApp(
         offset: page(c).offset,
       }),
     ),
+  );
+  app.get("/api/projects/archived", (c) =>
+    c.json(
+      store.list("projects", { ownerId: owner(c), archived: true, ...page(c) }),
+    ),
+  );
+  app.post("/api/projects/:id/archive", (c) =>
+    c.json(domain.archiveProject(c.req.param("id"), owner(c), true)),
+  );
+  app.delete("/api/projects/:id/archive", (c) =>
+    c.json(domain.archiveProject(c.req.param("id"), owner(c), false)),
   );
   app.post("/api/projects", async (c) => {
     const b = z
@@ -325,7 +341,12 @@ export function createApp(
   });
   app.get("/api/sessions/archived", (c) =>
     c.json(
-      store.list("sessions", { ownerId: owner(c), archived: true, ...page(c) }),
+      store.list("sessions", {
+        ownerId: owner(c),
+        archived: true,
+        projectArchived: false,
+        ...page(c),
+      }),
     ),
   );
   app.post("/api/sessions", async (c) => {

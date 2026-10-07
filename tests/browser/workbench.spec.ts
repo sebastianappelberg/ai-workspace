@@ -719,9 +719,9 @@ test("account quota displays remaining windows and resets, labels stale data, an
   ).toHaveAttribute("aria-valuenow", "64");
   await expect(codex.getByText(/^Resets /)).toHaveCount(2);
   await expect(
-    dialog.getByText(
-      /Quota data is not available from the hosted Claude harness/,
-    ),
+    dialog
+      .getByRole("region", { name: "Claude quota" })
+      .getByText(/needs a connected Claude subscription/),
   ).toBeVisible();
   await expect(
     dialog.getByRole("button", { name: "Close dialog" }),

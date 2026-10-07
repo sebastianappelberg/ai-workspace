@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { parseCodexQuota, readCodexQuota } from "../server/quotas.ts";
+import {
+  parseClaudeQuota,
+  parseCodexQuota,
+  readClaudeQuota,
+  readCodexQuota,
+} from "../server/quotas.ts";
 import { quotaRemaining, quotaWindowLabel } from "../shared/quotas.ts";
 
 test("quota normalization preserves actual window lengths, multiple buckets, and only public fields", () => {
@@ -110,6 +115,90 @@ test("quota probe uses an isolated provider home and a read-only account RPC wit
     assert.equal(quota.provider, "codex");
     assert.equal(quota.buckets[0].windows[0].usedPercent, 20);
     assert.ok(quota.checkedAt);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("Claude quota reads subscription usage without refreshing the login and keeps only public windows", async () => {
+  const parsed = parseClaudeQuota({
+    five_hour: {
+      utilization: 10,
+      resets_at: "2026-10-07T23:40:00.262237+00:00",
+      used_dollars: null,
+    },
+    seven_day: { utilization: 14, resets_at: null },
+    seven_day_opus: { utilization: 3, resets_at: null },
+    seven_day_sonnet: null,
+    extra_usage: { is_enabled: false },
+  });
+  // Reports reach the application as JSON.
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), [
+    {
+      id: "claude",
+      windows: [
+        {
+          usedPercent: 10,
+          windowMinutes: 300,
+          resetsAt: "2026-10-07T23:40:00.262Z",
+        },
+        { usedPercent: 14, windowMinutes: 10080 },
+      ],
+    },
+    {
+      id: "claude_opus",
+      name: "Opus",
+      windows: [{ usedPercent: 3, windowMinutes: 10080 }],
+    },
+  ]);
+  assert.deepEqual(parseClaudeQuota({ five_hour: { utilization: 140 } }), []);
+  const root = mkdtempSync(resolve(tmpdir(), "quota-claude-"));
+  const login = resolve(root, "credentials.json");
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "installed-image",
+    claudeCredentialsFile: login,
+  };
+  const write = (expiresAt: number) =>
+    writeFileSync(
+      login,
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "fixture-access",
+          refreshToken: "fixture-refresh",
+          expiresAt,
+        },
+      }),
+    );
+  try {
+    write(Date.now() + 3600_000);
+    const requests: [string, RequestInit][] = [];
+    const quota = await readClaudeQuota(config, async (url, init) => {
+      requests.push([String(url), init!]);
+      return Response.json({ five_hour: { utilization: 25 } });
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0][0], "https://api.anthropic.com/api/oauth/usage");
+    assert.ok(!requests[0][1].method || requests[0][1].method === "GET");
+    assert.equal(
+      (requests[0][1].headers as Record<string, string>).authorization,
+      "Bearer fixture-access",
+    );
+    assert.ok(!JSON.stringify(requests).includes("fixture-refresh"));
+    assert.equal(quota.provider, "claude");
+    assert.equal(quota.buckets[0].windows[0].usedPercent, 25);
+    write(Date.now() - 1000);
+    await assert.rejects(
+      readClaudeQuota(config, async () => {
+        throw new Error("An expired login must not be used");
+      }),
+      /next Claude run/,
+    );
+    write(Date.now() + 3600_000);
+    await assert.rejects(
+      readClaudeQuota(config, async () => new Response("", { status: 401 })),
+      /unavailable/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

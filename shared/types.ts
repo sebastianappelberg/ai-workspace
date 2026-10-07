@@ -44,6 +44,7 @@ export interface Project extends Entity {
   repositories: { id: string; remote: string; name: string }[];
   definition: EnvironmentDefinition;
   lastInteractionAt: string;
+  archivedAt?: string;
 }
 export type SessionStatus =
   | "idle"

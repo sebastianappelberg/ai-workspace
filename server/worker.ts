@@ -41,7 +41,7 @@ import {
   type DeliveryTarget,
 } from "./delivery.ts";
 import { harnessCatalogs } from "./harnesses.ts";
-import { readCodexQuota } from "./quotas.ts";
+import { readClaudeQuota, readCodexQuota } from "./quotas.ts";
 import type { Job, Session, Environment, Project } from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -788,18 +788,27 @@ let nextQuotaRefresh = 0,
 function refreshQuota() {
   if (quotaRefresh || stopping) return;
   nextQuotaRefresh = Date.now() + 120_000;
-  quotaRefresh = readCodexQuota(config)
-    .then((report) => api("/quotas", report))
-    .catch(() =>
-      api("/quotas", {
-        provider: "codex",
-        buckets: [],
-        error: "Quota refresh failed",
-      }).catch(() => {}),
-    )
-    .finally(() => {
-      quotaRefresh = undefined;
-    });
+  quotaRefresh = Promise.all(
+    [
+      ["codex", readCodexQuota] as const,
+      // Without a Claude login the quota dialog keeps explaining it is unavailable.
+      ...(config.claudeCredentialsFile
+        ? [["claude", readClaudeQuota] as const]
+        : []),
+    ].map(([provider, read]) =>
+      read(config)
+        .then((report) => api("/quotas", report))
+        .catch(() =>
+          api("/quotas", {
+            provider,
+            buckets: [],
+            error: "Quota refresh failed",
+          }).catch(() => {}),
+        ),
+    ),
+  ).finally(() => {
+    quotaRefresh = undefined;
+  });
 }
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();

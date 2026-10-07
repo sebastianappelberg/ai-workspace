@@ -857,3 +857,81 @@ test("archived sessions leave the workspace list, reject new turns and can be re
   );
   assert.deepEqual(await (await request("/api/sessions/archived")).json(), []);
 });
+test("archived projects hide their sessions, reject new work and restore them unchanged", async () => {
+  const { request, domain, store, project, session } = setup();
+  const path = `/api/projects/${project.id}`;
+  const job = domain.claim()!;
+  assert.equal((await request(path + "/archive", "POST")).status, 409);
+  domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    revision: "a".repeat(40),
+  });
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Archived first",
+    requestId: "other",
+  });
+  domain.complete(
+    domain.claim()!.execution.id,
+    store.list("executions", { sessionId: other.id, limit: 5 }).at(-1)!
+      .leaseToken!,
+    { status: "succeeded", output: "Done", revision: "a".repeat(40) },
+  );
+  domain.archive(other.id, "local-owner", true);
+  const archived = await request(path + "/archive", "POST");
+  assert.equal(archived.status, 200);
+  assert.ok((await archived.json()).archivedAt);
+  const state = await (await request("/api/state")).json();
+  assert.ok(!state.projects.some((p: any) => p.id === project.id));
+  assert.ok(!state.sessions.some((s: any) => s.projectId === project.id));
+  assert.deepEqual(
+    (await (await request("/api/projects/archived")).json()).map(
+      (p: any) => p.id,
+    ),
+    [project.id],
+  );
+  assert.deepEqual(await (await request("/api/sessions/archived")).json(), []);
+  assert.equal((await request(`/api/sessions/${session.id}`)).status, 200);
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/messages`, "POST", {
+        content: "Continue",
+        requestId: "archived-project",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await request("/api/sessions", "POST", {
+        projectId: project.id,
+        prompt: "New",
+        requestId: "archived-project-session",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await request(path, "PATCH", { archivedAt: null })).status,
+    200,
+  );
+  assert.ok(store.require("projects", project.id).archivedAt);
+  const restored = await request(path + "/archive", "DELETE");
+  assert.equal(restored.status, 200);
+  assert.equal((await restored.json()).archivedAt, undefined);
+  const after = await (await request("/api/state")).json();
+  assert.ok(after.projects.some((p: any) => p.id === project.id));
+  assert.deepEqual(
+    after.sessions
+      .filter((s: any) => s.projectId === project.id)
+      .map((s: any) => s.id),
+    [session.id],
+  );
+  assert.deepEqual(
+    (await (await request("/api/sessions/archived")).json()).map(
+      (s: any) => s.id,
+    ),
+    [other.id],
+  );
+});

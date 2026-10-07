@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
@@ -145,4 +145,60 @@ export async function readCodexQuota(
   } finally {
     returnCredentials(config, "codex", home);
   }
+}
+
+const claudeWindows = [
+  ["five_hour", "claude", undefined, 300],
+  ["seven_day", "claude", undefined, 10080],
+  ["seven_day_opus", "claude_opus", "Opus", 10080],
+  ["seven_day_sonnet", "claude_sonnet", "Sonnet", 10080],
+] as const;
+export function parseClaudeQuota(value: unknown): QuotaReport["buckets"] {
+  const buckets = new Map<string, QuotaReport["buckets"][number]>();
+  for (const [key, id, name, windowMinutes] of claudeWindows) {
+    const raw = (value as any)?.[key];
+    const resetsAt =
+      typeof raw?.resets_at === "string" ? Date.parse(raw.resets_at) : NaN;
+    const result = quotaWindowSchema.safeParse({
+      usedPercent: raw?.utilization,
+      windowMinutes,
+      resetsAt: Number.isFinite(resetsAt)
+        ? new Date(resetsAt).toISOString()
+        : undefined,
+    });
+    if (!result.success) continue;
+    const bucket = buckets.get(id) ?? { id, name, windows: [] };
+    bucket.windows.push(result.data);
+    buckets.set(id, bucket);
+  }
+  return [...buckets.values()];
+}
+
+// Reads the subscription usage that Claude Code's /usage shows. No inference is
+// started, and the token is never refreshed here: refresh tokens rotate, so only
+// harness runs refresh the login and return it to the worker.
+export async function readClaudeQuota(
+  config: WorkerConfig,
+  fetcher: typeof fetch = fetch,
+): Promise<QuotaReport> {
+  if (!config.claudeCredentialsFile)
+    throw new Error("Claude subscription is not configured");
+  const login = JSON.parse(
+    readFileSync(config.claudeCredentialsFile, "utf8"),
+  )?.claudeAiOauth;
+  if (!login?.accessToken)
+    throw new Error("Claude subscription is not signed in");
+  if (Number(login.expiresAt) <= Date.now())
+    throw new Error("Claude login refreshes on the next Claude run");
+  const response = await fetcher("https://api.anthropic.com/api/oauth/usage", {
+    headers: {
+      authorization: `Bearer ${login.accessToken}`,
+      "anthropic-beta": "oauth-2025-04-20",
+    },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) throw new Error("Claude quota is unavailable");
+  const buckets = parseClaudeQuota(await response.json());
+  if (!buckets.length) throw new Error("Claude did not report quota windows");
+  return { provider: "claude", buckets, checkedAt: new Date().toISOString() };
 }

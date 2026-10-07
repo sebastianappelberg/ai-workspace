@@ -50,6 +50,8 @@ export class Store {
       documentId?: string;
       status?: string;
       archived?: boolean;
+      /** Sessions whose project is (not) archived. */
+      projectArchived?: boolean;
       limit?: number;
       offset?: number;
     } = {},
@@ -70,6 +72,10 @@ export class Store {
     if (filter.archived !== undefined)
       clauses.push(
         `json_extract(data,'$.archivedAt') IS ${filter.archived ? "NOT " : ""}NULL`,
+      );
+    if (filter.projectArchived !== undefined)
+      clauses.push(
+        `json_extract(data,'$.projectId') ${filter.projectArchived ? "" : "NOT "}IN (SELECT id FROM records WHERE kind='projects' AND json_extract(data,'$.archivedAt') IS NOT NULL)`,
       );
     const order =
       kind === "sessions" || kind === "projects"

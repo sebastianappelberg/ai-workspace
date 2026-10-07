@@ -382,9 +382,14 @@ export default function App() {
     state?.sessions.filter((s) =>
       ["question", "blocked", "review"].includes(s.status),
     ) || [];
-  const quota = state?.quotas?.find((q) => q.provider === "codex");
+  // Summarize the provider in use: the open session's, else the default for new sessions.
+  const quotaProvider =
+    (view?.session.id === selected && view?.session.model.harness) ||
+    state?.settings.defaultProvider ||
+    "codex";
+  const quota = state?.quotas?.find((q) => q.provider === quotaProvider);
   const quotaWindows =
-    quota?.buckets.find((b) => b.id === "codex")?.windows || [];
+    quota?.buckets.find((b) => b.id === quotaProvider)?.windows || [];
   const quotaSummary =
     !quota?.checkedAt || !quotaWindows.length
       ? "Not reported yet"
@@ -504,7 +509,8 @@ export default function App() {
           >
             <Icon icon={Gauge} />
             <span className="sidebar-text">
-              Quota<small className="quota-summary">{quotaSummary}</small>
+              {quotaProvider === "claude" ? "Claude" : "Codex"} quota
+              <small className="quota-summary">{quotaSummary}</small>
             </span>
           </button>
           <div className="sidebar-footer-row">
@@ -661,7 +667,15 @@ export default function App() {
                   </button>
                 </article>
               ))}
+              <ArchivedProjects action={action} />
             </section>
+          </div>
+        ) : view && view.session.id === selected && !project && state ? (
+          <div className="loading">
+            <p>This session belongs to an archived project.</p>
+            <button onClick={() => setSelected(undefined)}>
+              Back to the overview
+            </button>
           </div>
         ) : view && view.session.id === selected ? (
           <Workbench
@@ -712,6 +726,12 @@ export default function App() {
           key={projectId || "new"}
           project={state.projects.find((p) => p.id === projectId)}
           onClose={() => setDialog(null)}
+          archive={async () => {
+            await api(`/projects/${projectId}/archive`, "POST");
+            if (view?.session.projectId === projectId) setSelected(undefined);
+            setDialog(null);
+            await refresh();
+          }}
           save={async (b) => {
             await action(async () => {
               if (projectId) await api(`/projects/${projectId}`, "PATCH", b);
@@ -742,6 +762,46 @@ export default function App() {
     </div>
   );
 }
+function ArchivedProjects({
+  action,
+}: {
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const [projects, setProjects] = useState<Project[]>();
+  const load = () => api<Project[]>("/projects/archived").then(setProjects);
+  return (
+    <div className="archived-projects">
+      <button
+        type="button"
+        className="text-button switch-archived"
+        aria-expanded={!!projects}
+        onClick={() => (projects ? setProjects(undefined) : void action(load))}
+      >
+        {projects ? "Hide archived projects" : "Show archived projects"}
+      </button>
+      {projects && !projects.length && (
+        <p className="hint">No archived projects.</p>
+      )}
+      {projects?.map((p) => (
+        <div className="archived-project" key={p.id}>
+          <span>{p.name}</span>
+          <button
+            type="button"
+            aria-label={`Restore ${p.name}`}
+            onClick={() =>
+              void action(async () => {
+                await api(`/projects/${p.id}/archive`, "DELETE");
+                await load();
+              })
+            }
+          >
+            <Icon icon={ArchiveRestore} /> Restore
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
 function QuotaDialog({
   quotas,
   onClose,
@@ -753,7 +813,7 @@ function QuotaDialog({
     <Modal title="Subscription quota" onClose={onClose}>
       <p className="hint">
         Remaining account-wide allowance, including usage outside this
-        workbench. Codex refreshes about every two minutes; values come from the
+        workbench. Refreshes about every two minutes; values come from the
         provider, not token-count estimates.
       </p>
       {(["codex", "claude"] as const).map((provider) => {
@@ -771,9 +831,8 @@ function QuotaDialog({
             <h3>{provider === "codex" ? "Codex" : "Claude"}</h3>
             {!quota?.buckets.length ? (
               <p className="hint">
-                {provider === "claude"
-                  ? "Quota data is not available from the hosted Claude harness yet."
-                  : "Quota is not available yet. The worker needs a connected Codex subscription."}
+                Quota is not available yet. The worker needs a connected{" "}
+                {provider === "claude" ? "Claude" : "Codex"} subscription.
               </p>
             ) : (
               quota.buckets.map((bucket) => (
@@ -1191,10 +1250,12 @@ function ProjectSetup({
   project,
   onClose,
   save,
+  archive,
 }: {
   project?: Project;
   onClose: () => void;
   save: (b: any) => Promise<void>;
+  archive: () => Promise<void>;
 }) {
   const [name, setName] = useState(project?.name || ""),
     [instructions, setInstructions] = useState(project?.instructions || ""),
@@ -1462,6 +1523,27 @@ function ProjectSetup({
           </p>
         )}
         <div className="dialog-actions">
+          {project && (
+            <button
+              type="button"
+              className="archive-project"
+              disabled={busy}
+              title="Hide this project and its sessions. Restore it from the overview."
+              onClick={async () => {
+                setError("");
+                setBusy(true);
+                try {
+                  await archive();
+                } catch (e) {
+                  setError((e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Icon icon={Archive} /> Archive project
+            </button>
+          )}
           <button type="button" onClick={onClose}>
             Cancel
           </button>

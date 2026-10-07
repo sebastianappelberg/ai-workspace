@@ -1447,6 +1447,25 @@ dialog textarea {
   background: none;
   text-decoration: underline;
 }
+.dialog-actions .archive-project {
+  margin-right: auto;
+}
+.archived-projects {
+  grid-column: 1 / -1;
+}
+.archived-project {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid #edf0e8;
+  font-size: 13px;
+}
+.archived-project button {
+  font-size: 11px;
+  padding: 5px 8px;
+}
 .settings-dialog h3 {
   margin-top: 20px;
 }

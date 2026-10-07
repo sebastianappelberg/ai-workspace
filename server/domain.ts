@@ -138,22 +138,33 @@ export class Domain {
     const settings = this.store.require("settings", "settings");
     return settings.providers[settings.defaultProvider];
   }
+  private ensureSettled(s: Session) {
+    ensure(
+      !s.activeExecutionId &&
+        !s.writer &&
+        !this.store.list("executions", {
+          sessionId: s.id,
+          status: "queued",
+          limit: 1,
+        }).length,
+      "Finish or interrupt active work and release control before archiving",
+      409,
+    );
+  }
+  /** Archived sessions, and every session of an archived project, accept no new work. */
+  private ensureContinuable(s: Session) {
+    ensure(!s.archivedAt, "Restore this session to continue it", 409);
+    ensure(
+      !this.store.require("projects", s.projectId).archivedAt,
+      "Restore this project to continue its sessions",
+      409,
+    );
+  }
   // Archiving only hides a session; its history and environment are kept.
   archive(id: string, owner: string, archived: boolean): Session {
     const s = this.session(id, owner);
     return this.store.transaction(() => {
-      if (archived)
-        ensure(
-          !s.activeExecutionId &&
-            !s.writer &&
-            !this.store.list("executions", {
-              sessionId: s.id,
-              status: "queued",
-              limit: 1,
-            }).length,
-          "Finish or interrupt active work and release control before archiving",
-          409,
-        );
+      if (archived) this.ensureSettled(s);
       const value = this.store.put("sessions", {
         ...s,
         archivedAt: archived ? (s.archivedAt ?? now()) : undefined,
@@ -163,6 +174,29 @@ export class Domain {
         { id: s.id },
         s.projectId,
         s.id,
+      );
+      return value;
+    });
+  }
+  // Archiving a project hides it with all of its sessions. Each session keeps its
+  // own archive state, so restoring the project brings back exactly what was visible.
+  archiveProject(id: string, owner: string, archived: boolean): Project {
+    const p = this.project(id, owner);
+    return this.store.transaction(() => {
+      if (archived)
+        for (const s of this.store.list("sessions", {
+          projectId: p.id,
+          limit: 500,
+        }))
+          this.ensureSettled(s);
+      const value = this.store.put("projects", {
+        ...p,
+        archivedAt: archived ? (p.archivedAt ?? now()) : undefined,
+      });
+      this.store.event(
+        archived ? "project.archived" : "project.restored",
+        { id: p.id },
+        p.id,
       );
       return value;
     });
@@ -207,6 +241,7 @@ export class Domain {
     },
   ): Session {
     const p = this.project(input.projectId, owner);
+    ensure(!p.archivedAt, "Restore this project to start sessions in it", 409);
     const repositoryId =
       input.repositoryId ??
       (p.repositories.length === 1 ? p.repositories[0].id : undefined);
@@ -272,7 +307,7 @@ export class Domain {
     },
   ): Message {
     const s = this.session(id, owner);
-    ensure(!s.archivedAt, "Restore this session to continue it", 409);
+    this.ensureContinuable(s);
     for (const a of input.attachments) {
       const artifact = this.store.get("artifacts", a);
       ensure(
@@ -385,7 +420,7 @@ export class Domain {
   }
   requestDelivery(id: string, owner: string, messageId?: string) {
     const s = this.session(id, owner);
-    ensure(!s.archivedAt, "Restore this session to continue it", 409);
+    this.ensureContinuable(s);
     ensure(!s.readOnly, "Disable the read-only lock to deliver", 409);
     return this.store.transaction(() => {
       const existing = this.store
@@ -998,6 +1033,7 @@ export class Domain {
   resume(id: string, owner: string) {
     return this.store.transaction(() => {
       const s = this.session(id, owner);
+      this.ensureContinuable(s);
       ensure(
         !s.activeExecutionId && !s.writer,
         "Release manual control before resuming",
