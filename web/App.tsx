@@ -47,6 +47,7 @@ import type {
   HarnessCatalog,
   TurnMode,
   ProviderQuota,
+  Activity,
 } from "../shared/types.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
@@ -70,6 +71,7 @@ type Panel =
   | "changes"
   | "files"
   | "terminal"
+  | "activity"
   | "context";
 type Memory = {
   draft: string;
@@ -1848,6 +1850,7 @@ function Workbench({
     { id: "changes", name: "Changes" },
     { id: "files", name: "Files" },
     { id: "terminal", name: "Terminal" },
+    { id: "activity", name: "Activity" },
     { id: "context", name: "Context" },
   ];
   async function submit(e: FormEvent) {
@@ -2076,6 +2079,13 @@ function Workbench({
               <div className="agent-progress" role="status">
                 <span className="pulse" />
                 <span>{active.progress}</span>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => select("activity")}
+                >
+                  Show activity
+                </button>
               </div>
             )}
             {pending > 1 && (
@@ -2486,6 +2496,9 @@ function Workbench({
               {memory.panel === "changes" && (
                 <Changes path={path} view={view} action={action} />
               )}
+              {memory.panel === "activity" && (
+                <ActivityPanel path={path} view={view} />
+              )}
               {memory.panel === "files" && (
                 <Files
                   path={path}
@@ -2760,6 +2773,151 @@ function PRSummary({
       </button>
       {delivery.descriptionError && <p>{delivery.descriptionError}</p>}
     </details>
+  );
+}
+const activityLabels: Record<Activity["kind"], string> = {
+  thinking: "Thinking",
+  message: "Message",
+  tool: "Tool",
+  output: "Output",
+  error: "Error",
+  event: "Event",
+};
+function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
+  const runs = view.executions.filter((x) => x.status !== "queued");
+  const [chosen, setChosen] = useState<string>(),
+    [loaded, setLoaded] = useState<{ id?: string; entries: Activity[] }>({
+      entries: [],
+    }),
+    [expanded, setExpanded] = useState(false),
+    [error, setError] = useState("");
+  const run =
+    runs.find((x) => x.id === chosen) ??
+    runs.find((x) => x.id === view.session.activeExecutionId) ??
+    runs.at(-1);
+  const list = useRef<HTMLDivElement>(null),
+    follow = useRef(true);
+  const entries = loaded.id === run?.id ? loaded.entries : [];
+  useEffect(() => {
+    if (!run) return;
+    const have = loaded.id === run.id ? loaded.entries.length : 0;
+    if (loaded.id === run.id && have >= (run.activityCount ?? 0)) return;
+    let cancelled = false;
+    api<Activity[]>(`${path}/executions/${run.id}/activity?after=${have}`).then(
+      (next) => {
+        if (cancelled) return;
+        setError("");
+        if (!next.length && loaded.id === run.id) return;
+        setLoaded((current) =>
+          current.id === run.id
+            ? {
+                id: run.id,
+                entries: [
+                  ...current.entries,
+                  ...next.filter((a) => a.seq >= current.entries.length),
+                ],
+              }
+            : { id: run.id, entries: next },
+        );
+      },
+      (e) => !cancelled && setError((e as Error).message),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [path, run?.id, run?.activityCount, loaded]);
+  useLayoutEffect(() => {
+    if (follow.current && list.current)
+      list.current.scrollTop = list.current.scrollHeight;
+  }, [entries.length, run?.id]);
+  return (
+    <div className="activity-panel">
+      <div className="panel-toolbar">
+        <span>
+          {run?.status === "running" && <span className="pulse" />}
+          Harness activity
+        </span>
+        {runs.length > 0 && (
+          <select
+            aria-label="Turn"
+            value={run?.id}
+            onChange={(e) => {
+              follow.current = true;
+              setChosen(e.target.value);
+            }}
+          >
+            {runs
+              .map((x, i) => (
+                <option key={x.id} value={x.id}>
+                  {`${i + 1}. ${x.kind} · ${x.harness} · ${x.status} · ${new Date(
+                    x.createdAt,
+                  ).toLocaleTimeString(undefined, {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}`}
+                </option>
+              ))
+              .reverse()}
+          </select>
+        )}
+        <button type="button" onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Collapse all" : "Expand all"}
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      <div
+        className="activity-list"
+        ref={list}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          follow.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        }}
+      >
+        {!run ? (
+          <p className="hint">
+            Everything the agent reports while it works appears here: its
+            reasoning, tool calls, command output and errors.
+          </p>
+        ) : !entries.length ? (
+          <p className="hint">
+            {run.status === "running"
+              ? "Waiting for the harness to report activity…"
+              : "No activity was recorded for this turn."}
+          </p>
+        ) : (
+          entries.map((a) => {
+            const heading = (
+              <>
+                <span className="activity-kind">{activityLabels[a.kind]}</span>
+                <span className="activity-title">{a.title}</span>
+                <time dateTime={a.createdAt}>
+                  {new Date(a.createdAt).toLocaleTimeString()}
+                </time>
+              </>
+            );
+            return a.detail && a.detail !== a.title ? (
+              <details
+                key={`${a.id}-${expanded}`}
+                open={expanded}
+                className={`activity-entry ${a.kind}`}
+              >
+                <summary>{heading}</summary>
+                <pre>{a.detail}</pre>
+              </details>
+            ) : (
+              <div key={a.id} className={`activity-entry ${a.kind}`}>
+                <div className="activity-summary">{heading}</div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
   );
 }
 function Changes({

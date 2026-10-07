@@ -366,6 +366,20 @@ export function createApp(
   app.get("/api/sessions/:id", (c) =>
     c.json(domain.view(c.req.param("id"), owner(c))),
   );
+  // Entries arrive in order; `after` is the number of entries the reader already holds.
+  app.get("/api/sessions/:id/executions/:execution/activity", (c) => {
+    const s = domain.session(c.req.param("id"), owner(c));
+    const e = store.get("executions", c.req.param("execution"));
+    ensure(e && e.sessionId === s.id, "Execution not found", 404);
+    return c.json(
+      store.list("activity", {
+        sessionId: s.id,
+        executionId: e.id,
+        offset: Math.max(0, Number(c.req.query("after")) || 0),
+        limit: 500,
+      }),
+    );
+  });
   app.patch("/api/sessions/:id", async (c) => {
     const s = session(c),
       b = z
@@ -921,10 +935,33 @@ export function createApp(
         leaseToken: z.string(),
         progress: z.string().max(2000).optional(),
         reply: z.string().max(200_000).optional(),
+        activity: z
+          .array(
+            z.object({
+              kind: z.enum([
+                "thinking",
+                "message",
+                "tool",
+                "output",
+                "error",
+                "event",
+              ]),
+              title: z.string().max(500),
+              detail: z.string().max(50_000).optional(),
+            }),
+          )
+          .max(50)
+          .optional(),
       })
       .parse(await c.req.json());
     return c.json(
-      domain.heartbeat(c.req.param("id"), b.leaseToken, b.progress, b.reply),
+      domain.heartbeat(
+        c.req.param("id"),
+        b.leaseToken,
+        b.progress,
+        b.reply,
+        b.activity,
+      ),
     );
   });
   app.post("/api/worker/executions/:id/complete", async (c) => {

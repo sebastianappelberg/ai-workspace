@@ -13,6 +13,7 @@ import type {
   SessionView,
   TurnMode,
   ReviewVerdict,
+  ActivityKind,
 } from "../shared/types.ts";
 import { defaultDefinition } from "../shared/types.ts";
 export class DomainError extends Error {
@@ -30,6 +31,7 @@ export function ensure(
 ): asserts value {
   if (!value) throw new DomainError(message, status);
 }
+export const ACTIVITY_LIMIT = 5000;
 export function redact(value: string) {
   return value
     .replace(
@@ -674,11 +676,34 @@ export class Domain {
     );
     return e;
   }
-  heartbeat(id: string, token: string, progress?: string, reply?: string) {
+  heartbeat(
+    id: string,
+    token: string,
+    progress?: string,
+    reply?: string,
+    activity: { kind: ActivityKind; title: string; detail?: string }[] = [],
+  ) {
     return this.store.transaction(() => {
       const e = this.leased(id, token);
       e.leaseExpiresAt = new Date(Date.now() + 90_000).toISOString();
       if (progress) e.progress = redact(progress).slice(-2000);
+      // Entries are numbered from zero so readers can page with the count they hold.
+      for (const a of activity) {
+        const seq = e.activityCount ?? 0;
+        if (seq >= ACTIVITY_LIMIT) break;
+        this.store.put("activity", {
+          ...entity(),
+          projectId: e.projectId,
+          sessionId: e.sessionId,
+          executionId: e.id,
+          seq,
+          attempt: e.attempt,
+          kind: a.kind,
+          title: redact(a.title).slice(0, 500),
+          ...(a.detail ? { detail: redact(a.detail).slice(0, 50_000) } : {}),
+        });
+        e.activityCount = seq + 1;
+      }
       this.store.put("executions", e);
       const worker = this.store.get("meta", "worker:status");
       if (worker) {
@@ -703,7 +728,7 @@ export class Domain {
           intent: "discuss",
         });
       }
-      if (progress || reply !== undefined)
+      if (progress || reply !== undefined || activity.length)
         this.store.event(
           "execution.progress",
           { id: e.id, progress: e.progress },

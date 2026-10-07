@@ -197,6 +197,34 @@ app.post("/api/test/review-step", async (c) => {
     parentExecutionId: execution.parentExecutionId,
   });
 });
+// Leases one session's queued turn so a test can report worker heartbeats for it.
+app.post("/api/test/lease", async (c) => {
+  const { sessionId } = await c.req.json();
+  const session = domain.session(sessionId, "local-owner");
+  const execution = store
+    .list("executions", { sessionId, status: "queued" })
+    .at(0);
+  if (!execution) return c.json({ error: "No queued execution" }, 409);
+  const leased = store.put("executions", {
+    ...execution,
+    status: "running",
+    leaseToken: "fixture-activity-lease",
+    leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
+  });
+  store.put("sessions", {
+    ...session,
+    status: "working",
+    writer: "agent",
+    activeExecutionId: execution.id,
+  });
+  store.event(
+    "execution.started",
+    { id: execution.id },
+    session.projectId,
+    session.id,
+  );
+  return c.json(leased);
+});
 app.post("/api/test/github", async (c) => {
   const { step } = await c.req.json();
   if (step === "code") githubOutput?.("First copy your code: ABCD-1234\n");

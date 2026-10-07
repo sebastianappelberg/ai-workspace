@@ -1164,6 +1164,88 @@ details[open] > summary {
 .artifact-content img {
   max-width: 100%;
 }
+.activity-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.activity-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0;
+}
+.activity-list > .hint {
+  padding: 8px 14px;
+}
+.activity-entry {
+  border: 0;
+  border-bottom: 1px solid #f0f3eb;
+  padding: 0;
+  font-size: 11px;
+}
+.activity-entry > summary,
+.activity-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 13px;
+  cursor: default;
+}
+.activity-entry > summary {
+  cursor: pointer;
+}
+.activity-kind {
+  flex-shrink: 0;
+  width: 58px;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #8a977d;
+}
+.activity-entry.tool .activity-kind {
+  color: #4f7a9a;
+}
+.activity-entry.thinking .activity-kind {
+  color: #8a6fa8;
+}
+.activity-entry.error .activity-kind,
+.activity-entry.error .activity-title {
+  color: #b5533c;
+}
+.activity-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #3d4a34;
+}
+.activity-entry time {
+  flex-shrink: 0;
+  font-size: 9px;
+  color: #a5ae99;
+}
+.activity-entry pre {
+  margin: 0 13px 8px 79px;
+  padding: 8px 10px;
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 10.5px;
+  background: #f7f9f4;
+  border-radius: 6px;
+}
+.agent-progress .text-button {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: #6f7a65;
+  text-decoration: underline;
+}
 .changes-panel .diff {
   padding: 16px;
   min-height: 150px;

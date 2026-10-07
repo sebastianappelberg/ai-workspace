@@ -1014,3 +1014,69 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
   expect(pending.delivery.descriptionUpdateRequested).toBe(true);
   expect(pending.delivery.status).toBe("draft");
 });
+test("activity panel streams the harness's full processing and opens from the progress line", async ({
+  page,
+  request,
+}) => {
+  const headers = { origin: "http://127.0.0.1:4173" };
+  const state = await (await request.get("/api/state")).json();
+  const created = await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: state.projects[0].id,
+      prompt: "Activity browser journey",
+      requestId: "activity-browser-session",
+    },
+  });
+  const session = await created.json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const heartbeat = (data: object) =>
+    request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: { leaseToken: execution.leaseToken, ...data },
+    });
+  await heartbeat({
+    progress: "Using Bash",
+    activity: [
+      {
+        kind: "thinking",
+        title: "Check the tests",
+        detail: "Check the tests\nfirst",
+      },
+      {
+        kind: "tool",
+        title: "Bash · npm test",
+        detail: '{\n  "command": "npm test"\n}',
+      },
+    ],
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Activity browser journey", exact: true })
+    .click();
+  await page
+    .getByRole("status")
+    .getByRole("button", { name: "Show activity", exact: true })
+    .click();
+  await expect(
+    page.getByRole("tab", { name: "Activity", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  const panel = page.locator(".activity-panel");
+  await expect(panel.getByText("Bash · npm test")).toBeVisible();
+  await expect(panel.getByText('"command": "npm test"')).not.toBeVisible();
+  await panel.getByText("Bash · npm test").click();
+  await expect(panel.getByText('"command": "npm test"')).toBeVisible();
+  await heartbeat({
+    activity: [
+      { kind: "error", title: "1 failing", detail: "1 failing\nexpected 2" },
+    ],
+  });
+  await expect(panel.getByText("1 failing", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "Expand all", exact: true }).click();
+  await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
+});

@@ -28,7 +28,13 @@ import {
   turnCommitMessage,
   shouldRunFullTests,
 } from "./turn-context.ts";
-import { parseProvider, progressEvent, reviewVerdict } from "./providers.ts";
+import {
+  activityEvents,
+  parseProvider,
+  progressEvent,
+  reviewVerdict,
+  type ActivityEntry,
+} from "./providers.ts";
 import { loadProviderPhase, saveProviderPhase } from "./provider-phase.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { definitionSchema } from "./validation.ts";
@@ -381,22 +387,45 @@ async function execute(job: Job) {
   let latestReply = "",
     latestProgress = "Preparing environment",
     dirty = false,
-    reporting = false;
-  const heartbeat = async () => {
-    if (reporting) return;
-    reporting = true;
+    reporting: Promise<void> | undefined;
+  const activity: ActivityEntry[] = [];
+  const record = (entry: ActivityEntry) =>
+    activity.push({
+      kind: entry.kind,
+      // The agent's tool capability is valid only for this run; keep it out of the record.
+      title: entry.title.replaceAll(cap, "[redacted]").slice(0, 500),
+      detail: entry.detail?.replaceAll(cap, "[redacted]").slice(0, 50_000),
+    });
+  const send = async () => {
+    const batch = activity.splice(0, 50);
     try {
       const r = await api(`/executions/${e.id}/heartbeat`, {
         leaseToken: e.leaseToken,
         ...(dirty ? { progress: latestProgress, reply: latestReply } : {}),
+        ...(batch.length ? { activity: batch } : {}),
       });
       dirty = false;
       if (r.interrupt) await interrupt();
     } catch (error) {
       if (error instanceof DomainError && error.status === 409)
         await interrupt();
-    } finally {
-      reporting = false;
+      else activity.unshift(...batch);
+    }
+  };
+  const heartbeat = () =>
+    (reporting ??= send().finally(() => {
+      reporting = undefined;
+    }));
+  // Sends recorded activity that has not been delivered yet before the run completes.
+  const flush = async () => {
+    for (let failures = 0; activity.length && failures < 5; ) {
+      const before = activity.length;
+      await reporting;
+      await heartbeat();
+      if (activity.length >= before) {
+        failures++;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
     }
   };
   const timer = setInterval(() => void heartbeat(), 3000);
@@ -570,6 +599,10 @@ async function execute(job: Job) {
       ];
       let log = "",
         lineBuffer = "";
+      record({
+        kind: "event",
+        title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
+      });
       code = await new Promise<number>((done, reject) => {
         const child = spawn("docker", args, {
           stdio: ["ignore", "pipe", "pipe"],
@@ -581,6 +614,7 @@ async function execute(job: Job) {
           const lines = lineBuffer.split("\n");
           lineBuffer = lines.pop() || "";
           for (const line of lines) {
+            for (const entry of activityEvents(e.harness, line)) record(entry);
             const p = progressEvent(e.harness, line);
             if (p.reply !== undefined) {
               latestReply =
@@ -593,8 +627,22 @@ async function execute(job: Job) {
             }
           }
         });
-        child.stderr.on("data", (b) => (stderr = (stderr + b).slice(-50_000)));
-        child.on("close", (code) => done(code ?? 1));
+        child.stderr.on("data", (b) => {
+          stderr = (stderr + b).slice(-50_000);
+          const text = b.toString();
+          if (text.trim())
+            record({
+              kind: "event",
+              title: `stderr · ${text.trim().split("\n", 1)[0].slice(0, 280)}`,
+              detail: text,
+            });
+        });
+        child.on("close", (code) => {
+          for (const entry of activityEvents(e.harness, lineBuffer))
+            record(entry);
+          record({ kind: "event", title: `Harness exited with code ${code}` });
+          done(code ?? 1);
+        });
       });
       returnCredentials(config, e.harness, home);
       parsed = parseProvider(e.harness, log);
@@ -717,6 +765,7 @@ async function execute(job: Job) {
         { mode: 0o600 },
       );
     }
+    await flush();
     await api(`/executions/${e.id}/complete`, {
       ...result,
       leaseToken: e.leaseToken,
@@ -730,6 +779,8 @@ async function execute(job: Job) {
         },
       }).catch(() => {});
     await command("docker", ["stop", "--time", "10", executionName(job)]);
+    record({ kind: "error", title: firstLineOf(redact(String(error))) });
+    await flush().catch(() => {});
     await api(`/executions/${e.id}/complete`, {
       leaseToken: e.leaseToken,
       status: stopped || stopping ? "paused" : "failed",
@@ -743,6 +794,8 @@ async function execute(job: Job) {
     active.delete(e.id);
   }
 }
+const firstLineOf = (text: string) =>
+  text.trim().split("\n", 1)[0].slice(0, 300);
 function pickEnvironment(state: any) {
   if (!state) return {};
   return {

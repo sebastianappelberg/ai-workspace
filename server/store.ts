@@ -46,6 +46,7 @@ export class Store {
     filter: {
       projectId?: string;
       sessionId?: string;
+      executionId?: string;
       ownerId?: string;
       documentId?: string;
       status?: string;
@@ -61,6 +62,7 @@ export class Store {
     for (const k of [
       "projectId",
       "sessionId",
+      "executionId",
       "ownerId",
       "documentId",
       "status",

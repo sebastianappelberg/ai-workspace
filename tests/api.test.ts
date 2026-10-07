@@ -935,3 +935,80 @@ test("archived projects hide their sessions, reject new work and restore them un
     [other.id],
   );
 });
+test("harness activity is recorded in order, redacted, bounded and readable only within its session", async () => {
+  const { request, domain, store, project, session } = setup();
+  const job = domain.claim()!;
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  const heartbeat = (activity: unknown[]) =>
+    request(
+      `/api/worker/executions/${job.execution.id}/heartbeat`,
+      "POST",
+      { leaseToken: job.execution.leaseToken, activity },
+      worker,
+    );
+  assert.equal(
+    (
+      await heartbeat([
+        { kind: "tool", title: "Bash · npm test", detail: '{"command":"x"}' },
+        {
+          kind: "output",
+          title: "token",
+          detail: "Authorization: Bearer abc.def-secret",
+        },
+      ])
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await heartbeat([{ kind: "event", title: "system · init" }])).status,
+    200,
+  );
+  assert.equal((await heartbeat([{ kind: "other", title: "x" }])).status, 400);
+  assert.equal(store.events(0).at(-1)!.type, "execution.progress");
+  const path = `/api/sessions/${session.id}/executions/${job.execution.id}/activity`;
+  const all = await (await request(path)).json();
+  assert.deepEqual(
+    all.map((a: any) => [a.seq, a.kind, a.title]),
+    [
+      [0, "tool", "Bash · npm test"],
+      [1, "output", "token"],
+      [2, "event", "system · init"],
+    ],
+  );
+  assert.ok(!JSON.stringify(all).includes("abc.def-secret"));
+  assert.equal(all[0].attempt, job.execution.attempt);
+  assert.deepEqual(
+    (await (await request(path + "?after=2")).json()).map((a: any) => a.seq),
+    [2],
+  );
+  const view = await (await request(`/api/sessions/${session.id}`)).json();
+  assert.equal(
+    view.executions.find((x: any) => x.id === job.execution.id).activityCount,
+    3,
+  );
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Other",
+    requestId: "other-activity",
+  });
+  assert.equal(
+    (
+      await request(
+        `/api/sessions/${other.id}/executions/${job.execution.id}/activity`,
+      )
+    ).status,
+    404,
+  );
+  store.put("executions", {
+    ...store.require("executions", job.execution.id),
+    activityCount: 4999,
+  });
+  await heartbeat([
+    { kind: "event", title: "last" },
+    { kind: "event", title: "dropped" },
+  ]);
+  assert.equal(
+    store.require("executions", job.execution.id).activityCount,
+    5000,
+  );
+});

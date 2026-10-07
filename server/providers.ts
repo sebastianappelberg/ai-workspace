@@ -1,4 +1,4 @@
-import type { Provider } from "../shared/types.ts";
+import type { ActivityKind, Provider } from "../shared/types.ts";
 export interface ProviderResult {
   output: string;
   nativeId?: string;
@@ -75,6 +75,173 @@ export function progressEvent(
     }
   } catch {}
   return {};
+}
+export interface ActivityEntry {
+  kind: ActivityKind;
+  title: string;
+  detail?: string;
+}
+const firstLine = (text: string) =>
+  text.trim().split("\n", 1)[0].slice(0, 300) || "(empty)";
+const pretty = (value: unknown) =>
+  typeof value === "string" ? value : JSON.stringify(value, null, 2);
+function toolSummary(name: string, input: any): string {
+  const value =
+    input?.command ??
+    input?.file_path ??
+    input?.path ??
+    input?.pattern ??
+    input?.url ??
+    input?.query ??
+    input?.description ??
+    Object.values(input ?? {}).find((v) => typeof v === "string");
+  return value === undefined ? name : `${name} · ${firstLine(String(value))}`;
+}
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content
+      .map((b: any) => (b?.type === "text" ? b.text : `[${b?.type}]`))
+      .join("\n");
+  return pretty(content);
+}
+/**
+ * Everything the harness reports while working, one entry per stream event.
+ * Only per-token deltas are left out; the assembled message follows them.
+ */
+export function activityEvents(
+  harness: Provider,
+  line: string,
+): ActivityEntry[] {
+  let e: any;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return line.trim()
+      ? [{ kind: "event", title: firstLine(line), detail: line }]
+      : [];
+  }
+  if (!e || typeof e !== "object") return [];
+  if (harness === "codex") {
+    const item = e.item;
+    if (e.type === "turn.failed" || e.type === "error")
+      return [
+        {
+          kind: "error",
+          title: firstLine(e.error?.message ?? e.message ?? e.type),
+          detail: pretty(e),
+        },
+      ];
+    if (!item || !String(e.type).startsWith("item.")) {
+      // Thread and turn lifecycle, including token usage.
+      return [{ kind: "event", title: String(e.type), detail: pretty(e) }];
+    }
+    if (e.type === "item.updated") return [];
+    if (item.type === "command_execution")
+      return e.type === "item.started"
+        ? [
+            {
+              kind: "tool",
+              title: `Shell · ${firstLine(String(item.command))}`,
+              detail: String(item.command),
+            },
+          ]
+        : [
+            {
+              kind: item.exit_code ? "error" : "output",
+              title: `Exit code ${item.exit_code ?? "unknown"}`,
+              detail: item.aggregated_output || undefined,
+            },
+          ];
+    if (e.type !== "item.completed") return [];
+    if (item.type === "agent_message")
+      return [
+        { kind: "message", title: firstLine(item.text), detail: item.text },
+      ];
+    if (item.type === "reasoning")
+      return [
+        { kind: "thinking", title: firstLine(item.text), detail: item.text },
+      ];
+    if (item.type === "file_change")
+      return [
+        {
+          kind: "tool",
+          title:
+            `Changed ${(item.changes ?? []).map((c: any) => c.path).join(", ") || "files"}`.slice(
+              0,
+              300,
+            ),
+          detail: pretty(item.changes),
+        },
+      ];
+    if (item.type === "error")
+      return [
+        { kind: "error", title: firstLine(item.message), detail: pretty(item) },
+      ];
+    return [
+      {
+        kind: "tool",
+        title: toolSummary(String(item.type), item),
+        detail: pretty(item),
+      },
+    ];
+  }
+  if (e.type === "stream_event") return [];
+  if (e.type === "assistant" || e.type === "user") {
+    const content = e.message?.content;
+    if (!Array.isArray(content))
+      return typeof content === "string"
+        ? [{ kind: "message", title: firstLine(content), detail: content }]
+        : [];
+    return content.flatMap((b: any): ActivityEntry[] => {
+      if (b?.type === "text")
+        return [{ kind: "message", title: firstLine(b.text), detail: b.text }];
+      if (b?.type === "thinking")
+        return b.thinking
+          ? [
+              {
+                kind: "thinking",
+                title: firstLine(b.thinking),
+                detail: b.thinking,
+              },
+            ]
+          : [];
+      if (b?.type === "tool_use")
+        return [
+          {
+            kind: "tool",
+            title: toolSummary(String(b.name), b.input),
+            detail: pretty(b.input),
+          },
+        ];
+      if (b?.type === "tool_result") {
+        const text = resultText(b.content);
+        return [
+          {
+            kind: b.is_error ? "error" : "output",
+            title: firstLine(text),
+            detail: text,
+          },
+        ];
+      }
+      return [];
+    });
+  }
+  if (e.type === "result")
+    return [
+      {
+        kind: e.is_error ? "error" : "event",
+        title: `Finished: ${e.subtype ?? "result"}${e.num_turns ? ` after ${e.num_turns} turns` : ""}`,
+        detail: pretty(e),
+      },
+    ];
+  return [
+    {
+      kind: "event",
+      title: [e.type, e.subtype].filter(Boolean).join(" · ") || "event",
+      detail: pretty(e),
+    },
+  ];
 }
 export function reviewVerdict(
   output: string,

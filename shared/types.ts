@@ -120,6 +120,26 @@ export interface Execution extends Entity {
   retryAt?: string;
   checkpointId?: string;
   reviewedRevision?: string;
+  /** Number of recorded harness activity entries. */
+  activityCount?: number;
+}
+export type ActivityKind =
+  | "thinking"
+  | "message"
+  | "tool"
+  | "output"
+  | "error"
+  | "event";
+/** One harness stream event, as the agent reported it while working. */
+export interface Activity extends Entity {
+  projectId: string;
+  sessionId: string;
+  executionId: string;
+  seq: number;
+  attempt: number;
+  kind: ActivityKind;
+  title: string;
+  detail?: string;
 }
 export interface Artifact extends Entity {
   projectId: string;
@@ -249,6 +269,7 @@ export interface Tables {
   settings: Settings;
   harnesses: HarnessCatalog;
   quotas: ProviderQuota;
+  activity: Activity;
   meta: Entity & { value: string };
 }
 export interface Event {
