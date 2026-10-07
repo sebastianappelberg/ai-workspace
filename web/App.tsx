@@ -2904,13 +2904,13 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
               <details
                 key={`${a.id}-${expanded}`}
                 open={expanded}
-                className={`activity-entry ${a.kind}`}
+                className={`activity-entry activity-${a.kind}`}
               >
                 <summary>{heading}</summary>
                 <pre>{a.detail}</pre>
               </details>
             ) : (
-              <div key={a.id} className={`activity-entry ${a.kind}`}>
+              <div key={a.id} className={`activity-entry activity-${a.kind}`}>
                 <div className="activity-summary">{heading}</div>
               </div>
             );

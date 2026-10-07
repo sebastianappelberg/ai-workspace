@@ -1194,6 +1194,29 @@ details[open] > summary {
 }
 .activity-entry > summary {
   cursor: pointer;
+  font-size: 11px;
+  font-weight: 400;
+  list-style: none;
+}
+.activity-entry[open] > summary {
+  margin-bottom: 0;
+}
+.activity-entry > summary::-webkit-details-marker {
+  display: none;
+}
+.activity-entry > summary::after {
+  content: "›";
+  flex-shrink: 0;
+  color: #a5ae99;
+  transition: transform 0.15s;
+}
+.activity-entry[open] > summary::after {
+  transform: rotate(90deg);
+}
+.activity-summary::after {
+  content: "";
+  width: 4px;
+  flex-shrink: 0;
 }
 .activity-kind {
   flex-shrink: 0;
@@ -1203,14 +1226,14 @@ details[open] > summary {
   letter-spacing: 0.04em;
   color: #8a977d;
 }
-.activity-entry.tool .activity-kind {
+.activity-entry.activity-tool .activity-kind {
   color: #4f7a9a;
 }
-.activity-entry.thinking .activity-kind {
+.activity-entry.activity-thinking .activity-kind {
   color: #8a6fa8;
 }
-.activity-entry.error .activity-kind,
-.activity-entry.error .activity-title {
+.activity-entry.activity-error .activity-kind,
+.activity-entry.activity-error .activity-title {
   color: #b5533c;
 }
 .activity-title {
