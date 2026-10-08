@@ -118,6 +118,13 @@ export function progressEvent(
     } else {
       if (e.type === "stream_event" && e.event?.delta?.type === "text_delta")
         return { ...native, reply: e.event.delta.text };
+      // Separate text blocks, such as updates before and after a tool call, become paragraphs.
+      if (
+        e.type === "stream_event" &&
+        e.event?.type === "content_block_start" &&
+        e.event.content_block?.type === "text"
+      )
+        return { ...native, reply: "\n\n" };
       if (e.type === "assistant") {
         const tool = e.message?.content?.find(
           (b: any) => b.type === "tool_use",

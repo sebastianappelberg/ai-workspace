@@ -739,7 +739,11 @@ async function execute(job: Job) {
             }
             if (p.reply !== undefined) {
               latestReply = (
-                e.harness === "claude" ? latestReply + p.reply : p.reply
+                e.harness !== "claude"
+                  ? p.reply
+                  : latestReply
+                    ? latestReply + p.reply
+                    : p.reply.trimStart()
               ).slice(-200_000);
               dirty = true;
             }

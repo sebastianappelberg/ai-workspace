@@ -659,7 +659,7 @@ export class Domain {
       // the worker's catalog or Settings supplies one.
       const awaitingModel = new Set<string>();
       for (let e of queue) {
-        const s = this.store.require("sessions", e.sessionId);
+        let s = this.store.require("sessions", e.sessionId);
         const resolved = this.resolveModel(e, e.kind);
         if (awaitingModel.has(s.id) || !resolved.model.trim()) {
           awaitingModel.add(s.id);
@@ -696,7 +696,8 @@ export class Domain {
           progress: "Preparing session",
         };
         this.store.put("executions", e);
-        this.store.put("sessions", {
+        // The job carries the claimed session so delivery checks see the agent writer.
+        s = this.store.put("sessions", {
           ...s,
           status: "working",
           writer: "agent",

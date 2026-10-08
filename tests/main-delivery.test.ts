@@ -546,6 +546,7 @@ test("merge requests are explicit, scoped, idempotent and respect writer and rea
     assert.equal(review.execution.editable, false);
     f.finish(review, {
       review: { passed: false, findings: ["Fix a regression"] },
+    assert.equal(integration.session.writer, "agent");
     });
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");

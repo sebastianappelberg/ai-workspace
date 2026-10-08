@@ -141,6 +141,20 @@ test("live provider events expose native identity before completion for crash re
     ),
     { nativeId: "native", progress: "Using Bash" },
   );
+  assert.deepEqual(
+    progressEvent(
+      "claude",
+      log({
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        },
+      }),
+    ),
+    { reply: "\n\n" },
+  );
 });
 
 test("usage limits printed outside JSON events pause instead of failing", () => {
