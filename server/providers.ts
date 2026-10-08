@@ -5,13 +5,24 @@ export interface ProviderResult {
   failed: boolean;
   limited: boolean;
   actualModel?: string;
+  error?: string;
 }
 export function parseProvider(harness: Provider, log: string): ProviderResult {
   let output = "",
     nativeId: string | undefined,
     failed = false,
     actualModel: string | undefined,
-    error = "";
+    error = "",
+    partial = "",
+    messages: string[] = [],
+    completed = false;
+  const stray: string[] = [];
+  const message = (value: unknown): string => {
+    if (typeof value === "string") return value;
+    if (value && typeof value === "object" && "message" in value)
+      return message(value.message);
+    return "";
+  };
   for (const line of log.split("\n"))
     try {
       const e = JSON.parse(line);
@@ -22,28 +33,63 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
           output = e.item.text;
         if (e.type === "turn.failed" || e.type === "error") {
           failed = true;
-          error += "\n" + JSON.stringify(e);
+          error =
+            message(e.error) ||
+            message(e.message) ||
+            "Provider execution failed";
         }
       } else {
         nativeId = e.session_id || nativeId;
         actualModel =
           e.model || Object.keys(e.modelUsage || {})[0] || actualModel;
+        if (e.type === "stream_event" && e.event?.delta?.type === "text_delta")
+          partial += e.event.delta.text;
+        if (e.type === "assistant") {
+          const text = (e.message?.content || [])
+            .filter((b: any) => b.type === "text")
+            .map((b: any) => b.text)
+            .join("\n\n");
+          if (text) messages.push(text);
+          partial = "";
+        }
         if (e.type === "result") {
-          output = e.result || output;
+          completed = true;
           if (e.is_error) {
             failed = true;
-            error += "\n" + JSON.stringify(e);
-          }
+            error =
+              (Array.isArray(e.errors)
+                ? e.errors.map(message).filter(Boolean).join("\n")
+                : "") ||
+              message(e.error) ||
+              message(e.result) ||
+              "Provider execution failed";
+          } else output = e.result || output;
         }
       }
     } catch {
-      /* Non-JSON stderr is preserved on failures. */
+      // Non-JSON output, such as a CLI usage-limit notice, is failure evidence.
+      if (line.trim()) stray.push(line);
     }
-  const evidence = error || (!output ? log : "");
+  if (harness === "claude") {
+    output ||= [...messages, partial].filter(Boolean).join("\n\n");
+    if (!completed) {
+      failed = true;
+      error ||= "Provider stopped before completing its response";
+    }
+  }
+  if (!output) {
+    failed = true;
+    error ||= "Provider returned no response";
+  }
+  // Placeholder errors carry no provider text, so limits are also read from raw output.
+  const evidence = failed
+    ? [error, ...(output ? stray : [log])].join("\n")
+    : "";
   return {
-    output: output || error || log.slice(-5000),
+    output,
     nativeId,
-    failed: failed || !output,
+    failed,
+    ...(error ? { error } : {}),
     limited:
       /usage limit|quota exceeded|rate[-_ ]limit|hit your limit|out of.*credits|resets? (at|in)/i.test(
         evidence,
@@ -54,25 +100,32 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
 export function progressEvent(
   harness: Provider,
   line: string,
-): { reply?: string; progress?: string } {
+): { reply?: string; progress?: string; nativeId?: string } {
   try {
     const e = JSON.parse(line);
+    const nativeId = harness === "codex" ? e.thread_id : e.session_id;
+    const native = typeof nativeId === "string" && nativeId ? { nativeId } : {};
     if (harness === "codex") {
-      if (e.item?.type === "agent_message") return { reply: e.item.text };
+      if (e.item?.type === "agent_message")
+        return { ...native, reply: e.item.text };
       if (e.item?.type === "command_execution")
-        return { progress: `Running ${String(e.item.command).slice(0, 180)}` };
+        return {
+          ...native,
+          progress: `Running ${String(e.item.command).slice(0, 180)}`,
+        };
       if (e.item?.type === "file_change")
-        return { progress: "Updating session files" };
+        return { ...native, progress: "Updating session files" };
     } else {
       if (e.type === "stream_event" && e.event?.delta?.type === "text_delta")
-        return { reply: e.event.delta.text };
+        return { ...native, reply: e.event.delta.text };
       if (e.type === "assistant") {
         const tool = e.message?.content?.find(
           (b: any) => b.type === "tool_use",
         );
-        if (tool) return { progress: `Using ${tool.name}` };
+        if (tool) return { ...native, progress: `Using ${tool.name}` };
       }
     }
+    return native;
   } catch {}
   return {};
 }

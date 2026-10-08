@@ -23,6 +23,100 @@ import {
 import { Terminals } from "../../server/terminal.ts";
 import { chromium } from "@playwright/test";
 const image = process.env.AGENT_IMAGE || "workspace-agent:local";
+test("conflicts can be edited inside the runtime while only the trusted host can stage and finish the merge", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-merge-boundary-"));
+  const r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "merge-boundary-" + Date.now();
+  const definition = { ...defaultDefinition(), image, ports: [] };
+  const project = {
+    ...entity("merge-project"),
+    ownerId: "owner",
+    name: "Merge",
+    instructions: "",
+    documents: [],
+    repositories: [],
+    definition,
+    lastInteractionAt: new Date().toISOString(),
+  };
+  try {
+    const initial = await r.initialize(id, project);
+    r.save(id, {
+      definition,
+      baseRevision: initial,
+      revision: initial,
+      branch: "workbench/" + id,
+      services: [],
+      generation: 0,
+      status: "new",
+    });
+    writeFileSync(resolve(r.repo(id), "code.txt"), "base\n");
+    const base = await r.checkpoint(id, "Base");
+    await r.git(id, ["checkout", "-b", "upstream", base.revision]);
+    writeFileSync(resolve(r.repo(id), "code.txt"), "upstream\n");
+    const upstream = await r.checkpoint(id, "Upstream");
+    await r.git(id, ["checkout", "workbench/" + id]);
+    writeFileSync(resolve(r.repo(id), "code.txt"), "session\n");
+    const ours = await r.checkpoint(id, "Session");
+    const session = {
+      ...entity(id),
+      projectId: project.id,
+      ownerId: "owner",
+      title: "Resolve conflicts",
+      model: {
+        harness: "codex" as const,
+        model: "fixture",
+        effort: "high" as const,
+      },
+      readOnly: false,
+      writer: null,
+      status: "idle" as const,
+      lastInteractionAt: new Date().toISOString(),
+      panelRevision: 0,
+      contextDocumentIds: [],
+    };
+    await r.prepare(
+      session,
+      {
+        ...entity(id),
+        ...r.state(id)!,
+        projectId: project.id,
+        sessionId: id,
+        lastUsedAt: new Date().toISOString(),
+      },
+      project,
+    );
+    assert.deepEqual((await r.mergeMain(id, upstream.revision)).conflicts, [
+      "code.txt",
+    ]);
+    const edit = await r.exec(
+      id,
+      "printf 'resolved both changes\\n' > code.txt",
+    );
+    assert.equal(edit.code, 0, edit.output);
+    const stage = await r.exec(
+      id,
+      "git -c safe.directory=/repo -C /repo add code.txt",
+    );
+    assert.notEqual(stage.code, 0);
+    assert.match(stage.output, /read-only|Permission denied/i);
+    assert.equal(
+      (await r.checkpoint(id, "Still unresolved")).revision,
+      ours.revision,
+    );
+    const credentials = await r.exec(
+      id,
+      'test -z "$DELIVERY_TOKEN" && test -z "$WORKER_TOKEN" && test ! -e /home/agent/.codex/auth.json && test ! -e /home/agent/.claude/.credentials.json',
+    );
+    assert.equal(credentials.code, 0, credentials.output);
+    await r.resolveMergeConflicts(id, ["code.txt"]);
+    const merged = await r.checkpoint(id, "Finish merge");
+    assert.notEqual(merged.revision, ours.revision);
+    assert.equal(await r.mergeHead(id), undefined);
+  } finally {
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("installed Claude reports model versions through initialization without inference or credentials", async () => {
   const result = await command(
     "docker",

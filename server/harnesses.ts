@@ -133,7 +133,7 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
   }
   const help = await probe("claude", "--help");
   // Claude Code ignores unknown flags here, so compare against its help and,
-  // for hidden flags such as --max-turns, against the installed package.
+  // for hidden flags, against the installed package.
   const flags = harnessArgs(
     { ...run, harness: "claude", sessionId: "probe-session" },
     "",

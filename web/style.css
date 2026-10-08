@@ -1148,6 +1148,38 @@ details[open] > summary {
 .artifact-content img {
   max-width: 100%;
 }
+.change-summary {
+  border-bottom: 1px solid var(--line);
+}
+.change-summary header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 14px 16px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.change-summary header small,
+.change-summary.empty p {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.change-summary.empty p {
+  margin: 0;
+  padding: 14px 16px;
+}
+.change-summary .stale {
+  margin: 8px 16px 0;
+  color: #9a6a1f;
+  font-size: 11px;
+}
+.change-summary .artifact-content {
+  padding: 4px 16px 12px;
+  overflow-wrap: anywhere;
+}
 .changes-panel .diff {
   padding: 16px;
   min-height: 150px;
@@ -1266,10 +1298,22 @@ details[open] > summary {
   gap: 20px;
   padding: 10px 25px;
   font-size: 11px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.inline-notice > span {
+  flex: 1;
+  min-width: 0;
+  max-height: 7.5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.5;
 }
 .inline-notice button {
   font-size: 10px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .mobile-tabs {
   display: none;

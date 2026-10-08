@@ -1809,17 +1809,21 @@ function Workbench({
           />
         </div>
       )}
-      {s.status === "blocked" && (
+      {(s.status === "blocked" || (s.status === "paused" && !s.writer)) && (
         <div className="notice inline-notice">
           <span>
             {view.executions.filter((x) => x.error).at(-1)?.error ||
-              "Work needs attention."}
+              (s.status === "paused"
+                ? "Work is paused."
+                : "Work needs attention.")}
           </span>
-          <button
-            onClick={() => void action(() => api(path + "/resume", "POST"))}
-          >
-            Retry turn
-          </button>
+          {s.status === "blocked" && (
+            <button
+              onClick={() => void action(() => api(path + "/resume", "POST"))}
+            >
+              Retry turn
+            </button>
+          )}
         </div>
       )}
       <div className="mobile-tabs">
@@ -2508,13 +2512,31 @@ function Workbench({
           {view.delivery && (
             <div className="delivery-bar">
               <div>
-                <strong>Requested delivery</strong>
+                <strong>
+                  {view.delivery.mode === "merge_main"
+                    ? "Merge to main"
+                    : "Requested delivery"}
+                </strong>
                 <span>{view.delivery.status.replaceAll("_", " ")}</span>
               </div>
               {view.delivery.prUrl && (
                 <a href={view.delivery.prUrl} target="_blank" rel="noreferrer">
                   Draft PR <Icon icon={ArrowUpRight} />
                 </a>
+              )}
+              {view.delivery.commitUrl && (
+                <a
+                  href={view.delivery.commitUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  View merge <Icon icon={ArrowUpRight} />
+                </a>
+              )}
+              {view.delivery.reviewReused && (
+                <small>
+                  Previous independent review reused; code is unchanged.
+                </small>
               )}
               {view.delivery.status === "blocked" && (
                 <button
@@ -2532,7 +2554,9 @@ function Workbench({
                     )
                   }
                 >
-                  Review and retry PR
+                  {view.delivery.mode === "merge_main"
+                    ? "Retry merge to main"
+                    : "Review and retry PR"}
                 </button>
               )}
               {view.delivery.error && <p>{view.delivery.error}</p>}
@@ -2600,6 +2624,44 @@ function PRSummary({
     </details>
   );
 }
+function ChangeSummary({ view }: { view: SessionView }) {
+  const summary = view.summary;
+  if (!summary)
+    return (
+      <section className="change-summary empty" aria-label="Change summary">
+        <p>No summary yet. The agent writes one after its first code change.</p>
+      </section>
+    );
+  const latest = view.checkpoints.at(-1);
+  const label = view.checkpoints.findLast(
+    (cp) => cp.revision === summary.revision,
+  )?.label;
+  return (
+    <section className="change-summary" aria-label="Change summary">
+      <header>
+        <span>Summary</span>
+        <small>
+          {label ? `Updated after “${label}” · ` : ""}
+          {new Date(summary.createdAt).toLocaleString(undefined, {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          })}{" "}
+          · v{summary.version}
+        </small>
+      </header>
+      {latest && latest.revision !== summary.revision && (
+        <p className="stale">
+          Summary may be out of date — code changed since it was written.
+        </p>
+      )}
+      <div className="artifact-content">
+        <Markdown content={summary.content} />
+      </div>
+    </section>
+  );
+}
 function Changes({
   path,
   view,
@@ -2631,6 +2693,7 @@ function Changes({
           Refresh
         </button>
       </div>
+      <ChangeSummary view={view} />
       <pre className="diff">{diff || "No changes captured yet."}</pre>
       <div className="delivery-actions">
         <button
@@ -2671,10 +2734,30 @@ function Changes({
         >
           Open a draft PR
         </button>
+        <button
+          disabled={
+            view.session.readOnly ||
+            !view.session.repositoryId ||
+            !!view.session.writer ||
+            !!view.session.activeExecutionId ||
+            view.executions.some((e) => e.status === "queued") ||
+            (!!view.delivery &&
+              !["merged", "closed"].includes(view.delivery.status))
+          }
+          onClick={() =>
+            void action(() =>
+              api(path + "/merge", "POST", { requestId: uuid() }),
+            )
+          }
+        >
+          Merge to main
+        </button>
       </div>
       <p className="review-cycle-hint">
         Review and fix allows one repair and verifies the result. It does not
-        publish a PR.
+        publish a PR. Merge to main integrates GitHub main, resolves conflicts,
+        reviews changed code, and pushes directly to main. A passing review is
+        reused for unchanged code.
       </p>
       <details className="checkpoints">
         <summary>Code checkpoints ({view.checkpoints.length})</summary>

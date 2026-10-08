@@ -26,7 +26,7 @@ import type {
   Project,
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
-import { gitCredentialArgs } from "./repository-clone.ts";
+import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
 import { definitionSchema, idSchema } from "./validation.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
@@ -98,7 +98,13 @@ export class Runtime {
     return r.stdout.trim();
   }
   async git(id: string, args: string[], input?: string) {
-    const r = await this.run(
+    const r = await this.gitResult(id, args, input);
+    if (r.code) throw new Error(redact((r.stderr || r.stdout).slice(-5000)));
+    return r.stdout.trim();
+  }
+  // Session Git for callers that expect some non-zero exits.
+  gitResult(id: string, args: string[], input?: string) {
+    return this.run(
       "git",
       [
         "--git-dir",
@@ -115,19 +121,8 @@ export class Runtime {
         "user.email=workspace@localhost",
         ...args,
       ],
-      {
-        input,
-        env: {
-          PATH: process.env.PATH,
-          HOME: this.directory(id),
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_TERMINAL_PROMPT: "0",
-        },
-      },
+      { input, env: hostGitEnvironment(this.directory(id)) },
     );
-    if (r.code) throw new Error(redact((r.stderr || r.stdout).slice(-5000)));
-    return r.stdout.trim();
   }
   async initialize(
     id: string,
@@ -157,16 +152,7 @@ export class Runtime {
             source.remote,
             bare,
           ],
-          {
-            env: {
-              PATH: process.env.PATH,
-              HOME: root,
-              GIT_CONFIG_NOSYSTEM: "1",
-              GIT_CONFIG_GLOBAL: "/dev/null",
-              GIT_TERMINAL_PROMPT: "0",
-              DELIVERY_TOKEN: token || "",
-            },
-          },
+          { env: hostGitEnvironment(root, token || "") },
         );
         if (r.code)
           throw new Error(
@@ -484,8 +470,10 @@ export class Runtime {
           }),
         );
         state.status = "ready";
-        await this.git(id, ["add", "--all"]);
-        state.previewTree = await this.git(id, ["write-tree"]);
+        if (!(await this.mergeHead(id))) {
+          await this.git(id, ["add", "--all"]);
+          state.previewTree = await this.git(id, ["write-tree"]);
+        }
         this.save(id, state);
         return state;
       } catch (error) {
@@ -558,6 +546,11 @@ export class Runtime {
       ensure(
         state?.status === "ready",
         "Prepare the environment before refreshing its preview",
+      );
+      ensure(
+        !(await this.mergeHead(id)),
+        "Resolve merge conflicts before rebuilding the preview",
+        409,
       );
       await this.git(id, ["add", "--all"]);
       const tree = await this.git(id, ["write-tree"]);
@@ -779,6 +772,12 @@ export class Runtime {
   }
   async checkpoint(id: string, label: string, message?: string) {
     return this.lock(id, async () => {
+      const merging = await this.mergeHead(id);
+      if ((await this.mergeConflicts(id)).length)
+        return {
+          revision: await this.git(id, ["rev-parse", "HEAD"]),
+          label: "Merge conflicts awaiting resolution",
+        };
       await this.git(id, ["add", "--all"]);
       const paths = (
         await this.git(id, ["diff", "--cached", "--name-only", "-z"])
@@ -787,7 +786,7 @@ export class Runtime {
         .filter(Boolean);
       // A new commit is labelled by what changed; otherwise the caller's label
       // describes the moment, such as the start of the session.
-      if (paths.length) {
+      if (paths.length || merging) {
         label = (
           message ||
           (paths.length === 1
@@ -805,12 +804,90 @@ export class Runtime {
     });
   }
   async revision(id: string) {
+    if (await this.mergeHead(id)) return undefined;
     await this.git(id, ["add", "--all"]);
     const tree = await this.git(id, ["write-tree"]);
     const head = await this.git(id, ["rev-parse", "HEAD^{tree}"]);
     return tree === head
       ? await this.git(id, ["rev-parse", "HEAD"])
       : undefined;
+  }
+  async mergeHead(id: string): Promise<string | undefined> {
+    const path = resolve(this.directory(id), "git", "MERGE_HEAD");
+    return existsSync(path) ? readFileSync(path, "utf8").trim() : undefined;
+  }
+  async mergeConflicts(id: string) {
+    return (
+      await this.git(id, ["diff", "--name-only", "--diff-filter=U", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+  }
+  async mergeMain(id: string, revision: string) {
+    ensure(/^[a-f0-9]{40,64}$/.test(revision), "Invalid main revision");
+    return this.lock(id, async () => {
+      const pending = await this.mergeHead(id);
+      if (pending)
+        return {
+          mainRevision: pending,
+          conflicts: await this.mergeConflicts(id),
+        };
+      ensure(
+        await this.revision(id),
+        "Checkpoint changes before integrating main",
+        409,
+      );
+      const result = await this.gitResult(id, [
+        "-c",
+        "commit.gpgSign=false",
+        "merge",
+        "--no-ff",
+        "--no-commit",
+        revision,
+      ]);
+      const conflicts = await this.mergeConflicts(id);
+      ensure(
+        result.code === 0 || conflicts.length,
+        redact(result.stderr || result.stdout),
+      );
+      return { mainRevision: revision, conflicts };
+    });
+  }
+  async resolveMergeConflicts(id: string, paths: string[]) {
+    return this.lock(id, async () => {
+      ensure(await this.mergeHead(id), "No merge is awaiting resolution", 409);
+      const conflicts = await this.mergeConflicts(id);
+      ensure(
+        paths.length && paths.every((p) => conflicts.includes(p)),
+        "Select unresolved conflict paths",
+        409,
+      );
+      for (const path of paths) {
+        const target = this.safePath(id, path);
+        if (existsSync(target)) {
+          const info = lstatSync(target);
+          ensure(
+            info.isFile() && info.nlink === 1,
+            "Conflict resolution must be a regular file",
+          );
+          ensure(
+            !/^(?:<{7,}|>{7,}|\|{7,})(?:\s|$)/m.test(
+              readFileSync(target, "utf8"),
+            ),
+            `Conflict markers remain in ${path}`,
+            409,
+          );
+        }
+      }
+      await this.git(id, [
+        "--literal-pathspecs",
+        "add",
+        "--all",
+        "--",
+        ...paths,
+      ]);
+      return { conflicts: await this.mergeConflicts(id) };
+    });
   }
   async diff(id: string) {
     const s = this.state(id)!;

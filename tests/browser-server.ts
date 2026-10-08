@@ -11,6 +11,9 @@ import type { Gateway } from "../server/gateway.ts";
 import { previewGateway } from "../server/preview.ts";
 import { WebSocketServer } from "ws";
 import { createGitHubConnection } from "../server/github.ts";
+// Each Playwright worker runs its own server on its own ports and data.
+const port = Number(process.env.BROWSER_PORT || 4173),
+  previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2);
 const root = mkdtempSync(resolve(tmpdir(), "workbench-browser-"));
 const store = new Store(resolve(root, "workbench.sqlite")),
   domain = new Domain(store);
@@ -76,7 +79,9 @@ const gateway: Gateway = {
     if (op === "prepare")
       return {
         status: "ready",
-        services: [{ port: 5173, target: "http://127.0.0.1:4175" }],
+        services: [
+          { port: 5173, target: `http://127.0.0.1:${previewAppPort}` },
+        ],
         definition: e.definition,
       };
     if (op === "checkpoint") {
@@ -123,8 +128,8 @@ const gateway: Gateway = {
   },
 };
 const config = {
-  origin: "http://127.0.0.1:4173",
-  previewOrigin: "http://preview.localhost:4173",
+  origin: `http://127.0.0.1:${port}`,
+  previewOrigin: `http://preview.localhost:${port}`,
   devAuth: true,
   dataDir: root,
   workerToken: "browser-worker",
@@ -162,7 +167,20 @@ const app = createApp(store, config, gateway, github);
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
 app.post("/api/test/review-step", async (c) => {
-  const { sessionId, review } = await c.req.json();
+  const {
+    sessionId,
+    review,
+    status,
+    output,
+    error,
+    reply,
+    question,
+    conflictPaths,
+    reusedReviewId,
+    revision,
+    checkpoints,
+    artifacts,
+  } = await c.req.json();
   const session = domain.session(sessionId, "local-owner");
   const execution = store
     .list("executions", { sessionId, status: "queued" })
@@ -179,22 +197,60 @@ app.post("/api/test/review-step", async (c) => {
     writer: "agent",
     activeExecutionId: execution.id,
   });
+  if (reply)
+    domain.heartbeat(execution.id, "fixture-review-lease", "Testing", reply);
+  for (const checkpoint of checkpoints ?? [])
+    domain.checkpoint(session, { ...checkpoint, executionId: execution.id });
+  for (const artifact of artifacts ?? [])
+    domain.artifact(session, { ...artifact, executionId: execution.id });
   domain.complete(execution.id, "fixture-review-lease", {
-    status: "succeeded",
-    output: review ? JSON.stringify(review) : "Fixture completed",
+    status: status || "succeeded",
+    output: output ?? (review ? JSON.stringify(review) : "Fixture completed"),
+    error,
+    question,
+    conflictPaths,
+    reusedReviewId,
+    ...(execution.kind === "integration"
+      ? { mainRevision: "c".repeat(40) }
+      : {}),
     actualModel:
       execution.harness === "claude"
         ? execution.model === "fixture-claude-fast"
           ? "claude-haiku-4-5-20251001"
           : "claude-opus-4-6"
         : undefined,
-    revision: (execution.kind === "repair" ? "b" : "a").repeat(40),
+    revision: revision || (execution.kind === "repair" ? "b" : "a").repeat(40),
     review,
   });
   return c.json({
     kind: execution.kind,
     editable: execution.editable,
     parentExecutionId: execution.parentExecutionId,
+  });
+});
+app.post("/api/test/main-push", async (c) => {
+  const { sessionId } = await c.req.json();
+  const view = domain.view(sessionId, "local-owner");
+  if (view.delivery?.mode !== "merge_main")
+    return c.json({ error: "No main merge" }, 409);
+  const path = `/api/worker/deliveries/${view.delivery.id}`;
+  const headers = {
+    authorization: `Bearer ${config.workerToken}`,
+    "content-type": "application/json",
+  };
+  const claim = await app.request(config.origin + path + "/claim", {
+    method: "POST",
+    headers,
+  });
+  if (!claim.ok) return claim;
+  return app.request(config.origin + path, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      status: "merged",
+      revision: view.delivery.reviewedRevision,
+      commitUrl: `https://github.com/fixture/app/commit/${view.delivery.reviewedRevision}`,
+    }),
   });
 });
 app.post("/api/test/github", async (c) => {
@@ -233,8 +289,8 @@ const ws = new WebSocketServer({ server: application });
 ws.on("connection", (socket) =>
   socket.on("message", () => socket.send("Preview WebSocket connected")),
 );
-application.listen(4175, "127.0.0.1");
-server.listen(4173, "127.0.0.1");
+application.listen(previewAppPort, "127.0.0.1");
+server.listen(port, "127.0.0.1");
 const stop = async () => {
   await github.stop();
   for (const socket of ws.clients) socket.terminate();

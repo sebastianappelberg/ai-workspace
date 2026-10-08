@@ -1,14 +1,13 @@
 import { defineConfig } from "@playwright/test";
+// Each worker starts its own fixture server (tests/browser/fixtures.ts), so
+// the suite can run in parallel. One worker by default: on the dual-core
+// development machine extra workers only compete for CPU. Override with
+// --workers on larger machines or CI.
 export default defineConfig({
   testDir: "./tests/browser",
-  fullyParallel: false,
+  fullyParallel: true,
   workers: 1,
   retries: 0,
   timeout: 30_000,
-  use: { baseURL: "http://127.0.0.1:4173", trace: "retain-on-failure" },
-  webServer: {
-    command: "node --import tsx tests/browser-server.ts",
-    url: "http://127.0.0.1:4173/api/health",
-    reuseExistingServer: false,
-  },
+  use: { trace: "retain-on-failure" },
 });

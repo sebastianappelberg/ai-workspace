@@ -37,6 +37,71 @@ function finish(
     ...options,
   });
 }
+test("failed completion preserves streamed progress and records a separate redacted stop reason", () => {
+  for (const status of ["paused", "failed"] as const) {
+    for (const output of ["", "Connection lost"]) {
+      const { domain, store, session } = setup();
+      try {
+        const job = domain.claim()!;
+        domain.heartbeat(
+          job.execution.id,
+          job.execution.leaseToken!,
+          "Testing",
+          "Implemented the changes; checking tests.",
+        );
+        finish(domain, job, { status, output, error: "Connection lost" });
+        const view = domain.view(session.id, "local-owner");
+        assert.equal(
+          view.messages.at(-1)?.content,
+          "Implemented the changes; checking tests.",
+        );
+        assert.equal(view.messages.at(-1)?.state, "complete");
+        assert.equal(view.executions.at(-1)?.error, "Connection lost");
+        assert.equal(view.session.activeExecutionId, undefined);
+        assert.equal(view.session.writer, null);
+        assert.equal(
+          view.session.status,
+          status === "paused" ? "paused" : "blocked",
+        );
+        domain.resume(session.id, "local-owner");
+        assert.equal(domain.claim()?.execution.id, job.execution.id);
+      } finally {
+        store.close();
+      }
+    }
+  }
+});
+
+test("failures without progress have a readable reply, and successful answers replace commentary", () => {
+  const { domain, store, session } = setup();
+  try {
+    const first = domain.claim()!;
+    finish(domain, first, {
+      status: "failed",
+      output: "",
+      error: "Connection lost",
+    });
+    assert.equal(
+      domain.view(session.id, "local-owner").messages.at(-1)?.content,
+      "Connection lost",
+    );
+    domain.resume(session.id, "local-owner");
+    const retry = domain.claim()!;
+    domain.heartbeat(
+      retry.execution.id,
+      retry.execution.leaseToken!,
+      "Testing",
+      "Still checking.",
+    );
+    finish(domain, retry, { output: "Done. Tests passed." });
+    assert.equal(
+      domain.view(session.id, "local-owner").messages.at(-1)?.content,
+      "Done. Tests passed.",
+    );
+  } finally {
+    store.close();
+  }
+});
 test("one conversation moves from exploration into implementation; follow-ups remain queued", () => {
   const { domain, session, store } = setup();
   const a = domain.claim()!;
@@ -885,4 +950,35 @@ test("checkpoint history records each code state once", () => {
     store.list("checkpoints", { sessionId: session.id }).map((c) => c.label),
     ["Session start", "Add default session model setting", "Restored"],
   );
+});
+test("the latest change summary stays visible and versioned behind many newer artifacts", () => {
+  const { domain, store, session } = setup();
+  const summary = (content: string) =>
+    domain.artifact(session, {
+      kind: "summary",
+      name: "Session summary",
+      content,
+      mime: "text/markdown",
+      revision: "a".repeat(40),
+    });
+  summary("First change");
+  for (let i = 0; i < 120; i++)
+    domain.artifact(session, {
+      kind: "diff",
+      name: "Current changes",
+      content: `diff ${i}`,
+      mime: "text/plain",
+    });
+  assert.equal(
+    domain.view(session.id, "local-owner").summary?.content,
+    "First change",
+  );
+  assert.equal(summary("Second change").version, 2);
+  assert.equal(
+    store.latestArtifact(session.id, "diff", "Current changes")?.version,
+    120,
+  );
+  const job = domain.claim()!;
+  assert.equal(job.summary?.content, "Second change");
+  assert.equal(job.summary?.version, 2);
 });

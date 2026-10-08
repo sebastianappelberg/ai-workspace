@@ -253,8 +253,6 @@ export function harnessArgs(
     run.model,
     "--effort",
     run.effort,
-    "--max-turns",
-    "40",
     "--dangerously-skip-permissions",
     "--strict-mcp-config",
     "--mcp-config",

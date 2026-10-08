@@ -1,0 +1,257 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Store } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { createApp } from "../server/app.ts";
+import type { Job } from "../shared/types.ts";
+
+function fixture() {
+  const store = new Store(),
+    domain = new Domain(store);
+  const model = {
+    harness: "codex" as const,
+    model: "fixture",
+    effort: "high" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model, claude: { ...model, harness: "claude" } },
+    review: model,
+  });
+  const project = domain.createProject("local-owner", "Test");
+  store.put("projects", {
+    ...project,
+    repositories: [
+      {
+        id: "repo",
+        name: "owner/test",
+        remote: "https://github.com/owner/test",
+      },
+    ],
+  });
+  const session = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Discuss",
+    requestId: "initial",
+  });
+  const finish = (job: Job, result: object = {}) =>
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "a".repeat(40),
+      ...result,
+    });
+  finish(domain.claim()!);
+  const app = createApp(
+    store,
+    {
+      origin: "http://localhost:3080",
+      devAuth: true,
+      dataDir: "/tmp/test",
+      workerToken: "worker-test",
+    },
+    { call: async () => ({}) },
+  );
+  const request = (
+    path: string,
+    body: unknown,
+    worker = false,
+    origin = "http://localhost:3080",
+  ) =>
+    app.request("http://localhost:3080" + path, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/json",
+        ...(worker ? { authorization: "Bearer worker-test" } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  return { store, domain, project, session, finish, request };
+}
+
+test("main merge APIs require an explicit owner request and an exact reviewed revision under the delivery writer", async () => {
+  const f = fixture();
+  try {
+    const path = `/api/sessions/${f.session.id}/merge`;
+    assert.equal(
+      (await f.request(path, { requestId: "merge" }, false, "http://evil.test"))
+        .status,
+      403,
+    );
+    assert.equal((await f.request(path, {})).status, 400);
+    assert.equal(
+      (await f.request("/api/sessions/missing/merge", { requestId: "merge" }))
+        .status,
+      404,
+    );
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      readOnly: true,
+    });
+    assert.equal((await f.request(path, { requestId: "merge" })).status, 409);
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      readOnly: false,
+    });
+    const created = await f.request(path, { requestId: "merge" });
+    assert.equal(created.status, 201);
+    const delivery = await created.json();
+    assert.equal(delivery.mode, "merge_main");
+    assert.equal(
+      (await (await f.request(path, { requestId: "merge" })).json()).id,
+      delivery.id,
+    );
+    const callback = `/api/worker/deliveries/${delivery.id}`;
+    assert.equal((await f.request(callback + "/claim", {})).status, 401);
+    assert.equal((await f.request(callback + "/claim", {}, true)).status, 409);
+    const integration = f.domain.claim()!;
+    const complete = `/api/worker/executions/${integration.execution.id}/complete`;
+    // An unusable reuse claim never authorizes a push; it queues a fresh review.
+    assert.equal(
+      (
+        await f.request(
+          complete,
+          {
+            leaseToken: integration.execution.leaseToken,
+            status: "succeeded",
+            output: "Integrated",
+            mainRevision: "c".repeat(40),
+            revision: "a".repeat(40),
+            conflictPaths: [],
+            reusedReviewId: "missing",
+          },
+          true,
+        )
+      ).status,
+      200,
+    );
+    assert.equal(
+      f.store.require("deliveries", delivery.id).status,
+      "reviewing",
+    );
+    const review = f.domain.claim()!;
+    assert.equal(review.execution.kind, "review");
+    f.finish(review, { review: { passed: true, findings: [] } });
+    assert.equal(
+      f.store.require("deliveries", delivery.id).reviewReused,
+      false,
+    );
+    const merged = {
+      status: "merged",
+      revision: "a".repeat(40),
+      commitUrl: `https://github.com/owner/test/commit/${"a".repeat(40)}`,
+    };
+    assert.equal((await f.request(callback, merged, true)).status, 409);
+    assert.equal((await f.request(callback + "/claim", {}, true)).status, 200);
+    assert.equal(
+      (await f.request(callback, { ...merged, revision: "b".repeat(40) }, true))
+        .status,
+      409,
+    );
+    assert.equal((await f.request(callback, merged, true)).status, 200);
+    assert.equal(f.store.require("deliveries", delivery.id).status, "merged");
+    assert.equal(f.store.require("sessions", f.session.id).writer, null);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("chat merge requests preserve Plan permissions and authorize delivery only in Build", async () => {
+  const f = fixture();
+  try {
+    const path = `/api/sessions/${f.session.id}/messages`;
+    const content = "Merge these changes into main and push to GitHub";
+    const plan = await f.request(path, {
+      content,
+      mode: "plan",
+      requestId: "plan",
+    });
+    assert.equal(plan.status, 201);
+    assert.equal((await plan.json()).intent, "discuss");
+    assert.equal(f.store.list("deliveries").length, 0);
+    const discuss = f.domain.claim()!;
+    assert.equal(discuss.execution.editable, false);
+    f.finish(discuss);
+    const build = await f.request(path, {
+      content,
+      mode: "build",
+      requestId: "build",
+    });
+    assert.equal(build.status, 201);
+    assert.equal((await build.json()).intent, "merge");
+    const merge = f.domain.claim()!;
+    assert.equal(merge.execution.kind, "integration");
+    assert.equal(merge.delivery?.mode, "merge_main");
+    assert.equal(f.store.list("deliveries").length, 1);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a trusted main movement report releases publication and queues fresh integration", async () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+    });
+    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    const path = `/api/worker/deliveries/${d.id}`;
+    await f.request(path + "/claim", {}, true);
+    assert.equal(
+      (
+        await f.request(
+          path,
+          { status: "integrating", mainRevision: "d".repeat(40) },
+          true,
+        )
+      ).status,
+      200,
+    );
+    assert.equal(f.store.require("sessions", f.session.id).writer, null);
+    assert.equal(
+      f.store.require("deliveries", d.id).reviewedRevision,
+      undefined,
+    );
+    assert.equal(f.store.get("meta", `delivery-lease:${d.id}`), undefined);
+    assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a merge that stops with unresolved conflicts continues from the next Build reply", () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const integration = f.domain.claim()!;
+    f.domain.complete(
+      integration.execution.id,
+      integration.execution.leaseToken!,
+      {
+        status: "failed",
+        output: "",
+        error: "Provider returned no response",
+        conflictPaths: ["code.txt"],
+      },
+    );
+    const blocked = f.store.require("deliveries", d.id);
+    assert.equal(blocked.status, "blocked");
+    assert.deepEqual(blocked.conflictPaths, ["code.txt"]);
+    assert.match(blocked.error!, /Merge conflicts remain/);
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Keep both versions of the label",
+      attachments: [],
+      requestId: "reply",
+      mode: "build",
+    });
+    const next = f.domain.claim()!;
+    assert.equal(next.execution.kind, "integration");
+    assert.equal(next.execution.integrationReply, true);
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+  } finally {
+    f.store.close();
+  }
+});
