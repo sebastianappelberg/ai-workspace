@@ -207,7 +207,8 @@ export async function publishMain(
     const merged = () => ({
       status: "merged" as const,
       revision: d.reviewedRevision,
-      commitUrl: `${repo.remote.replace(/\.git$/, "")}/commit/${d.reviewedRevision}`,
+      // Compare against the main it replaced so the link shows every delivered commit.
+      commitUrl: `${repo.remote.replace(/\.git$/, "")}/compare/${d.mainRevision}...${d.reviewedRevision}`,
     });
     let remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
     // Reconcile a push whose response was lost, including later commits on main.

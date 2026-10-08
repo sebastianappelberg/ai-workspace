@@ -277,7 +277,7 @@ app.post("/api/test/main-push", async (c) => {
     body: JSON.stringify({
       status: "merged",
       revision: view.delivery.reviewedRevision,
-      commitUrl: `https://github.com/fixture/app/commit/${view.delivery.reviewedRevision}`,
+      commitUrl: `https://github.com/fixture/app/compare/${view.delivery.mainRevision}...${view.delivery.reviewedRevision}`,
     }),
   });
 });

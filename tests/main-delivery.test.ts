@@ -383,6 +383,12 @@ test("trusted direct publication pushes only the reviewed commit and reconciles 
     );
     const result = await publishMain(f.runtime, ready, "fixture");
     assert.equal(result.status, "merged");
+    assert.ok(
+      result.status === "merged" &&
+        result.commitUrl.endsWith(
+          `/compare/${integration.mainRevision}...${candidate.revision}`,
+        ),
+    );
     assert.equal(
       await f.git(["--git-dir", f.remote, "rev-parse", "main"]),
       candidate.revision,
@@ -540,13 +546,13 @@ test("merge requests are explicit, scoped, idempotent and respect writer and rea
     assert.equal(integration.execution.kind, "integration");
     assert.equal(integration.execution.editable, true);
     assert.equal(integration.delivery?.mode, "merge_main");
+    assert.equal(integration.session.writer, "agent");
     f.finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
     const review = f.domain.claim()!;
     assert.equal(review.execution.kind, "review");
     assert.equal(review.execution.editable, false);
     f.finish(review, {
       review: { passed: false, findings: ["Fix a regression"] },
-    assert.equal(integration.session.writer, "agent");
     });
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");

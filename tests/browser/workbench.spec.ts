@@ -133,7 +133,10 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     await expect(page.locator(".delivery-bar")).toContainText("merged");
     await expect(
       page.getByRole("link", { name: "View merge" }),
-    ).toHaveAttribute("href", /github\.com\/fixture\/app\/commit\//);
+    ).toHaveAttribute(
+      "href",
+      /github\.com\/fixture\/app\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/,
+    );
     expect(
       (await (await request.get(`/api/sessions/${session.id}`)).json()).delivery
         .prNumber,
