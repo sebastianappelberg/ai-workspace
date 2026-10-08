@@ -51,7 +51,7 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
       .getByRole("button", { name: session.title, exact: true })
       .first()
       .click();
-    await page.getByRole("tab", { name: "Changes", exact: true }).click();
+    await page.getByLabel("Review actions", { exact: true }).click();
     await page
       .getByRole("button", { name: "Review and fix", exact: true })
       .click();
@@ -575,10 +575,14 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   await expect(
     page.getByLabel("Supporting panel", { exact: true }),
   ).toBeVisible();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Merge to main", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Review actions", { exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Review this", exact: true }),
   ).toBeVisible();
+  await page.keyboard.press("Escape");
   await page
     .locator(".mobile-tabs")
     .getByRole("button", { name: "Conversation" })
@@ -587,6 +591,21 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
+  // The sidebar is a drawer on narrow screens, opened from the header.
+  const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+  await expect(nav).toBeHidden();
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
+  await expect(nav).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(nav).toBeHidden();
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
+  await nav
+    .getByRole("button", { name: "Think through a writing tool", exact: true })
+    .click();
+  await expect(nav).toBeHidden();
+  await expect(
+    page.getByRole("heading", { name: "Think through a writing tool" }),
+  ).toBeVisible();
 });
 
 test("model dropdowns persist choices and keep provider and effort selections valid", async ({
@@ -833,6 +852,10 @@ test("divider drags in the pointer direction and compact sidebar preferences sur
   await divider.press("ArrowLeft");
   expect((await divider.boundingBox())!.x).toBeLessThan(moved.x);
   const savedWidth = await divider.getAttribute("aria-valuenow");
+  // Wide screens keep the docked sidebar; the drawer menu is phone-only.
+  await expect(
+    page.getByRole("button", { name: "Open menu", exact: true }),
+  ).toBeHidden();
   const initialSidebar = (await page.locator(".sidebar").boundingBox())!;
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
   const collapsed = (await page.locator(".sidebar").boundingBox())!;
@@ -1010,6 +1033,7 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await publish(report);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
   await page.getByRole("button", { name: "View subscription quota" }).click();
   const dialog = page.getByRole("dialog");
   const codex = dialog.getByRole("region", { name: "Codex quota" });
@@ -1095,13 +1119,16 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await page
     .getByRole("button", { name: "Review cycle browser journey", exact: true })
     .click();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  const reviewMenu = page.getByLabel("Review actions", { exact: true });
   const reviewFix = page.getByRole("button", {
     name: "Review and fix",
     exact: true,
   });
+  await reviewMenu.click();
   await reviewFix.click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
+  await page.keyboard.press("Escape");
   const initial = await step({
     passed: false,
     findings: ["app.ts:10: broken filter"],
@@ -1116,6 +1143,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
     notes: ["One optional improvement"],
   });
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeEnabled();
   const view = await (await request.get(`/api/sessions/${session.id}`)).json();
   expect(view.delivery).toBeUndefined();
@@ -1126,7 +1154,9 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
     view.executions.filter((e: { status: string }) => e.status === "queued"),
   ).toHaveLength(0);
   await reviewFix.click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
+  await page.keyboard.press("Escape");
   await page
     .getByRole("button", { name: "Unpin supporting panel", exact: true })
     .click();
@@ -1147,7 +1177,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
       exact: true,
     }),
   ).toBeVisible();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await page.getByLabel("Review actions", { exact: true }).click();
   await page
     .getByRole("button", { name: "Open a draft PR", exact: true })
     .click();

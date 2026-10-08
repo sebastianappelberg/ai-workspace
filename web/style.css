@@ -246,6 +246,9 @@ details[open] > summary {
   margin-bottom: 0;
   padding-left: 8px;
 }
+button.nav-toggle {
+  display: none;
+}
 .sidebar-toggle {
   background: transparent;
   border: 0;
@@ -485,6 +488,7 @@ details[open] > summary {
   grid-column: 1/-1;
 }
 .project-card {
+  min-width: 0;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -499,10 +503,14 @@ details[open] > summary {
   display: flex;
   align-items: center;
   gap: 11px;
+  min-width: 0;
 }
 .project-card h3 {
   margin: 0;
   font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .project-icon {
   width: 30px;
@@ -524,6 +532,7 @@ details[open] > summary {
   color: #98a092;
   font-size: 11px;
   margin: 13px 0 23px;
+  overflow-wrap: anywhere;
 }
 .project-sessions button {
   display: flex;
@@ -537,6 +546,7 @@ details[open] > summary {
   text-align: left;
 }
 .project-sessions button > span:nth-child(2) {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -598,6 +608,8 @@ details[open] > summary {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .attention small {
   color: var(--muted);
@@ -657,7 +669,7 @@ details[open] > summary {
   min-height: 0;
 }
 .session-header {
-  height: 80px;
+  height: 68px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--line);
   display: flex;
@@ -687,31 +699,86 @@ details[open] > summary {
 }
 .session-tools {
   display: flex;
-  gap: 11px;
+  gap: 6px;
   align-items: center;
   flex-shrink: 0;
   font-size: 11px;
 }
-.session-tools button {
-  border: 0;
-  background: none;
+/* Every header control shares one height, type size, and chip shape; only
+   Merge to main is filled, as the primary action. */
+.session-tools > button,
+.delivery-actions > button,
+.delivery-actions .menu > summary,
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
   font-size: 11px;
-  padding: 6px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+}
+.session-tools > button:hover:not(:disabled),
+.delivery-actions .menu > summary:hover {
+  background: #eef2ea;
+}
+.session-tools .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.session-tools > button.icon-only {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.session-tools > button.icon-only .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.delivery-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.delivery-actions .menu > summary {
+  cursor: pointer;
+  padding-right: 7px;
+}
+.delivery-actions .menu-popover {
+  width: 260px;
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+}
+.delivery-actions .menu-popover button {
+  font-size: 11px;
+  color: var(--ink);
+  padding: 7px 10px;
+}
+.delivery-actions > button.merge-main {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.delivery-actions > button.merge-main:hover:not(:disabled) {
+  background: #264a37;
 }
 .model-name {
   color: #99a18f;
-  font-size: 10px;
-  padding: 0 6px;
+  padding-left: 2px;
 }
 .status-pill {
-  display: flex;
-  align-items: center;
   gap: 6px;
-  font-size: 10px;
+  border-color: transparent;
+  border-radius: 14px;
   color: #78866d;
   background: #eff3e9;
-  padding: 5px 8px;
-  border-radius: 20px;
   text-transform: capitalize;
 }
 .session-model {
@@ -1030,12 +1097,14 @@ details[open] > summary {
   font-size: 10px;
   white-space: nowrap;
 }
-.preview-actions {
+.preview-actions,
+.menu {
   position: relative;
   border: 0;
   padding: 0;
 }
-.preview-actions > summary {
+.preview-actions > summary,
+.menu > summary {
   display: flex;
   align-items: center;
   padding: 5px 7px;
@@ -1045,13 +1114,20 @@ details[open] > summary {
   margin: 0;
   list-style: none;
 }
-.preview-actions > summary::-webkit-details-marker {
+.preview-actions > summary::-webkit-details-marker,
+.menu > summary::-webkit-details-marker {
   display: none;
 }
-.preview-actions > summary:hover {
+.preview-actions[open] > summary,
+.menu[open] > summary {
+  margin-bottom: 0;
+}
+.preview-actions > summary:hover,
+.menu > summary:hover {
   background: #eef2ea;
 }
-.preview-actions-popover {
+.preview-actions-popover,
+.menu-popover {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
@@ -1064,11 +1140,13 @@ details[open] > summary {
   border-radius: 9px;
   box-shadow: 0 8px 24px #0002;
 }
-.preview-actions-popover button {
+.preview-actions-popover button,
+.menu-popover button {
   width: 100%;
   text-align: left;
 }
-.preview-actions-popover p {
+.preview-actions-popover p,
+.menu-popover p {
   margin: 8px 0 0;
   line-height: 1.5;
 }
@@ -1185,21 +1263,6 @@ details[open] > summary {
   min-height: 150px;
   font-size: 11px;
   color: #638456;
-}
-.delivery-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 16px;
-  border-top: 1px solid var(--line);
-}
-.delivery-actions button {
-  font-size: 11px;
-}
-.review-cycle-hint {
-  margin: 0 16px 16px;
-  color: var(--muted);
-  font-size: 12px;
 }
 .checkpoints {
   margin: 0 16px;
@@ -1512,7 +1575,7 @@ dialog textarea {
     padding: 50px 35px;
   }
   .projects {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 850px) {
@@ -1567,70 +1630,101 @@ dialog textarea {
   .mode-toggle kbd {
     display: none;
   }
-  .sidebar.collapsed {
-    width: 54px;
-    padding: 20px 8px;
-  }
-  .sidebar-heading {
-    flex-direction: column;
-    gap: 10px;
-  }
-  .sidebar-heading .brand {
-    padding: 0;
-  }
+  /* The sidebar becomes a drawer that slides in from the header menu. */
   .sidebar {
-    width: 54px;
-    padding: 20px 8px;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    width: min(300px, 85vw);
+    padding: 20px 16px 16px;
+    overflow-y: auto;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform 0.2s ease,
+      visibility 0s linear 0.2s;
   }
-  .brand {
-    padding: 0;
-    margin-bottom: 23px;
-    font-size: 0;
-    gap: 0;
+  .sidebar.open {
+    transform: none;
+    visibility: visible;
+    box-shadow: 0 0 40px #0003;
+    transition: transform 0.2s ease;
   }
-  .brand-mark {
-    font-size: 24px;
+  .nav-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: #1d2b2433;
   }
-  .new-button {
-    font-size: 0;
-    padding: 5px 8px;
+  button.nav-toggle {
+    display: inline-flex;
+    flex-shrink: 0;
+    margin-left: -6px;
+    border: 0;
+    background: none;
   }
-  .new-button kbd,
-  .switcher,
-  .sidebar nav,
-  .sidebar footer .connection {
+  .sidebar kbd {
     display: none;
   }
-  .sidebar footer {
-    margin-top: auto;
-  }
-  .sidebar footer button {
-    font-size: 0;
-    padding: 5px;
-  }
-  .sidebar footer button:first-letter {
-    font-size: 17px;
-  }
   .overview {
-    padding: 42px 22px;
+    padding: 16px 16px 42px;
+  }
+  .overview .nav-toggle {
+    margin-bottom: 20px;
   }
   .overview-header h1 {
     font-size: 27px;
   }
+  /* Title row, then a full-width row of session controls. */
   .session-header {
-    padding: 0 14px;
-    height: 72px;
+    position: relative;
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px 14px 10px;
+    gap: 6px 8px;
+  }
+  .session-heading {
+    flex: 1;
+  }
+  .breadcrumb {
+    margin-bottom: 3px;
   }
   .session-heading h1 {
-    max-width: 43vw;
-    font-size: 12px;
+    max-width: none;
+    font-size: 13px;
   }
-  .session-tools button {
-    font-size: 9px;
+  .session-tools {
+    flex-basis: 100%;
+    flex-shrink: 1;
+    min-width: 0;
+    gap: 4px;
   }
+  .session-tools > button,
+  .delivery-actions > button,
+  .delivery-actions .menu > summary,
   .status-pill {
-    font-size: 9px;
-    padding: 4px 6px;
+    height: 26px;
+    padding: 0 7px;
+    font-size: 10px;
+  }
+  .session-tools > button.icon-only {
+    width: 26px;
+    padding: 0;
+  }
+  .merge-target {
+    display: none;
+  }
+  .session-tools > :last-child {
+    margin-left: auto;
+  }
+  /* Anchor the review menu to the header so it spans the screen width. */
+  .delivery-actions .menu {
+    position: static;
+  }
+  .delivery-actions .menu-popover {
+    left: 14px;
+    right: 14px;
+    width: auto;
   }
   .conversation-scroll {
     padding: 25px 20px;
@@ -1723,10 +1817,6 @@ dialog textarea {
   background: #b28c3c;
 }
 @media (max-width: 600px) {
-  .sidebar .quota-launch {
-    justify-content: center;
-    padding: 7px 5px;
-  }
   .quota-window-heading {
     flex-wrap: wrap;
   }
@@ -1737,11 +1827,6 @@ dialog textarea {
   line-height: 1.6;
   margin-top: 3px;
   color: #7b867f;
-}
-@media (max-width: 600px) {
-  .quota-launch .sidebar-text {
-    display: none;
-  }
 }
 .file-controls {
   display: flex;

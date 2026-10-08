@@ -31,6 +31,7 @@ import {
   MessageSquare,
   Hammer,
   Gauge,
+  Menu,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -260,6 +261,19 @@ function Modal({
     </dialog>
   );
 }
+const narrowScreen = window.matchMedia("(max-width: 600px)");
+function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
+  return (
+    <button
+      className="nav-toggle icon-button"
+      aria-label="Open menu"
+      aria-expanded={open}
+      onClick={onOpen}
+    >
+      <Icon icon={Menu} />
+    </button>
+  );
+}
 export default function App() {
   const [state, setState] = useState<State>(),
     [selected, setSelected] = useState<string | undefined>(
@@ -274,8 +288,11 @@ export default function App() {
     [connected, setConnected] = useState(false),
     [sidebarCollapsed, setSidebarCollapsed] = useState(
       () => localStorage.getItem("sidebar-collapsed") === "true",
-    );
-  const selectedRef = useRef(selected),
+    ),
+    [compact, setCompact] = useState(() => narrowScreen.matches),
+    [navOpen, setNavOpen] = useState(false);
+  const sidebar = useRef<HTMLElement>(null),
+    selectedRef = useRef(selected),
     refreshing = useRef(false),
     pending = useRef(false),
     cursor = useRef(0);
@@ -362,6 +379,23 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("sidebar-collapsed", String(sidebarCollapsed));
   }, [sidebarCollapsed]);
+  useEffect(() => {
+    const change = () => setCompact(narrowScreen.matches);
+    narrowScreen.addEventListener("change", change);
+    return () => narrowScreen.removeEventListener("change", change);
+  }, []);
+  // On narrow screens the sidebar is a drawer: it closes whenever the owner
+  // navigates, opens a dialog, presses Escape, or widens the window.
+  useEffect(() => setNavOpen(false), [compact, selected, dialog]);
+  useEffect(() => {
+    if (!navOpen) return;
+    sidebar.current?.querySelector<HTMLElement>(".sidebar-toggle")?.focus();
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNavOpen(false);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [navOpen]);
   async function action(fn: () => Promise<unknown>) {
     setError("");
     try {
@@ -374,6 +408,7 @@ export default function App() {
   function choose(id: string) {
     setSelected(id);
     setDialog(null);
+    setNavOpen(false);
   }
   const project = state?.projects.find((p) => p.id === view?.session.projectId);
   const notices =
@@ -402,7 +437,10 @@ export default function App() {
             .join(" · ");
   return (
     <div className="workspace">
-      <aside className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
+      <aside
+        ref={sidebar}
+        className={`sidebar ${sidebarCollapsed && !compact ? "collapsed" : ""} ${navOpen ? "open" : ""}`}
+      >
         <div className="sidebar-heading">
           <button
             className="brand"
@@ -412,16 +450,26 @@ export default function App() {
             <span className="brand-mark">w</span>
             <span className="sidebar-text">Workbench</span>
           </button>
-          <button
-            className="sidebar-toggle icon-button"
-            aria-label={
-              sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
-            }
-            aria-expanded={!sidebarCollapsed}
-            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-          >
-            <Icon icon={sidebarCollapsed ? PanelLeftOpen : PanelLeftClose} />
-          </button>
+          {compact ? (
+            <button
+              className="sidebar-toggle icon-button"
+              aria-label="Close menu"
+              onClick={() => setNavOpen(false)}
+            >
+              <Icon icon={X} />
+            </button>
+          ) : (
+            <button
+              className="sidebar-toggle icon-button"
+              aria-label={
+                sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
+              }
+              aria-expanded={!sidebarCollapsed}
+              onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+            >
+              <Icon icon={sidebarCollapsed ? PanelLeftOpen : PanelLeftClose} />
+            </button>
+          )}
         </div>
         <button
           className="new-button"
@@ -520,6 +568,9 @@ export default function App() {
           </div>
         </footer>
       </aside>
+      {navOpen && (
+        <div className="nav-backdrop" onClick={() => setNavOpen(false)} />
+      )}
       <main className="main">
         {error && (
           <div role="alert" className="error-banner">
@@ -532,6 +583,7 @@ export default function App() {
         )}
         {!selected ? (
           <div className="overview">
+            <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
             <header className="overview-header">
               <p className="eyebrow">YOUR WORKSPACE</p>
               <h1>A place to work things out.</h1>
@@ -673,6 +725,7 @@ export default function App() {
               setProjectId(project?.id);
               setDialog("project");
             }}
+            nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
           />
         ) : (
           <div className="loading">Opening session…</div>
@@ -1609,6 +1662,7 @@ function Workbench({
   action,
   refresh,
   setup,
+  nav,
 }: {
   view: SessionView;
   project: Project;
@@ -1616,6 +1670,7 @@ function Workbench({
   action: (fn: () => Promise<unknown>) => Promise<void>;
   refresh: () => Promise<void>;
   setup: () => void;
+  nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
   const [memory, setMemory] = useState(() => readMemory(s.id)),
@@ -1771,6 +1826,7 @@ function Workbench({
   return (
     <div className="workbench">
       <header className="session-header">
+        {nav}
         <div className="session-heading">
           <span className="breadcrumb">{project?.name}</span>
           <h1>{s.title}</h1>
@@ -1780,6 +1836,7 @@ function Workbench({
             <span className={`status-dot ${s.status}`} />
             {s.status === "working" ? "Working" : s.status}
           </span>
+          <DeliveryActions path={path} view={view} action={action} />
           <button
             onClick={() => setModelOpen(!modelOpen)}
             disabled={!!s.activeExecutionId}
@@ -1794,7 +1851,11 @@ function Workbench({
             </span>
             <Icon icon={ChevronDown} />
           </button>
-          <button aria-label="Project settings" onClick={setup}>
+          <button
+            className="icon-only"
+            aria-label="Project settings"
+            onClick={setup}
+          >
             <Icon icon={MoreHorizontal} />
           </button>
         </div>
@@ -2662,6 +2723,101 @@ function ChangeSummary({ view }: { view: SessionView }) {
     </section>
   );
 }
+function DeliveryActions({
+  path,
+  view,
+  action,
+}: {
+  path: string;
+  view: SessionView;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const s = view.session;
+  const busy =
+    !!s.writer ||
+    !!s.activeExecutionId ||
+    view.executions.some((e) => e.status === "queued");
+  const delivering =
+    !!view.delivery && !["merged", "closed"].includes(view.delivery.status);
+  const run = (
+    event: { currentTarget: HTMLElement },
+    fn: () => Promise<unknown>,
+  ) => {
+    event.currentTarget.closest("details")!.open = false;
+    void action(fn);
+  };
+  return (
+    <div className="delivery-actions">
+      <details
+        className="menu"
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget))
+            event.currentTarget.open = false;
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }
+        }}
+      >
+        <summary aria-label="Review actions" title="Review actions">
+          Review <Icon icon={ChevronDown} />
+        </summary>
+        <div className="menu-popover">
+          <button
+            onClick={(event) =>
+              run(event, () =>
+                api(path + "/messages", "POST", {
+                  content: "Review this change independently.",
+                  intent: "review",
+                  requestId: uuid(),
+                }),
+              )
+            }
+          >
+            Review this
+          </button>
+          <button
+            disabled={s.readOnly || busy}
+            onClick={(event) =>
+              run(event, () =>
+                api(path + "/review-fix", "POST", { requestId: uuid() }),
+              )
+            }
+          >
+            Review and fix
+          </button>
+          <button
+            disabled={delivering || s.readOnly}
+            onClick={(event) =>
+              run(event, () => api(path + "/delivery", "POST"))
+            }
+          >
+            Open a draft PR
+          </button>
+          <p>
+            Review and fix allows one repair and verifies the result. It does
+            not publish a PR. Merge to main integrates GitHub main, resolves
+            conflicts, reviews changed code, and pushes directly to main. A
+            passing review is reused for unchanged code.
+          </p>
+        </div>
+      </details>
+      <button
+        className="merge-main"
+        aria-label="Merge to main"
+        title="Integrate GitHub main, review changed code, and push to main"
+        disabled={s.readOnly || !s.repositoryId || busy || delivering}
+        onClick={() =>
+          void action(() => api(path + "/merge", "POST", { requestId: uuid() }))
+        }
+      >
+        Merge<span className="merge-target"> to main</span>
+      </button>
+    </div>
+  );
+}
 function Changes({
   path,
   view,
@@ -2695,70 +2851,6 @@ function Changes({
       </div>
       <ChangeSummary view={view} />
       <pre className="diff">{diff || "No changes captured yet."}</pre>
-      <div className="delivery-actions">
-        <button
-          onClick={() =>
-            void action(() =>
-              api(path + "/messages", "POST", {
-                content: "Review this change independently.",
-                intent: "review",
-                requestId: uuid(),
-              }),
-            )
-          }
-        >
-          Review this
-        </button>
-        <button
-          disabled={
-            view.session.readOnly ||
-            !!view.session.writer ||
-            !!view.session.activeExecutionId ||
-            view.executions.some((e) => e.status === "queued")
-          }
-          onClick={() =>
-            void action(() =>
-              api(path + "/review-fix", "POST", { requestId: uuid() }),
-            )
-          }
-        >
-          Review and fix
-        </button>
-        <button
-          disabled={
-            (!!view.delivery &&
-              !["merged", "closed"].includes(view.delivery.status)) ||
-            view.session.readOnly
-          }
-          onClick={() => void action(() => api(path + "/delivery", "POST"))}
-        >
-          Open a draft PR
-        </button>
-        <button
-          disabled={
-            view.session.readOnly ||
-            !view.session.repositoryId ||
-            !!view.session.writer ||
-            !!view.session.activeExecutionId ||
-            view.executions.some((e) => e.status === "queued") ||
-            (!!view.delivery &&
-              !["merged", "closed"].includes(view.delivery.status))
-          }
-          onClick={() =>
-            void action(() =>
-              api(path + "/merge", "POST", { requestId: uuid() }),
-            )
-          }
-        >
-          Merge to main
-        </button>
-      </div>
-      <p className="review-cycle-hint">
-        Review and fix allows one repair and verifies the result. It does not
-        publish a PR. Merge to main integrates GitHub main, resolves conflicts,
-        reviews changed code, and pushes directly to main. A passing review is
-        reused for unchanged code.
-      </p>
       <details className="checkpoints">
         <summary>Code checkpoints ({view.checkpoints.length})</summary>
         <button
