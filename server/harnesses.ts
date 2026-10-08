@@ -44,12 +44,13 @@ const harnesses = Object.keys(packages) as Harness[];
 
 async function checked(runner: Runner, args: string[], timeout?: number) {
   const result = await runner("docker", args, { timeout });
-  if (result.code)
+  // A stopped client usually has no output, so the timeout is the only cause to report.
+  const output = (result.stderr || result.stdout).slice(-2000);
+  if (result.timedOut)
     throw new Error(
-      (result.stderr || result.stdout || `docker ${args[0]} failed`).slice(
-        -2000,
-      ),
+      `docker ${args[0]} timed out${timeout ? ` after ${timeout / 1000}s` : ""}${output ? `: ${output}` : ""}`,
     );
+  if (result.code) throw new Error(output || `docker ${args[0]} failed`);
   return result.stdout;
 }
 
