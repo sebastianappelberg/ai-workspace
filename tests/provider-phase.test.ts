@@ -202,6 +202,8 @@ test("a resumed conversation that fails without a response is abandoned, so late
       undefined,
     );
     // A fresh conversation started afterwards is resumed normally.
+    // Age the broken run so both directories never share an mtime.
+    utimesSync(broken, new Date(1000), new Date(1000));
     const fresh = resolve(root, "fresh");
     mkdirSync(fresh);
     saveNativeContinuation(fresh, "claude", "turn", "fresh-native");
