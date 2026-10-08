@@ -141,6 +141,15 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
       (await (await request.get(`/api/sessions/${session.id}`)).json()).delivery
         .prNumber,
     ).toBeUndefined();
+    await expect(merge).toBeDisabled();
+    await expect(merge).toHaveAttribute("title", /Already on main/);
+    await page.getByLabel("Message", { exact: true }).fill("Keep going");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await step({ revision: "d".repeat(40) });
+    await expect(page.locator(".delivery-bar")).toContainText(
+      "New changes since this merge.",
+    );
+    await expect(merge).toBeEnabled();
   }
 });
 

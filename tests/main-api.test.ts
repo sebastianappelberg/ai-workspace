@@ -255,3 +255,50 @@ test("a merge that stops with unresolved conflicts continues from the next Build
     f.store.close();
   }
 });
+
+test("merging code already on main replies without queuing integration until it changes", () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+    });
+    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "merged",
+    });
+    assert.equal(
+      f.domain.requestMerge(f.session.id, "local-owner", "again").id,
+      d.id,
+    );
+    const m = f.domain.message(f.session.id, "local-owner", {
+      content: "Merge this into main",
+      attachments: [],
+      requestId: "chat",
+      mode: "build",
+    });
+    assert.equal(f.domain.claim(), null);
+    assert.equal(f.store.list("deliveries").length, 1);
+    assert.equal(f.store.require("messages", m.id).state, "complete");
+    assert.match(
+      f.store.list("messages", { sessionId: f.session.id }).at(-1)!.content,
+      /Already on main at `aaaaaaa`/,
+    );
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Keep going",
+      attachments: [],
+      requestId: "edit",
+      mode: "build",
+    });
+    f.finish(f.domain.claim()!, { revision: "e".repeat(40) });
+    assert.notEqual(
+      f.domain.requestMerge(f.session.id, "local-owner", "changed").id,
+      d.id,
+    );
+    assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});

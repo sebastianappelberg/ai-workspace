@@ -486,6 +486,36 @@ export class Domain {
         .list("deliveries", { sessionId: id, limit: 500 })
         .find((d) => !["merged", "closed"].includes(d.status));
       ensure(!existing, "A delivery already exists for this session", 409);
+      // Code already pushed to main has nothing to integrate; skip the agent turn.
+      const last = this.store
+        .list("deliveries", { sessionId: id, limit: 500 })
+        .at(-1);
+      if (
+        mode === "merge_main" &&
+        last?.mode === "merge_main" &&
+        last.status === "merged" &&
+        last.revision &&
+        last.revision === this.store.require("environments", id).revision
+      ) {
+        if (messageId) {
+          this.store.put("messages", {
+            ...this.store.require("messages", messageId),
+            state: "complete",
+          });
+          const reply = this.store.put("messages", {
+            ...entity(),
+            projectId: s.projectId,
+            sessionId: id,
+            role: "assistant",
+            content: `Already on main at \`${last.revision.slice(0, 7)}\`; there are no new changes to merge.`,
+            attachments: [],
+            state: "complete",
+            intent: "discuss",
+          });
+          this.store.event("message.created", reply, s.projectId, id);
+        }
+        return last;
+      }
       const m = messageId
         ? this.store.require("messages", messageId)
         : this.store.put("messages", {

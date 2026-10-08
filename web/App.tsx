@@ -2769,6 +2769,9 @@ function Workbench({
                   View merge <Icon icon={ArrowUpRight} />
                 </a>
               )}
+              {mergedToMain(view) === "changed" && (
+                <small>New changes since this merge.</small>
+              )}
               {view.delivery.reviewReused && (
                 <small>
                   Previous independent review reused; code is unchanged.
@@ -3043,6 +3046,12 @@ function ChangeSummary({ view }: { view: SessionView }) {
     </section>
   );
 }
+/** Whether the session's code still matches its last direct merge to main. */
+function mergedToMain(view: SessionView) {
+  const d = view.delivery;
+  if (d?.mode !== "merge_main" || d.status !== "merged" || !d.revision) return;
+  return view.environment.revision === d.revision ? "current" : "changed";
+}
 function DeliveryActions({
   path,
   view,
@@ -3059,6 +3068,7 @@ function DeliveryActions({
     view.executions.some((e) => e.status === "queued");
   const delivering =
     !!view.delivery && !["merged", "closed"].includes(view.delivery.status);
+  const onMain = mergedToMain(view) === "current";
   const run = (
     event: { currentTarget: HTMLElement },
     fn: () => Promise<unknown>,
@@ -3127,8 +3137,12 @@ function DeliveryActions({
       <button
         className="merge-main"
         aria-label="Merge to main"
-        title="Integrate GitHub main, review changed code, and push to main"
-        disabled={s.readOnly || !s.repositoryId || busy || delivering}
+        title={
+          onMain
+            ? "Already on main; make new changes to merge again"
+            : "Integrate GitHub main, review changed code, and push to main"
+        }
+        disabled={s.readOnly || !s.repositoryId || busy || delivering || onMain}
         onClick={() =>
           void action(() => api(path + "/merge", "POST", { requestId: uuid() }))
         }
