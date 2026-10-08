@@ -27,7 +27,7 @@ export function command(
     input?: string;
     timeout?: number;
   } = {},
-): Promise<{ code: number; stdout: string; stderr: string }> {
+): Promise<{ code: number; stdout: string; stderr: string; timedOut?: true }> {
   return new Promise((done, reject) => {
     const proc = spawn(command, args, {
       cwd: options.cwd,
@@ -42,13 +42,20 @@ export function command(
     proc.stderr.on("data", (data) => {
       stderr = (stderr + data).slice(-100_000);
     });
+    let timedOut = false;
     proc.on("error", reject);
     const timeout = setTimeout(() => {
+      timedOut = true;
       proc.kill("SIGTERM");
     }, options.timeout || 3600_000);
     proc.on("close", (code) => {
       clearTimeout(timeout);
-      done({ code: code ?? 1, stdout, stderr });
+      done({
+        code: code ?? 1,
+        stdout,
+        stderr,
+        ...(timedOut && { timedOut: true as const }),
+      });
     });
     proc.stdin.end(options.input);
   });
@@ -253,8 +260,6 @@ export function harnessArgs(
     run.model,
     "--effort",
     run.effort,
-    "--max-turns",
-    "40",
     "--dangerously-skip-permissions",
     "--strict-mcp-config",
     "--mcp-config",

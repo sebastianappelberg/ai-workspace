@@ -1,0 +1,639 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { Runtime } from "../server/runtime.ts";
+import { command } from "../server/execution.ts";
+import {
+  integrateMain,
+  publishMain,
+  reusableMainReview,
+} from "../server/main-delivery.ts";
+import { Domain, inferIntent } from "../server/domain.ts";
+import { Store, entity } from "../server/store.ts";
+import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
+import type { DeliveryTarget } from "../server/delivery.ts";
+
+async function fixture() {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
+  const source = resolve(root, "source"),
+    remote = resolve(root, "remote.git");
+  mkdirSync(source);
+  const git = async (args: string[], cwd = source) => {
+    const result = await command(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@localhost",
+        ...args,
+      ],
+      { cwd },
+    );
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  await git(["init", "-b", "main"]);
+  writeFileSync(resolve(source, "code.txt"), "base\n");
+  await git(["add", "."]);
+  await git(["commit", "-m", "Initial"]);
+  await git(["clone", "--bare", source, remote]);
+  const project = {
+    ...entity("project"),
+    ownerId: "owner",
+    name: "Test",
+    instructions: "",
+    documents: [],
+    repositories: [
+      { id: "repo", name: "owner/test", remote: pathToFileURL(remote).href },
+    ],
+    definition: { ...defaultDefinition(), ports: [] },
+    lastInteractionAt: new Date().toISOString(),
+  };
+  const runtime = new Runtime({ root, repositoryRoot: root, image: "unused" });
+  const base = await runtime.initialize("session", project, "repo");
+  runtime.save("session", {
+    definition: project.definition,
+    baseRevision: base,
+    revision: base,
+    branch: "workbench/session",
+    services: [],
+    generation: 0,
+    status: "ready",
+  });
+  const target: DeliveryTarget = {
+    project,
+    session: {
+      ...entity("session"),
+      ownerId: "owner",
+      projectId: project.id,
+      repositoryId: "repo",
+      title: "Feature",
+      status: "working",
+      model: { harness: "codex", model: "test", effort: "high" },
+      readOnly: false,
+      writer: "agent",
+      lastInteractionAt: new Date().toISOString(),
+      panelRevision: 0,
+      contextDocumentIds: [],
+    },
+    environment: {
+      ...entity("session"),
+      projectId: "project",
+      sessionId: "session",
+      ...runtime.state("session")!,
+      lastUsedAt: new Date().toISOString(),
+    },
+    delivery: {
+      ...entity("delivery"),
+      projectId: "project",
+      sessionId: "session",
+      requestedBy: "owner",
+      mode: "merge_main",
+      status: "integrating",
+      findings: [],
+      repairs: 0,
+      maxRepairs: 1,
+    },
+  };
+  const upstream = async (file: string, content: string) => {
+    writeFileSync(resolve(source, file), content);
+    await git(["add", "."]);
+    await git(["commit", "-m", "Upstream"]);
+    await git(["push", remote, "main"]);
+    return git(["rev-parse", "HEAD"]);
+  };
+  return { root, source, remote, runtime, target, git, upstream };
+}
+
+test("main integration preserves unresolved conflicts until an explicit scoped resolution and records both parents", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "code.txt"),
+      "session change\n",
+    );
+    const ours = await f.runtime.checkpoint("session", "Feature");
+    const theirs = await f.upstream("code.txt", "upstream change\n");
+    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    assert.deepEqual(integration.conflicts, ["code.txt"]);
+    assert.equal(integration.mainRevision, theirs);
+    assert.equal(await f.runtime.revision("session"), undefined);
+    const paused = await f.runtime.checkpoint(
+      "session",
+      "Agent needs a decision",
+    );
+    assert.equal(paused.revision, ours.revision);
+    assert.deepEqual(await f.runtime.mergeConflicts("session"), ["code.txt"]);
+    await assert.rejects(
+      f.runtime.resolveMergeConflicts("session", ["code.txt"]),
+      /markers remain/,
+    );
+    await assert.rejects(
+      f.runtime.resolveMergeConflicts("session", [".git/config"]),
+      /unresolved conflict paths/,
+    );
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "code.txt"),
+      "<".repeat(32) +
+        " HEAD\nours\n" +
+        "=".repeat(32) +
+        "\ntheirs\n" +
+        ">".repeat(32) +
+        " main\n",
+    );
+    await assert.rejects(
+      f.runtime.resolveMergeConflicts("session", ["code.txt"]),
+      /markers remain/,
+    );
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "code.txt"),
+      "both intended changes\n",
+    );
+    // Merely editing a file must not silently resolve/stage the merge.
+    assert.equal(
+      (await f.runtime.checkpoint("session", "Still pending")).revision,
+      ours.revision,
+    );
+    await f.runtime.resolveMergeConflicts("session", ["code.txt"]);
+    const merged = await f.runtime.checkpoint("session", "Resolve conflict");
+    assert.equal(await f.runtime.mergeHead("session"), undefined);
+    assert.deepEqual(
+      (
+        await f.runtime.git("session", [
+          "show",
+          "-s",
+          "--format=%P",
+          merged.revision,
+        ])
+      ).split(" "),
+      [ours.revision, theirs],
+    );
+    assert.equal(await f.runtime.revision("session"), merged.revision);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("main is fetched with credentials only through trusted config, never the session's Git config", async () => {
+  const f = await fixture();
+  try {
+    const decoy = resolve(f.root, "decoy.git");
+    await f.git(["clone", "--bare", f.remote, decoy]);
+    const theirs = await f.upstream("code.txt", "upstream\n");
+    const config = resolve(f.runtime.directory("session"), "git", "config");
+    // A rewritten remote here would otherwise receive the delivery token.
+    writeFileSync(
+      config,
+      readFileSync(config, "utf8") +
+        `[url "${pathToFileURL(decoy).href}"]\n insteadOf = ${f.target.project.repositories[0].remote}\n`,
+    );
+    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    assert.equal(integration.mainRevision, theirs);
+    assert.equal(
+      await f.runtime.git("session", [
+        "rev-parse",
+        "refs/remotes/workbench/main",
+      ]),
+      theirs,
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("review reuse follows code contents, rejects changed code and a newer failing verdict", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "reviewed feature\n",
+    );
+    const before = await f.runtime.checkpoint("session", "Feature");
+    const artifact = {
+      ...entity("review"),
+      projectId: "project",
+      sessionId: "session",
+      executionId: "review-execution",
+      kind: "review",
+      name: "Independent review",
+      content: JSON.stringify({ passed: true, findings: [] }),
+      mime: "application/json",
+      revision: before.revision,
+      version: 1,
+    } as Artifact;
+    assert.equal(
+      await reusableMainReview(
+        f.runtime,
+        "session",
+        [artifact],
+        before.revision,
+      ),
+      "review",
+    );
+    await f.git(["commit", "--allow-empty", "-m", "History only"]);
+    await f.git(["push", f.remote, "main"]);
+    await integrateMain(f.runtime, f.target, "fixture");
+    const after = await f.runtime.checkpoint("session", "Merge history");
+    assert.notEqual(after.revision, before.revision);
+    assert.equal(
+      await reusableMainReview(
+        f.runtime,
+        "session",
+        [artifact],
+        after.revision,
+      ),
+      "review",
+    );
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "unreviewed change\n",
+    );
+    const changed = await f.runtime.checkpoint("session", "Change");
+    assert.equal(
+      await reusableMainReview(
+        f.runtime,
+        "session",
+        [artifact],
+        changed.revision,
+      ),
+      undefined,
+    );
+    assert.equal(
+      await reusableMainReview(
+        f.runtime,
+        "session",
+        [
+          artifact,
+          {
+            ...artifact,
+            content: JSON.stringify({ passed: false, findings: ["Defect"] }),
+          },
+        ],
+        after.revision,
+      ),
+      undefined,
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("review reuse recognizes equivalent main code but rechecks resolutions that discard new upstream changes", async () => {
+  for (const discard of [false, true]) {
+    const f = await fixture();
+    try {
+      writeFileSync(
+        resolve(f.runtime.repo("session"), "feature.txt"),
+        "reviewed feature\n",
+      );
+      const reviewed = await f.runtime.checkpoint("session", "Feature");
+      const artifact = {
+        ...entity("review"),
+        projectId: "project",
+        sessionId: "session",
+        executionId: "review-execution",
+        kind: "review",
+        name: "Independent review",
+        content: JSON.stringify({ passed: true, findings: [] }),
+        mime: "application/json",
+        revision: reviewed.revision,
+        version: 1,
+      } as Artifact;
+      await f.upstream(
+        discard ? "code.txt" : "feature.txt",
+        discard ? "new upstream behavior\n" : "reviewed feature\n",
+      );
+      const integration = await integrateMain(f.runtime, f.target, "fixture");
+      await f.runtime.checkpoint("session", "Integration");
+      if (discard)
+        writeFileSync(resolve(f.runtime.repo("session"), "code.txt"), "base\n");
+      const candidate = await f.runtime.checkpoint("session", "Candidate");
+      assert.equal(
+        await f.runtime.git("session", [
+          "rev-parse",
+          `${candidate.revision}^{tree}`,
+        ]),
+        await f.runtime.git("session", [
+          "rev-parse",
+          `${reviewed.revision}^{tree}`,
+        ]),
+      );
+      assert.equal(
+        await reusableMainReview(
+          f.runtime,
+          "session",
+          [artifact],
+          candidate.revision,
+          integration.mainRevision,
+        ),
+        discard ? undefined : "review",
+      );
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("trusted direct publication pushes only the reviewed commit and reconciles lost responses without another push", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "feature\n",
+    );
+    await f.runtime.checkpoint("session", "Feature");
+    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const candidate = await f.runtime.checkpoint("session", "Integration");
+    const ready = {
+      ...f.target,
+      session: { ...f.target.session, writer: "delivery" as const },
+      delivery: {
+        ...f.target.delivery,
+        status: "ready" as const,
+        mainRevision: integration.mainRevision,
+        reviewedRevision: candidate.revision,
+      },
+    };
+    let pushes = 0;
+    const runner = f.runtime.run;
+    f.runtime.run = async (executable, args, options) => {
+      if (args.includes("push")) {
+        pushes++;
+        assert.ok(!args.some((a) => a.startsWith("--force")));
+        assert.ok(args.includes(`${candidate.revision}:refs/heads/main`));
+        assert.equal(options?.env?.DELIVERY_TOKEN, "fixture");
+      }
+      return runner(executable, args, options);
+    };
+    await assert.rejects(
+      publishMain(f.runtime, f.target, "fixture"),
+      /reviewed/,
+    );
+    const result = await publishMain(f.runtime, ready, "fixture");
+    assert.equal(result.status, "merged");
+    assert.equal(
+      await f.git(["--git-dir", f.remote, "rev-parse", "main"]),
+      candidate.revision,
+    );
+    assert.equal(
+      (await publishMain(f.runtime, ready, "fixture")).status,
+      "merged",
+    );
+    assert.equal(pushes, 1);
+    assert.ok(
+      !readFileSync(
+        resolve(f.runtime.directory("session"), "git", "config"),
+        "utf8",
+      ).includes("fixture"),
+    );
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "late edit\n",
+    );
+    await assert.rejects(
+      publishMain(f.runtime, ready, "fixture"),
+      /changed after independent review/,
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("main advancing before or during a push returns to integration and never overwrites upstream", async () => {
+  for (const race of [false, true]) {
+    const f = await fixture();
+    try {
+      writeFileSync(
+        resolve(f.runtime.repo("session"), "feature.txt"),
+        "feature\n",
+      );
+      await f.runtime.checkpoint("session", "Feature");
+      const integration = await integrateMain(f.runtime, f.target, "fixture");
+      const candidate = await f.runtime.checkpoint("session", "Integration");
+      const ready = {
+        ...f.target,
+        session: { ...f.target.session, writer: "delivery" as const },
+        delivery: {
+          ...f.target.delivery,
+          status: "ready" as const,
+          mainRevision: integration.mainRevision,
+          reviewedRevision: candidate.revision,
+        },
+      };
+      let latest: string;
+      const runner = f.runtime.run;
+      if (race)
+        f.runtime.run = async (exe, args, opts) => {
+          if (args.includes("push"))
+            latest = await f.upstream("upstream.txt", "concurrent change\n");
+          return runner(exe, args, opts);
+        };
+      else latest = await f.upstream("upstream.txt", "concurrent change\n");
+      const result = await publishMain(f.runtime, ready, "fixture");
+      assert.equal(result.status, "integrating");
+      assert.equal(
+        await f.git(["--git-dir", f.remote, "rev-parse", "main"]),
+        latest!,
+      );
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+function domainFixture() {
+  const store = new Store(),
+    domain = new Domain(store);
+  const model = {
+    harness: "codex" as const,
+    model: "fixture",
+    effort: "high" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model, claude: { ...model, harness: "claude" } },
+    review: model,
+  });
+  const project = domain.createProject("owner", "Project");
+  store.put("projects", {
+    ...project,
+    repositories: [
+      {
+        id: "repo",
+        name: "owner/test",
+        remote: "https://github.com/owner/test",
+      },
+    ],
+  });
+  const session = domain.createSession("owner", {
+    projectId: project.id,
+    prompt: "Discuss",
+    requestId: "initial",
+    model,
+  });
+  const finish = (job: Job, result: object = {}) =>
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "a".repeat(40),
+      ...result,
+    });
+  finish(domain.claim()!);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  return { store, domain, project, session, finish };
+}
+
+test("merge requests are explicit, scoped, idempotent and respect writer and read-only boundaries", () => {
+  const f = domainFixture();
+  try {
+    assert.equal(
+      inferIntent("Merge these changes into main and push to GitHub"),
+      "merge",
+    );
+    assert.equal(inferIntent("How should we merge into main?"), "discuss");
+    assert.throws(
+      () => f.domain.requestMerge(f.session.id, "other-owner", "merge"),
+      /not found/i,
+    );
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      readOnly: true,
+    });
+    assert.throws(
+      () => f.domain.requestMerge(f.session.id, "owner", "merge"),
+      /read-only/,
+    );
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      readOnly: false,
+      writer: "owner",
+    });
+    assert.throws(
+      () => f.domain.requestMerge(f.session.id, "owner", "merge"),
+      /Release control/,
+    );
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      writer: null,
+    });
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    assert.equal(
+      f.domain.requestMerge(f.session.id, "owner", "merge").id,
+      d.id,
+    );
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    assert.equal(integration.execution.editable, true);
+    assert.equal(integration.delivery?.mode, "merge_main");
+    f.finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
+    const review = f.domain.claim()!;
+    assert.equal(review.execution.kind, "review");
+    assert.equal(review.execution.editable, false);
+    f.finish(review, {
+      review: { passed: false, findings: ["Fix a regression"] },
+    });
+    const repair = f.domain.claim()!;
+    assert.equal(repair.execution.kind, "repair");
+    f.finish(repair, { revision: "b".repeat(40) });
+    const verify = f.domain.claim()!;
+    f.finish(verify, {
+      revision: "b".repeat(40),
+      review: { passed: true, findings: [] },
+    });
+    assert.equal(f.store.require("deliveries", d.id).status, "ready");
+    assert.equal(
+      f.store.require("deliveries", d.id).reviewedRevision,
+      "b".repeat(40),
+    );
+    assert.equal(f.store.require("deliveries", d.id).prNumber, undefined);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("owner questions suspend publication and a Build reply resumes the same requested merge", () => {
+  const f = domainFixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    const integration = f.domain.claim()!;
+    f.finish(integration, {
+      question: true,
+      output: "Which behavior should the conflict preserve?",
+      mainRevision: "c".repeat(40),
+      conflictPaths: ["code.ts"],
+    });
+    assert.equal(f.domain.claim(), null);
+    assert.equal(f.store.require("deliveries", d.id).status, "awaiting_input");
+    assert.equal(f.store.require("sessions", f.session.id).status, "question");
+    f.domain.message(f.session.id, "owner", {
+      content: "Explain the options",
+      mode: "plan",
+      requestId: "plan",
+      attachments: [],
+    });
+    const explain = f.domain.claim()!;
+    assert.equal(explain.execution.editable, false);
+    assert.equal(explain.execution.deliveryId, undefined);
+    f.finish(explain);
+    assert.equal(f.store.require("deliveries", d.id).status, "awaiting_input");
+    f.domain.message(f.session.id, "owner", {
+      content: "Keep both behaviors",
+      mode: "build",
+      requestId: "answer",
+      attachments: [],
+    });
+    const answer = f.domain.claim()!;
+    assert.equal(answer.execution.deliveryId, d.id);
+    assert.equal(answer.execution.kind, "integration");
+    assert.equal(answer.execution.integrationReply, true);
+    f.finish(answer, { mainRevision: "c".repeat(40), conflictPaths: [] });
+    assert.equal(f.domain.claim()!.execution.kind, "review");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a reusable independent review completes integration without another model review and stale main reintegrates", () => {
+  const f = domainFixture();
+  try {
+    f.domain.requestReviewFix(f.session.id, "owner", "review");
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], validation: ["Tests passed"] },
+    });
+    const artifact = f.store
+      .recent("artifacts", f.session.id, 100)
+      .find((a) => a.kind === "review")!;
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+      reusedReviewId: artifact.id,
+    });
+    assert.equal(f.domain.claim(), null);
+    assert.equal(f.store.require("deliveries", d.id).reviewReused, true);
+    assert.equal(f.store.require("deliveries", d.id).status, "ready");
+    f.domain.reintegrateMain(d.id, "d".repeat(40));
+    assert.equal(
+      f.store.require("deliveries", d.id).reviewedRevision,
+      undefined,
+    );
+    assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});

@@ -124,3 +124,43 @@ test("commit subjects describe the request and PR reviews produce reusable summa
   assert.match(promptFor(j), /self-contained/);
   assert.match(promptFor(j), /"validation"/);
 });
+test("the running change summary is always in context and only writable turns are asked to update it", () => {
+  const j = job();
+  j.artifacts.push({
+    id: "summary-2",
+    kind: "summary",
+    name: "Session summary",
+    content: "Added an online filter",
+  } as Job["artifacts"][number]);
+  j.summary = {
+    id: "summary-2",
+    kind: "summary",
+    name: "Session summary",
+    content: "Added an online filter",
+    revision: "abc",
+    version: 2,
+    createdAt: "2026-10-08T00:00:00.000Z",
+  } as Job["summary"];
+  const diagnostics = { executions: [], environments: [] };
+  for (const previous of [
+    undefined,
+    { messageIds: ["old"], artifactIds: ["summary-2"] },
+  ]) {
+    const context = contextFor(j, diagnostics, {}, previous);
+    assert.deepEqual(context.summary, {
+      content: "Added an online filter",
+      revision: "abc",
+      version: 2,
+      updatedAt: "2026-10-08T00:00:00.000Z",
+    });
+    assert.equal(
+      context.artifacts.some((a) => a.kind === "summary"),
+      false,
+    );
+  }
+  assert.match(promptFor(j), /operation summary/);
+  j.execution.editable = false;
+  assert.doesNotMatch(promptFor(j), /operation summary/);
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), /operation summary/);
+});

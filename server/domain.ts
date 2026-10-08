@@ -16,6 +16,7 @@ import type {
   ActivityKind,
 } from "../shared/types.ts";
 import { defaultDefinition } from "../shared/types.ts";
+import { reviewVerdict } from "./providers.ts";
 export class DomainError extends Error {
   constructor(
     message: string,
@@ -45,6 +46,12 @@ export function redact(value: string) {
     .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
 }
 export function inferIntent(text: string): Message["intent"] {
+  if (
+    /^(?:(?:please|can you|could you)\s+)?merge\b[\s\S]*\b(?:into|to)\s+(?:the\s+)?main\b/i.test(
+      text.trim(),
+    )
+  )
+    return "merge";
   if (
     /^(?:(?:please|can you|could you)\s+)?review\b[\s\S]*\band\s+(?:fix|repair)\b/i.test(
       text.trim(),
@@ -326,6 +333,7 @@ export class Domain {
           : "discuss"
         : input.mode === "build"
           ? inferred === "deliver" ||
+            inferred === "merge" ||
             inferred === "review" ||
             inferred === "review_fix"
             ? inferred
@@ -334,13 +342,16 @@ export class Domain {
     ensure(
       !(
         input.mode === "plan" &&
-        ["edit", "deliver", "review_fix"].includes(intent)
+        ["edit", "deliver", "merge", "review_fix"].includes(intent)
       ),
       "Switch to Build mode to edit or deliver",
       409,
     );
     ensure(
-      !(s.readOnly && ["edit", "deliver", "review_fix"].includes(intent)),
+      !(
+        s.readOnly &&
+        ["edit", "deliver", "merge", "review_fix"].includes(intent)
+      ),
       "Disable the read-only lock to edit or deliver",
       409,
     );
@@ -359,8 +370,38 @@ export class Domain {
       });
       this.touch(s);
       this.store.event("message.created", m, s.projectId, id);
-      if (intent === "deliver") this.requestDelivery(id, owner, m.id);
-      else
+      // A merge stopped mid-resolution owns the checkout until it completes, so a
+      // Build reply continues it instead of starting a turn that cannot checkpoint.
+      const pending = this.store
+        .list("deliveries", { sessionId: id, limit: 500 })
+        .find(
+          (d) =>
+            d.mode === "merge_main" &&
+            (d.status === "awaiting_input" ||
+              (d.status === "blocked" && !!d.conflictPaths?.length)),
+        );
+      if (intent === "deliver" || intent === "merge")
+        this.requestDelivery(
+          id,
+          owner,
+          m.id,
+          intent === "merge" ? "merge_main" : "draft_pr",
+        );
+      else if (pending && intent === "edit") {
+        const kind = pending.awaitingStep || "integration";
+        const delivery = this.store.put("deliveries", {
+          ...pending,
+          status: kind === "integration" ? "integrating" : "repairing",
+          error: undefined,
+        });
+        const execution = this.enqueue(s, m, kind, delivery);
+        if (kind === "integration")
+          this.store.put("executions", {
+            ...execution,
+            integrationReply: true,
+          });
+        this.store.event("delivery.updated", delivery, s.projectId, s.id);
+      } else
         this.enqueue(
           s,
           m,
@@ -393,7 +434,9 @@ export class Domain {
       ...model,
       status: "queued",
       kind,
-      editable: !s.readOnly && (kind === "repair" || m.intent === "edit"),
+      editable:
+        !s.readOnly &&
+        (kind === "repair" || kind === "integration" || m.intent === "edit"),
       deliveryId: delivery?.id,
       parentExecutionId: parent?.id,
       reviewAndFix,
@@ -420,10 +463,24 @@ export class Domain {
     const { leaseToken, ...publicValue } = e;
     return publicValue;
   }
-  requestDelivery(id: string, owner: string, messageId?: string) {
+  requestDelivery(
+    id: string,
+    owner: string,
+    messageId?: string,
+    mode: "draft_pr" | "merge_main" = "draft_pr",
+  ) {
     const s = this.session(id, owner);
     this.ensureContinuable(s);
     ensure(!s.readOnly, "Disable the read-only lock to deliver", 409);
+    if (mode === "merge_main") {
+      this.ensureReviewAvailable(s);
+      ensure(
+        this.project(s.projectId, owner).repositories.some(
+          (r) => r.id === s.repositoryId,
+        ),
+        "Select a repository before merging into main",
+      );
+    }
     return this.store.transaction(() => {
       const existing = this.store
         .list("deliveries", { sessionId: id, limit: 500 })
@@ -436,26 +493,69 @@ export class Domain {
             projectId: s.projectId,
             sessionId: id,
             role: "user",
-            content: "Open a draft PR for the current session changes.",
+            content:
+              mode === "merge_main"
+                ? "Integrate the latest GitHub main, resolve conflicts, reuse a passing review for unchanged code or independently review and fix changes, then merge and push directly to main. Ask me if a decision is necessary."
+                : "Open a draft PR for the current session changes.",
             attachments: [],
             state: "queued",
-            intent: "deliver",
+            intent: mode === "merge_main" ? "merge" : "deliver",
           });
       const d = this.store.put("deliveries", {
         ...entity(),
         projectId: s.projectId,
         sessionId: id,
         requestedBy: owner,
-        status: "reviewing",
+        mode,
+        status: mode === "merge_main" ? "integrating" : "reviewing",
         findings: [],
         repairs: 0,
         maxRepairs: 1,
       });
-      this.enqueue(s, m, "review", d);
+      this.enqueue(s, m, mode === "merge_main" ? "integration" : "review", d);
       this.touch(s);
       this.store.event("delivery.requested", d, s.projectId, id);
       return d;
     });
+  }
+  requestMerge(id: string, owner: string, requestId: string) {
+    return this.store.dedupe(`merge:${id}`, requestId, () =>
+      this.requestDelivery(id, owner, undefined, "merge_main"),
+    );
+  }
+  reintegrateMain(id: string, mainRevision?: string) {
+    const d = this.store.require("deliveries", id),
+      s = this.store.require("sessions", d.sessionId);
+    ensure(
+      d.mode === "merge_main" &&
+        d.requestedBy === s.ownerId &&
+        !s.readOnly &&
+        !s.activeExecutionId,
+      "No authorized main integration",
+      409,
+    );
+    const value = this.store.put("deliveries", {
+      ...d,
+      status: "integrating",
+      mainRevision,
+      repairs: 0,
+      reviewedRevision: undefined,
+      reviewReused: false,
+      error: undefined,
+    });
+    this.store.put("sessions", { ...s, writer: null, status: "idle" });
+    this.enqueue(
+      { ...s, writer: null, status: "idle" },
+      this.systemMessage(
+        s,
+        "Main advanced. Integrate its latest changes, resolve conflicts, reuse the review only if code is unchanged, and continue the authorized main push.",
+        "merge",
+      ),
+      "integration",
+      value,
+    );
+    this.store.event("delivery.updated", value, s.projectId, s.id);
+    return value;
   }
   ensureReviewAvailable(s: Session) {
     ensure(!s.readOnly, "Disable the read-only lock to review and fix", 409);
@@ -502,7 +602,7 @@ export class Domain {
       );
       const value = this.store.put("deliveries", {
         ...d,
-        status: "reviewing",
+        status: d.mode === "merge_main" ? "integrating" : "reviewing",
         reviewedRevision: undefined,
         error: undefined,
         findings: [],
@@ -516,13 +616,20 @@ export class Domain {
         sessionId: id,
         role: "user",
         content:
-          "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
+          d.mode === "merge_main"
+            ? "Retry the requested main merge. Integrate current main, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result."
+            : "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
         attachments: [],
         state: "queued",
         intent: "deliver",
         requestId,
       });
-      this.enqueue(s, m, "review", value);
+      this.enqueue(
+        s,
+        m,
+        d.mode === "merge_main" ? "integration" : "review",
+        value,
+      );
       this.touch(s);
       this.store.event("message.created", m, s.projectId, id);
       this.store.event("delivery.updated", value, s.projectId, id);
@@ -609,6 +716,7 @@ export class Domain {
           environment: this.store.require("environments", s.id),
           messages: this.store.transcript(s.id, e.messageId),
           artifacts: this.store.recent("artifacts", s.id, 100),
+          summary: this.store.latestArtifact(s.id, "summary"),
           delivery: e.deliveryId
             ? this.store.require("deliveries", e.deliveryId)
             : undefined,
@@ -751,6 +859,9 @@ export class Domain {
       revision?: string;
       review?: ReviewVerdict;
       question?: boolean;
+      mainRevision?: string;
+      conflictPaths?: string[];
+      reusedReviewId?: string;
     },
   ) {
     return this.store.transaction(() => {
@@ -780,7 +891,15 @@ export class Domain {
         projectId: s.projectId,
         sessionId: s.id,
         role: "assistant",
-        content: redact(result.output).slice(-200_000),
+        content: redact(
+          result.status !== "succeeded" &&
+            (!result.output.trim() || result.output === result.error)
+            ? prior?.content ||
+                result.output ||
+                result.error ||
+                "Agent stopped before completing its response"
+            : result.output,
+        ).slice(-200_000),
         attachments: [],
         state: "complete",
         executionId: id,
@@ -828,11 +947,96 @@ export class Domain {
       if (e.deliveryId) {
         let d = this.store.require("deliveries", e.deliveryId);
         if (result.status !== "succeeded") {
+          const conflicts =
+            e.kind === "integration" && d.mode === "merge_main"
+              ? result.conflictPaths || []
+              : d.conflictPaths;
           d = {
             ...d,
             status: "blocked",
-            error: result.error || "Delivery execution did not finish",
+            conflictPaths: conflicts,
+            awaitingStep: conflicts?.length ? "integration" : d.awaitingStep,
+            error: `${result.error || "Delivery execution did not finish"}${
+              conflicts?.length
+                ? ". Merge conflicts remain; reply in Build mode to continue resolving them, or retry the merge."
+                : ""
+            }`,
           };
+        } else if (e.kind === "integration" && d.mode === "merge_main") {
+          d = {
+            ...d,
+            mainRevision: result.mainRevision,
+            conflictPaths: result.conflictPaths || [],
+            awaitingStep: undefined,
+            reviewedRevision: undefined,
+            reviewReused: false,
+          };
+          if (result.question || result.conflictPaths?.length) {
+            d = {
+              ...d,
+              status: "awaiting_input",
+              awaitingStep: "integration",
+              error:
+                "Conflict resolution needs your input. Reply in Build mode to continue the merge.",
+            };
+            this.store.put("sessions", { ...s, status: "question" });
+          } else if (result.mainRevision && result.revision) {
+            const artifact =
+              result.reusedReviewId &&
+              this.store.get("artifacts", result.reusedReviewId);
+            const source =
+              artifact &&
+              artifact.executionId &&
+              this.store.get("executions", artifact.executionId);
+            const review = artifact
+              ? reviewVerdict(artifact.content)
+              : undefined;
+            // An unusable claim falls back to a fresh review instead of blocking delivery.
+            const reusable =
+              artifact &&
+              artifact.sessionId === s.id &&
+              artifact.kind === "review" &&
+              artifact.revision &&
+              source &&
+              source.sessionId === s.id &&
+              source.kind === "review" &&
+              source.status === "succeeded" &&
+              review?.passed;
+            if (reusable) {
+              d = {
+                ...d,
+                status: "ready",
+                reviewedRevision: result.revision,
+                revision: result.revision,
+                reviewExecutionId: source.id,
+                reviewReused: true,
+                findings: [],
+                notes: review.notes,
+                summary: review.summary,
+                validation: review.validation,
+                error: undefined,
+              };
+            } else {
+              d = { ...d, status: "reviewing", error: undefined };
+              this.enqueue(
+                s,
+                this.systemMessage(
+                  s,
+                  "Independently review the integrated changes against the current GitHub main revision before the authorized direct main push.",
+                  "review",
+                ),
+                "review",
+                d,
+                e,
+              );
+            }
+          } else
+            d = {
+              ...d,
+              status: "blocked",
+              error:
+                "Integration did not return a main revision and a completed checkpoint",
+            };
         } else if (e.kind === "review") {
           if (
             result.review?.passed &&
@@ -845,6 +1049,7 @@ export class Domain {
               reviewedRevision: result.revision,
               revision: result.revision,
               reviewExecutionId: e.id,
+              reviewReused: false,
               findings: [],
               notes: result.review.notes,
               summary:
@@ -899,6 +1104,19 @@ export class Domain {
               error:
                 "Blocking findings remain after one repair. Review and retry when ready.",
             };
+        } else if (
+          e.kind === "repair" &&
+          d.mode === "merge_main" &&
+          result.question
+        ) {
+          d = {
+            ...d,
+            status: "awaiting_input",
+            awaitingStep: "repair",
+            error:
+              "The repair needs your decision. Reply in Build mode to continue the merge.",
+          };
+          this.store.put("sessions", { ...s, status: "question" });
         } else if (e.kind === "repair") {
           d = { ...d, status: "reviewing", reviewedRevision: undefined };
           this.enqueue(
@@ -1006,10 +1224,8 @@ export class Domain {
         projectId: s.projectId,
         sessionId: s.id,
         version:
-          (this.store
-            .recent("artifacts", s.id, 100)
-            .filter((a) => a.name === input.name && a.kind === input.kind)
-            .at(-1)?.version ?? 0) + 1,
+          (this.store.latestArtifact(s.id, input.kind, input.name)?.version ??
+            0) + 1,
       });
       this.store.put("sessions", {
         ...this.store.require("sessions", s.id),
@@ -1141,7 +1357,12 @@ export class Domain {
     if (d)
       this.store.put("deliveries", {
         ...d,
-        status: e.kind === "review" ? "reviewing" : "repairing",
+        status:
+          e.kind === "integration"
+            ? "integrating"
+            : e.kind === "review"
+              ? "reviewing"
+              : "repairing",
         error: undefined,
       });
     return true;
@@ -1183,6 +1404,7 @@ export class Domain {
       delivery: this.store
         .list("deliveries", { sessionId: id, limit: 500 })
         .at(-1),
+      summary: this.store.latestArtifact(id, "summary"),
       cursor: this.store.cursor(),
     };
   }

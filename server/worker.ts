@@ -3,14 +3,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { spawn } from "node:child_process";
-import {
-  mkdirSync,
-  writeFileSync,
-  readFileSync,
-  existsSync,
-  readdirSync,
-  lstatSync,
-} from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -35,7 +28,12 @@ import {
   reviewVerdict,
   type ActivityEntry,
 } from "./providers.ts";
-import { loadProviderPhase, saveProviderPhase } from "./provider-phase.ts";
+import {
+  loadProviderPhase,
+  saveProviderPhase,
+  loadNativeContinuation,
+  saveNativeContinuation,
+} from "./provider-phase.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { definitionSchema } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
@@ -48,6 +46,11 @@ import {
 } from "./delivery.ts";
 import { harnessCatalogs } from "./harnesses.ts";
 import { readClaudeQuota, readCodexQuota } from "./quotas.ts";
+import {
+  integrateMain,
+  publishMain,
+  reusableMainReview,
+} from "./main-delivery.ts";
 import type { Job, Session, Environment, Project } from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -105,6 +108,8 @@ const active = new Map<
 const capabilities = new Map<string, { job: Job; expires: number }>();
 // Commit subjects agents give for their own changes, by execution.
 const commitMessages = new Map<string, string>();
+// Running summaries of the session's changes, recorded once per turn after its checkpoint.
+const summaries = new Map<string, string>();
 async function current(
   id: string,
 ): Promise<{ session: Session; environment: Environment; project: Project }> {
@@ -242,9 +247,13 @@ app.post("/tools", async (c) => {
         "environment",
         "command",
         "commit_message",
+        "summary",
+        "resolve_conflicts",
       ]),
       command: z.string().max(20_000).optional(),
       message: z.string().trim().min(1).max(120).optional(),
+      content: z.string().trim().min(1).max(20_000).optional(),
+      paths: z.array(z.string().min(1).max(1000)).max(1000).optional(),
       definition: definitionSchema.optional(),
       artifact: z
         .object({
@@ -256,10 +265,31 @@ app.post("/tools", async (c) => {
         .optional(),
     })
     .parse(await c.req.json());
+  if (b.operation === "resolve_conflicts") {
+    const state = await current(s.id);
+    ensure(
+      e.kind === "integration" &&
+        cap.job.delivery?.mode === "merge_main" &&
+        e.editable &&
+        !state.session.readOnly &&
+        state.session.writer === "agent" &&
+        state.session.activeExecutionId === e.id,
+      "Only the active main integration can resolve conflicts",
+      409,
+    );
+    ensure(b.paths, "Conflict paths are required");
+    return c.json(await runtime.resolveMergeConflicts(s.id, b.paths));
+  }
   if (b.operation === "commit_message") {
     ensure(e.editable, "Only a writable turn changes code", 409);
     ensure(b.message, "Message is required");
     commitMessages.set(e.id, b.message.replace(/\s+/g, " "));
+    return c.json({ ok: true });
+  }
+  if (b.operation === "summary") {
+    ensure(e.editable, "Only a writable turn changes code", 409);
+    ensure(b.content, "Content is required");
+    summaries.set(e.id, b.content);
     return c.json({ ok: true });
   }
   if (b.operation === "environment" || b.operation === "command") {
@@ -385,9 +415,11 @@ async function execute(job: Job) {
   const activeEntry = active.get(e.id);
   if (activeEntry) activeEntry.interrupt = interrupt;
   let latestReply = "",
+    nativeId: string | undefined,
     latestProgress = "Preparing environment",
     dirty = false,
     reporting: Promise<void> | undefined;
+  let parsed: ReturnType<typeof parseProvider> | undefined;
   const activity: ActivityEntry[] = [];
   const record = (entry: ActivityEntry) =>
     activity.push({
@@ -438,7 +470,7 @@ async function execute(job: Job) {
     if (existsSync(saved)) {
       const result = JSON.parse(readFileSync(saved, "utf8"));
       if (
-        e.kind !== "review" ||
+        (e.kind !== "review" && e.kind !== "integration") ||
         result.revision === (await runtime.revision(id))
       ) {
         await api(`/executions/${e.id}/complete`, {
@@ -468,6 +500,74 @@ async function execute(job: Job) {
       environment: { ...pickEnvironment(state), error: environmentError },
     });
     ensure(!stopped, "Agent was interrupted during environment preparation");
+    if (e.kind === "integration") {
+      ensure(job.delivery?.mode === "merge_main", "No requested main delivery");
+      await evidence({
+        checkpoint: await runtime.checkpoint(id, "Before main integration"),
+      });
+      const integration = await integrateMain(
+        runtime,
+        {
+          delivery: job.delivery,
+          session: job.session,
+          project: job.project,
+          environment: job.environment,
+        },
+        config.deliveryToken || (await api("/github/token")).token,
+      );
+      job.delivery = {
+        ...job.delivery,
+        mainRevision: integration.mainRevision,
+        conflictPaths: integration.conflicts,
+      };
+      await evidence({
+        integration: {
+          mainRevision: integration.mainRevision,
+          conflictPaths: integration.conflicts,
+        },
+      });
+      ensure(!stopped, "Main integration was interrupted");
+      if (!integration.conflicts.length && !e.integrationReply) {
+        const checkpoint = await runtime.checkpoint(
+          id,
+          "Integrate main",
+          "Integrate main before delivery",
+        );
+        await evidence({
+          checkpoint,
+          environment: pickEnvironment(runtime.state(id)),
+        });
+        const reusedReviewId = await reusableMainReview(
+          runtime,
+          id,
+          job.artifacts,
+          checkpoint.revision,
+          integration.mainRevision,
+        );
+        const diff = await runtime.diff(id);
+        await evidence({
+          artifact: {
+            kind: "diff",
+            name: "Current changes",
+            mime: "text/plain",
+            content: diff.content.slice(-200_000),
+            revision: checkpoint.revision,
+          },
+        });
+        await api(`/executions/${e.id}/complete`, {
+          leaseToken: e.leaseToken,
+          status: "succeeded",
+          output: reusedReviewId
+            ? "Integrated main. The code matches the passing independent review; reusing it and proceeding to push."
+            : "Integrated the latest main. Proceeding to independent review before pushing.",
+          revision: checkpoint.revision,
+          mainRevision: integration.mainRevision,
+          conflictPaths: [],
+          reusedReviewId,
+        });
+        return;
+      }
+    }
     const checkpoint = await runtime.checkpoint(
       id,
       (await runtime.revision(id)) === runtime.state(id)?.baseRevision
@@ -476,9 +576,14 @@ async function execute(job: Job) {
     );
     await evidence({ checkpoint });
     const continuation =
-      e.kind === "review" || e.attempt > 1
+      e.kind === "review"
         ? undefined
-        : await nativeContinuation(job);
+        : loadNativeContinuation(
+            resolve(runtime.directory(id), "executions"),
+            e.harness,
+            e.id,
+            e.attempt > 1,
+          );
     const ctx = resolve(runDir, "context");
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
     const diagnostics = await api(`/executions/${e.id}/context`, {
@@ -490,7 +595,13 @@ async function execute(job: Job) {
         contextFor(
           job,
           diagnostics.diagnostics,
-          { ...runtime.state(id), error: environmentError },
+          {
+            ...runtime.state(id),
+            ...(e.kind === "review" && job.delivery?.mode === "merge_main"
+              ? { baseRevision: job.delivery.mainRevision }
+              : {}),
+            error: environmentError,
+          },
           continuation?.history,
         ),
         null,
@@ -514,12 +625,7 @@ async function execute(job: Job) {
       e.kind === "review" ? e.id : e.harness,
     );
     mkdirSync(home, { recursive: true, mode: 0o755 });
-    let parsed = loadProviderPhase(
-      runDir,
-      e.harness,
-      e.kind,
-      checkpoint.revision,
-    );
+    parsed = loadProviderPhase(runDir, e.harness, e.kind, checkpoint.revision);
     let code = 0,
       stderr = "";
     if (!parsed) {
@@ -595,7 +701,13 @@ async function execute(job: Job) {
         "-w",
         "/repo",
         config.image,
-        ...harnessArgs({ ...e, sessionId: native }, promptFor(job)),
+        ...harnessArgs(
+          { ...e, sessionId: native },
+          promptFor(job) +
+            (native && e.attempt > 1
+              ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+              : ""),
+        ),
       ];
       let log = "",
         lineBuffer = "";
@@ -616,9 +728,19 @@ async function execute(job: Job) {
           for (const line of lines) {
             for (const entry of activityEvents(e.harness, line)) record(entry);
             const p = progressEvent(e.harness, line);
+            if (p.nativeId && p.nativeId !== nativeId) {
+              nativeId = p.nativeId;
+              try {
+                saveNativeContinuation(runDir, e.harness, e.kind, nativeId);
+              } catch (error) {
+                reject(error);
+                return;
+              }
+            }
             if (p.reply !== undefined) {
-              latestReply =
-                e.harness === "claude" ? latestReply + p.reply : p.reply;
+              latestReply = (
+                e.harness === "claude" ? latestReply + p.reply : p.reply
+              ).slice(-200_000);
               dirty = true;
             }
             if (p.progress) {
@@ -646,6 +768,8 @@ async function execute(job: Job) {
       });
       returnCredentials(config, e.harness, home);
       parsed = parseProvider(e.harness, log);
+      parsed.nativeId ||= nativeId;
+      parsed.output ||= latestReply;
       saveProviderPhase(
         runDir,
         e.harness,
@@ -654,6 +778,7 @@ async function execute(job: Job) {
         parsed,
         code,
         stopped,
+        native,
       );
       writeFileSync(
         resolve(runDir, "provider.log"),
@@ -670,6 +795,18 @@ async function execute(job: Job) {
       );
       revision = after.revision;
       await evidence({ checkpoint: after });
+      const summary = summaries.get(e.id);
+      // Recorded before the diff so the diff stays the newest artifact.
+      if (summary)
+        await evidence({
+          artifact: {
+            kind: "summary",
+            name: "Session summary",
+            mime: "text/markdown",
+            content: summary,
+            revision,
+          },
+        });
     }
     if (e.editable && !stopped) {
       state = runtime.state(id) ?? state;
@@ -690,6 +827,7 @@ async function execute(job: Job) {
       e.editable &&
       changed &&
       state.definition.refresh &&
+      !(await runtime.mergeHead(id)) &&
       state.status === "ready" &&
       !stopped
     ) {
@@ -706,10 +844,16 @@ async function execute(job: Job) {
         revision,
       },
     });
+    const conflictPaths =
+      e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
+    const question =
+      e.kind !== "review" &&
+      (/\?\s*$/.test(parsed.output) || !!conflictPaths?.length);
     let validationFailed = false;
     if (
       e.editable &&
       shouldRunFullTests(job, changed, state.definition) &&
+      !(job.delivery?.mode === "merge_main" && question) &&
       !stopped
     ) {
       const test = await runtime.exec(id, state.definition.test);
@@ -726,6 +870,19 @@ async function execute(job: Job) {
     }
     const review =
       e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
+    const reusedReviewId =
+      e.kind === "integration" &&
+      !question &&
+      !parsed.failed &&
+      !validationFailed
+        ? await reusableMainReview(
+            runtime,
+            id,
+            job.artifacts,
+            revision,
+            job.delivery?.mainRevision,
+          )
+        : undefined;
     const result = {
       status: stopped
         ? "paused"
@@ -744,26 +901,23 @@ async function execute(job: Job) {
           : validationFailed
             ? "Configured validation command failed; inspect the test artifact"
             : code !== 0 || parsed.failed
-              ? redact(stderr || parsed.output).slice(-5000)
+              ? redact(
+                  stderr || parsed.error || "Provider execution failed",
+                ).slice(-5000)
               : undefined,
       retryAt: parsed.limited
         ? new Date(Date.now() + 60 * 60_000).toISOString()
         : undefined,
       revision,
       review,
-      question: e.kind === "turn" && /\?\s*$/.test(parsed.output),
+      question,
+      ...(e.kind === "integration"
+        ? { mainRevision: job.delivery?.mainRevision, conflictPaths }
+        : {}),
+      ...(reusedReviewId ? { reusedReviewId } : {}),
     };
     if (result.status === "succeeded") {
       writeFileSync(saved, JSON.stringify(result), { mode: 0o600 });
-      writeFileSync(
-        resolve(runDir, "native.json"),
-        JSON.stringify({
-          harness: e.harness,
-          kind: e.kind,
-          nativeId: parsed.nativeId,
-        }),
-        { mode: 0o600 },
-      );
     }
     await flush();
     await api(`/executions/${e.id}/complete`, {
@@ -781,16 +935,31 @@ async function execute(job: Job) {
     await command("docker", ["stop", "--time", "10", executionName(job)]);
     record({ kind: "error", title: firstLineOf(redact(String(error))) });
     await flush().catch(() => {});
+    // Unresolved conflicts keep the delivery continuable from a later Build reply.
+    const conflictPaths =
+      e.kind === "integration"
+        ? await runtime.mergeConflicts(id).catch(() => undefined)
+        : undefined;
     await api(`/executions/${e.id}/complete`, {
       leaseToken: e.leaseToken,
       status: stopped || stopping ? "paused" : "failed",
-      output: redact(String(error)),
+      output: redact(parsed?.output || latestReply).slice(-200_000),
+      sessionId: parsed?.nativeId || nativeId,
+      actualModel: parsed?.actualModel,
       error: redact(String(error)).slice(-5000),
-    }).catch(() => {});
+      ...(conflictPaths?.length
+        ? { conflictPaths: conflictPaths.slice(0, 1000) }
+        : {}),
+    }).catch((failure) =>
+      console.error(
+        `Could not record execution ${e.id} failure: ${redact(String(failure))}`,
+      ),
+    );
   } finally {
     clearInterval(timer);
     capabilities.delete(cap);
     commitMessages.delete(e.id);
+    summaries.delete(e.id);
     active.delete(e.id);
   }
 }
@@ -807,33 +976,6 @@ function pickEnvironment(state: any) {
     generation: state.generation,
     previewRevision: state.previewRevision,
   };
-}
-async function nativeContinuation(job: Job) {
-  const root = resolve(runtime.directory(job.session.id), "executions");
-  if (!existsSync(root)) return;
-  const dirs = readdirSync(root)
-    .filter((id) => id !== job.execution.id)
-    .map((id) => resolve(root, id))
-    .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
-  for (const dir of dirs) {
-    try {
-      const r = JSON.parse(readFileSync(resolve(dir, "native.json"), "utf8"));
-      if (
-        r.harness === job.execution.harness &&
-        r.kind !== "review" &&
-        typeof r.nativeId === "string" &&
-        r.nativeId
-      ) {
-        let history;
-        try {
-          history = JSON.parse(
-            readFileSync(resolve(dir, "context-state.json"), "utf8"),
-          );
-        } catch {}
-        return { nativeId: r.nativeId as string, history };
-      }
-    } catch {}
-  }
 }
 let lastMaintenance = 0;
 let nextQuotaRefresh = 0,
@@ -901,7 +1043,10 @@ async function maintenance() {
           30_000,
         );
         try {
-          const result = await publish(runtime, claimed, secret);
+          const result =
+            claimed.delivery.mode === "merge_main"
+              ? await publishMain(runtime, claimed, secret)
+              : await publish(runtime, claimed, secret);
           await api(`/deliveries/${d.id}`, result);
         } finally {
           clearInterval(lease);

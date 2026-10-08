@@ -15,7 +15,7 @@
     "local:agents": "node --import tsx scripts/local.ts agents",
     "local:dev": "node --import tsx scripts/local.ts dev",
     "dev": "concurrently -k 'node --env-file-if-exists=.env --watch --import tsx server/index.ts' 'vite --host 127.0.0.1'",
-    "build": "tsc --noEmit && vite build",
+    "build": "concurrently -g -n tsc,vite \"tsc --noEmit\" \"vite build\"",
     "start": "node --env-file-if-exists=.env --import tsx server/index.ts",
     "worker": "node --env-file-if-exists=.env --import tsx server/worker.ts",
     "test": "node --import tsx --test tests/*.test.ts",

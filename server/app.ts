@@ -428,7 +428,14 @@ export function createApp(
           attachments: z.array(idSchema).max(10).default([]),
           requestId: z.string().min(1).max(100),
           intent: z
-            .enum(["discuss", "edit", "review", "review_fix", "deliver"])
+            .enum([
+              "discuss",
+              "edit",
+              "review",
+              "review_fix",
+              "deliver",
+              "merge",
+            ])
             .optional(),
           mode: z.enum(["plan", "build"]).optional(),
         })
@@ -722,6 +729,15 @@ export function createApp(
   app.post("/api/sessions/:id/delivery", (c) =>
     c.json(domain.requestDelivery(c.req.param("id"), owner(c)), 201),
   );
+  app.post("/api/sessions/:id/merge", async (c) => {
+    const b = z
+      .object({ requestId: z.string().min(1).max(100) })
+      .parse(await c.req.json());
+    return c.json(
+      domain.requestMerge(c.req.param("id"), owner(c), b.requestId),
+      201,
+    );
+  });
   app.post("/api/sessions/:id/delivery/description", async (c) => {
     const s = session(c);
     const b = z
@@ -988,6 +1004,12 @@ export function createApp(
           })
           .optional(),
         question: z.boolean().optional(),
+        mainRevision: z
+          .string()
+          .regex(/^[a-f0-9]{40,64}$/)
+          .optional(),
+        conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
+        reusedReviewId: idSchema.optional(),
       })
       .parse(await c.req.json());
     return c.json(domain.complete(c.req.param("id"), b.leaseToken, b));
@@ -1022,6 +1044,7 @@ export function createApp(
               "review",
               "log",
               "screenshot",
+              "summary",
             ]),
             name: z.string().max(200),
             content: z.string().max(6_000_000),
@@ -1046,12 +1069,28 @@ export function createApp(
             previewRevision: z.string().optional(),
           })
           .optional(),
+        integration: z
+          .object({
+            mainRevision: z.string().regex(/^[a-f0-9]{40,64}$/),
+            conflictPaths: z.array(z.string().max(1000)).max(1000),
+          })
+          .optional(),
       })
       .parse(await c.req.json());
     const e = domain.leased(c.req.param("id"), b.leaseToken),
       s = store.require("sessions", e.sessionId);
     return c.json(
       store.transaction(() => {
+        if (b.integration) {
+          const d = e.deliveryId && store.get("deliveries", e.deliveryId);
+          ensure(
+            e.kind === "integration" && d && d.mode === "merge_main",
+            "Execution does not integrate main",
+            409,
+          );
+          const value = store.put("deliveries", { ...d, ...b.integration });
+          event(s, "delivery.updated", value);
+        }
         if (b.environment) {
           store.put("environments", {
             ...env(s),
@@ -1228,6 +1267,15 @@ export function createApp(
     ensure(
       d.status === "ready" &&
         d.reviewedRevision &&
+        d.requestedBy === s.ownerId &&
+        !s.readOnly &&
+        (d.mode !== "merge_main" || d.mainRevision) &&
+        (d.mode !== "merge_main" ||
+          !store.list("executions", {
+            sessionId: s.id,
+            status: "queued",
+            limit: 1,
+          }).length) &&
         !s.writer &&
         !s.activeExecutionId,
       "Delivery is not ready",
@@ -1277,6 +1325,7 @@ export function createApp(
         .object({
           status: z
             .enum([
+              "integrating",
               "draft",
               "checks",
               "blocked",
@@ -1286,6 +1335,11 @@ export function createApp(
             ])
             .optional(),
           revision: z.string().optional(),
+          mainRevision: z
+            .string()
+            .regex(/^[a-f0-9]{40,64}$/)
+            .optional(),
+          commitUrl: z.string().url().optional(),
           prUrl: z.string().url().optional(),
           prNumber: z.number().optional(),
           checks: z
@@ -1302,6 +1356,27 @@ export function createApp(
           descriptionError: z.string().max(5000).optional(),
         })
         .parse(await c.req.json());
+    if (
+      d.mode === "merge_main" &&
+      (b.status === "merged" || b.status === "integrating")
+    ) {
+      ensure(
+        d.status === "ready" &&
+          d.requestedBy === s.ownerId &&
+          d.reviewedRevision &&
+          s.writer === "delivery" &&
+          !s.activeExecutionId &&
+          !s.readOnly &&
+          (b.status !== "merged" || b.revision === d.reviewedRevision),
+        "Main delivery revision is no longer approved",
+        409,
+      );
+    }
+    ensure(
+      b.status !== "integrating" || d.mode === "merge_main",
+      "Only a main delivery can reintegrate",
+      409,
+    );
     if (b.prUrl && !d.prUrl) {
       ensure(
         d.status === "ready" &&
@@ -1324,6 +1399,10 @@ export function createApp(
       );
     return c.json(
       store.transaction(() => {
+        if (b.status === "integrating") {
+          store.remove("meta", `delivery-lease:${d.id}`);
+          return domain.reintegrateMain(d.id, b.mainRevision);
+        }
         const value = store.put(
           "deliveries",
           b.status
@@ -1336,7 +1415,13 @@ export function createApp(
         );
         if (b.status) {
           if (s.writer === "delivery")
-            store.put("sessions", { ...s, writer: null });
+            store.put("sessions", {
+              ...s,
+              writer: null,
+              ...(d.mode === "merge_main" && b.status === "merged"
+                ? { status: "idle" as const }
+                : {}),
+            });
           store.remove("meta", `delivery-lease:${d.id}`);
         }
         event(s, "delivery.updated", value);

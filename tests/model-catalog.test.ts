@@ -135,3 +135,28 @@ test("catalog discovery probes the installed Claude CLI in isolation without sen
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("catalog discovery reports a timed-out probe instead of a generic Docker failure", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-catalog-"));
+  try {
+    await assert.rejects(
+      harnessCatalogs(
+        { root, repositoryRoot: root, image: "test-image" },
+        async (_executable, args) =>
+          args[0] === "image"
+            ? {
+                code: 0,
+                stdout: JSON.stringify({
+                  "workspace.codex-version": "1",
+                  "workspace.claude-version": "2",
+                }),
+                stderr: "",
+              }
+            : { code: 1, stdout: "", stderr: "", timedOut: true },
+      ),
+      /^Error: docker run timed out after 45s$/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

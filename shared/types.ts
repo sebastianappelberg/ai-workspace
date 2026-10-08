@@ -79,7 +79,7 @@ export interface Message extends Entity {
   executionId?: string;
   requestId?: string;
   state: "queued" | "complete" | "streaming";
-  intent: "discuss" | "edit" | "review" | "review_fix" | "deliver";
+  intent: "discuss" | "edit" | "review" | "review_fix" | "deliver" | "merge";
   mode?: TurnMode;
 }
 export interface Environment extends Entity {
@@ -105,7 +105,8 @@ export interface Execution extends Entity {
   actualModel?: string;
   effort: Effort;
   status: "queued" | "running" | "succeeded" | "failed" | "paused";
-  kind: "turn" | "review" | "repair";
+  kind: "turn" | "review" | "repair" | "integration";
+  integrationReply?: boolean;
   editable: boolean;
   sessionIdNative?: string;
   parentExecutionId?: string;
@@ -153,7 +154,8 @@ export interface Artifact extends Entity {
     | "review"
     | "attachment"
     | "log"
-    | "screenshot";
+    | "screenshot"
+    | "summary";
   name: string;
   content: string;
   mime: string;
@@ -179,7 +181,15 @@ export interface Delivery extends Entity {
   projectId: string;
   sessionId: string;
   requestedBy: string;
+  mode?: "draft_pr" | "merge_main";
+  mainRevision?: string;
+  conflictPaths?: string[];
+  awaitingStep?: "integration" | "repair";
+  reviewReused?: boolean;
+  commitUrl?: string;
   status:
+    | "integrating"
+    | "awaiting_input"
     | "reviewing"
     | "repairing"
     | "ready"
@@ -289,6 +299,8 @@ export interface SessionView {
   checkpoints: Checkpoint[];
   executions: Omit<Execution, "leaseToken">[];
   delivery?: Delivery;
+  /** Latest agent-maintained summary of the session's changes. */
+  summary?: Artifact;
   cursor: number;
 }
 export interface Job {
@@ -298,6 +310,7 @@ export interface Job {
   environment: Environment;
   messages: Message[];
   artifacts: Artifact[];
+  summary?: Artifact;
   delivery?: Delivery;
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({

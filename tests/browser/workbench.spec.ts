@@ -1,5 +1,305 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures.ts";
+
+test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Main delivery" },
+    })
+  ).json();
+  const configured = await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  expect(configured.ok()).toBe(true);
+  for (const conflict of [false, true]) {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          repositoryId: "repo",
+          prompt: conflict ? "Resolve main conflict" : "Merge reviewed changes",
+          requestId: `main-${conflict}`,
+        },
+      })
+    ).json();
+    const step = async (data: object = {}) => {
+      const response = await request.post("/api/test/review-step", {
+        headers,
+        data: { sessionId: session.id, ...data },
+      });
+      expect(response.ok()).toBe(true);
+      return response.json();
+    };
+    await step();
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: session.title, exact: true })
+      .first()
+      .click();
+    await page.getByLabel("Review actions", { exact: true }).click();
+    await page
+      .getByRole("button", { name: "Review and fix", exact: true })
+      .click();
+    await step({ review: { passed: true, findings: [] } });
+    const view = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    const review = view.artifacts
+      .filter((a: any) => a.kind === "review")
+      .at(-1);
+    const merge = page.getByRole("button", {
+      name: "Merge to main",
+      exact: true,
+    });
+    await expect(merge).toBeEnabled();
+    await merge.click();
+    await expect(page.locator(".delivery-bar")).toContainText("integrating");
+    await expect(merge).toBeDisabled();
+    if (conflict) {
+      await step({
+        question: true,
+        output: "Should the conflict preserve both behaviors?",
+        conflictPaths: ["code.ts"],
+      });
+      await expect(page.locator(".delivery-bar")).toContainText(
+        "awaiting input",
+      );
+      expect(
+        (
+          await request.post("/api/test/main-push", {
+            headers,
+            data: { sessionId: session.id },
+          })
+        ).status(),
+      ).toBe(409);
+      await page
+        .getByLabel("Message", { exact: true })
+        .fill("Keep both behaviors and continue");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      expect(
+        (await step({ revision: "b".repeat(40), conflictPaths: [] })).kind,
+      ).toBe("integration");
+      await expect(page.locator(".delivery-bar")).toContainText("reviewing");
+      expect(
+        (
+          await step({
+            revision: "b".repeat(40),
+            review: { passed: false, findings: ["Fix regression"] },
+          })
+        ).kind,
+      ).toBe("review");
+      expect((await step({ revision: "b".repeat(40) })).kind).toBe("repair");
+      expect(
+        (
+          await step({
+            revision: "b".repeat(40),
+            review: { passed: true, findings: [] },
+          })
+        ).kind,
+      ).toBe("review");
+    } else {
+      await step({ reusedReviewId: review.id, conflictPaths: [] });
+      await expect(page.locator(".delivery-bar")).toContainText(
+        "Previous independent review reused",
+      );
+      const ready = await (
+        await request.get(`/api/sessions/${session.id}`)
+      ).json();
+      expect(
+        ready.executions.filter((e: any) => e.kind === "review"),
+      ).toHaveLength(1);
+    }
+    await expect(page.locator(".delivery-bar")).toContainText("ready");
+    const pushed = await request.post("/api/test/main-push", {
+      headers,
+      data: { sessionId: session.id },
+    });
+    expect(pushed.ok()).toBe(true);
+    await expect(page.locator(".delivery-bar")).toContainText("merged");
+    await expect(
+      page.getByRole("link", { name: "View merge" }),
+    ).toHaveAttribute("href", /github\.com\/fixture\/app\/commit\//);
+    expect(
+      (await (await request.get(`/api/sessions/${session.id}`)).json()).delivery
+        .prNumber,
+    ).toBeUndefined();
+  }
+});
+
+test("failed and paused turns retain progress, show readable reasons, and retry the same execution", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const origin = baseURL!;
+  const state = await (await request.get("/api/state")).json();
+  for (const status of ["failed", "paused"] as const) {
+    const response = await request.post("/api/sessions", {
+      headers: { origin },
+      data: {
+        projectId: state.projects[0].id,
+        prompt: `Recovery journey ${status}`,
+        requestId: `recovery-${status}`,
+        model: { harness: "claude", model: "fixture-claude", effort: "high" },
+      },
+    });
+    expect(response.ok()).toBe(true);
+    const session = await response.json();
+    const before = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    const stopped = await request.post("/api/test/review-step", {
+      headers: { origin },
+      data: {
+        sessionId: session.id,
+        status,
+        output: "",
+        reply: "Changes saved. Checking browser coverage.",
+        error:
+          status === "failed"
+            ? "Provider connection lost"
+            : "Interrupted by owner or worker shutdown",
+      },
+    });
+    expect(stopped.ok()).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: session.title, exact: true })
+      .first()
+      .click();
+    await expect(
+      page
+        .getByRole("article")
+        .filter({ hasText: "Changes saved. Checking browser coverage." }),
+    ).toBeVisible();
+    await expect(page.locator(".inline-notice")).toContainText(
+      status === "failed"
+        ? "Provider connection lost"
+        : "Interrupted by owner or worker shutdown",
+    );
+    await page
+      .getByRole("button", {
+        name: status === "failed" ? "Retry turn" : "Resume",
+        exact: true,
+      })
+      .click();
+    await expect
+      .poll(
+        async () =>
+          (await (await request.get(`/api/sessions/${session.id}`)).json())
+            .session.status,
+      )
+      .toBe("queued");
+    const retry = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    expect(retry.executions).toHaveLength(1);
+    expect(retry.executions[0].id).toBe(before.executions[0].id);
+    const completed = await request.post("/api/test/review-step", {
+      headers: { origin },
+      data: { sessionId: session.id, output: "Done. Browser checks pass." },
+    });
+    expect(completed.ok()).toBe(true);
+    await expect(
+      page
+        .getByRole("article")
+        .filter({ hasText: "Done. Browser checks pass." }),
+    ).toBeVisible();
+    await expect(page.locator(".inline-notice")).toHaveCount(0);
+  }
+});
+
+test("long provider errors wrap and scroll while retry stays visible on desktop and mobile", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const origin = baseURL!;
+  const state = await (await request.get("/api/state")).json();
+  const response = await request.post("/api/sessions", {
+    headers: { origin },
+    data: {
+      projectId: state.projects[0].id,
+      prompt: "Retry a long provider error",
+      requestId: "long-error-layout",
+    },
+  });
+  expect(response.ok()).toBe(true);
+  const session = await response.json();
+  const error =
+    "Reached maximum number of turns (40)\n" +
+    JSON.stringify({
+      type: "result",
+      detail: "x".repeat(4800),
+      end: "Complete diagnostic retained",
+    });
+  const stopped = await request.post("/api/test/review-step", {
+    headers: { origin },
+    data: {
+      sessionId: session.id,
+      status: "failed",
+      output: "",
+      reply: "Changes saved.",
+      error,
+    },
+  });
+  expect(stopped.ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  const retry = page.getByRole("button", { name: "Retry turn", exact: true });
+  const message = page.locator(".inline-notice > span");
+  await expect(message).toHaveText(error);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(retry).toBeInViewport({ ratio: 1 });
+    const bounds = await retry.boundingBox();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    const overflow = await message.evaluate((element) => ({
+      horizontal: element.scrollWidth - element.clientWidth,
+      vertical: element.scrollHeight - element.clientHeight,
+      height: element.clientHeight,
+    }));
+    expect(overflow.horizontal).toBeLessThanOrEqual(1);
+    expect(overflow.vertical).toBeGreaterThan(0);
+    expect(overflow.height).toBeLessThan(100);
+  }
+  await retry.click();
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/sessions/${session.id}`)).json())
+          .session.status,
+    )
+    .toBe("queued");
+  const completed = await request.post("/api/test/review-step", {
+    headers: { origin },
+    data: { sessionId: session.id, output: "Retry completed." },
+  });
+  expect(completed.ok()).toBe(true);
+  await expect(page.locator(".inline-notice")).toHaveCount(0);
+});
+
 test("GitHub connection gives immediate feedback, selects the code, and streams completion", async ({
+  baseURL,
   page,
   request,
 }) => {
@@ -15,7 +315,7 @@ test("GitHub connection gives immediate feedback, selects the code, and streams 
   });
   const advance = async (step: string) => {
     const response = await request.post("/api/test/github", {
-      headers: { origin: "http://127.0.0.1:4173" },
+      headers: { origin: baseURL! },
       data: { step },
     });
     expect(response.ok()).toBe(true);
@@ -275,10 +575,14 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   await expect(
     page.getByLabel("Supporting panel", { exact: true }),
   ).toBeVisible();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Merge to main", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Review actions", { exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Review this", exact: true }),
   ).toBeVisible();
+  await page.keyboard.press("Escape");
   await page
     .locator(".mobile-tabs")
     .getByRole("button", { name: "Conversation" })
@@ -287,9 +591,25 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
+  // The sidebar is a drawer on narrow screens, opened from the header.
+  const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+  await expect(nav).toBeHidden();
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
+  await expect(nav).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(nav).toBeHidden();
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
+  await nav
+    .getByRole("button", { name: "Think through a writing tool", exact: true })
+    .click();
+  await expect(nav).toBeHidden();
+  await expect(
+    page.getByRole("heading", { name: "Think through a writing tool" }),
+  ).toBeVisible();
 });
 
 test("model dropdowns persist choices and keep provider and effort selections valid", async ({
+  baseURL,
   page,
   request,
 }) => {
@@ -406,7 +726,7 @@ test("model dropdowns persist choices and keep provider and effort selections va
     (s: { title: string }) => s.title === "Explore selectable models",
   );
   await request.post("/api/test/review-step", {
-    headers: { origin: "http://127.0.0.1:4173" },
+    headers: { origin: baseURL! },
     data: { sessionId: session.id },
   });
   await expect(page.locator(".message-model")).toHaveText("Haiku 4.5");
@@ -532,6 +852,10 @@ test("divider drags in the pointer direction and compact sidebar preferences sur
   await divider.press("ArrowLeft");
   expect((await divider.boundingBox())!.x).toBeLessThan(moved.x);
   const savedWidth = await divider.getAttribute("aria-valuenow");
+  // Wide screens keep the docked sidebar; the drawer menu is phone-only.
+  await expect(
+    page.getByRole("button", { name: "Open menu", exact: true }),
+  ).toBeHidden();
   const initialSidebar = (await page.locator(".sidebar").boundingBox())!;
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
   const collapsed = (await page.locator(".sidebar").boundingBox())!;
@@ -709,6 +1033,7 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await publish(report);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
   await page.getByRole("button", { name: "View subscription quota" }).click();
   const dialog = page.getByRole("dialog");
   const codex = dialog.getByRole("region", { name: "Codex quota" });
@@ -761,10 +1086,11 @@ test("account quota displays remaining windows and resets, labels stale data, an
 });
 
 test("on-demand review and fix allows one repair, separates notes, and can be repeated without a PR", async ({
+  baseURL,
   page,
   request,
 }) => {
-  const headers = { origin: "http://127.0.0.1:4173" };
+  const headers = { origin: baseURL! };
   const state = await (await request.get("/api/state")).json();
   const created = await request.post("/api/sessions", {
     headers,
@@ -793,13 +1119,16 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await page
     .getByRole("button", { name: "Review cycle browser journey", exact: true })
     .click();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  const reviewMenu = page.getByLabel("Review actions", { exact: true });
   const reviewFix = page.getByRole("button", {
     name: "Review and fix",
     exact: true,
   });
+  await reviewMenu.click();
   await reviewFix.click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
+  await page.keyboard.press("Escape");
   const initial = await step({
     passed: false,
     findings: ["app.ts:10: broken filter"],
@@ -814,6 +1143,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
     notes: ["One optional improvement"],
   });
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeEnabled();
   const view = await (await request.get(`/api/sessions/${session.id}`)).json();
   expect(view.delivery).toBeUndefined();
@@ -824,7 +1154,9 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
     view.executions.filter((e: { status: string }) => e.status === "queued"),
   ).toHaveLength(0);
   await reviewFix.click();
+  await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
+  await page.keyboard.press("Escape");
   await page
     .getByRole("button", { name: "Unpin supporting panel", exact: true })
     .click();
@@ -845,7 +1177,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
       exact: true,
     }),
   ).toBeVisible();
-  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await page.getByLabel("Review actions", { exact: true }).click();
   await page
     .getByRole("button", { name: "Open a draft PR", exact: true })
     .click();
@@ -902,10 +1234,11 @@ test("file tools hide ignored build output, support searching, and release witho
   ).toBeLessThanOrEqual(390);
 });
 test("preview rebuild refreshes the already open iframe and PR descriptions are editable without publishing code", async ({
+  baseURL,
   page,
   request,
 }) => {
-  const headers = { origin: "http://127.0.0.1:4173" };
+  const headers = { origin: baseURL! };
   const state = await (await request.get("/api/state")).json();
   const response = await request.post("/api/sessions", {
     headers,
@@ -1015,10 +1348,11 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
   expect(pending.delivery.status).toBe("draft");
 });
 test("activity panel streams the harness's full processing and opens from the progress line", async ({
+  baseURL,
   page,
   request,
 }) => {
-  const headers = { origin: "http://127.0.0.1:4173" };
+  const headers = { origin: baseURL! };
   const state = await (await request.get("/api/state")).json();
   const created = await request.post("/api/sessions", {
     headers,
@@ -1079,4 +1413,80 @@ test("activity panel streams the harness's full processing and opens from the pr
   await expect(panel.getByText("1 failing", { exact: true })).toBeVisible();
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
+});
+test("Changes shows the running change summary and notes when code moved past it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Summary project" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Add an online filter",
+        requestId: "summary-session",
+      },
+    })
+  ).json();
+  const step = async (data: object) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const diff = (revision: string) => ({
+    kind: "diff",
+    name: "Current changes",
+    content: "+ filter",
+    mime: "text/plain",
+    revision,
+  });
+  await step({
+    checkpoints: [{ revision: "a".repeat(40), label: "Add online filter" }],
+    artifacts: [
+      {
+        kind: "summary",
+        name: "Session summary",
+        content: "## Online filter\n\n- Adds an **Online** toggle to the list",
+        mime: "text/markdown",
+        revision: "a".repeat(40),
+      },
+      diff("a".repeat(40)),
+    ],
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  const summary = page.getByRole("region", { name: "Change summary" });
+  await expect(
+    summary.getByRole("heading", { name: "Online filter" }),
+  ).toBeVisible();
+  await expect(summary).toContainText("Updated after “Add online filter”");
+  await expect(summary).toContainText("v1");
+  await expect(summary).not.toContainText("out of date");
+  const sent = await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: { content: "Rename the toggle", mode: "build", requestId: "rename" },
+  });
+  expect(sent.ok()).toBe(true);
+  await step({
+    checkpoints: [{ revision: "b".repeat(40), label: "Rename toggle" }],
+    artifacts: [diff("b".repeat(40))],
+    revision: "b".repeat(40),
+  });
+  await expect(summary).toContainText(
+    "Summary may be out of date — code changed since it was written.",
+  );
 });

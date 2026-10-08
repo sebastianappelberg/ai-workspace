@@ -11,6 +11,16 @@ export const gitCredentialArgs = [
   "-c",
   `credential.helper=${credentialHelper}`,
 ];
+// Host-side git ignores system and global config and never prompts. The token is
+// only read by the credential helper above.
+export const hostGitEnvironment = (home: string, token?: string) => ({
+  PATH: process.env.PATH,
+  HOME: home,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  ...(token === undefined ? {} : { DELIVERY_TOKEN: token }),
+});
 export const gitCredentialSetup = `
 git_with_credentials() {
   git -c credential.helper= -c 'credential.helper=${credentialHelper}' "$@"

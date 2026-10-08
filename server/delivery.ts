@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { command } from "./execution.ts";
 import { ensure, redact } from "./domain.ts";
-import { gitCredentialArgs } from "./repository-clone.ts";
+import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
 import type {
   Delivery,
   Session,
@@ -65,7 +65,10 @@ export async function publish(
 ) {
   const { delivery: d, session: s, project: p } = target;
   ensure(
-    d.requestedBy === s.ownerId && d.status === "ready" && !!d.reviewedRevision,
+    d.mode !== "merge_main" &&
+      d.requestedBy === s.ownerId &&
+      d.status === "ready" &&
+      !!d.reviewedRevision,
     "Delivery has not been independently reviewed",
     409,
   );
@@ -112,16 +115,7 @@ export async function publish(
       repository.remote,
       `${d.reviewedRevision}:refs/heads/${target.environment.branch}`,
     ],
-    {
-      env: {
-        PATH: process.env.PATH,
-        HOME: runtime.directory(s.id),
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_TERMINAL_PROMPT: "0",
-        DELIVERY_TOKEN: token,
-      },
-    },
+    { env: hostGitEnvironment(runtime.directory(s.id), token) },
   );
   ensure(push.code === 0, redact(push.stderr.split(token).join("[redacted]")));
   const repo = repository.remote

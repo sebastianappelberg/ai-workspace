@@ -112,6 +112,18 @@ export class Store {
       .map((r) => JSON.parse(String(r.data)))
       .reverse();
   }
+  latestArtifact(
+    sessionId: string,
+    kind: Tables["artifacts"]["kind"],
+    name?: string,
+  ): Tables["artifacts"] | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT data FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind')=?${name === undefined ? "" : " AND json_extract(data,'$.name')=?"} ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(sessionId, kind, ...(name === undefined ? [] : [name]));
+    return row ? JSON.parse(String(row.data)) : undefined;
+  }
   transcript(sessionId: string, messageId: string): Tables["messages"][] {
     return this.db
       .prepare(
