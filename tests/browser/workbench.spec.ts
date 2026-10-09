@@ -1187,9 +1187,19 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(codex.getByText(/^Resets /)).toHaveCount(2);
   await expect(codex.getByText(/^Resets in (1h|59m) · /)).toBeVisible();
   await expect(codex.getByText(/^Resets in (1d|23h 59m) · /)).toBeVisible();
-  await expect(page.locator(".quota-summary")).toHaveText(
-    /^5h 64% left, resets in (1h|59m) · Week 62% left, resets in (1d|23h 59m)$/,
-  );
+  // One aligned row per window: label, remaining, time to reset.
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary).toHaveCount(6);
+  await expect(summary.nth(0)).toHaveText("5h");
+  await expect(summary.nth(1)).toHaveText("64% left");
+  await expect(summary.nth(2)).toHaveText(/^resets (1h|59m)$/);
+  await expect(summary.nth(3)).toHaveText("Week");
+  await expect(summary.nth(4)).toHaveText("62% left");
+  await expect(summary.nth(5)).toHaveText(/^resets (1d|23h 59m)$/);
+  // Labels and amounts line up in columns.
+  const left = async (i: number) => (await summary.nth(i).boundingBox())!.x;
+  expect(await left(3)).toBe(await left(0));
+  expect(await left(5)).toBe(await left(2));
   await expect(
     dialog
       .getByRole("region", { name: "Claude quota" })

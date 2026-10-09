@@ -1980,12 +1980,24 @@ dialog textarea {
     flex-wrap: wrap;
   }
 }
+.sidebar .quota-launch .sidebar-text {
+  text-align: left;
+}
 .quota-summary {
-  display: block;
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  column-gap: 8px;
   font-size: 11px;
   line-height: 1.6;
   margin-top: 3px;
   color: #7b867f;
+  font-variant-numeric: tabular-nums;
+}
+.quota-summary > :nth-child(3n + 2) {
+  text-align: right;
+}
+.quota-summary .quota-status {
+  grid-column: 1 / -1;
 }
 .file-controls {
   display: flex;

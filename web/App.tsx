@@ -441,24 +441,28 @@ export default function App() {
   const quota = state?.quotas?.find((q) => q.provider === quotaProvider);
   const quotaWindows =
     quota?.buckets.find((b) => b.id === quotaProvider)?.windows || [];
-  const quotaSummary =
+  const quotaStatus =
     !quota?.checkedAt || !quotaWindows.length
       ? "Not reported yet"
       : quota.error || Date.now() - Date.parse(quota.checkedAt) > 5 * 60_000
         ? "Snapshot out of date"
-        : quotaWindows
-            .map((w) => {
-              const remaining = quotaRemaining(w);
-              const label =
-                w.windowMinutes === 300
-                  ? "5h"
-                  : w.windowMinutes === 10080
-                    ? "Week"
-                    : quotaWindowLabel(w);
-              const resetIn = quotaResetIn(w);
-              return `${label} ${remaining === undefined ? "updating" : `${remaining}% left`}${resetIn ? `, resets in ${resetIn}` : ""}`;
-            })
-            .join(" · ");
+        : undefined;
+  // One aligned row per window: label, remaining, time to reset.
+  const quotaRows = quotaStatus
+    ? []
+    : quotaWindows.map((w) => {
+        const remaining = quotaRemaining(w);
+        const resetIn = quotaResetIn(w);
+        return [
+          w.windowMinutes === 300
+            ? "5h"
+            : w.windowMinutes === 10080
+              ? "Week"
+              : quotaWindowLabel(w),
+          remaining === undefined ? "updating" : `${remaining}% left`,
+          resetIn ? `resets ${resetIn}` : "",
+        ];
+      });
   return (
     <div className="workspace">
       <aside
@@ -575,7 +579,13 @@ export default function App() {
             <Icon icon={Gauge} />
             <span className="sidebar-text">
               {quotaProvider === "claude" ? "Claude" : "Codex"} quota
-              <small className="quota-summary">{quotaSummary}</small>
+              <small className="quota-summary">
+                {quotaStatus ? (
+                  <span className="quota-status">{quotaStatus}</span>
+                ) : (
+                  quotaRows.flat().map((cell, i) => <span key={i}>{cell}</span>)
+                )}
+              </small>
             </span>
           </button>
           <div className="sidebar-footer-row">
