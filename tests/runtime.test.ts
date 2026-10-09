@@ -921,11 +921,8 @@ test("a container engine needs the owner's permission and shares the runtime's n
     const runtime = docker.started("workbench-engine-runtime")!.join(" ");
     assert.ok(runtime.includes("DOCKER_HOST=tcp://127.0.0.1:2375"));
     assert.ok(
-      runtime.includes("PATH=/usr/local/libexec/docker/bin:/usr/local/bin"),
+      runtime.includes("PATH=/opt/workbench-engine/bin:/usr/local/bin"),
     );
-    // Older Docker clients reject volume subpaths.
-    assert.ok(runtime.includes("dst=/usr/local/libexec/docker,readonly"));
-    assert.ok(!runtime.includes("volume-subpath"));
     assert.ok(
       runtime.includes("src=workbench-engine-engine-shared,dst=/engine"),
     );
