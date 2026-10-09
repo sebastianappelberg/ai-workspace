@@ -18,7 +18,7 @@ import {
   type HostCheckout,
 } from "../server/supervisor.ts";
 import { credentials, returnCredentials } from "../server/execution.ts";
-import { ignoredByUi } from "../server/dev-ui.ts";
+import { ignoredByUi, uiHost } from "../server/dev-ui.ts";
 test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
   try {
@@ -216,4 +216,20 @@ test("the development UI watches only its own sources, never session checkouts o
     "server/app.ts",
   ])
     assert.equal(ignoredByUi(root, resolve(root, path)), true, path);
+});
+test("the development UI serves forwarded hosts but never preview hosts", () => {
+  const config = {
+    origin: "http://s-session.localhost:41000",
+    previewOrigin: "http://preview.s-session.localhost:41000",
+    devAuth: true,
+    dataDir: "data",
+  };
+  // A workbench preview gateway forwards with its own host.
+  for (const host of ["s-session.localhost:41000", "127.0.0.1:41000"])
+    assert.equal(uiHost(config, host), true, host);
+  for (const host of [
+    "preview.s-session.localhost:41000",
+    "s-other-p-5173.preview.s-session.localhost:41000",
+  ])
+    assert.equal(uiHost(config, host), false, host);
 });

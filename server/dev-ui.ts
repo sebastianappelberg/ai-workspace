@@ -22,6 +22,13 @@ export function ignoredByUi(root: string, path: string) {
   return top !== "" && top !== ".." && !uiSources.includes(top);
 }
 
+// Any host reaches the UI, as with the built bundle: a forwarding proxy, such
+// as a workbench preview, presents its own. Preview hosts never reach Vite.
+export function uiHost(config: Config, host = "") {
+  const preview = config.previewOrigin && new URL(config.previewOrigin).host;
+  return !preview || (host !== preview && !host.endsWith(`.${preview}`));
+}
+
 export async function developmentUi(server: Server, config: Config) {
   const origin = new URL(config.origin);
   if (process.env.NODE_ENV === "production" || !localHostname(origin.hostname))
@@ -37,17 +44,17 @@ export async function developmentUi(server: Server, config: Config) {
     appType: "spa",
   });
   return {
-    // Preview hosts, the API and authentication never reach Vite.
+    // The API and authentication never reach Vite either.
     handles(req: IncomingMessage) {
       return (
-        req.headers.host === origin.host &&
+        uiHost(config, req.headers.host) &&
         !/^\/(?:api|auth)(?:[/?]|$)/.test(req.url || "/")
       );
     },
     // Vite answers its own hot-update socket on the shared server.
     socket(req: IncomingMessage) {
       return (
-        req.headers.host === origin.host &&
+        uiHost(config, req.headers.host) &&
         req.headers["sec-websocket-protocol"] === "vite-hmr"
       );
     },
