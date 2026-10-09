@@ -999,8 +999,14 @@ test("divider drags in the pointer direction and compact sidebar preferences sur
     page.getByRole("button", { name: "Open menu", exact: true }),
   ).toBeHidden();
   const initialSidebar = (await page.locator(".sidebar").boundingBox())!;
+  await expect(
+    page.getByRole("button", { name: "View subscription quota" }),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
   const collapsed = (await page.locator(".sidebar").boundingBox())!;
+  await expect(
+    page.getByRole("button", { name: "View subscription quota" }),
+  ).toBeHidden();
   expect(collapsed.width).toBeLessThan(initialSidebar.width / 2);
   await expect(
     page.getByRole("button", { name: "New session", exact: true }),

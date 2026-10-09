@@ -30,7 +30,6 @@ import {
   Square,
   MessageSquare,
   Hammer,
-  Gauge,
   Archive,
   ArchiveRestore,
   Menu,
@@ -576,7 +575,6 @@ export default function App() {
             title="Account-wide subscription quota"
             onClick={() => setDialog("quota")}
           >
-            <Icon icon={Gauge} />
             <span className="sidebar-text">
               {quotaProvider === "claude" ? "Claude" : "Codex"} quota
               <small className="quota-summary">

@@ -1933,12 +1933,12 @@ dialog textarea {
   gap: 6px;
 }
 .sidebar .quota-launch {
-  justify-content: flex-start;
   color: #63755e;
-  padding: 7px 9px;
+  padding: 7px 12px;
 }
+/* The quota is text only; the collapsed rail has no room for it. */
 .sidebar.collapsed .quota-launch {
-  justify-content: center;
+  display: none;
 }
 .quota-card {
   border-top: 1px solid var(--line);
@@ -1980,8 +1980,11 @@ dialog textarea {
     flex-wrap: wrap;
   }
 }
-.sidebar .quota-launch .sidebar-text {
+.sidebar .quota-launch {
   text-align: left;
+}
+.sidebar .quota-launch .sidebar-text {
+  display: block;
 }
 .quota-summary {
   display: grid;
