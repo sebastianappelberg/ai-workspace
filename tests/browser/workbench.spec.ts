@@ -101,7 +101,9 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
   await visible();
   // An environment with a rebuild command has not been prepared yet. Owner
   // control must still be releasable after inspecting or repairing its shell.
-  const current = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const current = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
   const configured = {
     ...current.environment.definition,
     refresh: "npm run build",
@@ -1183,6 +1185,11 @@ test("account quota displays remaining windows and resets, labels stale data, an
     codex.getByRole("progressbar", { name: "codex 5-hour remaining quota" }),
   ).toHaveAttribute("aria-valuenow", "64");
   await expect(codex.getByText(/^Resets /)).toHaveCount(2);
+  await expect(codex.getByText(/^Resets in (1h|59m) · /)).toBeVisible();
+  await expect(codex.getByText(/^Resets in (1d|23h 59m) · /)).toBeVisible();
+  await expect(page.locator(".quota-summary")).toHaveText(
+    /^5h 64% left, resets in (1h|59m) · Week 62% left, resets in (1d|23h 59m)$/,
+  );
   await expect(
     dialog
       .getByRole("region", { name: "Claude quota" })

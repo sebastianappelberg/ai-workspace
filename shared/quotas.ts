@@ -13,3 +13,18 @@ export function quotaRemaining(
   if (window.resetsAt && Date.parse(window.resetsAt) <= now) return undefined;
   return Math.round(Math.max(0, Math.min(100, 100 - window.usedPercent)));
 }
+// Compact time until the window resets, e.g. "3d 4h", "2h 15m" or "45m".
+export function quotaResetIn(
+  window: QuotaWindow,
+  now = Date.now(),
+): string | undefined {
+  const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+  if (!Number.isFinite(resetsAt) || resetsAt <= now) return undefined;
+  const minutes = Math.ceil((resetsAt - now) / 60_000),
+    days = Math.floor(minutes / 1440),
+    hours = Math.floor((minutes % 1440) / 60),
+    rest = minutes % 60;
+  if (days) return hours ? `${days}d ${hours}h` : `${days}d`;
+  if (hours) return rest ? `${hours}h ${rest}m` : `${hours}h`;
+  return `${rest}m`;
+}

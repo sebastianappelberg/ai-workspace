@@ -9,7 +9,11 @@ import {
   readClaudeQuota,
   readCodexQuota,
 } from "../server/quotas.ts";
-import { quotaRemaining, quotaWindowLabel } from "../shared/quotas.ts";
+import {
+  quotaRemaining,
+  quotaResetIn,
+  quotaWindowLabel,
+} from "../shared/quotas.ts";
 
 test("quota normalization preserves actual window lengths, multiple buckets, and only public fields", () => {
   const value = parseCodexQuota({
@@ -37,6 +41,26 @@ test("quota normalization preserves actual window lengths, multiple buckets, and
   assert.equal(quotaWindowLabel(value[1].windows[0]), "15-minute");
   assert.equal(quotaRemaining(value[0].windows[0], 1800000000000), 64);
   assert.ok(!JSON.stringify(value).includes("private"));
+});
+
+test("quota reset countdown is compact and absent once the window has reset", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const at = (ms: number) => ({
+    usedPercent: 10,
+    windowMinutes: 300,
+    resetsAt: new Date(now + ms).toISOString(),
+  });
+  assert.equal(quotaResetIn(at(30_000), now), "1m");
+  assert.equal(quotaResetIn(at(45 * 60_000), now), "45m");
+  assert.equal(quotaResetIn(at(2 * 3600_000), now), "2h");
+  assert.equal(quotaResetIn(at(2 * 3600_000 + 15 * 60_000), now), "2h 15m");
+  assert.equal(quotaResetIn(at(3 * 86400_000 + 4 * 3600_000), now), "3d 4h");
+  assert.equal(quotaResetIn(at(86400_000), now), "1d");
+  assert.equal(quotaResetIn(at(-1000), now), undefined);
+  assert.equal(
+    quotaResetIn({ usedPercent: 10, windowMinutes: 300 }, now),
+    undefined,
+  );
 });
 test("missing or invalid quotas never become fabricated remaining allowance or reset times", () => {
   assert.deepEqual(

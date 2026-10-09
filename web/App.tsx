@@ -52,7 +52,11 @@ import type {
 } from "../shared/types.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
-import { quotaWindowLabel, quotaRemaining } from "../shared/quotas.ts";
+import {
+  quotaWindowLabel,
+  quotaRemaining,
+  quotaResetIn,
+} from "../shared/quotas.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -451,7 +455,8 @@ export default function App() {
                   : w.windowMinutes === 10080
                     ? "Week"
                     : quotaWindowLabel(w);
-              return `${label} ${remaining === undefined ? "updating" : `${remaining}% left`}`;
+              const resetIn = quotaResetIn(w);
+              return `${label} ${remaining === undefined ? "updating" : `${remaining}% left`}${resetIn ? `, resets in ${resetIn}` : ""}`;
             })
             .join(" · ");
   return (
@@ -927,7 +932,8 @@ function QuotaDialog({
                   )}
                   {bucket.windows.map((window, i) => {
                     const remaining = quotaRemaining(window),
-                      label = quotaWindowLabel(window);
+                      label = quotaWindowLabel(window),
+                      resetIn = quotaResetIn(window);
                     return (
                       <div className="quota-window" key={i}>
                         <div className="quota-window-heading">
@@ -952,7 +958,7 @@ function QuotaDialog({
                         )}
                         <p className="hint">
                           {window.resetsAt
-                            ? `Resets ${new Date(window.resetsAt).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
+                            ? `Resets ${resetIn ? `in ${resetIn} · ` : ""}${new Date(window.resetsAt).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
                             : "Reset time not reported"}
                         </p>
                       </div>
