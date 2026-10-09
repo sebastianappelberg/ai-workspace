@@ -3,7 +3,7 @@
 // isolation behave exactly as they do with the built UI.
 import type { IncomingMessage, Server } from "node:http";
 import { relative, sep } from "node:path";
-import type { Config } from "./auth.ts";
+import { localHostname, type Config } from "./auth.ts";
 
 // Vite reloads the whole page for any changed HTML or tsconfig file it watches,
 // even outside the UI. Session checkouts, data and build output may live in
@@ -24,10 +24,7 @@ export function ignoredByUi(root: string, path: string) {
 
 export async function developmentUi(server: Server, config: Config) {
   const origin = new URL(config.origin);
-  if (
-    process.env.NODE_ENV === "production" ||
-    !["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)
-  )
+  if (process.env.NODE_ENV === "production" || !localHostname(origin.hostname))
     throw new Error("The development UI is only available locally");
   const { createServer } = await import("vite");
   const root = process.cwd();

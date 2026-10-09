@@ -813,7 +813,9 @@ export class Runtime {
     return this.config.engineImage || defaultEngineImage;
   }
   // The runtime uses the engine's own CLI and plugins, copied once per engine
-  // image into a read-only volume, and reaches the engine on its loopback.
+  // image into a read-only volume, and reaches the engine on its loopback. One
+  // mount at a default plugin directory's parent serves both, since volume
+  // subpaths need Docker 26 or newer.
   async engineClientArgs(id: string, image: string) {
     const cli = `workbench-engine-cli-${hash(this.engineImage()).slice(0, 12)}`;
     if (await this.volume(cli, false))
@@ -855,11 +857,9 @@ export class Runtime {
       "-e",
       `DOCKER_HOST=${engineHost}`,
       "-e",
-      `PATH=/opt/workbench-engine/bin:${path}`,
+      `PATH=/usr/local/libexec/docker/bin:${path}`,
       "--mount",
-      `type=volume,src=${cli},dst=/opt/workbench-engine,readonly`,
-      "--mount",
-      `type=volume,src=${cli},dst=/usr/local/libexec/docker/cli-plugins,readonly,volume-subpath=cli-plugins`,
+      `type=volume,src=${cli},dst=/usr/local/libexec/docker,readonly`,
       "--mount",
       `type=volume,src=${this.name(id, "engine-shared")},dst=/engine`,
     ];
