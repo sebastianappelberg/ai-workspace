@@ -86,7 +86,7 @@ const gateway: Gateway = {
         status: "ready",
         services: [
           {
-            port: 5173,
+            port: e.definition.ports[0] ?? 5173,
             target: `http://127.0.0.1:${previewAppPort}`,
             url: `http://s-${session.id}.localhost:${previewAppPort}`,
           },
@@ -125,7 +125,9 @@ const gateway: Gateway = {
       );
     if (op === "refresh") {
       if (e.status !== "ready")
-        throw new Error("Prepare the environment before refreshing its preview");
+        throw new Error(
+          "Prepare the environment before refreshing its preview",
+        );
       return {
         status: "ready",
         definition: e.definition,

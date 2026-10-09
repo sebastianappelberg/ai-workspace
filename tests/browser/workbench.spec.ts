@@ -1443,6 +1443,25 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
     page.getByRole("button", { name: "Rebuild preview", exact: true }),
   ).toBeHidden();
   await expect(frame.locator("#revision")).toHaveText("Preview revision 1");
+  // An open session follows a definition whose preview port changed.
+  const rebuilt = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  await request.patch(`/api/sessions/${session.id}/environment`, {
+    headers,
+    data: { definition: { ...rebuilt.environment.definition, ports: [3080] } },
+  });
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  await expect(page.getByLabel("Preview port", { exact: true })).toHaveValue(
+    "3080",
+  );
+  await actions.click();
+  await page
+    .getByRole("button", { name: "Rebuild preview", exact: true })
+    .click();
+  await expect(frame.locator("#revision")).toHaveText("Preview revision 2");
   const requested = await request.post(`/api/sessions/${session.id}/delivery`, {
     headers,
   });

@@ -1889,8 +1889,12 @@ function Workbench({
     [modelSaving, setModelSaving] = useState(false),
     [model, setModel] = useState(s.model),
     [preview, setPreview] = useState(""),
-    [port, setPort] = useState(e.definition.ports[0]),
+    [chosenPort, setPort] = useState(e.definition.ports[0]),
     [diagnostics, setDiagnostics] = useState("");
+  // A changed definition may no longer declare the chosen port.
+  const port = e.definition.ports.includes(chosenPort)
+    ? chosenPort
+    : e.definition.ports[0];
   const conversation = useRef<HTMLDivElement>(null),
     composer = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
