@@ -59,5 +59,9 @@ export default function Shell({ sessionId }: { sessionId: string }) {
       terminal.dispose();
     };
   }, [sessionId]);
-  return <div className="shell" ref={parent} />;
+  return (
+    <div className="shell">
+      <div className="shell-terminal" ref={parent} />
+    </div>
+  );
 }

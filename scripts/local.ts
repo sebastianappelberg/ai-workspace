@@ -13,13 +13,31 @@ import {
   localChecks,
   localEnvironments,
   loginArgs,
-  sourceGraph,
 } from "../server/local.ts";
 import {
   agentRevision,
   latestVersions,
   verifyAdapters,
 } from "../server/harnesses.ts";
+import {
+  localOwnerCookie,
+  localOwnerKey,
+  localSignIn,
+} from "../server/auth.ts";
+import { command } from "../server/execution.ts";
+import {
+  dataVersionAt,
+  drainChild,
+  graphPaths,
+  hostUpdatePlan,
+  normalizeRemote,
+  restoreDataBackup,
+  running,
+  sourceGraph,
+  stopChild,
+  type HostCheckout,
+  type HostNotice,
+} from "../server/supervisor.ts";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const action = process.argv[2] || "start";
@@ -51,6 +69,8 @@ function foreground(
     );
   });
 }
+const npmRun = (...args: string[]) =>
+  foreground(npm.executable, [...npm.args, ...args], env.app);
 async function freePort(withAgents: boolean) {
   for (const port of [config.port, ...(withAgents ? [config.port + 1] : [])])
     await new Promise<void>((done, reject) => {
@@ -85,6 +105,45 @@ function buildStale() {
     "package-lock.json",
   ].some((path) => newer(resolve(root, path)));
 }
+// The host checkout is the owner's: Git runs with their normal configuration.
+async function git(args: string[]) {
+  const r = await command("git", ["-C", root, ...args], { timeout: 120_000 });
+  if (r.code)
+    throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
+  return r.stdout.trim();
+}
+async function inspectCheckout(): Promise<HostCheckout> {
+  await git([
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "origin",
+    "+refs/heads/main:refs/remotes/origin/main",
+  ]);
+  const head = await git(["rev-parse", "HEAD"]);
+  const remote = await git(["rev-parse", "refs/remotes/origin/main"]);
+  const ancestor = async (a: string, b: string) =>
+    (await command("git", ["-C", root, "merge-base", "--is-ancestor", a, b]))
+      .code === 0;
+  return {
+    branch: await git(["branch", "--show-current"]),
+    dirty: !!(await git(["status", "--porcelain", "--untracked-files=no"])),
+    head,
+    remote,
+    behind: await ancestor(head, remote),
+    ahead: await ancestor(remote, head),
+    changed:
+      head === remote
+        ? []
+        : (await git(["diff", "--name-only", head, remote]))
+            .split("\n")
+            .filter(Boolean),
+    launcherFiles: graphPaths(root, "scripts/local.ts"),
+  };
+}
+const short = (revision: string) => revision.slice(0, 7);
+const describe = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
 async function start(withAgents: boolean, develop = false) {
   // Check before touching the database or launching a worker belonging to another instance.
   await freePort(withAgents);
@@ -106,12 +165,26 @@ async function start(withAgents: boolean, develop = false) {
     : env.app;
   if (!develop && buildStale()) {
     console.log("Building the local application…");
-    await foreground(npm.executable, [...npm.args, "run", "build"], env.app);
+    await npmRun("run", "build");
   }
+  const database = resolve(config.dataDir, "workbench.sqlite");
   let app: ChildProcess | undefined;
   let worker: ChildProcess | undefined;
+  // A launcher started after its own code changed; this one only relays.
+  let successor: ChildProcess | undefined;
   let stopping = false;
+  // Set while the launcher updates its own checkout. Exits are then expected,
+  // and file changes are the update's own.
+  let updating = false;
   let exitCode = 0;
+  let notice: HostNotice | undefined = process.env.WORKBENCH_UPDATED_TO
+    ? {
+        status: "updated",
+        revision: process.env.WORKBENCH_UPDATED_TO,
+        message: `Workbench updated to ${short(process.env.WORKBENCH_UPDATED_TO)}.`,
+        at: new Date().toISOString(),
+      }
+    : undefined;
   let finished!: () => void;
   const done = new Promise<void>((resolve) => (finished = resolve));
   // Children replaced on purpose; their exit is not a failure.
@@ -123,25 +196,10 @@ async function start(withAgents: boolean, develop = false) {
       stdio: ["inherit", "inherit", "inherit", "ipc"],
       detached: process.platform !== "win32",
     });
-  const running = (child?: ChildProcess): child is ChildProcess =>
-    !!child && child.exitCode === null && child.signalCode === null;
-  const waitExit = (child?: ChildProcess) =>
-    new Promise<void>((done) => {
-      if (!running(child)) done();
-      else child.once("exit", () => done());
-    });
-  // Signals cannot request a graceful exit on Windows, so ask over IPC.
-  const stopChild = async (child?: ChildProcess) => {
-    if (!running(child)) return;
-    if (child.connected) child.send("stop");
-    else child.kill("SIGTERM");
-    const force = setTimeout(() => child.kill("SIGTERM"), 60_000);
-    await waitExit(child);
-    clearTimeout(force);
-  };
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    if (successor) return;
     console.log(
       "Stopping the worker before closing the workspace; preserving local state…",
     );
@@ -153,14 +211,23 @@ async function start(withAgents: boolean, develop = false) {
   // npm or the controlling terminal may end the launcher before its async
   // shutdown finishes. Never leave a detached app or worker behind.
   process.once("exit", () => {
-    for (const child of [worker, app])
+    for (const child of [worker, app, successor])
       if (child && child.exitCode === null && child.signalCode === null)
         child.kill("SIGTERM");
   });
   // npm may forward a second terminal signal while shutdown is in progress.
   // Keep handlers installed so it cannot interrupt the worker-first sequence.
+  // A successor receives the terminal's signal itself; forward only SIGTERM.
   process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGTERM", () => {
+    successor?.kill("SIGTERM");
+    void shutdown();
+  });
+  const report = (next: HostNotice) => {
+    notice = next;
+    console.log(next.message);
+    if (app?.connected) app.send({ type: "host-update", notice: next });
+  };
   const watch = (child: ChildProcess, name: string) => {
     child.once("error", (error) => {
       console.error(`${name}: ${error.message}`);
@@ -168,7 +235,7 @@ async function start(withAgents: boolean, develop = false) {
       void shutdown();
     });
     child.once("exit", (code) => {
-      if (stopping || replaced.has(child)) return;
+      if (stopping || updating || replaced.has(child)) return;
       // While developing, a crash is usually a half-saved edit: wait for the fix.
       if (develop) {
         console.error(
@@ -181,6 +248,9 @@ async function start(withAgents: boolean, develop = false) {
       void shutdown();
     });
   };
+  // Every merge to main published by this installation's worker is a reason to
+  // check whether it was this checkout's origin.
+  let origin = "";
   const startApp = () => {
     app = spawnService("server/index.ts", appEnvironment);
     watch(app, "Application");
@@ -188,23 +258,74 @@ async function start(withAgents: boolean, develop = false) {
   const startWorker = () => {
     worker = spawnService("server/worker.ts", env.worker);
     watch(worker, "Worker");
+    worker.on("message", (message: any) => {
+      if (
+        message?.type === "main-published" &&
+        typeof message.remote === "string" &&
+        origin &&
+        normalizeRemote(message.remote) === normalizeRemote(origin)
+      )
+        void hostUpdate("a merge to main");
+    });
   };
-  // Never run two applications or workers against the same database: each
-  // replacement starts only after its predecessor has exited.
-  let appRestart = Promise.resolve();
+  const healthy = async (child: ChildProcess | undefined, attempts: number) => {
+    for (let i = 0; i < attempts && !stopping && running(child); i++) {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${config.port}/api/health`,
+          { signal: AbortSignal.timeout(1000) },
+        );
+        if (response.ok) return true;
+      } catch {
+        /* Wait for the child listener. */
+      }
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    return false;
+  };
+  const startServices = async () => {
+    startApp();
+    if (!(await healthy(app, 600)))
+      throw new Error("The local application did not become ready.");
+    if (notice) app!.send({ type: "host-update", notice });
+    if (withAgents) startWorker();
+  };
+  const stopServices = async () => {
+    if (running(worker)) {
+      replaced.add(worker);
+      console.log(
+        "Waiting for running agent turns to finish before updating the workbench…",
+      );
+      await drainChild(worker);
+    }
+    if (running(app)) {
+      replaced.add(app);
+      await stopChild(app);
+    }
+  };
+  // Lifecycle changes run one at a time, so two applications or workers never
+  // run against the same database: each replacement starts after its
+  // predecessor has exited.
+  let lifecycle = Promise.resolve();
+  const serialized = (fn: () => Promise<void>) =>
+    (lifecycle = lifecycle.then(fn).catch((error) => {
+      console.error(describe(error));
+    }));
   const restartApp = () =>
-    (appRestart = appRestart.then(async () => {
+    serialized(async () => {
       if (running(app)) {
         replaced.add(app);
         await stopChild(app);
       }
       if (stopping) return;
       startApp();
+      if (notice && (await healthy(app, 600)))
+        app!.send({ type: "host-update", notice });
       console.log("Application restarted with the changed code.");
-    }));
+    });
   let draining = false;
   const restartWorker = () => {
-    if (draining || stopping) return;
+    if (draining || stopping || updating) return;
     if (!running(worker)) {
       startWorker();
       console.log("Worker restarted with the changed code.");
@@ -217,7 +338,7 @@ async function start(withAgents: boolean, develop = false) {
     replaced.add(previous);
     previous.once("exit", () => {
       draining = false;
-      if (stopping) return;
+      if (stopping || updating) return;
       startWorker();
       console.log("Worker restarted with the changed code.");
     });
@@ -226,10 +347,129 @@ async function start(withAgents: boolean, develop = false) {
       "Worker code changed; it restarts as soon as no agent turn is running.",
     );
   };
+  // A changed launcher cannot replace itself in place: a successor with the
+  // same arguments takes over once this one has stopped the services.
+  const relaunch = (revision: string) => {
+    console.log("The launcher itself changed; starting its updated version…");
+    successor = spawn(
+      process.execPath,
+      [...process.execArgv, ...process.argv.slice(1)],
+      {
+        cwd: root,
+        env: { ...process.env, WORKBENCH_UPDATED_TO: revision },
+        stdio: "inherit",
+      },
+    );
+    successor.once("exit", (code) => {
+      process.exitCode = code ?? 1;
+      stopping = true;
+      finished();
+    });
+  };
+  const changed = new Set<string>();
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let skipped = "";
+  // The installation follows its origin's main: whenever main moves, a clean
+  // host checkout fast-forwards, reinstalls if dependencies changed, and
+  // restarts after running agent turns finish. Anything unexpected is skipped
+  // or rolled back and reported, never forced.
+  const hostUpdate = (trigger: string) =>
+    serialized(async () => {
+      if (stopping || successor || !config.autoUpdate) return;
+      let checkout: HostCheckout;
+      try {
+        checkout = await inspectCheckout();
+      } catch (error) {
+        console.error(`Workbench update check failed: ${describe(error)}`);
+        return;
+      }
+      const plan = hostUpdatePlan(checkout);
+      if (plan.action === "current") return;
+      const target = short(checkout.remote);
+      if (plan.action === "skip") {
+        if (skipped === checkout.remote + plan.reason) return;
+        skipped = checkout.remote + plan.reason;
+        report({
+          status: "skipped",
+          revision: checkout.remote,
+          message: `Workbench update to ${target} skipped: ${plan.reason}.`,
+          at: new Date().toISOString(),
+        });
+        return;
+      }
+      skipped = "";
+      console.log(`Updating the workbench to ${target} after ${trigger}…`);
+      updating = true;
+      const version = dataVersionAt(database);
+      // Before the first start there is nothing to restart.
+      const live = running(app);
+      let merged = false;
+      try {
+        if (plan.restart || plan.relaunch) await stopServices();
+        if (stopping) return;
+        // Draining can take a while; never update over edits made meanwhile.
+        if (await git(["status", "--porcelain", "--untracked-files=no"])) {
+          skipped = checkout.remote + "dirty";
+          report({
+            status: "skipped",
+            revision: checkout.remote,
+            message: `Workbench update to ${target} skipped: the host checkout has local changes.`,
+            at: new Date().toISOString(),
+          });
+          if (live && (plan.restart || plan.relaunch)) await startServices();
+          return;
+        }
+        await git(["merge", "--ff-only", "--quiet", checkout.remote]);
+        merged = true;
+        if (plan.install) await npmRun("ci");
+        if (!develop && buildStale()) await npmRun("run", "build");
+        if (plan.relaunch) return relaunch(checkout.remote);
+        notice = {
+          status: "updated",
+          revision: checkout.remote,
+          message: `Workbench updated to ${target}.`,
+          at: new Date().toISOString(),
+        };
+        if (live && plan.restart) await startServices();
+        report(notice);
+      } catch (error) {
+        console.error(
+          `Workbench update to ${target} failed; restoring ${short(checkout.head)}: ${describe(error)}`,
+        );
+        try {
+          await stopServices();
+          // --keep refuses rather than discarding anything edited meanwhile.
+          if (merged) await git(["reset", "--keep", "--quiet", checkout.head]);
+          if (merged && plan.install) await npmRun("ci");
+          if (!develop && buildStale()) await npmRun("run", "build");
+          // The new code never became ready, so nothing has written to the
+          // migrated data since its backup was taken.
+          restoreDataBackup(database, version);
+          if (live) await startServices();
+          report({
+            status: "failed",
+            revision: checkout.remote,
+            message: `Workbench update to ${target} failed and was rolled back: ${describe(error).slice(0, 300)}`,
+            at: new Date().toISOString(),
+          });
+        } catch (rollback) {
+          console.error(
+            `Workbench rollback failed; stopping: ${describe(rollback)}`,
+          );
+          exitCode = 1;
+          void shutdown();
+        }
+      } finally {
+        // The checkout's own file events must not restart services again.
+        await new Promise((done) => setTimeout(done, 1000));
+        changed.clear();
+        clearTimeout(flushTimer);
+        updating = false;
+      }
+    });
   const watchSources = () => {
-    const changed = new Set<string>();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const flush = () => {
+      if (updating) return;
       const files = [...changed];
       changed.clear();
       const touches = (entry: string) => {
@@ -244,37 +484,26 @@ async function start(withAgents: boolean, develop = false) {
         resolve(root, directory),
         { recursive: true },
         (_event, name) => {
-          if (!name || !/\.tsx?$/.test(name)) return;
+          if (!name || !/\.tsx?$/.test(name) || updating) return;
           changed.add(resolve(root, directory, name));
-          clearTimeout(timer);
-          timer = setTimeout(flush, 300);
+          clearTimeout(flushTimer);
+          flushTimer = setTimeout(flush, 300);
         },
       ).unref();
   };
-  startApp();
   try {
-    let ready = false;
-    for (let i = 0; i < 100 && !stopping; i++) {
-      try {
-        const response = await fetch(
-          `http://127.0.0.1:${config.port}/api/health`,
-          { signal: AbortSignal.timeout(1000) },
-        );
-        if (response.ok) {
-          ready = true;
-          break;
-        }
-      } catch {
-        /* Wait for the child listener. */
-      }
-      await new Promise((done) => setTimeout(done, 100));
+    if (config.autoUpdate) {
+      origin = await git(["remote", "get-url", "origin"]).catch(() => "");
+      // Catch up before starting, so the services start on the current main.
+      if (!process.env.WORKBENCH_UPDATED_TO) await hostUpdate("start");
+      if (successor) return await done;
     }
-    if (stopping) return;
-    if (!ready) throw new Error("The local application did not become ready.");
-    if (withAgents) startWorker();
+    await startServices();
     if (develop) watchSources();
+    if (config.autoUpdate)
+      setInterval(() => void hostUpdate("a poll"), 60_000).unref();
     console.log(
-      `\nWorkspace: ${config.origin}\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}Press Ctrl+C to stop.\n`,
+      `\nWorkspace: ${config.origin}\nSign in once with: ${localSignIn(config.origin, config.workerToken)}\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
     );
     await done;
   } catch (error) {
@@ -286,7 +515,7 @@ async function start(withAgents: boolean, develop = false) {
 try {
   if (action === "setup")
     console.log(
-      `Local configuration: ${config.envFile}\nOpen the workspace with npm run local. Agent readiness: npm run local:doctor.`,
+      `Local configuration: ${config.envFile}\nSign in once with: ${localSignIn(config.origin, config.workerToken)}\nOpen the workspace with npm run local. Agent readiness: npm run local:doctor.`,
     );
   else if (action === "doctor") {
     const checks = await localChecks(config);
@@ -330,6 +559,21 @@ try {
       "docker",
       loginArgs(config, provider, !!process.stdin.isTTY),
     );
+  } else if (action === "api") {
+    // Host tools read owner diagnostics through the launcher, which signs the
+    // request without revealing the owner key.
+    // Git Bash rewrites a leading /api/... into a Windows path; keep the API part.
+    const argument = (process.argv[3] || "/api/state").replaceAll("\\", "/");
+    const path = "/" + argument.slice(argument.search(/api\//));
+    if (!argument.includes("api/") || !/^\/api\/[\w/?=&.-]*$/.test(path))
+      throw new Error("Use npm run local:api -- /api/<path>.");
+    const response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
+      headers: {
+        cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken)}`,
+      },
+    });
+    console.log(await response.text());
+    process.exitCode = response.ok ? 0 : 1;
   } else if (action === "start") await start(false);
   else if (action === "agents") await start(true);
   else if (action === "dev") await start(true, true);

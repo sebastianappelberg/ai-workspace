@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 import { createServer } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Store } from "../server/store.ts";
+import { Store, entity } from "../server/store.ts";
+import { hostNoticeSchema } from "../server/validation.ts";
+import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
@@ -15,8 +17,10 @@ import { createGitHubConnection } from "../server/github.ts";
 const port = Number(process.env.BROWSER_PORT || 4173),
   previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2);
 const root = mkdtempSync(resolve(tmpdir(), "workbench-browser-"));
-const store = new Store(resolve(root, "workbench.sqlite")),
-  domain = new Domain(store);
+const database = resolve(root, "workbench.sqlite");
+const store = new Store(database);
+migrate(store, database);
+const domain = new Domain(store);
 const settings = store.require("settings", "settings");
 store.put("settings", {
   ...settings,
@@ -74,16 +78,32 @@ let previewVersion = 0;
 // Like the runtime, saved files become a commit labelled by what changed.
 const unsaved = new Set<string>();
 let commits = 0;
+const dataResets: string[] = [];
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
     if (op === "prepare")
       return {
         status: "ready",
         services: [
-          { port: 5173, target: `http://127.0.0.1:${previewAppPort}` },
+          {
+            port: 5173,
+            target: `http://127.0.0.1:${previewAppPort}`,
+            url: `http://s-${session.id}.localhost:${previewAppPort}`,
+          },
         ],
         definition: e.definition,
       };
+    if (op === "save-data")
+      return {
+        snapshot: `s${Date.now().toString(36)}`,
+        volumes: ["home"],
+        savedAt: new Date().toISOString(),
+        savedFrom: session.id,
+      };
+    if (op === "reset-data") {
+      dataResets.push(session.id);
+      return { status: "sleeping", services: [] };
+    }
     if (op === "checkpoint") {
       if (!unsaved.size)
         return {
@@ -103,13 +123,16 @@ const gateway: Gateway = {
       return [...files.keys()].filter(
         (path) => input?.includeIgnored || !path.startsWith("tmp/"),
       );
-    if (op === "refresh")
+    if (op === "refresh") {
+      if (e.status !== "ready")
+        throw new Error("Prepare the environment before refreshing its preview");
       return {
         status: "ready",
         definition: e.definition,
         services: e.services,
         previewRevision: String(++previewVersion),
       };
+    }
     if (op === "read") {
       const f = files.get(input.path);
       if (!f) throw new Error("File not found");
@@ -280,6 +303,19 @@ app.post("/api/test/main-push", async (c) => {
       commitUrl: `https://github.com/fixture/app/compare/${view.delivery.mainRevision}...${view.delivery.reviewedRevision}`,
     }),
   });
+});
+app.get("/api/test/data-resets", (c) => c.json(dataResets));
+// What the launcher reports over IPC when it updates its own checkout.
+app.post("/api/test/host-update", async (c) => {
+  const notice = hostNoticeSchema.parse(await c.req.json());
+  store.transaction(() => {
+    store.put("meta", {
+      ...entity("host:update"),
+      value: JSON.stringify(notice),
+    });
+    store.event("host.updated", {});
+  });
+  return c.json({ ok: true });
 });
 app.post("/api/test/github", async (c) => {
   const { step } = await c.req.json();

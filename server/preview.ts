@@ -7,14 +7,14 @@ import type { Duplex } from "node:stream";
 import httpProxy from "http-proxy";
 import type { Store } from "./store.ts";
 import type { Config } from "./auth.ts";
-import { previewSession, previewAccess } from "./app.ts";
+import { previewSession, previewAccess, previewTarget } from "./app.ts";
 
 function stripGatewayCookies(request: ClientRequest) {
   const value = String(request.getHeader("cookie") || "")
     .split(";")
     .filter(
       (part) =>
-        !/^\s*(?:workbench_preview|workspace_session|workspace_oauth)\s*=/.test(
+        !/^\s*(?:workbench_preview|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
           part,
         ),
     )
@@ -46,7 +46,7 @@ export function previewGateway(store: Store, config: Config) {
     )
       return;
     const service = env.services.find((x) => x.port === port);
-    if (service && !/^http:\/\/127\.0\.0\.1:\d+$/.test(service.target)) return;
+    if (service && !previewTarget(service.target, config)) return;
     if (service) {
       store.put("environments", {
         ...env,

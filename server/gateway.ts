@@ -29,7 +29,8 @@ export class WorkerGateway implements Gateway {
         },
         body: JSON.stringify({ operation, session, environment, input }),
         signal: AbortSignal.timeout(
-          operation === "prepare" ? 600_000 : 120_000,
+          // Both may wait for a preview to build and start.
+          ["prepare", "refresh"].includes(operation) ? 600_000 : 120_000,
         ),
       });
     } catch {

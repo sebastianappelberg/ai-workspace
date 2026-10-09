@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { Runtime, hash } from "./runtime.ts";
+import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
   credentials,
@@ -62,7 +63,14 @@ const config: WorkerConfig = {
   codexAuthFile: process.env.CODEX_AUTH_FILE,
   claudeCredentialsFile: process.env.CLAUDE_CREDENTIALS_FILE,
   deliveryToken: process.env.DELIVERY_TOKEN,
+  publishHost: process.env.PUBLISH_HOST || undefined,
+  previewPorts: process.env.PREVIEW_PORTS
+    ? (process.env.PREVIEW_PORTS.split("-").map(Number) as [number, number])
+    : undefined,
+  engineImage: process.env.ENGINE_IMAGE || undefined,
 };
+// Agents reach the tools endpoint here; a remote engine needs its own address.
+const toolsUrl = `${process.env.WORKER_PUBLIC_URL || `http://host.docker.internal:${process.env.WORKER_PORT || 3081}`}/tools`;
 const runtime = new Runtime(config),
   terminals = new Terminals(runtime),
   workerId = randomUUID(),
@@ -203,6 +211,8 @@ async function operate(operation: string, id: string, input: any) {
       ensure(!s.writer && !s.activeExecutionId, "Environment is busy", 409);
       await runtime.sleep(id);
       return runtime.resetData(id);
+    case "save-data":
+      return saveProjectData(runtime, id, p);
     default:
       throw new DomainError("Unsupported environment operation");
   }
@@ -320,7 +330,13 @@ app.post("/tools", async (c) => {
         runtime.state(s.id)?.definition ?? state.environment.definition,
       );
     await runtime.configure(s.id, definition);
-    const { state: result, error } = await runtime.prepareChecked(state);
+    // An explicit retry gets the full wait even after an earlier timeout.
+    const { state: result, error } = await runtime.prepareChecked(
+      state,
+      undefined,
+      undefined,
+      { fullPreviewWait: true },
+    );
     await api(`/executions/${e.id}/evidence`, {
       leaseToken: e.leaseToken,
       environment: { ...pickEnvironment(result), error },
@@ -492,10 +508,29 @@ async function execute(job: Job) {
           services: [],
         },
       });
+    // Preparation runs before the harness starts, so its steps are the turn's first activity.
+    let prepared = false;
+    const progress = (
+      title: string,
+      kind: ActivityEntry["kind"] = "event",
+      detail?: string,
+    ) => {
+      record({ kind, title, detail });
+      latestProgress = title;
+      dirty = true;
+      void heartbeat();
+    };
     let { state, error: environmentError } = await runtime.prepareChecked(
       job,
       config.deliveryToken || (await api("/github/token")).token,
+      (title, detail) => {
+        prepared = true;
+        progress(title, "event", detail);
+      },
     );
+    if (environmentError)
+      progress("Environment preparation failed", "error", environmentError);
+    else if (prepared) progress("Environment ready; starting the agent");
     await evidence({
       environment: { ...pickEnvironment(state), error: environmentError },
     });
@@ -675,21 +710,23 @@ async function execute(job: Job) {
         "/tmp:rw,nosuid,noexec,size=512m",
         "--network",
         runtime.name(id, "network"),
-        "--add-host",
-        "host.docker.internal:host-gateway",
+        ...(process.env.WORKER_PUBLIC_URL
+          ? []
+          : ["--add-host", "host.docker.internal:host-gateway"]),
         "-e",
         "HOME=/home/agent",
         "-e",
         "CODEX_HOME=/home/agent/.codex",
         "-e",
         "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+        ...(await runtime.cacheArgs(job.project.id, state.definition.caches)),
         ...Object.entries(state.definition.variables).flatMap(
           ([key, value]) => ["-e", `${key}=${value}`],
         ),
         "-e",
         `WORKBENCH_CAPABILITY=${cap}`,
         "-e",
-        `WORKBENCH_TOOLS_URL=http://host.docker.internal:${process.env.WORKER_PORT || 3081}/tools`,
+        `WORKBENCH_TOOLS_URL=${toolsUrl}`,
         "--mount",
         `type=bind,src=${snapshot.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
         "--mount",
@@ -1052,6 +1089,29 @@ async function maintenance() {
               ? await publishMain(runtime, claimed, secret)
               : await publish(runtime, claimed, secret);
           await api(`/deliveries/${d.id}`, result);
+          if (
+            claimed.delivery.mode === "merge_main" &&
+            result.status === "merged"
+          ) {
+            // The owner opted in to new sessions starting from merged data.
+            if (claimed.project.data?.promoteOnMerge)
+              await saveProjectData(runtime, d.sessionId, claimed.project)
+                .then((saved) =>
+                  api(`/projects/${claimed.project.id}/data`, saved),
+                )
+                .catch((error) =>
+                  console.error(
+                    `Could not update project data after merging: ${redact(String(error))}`,
+                  ),
+                );
+            // The local launcher updates itself when this was its own origin.
+            process.send?.({
+              type: "main-published",
+              remote: claimed.project.repositories.find(
+                (r) => r.id === claimed.session.repositoryId,
+              )?.remote,
+            });
+          }
         } finally {
           clearInterval(lease);
         }

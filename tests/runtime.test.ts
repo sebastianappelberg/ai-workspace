@@ -12,6 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { Runtime, hash } from "../server/runtime.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
@@ -472,4 +474,606 @@ test("checkpoints are labelled by the commit they create, or by the moment when 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+// Records Docker calls and keeps just enough container and volume state.
+function fakeDocker() {
+  const calls: string[][] = [],
+    containers = new Set<string>(),
+    volumes = new Set<string>();
+  const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+  const missing = { code: 1, stdout: "", stderr: "No such object" };
+  const run: typeof command = async (cmd, args, options) => {
+    if (cmd !== "docker") return command(cmd, args, options);
+    calls.push(args);
+    const last = args.at(-1)!;
+    if (args[0] === "volume" && args[1] === "inspect")
+      return volumes.has(last) ? ok() : missing;
+    if (args[0] === "volume" && args[1] === "create") volumes.add(last);
+    if (args[0] === "volume" && args[1] === "rm") volumes.delete(last);
+    if (args[0] === "volume" && args[1] === "ls")
+      return ok([...volumes].join("\n"));
+    if (args[0] === "inspect")
+      return containers.has(last)
+        ? ok(args.some((a) => a.includes(".IPAddress")) ? "172.24.0.2" : "true")
+        : missing;
+    if (args[0] === "run" && args.includes("-d"))
+      containers.add(args[args.indexOf("--name") + 1]);
+    if (args[0] === "rm") containers.delete(last);
+    if (args[0] === "image") return ok("PATH=/usr/local/bin:/usr/bin:/bin\n");
+    return ok("true");
+  };
+  const started = (name: string) =>
+    calls.find((a) => a[0] === "run" && a[a.indexOf("--name") + 1] === name);
+  return { calls, containers, volumes, run, started };
+}
+function fixtureSession(id: string, definition: any, project: any = {}) {
+  return {
+    session: { id } as any,
+    environment: { definition, branch: `workbench/${id}` } as any,
+    project: { id: "project-1", repositories: [], ...project } as any,
+  };
+}
+test("new sessions clone a shared mirror and fetch only upstream changes", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-mirror-"));
+  try {
+    const calls: string[][] = [];
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "test" },
+      async (cmd, args, options) => {
+        if (cmd === "git") calls.push(args);
+        return command(cmd, args, options);
+      },
+    );
+    const source = resolve(root, "source");
+    mkdirSync(source);
+    const commit = async (file: string) => {
+      writeFileSync(resolve(source, file), file);
+      for (const args of [
+        ["add", file],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file],
+      ])
+        assert.equal((await command("git", args, { cwd: source })).code, 0);
+    };
+    assert.equal(
+      (await command("git", ["init", "-q", "-b", "main"], { cwd: source }))
+        .code,
+      0,
+    );
+    await commit("first.txt");
+    const remote = pathToFileURL(source).href;
+    const project = {
+      repositories: [{ id: "repo", name: "s", remote }],
+    } as any;
+    await r.initialize("first", project, "repo", "token");
+    await commit("second.txt");
+    await r.initialize("second", project, "repo", "token");
+    assert.equal(
+      calls.filter((a) => a.includes("clone") && a.includes(remote)).length,
+      1,
+    );
+    assert.ok(calls.some((a) => a.includes("fetch") && a.includes(remote)));
+    assert.equal(
+      calls.filter(
+        (a) =>
+          a.includes("clone") &&
+          a.includes(r.mirror(remote)) &&
+          !a.includes(remote),
+      ).length,
+      2,
+    );
+    assert.ok(existsSync(resolve(r.repo("second"), "second.txt")));
+    assert.ok(!existsSync(resolve(r.repo("first"), "second.txt")));
+    // A mirror whose clone never completed is replaced, not trusted.
+    rmSync(resolve(r.mirror(remote), "workbench-complete"));
+    await r.initialize("third", project, "repo", "token");
+    assert.equal(
+      calls.filter((a) => a.includes("clone") && a.includes(remote)).length,
+      2,
+    );
+    assert.ok(existsSync(resolve(r.repo("third"), "second.txt")));
+    // The session's own Git configuration never points at the mirror.
+    assert.ok(
+      readFileSync(
+        resolve(r.directory("second"), "git", "config"),
+        "utf8",
+      ).includes(`url = ${remote}`),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("runtimes get project caches, stable preview ports, data volumes and a one-time seed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-prepare-args-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      {
+        root,
+        repositoryRoot: root,
+        image: "agent",
+        previewPorts: [42100, 42199],
+      },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [5173],
+      volumes: [{ name: "home", mount: "/data" }],
+      seed: "node seed.js",
+    };
+    const first = await r.prepareChecked(fixtureSession("one", definition));
+    assert.equal(first.error, undefined);
+    const run = docker.started("workbench-one-runtime")!.join(" ");
+    const port = r.state("one")!.publicPorts![5173];
+    assert.ok(port >= 42100 && port <= 42199);
+    assert.ok(run.includes(`-p 127.0.0.1:${port}:5173`));
+    assert.ok(
+      run.includes(`WORKBENCH_PUBLIC_URL_5173=http://s-one.localhost:${port}`),
+    );
+    assert.ok(
+      run.includes(
+        "type=volume,src=workbench-cache-project-1-npm,dst=/var/cache/workbench/npm -e npm_config_cache=/var/cache/workbench/npm",
+      ),
+    );
+    assert.ok(
+      run.includes(
+        "PLAYWRIGHT_BROWSERS_PATH=/var/cache/workbench/ms-playwright",
+      ),
+    );
+    assert.ok(
+      run.includes("type=volume,src=workbench-one-data-home,dst=/data"),
+    );
+    // New volumes belong to the runtime user; the seed ran exactly once.
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a.includes("chown") &&
+          a.includes("type=volume,src=workbench-one-data-home,dst=/volume"),
+      ),
+    );
+    const seeds = () =>
+      docker.calls.filter((a) => a[0] === "exec" && a.at(-1) === "node seed.js")
+        .length;
+    assert.equal(seeds(), 1);
+    assert.ok(!existsSync(resolve(r.directory("one"), "seed.pending")));
+    await r.sleep("one");
+    docker.containers.delete("workbench-one-runtime");
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.equal(seeds(), 1);
+    // A replaced container keeps its port; another session gets its own.
+    assert.equal(r.state("one")!.publicPorts![5173], port);
+    await r.prepareChecked(fixtureSession("two", definition));
+    assert.notEqual(r.state("two")!.publicPorts![5173], port);
+    // Saved project data replaces the seed for new sessions.
+    await r.prepareChecked(
+      fixtureSession("three", definition, {
+        data: { snapshot: "abc", volumes: ["home"] },
+      }),
+    );
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a.includes(
+            "type=volume,src=workbench-project-project-1-abc-data-home,dst=/from,readonly",
+          ) && a.includes("type=volume,src=workbench-three-data-home,dst=/to"),
+      ),
+    );
+    assert.equal(seeds(), 2);
+    // Resetting data recreates the volumes, so the seed runs again.
+    await r.resetData("two");
+    assert.ok(!docker.volumes.has("workbench-two-data-home"));
+    await r.prepareChecked(fixtureSession("two", definition));
+    assert.equal(seeds(), 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("declared caches are shared by the project's sessions alongside built-in toolchain caches", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-cache-args-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      caches: ["bazel"],
+      variables: { BAZEL_CACHE: "/var/cache/workbench/bazel" },
+    };
+    for (const id of ["one", "two"]) {
+      const prepared = await r.prepareChecked(fixtureSession(id, definition));
+      assert.equal(prepared.error, undefined);
+      const run = docker.started(`workbench-${id}-runtime`)!.join(" ");
+      for (const mount of [
+        "type=volume,src=workbench-cache-project-1-bazel,dst=/var/cache/workbench/bazel",
+        "type=volume,src=workbench-cache-project-1-go-build,dst=/var/cache/workbench/go-build -e GOCACHE=/var/cache/workbench/go-build",
+        "type=volume,src=workbench-cache-project-1-go-mod,dst=/var/cache/workbench/go-mod -e GOMODCACHE=/var/cache/workbench/go-mod",
+        "type=volume,src=workbench-cache-project-1-pip,dst=/var/cache/workbench/pip -e PIP_CACHE_DIR=/var/cache/workbench/pip",
+      ])
+        assert.ok(run.includes(mount), mount);
+    }
+    // Changing the caches recreates the runtime container with its new mounts.
+    await r.configure("one", { ...definition, caches: [] });
+    assert.ok(
+      docker.calls.some((a) => a.join(" ") === "rm -f workbench-one-runtime"),
+    );
+    for (const caches of [
+      ["npm"],
+      ["ms-playwright"],
+      ["go-build"],
+      ["pip"],
+      ["a", "a"],
+      ["Go"],
+    ])
+      assert.equal(
+        definitionSchema.safeParse({ ...definition, caches }).success,
+        false,
+        caches.join(","),
+      );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("preparation reports only the steps that run", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-phases-"));
+  try {
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      fakeDocker().run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      setup: "go mod download",
+    };
+    const steps: string[] = [];
+    const phase = (title: string, detail?: string) =>
+      steps.push(detail ? `${title}: ${detail}` : title);
+    await r.prepareChecked(fixtureSession("s", definition), undefined, phase);
+    assert.deepEqual(steps, [
+      "Cloning the repository",
+      "Starting the runtime container: workspace-agent:local",
+      "Running setup: go mod download",
+    ]);
+    // A running, ready environment has nothing to prepare.
+    steps.length = 0;
+    await r.prepareChecked(fixtureSession("s", definition), undefined, phase);
+    assert.deepEqual(steps, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a preview is awaited while its process runs and fails once the process exits", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-wait-"));
+  const server = createServer((_, response) => response.end("ok"));
+  try {
+    let running = true;
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) =>
+        cmd === "docker" &&
+        args[0] === "exec" &&
+        args.some((a) => a.includes("/proc/net/tcp"))
+          ? { code: running ? 0 : 1, stdout: "", stderr: "" }
+          : docker.run(cmd, args, options),
+    );
+    mkdirSync(resolve(r.directory("s"), "logs"), { recursive: true });
+    writeFileSync(
+      resolve(r.directory("s"), "logs", "preview.log"),
+      "compile error: missing package\n",
+    );
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const port = (server.address() as AddressInfo).port;
+    server.close();
+    const services = [{ port: 5173, target: `http://127.0.0.1:${port}` }];
+    // A slow build keeps the port closed past several polls before listening.
+    setTimeout(() => server.listen(port, "127.0.0.1"), 1500);
+    await r.awaitPreview("s", services, 30_000);
+    server.close();
+    running = false;
+    await assert.rejects(
+      r.awaitPreview("s", services, 30_000),
+      /exited before port 5173 opened\. compile error: missing package/,
+    );
+    running = true;
+    await assert.rejects(
+      r.awaitPreview("s", services, 600),
+      /did not open within 1 seconds/,
+    );
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a broken preview stops blocking turns: loopback listeners fail at once, repeat timeouts are short and rebuilds restart it", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-repeat-"));
+  const server = createServer((_, response) => response.end("ok"));
+  try {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const port = (server.address() as AddressInfo).port;
+    server.close();
+    let probe = 0;
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (cmd === "docker" && args[0] === "port")
+          return { code: 0, stdout: `127.0.0.1:${port}\n`, stderr: "" };
+        if (
+          cmd === "docker" &&
+          args[0] === "exec" &&
+          args.some((a) => a.includes("/proc/net/tcp"))
+        ) {
+          docker.calls.push(args);
+          return { code: probe, stdout: "", stderr: "" };
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    r.previewWait = { start: 1500, repeat: 600 };
+    const definition = {
+      ...defaultDefinition(),
+      ports: [5173],
+      refresh: "npm run build",
+      start: "npm start",
+    };
+    const steps: string[] = [];
+    const phase = (title: string) => steps.push(title);
+    const first = await r.prepareChecked(
+      fixtureSession("s", definition),
+      undefined,
+      phase,
+    );
+    assert.match(first.error!, /did not open within 2 seconds/);
+    assert.ok(!steps.includes("Checking the preview briefly"));
+    // Unchanged code and definition: the next turn checks only briefly.
+    steps.length = 0;
+    const repeated = await r.prepareChecked(
+      fixtureSession("s", definition),
+      undefined,
+      phase,
+    );
+    assert.match(repeated.error!, /did not open within 1 seconds/);
+    assert.ok(steps.includes("Checking the preview briefly"));
+    // An explicit environment retry still waits the full time.
+    const retried = await r.prepareChecked(
+      fixtureSession("s", definition),
+      undefined,
+      undefined,
+      { fullPreviewWait: true },
+    );
+    assert.match(retried.error!, /did not open within 2 seconds/);
+    // The rebuild restarts a preview left running by an earlier attempt.
+    const order = docker.calls
+      .filter((a) => a[0] === "exec")
+      .map((a) =>
+        a.at(-1) === "npm run build"
+          ? "refresh"
+          : a.some((x) => x.includes("signal.SIGTERM"))
+            ? "stop"
+            : undefined,
+      )
+      .filter(Boolean);
+    assert.deepEqual(order.slice(0, 2), ["refresh", "stop"]);
+    // A listener only the container can reach fails without waiting.
+    probe = 3;
+    r.previewWait = { start: 60_000, repeat: 60_000 };
+    const started = Date.now();
+    const loopback = await r.prepareChecked(fixtureSession("s", definition));
+    assert.match(
+      loopback.error!,
+      /listens only on loopback inside the container.*0\.0\.0\.0:5173/,
+    );
+    assert.ok(Date.now() - started < 10_000);
+    // Once the preview opens, the timeout is forgotten.
+    probe = 0;
+    await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
+    const ready = await r.prepareChecked(fixtureSession("s", definition));
+    assert.equal(ready.error, undefined);
+    assert.equal(ready.state.status, "ready");
+    assert.equal(r.state("s")!.previewTimeout, undefined);
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a container engine needs the owner's permission and shares the runtime's network and paths", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-args-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      {
+        root,
+        repositoryRoot: root,
+        image: "agent",
+        previewPorts: [42200, 42299],
+      },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      volumes: [{ name: "home", mount: "/data" }],
+      engine: { preload: ["workspace-agent:local"] },
+    };
+    const refused = await r.prepareChecked(
+      fixtureSession("engine", definition),
+    );
+    assert.match(refused.error!, /owner must first allow it/);
+    assert.equal(docker.started("workbench-engine-engine"), undefined);
+    const allowed = await r.prepareChecked(
+      fixtureSession("engine", definition, { allowContainerEngine: true }),
+    );
+    assert.equal(allowed.error, undefined);
+    const engine = docker.started("workbench-engine-engine")!.join(" ");
+    assert.ok(engine.includes("--privileged"));
+    assert.ok(engine.includes("--network container:workbench-engine-runtime"));
+    for (const mount of [
+      "dst=/var/lib/docker",
+      "src=workbench-engine-engine-shared,dst=/engine",
+      "dst=/repo",
+      "src=workbench-engine-data-home,dst=/data",
+    ])
+      assert.ok(engine.includes(mount), mount);
+    const runtime = docker.started("workbench-engine-runtime")!.join(" ");
+    assert.ok(runtime.includes("DOCKER_HOST=tcp://127.0.0.1:2375"));
+    assert.ok(
+      runtime.includes("PATH=/opt/workbench-engine/bin:/usr/local/bin"),
+    );
+    assert.ok(
+      runtime.includes("src=workbench-engine-engine-shared,dst=/engine"),
+    );
+    // The engine stops before the runtime whose network it shares.
+    docker.calls.length = 0;
+    await r.sleep("engine");
+    assert.deepEqual(
+      docker.calls.filter((a) => a[0] === "stop").map((a) => a.at(-1)),
+      ["workbench-engine-engine", "workbench-engine-runtime"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("engine DNS follows the session network after recreation and reports startup failures", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-dns-"));
+  try {
+    const docker = fakeDocker();
+    let address = "172.24.0.2",
+      fail = false;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (
+          cmd === "docker" &&
+          args[0] === "inspect" &&
+          args.some((a) => a.includes(".IPAddress"))
+        ) {
+          docker.calls.push(args);
+          return { code: 0, stdout: address, stderr: "" };
+        }
+        if (
+          cmd === "docker" &&
+          args[0] === "exec" &&
+          args.some((a) => a.includes("workbench-engine-dns")) &&
+          fail
+        )
+          return {
+            code: 1,
+            stdout: "",
+            stderr:
+              "Session container-engine DNS forwarder exited; inspect engine-dns.log",
+          };
+        return docker.run(cmd, args, options);
+      },
+    );
+    const definition = { ...defaultDefinition(), ports: [], engine: true };
+    const target = fixtureSession("dns", definition, {
+      allowContainerEngine: true,
+    });
+    assert.equal((await r.prepareChecked(target)).error, undefined);
+    assert.ok(
+      docker.started("workbench-dns-engine")!.includes("--dns=172.24.0.2"),
+    );
+    assert.ok(
+      docker
+        .started("workbench-dns-runtime")!
+        .includes("net.ipv4.ip_unprivileged_port_start=0"),
+    );
+    const engines = docker.calls.filter(
+      (a) => a[0] === "run" && a.includes("workbench-dns-engine"),
+    ).length;
+    await r.startEngine("dns", definition, false);
+    assert.equal(
+      docker.calls.filter(
+        (a) => a[0] === "run" && a.includes("workbench-dns-engine"),
+      ).length,
+      engines,
+    );
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a[0] === "exec" &&
+          a.includes("workbench-dns-engine") &&
+          a
+            .at(-1)
+            ?.includes(
+              "mount --bind /run/workbench-resolv.conf /etc/resolv.conf",
+            ),
+      ),
+    );
+    await r.sleep("dns");
+    docker.containers.delete("workbench-dns-runtime");
+    docker.calls.length = 0;
+    address = "172.25.0.2";
+    assert.equal((await r.prepareChecked(target)).error, undefined);
+    assert.ok(
+      docker.started("workbench-dns-engine")!.includes("--dns=172.25.0.2"),
+    );
+    const launch = docker.calls.find(
+      (a) =>
+        a[0] === "exec" && a.some((v) => v.includes("workbench-engine-dns")),
+    )!;
+    assert.equal(launch.at(-1), address);
+    await r.sleep("dns");
+    fail = true;
+    const failure = await r.prepareChecked(target);
+    assert.equal(failure.state.status, "failed");
+    assert.match(
+      failure.error!,
+      /DNS forwarder exited; inspect engine-dns.log/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("definitions validate data volumes, seeds and engines with reserved names", () => {
+  const base = { ...defaultDefinition() };
+  assert.ok(
+    definitionSchema.safeParse({
+      ...base,
+      volumes: [{ name: "home", mount: "/data" }],
+      seed: "npm run seed",
+      engine: { preload: ["workspace-agent:local"] },
+    }).success,
+  );
+  for (const invalid of [
+    { volumes: [{ name: "home", mount: "/home/agent" }] },
+    { volumes: [{ name: "home", mount: "/var/lib/docker" }] },
+    { volumes: [{ name: "Home", mount: "/data" }] },
+    {
+      volumes: [
+        { name: "a", mount: "/data" },
+        { name: "b", mount: "/data" },
+      ],
+    },
+    {
+      volumes: [{ name: "db", mount: "/data" }],
+      services: [
+        {
+          name: "db",
+          image: "postgres:17-alpine",
+          port: 5432,
+          environment: {},
+          volume: "db",
+        },
+      ],
+    },
+    {
+      services: [
+        { name: "engine", image: "redis", port: 6379, environment: {} },
+      ],
+    },
+    { engine: { preload: ["image; rm -rf /"] } },
+    { variables: { WORKBENCH_PUBLIC_URL_5173: "http://evil.example" } },
+    { allowContainerEngine: true },
+  ])
+    assert.equal(
+      definitionSchema.safeParse({ ...base, ...invalid }).success,
+      false,
+      JSON.stringify(invalid),
+    );
 });

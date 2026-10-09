@@ -14,6 +14,7 @@
     "local:login": "node --import tsx scripts/local.ts login",
     "local:agents": "node --import tsx scripts/local.ts agents",
     "local:dev": "node --import tsx scripts/local.ts dev",
+    "local:api": "node --import tsx scripts/local.ts api",
     "dev": "concurrently -k 'node --env-file-if-exists=.env --watch --import tsx server/index.ts' 'vite --host 127.0.0.1'",
     "build": "concurrently -g -n tsc,vite \"tsc --noEmit\" \"vite build\"",
     "start": "node --env-file-if-exists=.env --import tsx server/index.ts",

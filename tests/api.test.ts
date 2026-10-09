@@ -2,8 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
-import { createApp, previewAccess, previewHost } from "../server/app.ts";
-import { digest } from "../server/auth.ts";
+import {
+  createApp,
+  previewAccess,
+  previewHost,
+  previewTarget,
+} from "../server/app.ts";
+import {
+  digest,
+  localOwnerCookie,
+  localOwnerKey,
+  localSignIn,
+} from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
 import { defaultDefinition } from "../shared/types.ts";
@@ -14,6 +24,7 @@ const config: Config = {
   workerToken: "worker-test-secret",
   dataDir: "/tmp/test",
 };
+const ownerCookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
 const model = (harness: "codex" | "claude") => ({
   harness,
   model: "test-model",
@@ -49,6 +60,13 @@ function setup() {
           revision: writes ? String(writes).padStart(40, "0") : "a".repeat(40),
         };
       if (op === "read") return { content: "file", version: "v" };
+      if (op === "save-data")
+        return {
+          snapshot: "snap1",
+          volumes: ["home"],
+          savedAt: "2026-10-01T00:00:00.000Z",
+          savedFrom: s.id,
+        };
       if (op === "prepare")
         return {
           status: "ready",
@@ -69,6 +87,7 @@ function setup() {
       headers: {
         origin: config.origin,
         "content-type": "application/json",
+        cookie: ownerCookie,
         ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -670,6 +689,70 @@ test("release continues queued work without a separate resume, and PR summary up
   );
 });
 
+test("releasing manual control checkpoints and resumes queued work without refreshing an unprepared preview", async () => {
+  for (const status of [
+    "new",
+    "failed",
+    "sleeping",
+    "preparing",
+    "ready",
+  ] as const) {
+    const { request, domain, store, session, calls } = setup();
+    try {
+      const initial = domain.claim()!;
+      domain.complete(initial.execution.id, initial.execution.leaseToken!, {
+        status: "succeeded",
+        output: "Done",
+      });
+      assert.equal(
+        (await request(`/api/sessions/${session.id}/control`, "POST")).status,
+        200,
+      );
+      const environment = store.require("environments", session.id);
+      store.put("environments", {
+        ...environment,
+        status,
+        error: status === "failed" ? "Preview setup needs a login" : undefined,
+        definition: { ...environment.definition, refresh: "npm run build" },
+      });
+      domain.message(session.id, "local-owner", {
+        content: "Continue the work",
+        requestId: "after-manual",
+        attachments: [],
+      });
+      calls.length = 0;
+      const response = await request(
+        `/api/sessions/${session.id}/control`,
+        "DELETE",
+      );
+      assert.equal(response.status, 200, status);
+      const released = await response.json();
+      assert.equal(released.writer, null);
+      assert.equal(released.status, "queued");
+      assert.deepEqual(
+        calls.map((call) => call.op),
+        status === "ready"
+          ? ["terminal-close", "checkpoint", "refresh"]
+          : ["terminal-close", "checkpoint"],
+      );
+      assert.equal(store.require("environments", session.id).status, status);
+      assert.equal(
+        store.require("environments", session.id).revision,
+        "a".repeat(40),
+      );
+      if (status === "failed")
+        assert.equal(
+          store.require("environments", session.id).error,
+          "Preview setup needs a login",
+        );
+      assert.ok(store.list("checkpoints", { sessionId: session.id }).length);
+      assert.ok(domain.claim());
+    } finally {
+      store.close();
+    }
+  }
+});
+
 test("explicit preview refresh reaches the worker and rejects active execution", async () => {
   const { request, domain, session, calls } = setup();
   const job = domain.claim()!;
@@ -1011,4 +1094,165 @@ test("harness activity is recorded in order, redacted, bounded and readable only
     store.require("executions", job.execution.id).activityCount,
     5000,
   );
+});
+test("local development trusts the launcher's owner cookie, never a localhost Host header", async () => {
+  const { app } = setup();
+  const state = (headers: Record<string, string> = {}) =>
+    app.request(config.origin + "/api/state", { headers });
+  assert.equal((await state({ host: "localhost:3080" })).status, 401);
+  // Browsers share cookies across ports, so another port's key is not accepted.
+  assert.equal(
+    (
+      await state({
+        cookie: `workbench_local_3999=${localOwnerKey(config.workerToken!)}`,
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (await app.request(config.origin + "/auth/local?key=wrong")).status,
+    403,
+  );
+  const signIn = await app.request(
+    localSignIn(config.origin, config.workerToken!),
+  );
+  assert.equal(signIn.status, 302);
+  const cookie = signIn.headers.get("set-cookie")!;
+  assert.match(cookie, /^workbench_local_3080=[a-f0-9]{64};.*HttpOnly/);
+  assert.equal((await state({ cookie: cookie.split(";")[0] })).status, 200);
+});
+test("project data and the container engine are owner settings agents cannot change", async () => {
+  const { request, domain, session, project, store, calls } = setup();
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  assert.equal(
+    (
+      await request(`/api/projects/${project.id}`, "PATCH", {
+        allowContainerEngine: true,
+        data: { promoteOnMerge: true },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    store.require("projects", project.id).allowContainerEngine,
+    true,
+  );
+  // An agent's environment definition cannot carry owner settings.
+  domain.message(session.id, "local-owner", {
+    content: "Change the environment",
+    attachments: [],
+    requestId: "edit",
+    mode: "build",
+  });
+  const first = domain.claim()!;
+  domain.complete(first.execution.id, first.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const edit = domain.claim()!;
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    allowContainerEngine: false,
+    data: { promoteOnMerge: false },
+  });
+  for (const body of [
+    {
+      definition: { ...defaultDefinition(), allowContainerEngine: true },
+    },
+    {
+      definition: { ...defaultDefinition(), engine: true },
+      allowContainerEngine: true,
+      data: { promoteOnMerge: true },
+    },
+  ])
+    await request(
+      `/api/worker/executions/${edit.execution.id}/project-definition`,
+      "POST",
+      { leaseToken: edit.execution.leaseToken, ...body },
+      worker,
+    );
+  const after = store.require("projects", project.id);
+  assert.equal(after.allowContainerEngine, false);
+  assert.equal(after.data?.promoteOnMerge, false);
+  // Saving records the worker's immutable snapshot on the project.
+  const saved = await request(
+    `/api/sessions/${session.id}/data/save-default`,
+    "POST",
+  );
+  assert.equal(saved.status, 200);
+  assert.deepEqual(store.require("projects", project.id).data, {
+    promoteOnMerge: false,
+    snapshot: "snap1",
+    volumes: ["home"],
+    savedAt: "2026-10-01T00:00:00.000Z",
+    savedFrom: session.id,
+  });
+  // The worker may only promote merged data while the owner opts in.
+  const promote = () =>
+    request(
+      `/api/worker/projects/${project.id}/data`,
+      "POST",
+      {
+        snapshot: "snap2",
+        volumes: ["home"],
+        savedAt: "2026-10-02T00:00:00.000Z",
+        savedFrom: session.id,
+      },
+      worker,
+    );
+  assert.equal((await promote()).status, 409);
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    data: { promoteOnMerge: true },
+  });
+  assert.equal((await promote()).status, 200);
+  assert.equal(store.require("projects", project.id).data?.snapshot, "snap2");
+  // Reset waits for the agent, then recreates the data and prepares again.
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/data/reset`, "POST")).status,
+    409,
+  );
+  domain.complete(edit.execution.id, edit.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  calls.length = 0;
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/data/reset`, "POST")).status,
+    200,
+  );
+  assert.deepEqual(
+    calls.map((c) => c.op),
+    ["reset-data", "prepare"],
+  );
+});
+test("the overview reports the launcher's latest update of its checkout", async () => {
+  const { request, store } = setup();
+  assert.equal(
+    (await (await request("/api/state")).json()).hostUpdate,
+    undefined,
+  );
+  const notice = {
+    status: "skipped",
+    revision: "abc1234",
+    message:
+      "Workbench update to abc1234 skipped: the host checkout has local changes.",
+    at: "2026-10-01T00:00:00.000Z",
+  };
+  store.put("meta", {
+    ...entity("host:update"),
+    value: JSON.stringify(notice),
+  });
+  assert.deepEqual(
+    (await (await request("/api/state")).json()).hostUpdate,
+    notice,
+  );
+});
+test("the preview gateway proxies only to published loopback or engine ports", () => {
+  assert.equal(previewTarget("http://127.0.0.1:41000", config), true);
+  assert.equal(previewTarget("http://engine:41000", config), false);
+  assert.equal(previewTarget("http://169.254.169.254:80", config), false);
+  assert.equal(
+    previewTarget("http://engine:41000", { ...config, publishHost: "engine" }),
+    true,
+  );
+  assert.equal(previewTarget("http://127.0.0.1:41000/path", config), false);
 });

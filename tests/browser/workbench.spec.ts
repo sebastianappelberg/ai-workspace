@@ -1,5 +1,133 @@
 import { test, expect } from "./fixtures.ts";
 
+test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Terminal sizing" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Check terminal sizing",
+        requestId: "terminal-sizing",
+      },
+    })
+  ).json();
+  let rows = 0;
+  const inputs: string[] = [];
+  await page.routeWebSocket(
+    `**/api/sessions/${session.id}/terminal`,
+    (socket) => {
+      socket.onMessage((data) => {
+        const message = JSON.parse(String(data));
+        if (message.rows) {
+          rows = message.rows;
+          socket.send(
+            "\x1b[2J\x1b[H" +
+              Array.from(
+                { length: rows - 1 },
+                (_, i) => `Output line ${i + 1}`,
+              ).join("\r\n") +
+              "\r\n$ ",
+          );
+        }
+        if (message.input) {
+          inputs.push(message.input);
+          socket.send(message.input);
+        }
+      });
+    },
+  );
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Take manual control", exact: true })
+    .click();
+  const screen = page.locator(".shell .xterm-screen");
+  await expect(screen).toBeVisible();
+  const visible = async () => {
+    await expect.poll(() => rows).toBeGreaterThan(1);
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const shell = document
+            .querySelector(".shell")!
+            .getBoundingClientRect();
+          const screen = document
+            .querySelector(".shell .xterm-screen")!
+            .getBoundingClientRect();
+          return (
+            screen.bottom <= shell.bottom - 14 && screen.bottom <= innerHeight
+          );
+        }),
+      )
+      .toBe(true);
+  };
+  await visible();
+  await page.setViewportSize({ width: 1100, height: 420 });
+  await visible();
+  await page.setViewportSize({ width: 390, height: 600 });
+  await page.locator(".mobile-tabs").getByRole("button").nth(1).click();
+  await visible();
+  await screen.click();
+  const paste = "echo terminal-paste-check";
+  await page
+    .locator(".shell .xterm-helper-textarea")
+    .evaluate((element, text) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, paste);
+  await expect.poll(() => inputs.join("")).toContain(paste);
+  await visible();
+  // An environment with a rebuild command has not been prepared yet. Owner
+  // control must still be releasable after inspecting or repairing its shell.
+  const current = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const configured = {
+    ...current.environment.definition,
+    refresh: "npm run build",
+  };
+  const configuration = await request.patch(
+    `/api/sessions/${session.id}/environment`,
+    {
+      headers,
+      data: { definition: configured },
+    },
+  );
+  expect(configuration.ok()).toBe(true);
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Release control", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Take manual control", exact: true }),
+  ).toBeVisible();
+  const released = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  expect(released.session.writer).toBeNull();
+  expect(released.environment.status).not.toBe("ready");
+});
+
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
   baseURL,
   page,
@@ -1501,4 +1629,102 @@ test("Changes shows the running change summary and notes when code moved past it
   await expect(summary).toContainText(
     "Summary may be out of date — code changed since it was written.",
   );
+});
+test("project data saves, resets and opens the preview in its own tab", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Signed-in app" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      definition: {
+        ...project.definition,
+        volumes: [{ name: "home", mount: "/data" }],
+        seed: "node seed.js",
+      },
+    },
+  });
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Sign in once and keep the data",
+        requestId: "project-data",
+      },
+    })
+  ).json();
+  expect(
+    (
+      await request.post("/api/test/review-step", {
+        headers,
+        data: { sessionId: session.id },
+      })
+    ).ok(),
+  ).toBe(true);
+  page.on("dialog", (dialog) => void dialog.accept());
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Start environment", exact: true })
+    .click();
+  // Its own hostname keeps the workbench's cookies away from the application.
+  await expect(page.getByRole("link", { name: "Open in tab" })).toHaveAttribute(
+    "href",
+    new RegExp(`^http://s-${session.id}[.]localhost:[0-9]+$`),
+  );
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Project data", { exact: true }).click();
+  await expect(
+    page.getByText(/start with empty data volumes and run the seed command/),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Save as project data", exact: true })
+    .click();
+  await expect(page.getByText(/from this session\./)).toBeVisible();
+  await page
+    .getByRole("button", { name: "Reset to project data", exact: true })
+    .click();
+  await expect
+    .poll(async () => (await request.get("/api/test/data-resets")).json())
+    .toContain(session.id);
+});
+test("the workspace reports updates of its own checkout until dismissed", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "abc1234",
+      message: "Workbench updated to abc1234.",
+      at: new Date().toISOString(),
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench updated to abc1234." });
+  await expect(banner).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Reload" })).toBeVisible();
+  await banner
+    .getByRole("button", { name: "Dismiss workbench update notice" })
+    .click();
+  await expect(banner).toBeHidden();
+  await page.reload();
+  await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
 });

@@ -4,7 +4,9 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { previewGateway } from "./preview.ts";
 import { WebSocket, WebSocketServer } from "ws";
-import { Store } from "./store.ts";
+import { Store, entity } from "./store.ts";
+import { hostNoticeSchema } from "./validation.ts";
+import { migrate } from "./migrations.ts";
 import { readConfig, authenticated } from "./auth.ts";
 import { createApp } from "./app.ts";
 import { WorkerGateway } from "./gateway.ts";
@@ -12,7 +14,13 @@ import { createGitHubConnection } from "./github.ts";
 import { Domain } from "./domain.ts";
 import { developmentUi } from "./dev-ui.ts";
 export const config = readConfig();
-export const store = new Store(resolve(config.dataDir, "workbench.sqlite"));
+const database = resolve(config.dataDir, "workbench.sqlite");
+export const store = new Store(database);
+const migrated = migrate(store, database);
+if (migrated.to !== migrated.from)
+  console.log(
+    `Workbench data migrated from version ${migrated.from} to ${migrated.to}.`,
+  );
 const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
 const github = createGitHubConnection(store, config.dataDir);
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
@@ -95,8 +103,10 @@ server.on("upgrade", async (req, socket, head) => {
     socket.destroy();
   }
 });
-server.listen(Number(process.env.PORT || 3080), "127.0.0.1", () =>
-  console.log(`Workbench listening on ${config.origin}`),
+server.listen(
+  Number(process.env.PORT || 3080),
+  process.env.HOST || "127.0.0.1",
+  () => console.log(`Workbench listening on ${config.origin}`),
 );
 let stopping = false;
 async function stop() {
@@ -117,6 +127,15 @@ process.on("SIGINT", () => void stop());
 // The local launcher stops children over IPC because signals cannot request a
 // graceful exit on Windows. The channel must not keep the process alive.
 process.channel?.unref();
-process.on("message", (message) => {
+process.on("message", (message: any) => {
   if (message === "stop") void stop();
+  // The launcher reports updates of its own checkout for the header notice.
+  else if (message?.type === "host-update")
+    store.transaction(() => {
+      store.put("meta", {
+        ...entity("host:update"),
+        value: JSON.stringify(hostNoticeSchema.parse(message.notice)),
+      });
+      store.event("host.updated", {});
+    });
 });

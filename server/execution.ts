@@ -17,6 +17,12 @@ export interface WorkerConfig {
   codexAuthFile?: string;
   claudeCredentialsFile?: string;
   deliveryToken?: string;
+  /** Where runtime ports are published when the engine is remote; loopback otherwise. */
+  publishHost?: string;
+  /** Range of stable host ports for previews opened in their own tab. */
+  previewPorts?: [number, number];
+  /** Image of the session-private container engine. */
+  engineImage?: string;
 }
 export function command(
   command: string,

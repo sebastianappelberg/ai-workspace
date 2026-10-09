@@ -20,6 +20,32 @@ const path = z
   .string()
   .regex(/^[\w./-]+$/)
   .refine((v) => !v.startsWith("/") && !v.split("/").includes(".."));
+const volumeName = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/);
+// Package caches shared by a project's sessions, keyed by the tool's own variable.
+// A definition's variables come later on the command line, so a project can move one.
+export const builtinCaches = [
+  {
+    name: "npm",
+    path: "/var/cache/workbench/npm",
+    variable: "npm_config_cache",
+  },
+  {
+    name: "playwright",
+    path: "/var/cache/workbench/ms-playwright",
+    variable: "PLAYWRIGHT_BROWSERS_PATH",
+  },
+  {
+    name: "go-build",
+    path: "/var/cache/workbench/go-build",
+    variable: "GOCACHE",
+  },
+  {
+    name: "go-mod",
+    path: "/var/cache/workbench/go-mod",
+    variable: "GOMODCACHE",
+  },
+  { name: "pip", path: "/var/cache/workbench/pip", variable: "PIP_CACHE_DIR" },
+];
 export const definitionSchema = z
   .object({
     version: z.number().int().positive(),
@@ -40,7 +66,7 @@ export const definitionSchema = z
               .regex(/^[a-z][a-z0-9-]{0,30}$/)
               .refine(
                 (name) =>
-                  !["runtime", "network"].includes(name) &&
+                  !["runtime", "network", "engine"].includes(name) &&
                   !name.startsWith("data-"),
                 "Service name is reserved for the session runtime",
               ),
@@ -51,10 +77,7 @@ export const definitionSchema = z
               .regex(/^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)?$/)
               .optional(),
             environment: variables,
-            volume: z
-              .string()
-              .regex(/^[a-z][a-z0-9-]{0,30}$/)
-              .optional(),
+            volume: volumeName.optional(),
             mount: z
               .string()
               .regex(/^\/(?:var\/lib|data)\/[\w/-]+$/)
@@ -66,6 +89,51 @@ export const definitionSchema = z
       .max(8),
     variables,
     idleMinutes: z.number().int().min(1).max(10080),
+    volumes: z
+      .array(
+        z
+          .object({
+            name: volumeName,
+            // The engine mounts the same paths, so its own storage is excluded.
+            mount: z
+              .string()
+              .regex(/^\/(?:data|var\/lib)(?:\/[\w.-]+)*$/)
+              .refine(
+                (mount) => !/^\/var\/lib\/docker(?:\/|$)/.test(mount),
+                "The container engine's storage is reserved",
+              ),
+          })
+          .strict(),
+      )
+      .max(8)
+      .optional(),
+    caches: z
+      .array(
+        volumeName.refine(
+          (name) =>
+            !builtinCaches.some(
+              (c) => c.name === name || c.path.endsWith(`/${name}`),
+            ),
+          "Cache name is reserved for a built-in cache",
+        ),
+      )
+      .max(8)
+      .refine((v) => new Set(v).size === v.length, "Cache names must be unique")
+      .optional(),
+    seed: z.string().max(20_000).optional(),
+    engine: z
+      .union([
+        z.boolean(),
+        z
+          .object({
+            preload: z
+              .array(z.string().regex(/^[\w./:@-]+$/))
+              .max(10)
+              .optional(),
+          })
+          .strict(),
+      ])
+      .optional(),
   })
   .strict()
   .refine(
@@ -73,9 +141,32 @@ export const definitionSchema = z
       new Set(v.services.map((s) => s.name)).size === v.services.length &&
       new Set(v.ports).size === v.ports.length,
     "Service names and preview ports must be unique",
-  );
+  )
+  .refine((v) => {
+    const names = dataVolumes(v);
+    const mounts = (v.volumes ?? []).map((x) => x.mount);
+    return (
+      new Set(names).size === names.length &&
+      new Set(mounts).size === mounts.length
+    );
+  }, "Data volume names and mounts must be unique across the runtime and services");
+/** Names of a definition's session data volumes, runtime and services alike. */
+export const dataVolumes = (d: {
+  services: { volume?: string }[];
+  volumes?: { name: string }[];
+}) => [
+  ...d.services.flatMap((s) => (s.volume ? [s.volume] : [])),
+  ...(d.volumes ?? []).map((v) => v.name),
+];
+export const engineOf = (d: { engine?: boolean | { preload?: string[] } }) =>
+  d.engine
+    ? { preload: d.engine === true ? [] : (d.engine.preload ?? []) }
+    : undefined;
+// Owner settings live outside the definition, which agents may change.
 export const projectPatch = z.object({
   name: z.string().trim().min(1).max(100).optional(),
+  allowContainerEngine: z.boolean().optional(),
+  data: z.object({ promoteOnMerge: z.boolean() }).strict().optional(),
   instructions: z.string().max(100_000).optional(),
   definition: definitionSchema.optional(),
   documents: z
@@ -103,4 +194,11 @@ export const projectPatch = z.object({
     )
     .max(30)
     .optional(),
+});
+// Reported by the local launcher about updates of its own checkout.
+export const hostNoticeSchema = z.object({
+  status: z.enum(["updated", "skipped", "failed"]),
+  revision: z.string().regex(/^[a-f0-9]{7,64}$/),
+  message: z.string().max(1000),
+  at: z.string().max(100),
 });

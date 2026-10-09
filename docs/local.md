@@ -11,7 +11,7 @@ Use Node.js 24+, Docker, and the repository's launcher. `npm run local` runs the
 | `.local/login/.codex/auth.json`          | Codex subscription login                                                                                                 |
 | `.local/login/.claude/.credentials.json` | Claude subscription login                                                                                                |
 
-The rebuilt installation uses fresh application/runtime directories. It has no migration, import, or compatibility layer. Keep previous data offline if it is still needed.
+The rebuilt installation started from fresh application/runtime directories; storage from before the rebuild is never imported. Since then data is kept across updates: the application applies forward-only migrations at start, keeping a copy of the database as `workbench.sqlite.pre-vN` first, and refuses data written by newer code.
 
 ## Setup
 
@@ -35,7 +35,11 @@ npm run local:doctor
 npm run local:agents
 ```
 
-Open **http://localhost:3080**. Session preview hostnames under `.preview.localhost` use the same port and a separate browser origin. The authenticated worker gateway uses the next port. Its agent tools require an expiring capability scoped to one active execution. Local owner authentication trusts local processes; use the hosted OAuth configuration for remote access.
+Open the **Sign in once with** link the launcher prints (also shown by `npm run local:setup`). It sets an HTTP-only cookie for `http://localhost:3080` named after the port; later visits need no link. Local owner authentication never trusts the request hostname, because containers can reach the local listener with any `Host` header. Host tools read owner APIs with `npm run -s local:api -- /api/state`, which signs the request without printing the key. Session preview hostnames under `.preview.localhost` use the same port and a separate browser origin. The authenticated worker gateway uses the next port. Its agent tools require an expiring capability scoped to one active execution. Use the hosted OAuth configuration for remote access.
+
+### Following main
+
+The launcher keeps the installation on its checkout's `origin/main`. It fetches about every minute and immediately after this installation's worker merges a session into main on the same remote. When main has moved and the checkout is a clean `main` that can fast-forward, it waits for running agent turns to finish, stops the worker and application, fast-forwards, runs `npm ci` if the lockfile changed, rebuilds the UI, and starts the application (which migrates data) and the worker again. A changed launcher hands over to its updated version. A local change, a commit not on `origin/main`, or another branch skips the update; a failed update is rolled back to the previous revision and data. The header reports each update. Set `AUTO_UPDATE=false` in `.env.local` to turn this off.
 
 Connect GitHub in Settings for private clones and requested PR delivery. Public repositories clone anonymously. A configured `DELIVERY_TOKEN` is an optional trusted-worker override. No GitHub credential enters the checkout, runtime, terminal, or agent. The rebuild requires a fresh GitHub connection if older application storage held that connection.
 
@@ -44,6 +48,35 @@ Connect GitHub in Settings for private clones and requested PR delivery. Public 
 `npm run build`, `npm test`, and `npm run test:browser` check this application; browser tests use a separate disposable database. `npm run test:containers` uses disposable runtime storage and the installed image. `npm run dev` runs frontend/backend development with an independent `.env` profile copied from `.env.example`. The example uses frontend origin `http://localhost:5173`, backend/preview port 3082, worker port 3083, and separate development data/runtime storage. Vite reads the configured backend port for HTTP and WebSocket forwarding. Keep `APP_ORIGIN` set to the frontend origin so mutations and terminals pass origin checks. For development agent execution, configure a random worker token and provider credentials/models and run `npm run worker` with this same profile. Never point development services at the launcher's active storage.
 
 For a consistent backup, stop the launcher, stop/snapshot persistent session containers and Docker volumes, and protect `.env.local`, the data/runtime directories, subscription login homes, and backing-service data. Restoring code checkpoints does not restore database volumes. Never run a restored worker beside the original one.
+
+## Environment capabilities
+
+These are declared in a project's environment definition and work the same for every project.
+
+- **Fast session start.** The worker keeps one trusted bare mirror per remote under `<EXECUTION_DIR>/mirrors`. A new session fetches what changed upstream into it and clones it locally, instead of cloning the remote twice. Each project's npm, Playwright, Go build and module, and pip caches are kept in shared volumes (`npm_config_cache`, `PLAYWRIGHT_BROWSERS_PATH`, `GOCACHE`, `GOMODCACHE` and `PIP_CACHE_DIR` point at them) in runtime, agent and review containers, so a compiled stack builds warm in every new session; a definition's own `variables` override them. A definition can declare more by name, such as `"caches": ["bazel"]` with a variable pointing the tool at `/var/cache/workbench/bazel`: each is a project volume mounted at `/var/cache/workbench/<name>` in those containers.
+- **Slow preview starts.** Preparation waits up to five minutes for preview ports while the start command's processes are running, so a cold build is not cut off; if they exit first, or the port listens only on loopback inside the container (bind `0.0.0.0` instead), preparation fails at once with the end of `preview.log`. A preview that already timed out with the same code and definition is checked for only 30 seconds before the next turn's agent starts, so a broken preview does not delay every turn; the agent's explicit environment retry waits the full time. A preparation that rebuilds the preview also restarts its start command. Each preparation step that runs before an agent turn (cloning, setup, seeding, starting the preview) appears in the turn's activity and progress, so a slow start shows where it is.
+- **Open in tab.** Each declared port is published on a stable loopback port from `PREVIEW_PORTS` (default `41000-41999`). **Open in tab** beside the embedded preview opens `http://s-SESSION.localhost:PORT`: its own hostname keeps the workbench's and other sessions' cookies away from the application, which suits OAuth callbacks, cookies and service workers. The runtime receives that address as `WORKBENCH_PUBLIC_URL_<port>`; subdomains such as `preview.s-SESSION.localhost:PORT` reach the same port.
+- **Data volumes and seed.** `volumes: [{ "name": "home", "mount": "/data" }]` adds persistent volumes to the runtime container (mounts under `/data` or `/var/lib`). `seed` runs once after `setup` whenever a session's data volumes start empty.
+- **Project data.** **Context → Project data → Save as project data** briefly pauses the session's containers and copies all its data volumes (runtime and services alike, PostgreSQL included) as the project's default. New sessions start from it instead of running the seed; **Reset to project data** recreates a session's volumes from it. Copies are crash-consistent, which databases recover from. Sign in to an application once in a preview and save, and every later session starts signed in. Project setup can also update project data whenever a session merges to main. Schema changes are each application's own migrations or seed.
+- **Container engine.** `"engine": true` (or `{ "preload": ["image:tag"] }`) gives the session a private Docker engine, so the application can run containers as it would locally: `DOCKER_HOST` and the engine's own CLI are set in the runtime, ports its containers publish are on the runtime's `localhost`, and `/repo`, `/engine` and the data volumes are at the same paths in the engine, so bind mounts resolve. Preloaded images are copied from the host engine once. The engine sleeps and wakes with the session. Locally it is a privileged `docker:dind` container, which effectively grants host-level access, so preparation fails until the owner enables **Allow a container engine in sessions** in Project setup. The host's Docker socket never enters a container.
+
+- **Engine DNS.** Each private engine uses a session-local DNS forwarder that reads the runtime's current parent resolver settings. Loopback resolvers, Docker Desktop, and private network DNS work in nested containers without falling back to public DNS servers. The forwarder supports UDP and TCP, starts with the runtime, and is recreated after sleep or runtime replacement. Its bounded startup errors and upstream failures appear in `engine-dns.log` in the session logs.
+
+## Running the workbench in its own preview
+
+The workbench is an ordinary project here. Its code honours `HOST` (listen address), `WORKBENCH_HOME` (where `.env.local`, data and logins live), `APP_ORIGIN`, `EXECUTION_DIR`, and `DOCKER_HOST`; `PUBLISH_HOST` and `WORKER_PUBLIC_URL` serve a remote engine. With the container engine allowed for the project, an owner-entered definition such as:
+
+```json
+{
+  "setup": "npm ci",
+  "start": "WORKBENCH_HOME=/data HOST=0.0.0.0 EXECUTION_DIR=/engine/runtime APP_ORIGIN=$WORKBENCH_PUBLIC_URL_3080 npm run local:dev",
+  "ports": [3080],
+  "volumes": [{ "name": "home", "mount": "/data" }],
+  "engine": { "preload": ["workspace-agent:local"] }
+}
+```
+
+runs a complete nested workbench with its own worker and agents. On first use, take manual control and run `npm run local:login -- codex` (and/or `claude`) in the session terminal, since the nested launcher waits for a login, then prepare the environment again. Use **Open in tab** with the sign-in link from the preview log, connect GitHub (or set `DELIVERY_TOKEN` in `/data/.env.local`), create a project, and **Save as project data**. Every later session of the project starts with those logins and that data. A relocated installation does not follow `origin/main`.
 
 ## Workbench controls
 

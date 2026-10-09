@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Job } from "../shared/types.ts";
 
 function fixture() {
@@ -63,6 +64,7 @@ function fixture() {
       headers: {
         origin,
         "content-type": "application/json",
+        cookie: `${localOwnerCookie("http://localhost:3080")}=${localOwnerKey("worker-test")}`,
         ...(worker ? { authorization: "Bearer worker-test" } : {}),
       },
       body: JSON.stringify(body),

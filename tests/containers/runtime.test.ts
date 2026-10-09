@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime } from "../../server/runtime.ts";
 import { command } from "../../server/execution.ts";
+import { builtinCaches } from "../../server/validation.ts";
 import { gitCredentialSetup } from "../../server/repository-clone.ts";
 import { defaultDefinition } from "../../shared/types.ts";
 import { entity } from "../../server/store.ts";
@@ -265,6 +266,19 @@ async function cleanup(runtime: Runtime, ids: string[]) {
     for (const suffix of ["data-postgres", "data-redis"])
       await command("docker", ["volume", "rm", runtime.name(id, suffix)]);
   }
+  // Project caches of these fixtures; one still in use is removed later.
+  for (const project of [
+    "project",
+    "refresh-project",
+    "vite-project",
+    "merge-project",
+  ])
+    for (const { name: cache } of builtinCaches)
+      await command("docker", [
+        "volume",
+        "rm",
+        `workbench-cache-${project}-${cache}`,
+      ]);
 }
 test("installed native providers accept the execution flags", async () => {
   await verifyAdapters(image);
@@ -618,7 +632,7 @@ test("refresh-only changes are validated during preparation in a running contain
     const target = {
       session: { id } as any,
       environment: { definition, branch: "workbench/" + id } as any,
-      project: { repositories: [] } as any,
+      project: { id: "refresh-project", repositories: [] } as any,
     };
     const initial = await r.prepareChecked(target);
     assert.equal(initial.error, undefined);

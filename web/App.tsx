@@ -65,6 +65,13 @@ type State = {
   quotas?: ProviderQuota[];
   worker: { status: string; seenAt?: string };
   authNotices: { provider: string; message: string }[];
+  /** The local launcher's latest update of its own checkout. */
+  hostUpdate?: {
+    status: "updated" | "skipped" | "failed";
+    revision: string;
+    message: string;
+    at: string;
+  };
 };
 type Panel =
   | "preview"
@@ -294,7 +301,10 @@ export default function App() {
       () => localStorage.getItem("sidebar-collapsed") === "true",
     ),
     [compact, setCompact] = useState(() => narrowScreen.matches),
-    [navOpen, setNavOpen] = useState(false);
+    [navOpen, setNavOpen] = useState(false),
+    [hostSeen, setHostSeen] = useState(
+      () => localStorage.getItem("host-update-seen") || "",
+    );
   const sidebar = useRef<HTMLElement>(null),
     selectedRef = useRef(selected),
     refreshing = useRef(false),
@@ -589,6 +599,26 @@ export default function App() {
               <Icon icon={X} />
             </button>
             {error.includes("Sign in") && <a href="/auth/github">Sign in</a>}
+          </div>
+        )}
+        {state?.hostUpdate && state.hostUpdate.at !== hostSeen && (
+          <div
+            role="status"
+            className={`host-banner ${state.hostUpdate.status}`}
+          >
+            <span>{state.hostUpdate.message}</span>
+            {state.hostUpdate.status === "updated" && (
+              <button onClick={() => window.location.reload()}>Reload</button>
+            )}
+            <button
+              aria-label="Dismiss workbench update notice"
+              onClick={() => {
+                localStorage.setItem("host-update-seen", state.hostUpdate!.at);
+                setHostSeen(state.hostUpdate!.at);
+              }}
+            >
+              <Icon icon={X} />
+            </button>
           </div>
         )}
         {!selected ? (
@@ -1320,6 +1350,8 @@ function ProjectSetup({
       JSON.stringify(project?.definition || defaultDefinition(), null, 2),
     ),
     [docs, setDocs] = useState(project?.documents || []),
+    [promote, setPromote] = useState(project?.data?.promoteOnMerge ?? false),
+    [engine, setEngine] = useState(project?.allowContainerEngine ?? false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [diagnostics, setDiagnostics] = useState("");
@@ -1346,6 +1378,8 @@ function ProjectSetup({
         repositories: repos,
         definition: JSON.parse(definition),
         documents: docs,
+        allowContainerEngine: engine,
+        data: { promoteOnMerge: promote },
       });
     } catch (e) {
       setError((e as Error).message);
@@ -1552,6 +1586,36 @@ function ProjectSetup({
               Use Redis example
             </button>
           </div>
+        </details>
+        <details>
+          <summary>Data and container engine</summary>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={promote}
+              onChange={(e) => setPromote(e.target.checked)}
+            />
+            Update project data when a session merges to main
+          </label>
+          <p className="hint">
+            New sessions start from the project data. Without this, it changes
+            only when you choose Save as project data in a session.
+          </p>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={engine}
+              onChange={(e) => setEngine(e.target.checked)}
+            />
+            Allow a container engine in sessions
+          </label>
+          <p className="hint warning">
+            An environment with <code>"engine": true</code> gets its own Docker
+            engine, so the application can run containers as it would locally.
+            Locally that engine is a privileged container: code in the session
+            effectively gets access to this computer. Allow it only for projects
+            you trust.
+          </p>
         </details>
         {project && (
           <details>
@@ -2404,6 +2468,17 @@ function Workbench({
                         >
                           <Icon icon={RotateCw} />
                         </button>
+                        {e.services.find((x) => x.port === port)?.url && (
+                          <a
+                            className="open-tab"
+                            href={e.services.find((x) => x.port === port)!.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Open the running application in its own tab, as when it runs locally"
+                          >
+                            Open in tab <Icon icon={ArrowUpRight} />
+                          </a>
+                        )}
                         {e.definition.refresh && (
                           <details
                             className="preview-actions"
@@ -2716,12 +2791,46 @@ function Workbench({
                     </button>
                     <pre>{diagnostics}</pre>
                   </details>
-                  <details>
-                    <summary>Development data</summary>
+                  <details className="project-data">
+                    <summary>Project data</summary>
                     <p>
-                      Resetting backing-service data does not restore code. This
-                      deletes this session’s development database and cache
-                      volumes.
+                      {project.data?.savedAt
+                        ? `New sessions start from data saved ${new Date(project.data.savedAt).toLocaleString()}${project.data.savedFrom === s.id ? " from this session" : ""}.`
+                        : e.definition.seed
+                          ? "New sessions start with empty data volumes and run the seed command."
+                          : "New sessions start with empty data volumes."}{" "}
+                      Sign-ins and records you set up here can become the
+                      starting point for every new session.
+                    </p>
+                    <button
+                      disabled={
+                        e.status === "new" ||
+                        e.status === "preparing" ||
+                        (!e.definition.volumes?.length &&
+                          !e.definition.services.some((x) => x.volume))
+                      }
+                      title="Copy this session’s data volumes as the project’s default data"
+                      onClick={() => {
+                        if (
+                          !project.data?.savedAt ||
+                          window.confirm(
+                            "Replace the project’s saved data with this session’s data?",
+                          )
+                        )
+                          void action(() =>
+                            api(path + "/data/save-default", "POST"),
+                          );
+                      }}
+                    >
+                      Save as project data
+                    </button>
+                    <p>
+                      Resetting data does not restore code. It replaces this
+                      session’s database and file volumes with
+                      {project.data?.savedAt
+                        ? " the project data"
+                        : " empty volumes"}
+                      .
                     </p>
                     <button
                       className="danger"
@@ -2729,15 +2838,15 @@ function Workbench({
                       onClick={() => {
                         if (
                           window.confirm(
-                            "Delete this session’s backing-service data? Code and checkpoints are preserved.",
+                            "Replace this session’s data? Code and checkpoints are preserved.",
                           )
                         )
-                          void action(() =>
-                            api(path + "/environment/reset-data", "POST"),
-                          );
+                          void action(() => api(path + "/data/reset", "POST"));
                       }}
                     >
-                      Reset development data
+                      {project.data?.savedAt
+                        ? "Reset to project data"
+                        : "Reset development data"}
                     </button>
                   </details>
                   <button onClick={setup}>Project setup</button>

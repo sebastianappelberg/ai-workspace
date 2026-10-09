@@ -35,6 +35,29 @@ export interface EnvironmentDefinition {
   services: Service[];
   variables: Record<string, string>;
   idleMinutes: number;
+  /** Persistent session data volumes mounted in the runtime container. */
+  volumes?: { name: string; mount: string }[];
+  /**
+   * Tool caches shared by the project's sessions, each mounted at
+   * /var/cache/workbench/<name>; point the tool there with a variable.
+   */
+  caches?: string[];
+  /** Runs once after setup whenever the session's data starts empty. */
+  seed?: string;
+  /**
+   * A session-private container engine (owner-gated). The runtime reaches it
+   * through DOCKER_HOST; preloaded images are copied from the host engine.
+   */
+  engine?: boolean | { preload?: string[] };
+}
+/** A project's saved default data, copied into each new session's volumes. */
+export interface ProjectData {
+  /** Replace the default with a session's data when it merges to main. */
+  promoteOnMerge?: boolean;
+  snapshot?: string;
+  volumes?: string[];
+  savedAt?: string;
+  savedFrom?: string;
 }
 export interface Project extends Entity {
   ownerId: string;
@@ -45,6 +68,9 @@ export interface Project extends Entity {
   definition: EnvironmentDefinition;
   lastInteractionAt: string;
   archivedAt?: string;
+  /** Owner-only: sessions may run a privileged, session-private engine. */
+  allowContainerEngine?: boolean;
+  data?: ProjectData;
 }
 export type SessionStatus =
   | "idle"
@@ -90,7 +116,8 @@ export interface Environment extends Entity {
   branch: string;
   baseRevision?: string;
   revision?: string;
-  services: { port: number; target: string }[];
+  /** `url` opens the service directly in its own browser tab. */
+  services: { port: number; target: string; url?: string }[];
   error?: string;
   lastUsedAt: string;
   generation: number;

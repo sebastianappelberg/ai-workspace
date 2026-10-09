@@ -1,0 +1,421 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import { Runtime, projectVolume } from "../../server/runtime.ts";
+import { engineDnsLauncher, engineDnsServer } from "../../server/engine-dns.ts";
+import { saveProjectData } from "../../server/data-snapshots.ts";
+import { command } from "../../server/execution.ts";
+import { builtinCaches } from "../../server/validation.ts";
+import { createApp } from "../../server/app.ts";
+import { Store, entity } from "../../server/store.ts";
+import { defaultDefinition } from "../../shared/types.ts";
+import type { EnvironmentDefinition, Project } from "../../shared/types.ts";
+const image = process.env.AGENT_IMAGE || "workspace-agent:local";
+const small = "alpine:3.24.1";
+
+function fixture(
+  id: string,
+  definition: EnvironmentDefinition,
+  project: Project,
+) {
+  return {
+    session: {
+      ...entity(id),
+      ownerId: "owner",
+      projectId: project.id,
+      title: "Environment",
+      status: "idle" as const,
+      model: {
+        harness: "codex" as const,
+        model: "fixture",
+        effort: "high" as const,
+      },
+      readOnly: false,
+      writer: null,
+      lastInteractionAt: new Date().toISOString(),
+      panelRevision: 0,
+      contextDocumentIds: [],
+    },
+    environment: {
+      ...entity(id),
+      projectId: project.id,
+      sessionId: id,
+      status: "new" as const,
+      definition,
+      branch: `workbench/${id}`,
+      services: [],
+      lastUsedAt: new Date().toISOString(),
+      generation: 0,
+    },
+    project,
+  };
+}
+const projectFor = (
+  id: string,
+  definition: EnvironmentDefinition,
+  extra: Partial<Project> = {},
+): Project => ({
+  ...entity(id),
+  ownerId: "owner",
+  name: "Environment",
+  instructions: "",
+  documents: [],
+  repositories: [],
+  definition,
+  lastInteractionAt: new Date().toISOString(),
+  ...extra,
+});
+const cacheVolumes = (project: string, declared: string[] = []) =>
+  [...builtinCaches.map((c) => c.name), ...declared].map(
+    (name) => `workbench-cache-${project}-${name}`,
+  );
+async function cleanup(r: Runtime, ids: string[], volumes: string[] = []) {
+  for (const id of ids) {
+    for (const suffix of ["engine", "runtime"])
+      await command("docker", ["rm", "-f", r.name(id, suffix)]);
+    await command("docker", ["network", "rm", r.name(id, "network")]);
+    for (const suffix of ["data-home", "engine-data", "engine-shared"])
+      await command("docker", ["volume", "rm", r.name(id, suffix)]);
+  }
+  for (const volume of volumes)
+    await command("docker", ["volume", "rm", volume]);
+}
+const exec = async (r: Runtime, id: string, script: string) => {
+  const result = await r.exec(id, script);
+  assert.equal(result.code, 0, result.output);
+  return result.output.trim();
+};
+
+// A loopback-only parent resolver reproduces the nested Docker DNS failure
+// without depending on public DNS, internet access, or subscription accounts.
+async function parentDnsFixture(r: Runtime, id: string) {
+  const server = String.raw`
+import socketserver, struct, threading
+def read_exact(connection, length):
+    data = b''
+    while len(data) < length:
+        part = connection.recv(length - len(data))
+        if not part: raise EOFError()
+        data += part
+    return data
+def answer(query):
+    end = 12
+    while query[end]: end += query[end] + 1
+    end += 1
+    kind = struct.unpack('!H', query[end:end+2])[0]
+    question = query[12:end+4]
+    record = bytes.fromhex('c00c000100010000003c0004cb00710b') if kind == 1 else b''
+    return query[:2] + struct.pack('!HHHHH', 0x8180, 1, int(bool(record)), 0, 0) + question + record
+class UDP(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, connection = self.request
+        connection.sendto(answer(query), self.client_address)
+class TCP(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        try:
+            length = struct.unpack('!H', read_exact(self.request, 2))[0]
+            response = answer(read_exact(self.request, length))
+            self.request.sendall(struct.pack('!H', len(response)) + response)
+        except (OSError, EOFError): pass
+class TCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+with socketserver.ThreadingUDPServer(('127.0.0.2', 53), UDP) as udp, TCPServer(('127.0.0.2', 53), TCP) as tcp:
+    threading.Thread(target=udp.serve_forever, daemon=True).start()
+    tcp.serve_forever()
+`;
+  const launcher = String.raw`
+import socket, subprocess, sys, time
+with open('/session-logs/test-dns.log', 'a') as log:
+    child = subprocess.Popen(['python3', '-u', '-c', sys.argv[1]], stdout=log, stderr=log, start_new_session=True)
+    for _ in range(100):
+        if child.poll() is not None: raise RuntimeError('DNS fixture exited')
+        try:
+            with socket.create_connection(('127.0.0.2', 53), timeout=0.1): break
+        except OSError: time.sleep(0.1)
+    else: raise RuntimeError('DNS fixture did not start')
+with open('/session-logs/test-resolv.conf', 'w') as target:
+    target.write('nameserver 127.0.0.2\noptions ndots:0\n')
+`;
+  await r.docker([
+    "exec",
+    "--user",
+    "0",
+    r.name(id),
+    "python3",
+    "-c",
+    launcher,
+    server,
+  ]);
+  const address = await r.docker([
+    "inspect",
+    "--format",
+    `{{(index .NetworkSettings.Networks "${r.name(id, "network")}").IPAddress}}`,
+    r.name(id),
+  ]);
+  await r.docker([
+    "exec",
+    r.name(id),
+    "python3",
+    "-c",
+    engineDnsLauncher,
+    engineDnsServer,
+    address,
+    "/session-logs/test-resolv.conf",
+  ]);
+}
+
+test("agent containers cannot act as the owner with a localhost Host header", async () => {
+  const config = {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    dataDir: tmpdir(),
+    workerToken: "container-test-token",
+  };
+  const app = createApp(new Store(), config, { call: async () => ({}) });
+  const server: Server = createServer(getRequestListener(app.fetch));
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const probe = await command("docker", [
+      "run",
+      "--rm",
+      "--add-host",
+      "host.docker.internal:host-gateway",
+      "--entrypoint",
+      "sh",
+      image,
+      "-c",
+      `curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: localhost:${port}' http://host.docker.internal:${port}/api/state; true`,
+    ]);
+    // Unreachable (000) on Linux; refused (401) where Docker forwards to loopback.
+    assert.match(probe.stdout.trim(), /^(?:000|401)$/, probe.stderr);
+  } finally {
+    server.close();
+  }
+});
+
+test("caches and data volumes belong to the runtime user, and project data starts new sessions and resets them", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-data-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    stamp = Date.now().toString(36),
+    ids = [`data-a-${stamp}`, `data-b-${stamp}`];
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [],
+    volumes: [{ name: "home", mount: "/data" }],
+    caches: ["extra"],
+    seed: "echo seeded > /data/seed.txt",
+  };
+  let project = projectFor(`data-project-${stamp}`, definition);
+  const volumes = cacheVolumes(project.id, ["extra"]);
+  try {
+    const a = fixture(ids[0], definition, project);
+    await r.prepare(a.session, a.environment, project);
+    assert.equal(
+      await exec(
+        r,
+        ids[0],
+        `touch ${[...builtinCaches.map((c) => c.path), "/var/cache/workbench/extra"].map((path) => `${path}/ok`).join(" ")} /data/ok && id -u`,
+      ),
+      String(process.getuid?.() || 1000),
+    );
+    assert.equal(
+      await exec(r, ids[0], "printenv GOCACHE GOMODCACHE PIP_CACHE_DIR"),
+      "/var/cache/workbench/go-build\n/var/cache/workbench/go-mod\n/var/cache/workbench/pip",
+    );
+    assert.equal(await exec(r, ids[0], "cat /data/seed.txt"), "seeded");
+    await exec(r, ids[0], "echo signed-in > /data/session.txt");
+    const saved = await saveProjectData(r, ids[0], project);
+    volumes.push(projectVolume(project.id, saved.snapshot, "home"));
+    assert.deepEqual(saved.volumes, ["home"]);
+    // The saving session keeps running afterwards.
+    assert.equal(await exec(r, ids[0], "cat /data/session.txt"), "signed-in");
+    project = { ...project, data: saved };
+    const b = fixture(ids[1], definition, project);
+    await r.prepare(b.session, b.environment, project);
+    assert.equal(await exec(r, ids[1], "cat /data/session.txt"), "signed-in");
+    assert.ok(!existsSync(resolve(r.directory(ids[1]), "logs", "seed.log")));
+    // Later changes stay in their session until reset.
+    await exec(r, ids[1], "echo changed > /data/session.txt");
+    await exec(r, ids[0], "echo other > /data/session.txt");
+    await r.sleep(ids[1]);
+    await r.resetData(ids[1]);
+    await r.prepare(b.session, b.environment, project);
+    assert.equal(await exec(r, ids[1], "cat /data/session.txt"), "signed-in");
+  } finally {
+    await cleanup(r, ids, volumes);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a stable preview port is reachable on loopback and survives replacing the runtime", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-port-")),
+    r = new Runtime({
+      root,
+      repositoryRoot: root,
+      image,
+      previewPorts: [43100, 43199],
+    }),
+    id = `port-${Date.now().toString(36)}`;
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [4173],
+    start: "python3 -m http.server 4173 --bind 0.0.0.0",
+  };
+  const project = projectFor(`port-project-${id}`, definition);
+  try {
+    const f = fixture(id, definition, project);
+    const state = await r.prepare(f.session, f.environment, project);
+    const port = state.publicPorts![4173];
+    assert.ok(port >= 43100 && port <= 43199);
+    assert.deepEqual(state.services, [
+      {
+        port: 4173,
+        target: `http://127.0.0.1:${port}`,
+        url: `http://s-${id}.localhost:${port}`,
+      },
+    ]);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+    assert.equal(
+      await exec(r, id, "printenv WORKBENCH_PUBLIC_URL_4173"),
+      `http://s-${id}.localhost:${port}`,
+    );
+    await r.configure(id, { ...definition, variables: { CHANGED: "1" } });
+    const replaced = await r.prepare(
+      f.session,
+      {
+        ...f.environment,
+        definition: { ...definition, variables: { CHANGED: "1" } },
+      },
+      project,
+    );
+    assert.equal(replaced.publicPorts![4173], port);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+  } finally {
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a session engine runs containers with shared bind mounts, preloaded images and ports on the runtime's localhost", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = `engine-${Date.now().toString(36)}`;
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [],
+    engine: { preload: [small] },
+  };
+  const project = projectFor(`engine-project-${id}`, definition, {
+    allowContainerEngine: true,
+  });
+  try {
+    assert.equal((await command("docker", ["pull", "-q", small])).code, 0);
+    const f = fixture(id, definition, project);
+    await r.prepare(f.session, f.environment, project);
+    // The image came from the host engine; the session engine has no network pull.
+    await exec(r, id, `docker image inspect ${small} > /dev/null`);
+    const dnsPid = await exec(r, id, "cat /session-logs/engine-dns.pid");
+    const parentResolver = await exec(r, id, "cat /etc/resolv.conf");
+    await r.startEngine(id, definition, false);
+    assert.equal(await exec(r, id, "cat /session-logs/engine-dns.pid"), dnsPid);
+    assert.equal(await exec(r, id, "cat /etc/resolv.conf"), parentResolver);
+    // Repeated preparation must reuse the private resolver mount as well.
+    await r.startEngine(id, definition, false);
+    assert.equal(await exec(r, id, "cat /etc/resolv.conf"), parentResolver);
+    const runtimeAddress = await r.docker([
+      "inspect",
+      "--format",
+      `{{(index .NetworkSettings.Networks "${r.name(id, "network")}").IPAddress}}`,
+      r.name(id),
+    ]);
+    // The real outer Docker loopback resolver remains usable through the relay.
+    assert.ok(
+      (await exec(r, id, `docker run --rm ${small} nslookup app`)).includes(
+        runtimeAddress,
+      ),
+    );
+    await parentDnsFixture(r, id);
+    const lookup = (network = "bridge") =>
+      exec(
+        r,
+        id,
+        `docker run --rm --network ${network} ${small} nslookup fixture.workbench.test`,
+      );
+    assert.match(await lookup(), /203\.0\.113\.11/);
+    await exec(r, id, "docker network create dns-check");
+    assert.match(await lookup("dns-check"), /203\.0\.113\.11/);
+    const dnsAddress = await r.docker([
+      "inspect",
+      "--format",
+      `{{(index .NetworkSettings.Networks "${r.name(id, "network")}").IPAddress}}`,
+      r.name(id),
+    ]);
+    const query = Buffer.from(
+      "123401000001000000000000076669787475726509776f726b62656e636804746573740000010001",
+      "hex",
+    );
+    const prefix = Buffer.alloc(2);
+    prefix.writeUInt16BE(query.length);
+    const wire = [...Buffer.concat([prefix, query])]
+      .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
+      .join("");
+    const tcp = await exec(
+      r,
+      id,
+      `docker run --rm ${small} sh -c 'printf "${wire}" | nc -w 2 ${dnsAddress} 53 | od -An -tx1'`,
+    );
+    assert.match(tcp.replace(/\s+/g, " "), /cb 00 71 0b/);
+    assert.equal(
+      await exec(
+        r,
+        id,
+        `mkdir -p /engine/shared && echo from-runtime > /engine/shared/file && docker run --rm -v /engine/shared:/shared ${small} cat /shared/file`,
+      ),
+      "from-runtime",
+    );
+    // Bind mounts of the session checkout resolve to the same files.
+    await exec(r, id, "echo from-repo > /repo/engine-check.txt");
+    assert.equal(
+      await exec(
+        r,
+        id,
+        `docker run --rm -v /repo:/app ${small} cat /app/engine-check.txt`,
+      ),
+      "from-repo",
+    );
+    await exec(
+      r,
+      id,
+      `docker run -d --name web -p 127.0.0.1:18080:8080 ${small} sh -c "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\npublished' | nc -l -p 8080; done"`,
+    );
+    let body = "";
+    for (let i = 0; i < 20 && body !== "published"; i++) {
+      body = (
+        await r.exec(id, "curl -s -m 2 http://127.0.0.1:18080/")
+      ).output.trim();
+      if (body !== "published")
+        await new Promise((done) => setTimeout(done, 500));
+    }
+    assert.equal(body, "published");
+    // Sleep and wake keep the engine's images and containers.
+    await r.sleep(id);
+    await r.prepare(f.session, f.environment, project);
+    await exec(r, id, `docker image inspect ${small} > /dev/null`);
+    await parentDnsFixture(r, id);
+    assert.match(await lookup(), /203\.0\.113\.11/);
+    assert.match(await lookup("dns-check"), /203\.0\.113\.11/);
+  } finally {
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

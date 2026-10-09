@@ -10,19 +10,21 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { loadLocal, localEnvironments, loginArgs } from "../server/local.ts";
 import {
-  loadLocal,
-  localEnvironments,
-  loginArgs,
+  hostUpdatePlan,
+  normalizeRemote,
   sourceGraph,
-} from "../server/local.ts";
+  type HostCheckout,
+} from "../server/supervisor.ts";
 import { credentials, returnCredentials } from "../server/execution.ts";
+import { ignoredByUi } from "../server/dev-ui.ts";
 test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
   try {
     const c = loadLocal(root);
-    assert.ok(c.dataDir.endsWith("/.local/workbench-data"));
-    assert.ok(c.executionDir.endsWith("/.local/workbench-runtime"));
+    assert.equal(c.dataDir, resolve(root, ".local/workbench-data"));
+    assert.equal(c.executionDir, resolve(root, ".local/workbench-runtime"));
     const env = localEnvironments(c, {
       PATH: "/bin",
       HOME: "/home/owner",
@@ -107,4 +109,111 @@ test("development reload restarts only the service whose source graph changed", 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+test("the host follows origin/main only from a clean main checkout it can fast-forward", () => {
+  const checkout = (patch: Partial<HostCheckout> = {}): HostCheckout => ({
+    branch: "main",
+    dirty: false,
+    head: "a".repeat(40),
+    remote: "b".repeat(40),
+    behind: true,
+    ahead: false,
+    changed: ["README.md"],
+    launcherFiles: ["scripts/local.ts", "server/local.ts"],
+    ...patch,
+  });
+  assert.deepEqual(hostUpdatePlan(checkout({ remote: "a".repeat(40) })), {
+    action: "current",
+  });
+  // Local commits that are not on origin/main are the owner's to push.
+  assert.deepEqual(hostUpdatePlan(checkout({ behind: false, ahead: true })), {
+    action: "current",
+  });
+  assert.match(
+    (hostUpdatePlan(checkout({ branch: "feature" })) as any).reason,
+    /on feature, not main/,
+  );
+  assert.match(
+    (hostUpdatePlan(checkout({ dirty: true })) as any).reason,
+    /local changes/,
+  );
+  assert.match(
+    (hostUpdatePlan(checkout({ behind: false })) as any).reason,
+    /not on origin\/main/,
+  );
+  // Documentation alone needs no restart.
+  assert.deepEqual(hostUpdatePlan(checkout()), {
+    action: "update",
+    install: false,
+    restart: false,
+    relaunch: false,
+  });
+  assert.deepEqual(
+    hostUpdatePlan(checkout({ changed: ["package-lock.json", "web/App.tsx"] })),
+    { action: "update", install: true, restart: true, relaunch: false },
+  );
+  assert.deepEqual(hostUpdatePlan(checkout({ changed: ["server/local.ts"] })), {
+    action: "update",
+    install: false,
+    restart: true,
+    relaunch: true,
+  });
+});
+test("merge notifications match the host origin regardless of remote spelling", () => {
+  const origin = normalizeRemote(
+    "https://github.com/SebastianAppelberg/ai-workspace.git",
+  );
+  for (const remote of [
+    "https://github.com/sebastianappelberg/ai-workspace",
+    "https://x-access-token@github.com/sebastianappelberg/ai-workspace/",
+    "git@github.com:sebastianappelberg/ai-workspace.git",
+    "ssh://git@github.com/sebastianappelberg/ai-workspace.git",
+  ])
+    assert.equal(normalizeRemote(remote), origin);
+  assert.notEqual(
+    normalizeRemote("https://github.com/sebastianappelberg/other"),
+    origin,
+  );
+});
+test("an installation can run from a relocated home inside a session preview", () => {
+  const code = mkdtempSync(resolve(tmpdir(), "workbench-code-"));
+  const home = mkdtempSync(resolve(tmpdir(), "workbench-home-"));
+  try {
+    const c = loadLocal(code, {
+      WORKBENCH_HOME: home,
+      HOST: "0.0.0.0",
+      EXECUTION_DIR: "/engine/runtime",
+      APP_ORIGIN: "http://s-session.localhost:41000",
+      OPENAI_API_KEY: "paid",
+    });
+    assert.equal(c.envFile, resolve(home, ".env.local"));
+    assert.equal(c.dataDir, resolve(home, ".local/workbench-data"));
+    assert.equal(c.executionDir, resolve("/engine/runtime"));
+    assert.equal(c.host, "0.0.0.0");
+    assert.equal(c.origin, "http://s-session.localhost:41000");
+    assert.equal(c.previewOrigin, "http://preview.s-session.localhost:41000");
+    // The relocated profile does not follow the checkout it runs from.
+    assert.equal(c.autoUpdate, false);
+    assert.equal(localEnvironments(c, {}).app.HOST, "0.0.0.0");
+    // A machine name exported as HOST is not a listen address.
+    const owner = loadLocal(code, { HOST: "workstation" });
+    assert.equal(owner.host, "127.0.0.1");
+    assert.equal(owner.autoUpdate, true);
+    assert.equal(owner.previewOrigin, "http://preview.localhost:3080");
+  } finally {
+    rmSync(code, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+test("the development UI watches only its own sources, never session checkouts or data", () => {
+  const root = resolve("workbench");
+  for (const path of ["", "web/App.tsx", "shared/types.ts", "index.html"])
+    assert.equal(ignoredByUi(root, resolve(root, path)), false, path);
+  for (const path of [
+    ".local/executions/sessions/s/repo/index.html",
+    ".local/executions/sessions/s/repo/tsconfig.json",
+    "dist/index.html",
+    "server/app.ts",
+  ])
+    assert.equal(ignoredByUi(root, resolve(root, path)), true, path);
 });

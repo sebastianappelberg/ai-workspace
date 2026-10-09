@@ -17,6 +17,9 @@ import {
 } from "node:fs";
 import { resolve, dirname, relative, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createServer, isIPv4 } from "node:net";
+import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
 import { sessionFile } from "./files.ts";
 import { command, type WorkerConfig } from "./execution.ts";
 import type {
@@ -27,7 +30,13 @@ import type {
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
-import { definitionSchema, idSchema } from "./validation.ts";
+import {
+  builtinCaches,
+  dataVolumes,
+  definitionSchema,
+  engineOf,
+  idSchema,
+} from "./validation.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
 export interface RuntimeState {
@@ -40,9 +49,47 @@ export interface RuntimeState {
   previewTree?: string;
   generation: number;
   status: Environment["status"];
+  /** Stable host port per preview port, kept when the container is replaced. */
+  publicPorts?: Record<string, number>;
+  /** Definition and HEAD whose preview last ran without opening in time. */
+  previewTimeout?: string;
 }
+export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
+// Compiled stacks may build for minutes on a cold cache before listening.
+const previewStartTimeout = 300_000;
+/** A preview that kept running without opening its port in time. */
+export class PreviewTimeout extends Error {}
+const loopbackOnly = 3;
+// Exits 1 when the start command's process group is gone, and `loopbackOnly`
+// when the port listens only on loopback, which Docker cannot publish.
+const previewProbe = `import os,sys
+p='/session-logs/preview.pid'
+if os.path.isfile(p):
+ pid=open(p).read().strip()
+ if pid: os.killpg(int(pid),0)
+port=int(sys.argv[1]); hosts=set()
+for f in ('/proc/net/tcp','/proc/net/tcp6'):
+ try: rows=open(f).read().splitlines()[1:]
+ except OSError: continue
+ for row in rows:
+  x=row.split(); a,h=x[1].rsplit(':',1)
+  if x[3]=='0A' and int(h,16)==port: hosts.add(a)
+loop=lambda a:(len(a)==8 and a.endswith('7F')) or a=='0'*24+'01000000' or (a.startswith('0'*16+'FFFF0000') and a.endswith('7F'))
+if hosts and all(map(loop,hosts)): sys.exit(${loopbackOnly})`;
+type PreparePhase = (title: string, detail?: string) => void;
+export const defaultEngineImage = "docker:28.5.2-dind";
+const engineHost = "tcp://127.0.0.1:2375";
+/** A project's saved default data, one immutable volume set per save. */
+export const projectVolume = (
+  projectId: string,
+  snapshot: string,
+  name: string,
+) => `workbench-project-${idSchema.parse(projectId)}-${snapshot}-data-${name}`;
 export class Runtime {
   private locks = new Map<string, Promise<unknown>>();
+  // A preview that already timed out with the same code and definition is not
+  // given minutes again before a turn's agent can start repairing it.
+  previewWait = { start: previewStartTimeout, repeat: 30_000 };
   constructor(
     public config: WorkerConfig,
     public run = command,
@@ -124,6 +171,84 @@ export class Runtime {
       { input, env: hostGitEnvironment(this.directory(id)) },
     );
   }
+  mirror(remote: string) {
+    return resolve(
+      this.config.root,
+      "mirrors",
+      `${hash(remote).slice(0, 32)}.git`,
+    );
+  }
+  // One trusted bare copy per remote, never mounted into a container. Each new
+  // session fetches only what changed upstream instead of cloning the remote.
+  async withMirror<T>(
+    remote: string,
+    token: string | undefined,
+    fn: (mirror: string) => Promise<T>,
+  ) {
+    const mirror = this.mirror(remote);
+    return this.lock(`mirror:${mirror}`, async () => {
+      const remoteGit = async (args: string[]) => {
+        const r = await this.run(
+          "git",
+          [
+            ...gitCredentialArgs,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            ...args,
+          ],
+          { env: hostGitEnvironment(dirname(mirror), token || "") },
+        );
+        if (r.code)
+          throw new Error(
+            redact(
+              (r.stderr || r.stdout).split(token || "\0").join("[redacted]"),
+            ),
+          );
+      };
+      mkdirSync(dirname(mirror), { recursive: true, mode: 0o700 });
+      // Windows refuses to rename a directory while a scanner or indexer
+      // holds its new files, so a marker written after a successful clone,
+      // not a rename, distinguishes a complete mirror from an interrupted one.
+      const complete = resolve(mirror, "workbench-complete");
+      // Removal retries the same transient Windows locks.
+      const remove = () =>
+        rmSync(mirror, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 200,
+        });
+      if (!existsSync(complete)) remove();
+      else {
+        await remoteGit([
+          "--git-dir",
+          mirror,
+          "fetch",
+          "--prune",
+          remote,
+          "+refs/heads/*:refs/heads/*",
+          "+refs/tags/*:refs/tags/*",
+        ]);
+        // A renamed default branch leaves HEAD dangling; start over.
+        const head = await this.run("git", [
+          "--git-dir",
+          mirror,
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "HEAD",
+        ]);
+        if (head.code) remove();
+      }
+      if (!existsSync(complete)) {
+        await remoteGit(["clone", "--bare", remote, mirror]);
+        writeFileSync(complete, "");
+      }
+      return fn(mirror);
+    });
+  }
   async initialize(
     id: string,
     project: Project,
@@ -138,49 +263,29 @@ export class Runtime {
     if (!existsSync(resolve(git, "HEAD"))) {
       const source = project.repositories.find((r) => r.id === repositoryId);
       if (source) {
-        const bare = resolve(root, "source.git");
-        const r = await this.run(
-          "git",
-          [
-            ...gitCredentialArgs,
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "http.followRedirects=false",
-            "clone",
-            "--bare",
-            source.remote,
-            bare,
-          ],
-          { env: hostGitEnvironment(root, token || "") },
-        );
-        if (r.code)
-          throw new Error(
-            redact(
-              (r.stderr || r.stdout).split(token || "\0").join("[redacted]"),
-            ),
-          );
-        const clone = await this.run(
-          "git",
-          [
-            "-c",
-            "core.hooksPath=/dev/null",
-            "clone",
-            "--bare",
-            "--no-local",
-            bare,
-            git,
-          ],
-          {
-            env: {
-              PATH: process.env.PATH,
-              GIT_CONFIG_NOSYSTEM: "1",
-              GIT_CONFIG_GLOBAL: "/dev/null",
+        await this.withMirror(source.remote, token, async (mirror) => {
+          // A local clone hard-links the mirror's immutable objects.
+          const clone = await this.run(
+            "git",
+            [
+              "-c",
+              "core.hooksPath=/dev/null",
+              "clone",
+              "--bare",
+              "--local",
+              mirror,
+              git,
+            ],
+            {
+              env: {
+                PATH: process.env.PATH,
+                GIT_CONFIG_NOSYSTEM: "1",
+                GIT_CONFIG_GLOBAL: "/dev/null",
+              },
             },
-          },
-        );
-        if (clone.code) throw new Error(redact(clone.stderr));
-        rmSync(bare, { recursive: true, force: true });
+          );
+          if (clone.code) throw new Error(redact(clone.stderr));
+        });
         writeFileSync(
           resolve(git, "config"),
           '[core]\n repositoryformatversion = 0\n bare = false\n[remote "origin"]\n url = ' +
@@ -229,11 +334,14 @@ export class Runtime {
     }
     return d;
   }
+  /** `phase` hears each preparation step that actually runs, for live progress. */
   async prepare(
     session: Session,
     environment: Environment,
     project: Project,
     token?: string,
+    phase: PreparePhase = () => {},
+    { fullPreviewWait = false } = {},
   ) {
     return this.lock(session.id, async () => {
       const id = session.id;
@@ -247,6 +355,7 @@ export class Runtime {
         ]);
         if (alive.code === 0 && alive.stdout.trim() === "true") return state;
       }
+      if (!state?.baseRevision) phase("Cloning the repository");
       const base =
         state?.baseRevision ??
         (await this.initialize(id, project, session.repositoryId, token));
@@ -260,20 +369,29 @@ export class Runtime {
         services: [],
         generation: state?.generation ?? 0,
         status: "preparing",
+        publicPorts: state?.publicPorts,
+        previewTimeout: state?.previewTimeout,
       };
       this.save(id, state);
       const network = this.name(id, "network");
+      const engine = engineOf(definition);
       try {
+        ensure(
+          !engine || project.allowContainerEngine,
+          "This environment asks for a container engine. The owner must first allow it in the project settings, because the engine is a privileged container.",
+          403,
+        );
         const found = await this.run("docker", ["network", "inspect", network]);
         if (found.code) await this.docker(["network", "create", network]);
+        await this.prepareData(id, definition, project);
         for (const service of definition.services) {
           const name = this.name(id, service.name);
           const check = await this.run("docker", ["inspect", name]);
+          phase(`Starting backing service ${service.name}`, service.image);
           if (check.code) {
             const volume = service.volume
               ? this.name(id, `data-${service.volume}`)
               : undefined;
-            if (volume) await this.docker(["volume", "create", volume]);
             await this.docker([
               "run",
               "-d",
@@ -342,6 +460,7 @@ export class Runtime {
           const dockerfile = this.safePath(id, definition.build.dockerfile);
           const context = this.safePath(id, definition.build.context, true);
           image = this.name(id, "image");
+          phase("Building the runtime image", definition.build.dockerfile);
           await this.docker(["build", "-t", image, "-f", dockerfile, context]);
         }
         const name = this.name(id);
@@ -365,7 +484,16 @@ export class Runtime {
           recursive: true,
           mode: 0o755,
         });
+        const restarted = check.code !== 0 || check.stdout.trim() !== "true";
+        if (restarted) phase("Starting the runtime container", image);
         if (check.code) {
+          const ports = await this.stablePorts(
+            id,
+            definition.ports,
+            state.publicPorts,
+          );
+          state.publicPorts = ports;
+          this.save(id, state);
           await this.docker([
             "run",
             "-d",
@@ -378,8 +506,11 @@ export class Runtime {
             network,
             "--network-alias",
             "app",
+            ...(engine
+              ? ["--sysctl", "net.ipv4.ip_unprivileged_port_start=0"]
+              : []),
             "--user",
-            `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+            runtimeUser,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit=512",
@@ -393,11 +524,27 @@ export class Runtime {
             "CHOKIDAR_USEPOLLING=true",
             "-e",
             "CHOKIDAR_INTERVAL=300",
+            ...(await this.cacheArgs(project.id, definition.caches)),
+            ...(engine ? await this.engineClientArgs(id, image) : []),
+            // Trusted: the reserved WORKBENCH_ prefix cannot come from a definition.
+            ...(this.config.publishHost
+              ? []
+              : definition.ports.flatMap((port) => [
+                  "-e",
+                  `WORKBENCH_PUBLIC_URL_${port}=${this.publicUrl(id, ports[port])}`,
+                ])),
             ...Object.entries(definition.variables).flatMap(([k, v]) => [
               "-e",
               `${k}=${v}`,
             ]),
-            ...definition.ports.flatMap((port) => ["-p", `127.0.0.1::${port}`]),
+            ...definition.ports.flatMap((port) => [
+              "-p",
+              `${this.config.publishHost ? "0.0.0.0" : "127.0.0.1"}:${ports[port]}:${port}`,
+            ]),
+            ...(definition.volumes ?? []).flatMap((volume) => [
+              "--mount",
+              `type=volume,src=${this.name(id, `data-${volume.name}`)},dst=${volume.mount}`,
+            ]),
             "--mount",
             `type=bind,src=${this.repo(id)},dst=/repo`,
             "--mount",
@@ -414,10 +561,15 @@ export class Runtime {
             "exec sleep infinity",
           ]);
         } else await this.docker(["start", name]);
+        if (engine) {
+          phase("Starting the container engine");
+          await this.startEngine(id, definition, restarted);
+        }
         if (
           !existsSync(resolve(this.directory(id), "setup.done")) &&
           definition.setup
         ) {
+          phase("Running setup", definition.setup);
           const result = await this.exec(id, definition.setup);
           writeFileSync(
             resolve(this.directory(id), "logs", "setup.log"),
@@ -429,46 +581,72 @@ export class Runtime {
             );
           writeFileSync(resolve(this.directory(id), "setup.done"), "done");
         }
+        const seeding = resolve(this.directory(id), "seed.pending");
+        if (existsSync(seeding) && definition.seed) {
+          phase("Seeding development data", definition.seed);
+          const result = await this.exec(id, definition.seed);
+          writeFileSync(
+            resolve(this.directory(id), "logs", "seed.log"),
+            result.output,
+          );
+          if (result.code)
+            throw new Error(`Data seed failed:\n${result.output.slice(-3000)}`);
+        }
+        rmSync(seeding, { force: true });
         if (definition.refresh) {
+          phase("Rebuilding the preview", definition.refresh);
           const rebuilt = await this.exec(id, definition.refresh);
           ensure(
             rebuilt.code === 0,
             `Preview rebuild failed:\n${rebuilt.output.slice(-3000)}`,
           );
+          // A preview still running from an earlier attempt serves the old build.
+          await this.stopPreview(id);
         }
-        if (definition.start) await this.startPreview(id, definition.start);
+        if (definition.start) {
+          phase("Starting the preview", definition.start);
+          await this.startPreview(id, definition.start);
+        }
+        const bind = this.config.publishHost ? "0.0.0.0:" : "127.0.0.1:";
         for (const port of definition.start ? definition.ports : []) {
           const target = await this.docker(["port", name, String(port)]);
           const mapped = target
             .split("\n")
-            .find((x) => x.startsWith("127.0.0.1:"));
+            .find((x) => x.startsWith(bind))
+            ?.slice(bind.length);
           ensure(mapped, "Preview did not bind to loopback");
-          state.services.push({ port, target: `http://${mapped}` });
+          state.services.push({
+            port,
+            target: `http://${this.config.publishHost || "127.0.0.1"}:${mapped}`,
+            ...(this.config.publishHost
+              ? {}
+              : { url: this.publicUrl(id, Number(mapped)) }),
+          });
         }
-        await Promise.all(
-          state.services.map(async (service) => {
-            const address = new URL(service.target);
-            for (let attempt = 0; attempt < 120; attempt++) {
-              let listening = false;
-              try {
-                const response = await fetch(address, {
-                  signal: AbortSignal.timeout(1000),
-                  redirect: "manual",
-                });
-                await response.body?.cancel();
-                listening = true;
-              } catch {
-                /* Docker's published socket can open before the app starts. */
-              }
-              if (listening) return;
-              await new Promise((done) => setTimeout(done, 500));
-            }
-            const logs = await this.logs(id);
-            throw new Error(
-              `Preview port ${service.port} did not start. ${logs.find((log) => log.name === "preview.log")?.content.slice(-3000) || "Inspect the start command."}`,
-            );
-          }),
+        const attempt = hash(
+          JSON.stringify(definition) +
+            (await this.git(id, ["rev-parse", "HEAD"])),
         );
+        const repeat =
+          !fullPreviewWait &&
+          state.services.length > 0 &&
+          state.previewTimeout === attempt;
+        if (repeat)
+          phase(
+            "Checking the preview briefly",
+            "It did not open last time with this code and definition.",
+          );
+        try {
+          await this.awaitPreview(
+            id,
+            state.services,
+            repeat ? this.previewWait.repeat : this.previewWait.start,
+          );
+        } catch (error) {
+          if (error instanceof PreviewTimeout) state.previewTimeout = attempt;
+          throw error;
+        }
+        delete state.previewTimeout;
         state.status = "ready";
         if (!(await this.mergeHead(id))) {
           await this.git(id, ["add", "--all"]);
@@ -483,12 +661,371 @@ export class Runtime {
       }
     });
   }
+  /** Creates a volume if missing, owned by the runtime user unless `owned` is false. */
+  async volume(name: string, owned = true, labels: string[] = []) {
+    if ((await this.run("docker", ["volume", "inspect", name])).code === 0)
+      return false;
+    await this.docker([
+      "volume",
+      "create",
+      ...labels.flatMap((label) => ["--label", label]),
+      name,
+    ]);
+    if (owned)
+      await this.helper(
+        [`type=volume,src=${name},dst=/volume`],
+        ["chown", runtimeUser, "/volume"],
+      );
+    return true;
+  }
+  // Trusted one-shot maintenance of volumes: the agent image, no network, and
+  // only the file capabilities needed to keep ownership while copying.
+  helper(mounts: string[], command: string[]) {
+    return this.docker([
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--user",
+      "0:0",
+      "--cap-drop=ALL",
+      ...["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID"].flatMap((cap) => [
+        "--cap-add",
+        cap,
+      ]),
+      "--security-opt=no-new-privileges",
+      ...mounts.flatMap((mount) => ["--mount", mount]),
+      "--entrypoint",
+      command[0],
+      this.config.image,
+      ...command.slice(1),
+    ]);
+  }
+  /** Replaces a volume's contents with another's, keeping owners and modes. */
+  copyVolume(from: string, to: string) {
+    return this.helper(
+      [
+        `type=volume,src=${from},dst=/from,readonly`,
+        `type=volume,src=${to},dst=/to`,
+      ],
+      ["sh", "-c", "find /to -mindepth 1 -delete && cp -a /from/. /to/"],
+    );
+  }
+  // Fresh session volumes start from the project's saved data when there is
+  // some; otherwise they start empty and the definition's seed runs once.
+  async prepareData(
+    id: string,
+    definition: EnvironmentDefinition,
+    project: Project,
+  ) {
+    const saved = project.data?.snapshot ? project.data : undefined;
+    let fresh = false;
+    for (const name of dataVolumes(definition)) {
+      const volume = this.name(id, `data-${name}`);
+      // Service images initialize their own empty volumes.
+      const runtime = !!definition.volumes?.some((v) => v.name === name);
+      if (!(await this.volume(volume, runtime, [`workbench.session=${id}`])))
+        continue;
+      fresh = true;
+      if (saved?.volumes?.includes(name))
+        await this.copyVolume(
+          projectVolume(project.id, saved.snapshot!, name),
+          volume,
+        );
+    }
+    if (fresh && !saved && definition.seed)
+      writeFileSync(resolve(this.directory(id), "seed.pending"), "pending");
+  }
+  async cacheArgs(projectId: string, declared: string[] = []) {
+    const args: string[] = [];
+    for (const name of declared) {
+      const volume = `workbench-cache-${idSchema.parse(projectId)}-${name}`;
+      await this.volume(volume);
+      args.push(
+        "--mount",
+        `type=volume,src=${volume},dst=/var/cache/workbench/${name}`,
+      );
+    }
+    for (const cache of builtinCaches) {
+      const volume = `workbench-cache-${idSchema.parse(projectId)}-${cache.name}`;
+      await this.volume(volume);
+      args.push(
+        "--mount",
+        `type=volume,src=${volume},dst=${cache.path}`,
+        "-e",
+        `${cache.variable}=${cache.path}`,
+      );
+    }
+    return args;
+  }
+  // A per-session hostname keeps each session's cookies away from the
+  // workbench and from other sessions, unlike a shared 127.0.0.1.
+  publicUrl(id: string, port: number) {
+    return `http://s-${idSchema.parse(id).toLowerCase()}.localhost:${port}`;
+  }
+  private portFree(port: number) {
+    if (this.config.publishHost) return Promise.resolve(true);
+    return new Promise<boolean>((done) => {
+      const probe = createServer();
+      probe.once("error", () => done(false));
+      probe.listen(port, "127.0.0.1", () => probe.close(() => done(true)));
+    });
+  }
+  /** Stable host ports for a session's preview ports, unique across sessions. */
+  async stablePorts(
+    id: string,
+    ports: number[],
+    previous: Record<string, number> = {},
+  ) {
+    return this.lock("ports", async () => {
+      const [first, last] = this.config.previewPorts ?? [41000, 41999];
+      const taken = new Set<number>();
+      const sessions = resolve(this.config.root, "sessions");
+      for (const other of existsSync(sessions) ? readdirSync(sessions) : [])
+        if (other !== id && idSchema.safeParse(other).success)
+          for (const port of Object.values(
+            this.state(other)?.publicPorts ?? {},
+          ))
+            taken.add(port);
+      const result: Record<string, number> = {};
+      for (const port of ports) {
+        let candidate = previous[port];
+        if (
+          !candidate ||
+          taken.has(candidate) ||
+          !(await this.portFree(candidate))
+        )
+          for (candidate = first; candidate <= last; candidate++)
+            if (!taken.has(candidate) && (await this.portFree(candidate)))
+              break;
+        ensure(
+          candidate <= last,
+          "No stable preview port is free; widen PREVIEW_PORTS",
+          503,
+        );
+        result[port] = candidate;
+        taken.add(candidate);
+      }
+      return result;
+    });
+  }
+  private engineImage() {
+    return this.config.engineImage || defaultEngineImage;
+  }
+  // The runtime uses the engine's own CLI and plugins, copied once per engine
+  // image into a read-only volume, and reaches the engine on its loopback.
+  async engineClientArgs(id: string, image: string) {
+    const cli = `workbench-engine-cli-${hash(this.engineImage()).slice(0, 12)}`;
+    if (await this.volume(cli, false))
+      try {
+        await this.docker([
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--mount",
+          `type=volume,src=${cli},dst=/out`,
+          "--entrypoint",
+          "sh",
+          this.engineImage(),
+          "-c",
+          "mkdir -p /out/bin /out/cli-plugins && cp /usr/local/bin/docker /out/bin/ && cp -a /usr/local/libexec/docker/cli-plugins/. /out/cli-plugins/",
+        ]);
+      } catch (error) {
+        await this.run("docker", ["volume", "rm", cli]);
+        throw error;
+      }
+    await this.volume(this.name(id, "engine-shared"), true, [
+      `workbench.session=${id}`,
+    ]);
+    const env = await this.docker([
+      "image",
+      "inspect",
+      "--format",
+      "{{range .Config.Env}}{{println .}}{{end}}",
+      image,
+    ]);
+    const path =
+      env
+        .split("\n")
+        .find((line) => line.startsWith("PATH="))
+        ?.slice(5) ||
+      "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    return [
+      "-e",
+      `DOCKER_HOST=${engineHost}`,
+      "-e",
+      `PATH=/opt/workbench-engine/bin:${path}`,
+      "--mount",
+      `type=volume,src=${cli},dst=/opt/workbench-engine,readonly`,
+      "--mount",
+      `type=volume,src=${cli},dst=/usr/local/libexec/docker/cli-plugins,readonly,volume-subpath=cli-plugins`,
+      "--mount",
+      `type=volume,src=${this.name(id, "engine-shared")},dst=/engine`,
+    ];
+  }
+  // The engine shares the runtime's network namespace, so ports its containers
+  // publish are on the runtime's localhost, as with a local Docker. It mounts
+  // the session's paths at the same places, so bind mounts the application
+  // requests under /repo, /engine or a data volume resolve to the same files.
+  async startEngine(
+    id: string,
+    definition: EnvironmentDefinition,
+    restarted: boolean,
+  ) {
+    const name = this.name(id, "engine");
+    const check = await this.run("docker", [
+      "inspect",
+      "--format",
+      "{{.State.Running}}",
+      name,
+    ]);
+    const dnsAddress = await this.docker([
+      "inspect",
+      "--format",
+      `{{(index .NetworkSettings.Networks "${this.name(id, "network")}").IPAddress}}`,
+      this.name(id),
+    ]);
+    ensure(
+      isIPv4(dnsAddress),
+      "Cannot determine the session runtime's engine DNS address",
+    );
+    await this.docker([
+      "exec",
+      this.name(id),
+      "python3",
+      "-c",
+      engineDnsLauncher,
+      engineDnsServer,
+      dnsAddress,
+    ]);
+    // A runtime that (re)started has a new network namespace to join.
+    if (restarted || check.code || check.stdout.trim() !== "true") {
+      await this.run("docker", ["rm", "-f", name]);
+      await this.docker([
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--label",
+        `workbench.session=${id}`,
+        "--privileged",
+        "--network",
+        `container:${this.name(id)}`,
+        "--pids-limit=8192",
+        "-e",
+        "DOCKER_TLS_CERTDIR=",
+        "--mount",
+        `type=volume,src=${this.name(id, "engine-data")},dst=/var/lib/docker`,
+        "--mount",
+        `type=volume,src=${this.name(id, "engine-shared")},dst=/engine`,
+        "--mount",
+        `type=bind,src=${this.repo(id)},dst=/repo`,
+        "--mount",
+        `type=bind,src=${resolve(this.directory(id), "git")},dst=/repo/.git,readonly`,
+        ...(definition.volumes ?? []).flatMap((volume) => [
+          "--mount",
+          `type=volume,src=${this.name(id, `data-${volume.name}`)},dst=${volume.mount}`,
+        ]),
+        this.engineImage(),
+        // Naming dockerd skips the image's default 0.0.0.0 listener; the
+        // engine listens only inside the runtime's network namespace.
+        "dockerd",
+        `--host=${engineHost}`,
+        "--host=unix:///var/run/docker.sock",
+        "--tls=false",
+        `--dns=${dnsAddress}`,
+      ]);
+    } else {
+      // Engines from before DNS forwarding was introduced can keep running.
+      // Docker reads this file for newly created nested containers; repair it
+      // without interrupting existing applications or an owner's login flow.
+      const parent = await this.docker([
+        "exec",
+        this.name(id),
+        "cat",
+        "/etc/resolv.conf",
+      ]);
+      const settings = parent
+        .split("\n")
+        .filter((line) => /^(?:search|domain|options)\s/.test(line));
+      await this.docker(
+        [
+          "exec",
+          "-i",
+          name,
+          "sh",
+          "-c",
+          // container: networking shares Docker's resolver bind mount with
+          // the runtime. Overlay an engine-private file so the forwarder's
+          // parent resolver cannot accidentally be replaced with itself.
+          "cat > /run/workbench-resolv.conf\nif ! [ /run/workbench-resolv.conf -ef /etc/resolv.conf ]; then mount --bind /run/workbench-resolv.conf /etc/resolv.conf; fi",
+        ],
+        [`nameserver ${dnsAddress}`, ...settings, ""].join("\n"),
+      );
+    }
+    for (let attempt = 0; ; attempt++) {
+      const ready = await this.run("docker", ["exec", name, "docker", "info"]);
+      if (ready.code === 0) break;
+      if (attempt === 60) {
+        const logs = await this.run("docker", ["logs", "--tail", "40", name]);
+        throw new Error(
+          `Container engine did not start:\n${redact(logs.stdout + "\n" + logs.stderr).slice(-3000)}`,
+        );
+      }
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+    for (const image of engineOf(definition)?.preload ?? []) {
+      const present = await this.run("docker", [
+        "exec",
+        name,
+        "docker",
+        "image",
+        "inspect",
+        image,
+      ]);
+      if (present.code) await this.transfer(image, name);
+    }
+  }
+  /** Copies an image from the host engine into a session engine. */
+  transfer(image: string, engine: string) {
+    return new Promise<void>((done, reject) => {
+      const save = spawn("docker", ["save", image], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const load = spawn("docker", ["exec", "-i", engine, "docker", "load"], {
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+      let errors = "";
+      for (const child of [save, load]) {
+        child.stderr!.on(
+          "data",
+          (chunk) => (errors = (errors + chunk).slice(-5000)),
+        );
+        child.once("error", reject);
+      }
+      save.stdout!.pipe(load.stdin!);
+      let pending = 2,
+        failed = false;
+      const exit = (code: number | null) => {
+        failed ||= code !== 0;
+        if (--pending) return;
+        if (failed)
+          reject(new Error(`Could not preload ${image}: ${redact(errors)}`));
+        else done();
+      };
+      save.once("close", exit);
+      load.once("close", exit);
+    });
+  }
   // A session needs its checkout; it does not need a working preview. Once the
   // repository is in place, setup/start/service failures are reported so the
   // agent can repair the environment instead of the turn being blocked.
   async prepareChecked(
     target: { session: Session; environment: Environment; project: Project },
     token?: string,
+    phase?: PreparePhase,
+    options?: { fullPreviewWait?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }> {
     try {
       return {
@@ -497,6 +1034,8 @@ export class Runtime {
           target.environment,
           target.project,
           token,
+          phase,
+          options,
         ),
       };
     } catch (error) {
@@ -516,6 +1055,8 @@ export class Runtime {
       "import os; p='/session-logs/preview.pid'; pid=int(open(p).read()) if os.path.isfile(p) else 0; os.kill(pid,0) if pid>1 else exit(1)",
     ]);
     if (check.code === 0) return;
+    // A stale pid would read as an exited preview until the new one is written.
+    rmSync(resolve(this.directory(id), "logs", "preview.pid"), { force: true });
     const script =
       "import os,subprocess\nlog=open('/session-logs/preview.log','a')\np=subprocess.Popen(" +
       JSON.stringify(start) +
@@ -529,6 +1070,62 @@ export class Runtime {
       "-c",
       script,
     ]);
+  }
+  /**
+   * Waits for every preview port while the start command's process group runs,
+   * so a cold build is not cut off; an exited process or a listener that only
+   * the container itself can reach fails at once.
+   */
+  async awaitPreview(
+    id: string,
+    services: { port: number; target: string }[],
+    timeout = this.previewWait.start,
+  ) {
+    const deadline = Date.now() + timeout;
+    const failure = async (reason: string, timedOut = false) => {
+      const log = (await this.logs(id)).find((l) => l.name === "preview.log");
+      const message = `${reason} ${log?.content.slice(-3000) || "Inspect the start command."}`;
+      return timedOut ? new PreviewTimeout(message) : new Error(message);
+    };
+    await Promise.all(
+      services.map(async (service) => {
+        for (;;) {
+          try {
+            const response = await fetch(service.target, {
+              signal: AbortSignal.timeout(1000),
+              redirect: "manual",
+            });
+            await response.body?.cancel();
+            return;
+          } catch {
+            /* Docker's published socket can open before the app starts. */
+          }
+          // A pid file not yet written means the start command is still launching.
+          const running = await this.run("docker", [
+            "exec",
+            this.name(id),
+            "python3",
+            "-c",
+            previewProbe,
+            String(service.port),
+          ]);
+          if (running.code === loopbackOnly)
+            throw await failure(
+              `Preview port ${service.port} listens only on loopback inside the container, so the preview cannot reach it. Make the start command listen on 0.0.0.0:${service.port}.`,
+            );
+          if (running.code !== 0)
+            throw await failure(
+              `Preview process exited before port ${service.port} opened.`,
+            );
+          if (Date.now() > deadline)
+            throw await failure(
+              `Preview port ${service.port} did not open within ${Math.round(timeout / 1000)} seconds.`,
+              true,
+            );
+          await new Promise((done) => setTimeout(done, 500));
+        }
+      }),
+    );
   }
   async stopPreview(id: string) {
     await this.run("docker", [
@@ -567,25 +1164,7 @@ export class Runtime {
         );
         await this.stopPreview(id);
         await this.startPreview(id, state.definition.start);
-        for (const service of state.services) {
-          let ready = false;
-          for (let attempt = 0; attempt < 120; attempt++) {
-            try {
-              const response = await fetch(service.target, {
-                signal: AbortSignal.timeout(1000),
-              });
-              await response.body?.cancel();
-              ready = true;
-              break;
-            } catch {
-              await new Promise((done) => setTimeout(done, 250));
-            }
-          }
-          ensure(
-            ready,
-            "Rebuilt preview did not become available; inspect service logs",
-          );
-        }
+        await this.awaitPreview(id, state.services);
       }
       return this.save(id, {
         ...state,
@@ -632,6 +1211,14 @@ export class Runtime {
     ensure(checkout.code === 0, redact(checkout.stderr));
     return { repo, git };
   }
+  /** Container suffixes, the engine first: it lives in the runtime's network. */
+  containers(definition: EnvironmentDefinition) {
+    return [
+      ...(engineOf(definition) ? ["engine"] : []),
+      "runtime",
+      ...definition.services.map((x) => x.name),
+    ];
+  }
   async configure(id: string, definition: EnvironmentDefinition) {
     definition = definitionSchema.parse(definition);
     return this.lock(id, async () => {
@@ -644,12 +1231,12 @@ export class Runtime {
           ports: d.ports,
           services: d.services,
           variables: d.variables,
+          volumes: d.volumes ?? [],
+          caches: d.caches ?? [],
+          engine: engineOf(d) ?? null,
         });
       if (topology(state.definition) !== topology(definition)) {
-        for (const suffix of [
-          "runtime",
-          ...state.definition.services.map((x) => x.name),
-        ])
+        for (const suffix of this.containers(state.definition))
           await this.run("docker", ["rm", "-f", this.name(id, suffix)]);
         state.status = "sleeping";
         state.services = [];
@@ -981,10 +1568,7 @@ export class Runtime {
     return this.lock(id, async () => {
       const s = this.state(id);
       if (!s) return;
-      for (const suffix of [
-        "runtime",
-        ...s.definition.services.map((x) => x.name),
-      ])
+      for (const suffix of this.containers(s.definition))
         await this.run("docker", [
           "stop",
           "--time",
@@ -1000,15 +1584,23 @@ export class Runtime {
   async resetData(id: string) {
     return this.lock(id, async () => {
       const s = this.state(id)!;
-      for (const service of s.definition.services) {
-        await this.run("docker", ["rm", "-f", this.name(id, service.name)]);
-        if (service.volume)
-          await this.run("docker", [
-            "volume",
-            "rm",
-            this.name(id, `data-${service.volume}`),
-          ]);
-      }
+      // Volumes are released by removing every container that mounts them.
+      const runtimeData = !!s.definition.volumes?.length;
+      for (const suffix of this.containers(s.definition))
+        if (
+          ["engine", "runtime"].includes(suffix)
+            ? runtimeData
+            : s.definition.services.some((x) => x.name === suffix && x.volume)
+        )
+          await this.run("docker", ["rm", "-f", this.name(id, suffix)]);
+      for (const name of dataVolumes(s.definition))
+        await this.run("docker", [
+          "volume",
+          "rm",
+          this.name(id, `data-${name}`),
+        ]);
+      // Recreated volumes take the project's data or seed again.
+      rmSync(resolve(this.directory(id), "seed.pending"), { force: true });
       this.save(id, {
         ...s,
         status: "sleeping",

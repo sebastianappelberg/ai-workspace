@@ -6,6 +6,18 @@ export const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export const secureEqual = (a: string, b: string) =>
   timingSafeEqual(Buffer.from(digest(a)), Buffer.from(digest(b)));
+// Development authentication trusts a cookie, never the request hostname:
+// containers reach the local listener with any Host header they choose. The
+// name includes the port because browsers share cookies across a host's ports.
+export const localOwnerCookie = (origin: string) =>
+  `workbench_local_${new URL(origin).port || "80"}`;
+export const localOwnerKey = (workerToken: string) =>
+  digest(`local-owner:${workerToken}`);
+export const localSignIn = (origin: string, workerToken: string) =>
+  `${new URL(origin).origin}/auth/local?key=${localOwnerKey(workerToken)}`;
+export const localHostname = (hostname: string) =>
+  ["localhost", "127.0.0.1", "[::1]"].includes(hostname) ||
+  hostname.endsWith(".localhost");
 export interface Config {
   origin: string;
   previewOrigin?: string;
@@ -15,6 +27,8 @@ export interface Config {
   allowedLogin?: string;
   workerToken?: string;
   dataDir: string;
+  /** Host where a remote engine publishes preview ports. */
+  publishHost?: string;
 }
 export function readConfig(): Config {
   const origin = process.env.APP_ORIGIN || "http://localhost:5173";
@@ -24,7 +38,7 @@ export function readConfig(): Config {
   if (
     devAuth &&
     (process.env.NODE_ENV === "production" ||
-      !["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname))
+      !localHostname(new URL(origin).hostname))
   )
     throw new Error("Development authentication is only available locally");
   if (
@@ -52,6 +66,7 @@ export function readConfig(): Config {
     allowedLogin: process.env.GITHUB_ALLOWED_LOGIN,
     workerToken: process.env.WORKER_TOKEN,
     dataDir: process.env.DATA_DIR || "./data",
+    publishHost: process.env.PUBLISH_HOST || undefined,
   };
 }
 export function authenticated(
@@ -59,11 +74,14 @@ export function authenticated(
   store: Store,
   config: Config,
 ): string | undefined {
-  if (
-    config.devAuth &&
-    ["localhost", "127.0.0.1", "[::1]"].includes(new URL(c.req.url).hostname)
-  )
-    return "local-owner";
+  if (config.devAuth) {
+    const key = getCookie(c, localOwnerCookie(config.origin));
+    return key &&
+      config.workerToken &&
+      secureEqual(key, localOwnerKey(config.workerToken))
+      ? "local-owner"
+      : undefined;
+  }
   const token = getCookie(c, "workspace_session");
   if (!token) return;
   const session = store.get("meta", `session:${digest(token)}`);
@@ -88,8 +106,25 @@ export function installAuth(
     sameSite: "Lax" as const,
     path: "/",
   };
+  const localHint =
+    "Open the sign-in link printed by the local launcher (npm run local).";
+  app.get("/auth/local", (c) => {
+    const key = c.req.query("key");
+    if (
+      !config.devAuth ||
+      !config.workerToken ||
+      !key ||
+      !secureEqual(key, localOwnerKey(config.workerToken))
+    )
+      return c.text(localHint, 403);
+    setCookie(c, localOwnerCookie(config.origin), key, {
+      ...cookie,
+      maxAge: 400 * 86400,
+    });
+    return c.redirect("/");
+  });
   app.get("/auth/github", (c) => {
-    if (config.devAuth) return c.redirect("/");
+    if (config.devAuth) return c.text(localHint, 401);
     const state = randomBytes(32).toString("hex");
     const verifier = randomBytes(32).toString("base64url");
     store.put("meta", {

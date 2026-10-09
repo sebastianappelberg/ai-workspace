@@ -78,10 +78,7 @@ export function inferIntent(text: string): Message["intent"] {
 }
 export class Domain {
   constructor(public store: Store) {
-    const saved = store.get("settings", "settings");
-    if (saved && !saved.defaultProvider)
-      store.put("settings", { ...saved, defaultProvider: "codex" });
-    if (!saved)
+    if (!store.get("settings", "settings"))
       store.put("settings", {
         ...entity("settings"),
         providers: {

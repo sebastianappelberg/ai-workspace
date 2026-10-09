@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { Store, entity } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { dataVersion, migrate, migrations } from "../server/migrations.ts";
+test("settings saved before a default provider existed start new sessions with Codex", () => {
+  const store = new Store();
+  new Domain(store);
+  const { defaultProvider, ...legacy } = store.require("settings", "settings");
+  store.put("settings", legacy as any);
+  migrate(store);
+  assert.deepEqual(
+    new Domain(store).defaultModel(),
+    store.require("settings", "settings").providers.codex,
+  );
+  assert.equal(store.require("settings", "settings").defaultProvider, "codex");
+  assert.equal(dataVersion(store), migrations.length);
+  store.close();
+});
+test("migrations run forward once, each atomically, after keeping a copy of the data", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-migrate-"));
+  const path = resolve(root, "workbench.sqlite");
+  try {
+    const store = new Store(path);
+    // A brand-new database needs no backup.
+    assert.deepEqual(migrate(store, path, []), { from: 0, to: 0 });
+    new Domain(store);
+    const ran: number[] = [];
+    const steps = [
+      () => ran.push(1),
+      (s: Store) => {
+        ran.push(2);
+        s.put("meta", { ...entity("migrated"), value: "x" });
+      },
+      () => {
+        ran.push(3);
+        throw new Error("step three failed");
+      },
+    ];
+    assert.throws(() => migrate(store, path, steps), /step three failed/);
+    assert.deepEqual(ran, [1, 2, 3]);
+    // Completed steps stay recorded; the failed step left nothing behind.
+    assert.equal(dataVersion(store), 2);
+    assert.ok(store.get("meta", "migrated"));
+    assert.ok(existsSync(`${path}.pre-v0`));
+    ran.length = 0;
+    steps[2] = () => ran.push(3);
+    assert.deepEqual(migrate(store, path, steps), { from: 2, to: 3 });
+    assert.deepEqual(ran, [3]);
+    assert.ok(existsSync(`${path}.pre-v2`));
+    assert.deepEqual(migrate(store, path, steps), { from: 3, to: 3 });
+    // Data from newer code is refused rather than guessed at.
+    assert.throws(
+      () => migrate(store, path, steps.slice(0, 2)),
+      /newer than this code/,
+    );
+    store.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

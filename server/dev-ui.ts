@@ -2,7 +2,25 @@
 // on the application's own origin, so authentication, the API and preview
 // isolation behave exactly as they do with the built UI.
 import type { IncomingMessage, Server } from "node:http";
+import { relative, sep } from "node:path";
 import type { Config } from "./auth.ts";
+
+// Vite reloads the whole page for any changed HTML or tsconfig file it watches,
+// even outside the UI. Session checkouts, data and build output may live in
+// this directory, and agents change them constantly, so only the UI's own
+// sources are watched. Server changes restart the application instead.
+const uiSources = [
+  "web",
+  "shared",
+  "index.html",
+  "vite.config.ts",
+  "tsconfig.json",
+  "package.json",
+];
+export function ignoredByUi(root: string, path: string) {
+  const top = relative(root, path).split(sep)[0];
+  return top !== "" && top !== ".." && !uiSources.includes(top);
+}
 
 export async function developmentUi(server: Server, config: Config) {
   const origin = new URL(config.origin);
@@ -12,8 +30,13 @@ export async function developmentUi(server: Server, config: Config) {
   )
     throw new Error("The development UI is only available locally");
   const { createServer } = await import("vite");
+  const root = process.cwd();
   const vite = await createServer({
-    server: { middlewareMode: true, hmr: { server } },
+    server: {
+      middlewareMode: true,
+      hmr: { server },
+      watch: { ignored: (path: string) => ignoredByUi(root, path) },
+    },
     appType: "spa",
   });
   return {

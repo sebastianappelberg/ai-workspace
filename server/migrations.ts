@@ -1,0 +1,44 @@
+// Forward-only data migrations for an installation that keeps its data across
+// updates. Storage from before the rebuild is never imported. Each step runs in
+// its own transaction and records its number in SQLite's user_version.
+import { existsSync, rmSync } from "node:fs";
+import type { Store } from "./store.ts";
+
+export type Migration = (store: Store) => void;
+export const migrations: Migration[] = [
+  // 1. Settings gained the provider whose model new sessions start with.
+  (store) => {
+    const settings = store.get("settings", "settings");
+    if (settings && !settings.defaultProvider)
+      store.put("settings", { ...settings, defaultProvider: "codex" });
+  },
+];
+
+export const dataVersion = (store: Store) =>
+  Number(store.db.prepare("PRAGMA user_version").get()!.user_version);
+
+/**
+ * Brings the store to the code's version. Data written by newer code is refused
+ * rather than guessed at. Before changing existing data, a copy is kept beside
+ * the database as `<path>.pre-v<version>`.
+ */
+export function migrate(store: Store, path?: string, steps = migrations) {
+  const version = dataVersion(store);
+  if (version > steps.length)
+    throw new Error(
+      `Workbench data is version ${version}, newer than this code (version ${steps.length}). Update the workbench code before starting it.`,
+    );
+  if (version === steps.length) return { from: version, to: version };
+  const empty = !store.db.prepare("SELECT 1 FROM records LIMIT 1").get();
+  if (path && path !== ":memory:" && !empty) {
+    const backup = `${path}.pre-v${version}`;
+    if (existsSync(backup)) rmSync(backup);
+    store.db.prepare("VACUUM INTO ?").run(backup);
+  }
+  for (let next = version; next < steps.length; next++)
+    store.transaction(() => {
+      steps[next](store);
+      store.db.exec(`PRAGMA user_version=${next + 1}`);
+    });
+  return { from: version, to: steps.length };
+}

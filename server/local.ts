@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { isIP } from "node:net";
+import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
 import { command } from "./execution.ts";
@@ -22,24 +23,67 @@ export interface LocalConfig {
   codexModel: string;
   claudeModel: string;
   deliveryToken: string;
+  /** Directory holding .env.local and the default .local state. */
+  home: string;
+  /** Application listen address. */
+  host: string;
+  /** Follow origin/main of the checkout (scripts/local.ts). */
+  autoUpdate: boolean;
+  /** Host where runtime containers publish ports, for a remote engine. */
+  publishHost: string;
+  /** Agent-facing worker address, for a remote engine. */
+  workerPublicUrl: string;
+  /** Loopback port range for stable preview ports, "first-last". */
+  previewPorts: string;
 }
 
-export function setupLocal(root: string): string {
-  const path = resolve(root, ".env.local");
+export function setupLocal(home: string, autoUpdate = true): string {
+  const path = resolve(home, ".env.local");
   if (!existsSync(path)) {
     const token = randomBytes(32).toString("hex");
     writeFileSync(
       path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n`,
+      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n`,
       { flag: "wx", mode: 0o600 },
     );
   }
   return path;
 }
 
-export function loadLocal(root: string): LocalConfig {
-  const envFile = setupLocal(root);
-  const env = parseEnv(readFileSync(envFile, "utf8"));
+// Locations and addresses may also come from the launching environment, for
+// example a workbench started inside a session preview. Credentials never do.
+const relocatable = [
+  "DATA_DIR",
+  "EXECUTION_DIR",
+  "REPOSITORY_ROOT",
+  "APP_ORIGIN",
+  "PREVIEW_ORIGIN",
+  "PUBLISH_HOST",
+  "WORKER_PUBLIC_URL",
+  "PREVIEW_PORTS",
+  "AUTO_UPDATE",
+];
+// Preview hostnames sit below the workspace's own, as preview.localhost does.
+export function previewOriginFor(origin: string) {
+  const url = new URL(origin);
+  url.hostname = `preview.${["127.0.0.1", "[::1]"].includes(url.hostname) ? "localhost" : url.hostname}`;
+  return url.origin;
+}
+
+export function loadLocal(
+  root: string,
+  parent: NodeJS.ProcessEnv = process.env,
+): LocalConfig {
+  // WORKBENCH_HOME relocates the profile and its state, leaving the code here.
+  const home = parent.WORKBENCH_HOME ? resolve(parent.WORKBENCH_HOME) : root;
+  // A relocated installation runs from a checkout it does not own.
+  const envFile = setupLocal(home, home === root);
+  const env: Record<string, string | undefined> = parseEnv(
+    readFileSync(envFile, "utf8"),
+  );
+  for (const name of relocatable) if (parent[name]) env[name] = parent[name];
+  // Shells may export HOST as a machine name; only an address is a listen address.
+  if (parent.HOST && isIP(parent.HOST)) env.HOST = parent.HOST;
   const port = Number(env.PORT || "3080");
   if (!Number.isInteger(port) || port < 1024 || port > 65534)
     throw new Error("PORT in .env.local must be an integer from 1024 to 65534");
@@ -47,35 +91,46 @@ export function loadLocal(root: string): LocalConfig {
     throw new Error(
       "WORKER_TOKEN in .env.local must contain 64 random hexadecimal characters",
     );
+  if (env.HOST && !isIP(env.HOST))
+    throw new Error("HOST in .env.local must be an IP address");
+  if (env.PREVIEW_PORTS && !/^\d{4,5}-\d{4,5}$/.test(env.PREVIEW_PORTS))
+    throw new Error("PREVIEW_PORTS must be a range such as 41000-41999");
+  const origin = new URL(env.APP_ORIGIN || `http://localhost:${port}`).origin;
   const config: LocalConfig = {
     root,
     envFile,
     port,
-    origin: `http://localhost:${port}`,
-    previewOrigin: `http://preview.localhost:${port}`,
-    dataDir: resolve(root, env.DATA_DIR || ".local/workbench-data"),
+    origin,
+    previewOrigin: env.PREVIEW_ORIGIN || previewOriginFor(origin),
+    dataDir: resolve(home, env.DATA_DIR || ".local/workbench-data"),
     executionDir: resolve(
-      root,
+      home,
       env.EXECUTION_DIR || ".local/workbench-runtime",
     ),
-    repositoryRoot: resolve(root, env.REPOSITORY_ROOT || ".local/repositories"),
-    loginHome: resolve(root, ".local/login"),
+    repositoryRoot: resolve(home, env.REPOSITORY_ROOT || ".local/repositories"),
+    loginHome: resolve(home, ".local/login"),
     image: env.AGENT_IMAGE || "workspace-agent:local",
     workerToken: env.WORKER_TOKEN!,
     codexAuthFile: resolve(
-      root,
+      home,
       env.CODEX_AUTH_FILE || ".local/login/.codex/auth.json",
     ),
     claudeCredentialsFile: resolve(
-      root,
+      home,
       env.CLAUDE_CREDENTIALS_FILE || ".local/login/.claude/.credentials.json",
     ),
     codexModel: env.CODEX_MODEL || "",
     claudeModel: env.CLAUDE_MODEL || "",
     deliveryToken: env.DELIVERY_TOKEN || "",
+    home,
+    host: env.HOST || "127.0.0.1",
+    autoUpdate: env.AUTO_UPDATE !== "false",
+    publishHost: env.PUBLISH_HOST || "",
+    workerPublicUrl: env.WORKER_PUBLIC_URL || "",
+    previewPorts: env.PREVIEW_PORTS || "",
   };
   for (const dir of [
-    resolve(root, ".local"),
+    resolve(home, ".local"),
     config.dataDir,
     config.executionDir,
     config.repositoryRoot,
@@ -112,6 +167,8 @@ export function localEnvironments(
     APP_ORIGIN: config.origin,
     PREVIEW_ORIGIN: config.previewOrigin,
     PORT: String(config.port),
+    HOST: config.host,
+    PUBLISH_HOST: config.publishHost,
     DATA_DIR: config.dataDir,
     WORKER_TOKEN: config.workerToken,
     WORKER_URL: `http://127.0.0.1:${config.port + 1}`,
@@ -129,6 +186,9 @@ export function localEnvironments(
     CODEX_AUTH_FILE: config.codexAuthFile,
     CLAUDE_CREDENTIALS_FILE: config.claudeCredentialsFile,
     DELIVERY_TOKEN: config.deliveryToken,
+    PUBLISH_HOST: config.publishHost,
+    WORKER_PUBLIC_URL: config.workerPublicUrl,
+    PREVIEW_PORTS: config.previewPorts,
   };
   // Docker Desktop/Colima may select a non-default local context. This is not passed to containers.
   for (const name of [
@@ -282,18 +342,4 @@ export function loginArgs(
         ]
       : ["claude", "auth", "login", "--claudeai"]),
   ];
-}
-
-// Source files reachable through relative imports from an entry point. The
-// development launcher restarts a service only when one of these changes.
-export function sourceGraph(entry: string, seen = new Set<string>()) {
-  const file = resolve(entry);
-  if (seen.has(file) || !existsSync(file)) return seen;
-  seen.add(file);
-  const source = readFileSync(file, "utf8");
-  for (const match of source.matchAll(
-    /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+\.tsx?)["']/g,
-  ))
-    sourceGraph(resolve(dirname(file), match[1]), seen);
-  return seen;
 }

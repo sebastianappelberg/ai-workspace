@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import { test as base } from "@playwright/test";
+import { localOwnerCookie, localOwnerKey } from "../../server/auth.ts";
 export { expect } from "@playwright/test";
+// Matches the worker token in tests/browser-server.ts.
+const owner = (origin: string) => ({
+  name: localOwnerCookie(origin),
+  value: localOwnerKey("browser-worker"),
+});
 
 // Every worker gets its own fixture server (store, ports, preview app), so
 // journeys can run in parallel without sharing state. Tests within a worker
@@ -45,4 +51,18 @@ export const test = base.extend<{}, { serverOrigin: string }>({
     { scope: "worker" },
   ],
   baseURL: async ({ serverOrigin }, use) => use(serverOrigin),
+  // The owner signs in through the launcher's link; journeys start signed in.
+  context: async ({ context, serverOrigin }, use) => {
+    await context.addCookies([{ ...owner(serverOrigin), url: serverOrigin }]);
+    await use(context);
+  },
+  request: async ({ playwright, serverOrigin }, use) => {
+    const { name, value } = owner(serverOrigin);
+    const request = await playwright.request.newContext({
+      baseURL: serverOrigin,
+      extraHTTPHeaders: { cookie: `${name}=${value}` },
+    });
+    await use(request);
+    await request.dispose();
+  },
 });

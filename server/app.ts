@@ -47,6 +47,22 @@ export function previewAccess(
   const v = JSON.parse(record.value);
   return v.sessionId === sessionId && v.port === port && v.expires > Date.now();
 }
+// The gateway proxies only to ports the worker published: on loopback, or on
+// the configured host of a remote engine.
+export function previewTarget(target: string, config: Config) {
+  const match = /^http:\/\/([\w.-]+):(\d+)$/.exec(target);
+  return (
+    !!match &&
+    (match[1] === "127.0.0.1" ||
+      (!!config.publishHost && match[1] === config.publishHost))
+  );
+}
+const savedData = z.object({
+  snapshot: z.string().regex(/^[a-z0-9]{1,40}$/),
+  volumes: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/)).max(16),
+  savedAt: z.string().max(100),
+  savedFrom: idSchema,
+});
 const deliveryLease = 120_000;
 export function createApp(
   store: Store,
@@ -247,6 +263,9 @@ export function createApp(
       github: github?.status() ?? { status: "disconnected" },
       worker,
       authNotices,
+      hostUpdate: store.get("meta", "host:update")
+        ? JSON.parse(store.require("meta", "host:update").value)
+        : undefined,
     });
   });
   app.get("/api/projects", (c) =>
@@ -309,6 +328,7 @@ export function createApp(
         const value = store.put("projects", {
           ...p,
           ...b,
+          data: b.data ? { ...p.data, ...b.data } : p.data,
           lastInteractionAt: now(),
         });
         store.event("project.updated", { id: p.id }, p.id);
@@ -544,6 +564,36 @@ export function createApp(
       ),
     );
   });
+  // Project data is the owner's: agents have no tool to save or reset it.
+  app.post("/api/sessions/:id/data/save-default", async (c) => {
+    const s = session(c);
+    const saved = savedData.parse(await call(s, "save-data"));
+    return c.json(
+      store.transaction(() => {
+        const p = domain.project(s.projectId, owner(c));
+        const value = store.put("projects", {
+          ...p,
+          data: { ...p.data, ...saved },
+        });
+        store.event("project.updated", { id: p.id }, p.id);
+        return value;
+      }),
+    );
+  });
+  app.post("/api/sessions/:id/data/reset", async (c) => {
+    const s = session(c);
+    ensure(
+      !s.activeExecutionId && !s.writer,
+      "Pause active work and release manual control first",
+      409,
+    );
+    await updateEnvironment(s, "reset-data");
+    return c.json(
+      await updateEnvironment(s, "prepare", {
+        project: domain.project(s.projectId, owner(c)),
+      }),
+    );
+  });
   app.get("/api/sessions/:id/files", async (c) =>
     c.json(
       await call(session(c), "files", {
@@ -628,7 +678,7 @@ export function createApp(
     const checkpoint = await call(s, "checkpoint", {
       label: "After manual editing",
     });
-    if (env(s).definition.refresh) {
+    if (env(s).status === "ready" && env(s).definition.refresh) {
       const value = await call(s, "refresh");
       store.transaction(() => {
         store.put("environments", { ...env(s), ...value });
@@ -1061,7 +1111,13 @@ export function createApp(
             services: z.array(
               z.object({
                 port: z.number(),
-                target: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/),
+                target: z
+                  .string()
+                  .refine((target) => previewTarget(target, config)),
+                url: z
+                  .string()
+                  .regex(/^http:\/\/s-[a-z0-9-]+\.localhost:\d+$/)
+                  .optional(),
               }),
             ),
             error: z.string().max(5000).optional(),
@@ -1139,6 +1195,31 @@ export function createApp(
         const value = store.put("projects", { ...p, definition: b.definition });
         store.event("project.updated", { id: p.id }, p.id);
         return value.definition;
+      }),
+    );
+  });
+  // A merged session's data replaces the default only while the owner opts in.
+  app.post("/api/worker/projects/:id/data", async (c) => {
+    const saved = savedData.parse(await c.req.json());
+    return c.json(
+      store.transaction(() => {
+        const p = store.require("projects", c.req.param("id"));
+        ensure(
+          p.data?.promoteOnMerge,
+          "Project data does not follow merges",
+          409,
+        );
+        ensure(
+          store.get("sessions", saved.savedFrom)?.projectId === p.id,
+          "Session does not belong to this project",
+          409,
+        );
+        const value = store.put("projects", {
+          ...p,
+          data: { ...p.data, ...saved },
+        });
+        store.event("project.updated", { id: p.id }, p.id);
+        return value.data;
       }),
     );
   });
