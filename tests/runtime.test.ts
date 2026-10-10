@@ -426,6 +426,9 @@ test("checkpoints on Windows hosts keep executable modes the filesystem cannot s
     const script = resolve(r.repo("session"), "deploy.sh");
     writeFileSync(script, "#!/bin/sh\n");
     chmodSync(script, 0o755);
+    // Record the executable mode in Git itself; a Windows filesystem cannot.
+    await r.git("session", ["add", "deploy.sh"]);
+    await r.git("session", ["update-index", "--chmod=+x", "deploy.sh"]);
     await r.checkpoint("session", "Add script");
     const mode = async () =>
       (await r.git("session", ["ls-tree", "HEAD", "deploy.sh"])).split(" ")[0];
