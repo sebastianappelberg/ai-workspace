@@ -8,6 +8,7 @@ import {
   symlinkSync,
   rmSync,
   existsSync,
+  chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -404,6 +405,39 @@ test("unchanged checkpoints retain the revision while real edits get descriptive
     );
     assert.equal(await r.git("session", ["rev-list", "--count", "HEAD"]), "2");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("checkpoints on Windows hosts keep executable modes the filesystem cannot show", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-file-mode-"));
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    const r = new Runtime({ root, repositoryRoot: root, image: "fixture" });
+    const base = await r.initialize("session", { repositories: [] } as any);
+    r.save("session", {
+      definition: defaultDefinition(),
+      baseRevision: base,
+      revision: base,
+      branch: "session",
+      status: "ready",
+      services: [],
+      generation: 0,
+    });
+    const script = resolve(r.repo("session"), "deploy.sh");
+    writeFileSync(script, "#!/bin/sh\n");
+    chmodSync(script, 0o755);
+    await r.checkpoint("session", "Add script");
+    const mode = async () =>
+      (await r.git("session", ["ls-tree", "HEAD", "deploy.sh"])).split(" ")[0];
+    assert.equal(await mode(), "100755");
+    // A Windows checkout reports every file without an executable bit.
+    chmodSync(script, 0o644);
+    Object.defineProperty(process, "platform", { value: "win32" });
+    writeFileSync(resolve(r.repo("session"), "notes.md"), "Edited\n");
+    await r.checkpoint("session", "After changes", "Edit notes");
+    assert.equal(await mode(), "100755");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
     rmSync(root, { recursive: true, force: true });
   }
 });

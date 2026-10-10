@@ -162,6 +162,9 @@ export class Runtime {
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        // Windows files carry no executable bit; as Git's own Windows default,
+        // keep recorded modes instead of committing every script as 100644.
+        ...(process.platform === "win32" ? ["-c", "core.filemode=false"] : []),
         "-c",
         "user.name=Workspace",
         "-c",
