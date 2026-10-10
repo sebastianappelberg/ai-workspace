@@ -1442,6 +1442,20 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
   await expect(
     page.getByRole("button", { name: "Rebuild preview", exact: true }),
   ).toBeHidden();
+  // Preview toolbar controls match the session header's control height and type size.
+  const chip = (selector: string) =>
+    page.locator(selector).evaluateAll((elements) =>
+      elements.map((element) => {
+        const style = getComputedStyle(element);
+        return `${element.getBoundingClientRect().height}px ${style.fontSize}`;
+      }),
+    );
+  const [header] = await chip(".session-tools > button");
+  const toolbar = await chip(
+    ".preview-panel .panel-toolbar > :is(button, select, a), .preview-actions > summary",
+  );
+  expect(toolbar.length).toBeGreaterThanOrEqual(4);
+  for (const control of toolbar) expect(control).toBe(header);
   const actions = page.getByLabel("Preview actions", { exact: true });
   await actions.click();
   await expect(

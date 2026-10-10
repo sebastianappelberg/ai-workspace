@@ -1142,6 +1142,51 @@ button.nav-toggle {
 .menu > summary:hover {
   background: #eef2ea;
 }
+/* Preview toolbar controls share the session header's chip: one height, type
+   size, border and icon size. */
+.preview-panel .panel-toolbar > button,
+.preview-panel .panel-toolbar > select,
+.preview-panel .panel-toolbar > a,
+.preview-panel .preview-actions > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  height: 28px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.preview-panel .panel-toolbar > a:hover {
+  background: #eef2ea;
+  text-decoration: none;
+}
+.preview-panel .panel-toolbar > select {
+  padding-right: 5px;
+}
+.preview-panel .panel-toolbar .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.preview-panel .panel-toolbar > button:has(> .ui-icon:only-child),
+.preview-panel .preview-actions > summary {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.preview-panel .panel-toolbar > button:has(> .ui-icon:only-child) .ui-icon,
+.preview-panel .preview-actions > summary .ui-icon {
+  width: 16px;
+  height: 16px;
+}
 .preview-actions-popover,
 .menu-popover {
   position: absolute;
@@ -2050,11 +2095,4 @@ dialog textarea {
 }
 .hint.warning {
   color: #9a6b3f;
-}
-.panel-toolbar a.open-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  white-space: nowrap;
 }
