@@ -1256,3 +1256,44 @@ test("the preview gateway proxies only to published loopback or engine ports", (
   );
   assert.equal(previewTarget("http://127.0.0.1:41000/path", config), false);
 });
+test("the worker sees archive state and engine permission, and its storage report reaches diagnostics", async () => {
+  const { request, store, project, session } = setup();
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    archivedAt: new Date().toISOString(),
+    allowContainerEngine: true,
+  });
+  const listed = await (
+    await request("/api/worker/environments", "POST", {}, worker)
+  ).json();
+  assert.deepEqual(
+    listed.find((x: any) => x.session.id === session.id).project,
+    { archived: true, allowContainerEngine: true },
+  );
+  const storage = {
+    checkedAt: "2026-10-11T12:00:00.000Z",
+    sessionEngines: 2,
+    templates: [{ images: ["workspace-agent:local"], bytes: 1_860_000_000 }],
+  };
+  const status = (body: object) =>
+    request("/api/worker/status", "POST", body, worker);
+  assert.equal(
+    (await status({ id: "worker", status: "ready", storage })).status,
+    200,
+  );
+  const d = await (
+    await request(`/api/projects/${project.id}/diagnostics`)
+  ).json();
+  assert.deepEqual(d.worker.storage, storage);
+  assert.equal(
+    (
+      await status({
+        id: "worker",
+        status: "ready",
+        storage: { note: "x".repeat(30_000) },
+      })
+    ).status,
+    400,
+  );
+});

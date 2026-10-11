@@ -983,6 +983,11 @@ export function createApp(
         id: z.string().max(100),
         status: z.enum(["ready", "stopping"]),
         error: z.string().max(2000).optional(),
+        // Engine storage figures the worker measures for diagnostics.
+        storage: z
+          .unknown()
+          .refine((v) => JSON.stringify(v ?? null).length <= 20_000)
+          .optional(),
       })
       .parse(await c.req.json());
     store.put("meta", {
@@ -1283,10 +1288,17 @@ export function createApp(
   });
   app.post("/api/worker/environments", (c) =>
     c.json(
-      store.list("environments", { limit: 500 }).map((e) => ({
-        environment: e,
-        session: store.require("sessions", e.sessionId),
-      })),
+      store.list("environments", { limit: 500 }).map((e) => {
+        const p = store.require("projects", e.projectId);
+        return {
+          environment: e,
+          session: store.require("sessions", e.sessionId),
+          project: {
+            archived: !!p.archivedAt,
+            allowContainerEngine: !!p.allowContainerEngine,
+          },
+        };
+      }),
     ),
   );
   app.post("/api/worker/environments/:id/sleep", async (c) => {

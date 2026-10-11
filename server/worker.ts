@@ -36,7 +36,7 @@ import {
   saveNativeContinuation,
 } from "./provider-phase.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
-import { definitionSchema } from "./validation.ts";
+import { definitionSchema, engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
 import {
@@ -1019,6 +1019,35 @@ function pickEnvironment(state: any) {
   };
 }
 let lastMaintenance = 0;
+let lastEngineMaintenance = 0,
+  lastStorageReport = 0,
+  engineMaintenance: Promise<unknown> | undefined,
+  storage: unknown;
+// Runs beside agent turns: releases sleeping engines' storage (including
+// engines that slept before sleep released them), keeps the shared engine
+// templates current and refreshes the storage figures shown in diagnostics.
+async function maintainEngines(
+  environments: {
+    environment: Environment;
+    session: Session;
+    project: { archived: boolean; allowContainerEngine: boolean };
+  }[],
+) {
+  for (const id of await runtime.engineDataSessions())
+    await runtime.releaseEngine(id);
+  await runtime.maintainEngineTemplates(
+    environments
+      .filter(
+        ({ session: s, project }) =>
+          !s.archivedAt && !project.archived && project.allowContainerEngine,
+      )
+      .map(({ environment: e }) => engineOf(e.definition)?.preload ?? []),
+  );
+  if (Date.now() - lastStorageReport > 10 * 60_000) {
+    lastStorageReport = Date.now();
+    storage = await runtime.storageReport();
+  }
+}
 let nextQuotaRefresh = 0,
   quotaRefresh: Promise<unknown> | undefined;
 function refreshQuota() {
@@ -1048,19 +1077,36 @@ function refreshQuota() {
 }
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();
-  await api("/status", { id: workerId, status: "ready" });
-  const environments = await api("/environments");
-  for (const { environment: e, session: s } of environments)
+  await api("/status", { id: workerId, status: "ready", storage });
+  const environments: {
+    environment: Environment;
+    session: Session;
+    project: { archived: boolean; allowContainerEngine: boolean };
+  }[] = await api("/environments");
+  for (const { environment: e, session: s, project } of environments) {
+    const idle =
+      Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000;
+    // Archived sessions accept no work, so their containers and engine
+    // storage are released without waiting for the idle period.
+    const archived =
+      !!(s.archivedAt || project.archived) &&
+      ["ready", "failed"].includes(e.status);
     if (
-      e.status === "ready" &&
+      ((e.status === "ready" && idle) || archived) &&
       !s.writer &&
       !s.activeExecutionId &&
-      !terminals.active(s.id) &&
-      Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000
+      !terminals.active(s.id)
     ) {
       await runtime.sleep(s.id);
       await api(`/environments/${s.id}/sleep`);
     }
+  }
+  if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
+    lastEngineMaintenance = Date.now();
+    engineMaintenance = maintainEngines(environments)
+      .catch((e) => console.error(`Engine storage: ${redact(String(e))}`))
+      .finally(() => (engineMaintenance = undefined));
+  }
   const targets: DeliveryTarget[] = await api("/deliveries");
   for (const target of targets) {
     const { delivery: d } = target;

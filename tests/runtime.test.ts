@@ -1092,6 +1092,264 @@ test("engine DNS follows the session network after recreation and reports startu
   }
 });
 
+// Host image IDs and sizes for template keys; `images` maps name to ID.
+function templateDocker(images: Record<string, string>, size = 1000) {
+  const docker = fakeDocker();
+  const run: typeof command = async (cmd, args, options) => {
+    if (
+      cmd === "docker" &&
+      args[0] === "image" &&
+      args.includes("{{.Id}} {{.Size}}")
+    ) {
+      docker.calls.push(args);
+      const names = args.slice(args.indexOf("{{.Id}} {{.Size}}") + 1);
+      return names.every((n) => images[n])
+        ? {
+            code: 0,
+            stdout: names.map((n) => `${images[n]} ${size}`).join("\n"),
+            stderr: "",
+          }
+        : { code: 1, stdout: "", stderr: "No such image" };
+    }
+    return docker.run(cmd, args, options);
+  };
+  return { ...docker, run };
+}
+const engineDefinition = (preload = ["workspace-agent:local"]) => ({
+  ...defaultDefinition(),
+  ports: [],
+  engine: { preload },
+});
+const builds = (calls: string[][]) =>
+  calls.filter((a) => a[0] === "run" && a.some((x) => x.endsWith("-builder")));
+const clones = (calls: string[][]) =>
+  calls.filter((a) => a[0] === "run" && a.at(-1)?.startsWith("cp -a"));
+test("engines with preloaded images start from one shared template and give their storage back on sleep", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-template-"));
+  try {
+    const docker = templateDocker({ "workspace-agent:local": "sha256:a1" });
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const steps: string[] = [];
+    const phase = (title: string) => steps.push(title);
+    // Two projects with the same preload share the template.
+    const first = await r.prepareChecked(
+      fixtureSession("one", engineDefinition(), { allowContainerEngine: true }),
+      undefined,
+      phase,
+    );
+    assert.equal(first.error, undefined);
+    assert.equal(
+      (
+        await r.prepareChecked(
+          fixtureSession("two", engineDefinition(), {
+            id: "project-2",
+            allowContainerEngine: true,
+          }),
+          undefined,
+          phase,
+        )
+      ).error,
+      undefined,
+    );
+    const [build] = builds(docker.calls);
+    assert.equal(builds(docker.calls).length, 1);
+    // The template engine never joins a network or mounts project paths.
+    assert.ok(build.join(" ").includes("--network none"));
+    assert.ok(!build.join(" ").includes("/repo"));
+    assert.ok(
+      docker.calls.some(
+        (a) => a[0] === "stop" && a.at(-1)!.endsWith("-builder"),
+      ),
+      "the template engine stops cleanly before it is recorded",
+    );
+    const [template] = r.templates();
+    assert.deepEqual(template.images, ["workspace-agent:local"]);
+    const copies = clones(docker.calls).map((a) => a.join(" "));
+    assert.equal(copies.length, 2);
+    for (const [i, id] of ["one", "two"].entries()) {
+      assert.ok(
+        copies[i].includes(`src=${template.volume},dst=/from,readonly`),
+      );
+      assert.ok(copies[i].includes(`src=workbench-${id}-engine-data,dst=/to`));
+      assert.ok(copies[i].includes("--network none"));
+      assert.ok(copies[i].includes("--cap-add MKNOD"));
+    }
+    assert.deepEqual(
+      steps.filter((s) => /template/.test(s)),
+      [
+        "Preparing the shared engine template",
+        "Copying the engine template",
+        "Copying the engine template",
+      ],
+    );
+    // Sleep removes the engine and its storage; waking copies the template again.
+    docker.calls.length = 0;
+    await r.sleep("one");
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a[0] === "volume" &&
+          a[1] === "rm" &&
+          a[2] === "workbench-one-engine-data",
+      ),
+    );
+    assert.equal(docker.volumes.has("workbench-one-engine-data"), false);
+    assert.equal(
+      (
+        await r.prepareChecked(
+          fixtureSession("one", engineDefinition(), {
+            allowContainerEngine: true,
+          }),
+        )
+      ).error,
+      undefined,
+    );
+    assert.equal(builds(docker.calls).length, 0);
+    assert.equal(clones(docker.calls).length, 1);
+    // Release never touches a running engine or another installation's session.
+    assert.equal(await r.releaseEngine("two"), false);
+    assert.ok(docker.volumes.has("workbench-two-engine-data"));
+    docker.volumes.add("workbench-elsewhere-engine-data");
+    assert.equal(await r.releaseEngine("elsewhere"), false);
+    assert.ok(docker.volumes.has("workbench-elsewhere-engine-data"));
+    assert.deepEqual((await r.engineDataSessions()).sort(), [
+      "elsewhere",
+      "one",
+      "two",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a failed template copy falls back to loading images, while missing disk space stops preparation", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-fallback-"));
+  try {
+    const docker = templateDocker({ "workspace-agent:local": "sha256:a1" });
+    let clone = 0;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (
+          cmd === "docker" &&
+          args[0] === "run" &&
+          args.at(-1)?.startsWith("cp -a")
+        ) {
+          docker.calls.push(args);
+          return {
+            code: clone,
+            stdout: "",
+            stderr: "cp: cannot preserve xattr",
+          };
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    const steps: string[] = [];
+    clone = 1;
+    const result = await r.prepareChecked(
+      fixtureSession("s", engineDefinition(), { allowContainerEngine: true }),
+      undefined,
+      (title) => steps.push(title),
+    );
+    assert.equal(result.error, undefined);
+    assert.ok(
+      steps.includes(
+        "Engine template unavailable; copying preloaded images directly",
+      ),
+    );
+    // The partial copy is removed and the engine still starts.
+    assert.equal(docker.volumes.has("workbench-s-engine-data"), false);
+    assert.ok(docker.started("workbench-s-engine"));
+    const huge = templateDocker({ "workspace-agent:local": "sha256:b2" }, 1e18);
+    const full = new Runtime(
+      { root: resolve(root, "full"), repositoryRoot: root, image: "agent" },
+      huge.run,
+    );
+    const refused = await full.prepareChecked(
+      fixtureSession("t", engineDefinition(), { allowContainerEngine: true }),
+    );
+    assert.match(
+      refused.error!,
+      /Not enough free disk space for the container engine: 2000000000\.0 GB needed/,
+    );
+    assert.equal(builds(huge.calls).length, 0);
+    const absent = await full.prepareChecked(
+      fixtureSession("u", engineDefinition(["missing:1"]), {
+        allowContainerEngine: true,
+      }),
+    );
+    assert.match(absent.error!, /A preloaded image is not on the host engine/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("template upkeep builds in the background, replaces rebuilt images and keeps unused templates for a while", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-upkeep-"));
+  try {
+    const images: Record<string, string> = {
+      "workspace-agent:local": "sha256:a1",
+      "postgres:17": "sha256:p1",
+    };
+    const docker = templateDocker(images);
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const settle = async () => {
+      for (let i = 0; i < 50 && (r as any).templateBuild; i++)
+        await new Promise((d) => setTimeout(d, 10));
+    };
+    await r.maintainEngineTemplates([
+      ["workspace-agent:local"],
+      ["workspace-agent:local"],
+      [],
+    ]);
+    await settle();
+    const [agent] = r.templates();
+    assert.equal(r.templates().length, 1);
+    // An unused template stays during its grace period.
+    await r.maintainEngineTemplates([["postgres:17"]]);
+    await settle();
+    assert.equal(r.templates().length, 2);
+    // A rebuilt image supersedes its template at once.
+    images["workspace-agent:local"] = "sha256:a2";
+    await r.maintainEngineTemplates([
+      ["workspace-agent:local"],
+      ["postgres:17"],
+    ]);
+    await settle();
+    const after = r.templates();
+    assert.equal(after.length, 2);
+    assert.ok(!after.some((t) => t.key === agent.key));
+    assert.equal(docker.volumes.has(agent.volume), false);
+    // Partial volumes of interrupted builds are removed; other installations' are not listed.
+    docker.volumes.add("workbench-engine-template-0123456789abcdef01234567");
+    await r.maintainEngineTemplates([
+      ["workspace-agent:local"],
+      ["postgres:17"],
+    ]);
+    assert.equal(
+      docker.volumes.has("workbench-engine-template-0123456789abcdef01234567"),
+      false,
+    );
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a[0] === "volume" &&
+          a[1] === "ls" &&
+          a.at(-1)!.startsWith("label=workbench.engine-template="),
+      ),
+    );
+    const report = await r.storageReport();
+    assert.equal(report.templates.length, 2);
+    assert.ok(report.freeBytes["the workbench data disk"]! > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("definitions validate data volumes, seeds and engines with reserved names", () => {
   const base = { ...defaultDefinition() };
   assert.ok(
