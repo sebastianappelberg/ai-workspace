@@ -1852,4 +1852,24 @@ test("conversation updates keep the reader's scroll position and follow only at 
       ),
     )
     .toBeLessThan(40);
+  // On narrow screens, updates while another panel is shown keep the reading
+  // position for when the reader returns to the conversation.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileReading = await conversation.evaluate((el) => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 500;
+    return el.scrollTop;
+  });
+  const tabs = page.locator(".mobile-tabs");
+  await tabs.getByRole("button").nth(1).click();
+  await expect(conversation).toBeHidden();
+  await reply(80, "Working in the background");
+  await expect(
+    page.getByText("Working in the background", { exact: true }),
+  ).toBeAttached();
+  await tabs.getByRole("button", { name: "Conversation" }).click();
+  await expect(conversation).toBeVisible();
+  await reply(80, "Back in view");
+  await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
 });

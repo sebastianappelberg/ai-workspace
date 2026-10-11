@@ -1959,7 +1959,9 @@ function Workbench({
   }, [view.artifacts]);
   useLayoutEffect(() => {
     const node = conversation.current;
-    if (!node) return;
+    // A hidden conversation (another tab on narrow screens) has no layout to
+    // measure; keep the reader's position and follow state for their return.
+    if (!node?.clientHeight) return;
     if (isInitial.current) {
       node.scrollTop = savedScroll.current || node.scrollHeight;
       isInitial.current = false;
