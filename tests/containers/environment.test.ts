@@ -17,6 +17,7 @@ import { defaultDefinition } from "../../shared/types.ts";
 import type { EnvironmentDefinition, Project } from "../../shared/types.ts";
 const image = process.env.AGENT_IMAGE || "workspace-agent:local";
 const small = "alpine:3.24.1";
+const layered = "workbench-template-layers:check";
 
 function fixture(
   id: string,
@@ -313,17 +314,32 @@ test("a session engine runs containers with shared bind mounts, preloaded images
     ...defaultDefinition(),
     image,
     ports: [],
-    engine: { preload: [small] },
+    engine: { preload: [small, layered] },
   };
   const project = projectFor(`engine-project-${id}`, definition, {
     allowContainerEngine: true,
   });
   try {
     assert.equal((await command("docker", ["pull", "-q", small])).code, 0);
+    // A later layer deletes a file and replaces a directory: the template
+    // copy must keep overlay whiteouts and opaque-directory attributes.
+    const built = await command("docker", ["build", "-q", "-t", layered, "-"], {
+      input: `FROM ${small}\nRUN mkdir /replaced && echo old > /replaced/old && echo gone > /gone\nRUN rm /gone && rm -r /replaced && mkdir /replaced && echo new > /replaced/new\n`,
+    });
+    assert.equal(built.code, 0, built.stderr);
     const f = fixture(id, definition, project);
     await r.prepare(f.session, f.environment, project);
     // The image came from the host engine; the session engine has no network pull.
     await exec(r, id, `docker image inspect ${small} > /dev/null`);
+    assert.equal(r.templates().length, 1);
+    assert.equal(
+      await exec(
+        r,
+        id,
+        `docker run --rm ${layered} sh -c 'test ! -e /gone && ls /replaced'`,
+      ),
+      "new",
+    );
     const dnsPid = await exec(r, id, "cat /session-logs/engine-dns.pid");
     const parentResolver = await exec(r, id, "cat /etc/resolv.conf");
     await r.startEngine(id, definition, false);
@@ -407,15 +423,34 @@ test("a session engine runs containers with shared bind mounts, preloaded images
         await new Promise((done) => setTimeout(done, 500));
     }
     assert.equal(body, "published");
-    // Sleep and wake keep the engine's images and containers.
+    // Sleep gives the engine's storage back; waking starts from the template
+    // with the preloaded images, and earlier engine contents are gone.
     await r.sleep(id);
+    assert.equal(
+      (
+        await command("docker", [
+          "volume",
+          "inspect",
+          r.name(id, "engine-data"),
+        ])
+      ).code,
+      1,
+    );
     await r.prepare(f.session, f.environment, project);
     await exec(r, id, `docker image inspect ${small} > /dev/null`);
+    assert.notEqual(
+      (await r.exec(id, "docker network inspect dns-check")).code,
+      0,
+    );
     await parentDnsFixture(r, id);
     assert.match(await lookup(), /203\.0\.113\.11/);
-    assert.match(await lookup("dns-check"), /203\.0\.113\.11/);
   } finally {
-    await cleanup(r, [id], cacheVolumes(project.id));
+    await cleanup(
+      r,
+      [id],
+      [...cacheVolumes(project.id), ...r.templates().map((t) => t.volume)],
+    );
+    await command("docker", ["rmi", layered]);
     rmSync(root, { recursive: true, force: true });
   }
 });

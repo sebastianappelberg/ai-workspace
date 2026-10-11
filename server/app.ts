@@ -678,13 +678,27 @@ export function createApp(
     const checkpoint = await call(s, "checkpoint", {
       label: "After manual editing",
     });
-    if (env(s).status === "ready" && env(s).definition.refresh) {
-      const value = await call(s, "refresh");
-      store.transaction(() => {
-        store.put("environments", { ...env(s), ...value });
-        event(s, "environment.preview.updated", { id: s.id });
-      });
-    }
+    if (env(s).status === "ready" && env(s).definition.refresh)
+      try {
+        const value = await call(s, "refresh");
+        store.transaction(() => {
+          store.put("environments", { ...env(s), ...value });
+          event(s, "environment.preview.updated", { id: s.id });
+        });
+      } catch (e) {
+        // Conflicts and busy sessions still stop the release. A failed
+        // rebuild must not trap the session in manual control: the
+        // environment reports it, so the next turn can repair it.
+        if (e instanceof DomainError && e.status === 409) throw e;
+        store.transaction(() => {
+          store.put("environments", {
+            ...env(s),
+            status: "failed",
+            error: redact(String(e)),
+          });
+          event(s, "environment.failed", { id: s.id });
+        });
+      }
     return c.json(
       store.transaction(() => {
         domain.checkpoint(s, checkpoint);
@@ -983,6 +997,11 @@ export function createApp(
         id: z.string().max(100),
         status: z.enum(["ready", "stopping"]),
         error: z.string().max(2000).optional(),
+        // Engine storage figures the worker measures for diagnostics.
+        storage: z
+          .unknown()
+          .refine((v) => JSON.stringify(v ?? null).length <= 20_000)
+          .optional(),
       })
       .parse(await c.req.json());
     store.put("meta", {
@@ -1283,10 +1302,17 @@ export function createApp(
   });
   app.post("/api/worker/environments", (c) =>
     c.json(
-      store.list("environments", { limit: 500 }).map((e) => ({
-        environment: e,
-        session: store.require("sessions", e.sessionId),
-      })),
+      store.list("environments", { limit: 500 }).map((e) => {
+        const p = store.require("projects", e.projectId);
+        return {
+          environment: e,
+          session: store.require("sessions", e.sessionId),
+          project: {
+            archived: !!p.archivedAt,
+            allowContainerEngine: !!p.allowContainerEngine,
+          },
+        };
+      }),
     ),
   );
   app.post("/api/worker/environments/:id/sleep", async (c) => {
