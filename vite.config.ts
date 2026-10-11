@@ -1,6 +1,24 @@
 import type { ClientRequest, IncomingMessage } from "node:http";
-import { defineConfig, loadEnv, type ProxyOptions } from "vite";
+import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
+import { defaultColor, themeBootScript, themeCss } from "./shared/theme.ts";
+// The default palette and the stored-theme script are inlined in the page head
+// so the first paint already uses the browser's theme.
+const theme: Plugin = {
+  name: "workspace-theme",
+  transformIndexHtml: () => [
+    {
+      tag: "meta",
+      attrs: {
+        name: "theme-color",
+        content: defaultColor("surface-muted", "light"),
+      },
+      injectTo: "head",
+    },
+    { tag: "style", children: themeCss(), injectTo: "head" },
+    { tag: "script", children: themeBootScript, injectTo: "head" },
+  ],
+};
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   const backend = `http://127.0.0.1:${env.PORT || "3080"}`;
@@ -19,7 +37,7 @@ export default defineConfig(({ mode }) => {
     proxy.on("proxyReqWs", sameOrigin);
   };
   return {
-    plugins: [react()],
+    plugins: [react(), theme],
     server: {
       proxy: {
         "/api": { target: backend, ws: true, configure },

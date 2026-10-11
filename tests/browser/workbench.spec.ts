@@ -1784,3 +1784,108 @@ test("the workspace reports updates of its own checkout until dismissed", async 
   await page.reload();
   await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
 });
+test("workspace theme switches mode, edits colors and applies an agent theme", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const background = () =>
+    page.evaluate(
+      () => getComputedStyle(document.documentElement).backgroundColor,
+    );
+  await page.goto("/");
+  await expect.poll(background).toBe("rgb(255, 255, 255)");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const modes = dialog.getByRole("group", { name: "Color mode" });
+  await expect(modes.getByRole("button", { name: "System" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await modes.getByRole("button", { name: "Dark" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+  await dialog.getByText("Customize colors").click();
+  await dialog
+    .getByRole("textbox", { name: "Page background (dark)", exact: true })
+    .fill("#202040");
+  await expect.poll(background).toBe("rgb(32, 32, 64)");
+  await expect(dialog.getByText("Customize colors · 1 changed")).toBeVisible();
+  const muted = dialog.getByRole("textbox", {
+    name: "Secondary text (dark)",
+    exact: true,
+  });
+  await muted.fill("#333333");
+  await expect(
+    muted.locator("xpath=ancestor::td").locator(".contrast-warning"),
+  ).toBeVisible();
+  await muted.fill("#a3a3a3");
+  // The stored theme applies before the app renders after a reload.
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(background).toBe("rgb(32, 32, 64)");
+  expect(
+    await page.evaluate(() => localStorage.getItem("workspace-theme")),
+  ).toBe(JSON.stringify({ mode: "dark", light: {}, dark: { bg: "#202040" } }));
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await dialog.getByText("Customize colors · 1 changed").click();
+  const json = dialog.getByRole("textbox", { name: "Theme JSON" });
+  await json.fill('{"format":"workbench-theme/1","dark":{"bg":"nope"}}');
+  await dialog.getByRole("button", { name: "Apply JSON" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "dark bg must be #rrggbb or #rrggbbaa. Theme has no valid colors",
+  );
+  await dialog.getByRole("button", { name: "Reset colors" }).click();
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Theme proposals" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Suggest a darker sidebar",
+        requestId: "theme-artifact",
+      },
+    })
+  ).json();
+  const step = await request.post("/api/test/review-step", {
+    headers,
+    data: {
+      sessionId: session.id,
+      artifacts: [
+        {
+          kind: "document",
+          name: "Night theme",
+          mime: "application/vnd.workbench.theme+json",
+          content: JSON.stringify({
+            format: "workbench-theme/1",
+            name: "Night",
+            dark: { bg: "#101828", unknown: "#ffffff" },
+          }),
+        },
+      ],
+    },
+  });
+  expect(step.ok()).toBe(true);
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  await page.getByRole("button", { name: /Night theme/ }).click();
+  const artifact = page.locator(".theme-artifact");
+  await expect(artifact).toContainText("Workspace theme “Night” · 1 color");
+  await expect(artifact).toContainText('Skipped: Unknown color "unknown"');
+  await artifact.getByRole("button", { name: "Apply to workspace" }).click();
+  await expect.poll(background).toBe("rgb(16, 24, 40)");
+  await artifact.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+});

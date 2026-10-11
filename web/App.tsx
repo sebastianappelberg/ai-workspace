@@ -56,6 +56,11 @@ import {
   quotaRemaining,
   quotaResetIn,
 } from "../shared/quotas.ts";
+import {
+  AppearanceSettings,
+  ThemeArtifact,
+  isThemeArtifact,
+} from "./Appearance.tsx";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -1724,6 +1729,7 @@ function SettingsDialog({
                   "Connect to clone private repositories and deliver requested pull requests.";
   return (
     <Modal title="Settings" onClose={onClose}>
+      <AppearanceSettings />
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -1744,6 +1750,7 @@ function SettingsDialog({
         <label>
           New sessions start with
           <select
+            data-dialog-autofocus
             value={settings.defaultProvider}
             onChange={(e) =>
               setSettings({
@@ -2634,6 +2641,8 @@ function Workbench({
                         />
                       ) : artifact.kind === "review" ? (
                         <Review content={artifact.content} />
+                      ) : isThemeArtifact(artifact) ? (
+                        <ThemeArtifact content={artifact.content} />
                       ) : artifact.mime === "text/markdown" ? (
                         <Markdown content={artifact.content} />
                       ) : (

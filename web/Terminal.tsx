@@ -2,6 +2,15 @@ import { useEffect, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { currentPalette, onThemeChange } from "./theme.ts";
+const terminalTheme = () => {
+  const palette = currentPalette();
+  return {
+    background: palette["terminal-bg"],
+    foreground: palette["terminal-fg"],
+    cursor: palette["terminal-fg"],
+  };
+};
 export default function Shell({ sessionId }: { sessionId: string }) {
   const parent = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -9,11 +18,14 @@ export default function Shell({ sessionId }: { sessionId: string }) {
     const terminal = new Terminal({
         fontSize: 13,
         fontFamily: "monospace",
-        theme: { background: "#202824", foreground: "#e6ece6" },
+        theme: terminalTheme(),
         convertEol: true,
       }),
       fit = new FitAddon();
     terminal.loadAddon(fit);
+    const stopTheme = onThemeChange(
+      () => (terminal.options.theme = terminalTheme()),
+    );
     terminal.open(parent.current);
     fit.fit();
     let ws: WebSocket,
@@ -56,6 +68,7 @@ export default function Shell({ sessionId }: { sessionId: string }) {
       ws.close();
       input.dispose();
       observer.disconnect();
+      stopTheme();
       terminal.dispose();
     };
   }, [sessionId]);
