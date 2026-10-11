@@ -1024,10 +1024,10 @@ let lastEngineMaintenance = 0,
   engineMaintenance: Promise<unknown> | undefined,
   storage: unknown;
 // Runs beside agent turns: releases sleeping engines' storage (including
-// engines that slept before sleep released them), keeps the shared engine
-// templates and their ready copies current and refreshes the storage figures
-// shown in diagnostics.
-async function maintainEngines(
+// engines that slept before sleep released them) and archived sessions'
+// installed dependencies, keeps the shared engine templates and their ready
+// copies current and refreshes the storage figures shown in diagnostics.
+async function maintainStorage(
   environments: {
     environment: Environment;
     session: Session;
@@ -1036,6 +1036,10 @@ async function maintainEngines(
 ) {
   for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
+  // Archived sessions keep their source but not installed dependencies.
+  for (const { session: s, project } of environments)
+    if (s.archivedAt || project.archived)
+      await runtime.releaseDependencies(s.id);
   await runtime.maintainEngineTemplates(
     environments
       .filter(
@@ -1104,8 +1108,8 @@ async function maintenance() {
   }
   if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
     lastEngineMaintenance = Date.now();
-    engineMaintenance = maintainEngines(environments)
-      .catch((e) => console.error(`Engine storage: ${redact(String(e))}`))
+    engineMaintenance = maintainStorage(environments)
+      .catch((e) => console.error(`Storage maintenance: ${redact(String(e))}`))
       .finally(() => (engineMaintenance = undefined));
   }
   const targets: DeliveryTarget[] = await api("/deliveries");

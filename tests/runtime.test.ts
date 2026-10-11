@@ -1420,6 +1420,71 @@ test("template upkeep builds in the background, replaces rebuilt images and keep
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("archived sessions give back installed dependencies but keep source, tracked files and other ignored files", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-dependencies-"));
+  try {
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "fixture" },
+      fakeDocker().run,
+    );
+    const definition = { ...defaultDefinition(), ports: [], setup: "npm ci" };
+    const base = await r.initialize("s", { repositories: [] } as any);
+    const repo = r.repo("s");
+    const file = (path: string, content = "x") => {
+      mkdirSync(resolve(repo, path, ".."), { recursive: true });
+      writeFileSync(resolve(repo, path), content);
+    };
+    // A tracked directory that happens to use a dependency name stays.
+    file("vendor/.cache/kept.txt");
+    await r.git("s", ["add", "-f", "vendor/.cache/kept.txt"]);
+    await r.git("s", ["commit", "-m", "Vendor cache"]);
+    writeFileSync(resolve(repo, ".gitignore"), ".env\n");
+    file(".env", "SECRET=1");
+    file("node_modules/pkg/index.js");
+    file("packages/app/node_modules/dep/index.js");
+    file(".venv/bin/python");
+    file("src/main.ts");
+    r.save("s", {
+      definition,
+      baseRevision: base,
+      revision: base,
+      branch: "workbench/s",
+      status: "ready",
+      services: [],
+      generation: 0,
+    });
+    const done = resolve(r.directory("s"), "setup.done");
+    writeFileSync(done, "done");
+    // A running environment keeps everything.
+    assert.deepEqual(await r.releaseDependencies("s"), []);
+    r.save("s", { ...r.state("s")!, status: "sleeping" });
+    assert.deepEqual((await r.releaseDependencies("s")).sort(), [
+      ".venv/",
+      "node_modules/",
+      "packages/app/node_modules/",
+    ]);
+    for (const gone of ["node_modules", "packages/app/node_modules", ".venv"])
+      assert.equal(existsSync(resolve(repo, gone)), false, gone);
+    for (const kept of ["vendor/.cache/kept.txt", ".env", "src/main.ts"])
+      assert.ok(existsSync(resolve(repo, kept)), kept);
+    // Setup runs again on wake; until then there is nothing more to remove.
+    assert.equal(existsSync(done), false);
+    file("node_modules/late/index.js");
+    assert.deepEqual(await r.releaseDependencies("s"), []);
+    assert.ok(existsSync(resolve(repo, "node_modules/late/index.js")));
+    assert.equal(
+      readFileSync(resolve(r.directory("s"), "git", "info", "exclude"), "utf8"),
+      "node_modules/\n.venv/\n.cache/\n.workbench-*\n",
+    );
+    const steps: string[] = [];
+    await r.prepareChecked(fixtureSession("s", definition), undefined, (t) =>
+      steps.push(t),
+    );
+    assert.ok(steps.includes("Running setup"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("definitions validate data volumes, seeds and engines with reserved names", () => {
   const base = { ...defaultDefinition() };
   assert.ok(

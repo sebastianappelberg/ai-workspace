@@ -16,7 +16,7 @@ import {
   statfsSync,
   constants,
 } from "node:fs";
-import { resolve, dirname, relative, sep } from "node:path";
+import { resolve, dirname, relative, sep, basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer, isIPv4 } from "node:net";
@@ -82,6 +82,8 @@ if hosts and all(map(loop,hosts)): sys.exit(${loopbackOnly})`;
 type PreparePhase = (title: string, detail?: string) => void;
 export const defaultEngineImage = "docker:28.5.2-dind";
 const engineHost = "tcp://127.0.0.1:2375";
+/** Directories setup installs; Git ignores them in every session checkout. */
+export const dependencyDirectories = ["node_modules", ".venv", ".cache"];
 /** A shared engine template, recorded once its engine stopped cleanly. */
 export interface EngineTemplate {
   key: string;
@@ -334,7 +336,12 @@ export class Runtime {
     }
     const exclude = resolve(git, "info", "exclude");
     mkdirSync(dirname(exclude), { recursive: true });
-    writeFileSync(exclude, "node_modules/\n.venv/\n.cache/\n.workbench-*\n");
+    writeFileSync(
+      exclude,
+      [...dependencyDirectories.map((d) => `${d}/`), ".workbench-*", ""].join(
+        "\n",
+      ),
+    );
     return await this.git(id, ["rev-parse", "HEAD"]);
   }
   infer(id: string, definition: EnvironmentDefinition) {
@@ -1366,6 +1373,49 @@ export class Runtime {
       await this.dropEngine(id);
       this.save(id, { ...s, engineVolume: undefined });
       return true;
+    });
+  }
+  /**
+   * Removes the dependency directories setup installed in a sleeping
+   * session's checkout, so an archived session keeps only its source; setup
+   * runs again when it wakes. Only whole directories Git ignores are removed,
+   * and a session without a completed setup keeps everything.
+   */
+  async releaseDependencies(id: string) {
+    return this.lock(id, async () => {
+      const done = resolve(this.directory(id), "setup.done");
+      if (this.state(id)?.status !== "sleeping" || !existsSync(done)) return [];
+      const listed = await this.gitResult(id, [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+      ]);
+      if (listed.code) return [];
+      const repo = this.repo(id);
+      const removable = listed.stdout.split("\0").filter((path) => {
+        if (!path.endsWith("/")) return false;
+        const target = resolve(repo, path);
+        const inside = relative(repo, target);
+        return (
+          dependencyDirectories.includes(basename(target)) &&
+          !!inside &&
+          !inside.startsWith("..") &&
+          lstatSync(target, { throwIfNoEntry: false })?.isDirectory()
+        );
+      });
+      // Setup is due again even if removal is interrupted.
+      rmSync(done, { force: true });
+      for (const path of removable)
+        rmSync(resolve(repo, path), {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 200,
+        });
+      return removable;
     });
   }
   /** This installation's sessions with their runtime state. */
