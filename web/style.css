@@ -383,15 +383,16 @@ button.nav-toggle {
   flex-shrink: 0;
   background: var(--faint);
 }
+.status-dot.idle,
 .status-dot.working,
 .status-dot.queued {
   background: var(--success);
 }
-.status-dot.paused,
 .status-dot.sleeping,
 .status-dot.new {
   background: var(--line-strong);
 }
+.status-dot.paused,
 .status-dot.question,
 .status-dot.review {
   background: var(--warn);
@@ -772,10 +773,10 @@ button.nav-toggle {
 }
 .status-pill {
   gap: 6px;
-  border-color: transparent;
+  border-color: var(--line-strong);
   border-radius: 14px;
   color: var(--muted);
-  background: var(--surface-muted);
+  background: var(--surface-selected);
   text-transform: capitalize;
 }
 .session-model {
