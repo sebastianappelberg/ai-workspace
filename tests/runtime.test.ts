@@ -1215,11 +1215,81 @@ test("engines with preloaded images start from one shared template and give thei
     docker.volumes.add("workbench-elsewhere-engine-data");
     assert.equal(await r.releaseEngine("elsewhere"), false);
     assert.ok(docker.volumes.has("workbench-elsewhere-engine-data"));
-    assert.deepEqual((await r.engineDataSessions()).sort(), [
-      "elsewhere",
-      "one",
-      "two",
-    ]);
+    assert.deepEqual(await r.releasableEngines(), []);
+    // A session that slept before sleep released storage is released later.
+    r.save("two", { ...r.state("two")!, status: "sleeping" });
+    docker.containers.delete("workbench-two-engine");
+    assert.deepEqual(await r.releasableEngines(), ["two"]);
+    assert.equal(await r.releaseEngine("two"), true);
+    assert.equal(docker.volumes.has("workbench-two-engine-data"), false);
+    assert.deepEqual(await r.releasableEngines(), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a ready engine copy is taken over by the next engine and refilled in the background", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-spare-"));
+  try {
+    const images: Record<string, string> = {
+      "workspace-agent:local": "sha256:a1",
+    };
+    const docker = templateDocker(images);
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const settle = async () => {
+      for (let i = 0; i < 50 && (r as any).templateBuild; i++)
+        await new Promise((d) => setTimeout(d, 10));
+    };
+    const upkeep = async () => {
+      await r.maintainEngineTemplates([["workspace-agent:local"]]);
+      await settle();
+    };
+    await upkeep();
+    assert.equal(r.templates()[0].spare, undefined);
+    await upkeep();
+    const spare = r.templates()[0].spare!;
+    assert.match(spare, /^workbench-engine-spare-[0-9a-f]{24}-[0-9a-f]{8}$/);
+    assert.ok(docker.volumes.has(spare));
+    const steps: string[] = [];
+    docker.calls.length = 0;
+    const result = await r.prepareChecked(
+      fixtureSession("s", engineDefinition(), { allowContainerEngine: true }),
+      undefined,
+      (title) => steps.push(title),
+    );
+    assert.equal(result.error, undefined);
+    assert.ok(steps.includes("Using a ready engine copy"));
+    assert.equal(clones(docker.calls).length, 0);
+    assert.ok(
+      docker
+        .started("workbench-s-engine")!
+        .includes(`type=volume,src=${spare},dst=/var/lib/docker`),
+    );
+    assert.equal(r.state("s")!.engineVolume, spare);
+    assert.equal(r.templates()[0].spare, undefined);
+    // The taken copy belongs to the session now and is not swept.
+    await upkeep();
+    const next = r.templates()[0].spare!;
+    assert.ok(next && next !== spare);
+    assert.ok(docker.volumes.has(spare));
+    // Copies nothing refers to are removed.
+    const stray = `workbench-engine-spare-${r.templates()[0].key}-deadbeef`;
+    docker.volumes.add(stray);
+    await upkeep();
+    assert.equal(docker.volumes.has(stray), false);
+    assert.ok(docker.volumes.has(spare) && docker.volumes.has(next));
+    // Sleep releases the taken copy; a rebuilt image removes the old
+    // template together with its ready copy.
+    await r.sleep("s");
+    assert.equal(docker.volumes.has(spare), false);
+    assert.equal(r.state("s")!.engineVolume, undefined);
+    images["workspace-agent:local"] = "sha256:a2";
+    await upkeep();
+    assert.equal(docker.volumes.has(next), false);
+    assert.equal(r.templates().length, 1);
+    assert.equal((await r.storageReport()).templates[0].readyCopy, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

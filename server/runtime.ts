@@ -54,6 +54,8 @@ export interface RuntimeState {
   publicPorts?: Record<string, number>;
   /** Definition and HEAD whose preview last ran without opening in time. */
   previewTimeout?: string;
+  /** Engine storage taken over from a ready copy; absent means the session's own name. */
+  engineVolume?: string;
 }
 export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
 // Compiled stacks may build for minutes on a cold cache before listening.
@@ -89,6 +91,8 @@ export interface EngineTemplate {
   bytes: number;
   createdAt: string;
   lastUsedAt: string;
+  /** A ready copy the next new engine takes over instead of copying. */
+  spare?: string;
 }
 // Templates no environment asked for are kept briefly for restored sessions.
 const templateGrace = 24 * 60 * 60_000;
@@ -393,6 +397,7 @@ export class Runtime {
         status: "preparing",
         publicPorts: state?.publicPorts,
         previewTimeout: state?.previewTimeout,
+        engineVolume: state?.engineVolume,
       };
       this.save(id, state);
       const network = this.name(id, "network");
@@ -405,7 +410,9 @@ export class Runtime {
         );
         // A new engine's storage is copied while the runtime starts.
         const engineData = engine
-          ? this.provisionEngineData(id, definition, phase)
+          ? this.provisionEngineData(id, definition, phase).then((adopted) =>
+              this.adopt(id, state!, adopted),
+            )
           : undefined;
         engineData?.catch(() => {});
         const found = await this.run("docker", ["network", "inspect", network]);
@@ -931,7 +938,10 @@ export class Runtime {
     // A runtime that (re)started has a new network namespace to join.
     if (restarted || check.code || check.stdout.trim() !== "true") {
       await this.run("docker", ["rm", "-f", name]);
-      await (engineData ?? this.provisionEngineData(id, definition, phase));
+      await (engineData ??
+        this.provisionEngineData(id, definition, phase).then((adopted) =>
+          this.adopt(id, this.state(id)!, adopted),
+        ));
       await this.docker([
         "run",
         "-d",
@@ -946,7 +956,7 @@ export class Runtime {
         "-e",
         "DOCKER_TLS_CERTDIR=",
         "--mount",
-        `type=volume,src=${this.name(id, "engine-data")},dst=/var/lib/docker`,
+        `type=volume,src=${this.engineVolume(id)},dst=/var/lib/docker`,
         "--mount",
         `type=volume,src=${this.name(id, "engine-shared")},dst=/engine`,
         "--mount",
@@ -1169,7 +1179,11 @@ export class Runtime {
         t = await this.buildTemplate(wanted.key, wanted.images, wanted.bytes);
       }
       const result = await fn(t);
-      this.writeTemplate({ ...t, lastUsedAt: new Date().toISOString() });
+      // `fn` may have taken or added the ready copy.
+      this.writeTemplate({
+        ...(this.template(wanted.key) ?? t),
+        lastUsedAt: new Date().toISOString(),
+      });
       return result;
     });
   }
@@ -1271,26 +1285,50 @@ export class Runtime {
       "cp -a --preserve=xattr /from/. /to/ && rm -f /to/engine-id",
     ]);
   }
-  // A new engine with preloaded images starts from a copy of the shared
-  // template instead of loading every image again.
+  /** The volume holding a session engine's /var/lib/docker. */
+  engineVolume(id: string) {
+    return this.state(id)?.engineVolume ?? this.name(id, "engine-data");
+  }
+  // Ready copies taken over but not yet recorded in their session's state.
+  private claimed = new Set<string>();
+  private adopt(id: string, state: RuntimeState, adopted?: string) {
+    if (!adopted) return;
+    state.engineVolume = adopted;
+    this.save(id, state);
+    this.claimed.delete(adopted);
+  }
+  // A new engine with preloaded images takes over the template's ready copy,
+  // or copies the shared template instead of loading every image again.
+  // Returns the name of a ready copy it took over.
   async provisionEngineData(
     id: string,
     definition: EnvironmentDefinition,
     phase: PreparePhase,
-  ) {
+  ): Promise<string | undefined> {
     const images = engineOf(definition)?.preload ?? [];
-    const volume = this.name(id, "engine-data");
     if (
       !images.length ||
-      (await this.run("docker", ["volume", "inspect", volume])).code === 0
+      (await this.run("docker", ["volume", "inspect", this.engineVolume(id)]))
+        .code === 0
     )
       return;
+    const volume = this.name(id, "engine-data");
     try {
-      await this.withEngineTemplate(images, phase, async (t) => {
+      return await this.withEngineTemplate(images, phase, async (t) => {
+        if (
+          t.spare &&
+          (await this.run("docker", ["volume", "inspect", t.spare])).code === 0
+        ) {
+          this.claimed.add(t.spare);
+          this.writeTemplate({ ...t, spare: undefined });
+          phase("Using a ready engine copy", t.images.join(", "));
+          return t.spare;
+        }
         await this.ensureDiskSpace(t.bytes);
         phase("Copying the engine template", t.images.join(", "));
         await this.volume(volume, false, [`workbench.session=${id}`]);
         await this.cloneEngineData(t.volume, volume);
+        return undefined;
       });
     } catch (error) {
       await this.run("docker", ["volume", "rm", volume]);
@@ -1306,7 +1344,11 @@ export class Runtime {
   /** Removes a session engine and its storage; the next start uses the template. */
   private async dropEngine(id: string) {
     await this.run("docker", ["rm", "-f", this.name(id, "engine")]);
-    await this.run("docker", ["volume", "rm", this.name(id, "engine-data")]);
+    for (const volume of new Set([
+      this.engineVolume(id),
+      this.name(id, "engine-data"),
+    ]))
+      await this.run("docker", ["volume", "rm", volume]);
   }
   /** Releases a sleeping session's engine storage, never a running engine's. */
   async releaseEngine(id: string) {
@@ -1322,29 +1364,51 @@ export class Runtime {
       ]);
       if (running.code === 0 && running.stdout.trim() === "true") return false;
       await this.dropEngine(id);
+      this.save(id, { ...s, engineVolume: undefined });
       return true;
     });
   }
-  /** Sessions whose engine storage exists. */
-  async engineDataSessions() {
-    const r = await this.run("docker", [
-      "volume",
-      "ls",
-      "--quiet",
-      "--filter",
-      "name=-engine-data",
-    ]);
-    if (r.code) return [];
-    return r.stdout
-      .split("\n")
-      .map((name) => /^workbench-(.+)-engine-data$/.exec(name.trim())?.[1])
-      .filter((id): id is string => !!id && idSchema.safeParse(id).success);
+  /** This installation's sessions with their runtime state. */
+  private sessionStates() {
+    const sessions = resolve(this.config.root, "sessions");
+    return (existsSync(sessions) ? readdirSync(sessions) : [])
+      .filter((id) => idSchema.safeParse(id).success)
+      .map((id) => ({ id, state: this.state(id) }));
+  }
+  private async volumeNames() {
+    const r = await this.run("docker", ["volume", "ls", "--quiet"]);
+    return r.code
+      ? undefined
+      : new Set(r.stdout.split("\n").map((name) => name.trim()));
+  }
+  private async sessionEngineCount() {
+    const volumes = await this.volumeNames();
+    return volumes
+      ? this.sessionStates().filter(({ id }) =>
+          volumes.has(this.engineVolume(id)),
+        ).length
+      : undefined;
+  }
+  /** Sleeping sessions whose engine storage still exists. */
+  async releasableEngines() {
+    const volumes = await this.volumeNames();
+    if (!volumes) return [];
+    return this.sessionStates()
+      .filter(
+        ({ id, state }) =>
+          state?.status === "sleeping" &&
+          (volumes.has(this.engineVolume(id)) ||
+            volumes.has(this.name(id, "engine-data"))),
+      )
+      .map(({ id }) => id);
   }
   private templateBuild?: Promise<unknown>;
   private templateFailures = new Map<string, number>();
   /**
-   * Builds missing templates for the preload sets environments use, one at a
-   * time in the background, and removes superseded, unused and partial ones.
+   * Keeps one template and one ready copy for each preload set environments
+   * use, building them one at a time in the background, and removes
+   * superseded, unused and partial ones. Engine storage is therefore bounded
+   * by awake sessions plus two copies per preload set in use.
    */
   async maintainEngineTemplates(wanted: string[][]) {
     const families = new Map<string, string[]>();
@@ -1355,14 +1419,17 @@ export class Runtime {
     }
     const keep = new Set<string>(),
       unresolved = new Set<string>(),
-      missing: { key: string; images: string[] }[] = [];
+      missing: { key: string; images: string[] }[] = [],
+      spareless: { key: string; images: string[] }[] = [];
     for (const [family, images] of families)
       try {
         const { key } = await this.templateKey(images);
         keep.add(key);
         const failed = this.templateFailures.get(key) ?? 0;
-        if (!this.template(key) && Date.now() - failed > templateRetry)
-          missing.push({ key, images });
+        if (Date.now() - failed <= templateRetry) continue;
+        const t = this.template(key);
+        if (!t) missing.push({ key, images });
+        else if (!t.spare) spareless.push({ key, images });
       } catch {
         unresolved.add(family);
       }
@@ -1379,34 +1446,76 @@ export class Runtime {
       )
         continue;
       await this.lock(`engine-template:${t.key}`, async () => {
+        const current = this.template(t.key) ?? t;
         rmSync(this.templateFile(t.key), { force: true });
         await this.run("docker", ["volume", "rm", t.volume]);
+        if (current.spare)
+          await this.run("docker", ["volume", "rm", current.spare]);
       });
     }
-    // Volumes of builds that never completed, such as after a crash.
-    const volumes = await this.run("docker", [
-      "volume",
-      "ls",
-      "--quiet",
-      "--filter",
-      `label=workbench.engine-template=${this.installation()}`,
+    // Volumes of builds and copies that never completed, such as after a
+    // crash, and ready copies no template or session refers to any more.
+    const used = new Set([
+      ...this.templates().flatMap((t) => (t.spare ? [t.spare] : [])),
+      ...this.sessionStates().flatMap(({ state }) =>
+        state?.engineVolume ? [state.engineVolume] : [],
+      ),
+      ...this.claimed,
     ]);
-    for (const volume of volumes.code ? [] : volumes.stdout.split("\n")) {
-      const key = /^workbench-engine-template-([0-9a-f]{24})$/.exec(
-        volume.trim(),
-      )?.[1];
-      if (key && !this.template(key) && !busy(key))
-        await this.run("docker", ["volume", "rm", volume.trim()]);
+    for (const label of ["engine-template", "engine-spare"]) {
+      const volumes = await this.run("docker", [
+        "volume",
+        "ls",
+        "--quiet",
+        "--filter",
+        `label=workbench.${label}=${this.installation()}`,
+      ]);
+      for (const volume of volumes.code ? [] : volumes.stdout.split("\n")) {
+        const name = volume.trim();
+        const template = /^workbench-engine-template-([0-9a-f]{24})$/.exec(
+          name,
+        )?.[1];
+        const spare =
+          /^workbench-engine-spare-([0-9a-f]{24})-[0-9a-f]{8}$/.exec(name)?.[1];
+        if (
+          (template && !this.template(template) && !busy(template)) ||
+          (spare && !used.has(name) && !busy(spare))
+        )
+          await this.run("docker", ["volume", "rm", name]);
+      }
     }
-    const next = missing[0];
-    if (!this.templateBuild && next)
+    if (this.templateBuild) return;
+    const build = missing[0],
+      refill = spareless[0];
+    if (build)
       this.templateBuild = this.withEngineTemplate(
-        next.images,
+        build.images,
         () => {},
         async () => {},
-      )
-        .catch(() => this.templateFailures.set(next.key, Date.now()))
-        .finally(() => (this.templateBuild = undefined));
+      ).catch(() => this.templateFailures.set(build.key, Date.now()));
+    else if (refill)
+      this.templateBuild = this.withEngineTemplate(
+        refill.images,
+        () => {},
+        (t) => this.copySpare(t),
+      ).catch(() => this.templateFailures.set(refill.key, Date.now()));
+    this.templateBuild?.finally(() => (this.templateBuild = undefined));
+  }
+  /** Copies the template ahead of time, so the next new engine need not wait. */
+  private async copySpare(t: EngineTemplate) {
+    if (t.spare) return;
+    await this.ensureDiskSpace(t.bytes);
+    const spare = `workbench-engine-spare-${t.key}-${randomUUID().slice(0, 8)}`;
+    await this.volume(spare, false, [
+      `workbench.engine-spare=${this.installation()}`,
+    ]);
+    try {
+      await this.cloneEngineData(t.volume, spare);
+    } catch (error) {
+      await this.run("docker", ["volume", "rm", spare]);
+      throw error;
+    }
+    this.writeTemplate({ ...t, spare });
   }
   /** Bounded storage figures for diagnostics. */
   async storageReport() {
@@ -1434,12 +1543,13 @@ export class Runtime {
       checkedAt: new Date().toISOString(),
       freeBytes: await this.freeSpace(),
       docker,
-      sessionEngines: (await this.engineDataSessions()).length,
+      sessionEngines: await this.sessionEngineCount(),
       templates: this.templates().map((t) => ({
         images: t.images,
         bytes: t.bytes,
         createdAt: t.createdAt,
         lastUsedAt: t.lastUsedAt,
+        readyCopy: !!t.spare,
       })),
       buildingTemplate: !!this.templateBuild,
     };
@@ -1668,8 +1778,10 @@ export class Runtime {
         if (
           JSON.stringify(engineOf(state.definition)) !==
           JSON.stringify(engineOf(definition))
-        )
+        ) {
           await this.dropEngine(id);
+          state.engineVolume = undefined;
+        }
         state.status = "sleeping";
         state.services = [];
         state.generation++;
@@ -2013,7 +2125,12 @@ export class Runtime {
       // An engine's contents are disposable: idle and archived sessions give
       // its storage back, and waking starts again from the shared template.
       await this.dropEngine(id);
-      return this.save(id, { ...s, status: "sleeping", services: [] });
+      return this.save(id, {
+        ...s,
+        status: "sleeping",
+        services: [],
+        engineVolume: undefined,
+      });
     });
   }
   async resetData(id: string) {

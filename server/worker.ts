@@ -1025,7 +1025,8 @@ let lastEngineMaintenance = 0,
   storage: unknown;
 // Runs beside agent turns: releases sleeping engines' storage (including
 // engines that slept before sleep released them), keeps the shared engine
-// templates current and refreshes the storage figures shown in diagnostics.
+// templates and their ready copies current and refreshes the storage figures
+// shown in diagnostics.
 async function maintainEngines(
   environments: {
     environment: Environment;
@@ -1033,7 +1034,7 @@ async function maintainEngines(
     project: { archived: boolean; allowContainerEngine: boolean };
   }[],
 ) {
-  for (const id of await runtime.engineDataSessions())
+  for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
   await runtime.maintainEngineTemplates(
     environments
@@ -1086,13 +1087,13 @@ async function maintenance() {
   for (const { environment: e, session: s, project } of environments) {
     const idle =
       Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000;
-    // Archived sessions accept no work, so their containers and engine
-    // storage are released without waiting for the idle period.
-    const archived =
-      !!(s.archivedAt || project.archived) &&
-      ["ready", "failed"].includes(e.status);
+    // Archived sessions accept no work, so they sleep without waiting for
+    // the idle period. A failed environment nobody works on sleeps too, so
+    // its engine storage is not kept indefinitely.
+    const archived = !!(s.archivedAt || project.archived);
     if (
-      ((e.status === "ready" && idle) || archived) &&
+      ["ready", "failed"].includes(e.status) &&
+      (idle || archived) &&
       !s.writer &&
       !s.activeExecutionId &&
       !terminals.active(s.id)
