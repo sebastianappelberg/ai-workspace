@@ -56,6 +56,25 @@ export const definitionSchema = z
     test: z.string().max(20_000),
     testOnTurn: z.boolean().optional(),
     refresh: z.string().max(20_000).optional(),
+    refreshOnPrepare: z.boolean().optional(),
+    setupCache: z
+      .object({
+        inputs: z
+          .array(path.refine((v) => !v.split("/").includes(".git")))
+          .min(1)
+          .max(20),
+        directories: z
+          .array(
+            z
+              .string()
+              .regex(/^[a-zA-Z0-9_.-]+$/)
+              .refine((v) => ![".", "..", ".git"].includes(v)),
+          )
+          .min(1)
+          .max(8),
+      })
+      .strict()
+      .optional(),
     ports: z.array(z.number().int().min(1024).max(65535)).max(8),
     services: z
       .array(
@@ -201,4 +220,23 @@ export const hostNoticeSchema = z.object({
   revision: z.string().regex(/^[a-f0-9]{7,64}$/),
   message: z.string().max(1000),
   at: z.string().max(100),
+});
+
+export const previewStateSchema = z.object({
+  status: z.enum(["none", "starting", "ready", "failed"]),
+  attempt: z.string().max(100).optional(),
+  error: z.string().max(5000).optional(),
+});
+export const startupTimingSchema = z.object({
+  startedAt: z.string().datetime(),
+  steps: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        elapsedMs: z.number().nonnegative(),
+      }),
+    )
+    .max(40),
+  workspaceMs: z.number().nonnegative().optional(),
+  previewMs: z.number().nonnegative().optional(),
 });

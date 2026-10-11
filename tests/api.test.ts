@@ -1354,3 +1354,74 @@ test("the worker sees archive state and engine permission, and its storage repor
     400,
   );
 });
+
+test("preview readiness is reported separately and only the current worker start can update it", async () => {
+  const { store, session, request, domain } = setup();
+  const environment = store.require("environments", session.id);
+  store.put("environments", {
+    ...environment,
+    status: "ready",
+    generation: 2,
+    services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+    preview: { status: "starting", attempt: "current" },
+  });
+  const report = (attempt: string, generation = 2, authorization = true) =>
+    request(
+      `/api/worker/environments/${session.id}/preview`,
+      "POST",
+      { generation, preview: { status: "ready", attempt } },
+      authorization ? { Authorization: "Bearer worker-test-secret" } : {},
+    );
+  assert.equal((await report("current", 2, false)).status, 401);
+  assert.equal((await report("old")).status, 200);
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "starting",
+  );
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/preview`, "POST", {
+        port: 5173,
+      })
+    ).status,
+    409,
+  );
+  await report("current", 1);
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "starting",
+  );
+  await report("current");
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/preview`, "POST", {
+        port: 5173,
+      })
+    ).status,
+    200,
+  );
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    preview: {
+      status: "failed",
+      attempt: "current",
+      error: "Preview process exited",
+    },
+  });
+  const diagnostics = domain.sessionDiagnostics(session.id, "local-owner");
+  assert.equal(diagnostics.environments[0].status, "ready");
+  assert.equal(
+    diagnostics.environments[0].preview?.error,
+    "Preview process exited",
+  );
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "sleeping",
+  });
+  await report("current");
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "failed",
+  );
+  store.close();
+});

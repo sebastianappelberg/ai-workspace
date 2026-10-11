@@ -5,7 +5,7 @@
   "start": "npm run dev",
   "test": "npm test",
   "ports": [5173],
-  "services": [{ "name": "db", "image": "postgres:17-alpine", "port": 5432, "user": "postgres", "environment": { "POSTGRES_USER": "workbench", "POSTGRES_PASSWORD": "development", "POSTGRES_DB": "app" }, "volume": "postgres", "mount": "/var/lib/postgresql/data", "health": ["pg_isready -U workbench -d app"] }],
+  "services": [{ "name": "db", "image": "postgres:17-alpine", "port": 5432, "user": "postgres", "environment": { "POSTGRES_USER": "workbench", "POSTGRES_PASSWORD": "development", "POSTGRES_DB": "app" }, "volume": "postgres", "mount": "/var/lib/postgresql/data", "health": ["pg_isready -h 127.0.0.1 -U workbench -d app"] }],
   "variables": { "DATABASE_URL": "postgres://workbench:development@db:5432/app" },
   "idleMinutes": 60
 }

@@ -1563,7 +1563,9 @@ function ProjectSetup({
                           },
                           volume: "postgres",
                           mount: "/var/lib/postgresql/data",
-                          health: ["pg_isready -U workbench -d app"],
+                          health: [
+                            "pg_isready -h 127.0.0.1 -U workbench -d app",
+                          ],
                         },
                       ],
                       variables: {
@@ -2167,12 +2169,16 @@ function Workbench({
     following.current = atBottom(node);
   }, [view]);
   useEffect(() => {
-    if (e.status === "ready" && port)
+    if (
+      e.status === "ready" &&
+      (!e.preview || e.preview.status === "ready") &&
+      port
+    )
       void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
         .then((v) => setPreview(v.url))
         .catch(() => setPreview(""));
     else setPreview("");
-  }, [e.status, e.generation, e.previewRevision, port]);
+  }, [e.status, e.preview?.status, e.generation, e.previewRevision, port]);
   const messages = useMemo(() => {
     const seen = new Set<string>();
     return [...olderMessages, ...view.messages].filter((message) => {
@@ -2518,7 +2524,13 @@ function Workbench({
                       <span
                         className={`status-dot ${e.status === "ready" ? "idle" : "paused"}`}
                       />
-                      {e.status === "ready" ? "Environment running" : e.status}
+                      {e.status === "ready"
+                        ? e.preview?.status === "starting"
+                          ? "Preview starting"
+                          : e.preview?.status === "failed"
+                            ? "Preview unavailable"
+                            : "Environment running"
+                        : e.status}
                     </span>
                     {e.status === "ready" ? (
                       <>
@@ -2535,6 +2547,7 @@ function Workbench({
                         </select>
                         <button
                           aria-label="Reload preview"
+                          disabled={!!e.preview && e.preview.status !== "ready"}
                           title="Reload preview page"
                           onClick={() =>
                             void api(path + "/preview", "POST", { port }).then(
@@ -2544,17 +2557,20 @@ function Workbench({
                         >
                           <Icon icon={RotateCw} />
                         </button>
-                        {e.services.find((x) => x.port === port)?.url && (
-                          <a
-                            className="open-tab"
-                            href={e.services.find((x) => x.port === port)!.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Open the running application in its own tab, as when it runs locally"
-                          >
-                            Open in tab <Icon icon={ArrowUpRight} />
-                          </a>
-                        )}
+                        {(!e.preview || e.preview.status === "ready") &&
+                          e.services.find((x) => x.port === port)?.url && (
+                            <a
+                              className="open-tab"
+                              href={
+                                e.services.find((x) => x.port === port)!.url
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Open the running application in its own tab, as when it runs locally"
+                            >
+                              Open in tab <Icon icon={ArrowUpRight} />
+                            </a>
+                          )}
                         {e.definition.refresh && (
                           <details
                             className="preview-actions"
@@ -2624,7 +2640,7 @@ function Workbench({
                       </button>
                     )}
                   </div>
-                  {preview ? (
+                  {preview && (!e.preview || e.preview.status === "ready") ? (
                     <iframe
                       title="Live application preview"
                       src={preview}
@@ -2635,9 +2651,17 @@ function Workbench({
                       <div className="preview-symbol">
                         <Icon icon={Monitor} className="illustration-icon" />
                       </div>
-                      <h3>Your application, right here.</h3>
+                      <h3>
+                        {e.preview?.status === "starting"
+                          ? "Your preview is starting."
+                          : "Your application, right here."}
+                      </h3>
                       <p>
-                        {e.error ||
+                        {e.preview?.error ||
+                          e.error ||
+                          (e.preview?.status === "starting"
+                            ? "You can keep working while the application starts."
+                            : "") ||
                           "Keep a preview open while you discuss, experiment, and make changes."}
                       </p>
                       {!e.definition.start && (
@@ -2784,6 +2808,34 @@ function Workbench({
                       action={action}
                     />
                   </details>
+                  {e.startup && (
+                    <details>
+                      <summary>Startup timings</summary>
+                      <p>
+                        Workspace ready after{" "}
+                        {((e.startup.workspaceMs ?? 0) / 1000).toFixed(1)}{" "}
+                        seconds.
+                        {e.startup.previewMs !== undefined &&
+                          ` Preview checked after ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
+                      </p>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Step</th>
+                            <th>Started after</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {e.startup.steps.map((step, index) => (
+                            <tr key={index}>
+                              <td>{step.name}</td>
+                              <td>{(step.elapsedMs / 1000).toFixed(1)} s</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </details>
+                  )}
                   <p className="hint">
                     {s.repositoryId
                       ? project.repositories.find(
@@ -3634,7 +3686,17 @@ function EnvironmentForm({
         reload. Changes then rebuild and restart the preview while keeping
         services and data. Set <code>testOnTurn: true</code> to run the full
         test command after every edit; otherwise the agent chooses targeted
-        checks.
+        checks. Watching development servers can set{" "}
+        <code>refreshOnPrepare: false</code>
+        to skip the initial build while retaining explicit rebuilds. To reuse
+        installed dependencies across sessions, set <code>setupCache</code> with
+        tracked input files and ignored directories, for example{" "}
+        <code>
+          {
+            '{"inputs":["package.json","package-lock.json"],"directories":["node_modules"]}'
+          }
+        </code>
+        . Cached setup must have no other required per-session side effects.
       </p>
     </form>
   );

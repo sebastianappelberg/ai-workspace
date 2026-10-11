@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
-import { Domain, inferIntent, DomainError } from "../server/domain.ts";
+import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
 import { defaultDefinition } from "../shared/types.ts";
 const model = {
   harness: "codex" as const,
@@ -981,4 +981,14 @@ test("the latest change summary stays visible and versioned behind many newer ar
   const job = domain.claim()!;
   assert.equal(job.summary?.content, "Second change");
   assert.equal(job.summary?.version, 2);
+});
+
+test("startup logs and causal errors redact local owner sign-in links", () => {
+  const input =
+    "Preview failed. Sign in once with: http://session.localhost:41000/auth/local?key=fixture-private-owner-key\nMore context";
+  const safe = redact(input);
+  assert.ok(!safe.includes("fixture-private-owner-key"));
+  assert.ok(!safe.includes("/auth/local?key="));
+  assert.match(safe, /Preview failed/);
+  assert.match(safe, /More context/);
 });

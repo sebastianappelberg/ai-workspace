@@ -256,6 +256,7 @@ app.post("/tools", async (c) => {
         "artifact",
         "environment",
         "command",
+        "wait_preview",
         "commit_message",
         "summary",
         "resolve_conflicts",
@@ -367,6 +368,8 @@ app.post("/tools", async (c) => {
     return c.json(
       await api(`/executions/${e.id}/context`, { leaseToken: e.leaseToken }),
     );
+  if (b.operation === "wait_preview")
+    return c.json(pickEnvironment(await runtime.waitForPreview(s.id)));
   if (b.operation === "logs") return c.json(await runtime.logs(s.id));
   if (b.operation === "diff") return c.json(await runtime.diff(s.id));
   ensure(b.artifact, "Artifact content is required");
@@ -421,6 +424,11 @@ async function execute(job: Job) {
     id = job.session.id,
     runDir = resolve(runtime.directory(id), "executions", e.id);
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const turnStarted = Date.now();
+  const queuedMs =
+    e.attempt === 1
+      ? Math.max(0, turnStarted - Date.parse(e.createdAt))
+      : undefined;
   const saved = resolve(runDir, "result.json");
   let stopped = false;
   const cap = randomBytes(32).toString("hex");
@@ -520,6 +528,7 @@ async function execute(job: Job) {
       dirty = true;
       void heartbeat();
     };
+    const preparationStarted = Date.now();
     let { state, error: environmentError } = await runtime.prepareChecked(
       job,
       config.deliveryToken || (await api("/github/token")).token,
@@ -527,13 +536,27 @@ async function execute(job: Job) {
         prepared = true;
         progress(title, "event", detail);
       },
+      { deferPreview: true },
     );
     if (environmentError)
       progress("Environment preparation failed", "error", environmentError);
-    else if (prepared) progress("Environment ready; starting the agent");
+    else if (prepared) progress("Workspace ready; starting the agent");
     await evidence({
       environment: { ...pickEnvironment(state), error: environmentError },
     });
+    const latestPreview = runtime.state(id);
+    if (latestPreview?.preview?.attempt && latestPreview.status === "ready")
+      await publishPreview(id, latestPreview);
+    if (state.startup)
+      record({
+        kind: "event",
+        title: `Workspace prepared in ${Date.now() - preparationStarted} ms`,
+        detail: JSON.stringify({
+          queuedMs,
+          reused: !prepared,
+          ...(prepared ? state.startup : {}),
+        }),
+      });
     ensure(!stopped, "Agent was interrupted during environment preparation");
     if (e.kind === "integration") {
       ensure(job.delivery?.mode === "merge_main", "No requested main delivery");
@@ -746,11 +769,17 @@ async function execute(job: Job) {
               : ""),
         ),
       ];
+      const harnessStarted = Date.now();
+      let firstActivity = false;
       let log = "",
         lineBuffer = "";
       record({
         kind: "event",
         title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
+        detail: JSON.stringify({
+          queuedMs,
+          launchMs: harnessStarted - turnStarted,
+        }),
       });
       code = await new Promise<number>((done, reject) => {
         const child = spawn("docker", args, {
@@ -763,7 +792,23 @@ async function execute(job: Job) {
           const lines = lineBuffer.split("\n");
           lineBuffer = lines.pop() || "";
           for (const line of lines) {
-            for (const entry of activityEvents(e.harness, line)) record(entry);
+            for (const entry of activityEvents(e.harness, line)) {
+              if (
+                !firstActivity &&
+                ["thinking", "tool", "message"].includes(entry.kind)
+              ) {
+                firstActivity = true;
+                record({
+                  kind: "event",
+                  title: `First agent activity after ${Date.now() - harnessStarted} ms`,
+                  detail: JSON.stringify({
+                    launchMs: harnessStarted - turnStarted,
+                    firstActivityMs: Date.now() - harnessStarted,
+                  }),
+                });
+              }
+              record(entry);
+            }
             const p = progressEvent(e.harness, line);
             if (p.nativeId && p.nativeId !== nativeId) {
               nativeId = p.nativeId;
@@ -1016,8 +1061,17 @@ function pickEnvironment(state: any) {
     services: state.services,
     generation: state.generation,
     previewRevision: state.previewRevision,
+    preview: state.preview,
+    startup: state.startup,
   };
 }
+const publishPreview = (id: string, state: any) =>
+  api(`/environments/${id}/preview`, {
+    generation: state.generation,
+    preview: state.preview,
+    startup: state.startup,
+  });
+runtime.onPreviewChanged = publishPreview;
 let lastMaintenance = 0;
 let lastEngineMaintenance = 0,
   lastStorageReport = 0,
@@ -1089,6 +1143,14 @@ async function maintenance() {
     project: { archived: boolean; allowContainerEngine: boolean };
   }[] = await api("/environments");
   for (const { environment: e, session: s, project } of environments) {
+    runtime.resumePreviewCheck(s.id);
+    const state = runtime.state(s.id);
+    if (
+      state?.status === "ready" &&
+      state.preview?.attempt === e.preview?.attempt &&
+      JSON.stringify(state.preview) !== JSON.stringify(e.preview)
+    )
+      await publishPreview(s.id, state);
     const idle =
       Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000;
     // Archived sessions accept no work, so they sleep without waiting for
@@ -1195,6 +1257,7 @@ async function stop() {
   await Promise.all([...active.values()].map((x) => x.interrupt()));
   await Promise.all([...active.values()].map((x) => x.promise));
   await quotaRefresh;
+  await runtime.stopPreviewChecks();
   await terminals.stop();
   for (const ws of sockets.clients) ws.close();
   server.close();

@@ -12,6 +12,24 @@ export const migrations: Migration[] = [
     if (settings && !settings.defaultProvider)
       store.put("settings", { ...settings, defaultProvider: "codex" });
   },
+  // 2. Runtime readiness is separate from application preview readiness.
+  (store) => {
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("environments", { limit: 500, offset });
+      for (const environment of rows)
+        if (!environment.preview)
+          store.put("environments", {
+            ...environment,
+            preview: {
+              status:
+                environment.status === "ready" && environment.services.length
+                  ? "ready"
+                  : "none",
+            },
+          });
+      if (rows.length < 500) break;
+    }
+  },
 ];
 
 export const dataVersion = (store: Store) =>

@@ -796,6 +796,7 @@ test("preparation reports only the steps that run", async () => {
     await r.prepareChecked(fixtureSession("s", definition), undefined, phase);
     assert.deepEqual(steps, [
       "Cloning the repository",
+      "Preparing session data and network",
       "Starting the runtime container: workspace-agent:local",
       "Running setup: go mod download",
     ]);
@@ -1662,4 +1663,403 @@ test("definitions validate data volumes, seeds and engines with reserved names",
       false,
       JSON.stringify(invalid),
     );
+});
+
+async function deferredPreviewFixture() {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-deferred-preview-"));
+  const docker = fakeDocker();
+  const responses = new Set<import("node:http").ServerResponse>();
+  let requestArrived!: () => void;
+  const arrived = new Promise<void>((done) => (requestArrived = done));
+  let ready = false;
+  const server = createServer((_request, response) => {
+    requestArrived();
+    if (ready) response.end("ready");
+    else responses.add(response);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const port = (server.address() as AddressInfo).port;
+  const runtime = new Runtime(
+    { root, repositoryRoot: root, image: "fixture" },
+    (cmd, args, options) =>
+      cmd === "docker" && args[0] === "port"
+        ? Promise.resolve({ code: 0, stdout: `127.0.0.1:${port}`, stderr: "" })
+        : docker.run(cmd, args, options),
+  );
+  const definition = {
+    ...defaultDefinition(),
+    start: "preview",
+    refresh: "build",
+    ports: [5173],
+  };
+  return {
+    runtime,
+    docker,
+    definition,
+    arrived,
+    open() {
+      ready = true;
+      for (const response of responses) response.end("ready");
+    },
+    async close() {
+      await runtime.stopPreviewChecks();
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("workspace preparation returns before a slow preview, while explicit waits and warm turns share its check", async () => {
+  const f = await deferredPreviewFixture();
+  try {
+    const target = fixtureSession("slow", f.definition);
+    const result = await f.runtime.prepareChecked(
+      target,
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(result.error, undefined);
+    assert.equal(result.state.status, "ready");
+    assert.equal(result.state.preview?.status, "starting");
+    await f.arrived;
+    const warm = await f.runtime.prepareChecked(target, undefined, undefined, {
+      deferPreview: true,
+    });
+    assert.equal(warm.state.preview?.attempt, result.state.preview?.attempt);
+    let settled = false;
+    const waiting = f.runtime.waitForPreview("slow").then((state) => {
+      settled = true;
+      return state;
+    });
+    await new Promise((done) => setImmediate(done));
+    assert.equal(settled, false);
+    f.open();
+    const ready = await waiting;
+    assert.equal(ready.preview?.status, "ready");
+    assert.ok(ready.startup!.previewMs! >= ready.startup!.workspaceMs!);
+    assert.ok(
+      ready.startup!.steps.some((step) => step.name === "Starting the preview"),
+    );
+    assert.equal(
+      f.docker.calls.filter(
+        (args) => args[0] === "exec" && args.at(-1) === "build",
+      ).length,
+      1,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("saving edits for a watching preview retains its pending HTTP readiness", async () => {
+  const f = await deferredPreviewFixture();
+  f.definition.refresh = "";
+  try {
+    const prepared = await f.runtime.prepareChecked(
+      fixtureSession("s", f.definition),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(prepared.error, undefined);
+    await f.arrived;
+    writeFileSync(resolve(f.runtime.repo("s"), "edited.txt"), "new source");
+    const updated = await f.runtime.refreshPreview("s");
+    assert.equal(updated.preview?.status, "starting");
+    assert.equal(updated.preview?.attempt, prepared.state.preview?.attempt);
+    f.open();
+    assert.equal(
+      (await f.runtime.waitForPreview("s")).preview?.status,
+      "ready",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("configuration changes and sleep cancel old preview checks without publishing stale readiness", async () => {
+  for (const action of ["configure", "sleep"]) {
+    const f = await deferredPreviewFixture();
+    try {
+      await f.runtime.prepareChecked(
+        fixtureSession("s", f.definition),
+        undefined,
+        undefined,
+        { deferPreview: true },
+      );
+      await f.arrived;
+      if (action === "configure")
+        await f.runtime.configure("s", {
+          ...f.definition,
+          variables: { GENERATION: "new" },
+        });
+      else await f.runtime.sleep("s");
+      f.open();
+      await f.runtime.stopPreviewChecks();
+      assert.equal(f.runtime.state("s")?.status, "sleeping");
+      assert.equal(f.runtime.state("s")?.preview?.status, "none");
+      await assert.rejects(
+        f.runtime.waitForPreview("s"),
+        /Prepare the environment/,
+      );
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test("worker restart resumes a pending preview check without restarting the application", async () => {
+  const f = await deferredPreviewFixture();
+  try {
+    await f.runtime.prepareChecked(
+      fixtureSession("s", f.definition),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    await f.arrived;
+    await f.runtime.stopPreviewChecks();
+    const restarted = new Runtime(f.runtime.config, f.runtime.run);
+    const oldAttempt = restarted.state("s")!.preview!.attempt;
+    restarted.resumePreviewCheck("s");
+    f.open();
+    const ready = await restarted.waitForPreview("s");
+    assert.equal(ready.preview?.status, "ready");
+    assert.equal(ready.preview?.attempt, oldAttempt);
+    assert.equal(
+      f.docker.calls.filter(
+        (args) => args[0] === "exec" && args.at(-1) === "build",
+      ).length,
+      1,
+    );
+    await restarted.stopPreviewChecks();
+  } finally {
+    await f.close();
+  }
+});
+
+test("watching servers skip only the initial refresh and still support explicit rebuilds", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-watch-build-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "fixture" },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      start: "preview",
+      ports: [],
+      refresh: "build",
+      refreshOnPrepare: false,
+    };
+    const target = fixtureSession("s", definition);
+    const first = await r.prepareChecked(target);
+    assert.equal(first.error, undefined);
+    assert.equal(
+      docker.calls.filter((args) => args.at(-1) === "build").length,
+      0,
+    );
+    await r.refreshPreview("s", true);
+    assert.equal(
+      docker.calls.filter((args) => args.at(-1) === "build").length,
+      1,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("setup snapshots reuse ignored dependencies only for the same project, image and input contents", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-setup-cache-"));
+  const docker = fakeDocker();
+  const installed: string[] = [];
+  const images = new Map<string, string>();
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "fixture" },
+    async (cmd, args, options) => {
+      if (cmd === "docker" && args[0] === "run" && args.includes("-d"))
+        images.set(
+          args[args.indexOf("--name") + 1],
+          args.includes("different-image") ? "sha256:new" : "sha256:original",
+        );
+      if (
+        cmd === "docker" &&
+        args[0] === "inspect" &&
+        args.includes("{{.Image}}")
+      )
+        return { code: 0, stdout: images.get(args.at(-1)!) || "", stderr: "" };
+      if (cmd === "docker" && args[0] === "exec" && args.at(-1) === "install") {
+        const id = args[1].replace(/^workbench-/, "").replace(/-runtime$/, "");
+        installed.push(id);
+        const dependencies = resolve(r.repo(id), "node_modules");
+        mkdirSync(dependencies, { recursive: true });
+        writeFileSync(resolve(dependencies, "installed"), "cached package");
+      }
+      return docker.run(cmd, args, options);
+    },
+  );
+  const definition = {
+    ...defaultDefinition(),
+    setup: "install",
+    ports: [],
+    setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
+  };
+  const initialize = async (id: string, lock = "v1") => {
+    const base = await r.initialize(id, { repositories: [] } as any);
+    writeFileSync(resolve(r.repo(id), "lock.txt"), lock);
+    r.save(id, {
+      definition,
+      baseRevision: base,
+      revision: base,
+      branch: `workbench/${id}`,
+      status: "sleeping",
+      generation: 0,
+      services: [],
+    });
+  };
+  try {
+    for (const id of ["one", "two", "changed", "other"])
+      await initialize(id, id === "changed" ? "v2" : "v1");
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("one", definition))).error,
+      undefined,
+    );
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("two", definition))).error,
+      undefined,
+    );
+    assert.deepEqual(installed, ["one"]);
+    assert.equal(
+      readFileSync(resolve(r.repo("two"), "node_modules", "installed"), "utf8"),
+      "cached package",
+    );
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("changed", definition))).error,
+      undefined,
+    );
+    assert.equal(
+      (
+        await r.prepareChecked(
+          fixtureSession("other", definition, { id: "other-project" }),
+        )
+      ).error,
+      undefined,
+    );
+    assert.deepEqual(installed, ["one", "changed", "other"]);
+    // Losing a warm container must recreate it before inspecting its image.
+    docker.containers.delete(r.name("two"));
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("two", definition))).error,
+      undefined,
+    );
+    assert.deepEqual(installed, ["one", "changed", "other"]);
+    writeFileSync(resolve(r.repo("two"), "lock.txt"), "v3");
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("two", definition))).error,
+      undefined,
+    );
+    assert.deepEqual(installed, ["one", "changed", "other", "two"]);
+    await r.configure("two", { ...definition, image: "different-image" });
+    assert.ok(!existsSync(resolve(r.directory("two"), "setup.done")));
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("two", definition))).error,
+      undefined,
+    );
+    assert.deepEqual(installed, ["one", "changed", "other", "two", "two"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deferred preview failure retains a usable workspace and its causal error", async () => {
+  const f = await deferredPreviewFixture();
+  try {
+    const originalWait = f.runtime.awaitPreview.bind(f.runtime);
+    f.runtime.awaitPreview = async () => {
+      throw new Error("Preview process exited before port 5173 opened");
+    };
+    const prepared = await f.runtime.prepareChecked(
+      fixtureSession("s", f.definition),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(prepared.error, undefined);
+    await assert.rejects(
+      f.runtime.waitForPreview("s"),
+      /Preview process exited/,
+    );
+    assert.equal(f.runtime.state("s")?.status, "ready");
+    assert.equal(f.runtime.state("s")?.preview?.status, "failed");
+    f.runtime.awaitPreview = originalWait;
+    f.open();
+    assert.equal(
+      (await f.runtime.prepareChecked(fixtureSession("s", f.definition))).state
+        .preview?.status,
+      "ready",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("setup cache rejects tracked source and input links and never caches a failed setup", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-cache-boundary-"));
+  const docker = fakeDocker();
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "fixture" },
+    async (cmd, args, options) => {
+      if (cmd === "docker" && args.at(-1) === "fail")
+        return { code: 1, stdout: "", stderr: "setup failed" };
+      return docker.run(cmd, args, options);
+    },
+  );
+  const definition = {
+    ...defaultDefinition(),
+    setup: "fail",
+    ports: [],
+    setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
+  };
+  try {
+    const base = await r.initialize("s", { repositories: [] } as any);
+    writeFileSync(resolve(r.repo("s"), "lock.txt"), "v1");
+    r.save("s", {
+      definition,
+      baseRevision: base,
+      revision: base,
+      branch: "workbench/s",
+      status: "sleeping",
+      generation: 0,
+      services: [],
+    });
+    const failed = await r.prepareChecked(fixtureSession("s", definition));
+    assert.match(failed.error!, /setup failed/);
+    assert.ok(!existsSync(resolve(r.directory("s"), "setup.done")));
+    const linked = resolve(r.repo("s"), "lock-link");
+    symlinkSync("lock.txt", linked);
+    await r.configure("s", {
+      ...definition,
+      setupCache: { ...definition.setupCache, inputs: ["lock-link"] },
+    });
+    assert.match(
+      (await r.prepareChecked(fixtureSession("s", definition))).error!,
+      /unsafe/i,
+    );
+    await r.configure("s", {
+      ...definition,
+      setupCache: { ...definition.setupCache, directories: ["source"] },
+    });
+    mkdirSync(resolve(r.repo("s"), "source"));
+    writeFileSync(resolve(r.repo("s"), "source", "code.txt"), "tracked source");
+    await r.git("s", ["add", "source"]);
+    assert.match(
+      (await r.prepareChecked(fixtureSession("s", definition))).error!,
+      /wholly ignored/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

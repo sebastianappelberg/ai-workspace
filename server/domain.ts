@@ -43,6 +43,10 @@ export function redact(value: string) {
       /(["']?(?:access_token|refresh_token|accessToken|refreshToken|password|secret|worker_token|delivery_token|api_key)["']?\s*[=:]\s*)["']?[^"'\s,;}]+["']?/gi,
       "$1[redacted]",
     )
+    .replace(
+      /https?:\/\/[^\s"']+\/auth\/local\?key=[^\s"']+/gi,
+      "[redacted sign-in link]",
+    )
     .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
 }
 export function inferIntent(text: string): Message["intent"] {
@@ -1528,6 +1532,11 @@ export class Domain {
           status: e.status,
           error: e.error && redact(e.error),
           revision: e.revision,
+          preview: e.preview && {
+            ...e.preview,
+            error: e.preview.error && redact(e.preview.error),
+          },
+          startup: e.startup,
           services: e.services.map((x) => ({ port: x.port })),
         })),
       executions: this.store

@@ -62,3 +62,29 @@ test("migrations run forward once, each atomically, after keeping a copy of the 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("preview-readiness migration preserves existing environment status, definitions and data", () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const project = domain.createProject("owner", "Project");
+  const session = domain.createSession("owner", {
+    projectId: project.id,
+    prompt: "Start",
+    requestId: "migration",
+  });
+  const before = store.require("environments", session.id);
+  store.put("environments", {
+    ...before,
+    status: "ready",
+    services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+  });
+  migrate(store);
+  const migrated = store.require("environments", session.id);
+  assert.equal(migrated.preview?.status, "ready");
+  assert.equal(migrated.status, "ready");
+  assert.deepEqual(migrated.definition, before.definition);
+  assert.equal(migrated.generation, before.generation);
+  assert.equal(store.require("projects", project.id).id, project.id);
+  assert.equal(dataVersion(store), migrations.length);
+  store.close();
+});

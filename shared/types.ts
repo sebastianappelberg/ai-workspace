@@ -31,6 +31,10 @@ export interface EnvironmentDefinition {
   testOnTurn?: boolean;
   /** Rebuild command for previews without a source watcher; restart afterwards. */
   refresh?: string;
+  /** Watching development servers can skip the initial refresh; defaults to true. */
+  refreshOnPrepare?: boolean;
+  /** Reuse ignored dependency directories when these setup inputs and image match. */
+  setupCache?: { inputs: string[]; directories: string[] };
   ports: number[];
   services: Service[];
   variables: Record<string, string>;
@@ -108,6 +112,19 @@ export interface Message extends Entity {
   intent: "discuss" | "edit" | "review" | "review_fix" | "deliver" | "merge";
   mode?: TurnMode;
 }
+export interface PreviewState {
+  status: "none" | "starting" | "ready" | "failed";
+  /** Identifies one start, including restarts within the same generation. */
+  attempt?: string;
+  error?: string;
+}
+export interface StartupTiming {
+  startedAt: string;
+  /** Start milestones, measured from preparation (parallel steps can overlap). */
+  steps: { name: string; elapsedMs: number }[];
+  workspaceMs?: number;
+  previewMs?: number;
+}
 export interface Environment extends Entity {
   projectId: string;
   sessionId: string;
@@ -122,6 +139,8 @@ export interface Environment extends Entity {
   lastUsedAt: string;
   generation: number;
   previewRevision?: string;
+  preview?: PreviewState;
+  startup?: StartupTiming;
 }
 export interface Execution extends Entity {
   projectId: string;

@@ -2105,3 +2105,97 @@ test("typing stays responsive with a long Markdown conversation and preserves dr
     "Updated response while typing",
   );
 });
+
+test("a starting or failed preview keeps the session usable and opens when readiness arrives", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Independent preview readiness",
+        requestId: "preview-readiness",
+      },
+    })
+  ).json();
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  let preview = {
+    status: "starting",
+    attempt: "browser-preview",
+    error: undefined as string | undefined,
+  };
+  await page.route(`**/api/sessions/${session.id}`, (route) =>
+    route.fulfill({
+      json: {
+        ...view,
+        environment: {
+          ...view.environment,
+          preview,
+          startup: {
+            startedAt: new Date().toISOString(),
+            workspaceMs: 10,
+            steps: [{ name: "Running setup", elapsedMs: 2 }],
+          },
+        },
+      },
+    }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  await expect(
+    page.getByText("Your preview is starting.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("You can keep working while the application starts."),
+  ).toBeVisible();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toHaveCount(0);
+  const input = page.getByLabel("Message", { exact: true });
+  await input.fill("Continue implementing while the preview starts");
+  preview = { ...preview, status: "ready" };
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toBeVisible();
+  await expect(input).toHaveValue(
+    "Continue implementing while the preview starts",
+  );
+  preview = {
+    ...preview,
+    status: "failed",
+    error: "Preview process exited before port 5173 opened.",
+  };
+  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: { leaseToken: execution.leaseToken, progress: "Code work continues" },
+  });
+  await expect(page.getByText(preview.error!, { exact: true })).toBeVisible();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toHaveCount(0);
+  await expect(input).toHaveValue(
+    "Continue implementing while the preview starts",
+  );
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Startup timings", { exact: true }).click();
+  await expect(
+    page.getByRole("cell", { name: "Running setup", exact: true }),
+  ).toBeVisible();
+});
