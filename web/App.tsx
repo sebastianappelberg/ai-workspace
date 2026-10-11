@@ -1909,6 +1909,9 @@ function Workbench({
     lastArtifact = useRef(view.artifacts.at(-1)?.id),
     savedScroll = useRef(memory.scroll),
     isInitial = useRef(true),
+    // Whether the reader is at the bottom of the conversation. Set from their
+    // own scrolling, so refreshes only follow new content when they were there.
+    following = useRef(true),
     fileUpload = useRef<HTMLInputElement>(null);
   const dividerDrag = useRef<{
     x: number;
@@ -1954,15 +1957,15 @@ function Workbench({
         });
     }
   }, [view.artifacts]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = conversation.current;
     if (!node) return;
     if (isInitial.current) {
       node.scrollTop = savedScroll.current || node.scrollHeight;
       isInitial.current = false;
-    } else if (node.scrollHeight - node.scrollTop - node.clientHeight < 250)
-      node.scrollTop = node.scrollHeight;
-  }, [view.messages]);
+    } else if (following.current) node.scrollTop = node.scrollHeight;
+    following.current = atBottom(node);
+  }, [view]);
   useEffect(() => {
     if (e.status === "ready" && port)
       void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
@@ -2152,7 +2155,10 @@ function Workbench({
           <div
             className="conversation-scroll"
             ref={conversation}
-            onScroll={(ev) => update({ scroll: ev.currentTarget.scrollTop })}
+            onScroll={(ev) => {
+              following.current = atBottom(ev.currentTarget);
+              update({ scroll: ev.currentTarget.scrollTop });
+            }}
           >
             {olderOffset > 0 && (
               <button
@@ -2998,6 +3004,9 @@ const activityLabels: Record<Activity["kind"], string> = {
   error: "Error",
   event: "Event",
 };
+function atBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+}
 function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
   const runs = view.executions.filter((x) => x.status !== "queued");
   const [chosen, setChosen] = useState<string>(),
@@ -3088,9 +3097,7 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
         className="activity-list"
         ref={list}
         onScroll={(e) => {
-          const el = e.currentTarget;
-          follow.current =
-            el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          follow.current = atBottom(e.currentTarget);
         }}
       >
         {!run ? (

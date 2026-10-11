@@ -1784,3 +1784,72 @@ test("the workspace reports updates of its own checkout until dismissed", async 
   await page.reload();
   await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
 });
+test("conversation updates keep the reader's scroll position and follow only at the bottom", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const created = await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: state.projects[0].id,
+      prompt: "Scroll browser journey",
+      requestId: "scroll-browser-session",
+    },
+  });
+  const session = await created.json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const paragraphs = (count: number) =>
+    Array.from({ length: count }, (_, i) => `Paragraph ${i + 1}`).join("\n\n");
+  const reply = (count: number, progress = `Writing ${count}`) =>
+    request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: execution.leaseToken,
+        progress,
+        reply: paragraphs(count),
+      },
+    });
+  await reply(60);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Scroll browser journey", exact: true })
+    .click();
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Paragraph 60", { exact: true }),
+  ).toBeVisible();
+  // Read slightly above the bottom, where updates used to snap the view down.
+  const reading = await conversation.evaluate((el) => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 150;
+    return el.scrollTop;
+  });
+  await reply(60, "Checking the tests");
+  await expect(page.getByText("Checking the tests")).toBeAttached();
+  await reply(70);
+  await expect(
+    conversation.getByText("Paragraph 70", { exact: true }),
+  ).toBeAttached();
+  await page.waitForTimeout(300);
+  expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
+  // At the bottom, new content keeps the latest reply in view.
+  await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await reply(80);
+  await expect(
+    conversation.getByText("Paragraph 80", { exact: true }),
+  ).toBeVisible();
+  await expect
+    .poll(() =>
+      conversation.evaluate(
+        (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+      ),
+    )
+    .toBeLessThan(40);
+});
