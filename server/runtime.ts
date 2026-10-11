@@ -21,6 +21,7 @@ import { resolve, dirname, relative, sep, basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer, isIPv4 } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
 import { sessionFile } from "./files.ts";
 import { command, type WorkerConfig } from "./execution.ts";
@@ -1983,54 +1984,65 @@ export class Runtime {
     signal?: AbortSignal,
   ) {
     const deadline = Date.now() + timeout;
+    const controller = new AbortController();
+    const polling = signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal;
     const failure = async (reason: string, timedOut = false) => {
       const log = (await this.logs(id)).find((l) => l.name === "preview.log");
       const message = `${reason} ${log?.content.slice(-3000) || "Inspect the start command."}`;
       return timedOut ? new PreviewTimeout(message) : new Error(message);
     };
-    await Promise.all(
-      services.map(async (service) => {
-        for (;;) {
-          signal?.throwIfAborted();
-          try {
-            const response = await fetch(service.target, {
-              signal: signal
-                ? AbortSignal.any([signal, AbortSignal.timeout(1000)])
-                : AbortSignal.timeout(1000),
-              redirect: "manual",
-            });
-            await response.body?.cancel();
-            return;
-          } catch {
-            /* Docker's published socket can open before the app starts. */
-          }
-          signal?.throwIfAborted();
-          // A pid file not yet written means the start command is still launching.
-          const running = await this.run("docker", [
-            "exec",
-            this.name(id),
-            "python3",
-            "-c",
-            previewProbe,
-            String(service.port),
-          ]);
-          if (running.code === loopbackOnly)
-            throw await failure(
-              `Preview port ${service.port} listens only on loopback inside the container, so the preview cannot reach it. Make the start command listen on 0.0.0.0:${service.port}.`,
-            );
-          if (running.code !== 0)
-            throw await failure(
-              `Preview process exited before port ${service.port} opened.`,
-            );
-          if (Date.now() > deadline)
-            throw await failure(
-              `Preview port ${service.port} did not open within ${Math.round(timeout / 1000)} seconds.`,
-              true,
-            );
-          await new Promise((done) => setTimeout(done, 500));
+    const checks = services.map(async (service) => {
+      for (;;) {
+        polling.throwIfAborted();
+        try {
+          const response = await fetch(service.target, {
+            signal: AbortSignal.any([polling, AbortSignal.timeout(1000)]),
+            redirect: "manual",
+          });
+          await response.body?.cancel();
+          return;
+        } catch {
+          /* Docker's published socket can open before the app starts. */
         }
-      }),
-    );
+        polling.throwIfAborted();
+        // A pid file not yet written means the start command is still launching.
+        const running = await this.run("docker", [
+          "exec",
+          this.name(id),
+          "python3",
+          "-c",
+          previewProbe,
+          String(service.port),
+        ]);
+        polling.throwIfAborted();
+        if (running.code === loopbackOnly)
+          throw await failure(
+            `Preview port ${service.port} listens only on loopback inside the container, so the preview cannot reach it. Make the start command listen on 0.0.0.0:${service.port}.`,
+          );
+        if (running.code !== 0)
+          throw await failure(
+            `Preview process exited before port ${service.port} opened.`,
+          );
+        if (Date.now() > deadline)
+          throw await failure(
+            `Preview port ${service.port} did not open within ${Math.round(timeout / 1000)} seconds.`,
+            true,
+          );
+        await delay(500, undefined, { signal: polling });
+      }
+    });
+    try {
+      await Promise.all(checks);
+    } catch (error) {
+      // A failed port must not leave siblings polling after their owner returns.
+      // Drain them before publishing failure or removing the background check,
+      // and retain the first causal error instead of a sibling's cancellation.
+      controller.abort();
+      await Promise.allSettled(checks);
+      throw error;
+    }
   }
   async stopPreview(id: string) {
     await this.run("docker", [

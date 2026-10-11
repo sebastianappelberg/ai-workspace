@@ -503,3 +503,47 @@ test("agents can use a prepared runtime before its delayed preview opens, and ne
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a failed preview port stops sibling probes in the installed runtime", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-cancel-"));
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [5173, 5174],
+    start: `python3 -u -c 'from http.server import HTTPServer,SimpleHTTPRequestHandler; HTTPServer(("127.0.0.1",5173),SimpleHTTPRequestHandler).serve_forever()'`,
+  };
+  const id = `preview-cancel-${Date.now()}`;
+  const project = projectFor(`cancel-project-${id}`, definition);
+  let siblingProbes = 0;
+  const r = new Runtime(
+    { root, repositoryRoot: root, image },
+    async (cmd, args, options) => {
+      if (cmd === "docker" && args[0] === "exec" && args.at(-1) === "5174")
+        siblingProbes++;
+      return command(cmd, args, options);
+    },
+  );
+  try {
+    const prepared = await r.prepareChecked(
+      fixture(id, definition, project),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(prepared.error, undefined);
+    await assert.rejects(
+      r.waitForPreview(id),
+      /Preview port 5173 listens only on loopback/,
+    );
+    assert.equal(r.state(id)?.status, "ready");
+    assert.equal(r.state(id)?.preview?.status, "failed");
+    await r.stopPreviewChecks();
+    const stopped = siblingProbes;
+    await new Promise((done) => setTimeout(done, 1100));
+    assert.equal(siblingProbes, stopped);
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1840,6 +1840,150 @@ test("worker restart resumes a pending preview check without restarting the appl
   }
 });
 
+test(
+  "a failed preview port cancels and drains sibling polls before returning or publishing failure",
+  { timeout: 10_000 },
+  async () => {
+    for (const background of [false, true]) {
+      const root = mkdtempSync(resolve(tmpdir(), "workbench-multi-preview-"));
+      const docker = fakeDocker();
+      let pendingArrived!: () => void,
+        pendingClosed!: () => void,
+        probeEntered!: () => void,
+        retryEntered!: () => void,
+        releaseProbe!: () => void,
+        errorMade!: () => void;
+      const pendingRequest = new Promise<void>(
+        (done) => (pendingArrived = done),
+      );
+      const closedRequest = new Promise<void>((done) => (pendingClosed = done));
+      const enteredProbe = new Promise<void>((done) => (probeEntered = done));
+      const enteredRetry = new Promise<void>((done) => (retryEntered = done));
+      const heldProbe = new Promise<void>((done) => (releaseProbe = done));
+      const causalFailure = new Promise<void>((done) => (errorMade = done));
+      let requests = 0,
+        probes = 0,
+        closed = false;
+      const server = createServer((request, response) => {
+        requests++;
+        if (request.url === "/pending") {
+          response.on("close", pendingClosed);
+          pendingArrived();
+        } else response.destroy();
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const services = [
+        { port: 5173, target: origin + "/failed" },
+        { port: 5174, target: origin + "/pending" },
+        { port: 5175, target: origin + "/retry" },
+        { port: 5176, target: origin + "/retry" },
+      ];
+      const runtime = new Runtime(
+        { root, repositoryRoot: root, image: "fixture" },
+        async (cmd, args, options) => {
+          if (
+            cmd === "docker" &&
+            args[0] === "exec" &&
+            services.some((s) => String(s.port) === args.at(-1))
+          ) {
+            probes++;
+            if (closed) return { code: 1, stdout: "", stderr: "closed" };
+            if (args.at(-1) === "5173") {
+              await Promise.all([pendingRequest, enteredProbe, enteredRetry]);
+              return { code: 3, stdout: "", stderr: "loopback listener" };
+            }
+            if (args.at(-1) === "5175") {
+              probeEntered();
+              await heldProbe;
+            }
+            if (args.at(-1) === "5176") retryEntered();
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return docker.run(cmd, args, options);
+        },
+      );
+      runtime.logs = async () => {
+        errorMade();
+        return [{ name: "preview.log", content: "original startup error" }];
+      };
+      try {
+        const definition = {
+          ...defaultDefinition(),
+          start: "preview",
+          ports: services.map((s) => s.port),
+        };
+        const base = await runtime.initialize("s", { repositories: [] } as any);
+        runtime.save("s", {
+          definition,
+          baseRevision: base,
+          revision: base,
+          branch: "workbench/s",
+          status: "ready",
+          generation: 0,
+          services,
+          preview: { status: "starting", attempt: "multi-port" },
+        });
+        if (background) runtime.resumePreviewCheck("s");
+        let finished = false;
+        const waiting = (
+          background
+            ? runtime.waitForPreview("s")
+            : runtime.awaitPreview("s", services, 3000)
+        )
+          .then(
+            () => undefined,
+            (error: Error) => error,
+          )
+          .then((error) => {
+            finished = true;
+            return error;
+          });
+        await causalFailure;
+        await new Promise((done) => setImmediate(done));
+        assert.equal(
+          finished,
+          false,
+          "failure must wait for an in-flight sibling probe",
+        );
+        if (background)
+          assert.equal(runtime.state("s")?.preview?.status, "starting");
+        await closedRequest;
+        releaseProbe();
+        const error = await waiting;
+        assert.match(
+          error!.message,
+          /Preview port 5173 listens only on loopback/,
+        );
+        assert.match(error!.message, /original startup error/);
+        if (background) {
+          assert.equal(runtime.state("s")?.preview?.status, "failed");
+          await runtime.stopPreviewChecks();
+          await runtime.sleep("s");
+          await runtime.configure("s", {
+            ...definition,
+            variables: { GENERATION: "replacement" },
+          });
+        }
+        const stopped = { requests, probes };
+        await new Promise((done) => setTimeout(done, 650));
+        assert.deepEqual(
+          { requests, probes },
+          stopped,
+          "no orphan polls after failure or lifecycle changes",
+        );
+      } finally {
+        closed = true;
+        releaseProbe();
+        await runtime.stopPreviewChecks();
+        server.closeAllConnections();
+        await new Promise<void>((done) => server.close(() => done()));
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  },
+);
+
 test("watching servers skip only the initial refresh and still support explicit rebuilds", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-watch-build-"));
   try {
