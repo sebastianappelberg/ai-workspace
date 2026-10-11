@@ -2011,3 +2011,97 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await page.waitForTimeout(300);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
 });
+
+test("typing stays responsive with a long Markdown conversation and preserves drafts during updates", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Long conversation typing",
+        requestId: "long-conversation-typing",
+      },
+    })
+  ).json();
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const markdown = Array.from(
+    { length: 8 },
+    (_, i) =>
+      `## Step ${i + 1}\n\nKeep **persistent sessions** and preserve the \`requestId\`.\n\n` +
+      "- Inspect the current project.\n- Validate the behavior in the browser.\n\n" +
+      '```ts\nconst next = { ...session, status: "ready" };\nawait save(next);\n```\n',
+  ).join("\n");
+  let messages: typeof view.messages = [];
+  await page.route(`**/api/sessions/${session.id}`, (route) =>
+    route.fulfill({ json: { ...view, messages, messageOffset: 0 } }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const scriptTime = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return metrics.find((metric) => metric.name === "ScriptDuration")!.value;
+  };
+  const draft = "abcdefghijklmnopqrstuvwxyzabcd";
+  const costs: number[] = [];
+  for (const count of [2, 100]) {
+    messages = Array.from({ length: count }, (_, i) => ({
+      ...view.messages[0],
+      id: `typing-message-${i}`,
+      role: i % 2 ? "assistant" : "user",
+      state: "complete",
+      content: i % 2 ? markdown : `Inspect step ${i}`,
+      attachments: [],
+    }));
+    await page.goto("/");
+    await expect(page.locator(".message")).toHaveCount(count);
+    const input = page.getByLabel("Message", { exact: true });
+    await input.fill("");
+    await input.pressSequentially("warmup");
+    await input.fill("");
+    const before = await scriptTime();
+    await input.pressSequentially(draft);
+    costs.push((await scriptTime()) - before);
+    await expect(input).toHaveValue(draft);
+  }
+  // Compare CPU work on the same browser, rather than asserting wall-clock
+  // keystroke latency. The allowance tolerates CI noise but catches reparsing
+  // the entire history for each character (seconds of work at this size).
+  expect(costs[1]).toBeLessThan(costs[0] * 5 + 0.15);
+
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  messages = messages.map((message: { id: string }) =>
+    message.id === "typing-message-99"
+      ? { ...message, content: "Updated **response** while typing" }
+      : message,
+  );
+  const input = page.getByLabel("Message", { exact: true });
+  await input.focus();
+  // A worker event refreshes unchanged history alongside the changed response.
+  await request.post("/api/test/lease", {
+    headers,
+    data: { sessionId: session.id },
+  });
+  await expect(page.locator(".message").last()).toContainText(
+    "Updated response while typing",
+  );
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(draft);
+  await page.reload();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(draft);
+  await expect(
+    page.getByRole("tab", { name: "Context", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".message").last()).toContainText(
+    "Updated response while typing",
+  );
+});

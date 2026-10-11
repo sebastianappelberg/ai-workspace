@@ -4,6 +4,8 @@ import {
   useRef,
   useId,
   useState,
+  useMemo,
+  memo,
   lazy,
   Suspense,
   type FormEvent,
@@ -102,6 +104,8 @@ type Memory = {
   fileSearch?: string;
   showIgnored?: boolean;
 };
+type WorkbenchMemory = Omit<Memory, "draft" | "mode">;
+type ComposerMemory = Pick<Memory, "draft" | "mode">;
 const defaults: Memory = {
   draft: "",
   mode: "build",
@@ -182,10 +186,10 @@ export async function api<T = any>(
   if (!r.ok) throw new Error(value.error || `Request failed (${r.status})`);
   return value;
 }
-function Markdown({ content }: { content: string }) {
+const Markdown = memo(function Markdown({ content }: { content: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>;
-}
-function Review({ content }: { content: string }) {
+});
+const Review = memo(function Review({ content }: { content: string }) {
   try {
     const value = JSON.parse(
       content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim(),
@@ -234,7 +238,7 @@ function Review({ content }: { content: string }) {
     /* Incomplete streamed verdicts retain their readable response. */
   }
   return <Markdown content={content} />;
-}
+});
 function Modal({
   title,
   onClose,
@@ -1882,131 +1886,39 @@ function SettingsDialog({
     </Modal>
   );
 }
-function Workbench({
-  view,
-  project,
-  state,
+// Keep draft updates local: typing must not render the history or supporting panels.
+function Composer({
+  session: s,
   action,
-  refresh,
-  setup,
-  nav,
 }: {
-  view: SessionView;
-  project: Project;
-  state: State;
+  session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  refresh: () => Promise<void>;
-  setup: () => void;
-  nav: ReactNode;
 }) {
-  const { session: s, environment: e } = view;
-  const [memory, setMemory] = useState(() => readMemory(s.id)),
-    [olderMessages, setOlderMessages] = useState<typeof view.messages>([]),
-    [olderOffset, setOlderOffset] = useState(view.messageOffset),
-    [attachments, setAttachments] = useState<Artifact[]>([]),
-    [sending, setSending] = useState(false),
-    [modelOpen, setModelOpen] = useState(false),
-    [modelSaving, setModelSaving] = useState(false),
-    [model, setModel] = useState(s.model),
-    [preview, setPreview] = useState(""),
-    [chosenPort, setPort] = useState(e.definition.ports[0]),
-    [diagnostics, setDiagnostics] = useState("");
-  // A changed definition may no longer declare the chosen port.
-  const port = e.definition.ports.includes(chosenPort)
-    ? chosenPort
-    : e.definition.ports[0];
-  const conversation = useRef<HTMLDivElement>(null),
-    composer = useRef<HTMLTextAreaElement>(null),
+  const [memory, setMemory] = useState<ComposerMemory>(() => {
+    const { draft, mode } = readMemory(s.id);
+    return { draft, mode };
+  });
+  const [attachments, setAttachments] = useState<Artifact[]>([]),
+    [sending, setSending] = useState(false);
+  const composer = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
-    lastArtifact = useRef(view.artifacts.at(-1)?.id),
-    savedScroll = useRef(memory.scroll),
-    isInitial = useRef(true),
-    // Whether the reader is at the bottom of the conversation. Set from their
-    // own scrolling, so refreshes only follow new content when they were there.
-    following = useRef(true),
     fileUpload = useRef<HTMLInputElement>(null);
-  const dividerDrag = useRef<{
-    x: number;
-    width: number;
-    available: number;
-  } | null>(null);
+  const path = `/sessions/${s.id}`;
+  const update = (value: Partial<ComposerMemory>) =>
+    setMemory((m) => ({ ...m, ...value }));
   useLayoutEffect(() => {
     if (nextCaret.current !== undefined) {
       composer.current?.setSelectionRange(nextCaret.current, nextCaret.current);
       nextCaret.current = undefined;
     }
   }, [memory.draft]);
-  const update = (value: Partial<Memory>) =>
-    setMemory((m) => ({ ...m, ...value }));
   useEffect(() => {
-    localStorage.setItem(`session:${s.id}`, JSON.stringify(memory));
+    // Merge only the fields this component owns, preserving panel preferences.
+    localStorage.setItem(
+      `session:${s.id}`,
+      JSON.stringify({ ...readMemory(s.id), ...memory }),
+    );
   }, [memory, s.id]);
-  useEffect(() => {
-    if (!modelSaving) setModel(s.model);
-  }, [s.model.harness, s.model.model, s.model.effort, modelSaving]);
-  function changeModel(next: Model) {
-    setModel(next);
-    setModelSaving(true);
-    void action(async () => {
-      try {
-        await api(`/sessions/${s.id}`, "PATCH", { model: next });
-      } catch (error) {
-        setModel(s.model);
-        throw error;
-      }
-    }).finally(() => setModelSaving(false));
-  }
-  useEffect(() => {
-    const newest = view.artifacts
-      .filter((a) => a.kind !== "attachment" && a.kind !== "log")
-      .at(-1);
-    if (newest && newest.id !== lastArtifact.current) {
-      lastArtifact.current = newest.id;
-      if (!memory.pinned)
-        update({
-          panel: newest.kind === "diff" ? "changes" : "artifacts",
-          artifactId: newest.id,
-        });
-    }
-  }, [view.artifacts]);
-  useLayoutEffect(() => {
-    const node = conversation.current;
-    // A hidden conversation (another tab on narrow screens) has no layout to
-    // measure; keep the reader's position and follow state for their return.
-    if (!node?.clientHeight) return;
-    if (isInitial.current) {
-      node.scrollTop = savedScroll.current || node.scrollHeight;
-      isInitial.current = false;
-    } else if (following.current) node.scrollTop = node.scrollHeight;
-    following.current = atBottom(node);
-  }, [view]);
-  useEffect(() => {
-    if (e.status === "ready" && port)
-      void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
-        .then((v) => setPreview(v.url))
-        .catch(() => setPreview(""));
-    else setPreview("");
-  }, [e.status, e.generation, e.previewRevision, port]);
-  const messages = [...olderMessages, ...view.messages].filter(
-    (m, i, a) => a.findIndex((x) => x.id === m.id) === i,
-  );
-  const path = `/sessions/${s.id}`;
-  const active = view.executions.find((x) => x.id === s.activeExecutionId);
-  const pending = view.messages.filter(
-    (m) => m.state === "queued" && m.role === "user",
-  ).length;
-  const artifact =
-    view.artifacts.find((a) => a.id === memory.artifactId) ||
-    view.artifacts.filter((a) => a.kind !== "attachment").at(-1);
-  const tabs: { id: Panel; name: string }[] = [
-    { id: "preview", name: "Preview" },
-    { id: "artifacts", name: "Artifacts" },
-    { id: "changes", name: "Changes" },
-    { id: "files", name: "Files" },
-    { id: "terminal", name: "Terminal" },
-    { id: "activity", name: "Activity" },
-    { id: "context", name: "Context" },
-  ];
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!memory.draft.trim() || sending) return;
@@ -2057,6 +1969,235 @@ function Workbench({
       }
     });
   }
+  return (
+    <form className="composer" onSubmit={submit}>
+      {attachments.length > 0 && (
+        <div className="attachment-list">
+          {attachments.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              onClick={() =>
+                setAttachments(attachments.filter((x) => x.id !== a.id))
+              }
+            >
+              {a.name} <Icon icon={X} />
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea
+        aria-label="Message"
+        ref={composer}
+        placeholder={
+          s.activeExecutionId
+            ? "Add a follow-up while work continues…"
+            : "Discuss an idea or ask for a change…"
+        }
+        value={memory.draft}
+        onChange={(ev) => update({ draft: ev.target.value })}
+        onKeyDown={(ev) => {
+          if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
+            ev.preventDefault();
+            update({ mode: memory.mode === "plan" ? "build" : "plan" });
+            return;
+          }
+          if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
+          if (ev.ctrlKey) {
+            ev.preventDefault();
+            const input = ev.currentTarget,
+              start = input.selectionStart,
+              end = input.selectionEnd;
+            nextCaret.current = start + 1;
+            update({
+              draft:
+                input.value.slice(0, start) + "\n" + input.value.slice(end),
+            });
+          } else if (!ev.shiftKey && !ev.altKey) {
+            ev.preventDefault();
+            ev.currentTarget.form?.requestSubmit();
+          }
+        }}
+      />
+      <div className="composer-footer">
+        <div>
+          <input
+            type="file"
+            ref={fileUpload}
+            hidden
+            multiple
+            accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
+            onChange={(e) => void attach(e.target.files)}
+          />
+          <button
+            type="button"
+            aria-label="Attach files"
+            onClick={() => fileUpload.current?.click()}
+          >
+            <Icon icon={Plus} />
+          </button>
+          <ModeToggle
+            mode={s.readOnly ? "plan" : memory.mode}
+            locked={s.readOnly}
+            onChange={(mode) => update({ mode })}
+          />
+        </div>
+        <div>
+          {s.activeExecutionId ? (
+            <button
+              type="button"
+              onClick={() =>
+                void action(() => api(path + "/interrupt", "POST"))
+              }
+            >
+              <Icon icon={Square} /> Stop
+            </button>
+          ) : s.status === "paused" && s.writer !== "owner" ? (
+            <button
+              type="button"
+              onClick={() => void action(() => api(path + "/resume", "POST"))}
+            >
+              Resume
+            </button>
+          ) : null}
+          <button
+            className="primary send"
+            disabled={!memory.draft.trim() || sending}
+          >
+            {s.activeExecutionId ? "Queue" : "Send"} <Icon icon={ArrowUp} />
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function Workbench({
+  view,
+  project,
+  state,
+  action,
+  refresh,
+  setup,
+  nav,
+}: {
+  view: SessionView;
+  project: Project;
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+  refresh: () => Promise<void>;
+  setup: () => void;
+  nav: ReactNode;
+}) {
+  const { session: s, environment: e } = view;
+  const [memory, setMemory] = useState<WorkbenchMemory>(() => {
+      const { draft, mode, ...panels } = readMemory(s.id);
+      return panels;
+    }),
+    [olderMessages, setOlderMessages] = useState<typeof view.messages>([]),
+    [olderOffset, setOlderOffset] = useState(view.messageOffset),
+    [modelOpen, setModelOpen] = useState(false),
+    [modelSaving, setModelSaving] = useState(false),
+    [model, setModel] = useState(s.model),
+    [preview, setPreview] = useState(""),
+    [chosenPort, setPort] = useState(e.definition.ports[0]),
+    [diagnostics, setDiagnostics] = useState("");
+  // A changed definition may no longer declare the chosen port.
+  const port = e.definition.ports.includes(chosenPort)
+    ? chosenPort
+    : e.definition.ports[0];
+  const conversation = useRef<HTMLDivElement>(null),
+    lastArtifact = useRef(view.artifacts.at(-1)?.id),
+    savedScroll = useRef(memory.scroll),
+    isInitial = useRef(true),
+    // Whether the reader is at the bottom of the conversation. Set from their
+    // own scrolling, so refreshes only follow new content when they were there.
+    following = useRef(true);
+  const dividerDrag = useRef<{
+    x: number;
+    width: number;
+    available: number;
+  } | null>(null);
+  const update = (value: Partial<WorkbenchMemory>) =>
+    setMemory((m) => ({ ...m, ...value }));
+  useEffect(() => {
+    // Preserve the draft and mode owned by Composer during panel/scroll updates.
+    localStorage.setItem(
+      `session:${s.id}`,
+      JSON.stringify({ ...readMemory(s.id), ...memory }),
+    );
+  }, [memory, s.id]);
+  useEffect(() => {
+    if (!modelSaving) setModel(s.model);
+  }, [s.model.harness, s.model.model, s.model.effort, modelSaving]);
+  function changeModel(next: Model) {
+    setModel(next);
+    setModelSaving(true);
+    void action(async () => {
+      try {
+        await api(`/sessions/${s.id}`, "PATCH", { model: next });
+      } catch (error) {
+        setModel(s.model);
+        throw error;
+      }
+    }).finally(() => setModelSaving(false));
+  }
+  useEffect(() => {
+    const newest = view.artifacts
+      .filter((a) => a.kind !== "attachment" && a.kind !== "log")
+      .at(-1);
+    if (newest && newest.id !== lastArtifact.current) {
+      lastArtifact.current = newest.id;
+      if (!memory.pinned)
+        update({
+          panel: newest.kind === "diff" ? "changes" : "artifacts",
+          artifactId: newest.id,
+        });
+    }
+  }, [view.artifacts]);
+  useLayoutEffect(() => {
+    const node = conversation.current;
+    // A hidden conversation (another tab on narrow screens) has no layout to
+    // measure; keep the reader's position and follow state for their return.
+    if (!node?.clientHeight) return;
+    if (isInitial.current) {
+      node.scrollTop = savedScroll.current || node.scrollHeight;
+      isInitial.current = false;
+    } else if (following.current) node.scrollTop = node.scrollHeight;
+    following.current = atBottom(node);
+  }, [view]);
+  useEffect(() => {
+    if (e.status === "ready" && port)
+      void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
+        .then((v) => setPreview(v.url))
+        .catch(() => setPreview(""));
+    else setPreview("");
+  }, [e.status, e.generation, e.previewRevision, port]);
+  const messages = useMemo(() => {
+    const seen = new Set<string>();
+    return [...olderMessages, ...view.messages].filter((message) => {
+      if (seen.has(message.id)) return false;
+      seen.add(message.id);
+      return true;
+    });
+  }, [olderMessages, view.messages]);
+  const path = `/sessions/${s.id}`;
+  const active = view.executions.find((x) => x.id === s.activeExecutionId);
+  const pending = view.messages.filter(
+    (m) => m.state === "queued" && m.role === "user",
+  ).length;
+  const artifact =
+    view.artifacts.find((a) => a.id === memory.artifactId) ||
+    view.artifacts.filter((a) => a.kind !== "attachment").at(-1);
+  const tabs: { id: Panel; name: string }[] = [
+    { id: "preview", name: "Preview" },
+    { id: "artifacts", name: "Artifacts" },
+    { id: "changes", name: "Changes" },
+    { id: "files", name: "Files" },
+    { id: "terminal", name: "Terminal" },
+    { id: "activity", name: "Activity" },
+    { id: "context", name: "Context" },
+  ];
   function select(panel: Panel) {
     update({ panel, pinned: true, mobile: "panel" });
   }
@@ -2270,110 +2411,7 @@ function Workbench({
               </button>
             </div>
           ) : (
-            <form className="composer" onSubmit={submit}>
-              {attachments.length > 0 && (
-                <div className="attachment-list">
-                  {attachments.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onClick={() =>
-                        setAttachments(attachments.filter((x) => x.id !== a.id))
-                      }
-                    >
-                      {a.name} <Icon icon={X} />
-                    </button>
-                  ))}
-                </div>
-              )}
-              <textarea
-                aria-label="Message"
-                ref={composer}
-                placeholder={
-                  s.activeExecutionId
-                    ? "Add a follow-up while work continues…"
-                    : "Discuss an idea or ask for a change…"
-                }
-                value={memory.draft}
-                onChange={(ev) => update({ draft: ev.target.value })}
-                onKeyDown={(ev) => {
-                  if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
-                    ev.preventDefault();
-                    update({ mode: memory.mode === "plan" ? "build" : "plan" });
-                    return;
-                  }
-                  if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-                  if (ev.ctrlKey) {
-                    ev.preventDefault();
-                    const input = ev.currentTarget,
-                      start = input.selectionStart,
-                      end = input.selectionEnd;
-                    nextCaret.current = start + 1;
-                    update({
-                      draft:
-                        input.value.slice(0, start) +
-                        "\n" +
-                        input.value.slice(end),
-                    });
-                  } else if (!ev.shiftKey && !ev.altKey) {
-                    ev.preventDefault();
-                    ev.currentTarget.form?.requestSubmit();
-                  }
-                }}
-              />
-              <div className="composer-footer">
-                <div>
-                  <input
-                    type="file"
-                    ref={fileUpload}
-                    hidden
-                    multiple
-                    accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
-                    onChange={(e) => void attach(e.target.files)}
-                  />
-                  <button
-                    type="button"
-                    aria-label="Attach files"
-                    onClick={() => fileUpload.current?.click()}
-                  >
-                    <Icon icon={Plus} />
-                  </button>
-                  <ModeToggle
-                    mode={s.readOnly ? "plan" : memory.mode}
-                    locked={s.readOnly}
-                    onChange={(mode) => update({ mode })}
-                  />
-                </div>
-                <div>
-                  {s.activeExecutionId ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void action(() => api(path + "/interrupt", "POST"))
-                      }
-                    >
-                      <Icon icon={Square} /> Stop
-                    </button>
-                  ) : s.status === "paused" && s.writer !== "owner" ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void action(() => api(path + "/resume", "POST"))
-                      }
-                    >
-                      Resume
-                    </button>
-                  ) : null}
-                  <button
-                    className="primary send"
-                    disabled={!memory.draft.trim() || sending}
-                  >
-                    {s.activeExecutionId ? "Queue" : "Send"}{" "}
-                    <Icon icon={ArrowUp} />
-                  </button>
-                </div>
-              </div>
-            </form>
+            <Composer session={s} action={action} />
           )}
         </section>
         <div
@@ -3392,8 +3430,8 @@ function Files({
 }: {
   path: string;
   session: Session;
-  memory: Memory;
-  update: (v: Partial<Memory>) => void;
+  memory: WorkbenchMemory;
+  update: (v: Partial<WorkbenchMemory>) => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const [files, setFiles] = useState<string[]>([]),
