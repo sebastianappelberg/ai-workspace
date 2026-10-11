@@ -88,7 +88,7 @@ export function AppearanceSettings() {
     changed = customized(stored);
   return (
     <section
-      className="appearance-settings"
+      className="settings-section appearance-settings"
       // Colors save on change; Enter must not submit the surrounding settings form.
       onKeyDown={(e) => {
         if (e.key === "Enter" && e.target instanceof HTMLInputElement)

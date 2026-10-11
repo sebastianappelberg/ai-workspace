@@ -1730,6 +1730,7 @@ function SettingsDialog({
   return (
     <Modal title="Settings" onClose={onClose}>
       <form
+        className="settings-form"
         onSubmit={(e) => {
           e.preventDefault();
           void action(async () => {
@@ -1743,59 +1744,64 @@ function SettingsDialog({
           });
         }}
       >
-        <p className="hint">
-          Choose from the models available to your subscriptions.
-        </p>
-        <label>
-          New sessions start with
-          <select
-            value={settings.defaultProvider}
-            onChange={(e) =>
-              setSettings({
-                ...settings,
-                defaultProvider: e.target.value as Model["harness"],
-              })
-            }
-          >
-            <option value="codex">Codex default</option>
-            <option value="claude">Claude default</option>
-          </select>
-        </label>
-        {(["codex", "claude"] as const).map((provider) => (
-          <section key={provider}>
-            <h3>{provider === "codex" ? "Codex" : "Claude"} default</h3>
-            <ModelFields
-              fixedProvider
-              catalogs={state.harnesses}
-              value={settings.providers[provider]}
-              onChange={(m) =>
+        <div className="settings-section">
+          <h3>Models</h3>
+          <p className="hint">
+            Choose from the models available to your subscriptions.
+          </p>
+          <label>
+            New sessions start with
+            <select
+              value={settings.defaultProvider}
+              onChange={(e) =>
                 setSettings({
                   ...settings,
-                  providers: { ...settings.providers, [provider]: m },
+                  defaultProvider: e.target.value as Model["harness"],
                 })
               }
+            >
+              <option value="codex">Codex default</option>
+              <option value="claude">Claude default</option>
+            </select>
+          </label>
+          {(["codex", "claude"] as const).map((provider) => (
+            <section key={provider} className="settings-group">
+              <h4>{provider === "codex" ? "Codex" : "Claude"} default</h4>
+              <ModelFields
+                fixedProvider
+                catalogs={state.harnesses}
+                value={settings.providers[provider]}
+                onChange={(m) =>
+                  setSettings({
+                    ...settings,
+                    providers: { ...settings.providers, [provider]: m },
+                  })
+                }
+              />
+            </section>
+          ))}
+          <section className="settings-group">
+            <h4>Independent review</h4>
+            <ModelFields
+              catalogs={state.harnesses}
+              value={settings.review}
+              onChange={(m) => setSettings({ ...settings, review: m })}
             />
           </section>
-        ))}
-        <h3>Independent review</h3>
-        <ModelFields
-          catalogs={state.harnesses}
-          value={settings.review}
-          onChange={(m) => setSettings({ ...settings, review: m })}
-        />
-        <label>
-          Concurrent agent turns
-          <input
-            type="number"
-            min={1}
-            max={16}
-            value={settings.capacity}
-            onChange={(e) =>
-              setSettings({ ...settings, capacity: Number(e.target.value) })
-            }
-          />
-        </label>
-        <section className="github-settings">
+          <label className="capacity">
+            Concurrent agent turns
+            <input
+              type="number"
+              min={1}
+              max={16}
+              value={settings.capacity}
+              onChange={(e) =>
+                setSettings({ ...settings, capacity: Number(e.target.value) })
+              }
+            />
+          </label>
+        </div>
+        <section className="settings-section github-settings">
           <h3>GitHub</h3>
           <p role="status" aria-live="polite" aria-atomic="true">
             {githubProgress}

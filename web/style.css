@@ -90,6 +90,7 @@ a:has(> .ui-icon) {
 }
 .new-session-mode {
   margin: 8px 0 16px;
+  font-size: 12px;
 }
 a {
   color: var(--accent);
@@ -1626,6 +1627,9 @@ dialog textarea {
   white-space: nowrap;
   font-size: 11px;
 }
+dialog .inline + details {
+  margin-top: 16px;
+}
 .repository {
   display: flex;
   justify-content: space-between;
@@ -1647,10 +1651,56 @@ dialog textarea {
 .document-edit button {
   font-size: 10px;
 }
-.github-settings {
+.settings-section + .settings-section {
   border-top: 1px solid var(--line);
   margin-top: 24px;
-  padding-top: 20px;
+  padding-top: 22px;
+}
+.settings-section h3 {
+  margin-bottom: 4px;
+}
+.settings-section h3 + p {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.settings-form label {
+  font-size: 12px;
+}
+.settings-section > label:first-of-type {
+  margin-top: 14px;
+}
+.settings-group {
+  margin-top: 20px;
+}
+.settings-group h4 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.settings-group label {
+  margin: 10px 0 0;
+}
+.settings-form .model-fields {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr) 110px;
+}
+.settings-form .capacity {
+  margin-top: 20px;
+}
+.settings-form .capacity input {
+  display: block;
+  width: 130px;
+}
+.settings-form button {
+  font-size: 12px;
+}
+.github-settings h3 + p {
+  margin-bottom: 12px;
 }
 .github-authorization {
   display: flex;
@@ -1945,6 +1995,10 @@ dialog textarea {
   .model-fields {
     flex-wrap: wrap;
   }
+  .settings-form .model-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
   .model-fields > label {
     width: 100%;
     margin: 10px 0 0;
@@ -2093,17 +2147,12 @@ dialog textarea {
 .hint.warning {
   color: var(--warn);
 }
-.appearance-settings {
-  border-top: 1px solid var(--line);
-  margin-top: 24px;
-  padding-top: 20px;
-}
 .segmented {
   display: inline-flex;
   border: 1px solid var(--line-strong);
   border-radius: 7px;
   overflow: hidden;
-  margin-bottom: 8px;
+  margin-top: 10px;
 }
 .segmented button {
   border: 0;
@@ -2119,6 +2168,10 @@ dialog textarea {
 .segmented button[aria-pressed="true"] {
   background: var(--accent);
   color: var(--on-accent);
+}
+.palette-editor {
+  border-top: 0;
+  padding: 16px 0 0;
 }
 .palette-editor table {
   width: 100%;
