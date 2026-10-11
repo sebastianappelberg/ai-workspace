@@ -409,6 +409,9 @@ export class Runtime {
       this.save(id, state);
       const network = this.name(id, "network");
       const engine = engineOf(definition);
+      // Provisioning runs beside the runtime start but always settles before
+      // the lock is released, so it never changes state a later step owns.
+      let engineData: Promise<void> | undefined;
       try {
         ensure(
           !engine || project.allowContainerEngine,
@@ -416,7 +419,7 @@ export class Runtime {
           403,
         );
         // A new engine's storage is copied while the runtime starts.
-        const engineData = engine
+        engineData = engine
           ? this.provisionEngineData(id, definition, phase).then((adopted) =>
               this.adopt(id, state!, adopted),
             )
@@ -606,6 +609,7 @@ export class Runtime {
           phase("Starting the container engine");
           await this.startEngine(id, definition, restarted, phase, engineData);
         }
+        await engineData;
         if (
           !existsSync(resolve(this.directory(id), "setup.done")) &&
           definition.setup
@@ -696,6 +700,7 @@ export class Runtime {
         this.save(id, state);
         return state;
       } catch (error) {
+        await engineData?.catch(() => {});
         state.status = "failed";
         this.save(id, state);
         throw error;
@@ -1298,11 +1303,17 @@ export class Runtime {
   }
   // Ready copies taken over but not yet recorded in their session's state.
   private claimed = new Set<string>();
-  private adopt(id: string, state: RuntimeState, adopted?: string) {
+  // A copy taken over for state that has since been replaced, for example
+  // by a configuration change, is given back instead of overwriting it.
+  private async adopt(id: string, state: RuntimeState, adopted?: string) {
     if (!adopted) return;
+    this.claimed.delete(adopted);
+    if (this.state(id)?.generation !== state.generation) {
+      await this.run("docker", ["volume", "rm", adopted]);
+      return;
+    }
     state.engineVolume = adopted;
     this.save(id, state);
-    this.claimed.delete(adopted);
   }
   // A new engine with preloaded images takes over the template's ready copy,
   // or copies the shared template instead of loading every image again.
@@ -1754,13 +1765,21 @@ export class Runtime {
           resolve(this.directory(id), "logs", "refresh.log"),
           result.output,
         );
+        // The preview still serves the previous build: the next preparation
+        // must rebuild instead of reporting the environment ready.
+        if (result.code) this.save(id, { ...state, status: "failed" });
         ensure(
           result.code === 0,
           `Preview rebuild failed:\n${result.output.slice(-3000)}`,
         );
-        await this.stopPreview(id);
-        await this.startPreview(id, state.definition.start);
-        await this.awaitPreview(id, state.services);
+        try {
+          await this.stopPreview(id);
+          await this.startPreview(id, state.definition.start);
+          await this.awaitPreview(id, state.services);
+        } catch (error) {
+          this.save(id, { ...state, status: "failed" });
+          throw error;
+        }
       }
       return this.save(id, {
         ...state,

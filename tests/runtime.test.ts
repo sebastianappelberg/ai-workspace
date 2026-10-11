@@ -1519,6 +1519,103 @@ test("a preview rebuild finds a runtime removed outside the workbench asleep, an
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("engine provisioning settles before a failed preparation releases the session, so later configuration stands", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-settle-"));
+  try {
+    const docker = templateDocker({ "workspace-agent:local": "sha256:a1" });
+    let slow = false,
+      broken = false;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (cmd === "docker" && args.includes("{{.Id}} {{.Size}}") && slow)
+          await new Promise((done) => setTimeout(done, 300));
+        if (cmd === "docker" && args[0] === "network" && broken) {
+          docker.calls.push(args);
+          return { code: 1, stdout: "", stderr: "network unavailable" };
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    const settle = async () => {
+      for (let i = 0; i < 50 && (r as any).templateBuild; i++)
+        await new Promise((d) => setTimeout(d, 10));
+    };
+    for (let i = 0; i < 2; i++) {
+      await r.maintainEngineTemplates([["workspace-agent:local"]]);
+      await settle();
+    }
+    const spare = r.templates()[0].spare!;
+    assert.ok(spare);
+    // Provisioning is still waiting for host images when preparation fails.
+    slow = broken = true;
+    const failed = await r.prepareChecked(
+      fixtureSession("s", engineDefinition(), { allowContainerEngine: true }),
+    );
+    assert.match(failed.error!, /network unavailable/);
+    broken = slow = false;
+    const plain = { ...defaultDefinition(), ports: [] };
+    await r.configure("s", plain);
+    await new Promise((done) => setTimeout(done, 500));
+    const state = r.state("s")!;
+    assert.equal(state.generation, 1);
+    assert.equal(state.definition.engine, undefined);
+    assert.equal(state.engineVolume, undefined);
+    // The copy taken over by the failed preparation went with the engine.
+    assert.equal(docker.volumes.has(spare), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a failed preview rebuild leaves the runtime failed until preparation rebuilds it", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-rebuild-failed-"));
+  try {
+    const docker = fakeDocker();
+    let failing = false;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (
+          cmd === "docker" &&
+          args[0] === "exec" &&
+          args.at(-1) === "npm run build" &&
+          failing
+        ) {
+          docker.calls.push(args);
+          return { code: 1, stdout: "", stderr: "Type error in main.ts" };
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      refresh: "npm run build",
+    };
+    const target = fixtureSession("s", definition);
+    assert.equal((await r.prepareChecked(target)).error, undefined);
+    // Releasing manual control rebuilds the preview, which fails.
+    failing = true;
+    await assert.rejects(
+      r.refreshPreview("s", true),
+      /Preview rebuild failed:[\s\S]*Type error/,
+    );
+    assert.equal(r.state("s")!.status, "failed");
+    // The next agent preparation retries the rebuild instead of reporting ready.
+    const steps: string[] = [];
+    const retried = await r.prepareChecked(target, undefined, (t) =>
+      steps.push(t),
+    );
+    assert.ok(steps.includes("Rebuilding the preview"));
+    assert.match(retried.error!, /Type error/);
+    failing = false;
+    const repaired = await r.prepareChecked(target);
+    assert.equal(repaired.error, undefined);
+    assert.equal(repaired.state.status, "ready");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("definitions validate data volumes, seeds and engines with reserved names", () => {
   const base = { ...defaultDefinition() };
   assert.ok(
