@@ -122,6 +122,16 @@ const readMemory = (id: string): Memory => {
   }
 };
 const uuid = () => crypto.randomUUID();
+// What the owner wrote in the start dialog survives closing it until it starts a session.
+type NewSessionDraft = { prompt?: string; mode?: TurnMode; model?: Model };
+const draftKey = "new-session-draft";
+const readDraft = (): NewSessionDraft => {
+  try {
+    return JSON.parse(localStorage.getItem(draftKey) || "{}");
+  } catch {
+    return {};
+  }
+};
 function Icon({
   icon: Component,
   className = "",
@@ -812,6 +822,7 @@ export default function App() {
           create={async (b) => {
             await action(async () => {
               const s = await api<Session>("/sessions", "POST", b);
+              localStorage.removeItem(draftKey);
               localStorage.setItem(
                 `session:${s.id}`,
                 JSON.stringify({
@@ -1239,15 +1250,21 @@ function NewSession({
   onClose: () => void;
   create: (b: unknown) => Promise<void>;
 }) {
+  const [draft] = useState(readDraft);
   const [pid, setPid] = useState(projectId || state.projects[0]?.id || ""),
     [rid, setRid] = useState(""),
-    [prompt, setPrompt] = useState(""),
+    [prompt, setPrompt] = useState(draft.prompt || ""),
     [model, setModel] = useState(
-      state.settings.providers[state.settings.defaultProvider],
+      draft.model || state.settings.providers[state.settings.defaultProvider],
     ),
     [busy, setBusy] = useState(false),
-    [mode, setMode] = useState<TurnMode>("build");
+    [mode, setMode] = useState<TurnMode>(draft.mode || "build");
   const p = state.projects.find((p) => p.id === pid);
+  useEffect(() => {
+    if (prompt.trim())
+      localStorage.setItem(draftKey, JSON.stringify({ prompt, mode, model }));
+    else localStorage.removeItem(draftKey);
+  }, [prompt, mode, model]);
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -1329,7 +1346,7 @@ function NewSession({
         <div className="new-session-mode">
           <ModeToggle mode={mode} onChange={setMode} />
         </div>
-        <details>
+        <details open>
           <summary>Model settings</summary>
           <ModelFields
             value={model}

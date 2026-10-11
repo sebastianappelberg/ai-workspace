@@ -802,7 +802,6 @@ test("model dropdowns persist choices and keep provider and effort selections va
   await dialog
     .getByLabel("What would you like to work on?")
     .fill("Explore selectable models");
-  await dialog.getByText("Model settings", { exact: true }).click();
   await expect(
     dialog.getByRole("checkbox", { name: /read-only/i }),
   ).toHaveCount(0);
@@ -924,10 +923,18 @@ test("new-session and switcher shortcuts focus content, toggle closed, and navig
   await expect(
     dialog.getByLabel("What would you like to work on?"),
   ).toBeFocused();
+  await expect(
+    dialog.getByRole("combobox", { name: "Model", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.type("Draft that survives closing");
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   await page.keyboard.press("Control+Enter");
   await expect(dialog).toBeVisible();
+  await expect(
+    dialog.getByLabel("What would you like to work on?"),
+  ).toHaveValue("Draft that survives closing");
+  await dialog.getByLabel("What would you like to work on?").fill("");
   await page.keyboard.press("Escape");
   await page.keyboard.press("Meta+k");
   const search = page.getByRole("combobox", {

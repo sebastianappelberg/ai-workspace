@@ -46,13 +46,20 @@ import {
   type DeliveryTarget,
 } from "./delivery.ts";
 import { harnessCatalogs } from "./harnesses.ts";
+import { generateTitle } from "./titles.ts";
 import { readClaudeQuota, readCodexQuota } from "./quotas.ts";
 import {
   integrateMain,
   publishMain,
   reusableMainReview,
 } from "./main-delivery.ts";
-import type { Job, Session, Environment, Project } from "../shared/types.ts";
+import type {
+  Job,
+  Session,
+  Environment,
+  Project,
+  HarnessModel,
+} from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
@@ -1080,6 +1087,32 @@ function refreshQuota() {
     quotaRefresh = undefined;
   });
 }
+let codexModels: HarnessModel[] = [],
+  nextTitles = 0,
+  titling: Promise<unknown> | undefined;
+// New sessions are renamed as soon as the model names them, beside agent turns.
+// One title runs at a time, so its probe home never refreshes a login twice.
+function nameSessions() {
+  if (titling || stopping || Date.now() < nextTitles) return;
+  if (!config.claudeCredentialsFile && !codexModels.length) return;
+  nextTitles = Date.now() + 1000;
+  titling = (async () => {
+    const pending: { sessionId: string; prompt: string }[] =
+      await api("/titles");
+    for (const { sessionId, prompt } of pending) {
+      if (stopping) break;
+      const title = await generateTitle(config, prompt, codexModels).catch(
+        (error) => {
+          console.error(`Session title: ${redact(String(error))}`);
+          return undefined;
+        },
+      );
+      await api(`/sessions/${sessionId}/title`, { title });
+    }
+  })()
+    .catch((error) => console.error(`Session titles: ${redact(String(error))}`))
+    .finally(() => (titling = undefined));
+}
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();
   await api("/status", { id: workerId, status: "ready", storage });
@@ -1195,6 +1228,7 @@ async function stop() {
   await Promise.all([...active.values()].map((x) => x.interrupt()));
   await Promise.all([...active.values()].map((x) => x.promise));
   await quotaRefresh;
+  await titling;
   await terminals.stop();
   for (const ws of sockets.clients) ws.close();
   server.close();
@@ -1228,7 +1262,10 @@ if (orphans.stdout.trim())
     ...orphans.stdout.trim().split("\n"),
   ]);
 void harnessCatalogs(config)
-  .then((v) => api("/harnesses", v))
+  .then((v) => {
+    codexModels = v.find((c) => c.harness === "codex")?.models || [];
+    return api("/harnesses", v);
+  })
   .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
 while (!stopping) {
   if (draining) {
@@ -1245,6 +1282,7 @@ while (!stopping) {
       await maintenance();
     }
     if (stopping) break;
+    nameSessions();
     const job: Job | null = await api("/claim");
     if (job) {
       const entry = {

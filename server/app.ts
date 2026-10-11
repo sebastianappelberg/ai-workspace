@@ -429,6 +429,8 @@ export function createApp(
         const value = store.put("sessions", {
           ...s,
           ...b,
+          // The owner's name is final; a title still being generated is dropped.
+          ...(b.title && { titlePending: undefined }),
           lastInteractionAt: now(),
         });
         event(s, "session.updated", { id: s.id });
@@ -991,6 +993,14 @@ export function createApp(
   });
   // Trusted worker operations. Lease and session boundaries remain enforced here.
   app.post("/api/worker/claim", (c) => c.json(domain.claim()));
+  app.post("/api/worker/titles", (c) => c.json(domain.pendingTitles()));
+  app.post("/api/worker/sessions/:id/title", async (c) => {
+    const b = z
+      .object({ title: z.string().trim().min(1).max(100).optional() })
+      .parse(await c.req.json());
+    domain.generatedTitle(c.req.param("id"), b.title);
+    return c.json({ ok: true });
+  });
   app.post("/api/worker/status", async (c) => {
     const b = z
       .object({

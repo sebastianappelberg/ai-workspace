@@ -205,6 +205,7 @@ export function parseCodexModels(output: string): HarnessModel[] {
     models?: {
       slug: string;
       display_name?: string;
+      description?: string;
       visibility?: string;
       default_reasoning_level?: string;
       supported_reasoning_levels?: { effort: string }[];
@@ -222,6 +223,9 @@ export function parseCodexModels(output: string): HarnessModel[] {
       return {
         id: model.slug,
         name: model.display_name || model.slug,
+        ...(typeof model.description === "string" && {
+          description: model.description.slice(0, 300),
+        }),
         efforts: supported.length ? supported : efforts,
         defaultEffort: allowed(model.default_reasoning_level)
           ? model.default_reasoning_level

@@ -85,6 +85,8 @@ export interface Session extends Entity {
   projectId: string;
   repositoryId?: string;
   title: string;
+  /** The worker is still to name the session after its opening request. */
+  titlePending?: boolean;
   status: SessionStatus;
   model: Model;
   readOnly: boolean;
@@ -254,6 +256,8 @@ export interface HarnessModel {
   id: string;
   name: string;
   efforts: Effort[];
+  /** The provider's summary, which tells its fast models apart. */
+  description?: string;
 }
 export interface HarnessCatalog extends Entity {
   harness: Provider;

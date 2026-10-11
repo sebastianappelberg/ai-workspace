@@ -263,6 +263,7 @@ export class Domain {
         projectId: p.id,
         repositoryId,
         title: input.prompt.slice(0, 90),
+        titlePending: true,
         status: "idle",
         model: input.model ?? this.defaultModel(),
         readOnly: input.readOnly ?? false,
@@ -661,6 +662,32 @@ export class Domain {
       this.store.event("message.created", m, s.projectId, id);
       this.store.event("delivery.updated", value, s.projectId, id);
       return value;
+    });
+  }
+  /** Sessions still named after their prompt, with the opening request. */
+  pendingTitles(limit = 5): { sessionId: string; prompt: string }[] {
+    return this.store.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='sessions' AND json_extract(data,'$.titlePending')=1 AND json_extract(data,'$.archivedAt') IS NULL ORDER BY rowid LIMIT ?",
+      )
+      .all(limit)
+      .flatMap((r) => {
+        const s = JSON.parse(String(r.data)) as Session;
+        const [first] = this.store.list("messages", {
+          sessionId: s.id,
+          limit: 1,
+        });
+        return first ? [{ sessionId: s.id, prompt: first.content }] : [];
+      });
+  }
+  /** A generated title never replaces one the owner chose meanwhile. */
+  generatedTitle(id: string, title?: string) {
+    return this.store.transaction(() => {
+      const s = this.store.get("sessions", id);
+      if (!s?.titlePending) return;
+      const { titlePending: _, ...rest } = s;
+      this.store.put("sessions", { ...rest, ...(title && { title }) });
+      this.store.event("session.updated", { id }, s.projectId, id);
     });
   }
   claim(): Job | null {

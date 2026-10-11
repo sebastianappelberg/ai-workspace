@@ -1354,3 +1354,64 @@ test("the worker sees archive state and engine permission, and its storage repor
     400,
   );
 });
+test("the worker names new sessions after their opening request unless the owner renamed them", async () => {
+  const { request, domain, project, session } = setup();
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  const renamed = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Add a dark mode toggle",
+    requestId: "second",
+  });
+  domain.store.put("executions", {
+    ...domain.store.list("executions", { sessionId: renamed.id })[0],
+    status: "succeeded",
+  });
+  domain.store.put("sessions", {
+    ...domain.store.require("sessions", renamed.id),
+    activeExecutionId: undefined,
+    writer: null,
+    status: "idle",
+  });
+  const pending = await (
+    await request("/api/worker/titles", "POST", {}, worker)
+  ).json();
+  assert.deepEqual(pending, [
+    { sessionId: session.id, prompt: "Discuss" },
+    { sessionId: renamed.id, prompt: "Add a dark mode toggle" },
+  ]);
+  assert.equal(
+    (
+      await request(`/api/sessions/${renamed.id}`, "PATCH", {
+        title: "Owner title",
+      })
+    ).status,
+    200,
+  );
+  for (const [id, title] of [
+    [session.id, "Discuss the options"],
+    [renamed.id, "Dark mode toggle"],
+  ])
+    assert.equal(
+      (
+        await request(
+          `/api/worker/sessions/${id}/title`,
+          "POST",
+          { title },
+          worker,
+        )
+      ).status,
+      200,
+    );
+  assert.equal(
+    domain.store.require("sessions", session.id).title,
+    "Discuss the options",
+  );
+  assert.equal(
+    domain.store.require("sessions", renamed.id).title,
+    "Owner title",
+  );
+  assert.deepEqual(
+    await (await request("/api/worker/titles", "POST", {}, worker)).json(),
+    [],
+  );
+});
