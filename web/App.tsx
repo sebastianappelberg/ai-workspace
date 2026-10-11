@@ -1729,7 +1729,6 @@ function SettingsDialog({
                   "Connect to clone private repositories and deliver requested pull requests.";
   return (
     <Modal title="Settings" onClose={onClose}>
-      <AppearanceSettings />
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -1750,7 +1749,6 @@ function SettingsDialog({
         <label>
           New sessions start with
           <select
-            data-dialog-autofocus
             value={settings.defaultProvider}
             onChange={(e) =>
               setSettings({
@@ -1867,6 +1865,7 @@ function SettingsDialog({
             </p>
           )}
         </section>
+        <AppearanceSettings />
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>
             Cancel

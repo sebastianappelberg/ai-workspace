@@ -2094,12 +2094,9 @@ dialog textarea {
   color: var(--warn);
 }
 .appearance-settings {
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 20px;
-  padding-bottom: 4px;
-}
-.appearance-settings h3 {
-  margin-top: 0;
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 20px;
 }
 .segmented {
   display: inline-flex;

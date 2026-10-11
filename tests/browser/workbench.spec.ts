@@ -1805,11 +1805,20 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
   await modes.getByRole("button", { name: "Dark" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect.poll(background).toBe("rgb(15, 15, 15)");
+  // Appearance is the last section, after GitHub.
+  const top = async (name: string) =>
+    (await dialog.getByRole("heading", { name, exact: true }).boundingBox())!.y;
+  expect(await top("Appearance")).toBeGreaterThan(await top("GitHub"));
   await dialog.getByText("Customize colors").click();
-  await dialog
-    .getByRole("textbox", { name: "Page background (dark)", exact: true })
-    .fill("#202040");
+  const pageBackground = dialog.getByRole("textbox", {
+    name: "Page background (dark)",
+    exact: true,
+  });
+  await pageBackground.fill("#202040");
   await expect.poll(background).toBe("rgb(32, 32, 64)");
+  // Enter in a color field must not submit the settings form.
+  await pageBackground.press("Enter");
+  await expect(dialog).toBeVisible();
   await expect(dialog.getByText("Customize colors · 1 changed")).toBeVisible();
   const muted = dialog.getByRole("textbox", {
     name: "Secondary text (dark)",

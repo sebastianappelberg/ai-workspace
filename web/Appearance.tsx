@@ -87,7 +87,14 @@ export function AppearanceSettings() {
     current = JSON.stringify(exportTheme(stored), null, 2),
     changed = customized(stored);
   return (
-    <section className="appearance-settings">
+    <section
+      className="appearance-settings"
+      // Colors save on change; Enter must not submit the surrounding settings form.
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && e.target instanceof HTMLInputElement)
+          e.preventDefault();
+      }}
+    >
       <h3>Appearance</h3>
       <p className="hint">
         Applies to the whole workspace in this browser and saves immediately.
