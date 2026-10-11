@@ -1730,6 +1730,16 @@ export class Runtime {
         state?.status === "ready",
         "Prepare the environment before refreshing its preview",
       );
+      // A runtime stopped or removed outside the workbench, for example by a
+      // Docker restart or prune, is asleep; preparation recreates it.
+      const alive = await this.run("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Running}}",
+        this.name(id),
+      ]);
+      if (alive.code || alive.stdout.trim() !== "true")
+        return this.save(id, { ...state, status: "sleeping", services: [] });
       ensure(
         !(await this.mergeHead(id)),
         "Resolve merge conflicts before rebuilding the preview",

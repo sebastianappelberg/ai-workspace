@@ -1485,6 +1485,40 @@ test("archived sessions give back installed dependencies but keep source, tracke
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("a preview rebuild finds a runtime removed outside the workbench asleep, and preparation recreates it", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-vanished-runtime-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      refresh: "npm run build",
+    };
+    const target = fixtureSession("gone", definition);
+    assert.equal((await r.prepareChecked(target)).error, undefined);
+    // For example `docker system prune` after Docker Desktop restarted.
+    docker.containers.delete("workbench-gone-runtime");
+    docker.calls.length = 0;
+    const refreshed = await r.refreshPreview("gone", true);
+    assert.equal(refreshed.status, "sleeping");
+    assert.deepEqual(refreshed.services, []);
+    assert.ok(!docker.calls.some((a) => a[0] === "exec"));
+    const woken = await r.prepareChecked(target);
+    assert.equal(woken.error, undefined);
+    assert.equal(woken.state.status, "ready");
+    assert.ok(
+      docker.calls.some(
+        (a) => a[0] === "run" && a.includes("workbench-gone-runtime"),
+      ),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("definitions validate data volumes, seeds and engines with reserved names", () => {
   const base = { ...defaultDefinition() };
   assert.ok(

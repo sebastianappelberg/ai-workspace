@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
-import { Domain } from "../server/domain.ts";
+import { Domain, DomainError } from "../server/domain.ts";
 import {
   createApp,
   previewAccess,
@@ -92,7 +92,7 @@ function setup() {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-  return { store, domain, project, session, calls, app, request };
+  return { store, domain, project, session, calls, app, request, gateway };
 }
 test("owner mutations require origin and worker routes require a distinct credential", async () => {
   const { request } = setup();
@@ -753,6 +753,63 @@ test("releasing manual control checkpoints and resumes queued work without refre
   }
 });
 
+test("a failed preview rebuild never traps a session in manual control, but a conflict still stops the release", async () => {
+  for (const failure of [
+    new DomainError(
+      "Preview rebuild failed:\nError response from daemon: No such container",
+    ),
+    new DomainError(
+      "Resolve merge conflicts before rebuilding the preview",
+      409,
+    ),
+  ]) {
+    const { request, domain, store, session, gateway } = setup();
+    try {
+      const initial = domain.claim()!;
+      domain.complete(initial.execution.id, initial.execution.leaseToken!, {
+        status: "succeeded",
+        output: "Done",
+      });
+      assert.equal(
+        (await request(`/api/sessions/${session.id}/control`, "POST")).status,
+        200,
+      );
+      const environment = store.require("environments", session.id);
+      store.put("environments", {
+        ...environment,
+        status: "ready",
+        definition: { ...environment.definition, refresh: "npm run build" },
+      });
+      const call = gateway.call.bind(gateway);
+      gateway.call = async (op, ...rest) => {
+        if (op === "refresh") throw failure;
+        return call(op, ...rest);
+      };
+      const response = await request(
+        `/api/sessions/${session.id}/control`,
+        "DELETE",
+      );
+      const after = store.require("sessions", session.id);
+      if (failure.status === 409) {
+        assert.equal(response.status, 409);
+        assert.equal(after.writer, "owner");
+        continue;
+      }
+      assert.equal(response.status, 200);
+      assert.equal(after.writer, null);
+      const failed = store.require("environments", session.id);
+      assert.equal(failed.status, "failed");
+      assert.match(failed.error!, /No such container/);
+      // Released, the session can be archived.
+      assert.equal(
+        (await request(`/api/sessions/${session.id}/archive`, "POST")).status,
+        200,
+      );
+    } finally {
+      store.close();
+    }
+  }
+});
 test("explicit preview refresh reaches the worker and rejects active execution", async () => {
   const { request, domain, session, calls } = setup();
   const job = domain.claim()!;
