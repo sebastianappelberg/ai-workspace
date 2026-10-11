@@ -321,6 +321,38 @@ test("interruption pauses only the agent and leaves environment ready", () => {
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.id, job.execution.id);
 });
+test("a session stuck in the queue can be stopped, archived and later resumed", () => {
+  const { store, domain, session } = setup();
+  const queued = store
+    .list("executions", { sessionId: session.id, limit: 5 })
+    .at(-1)!;
+  domain.interrupt(session.id, "local-owner");
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  assert.equal(domain.claim(), null);
+  domain.resume(session.id, "local-owner");
+  assert.equal(store.require("sessions", session.id).status, "queued");
+  // Archiving holds the queued turn instead of refusing.
+  domain.archive(session.id, "local-owner", true);
+  const archived = store.require("sessions", session.id);
+  assert.ok(archived.archivedAt);
+  assert.equal(archived.status, "paused");
+  assert.equal(domain.claim(), null);
+  // Even a queued status never lets an archived session start.
+  store.put("sessions", { ...archived, status: "queued" });
+  assert.equal(domain.claim(), null);
+  domain.archive(session.id, "local-owner", false);
+  domain.resume(session.id, "local-owner");
+  assert.equal(domain.claim()!.execution.id, queued.id);
+});
+test("archiving a project holds its queued sessions", () => {
+  const { store, domain, project, session } = setup();
+  domain.archiveProject(project.id, "local-owner", true);
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  assert.equal(domain.claim(), null);
+  domain.archiveProject(project.id, "local-owner", false);
+  domain.resume(session.id, "local-owner");
+  assert.ok(domain.claim());
+});
 test("handoff fences queued work until manual control is released", () => {
   const { store, domain, session } = setup();
   const job = domain.claim()!;

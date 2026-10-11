@@ -391,9 +391,16 @@ button.nav-toggle {
   background: var(--faint);
 }
 .status-dot.idle,
-.status-dot.working,
-.status-dot.queued {
+.status-dot.working {
   background: var(--success);
+}
+/* Queued work has not started: a hollow ring, amber while the worker holds it. */
+.status-dot.queued {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+.status-dot.queued.held {
+  box-shadow: inset 0 0 0 1.5px var(--warn);
 }
 .status-dot.sleeping,
 .status-dot.new {

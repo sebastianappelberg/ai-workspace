@@ -307,6 +307,22 @@ app.post("/api/test/main-push", async (c) => {
   });
 });
 app.get("/api/test/data-resets", (c) => c.json(dataResets));
+// Reports a worker status as the worker would; null forgets the worker again.
+app.post("/api/test/worker-status", async (c) => {
+  const { status } = await c.req.json();
+  if (status === null) {
+    store.remove("meta", "worker:status");
+    return c.json({ ok: true });
+  }
+  return app.request(config.origin + "/api/worker/status", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${config.workerToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ id: "fixture-worker", status }),
+  });
+});
 // What the launcher reports over IPC when it updates its own checkout.
 app.post("/api/test/host-update", async (c) => {
   const notice = hostNoticeSchema.parse(await c.req.json());

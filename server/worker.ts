@@ -1272,7 +1272,10 @@ let draining = false;
 process.channel?.unref();
 process.on("message", (message) => {
   if (message === "stop") void stop();
-  else if (message === "drain") draining = true;
+  else if (message === "drain") {
+    draining = true;
+    lastMaintenance = 0;
+  }
 });
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
 const orphans = await command("docker", [
@@ -1298,6 +1301,13 @@ while (!stopping) {
     if (active.size === 0) {
       await stop();
       process.exit(0);
+    }
+    // Queued sessions show that they wait for this restart, not for capacity.
+    if (Date.now() - lastMaintenance > 20_000) {
+      lastMaintenance = Date.now();
+      await api("/status", { id: workerId, status: "draining", storage }).catch(
+        (e) => console.error(redact(String(e))),
+      );
     }
     await new Promise((r) => setTimeout(r, 500));
     continue;

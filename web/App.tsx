@@ -126,6 +126,23 @@ const readMemory = (id: string): Memory => {
   }
 };
 const uuid = () => crypto.randomUUID();
+/** Why a queued session has not started, when it is the worker holding it back. */
+function heldBy(worker: State["worker"]) {
+  if (worker.status === "draining")
+    return "The worker restarts with changed code once running turns finish. Queued sessions start after that.";
+  if (worker.status !== "ready")
+    return "The worker is offline. Queued sessions start once it is running.";
+}
+/** A queued session the worker cannot start reads as waiting, not as running. */
+function StatusDot({ session: s, state }: { session: Session; state: State }) {
+  const held = s.status === "queued" && heldBy(state.worker);
+  return (
+    <span
+      className={`status-dot ${s.status}${held ? " held" : ""}`}
+      title={held || s.status}
+    />
+  );
+}
 function Icon({
   icon: Component,
   className = "",
@@ -564,7 +581,7 @@ export default function App() {
                     className={`session-link ${selected === s.id ? "selected" : ""}`}
                     onClick={() => choose(s.id)}
                   >
-                    <span className={`status-dot ${s.status}`} />
+                    <StatusDot session={s} state={state} />
                     <span className="sidebar-text">{s.title}</span>
                     <span className="session-initial">{s.title[0]}</span>
                     {["question", "blocked", "review"].includes(s.status) && (
@@ -659,14 +676,22 @@ export default function App() {
                 {n.message}
               </div>
             ))}
-            {state?.worker.status !== "ready" && (
+            {state?.worker.status === "draining" ? (
               <div className="notice">
-                <strong>Environments are offline</strong>
-                <p>
-                  Start the local worker with <code>npm run local:agents</code>{" "}
-                  to run agents and applications.
-                </p>
+                <strong>The worker is restarting</strong>
+                <p>{heldBy(state.worker)}</p>
               </div>
+            ) : (
+              state?.worker.status !== "ready" && (
+                <div className="notice">
+                  <strong>Environments are offline</strong>
+                  <p>
+                    Start the local worker with{" "}
+                    <code>npm run local:agents</code> to run agents and
+                    applications.
+                  </p>
+                </div>
+              )
             )}
             {notices.length > 0 && (
               <section className="attention">
@@ -756,7 +781,7 @@ export default function App() {
                       .slice(0, 4)
                       .map((s) => (
                         <button key={s.id} onClick={() => choose(s.id)}>
-                          <span className={`status-dot ${s.status}`} />
+                          <StatusDot session={s} state={state} />
                           <span>{s.title}</span>
                           <small>{s.status}</small>
                         </button>
@@ -1080,7 +1105,7 @@ function Switcher({
             tabIndex={-1}
             onClick={() => choose(s.id)}
           >
-            <span className={`status-dot ${s.status}`} />
+            <StatusDot session={s} state={state} />
             <span>
               {s.title}
               <small>
@@ -2045,9 +2070,14 @@ function Composer({
           />
         </div>
         <div>
-          {s.activeExecutionId ? (
+          {s.activeExecutionId || s.status === "queued" ? (
             <button
               type="button"
+              title={
+                s.activeExecutionId
+                  ? undefined
+                  : "Hold the queued turn; Resume starts it later"
+              }
               onClick={() =>
                 void action(() => api(path + "/interrupt", "POST"))
               }
@@ -2220,7 +2250,7 @@ function Workbench({
         </div>
         <div className="session-tools">
           <span className={`status-pill ${s.status}`}>
-            <span className={`status-dot ${s.status}`} />
+            <StatusDot session={s} state={state} />
             {s.status === "working" ? "Working" : s.status}
           </span>
           <DeliveryActions path={path} view={view} action={action} />
@@ -2245,8 +2275,10 @@ function Workbench({
               s.archivedAt
                 ? "Restore session"
                 : s.activeExecutionId || s.writer
-                  ? "Finish or interrupt active work before archiving"
-                  : "Archive session"
+                  ? "Stop the running turn and release control before archiving"
+                  : s.status === "queued"
+                    ? "Archive session; its queued turn waits until you restore and resume it"
+                    : "Archive session"
             }
             disabled={!s.archivedAt && (!!s.activeExecutionId || !!s.writer)}
             onClick={() => void archive(!s.archivedAt)}
@@ -2400,6 +2432,11 @@ function Workbench({
                 >
                   Show activity
                 </button>
+              </div>
+            )}
+            {!active && s.status === "queued" && (
+              <div className="agent-progress queued" role="status">
+                <span>{heldBy(state.worker) || "Waiting to start."}</span>
               </div>
             )}
             {pending > 1 && (
@@ -2748,6 +2785,10 @@ function Workbench({
                 <Files
                   path={path}
                   session={s}
+                  prepared={
+                    e.status !== "new" &&
+                    !(e.status === "preparing" && !e.revision)
+                  }
                   memory={memory}
                   update={update}
                   action={action}
@@ -3476,12 +3517,15 @@ function Changes({
 function Files({
   path,
   session: s,
+  prepared,
   memory,
   update,
   action,
 }: {
   path: string;
   session: Session;
+  /** The session's checkout exists once its environment was first prepared. */
+  prepared: boolean;
   memory: WorkbenchMemory;
   update: (v: Partial<WorkbenchMemory>) => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
@@ -3495,14 +3539,18 @@ function Files({
     [content, setContent] = useState(""),
     [fileError, setFileError] = useState("");
   useEffect(() => {
+    if (!prepared) return;
     void api<string[]>(
       path + "/files?includeIgnored=" + (memory.showIgnored === true),
     )
-      .then(setFiles)
+      .then((v) => {
+        setFiles(v);
+        setFileError("");
+      })
       .catch((e) => setFileError(e.message));
-  }, [path, s.writer, memory.showIgnored]);
+  }, [path, s.writer, memory.showIgnored, prepared]);
   useEffect(() => {
-    if (!memory.file) return;
+    if (!memory.file || !prepared) return;
     if (file?.path === memory.file && file.version === "missing") return;
     void api(path + "/file?path=" + encodeURIComponent(memory.file))
       .then((v) => {
@@ -3511,7 +3559,16 @@ function Files({
         setFileError("");
       })
       .catch((e) => setFileError(e.message));
-  }, [memory.file]);
+  }, [memory.file, prepared]);
+  if (!prepared)
+    return (
+      <div className="files-panel">
+        <p className="hint">
+          This session is not prepared yet. Its files appear once its first turn
+          starts.
+        </p>
+      </div>
+    );
   return (
     <div className="files-panel">
       <div className="file-controls">

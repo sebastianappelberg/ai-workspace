@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   readdirSync,
+  readFileSync,
   statSync,
   watch as watchFiles,
 } from "node:fs";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   loadLocal,
@@ -468,16 +470,46 @@ async function start(withAgents: boolean, develop = false) {
       }
     });
   const watchSources = () => {
+    // File events also fire when editors, indexers or Git touch a file without
+    // changing it, so a restart needs a changed (or removed) file content.
+    const contents = new Map<string, string | undefined>();
+    const digest = (file: string) => {
+      try {
+        return createHash("sha256").update(readFileSync(file)).digest("hex");
+      } catch {
+        return undefined;
+      }
+    };
+    for (const directory of ["server", "shared"])
+      for (const name of readdirSync(resolve(root, directory), {
+        recursive: true,
+        encoding: "utf8",
+      }))
+        if (/\.tsx?$/.test(name)) {
+          const file = resolve(root, directory, name);
+          contents.set(file, digest(file));
+        }
     const flush = () => {
       if (updating) return;
-      const files = [...changed];
+      const files = [...changed].filter((file) => {
+        const value = digest(file);
+        if (value === contents.get(file)) return false;
+        contents.set(file, value);
+        return true;
+      });
       changed.clear();
       const touches = (entry: string) => {
         const graph = sourceGraph(resolve(root, entry));
         return files.some((file) => graph.has(file));
       };
-      if (touches("server/index.ts")) void restartApp();
-      if (withAgents && touches("server/worker.ts")) restartWorker();
+      const appChanged = touches("server/index.ts"),
+        workerChanged = withAgents && touches("server/worker.ts");
+      if (appChanged || workerChanged)
+        console.log(
+          `Changed: ${files.map((file) => relative(root, file)).join(", ")}`,
+        );
+      if (appChanged) void restartApp();
+      if (workerChanged) restartWorker();
     };
     for (const directory of ["server", "shared"])
       watchFiles(
