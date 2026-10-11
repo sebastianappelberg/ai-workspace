@@ -1880,6 +1880,16 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
             dark: { bg: "#101828", unknown: "#ffffff" },
           }),
         },
+        {
+          kind: "document",
+          name: "Dusk theme",
+          mime: "application/vnd.workbench.theme+json",
+          content: JSON.stringify({
+            format: "workbench-theme/1",
+            name: "Dusk",
+            dark: { bg: "#301020" },
+          }),
+        },
       ],
     },
   });
@@ -1895,7 +1905,21 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
   await expect(artifact).toContainText('Skipped: Unknown color "unknown"');
   await artifact.getByRole("button", { name: "Apply to workspace" }).click();
   await expect.poll(background).toBe("rgb(16, 24, 40)");
+  // Each proposal has its own apply state, so a second one can be applied after the first.
+  await page.getByRole("button", { name: /Dusk theme/ }).click();
+  await expect(artifact).toContainText("Workspace theme “Dusk” · 1 color");
+  await expect(artifact.getByRole("button", { name: "Undo" })).toHaveCount(0);
+  await artifact.getByRole("button", { name: "Apply to workspace" }).click();
+  await expect.poll(background).toBe("rgb(48, 16, 32)");
   await artifact.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(background).toBe("rgb(16, 24, 40)");
+  await page.getByRole("button", { name: /Night theme/ }).click();
+  await expect(
+    artifact.getByRole("button", { name: "Apply to workspace" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await dialog.getByText("Customize colors · 1 changed").click();
+  await dialog.getByRole("button", { name: "Reset colors" }).click();
   await expect.poll(background).toBe("rgb(15, 15, 15)");
 });
 test("conversation updates keep the reader's scroll position and follow only at the bottom", async ({

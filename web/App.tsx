@@ -2655,7 +2655,10 @@ function Workbench({
                       ) : artifact.kind === "review" ? (
                         <Review content={artifact.content} />
                       ) : isThemeArtifact(artifact) ? (
-                        <ThemeArtifact content={artifact.content} />
+                        <ThemeArtifact
+                          key={artifact.id}
+                          content={artifact.content}
+                        />
                       ) : artifact.mime === "text/markdown" ? (
                         <Markdown content={artifact.content} />
                       ) : (
