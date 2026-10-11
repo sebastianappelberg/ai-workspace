@@ -1209,10 +1209,13 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(summary.nth(3)).toHaveText("Week");
   await expect(summary.nth(4)).toHaveText("62% left");
   await expect(summary.nth(5)).toHaveText(/^resets (1d|23h 59m)$/);
-  // Labels and amounts line up in columns.
-  const left = async (i: number) => (await summary.nth(i).boundingBox())!.x;
-  expect(await left(3)).toBe(await left(0));
-  expect(await left(5)).toBe(await left(2));
+  // Labels and amounts line up in columns. The rows sit in the mobile drawer,
+  // which may still be sliding, so all positions are read in the same frame.
+  const lefts = await summary.evaluateAll((spans) =>
+    spans.map((span) => span.getBoundingClientRect().x),
+  );
+  expect(lefts[3]).toBe(lefts[0]);
+  expect(lefts[5]).toBe(lefts[2]);
   await expect(
     dialog
       .getByRole("region", { name: "Claude quota" })
