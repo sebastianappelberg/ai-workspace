@@ -1363,8 +1363,14 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
 });
 
 test("file tools hide ignored build output, support searching, and release without an extra resume", async ({
+  baseURL,
   page,
+  request,
 }) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (s: any) => s.title === "Explore a better garden planner",
+  );
   await page.goto("/");
   await page
     .getByRole("button", {
@@ -1373,6 +1379,18 @@ test("file tools hide ignored build output, support searching, and release witho
     })
     .click();
   await page.getByRole("tab", { name: "Files", exact: true }).click();
+  // A session's checkout exists once its environment was first prepared.
+  if (
+    (await (await request.get(`/api/sessions/${garden.id}`)).json()).environment
+      .status === "new"
+  ) {
+    await expect(
+      page.getByText("This session is not prepared yet."),
+    ).toBeVisible();
+    await request.post(`/api/sessions/${garden.id}/environment/prepare`, {
+      headers: { origin: baseURL! },
+    });
+  }
   const files = page.getByLabel("Session file", { exact: true });
   await expect(files.locator("option")).not.toContainText([
     "tmp/build-cache.txt",
@@ -2010,4 +2028,55 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
   await page.waitForTimeout(300);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
+});
+test("a queued session held by a restarting worker explains why, can be stopped and archived", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Stuck in the queue",
+        requestId: "stuck-queue",
+      },
+    })
+  ).json();
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: "draining" },
+  });
+  try {
+    await page.goto("/");
+    await expect(page.getByText("The worker is restarting")).toBeVisible();
+    const link = page.getByRole("button", {
+      name: "Stuck in the queue",
+      exact: true,
+    });
+    // Waiting work is a hollow amber ring, never the green of running work.
+    await expect(link.locator(".status-dot")).toHaveClass(/queued held/);
+    await link.click();
+    await expect(
+      page.getByRole("status").getByText(/worker restarts with changed code/),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Archive session" }).click();
+    await expect(page.getByText("This session is archived.")).toBeVisible();
+    const archived = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    expect(archived.session.status).toBe("paused");
+  } finally {
+    await request.post("/api/test/worker-status", {
+      headers,
+      data: { status: null },
+    });
+  }
 });

@@ -594,16 +594,28 @@ export function createApp(
       }),
     );
   });
+  // A session's checkout exists only once its environment was first prepared.
+  const prepared = (s: Session) => {
+    const e = env(s);
+    ensure(
+      e.status !== "new" && !(e.status === "preparing" && !e.revision),
+      e.status === "new"
+        ? "This session is not prepared yet. Its files appear once its first turn starts."
+        : "Files appear once the environment is prepared.",
+      409,
+    );
+    return s;
+  };
   app.get("/api/sessions/:id/files", async (c) =>
     c.json(
-      await call(session(c), "files", {
+      await call(prepared(session(c)), "files", {
         includeIgnored: c.req.query("includeIgnored") === "true",
       }),
     ),
   );
   app.get("/api/sessions/:id/file", async (c) =>
     c.json(
-      await call(session(c), "read", {
+      await call(prepared(session(c)), "read", {
         path: z.string().min(1).max(1000).parse(c.req.query("path")),
       }),
     ),
@@ -995,7 +1007,9 @@ export function createApp(
     const b = z
       .object({
         id: z.string().max(100),
-        status: z.enum(["ready", "stopping"]),
+        // A draining worker finishes running turns and starts nothing new
+        // before the launcher replaces it with changed code.
+        status: z.enum(["ready", "draining", "stopping"]),
         error: z.string().max(2000).optional(),
         // Engine storage figures the worker measures for diagnostics.
         storage: z

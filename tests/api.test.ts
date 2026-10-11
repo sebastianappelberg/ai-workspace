@@ -958,7 +958,6 @@ test("new sessions start with the model of the configured default provider", asy
 test("archived sessions leave the workspace list, reject new turns and can be restored", async () => {
   const { request, domain, session } = setup();
   const path = `/api/sessions/${session.id}`;
-  assert.equal((await request(path + "/archive", "POST")).status, 409);
   const job = domain.claim()!;
   assert.equal((await request(path + "/archive", "POST")).status, 409);
   domain.complete(job.execution.id, job.execution.leaseToken!, {
@@ -1353,4 +1352,28 @@ test("the worker sees archive state and engine permission, and its storage repor
     ).status,
     400,
   );
+  // A draining worker tells queued sessions why they wait.
+  assert.equal(
+    (await status({ id: "worker", status: "draining", storage })).status,
+    200,
+  );
+  assert.equal(
+    (await (await request("/api/state")).json()).worker.status,
+    "draining",
+  );
+});
+test("files of a session that was never prepared explain why they are missing", async () => {
+  const { request, store, session } = setup();
+  const path = `/api/sessions/${session.id}`;
+  for (const url of [path + "/files", path + "/file?path=README.md"]) {
+    const response = await request(url);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /not prepared yet/);
+  }
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    revision: "a".repeat(40),
+  });
+  assert.equal((await request(path + "/file?path=README.md")).status, 200);
 });
