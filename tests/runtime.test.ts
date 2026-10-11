@@ -444,6 +444,31 @@ test("checkpoints on Windows hosts keep executable modes the filesystem cannot s
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("Git inside runtimes on Windows hosts ignores executable bits, including existing sessions", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-file-mode-config-"));
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      fakeDocker().run,
+    );
+    const definition = { ...defaultDefinition(), ports: [] };
+    const fileMode = async () =>
+      (
+        await r.gitResult("s", ["config", "--local", "core.fileMode"])
+      ).stdout.trim();
+    await r.prepareChecked(fixtureSession("s", definition));
+    assert.equal(await fileMode(), "");
+    // A session created before the setting gets it on its next preparation.
+    r.save("s", { ...r.state("s")!, status: "sleeping" });
+    Object.defineProperty(process, "platform", { value: "win32" });
+    await r.prepareChecked(fixtureSession("s", definition));
+    assert.equal(await fileMode(), "false");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("a retried review snapshot follows newer revisions without stale files", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-review-retry-"));
   try {

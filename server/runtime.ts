@@ -362,6 +362,10 @@ export class Runtime {
       const base =
         state?.baseRevision ??
         (await this.initialize(id, project, session.repositoryId, token));
+      // Git inside the runtime reads the session config, not the host's -c
+      // flags; without this, Windows checkouts list every file as a mode change.
+      if (process.platform === "win32")
+        await this.git(id, ["config", "core.fileMode", "false"]);
       const definition =
         state?.definition ?? this.infer(id, environment.definition);
       state = {
