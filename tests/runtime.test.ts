@@ -2207,3 +2207,72 @@ test("setup cache rejects tracked source and input links and never caches a fail
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("session files keep the same boundary with and without Python openat", async () => {
+  const { sessionFile } = await import("../server/files.ts");
+  const fs = await import("node:fs");
+  for (const portable of [false, true]) {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-session-file-"));
+    try {
+      const repo = resolve(root, "repo");
+      mkdirSync(resolve(repo, "dir"), { recursive: true });
+      writeFileSync(resolve(repo, "dir", "file.txt"), "original");
+      symlinkSync("/etc", resolve(repo, "escape"));
+      symlinkSync(resolve(repo, "dir", "file.txt"), resolve(repo, "link.txt"));
+      fs.linkSync(resolve(repo, "dir", "file.txt"), resolve(root, "outside"));
+      for (const path of ["../x", "escape/passwd", ".git/config", "link.txt"])
+        assert.throws(() => sessionFile(repo, path, undefined, portable));
+      assert.throws(
+        () => sessionFile(repo, "dir/file.txt", undefined, portable),
+        /unlinked regular/,
+      );
+      fs.rmSync(resolve(root, "outside"));
+      const old = sessionFile(repo, "dir/file.txt", undefined, portable);
+      assert.equal(old.content, "original");
+      assert.throws(
+        () => sessionFile(repo, "missing.txt", undefined, portable),
+        /File not found/,
+      );
+      sessionFile(
+        repo,
+        "dir/file.txt",
+        { ...old, content: "changed" },
+        portable,
+      );
+      assert.throws(
+        () =>
+          sessionFile(repo, "dir/file.txt", { ...old, content: "x" }, portable),
+        /File changed/,
+      );
+      const created = sessionFile(
+        repo,
+        "new/deep/file.txt",
+        { content: "new", version: "missing" },
+        portable,
+      );
+      assert.equal(
+        readFileSync(resolve(repo, "new/deep/file.txt"), "utf8"),
+        "new",
+      );
+      assert.equal(
+        sessionFile(repo, "new/deep/file.txt", undefined, portable).version,
+        created.version,
+      );
+      assert.equal(
+        sessionFile(repo, "dir/file.txt", undefined, portable).version,
+        sessionFile(repo, "dir/file.txt", undefined, !portable).version,
+      );
+      assert.deepEqual(
+        fs.readdirSync(resolve(repo, "dir")).filter((n) => n.startsWith(".")),
+        [],
+      );
+      assert.throws(
+        () =>
+          sessionFile(resolve(root, "absent"), "file.txt", undefined, portable),
+        /unavailable or unsafe/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
