@@ -8,6 +8,7 @@ import {
   memo,
   lazy,
   Suspense,
+  type ComponentProps,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -174,6 +175,16 @@ function Icon({
       aria-hidden="true"
       focusable="false"
     />
+  );
+}
+/** A native select with the workbench chevron, so it looks the same in every
+ *  browser instead of using each platform's own arrow. */
+function Select({ className = "", ...props }: ComponentProps<"select">) {
+  return (
+    <span className={`select ${className}`}>
+      <select {...props} />
+      <Icon icon={ChevronDown} />
+    </span>
   );
 }
 function ModeToggle({
@@ -687,7 +698,7 @@ export default function App() {
               <h1>A place to work things out.</h1>
               <p>Discuss an idea, try a change, and keep going.</p>
               <button className="primary" onClick={() => setDialog("new")}>
-                Start a session <Icon icon={ArrowUpRight} />
+                <Icon icon={Plus} /> Start a session
               </button>
             </header>
             {state?.authNotices?.map((n) => (
@@ -744,14 +755,17 @@ export default function App() {
             <section className="projects">
               <div className="section-title">
                 <h2>Projects</h2>
-                <button
-                  onClick={() => {
-                    setProjectId(undefined);
-                    setDialog("project");
-                  }}
-                >
-                  <Icon icon={Plus} /> Add project
-                </button>
+                {/* An empty workspace offers one way in: the empty state's button. */}
+                {!!state?.projects.length && (
+                  <button
+                    onClick={() => {
+                      setProjectId(undefined);
+                      setDialog("project");
+                    }}
+                  >
+                    <Icon icon={Plus} /> Add project
+                  </button>
+                )}
               </div>
               {state?.projects.length === 0 && (
                 <div className="empty">
@@ -761,12 +775,13 @@ export default function App() {
                     together.
                   </p>
                   <button
+                    className="primary"
                     onClick={() => {
                       setProjectId(undefined);
                       setDialog("project");
                     }}
                   >
-                    Create project
+                    <Icon icon={Plus} /> Create project
                   </button>
                 </div>
               )}
@@ -1207,7 +1222,7 @@ function ModelFields({
     <div className="model-fields">
       <label>
         Provider
-        <select
+        <Select
           value={value.harness}
           disabled={fixedProvider || disabled}
           onChange={(e) => {
@@ -1220,11 +1235,11 @@ function ModelFields({
         >
           <option value="codex">Codex</option>
           <option value="claude">Claude</option>
-        </select>
+        </Select>
       </label>
       <label>
         Model
-        <select
+        <Select
           value={value.model}
           title={
             value.harness === "claude"
@@ -1247,7 +1262,7 @@ function ModelFields({
               {m.name}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       {!models.length && (
         <p className="hint">
@@ -1257,7 +1272,7 @@ function ModelFields({
       )}
       <label>
         Effort
-        <select
+        <Select
           value={value.effort}
           disabled={disabled}
           onChange={(e) =>
@@ -1272,7 +1287,7 @@ function ModelFields({
           {supportedEfforts.map((x) => (
             <option key={x}>{x}</option>
           ))}
-        </select>
+        </Select>
       </label>
     </div>
   );
@@ -1324,7 +1339,7 @@ function NewSession({
       <form onSubmit={submit}>
         <label>
           Project
-          <select
+          <Select
             aria-label="Project"
             required
             value={pid}
@@ -1341,12 +1356,12 @@ function NewSession({
                 {p.name}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         {p && p.repositories.length > 1 && (
           <label>
             Repository
-            <select
+            <Select
               required
               value={rid}
               onChange={(e) => setRid(e.target.value)}
@@ -1357,7 +1372,7 @@ function NewSession({
                   {r.name}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
         )}
         {p?.repositories.length === 1 && (
@@ -1808,7 +1823,7 @@ function SettingsDialog({
           </p>
           <label>
             New sessions start with
-            <select
+            <Select
               value={settings.defaultProvider}
               onChange={(e) =>
                 setSettings({
@@ -1819,7 +1834,7 @@ function SettingsDialog({
             >
               <option value="codex">Codex default</option>
               <option value="claude">Claude default</option>
-            </select>
+            </Select>
           </label>
           {(["codex", "claude"] as const).map((provider) => (
             <section key={provider} className="settings-group">
@@ -2644,7 +2659,7 @@ function Workbench({
                     </span>
                     {e.status === "ready" ? (
                       <>
-                        <select
+                        <Select
                           aria-label="Preview port"
                           value={port}
                           onChange={(ev) => setPort(Number(ev.target.value))}
@@ -2654,7 +2669,7 @@ function Workbench({
                               Port {p}
                             </option>
                           ))}
-                        </select>
+                        </Select>
                         <button
                           aria-label="Reload preview"
                           disabled={!!e.preview && e.preview.status !== "ready"}
@@ -3317,7 +3332,7 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
           Harness activity
         </span>
         {runs.length > 0 && (
-          <select
+          <Select
             aria-label="Turn"
             value={run?.id}
             onChange={(e) => {
@@ -3337,7 +3352,7 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
                 </option>
               ))
               .reverse()}
-          </select>
+          </Select>
         )}
         <button type="button" onClick={() => setExpanded(!expanded)}>
           {expanded ? "Collapse all" : "Expand all"}
@@ -3693,7 +3708,7 @@ function Files({
         </label>
       </div>
       <div className="panel-toolbar">
-        <select
+        <Select
           aria-label="Session file"
           value={memory.file || ""}
           onChange={(e) => update({ file: e.target.value, pinned: true })}
@@ -3713,7 +3728,7 @@ function Files({
               {f}
             </option>
           ))}
-        </select>
+        </Select>
         <button
           aria-label="New file"
           onClick={() => {

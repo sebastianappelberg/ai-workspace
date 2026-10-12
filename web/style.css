@@ -128,8 +128,32 @@ label {
 }
 label input,
 label textarea,
-label select {
+label .select {
   margin-top: 7px;
+}
+/* Select draws its own chevron; platform arrows sit at different insets. */
+.select {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.select > select {
+  appearance: none;
+  padding-right: 34px;
+  text-overflow: ellipsis;
+}
+.select > .ui-icon {
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  width: 16px;
+  height: 16px;
+  translate: 0 -50%;
+  color: var(--muted);
+  pointer-events: none;
+}
+.select > select:disabled + .ui-icon {
+  opacity: 0.45;
 }
 h1,
 h2,
@@ -198,7 +222,7 @@ details[open] > summary {
   flex-shrink: 0;
   background: var(--surface-muted);
   border-right: 1px solid var(--line);
-  padding: 27px 16px 16px;
+  padding: 27px 16px 10px;
   display: flex;
   flex-direction: column;
 }
@@ -417,7 +441,7 @@ button.nav-toggle {
 }
 .sidebar footer {
   border-top: 1px solid var(--line);
-  padding-top: 14px;
+  padding-top: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -469,12 +493,12 @@ button.nav-toggle {
 .overview-header .primary {
   padding: 11px 16px;
   font-size: 13px;
-  display: flex;
-  gap: 35px;
-  align-items: center;
+  gap: 8px;
 }
-.overview-header .primary span {
-  font-size: 17px;
+.overview .primary .ui-icon,
+.section-title button .ui-icon {
+  width: 16px;
+  height: 16px;
 }
 .section-title {
   display: flex;
@@ -488,16 +512,22 @@ button.nav-toggle {
 }
 .section-title button {
   font-size: 12px;
-  border: 0;
-  background: none;
+  padding: 6px 10px;
+  gap: 6px;
 }
 .projects {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
 }
-.section-title {
+.section-title,
+.projects > .empty {
   grid-column: 1/-1;
+}
+.projects > .empty {
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  padding: 44px 26px;
 }
 .project-card {
   min-width: 0;
@@ -1115,11 +1145,19 @@ button.nav-toggle {
   padding: 5px 7px;
   font-size: 10px;
 }
-.panel-toolbar select {
-  width: auto;
+.panel-toolbar .select {
   max-width: 60%;
+}
+.panel-toolbar .select > select {
+  width: auto;
+  max-width: 100%;
   font-size: 10px;
-  padding: 5px;
+  padding: 5px 24px 5px 7px;
+}
+.panel-toolbar .select > .ui-icon {
+  right: 7px;
+  width: 12px;
+  height: 12px;
 }
 .panel-toolbar a {
   font-size: 10px;
@@ -1157,7 +1195,7 @@ button.nav-toggle {
 /* Preview toolbar controls share the session header's chip: one height, type
    size, border and icon size. */
 .preview-panel .panel-toolbar > button,
-.preview-panel .panel-toolbar > select,
+.preview-panel .panel-toolbar > .select > select,
 .preview-panel .panel-toolbar > a,
 .preview-panel .preview-actions > summary {
   display: inline-flex;
@@ -1181,8 +1219,8 @@ button.nav-toggle {
   background: var(--surface-hover);
   text-decoration: none;
 }
-.preview-panel .panel-toolbar > select {
-  padding-right: 5px;
+.preview-panel .panel-toolbar > .select > select {
+  padding-right: 26px;
 }
 .preview-panel .panel-toolbar .ui-icon {
   width: 14px;
@@ -1524,26 +1562,34 @@ button.nav-toggle {
   color: var(--muted);
   margin-top: 12px;
   flex-shrink: 0;
+  /* A gap, not trailing margins, keeps a lone status line centred. */
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
 }
 .delivery-bar > div {
   display: flex;
   justify-content: space-between;
+  align-self: stretch;
   gap: 10px;
-  margin-bottom: 6px;
 }
 .delivery-bar strong {
   color: var(--ink);
   font-weight: 500;
 }
 .delivery-bar p {
-  margin: 7px 0;
+  margin: 0;
 }
 .delivery-bar button {
   font-size: 10px;
 }
-.delivery-bar small {
-  display: block;
-  margin-top: 5px;
+.delivery-bar a {
+  gap: 4px;
+}
+.delivery-bar .ui-icon {
+  width: 12px;
+  height: 12px;
 }
 .inline-notice {
   border-radius: 0;
@@ -2052,9 +2098,13 @@ dialog .inline + details {
   justify-content: space-between;
   gap: 6px;
 }
+/* Footer entries share the 10px inset of the project and session rows. */
 .sidebar .quota-launch {
   color: var(--muted);
-  padding: 7px 12px;
+  padding: 4px 10px;
+}
+.sidebar-footer-row button {
+  padding: 6px 10px;
 }
 /* The quota is text only; the collapsed rail has no room for it. */
 .sidebar.collapsed .quota-launch {
