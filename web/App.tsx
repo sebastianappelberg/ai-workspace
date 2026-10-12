@@ -63,6 +63,12 @@ import {
   ThemeArtifact,
   isThemeArtifact,
 } from "./Appearance.tsx";
+import {
+  setFocusedSession,
+  setTurnNotifications,
+  turnWatcher,
+  useTurnNotifications,
+} from "./notifications.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -348,7 +354,8 @@ export default function App() {
     selectedRef = useRef(selected),
     refreshing = useRef(false),
     pending = useRef(false),
-    cursor = useRef(0);
+    cursor = useRef(0),
+    watchTurns = useRef(turnWatcher(setSelected));
   selectedRef.current = selected;
   async function refresh() {
     if (refreshing.current) {
@@ -359,6 +366,7 @@ export default function App() {
     try {
       const next = await api<State>("/state");
       setState(next);
+      watchTurns.current(next.sessions);
       cursor.current = Math.max(cursor.current, next.cursor);
       const id = selectedRef.current;
       if (id) {
@@ -395,6 +403,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
+    setFocusedSession(selected);
     if (selected) localStorage.setItem("selected-session", selected);
     else localStorage.removeItem("selected-session");
     setView(undefined);
@@ -1919,6 +1928,7 @@ function SettingsDialog({
             </p>
           )}
         </section>
+        <NotificationSettings />
         <AppearanceSettings />
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>
@@ -1928,6 +1938,40 @@ function SettingsDialog({
         </div>
       </form>
     </Modal>
+  );
+}
+/** Saved in this browser immediately, like Appearance. */
+function NotificationSettings() {
+  const status = useTurnNotifications();
+  return (
+    <section className="settings-section notification-settings">
+      <h3>Notifications</h3>
+      <p className="hint">
+        Notifies you in this browser when an agent turn ends while you are not
+        looking at its session.
+      </p>
+      <label className="checkbox">
+        <input
+          type="checkbox"
+          checked={status === "on"}
+          disabled={status === "unsupported" || status === "blocked"}
+          onChange={(e) => void setTurnNotifications(e.target.checked)}
+        />
+        Notify when a turn finishes, asks a question or stops
+      </label>
+      {status === "blocked" && (
+        <p className="hint warning">
+          This browser blocks notifications for this site. Allow them in the
+          browser's site settings, then turn this on.
+        </p>
+      )}
+      {status === "unsupported" && (
+        <p className="hint">
+          This browser cannot show notifications here. They need HTTPS or
+          localhost.
+        </p>
+      )}
+    </section>
   );
 }
 // Keep draft updates local: typing must not render the history or supporting panels.
