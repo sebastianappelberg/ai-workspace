@@ -11,7 +11,7 @@
     "local:setup": "node --import tsx scripts/local.ts setup",
     "local:doctor": "node --import tsx scripts/local.ts doctor",
     "local:image": "node --import tsx scripts/local.ts image",
-    "local:sign-in": "node --import tsx scripts/local.ts sign-in",
+    "local:open": "node --import tsx scripts/local.ts open",
     "local:login": "node --import tsx scripts/local.ts login",
     "local:agents": "node --import tsx scripts/local.ts agents",
     "local:dev": "node --import tsx scripts/local.ts dev",

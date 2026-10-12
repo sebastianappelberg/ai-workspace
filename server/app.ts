@@ -37,18 +37,76 @@ export function previewSession(host: string, config: Config) {
   const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`^s-([a-zA-Z0-9-]+)-p-(\\d+)\\.${escaped}$`).exec(host);
 }
+/**
+ * Owners reach a session's preview with short-lived grants the workbench
+ * mints for them; visitors with a share link. Only owner requests carry the
+ * owner header to the application.
+ */
+export type PreviewRole = "owner" | "visitor";
+export function previewGrant(
+  store: Store,
+  sessionId: string,
+  port: number,
+  role: PreviewRole,
+  lifetime: number,
+  /** Exchanged once for a cookie, so the address cannot be reused. */
+  once = false,
+) {
+  const token = randomBytes(32).toString("hex");
+  store.put("meta", {
+    ...entity(`preview:${digest(token)}`),
+    value: JSON.stringify({
+      sessionId,
+      port,
+      role,
+      once,
+      expires: Date.now() + lifetime,
+    }),
+  });
+  return token;
+}
 export function previewAccess(
   store: Store,
   sessionId: string,
   port: number,
   token?: string,
-) {
+): PreviewRole | false {
   if (!token) return false;
   const record = store.get("meta", `preview:${digest(token)}`);
   if (!record) return false;
   const v = JSON.parse(record.value);
-  return v.sessionId === sessionId && v.port === port && v.expires > Date.now();
+  return v.sessionId === sessionId && v.port === port && v.expires > Date.now()
+    ? (v.role ?? "owner")
+    : false;
 }
+/** Turns a grant into the cookie value that keeps a browser in the preview. */
+export function previewExchange(
+  store: Store,
+  sessionId: string,
+  port: number,
+  token?: string,
+) {
+  const role = previewAccess(store, sessionId, port, token);
+  if (!role) return;
+  const record = JSON.parse(
+    store.require("meta", `preview:${digest(token!)}`).value,
+  );
+  if (!record.once)
+    return {
+      role,
+      cookie: token!,
+      maxAge: Math.floor((record.expires - Date.now()) / 1000),
+    };
+  store.remove("meta", `preview:${digest(token!)}`);
+  return {
+    role,
+    cookie: previewGrant(store, sessionId, port, role, ownerVisit),
+    maxAge: ownerVisit / 1000,
+  };
+}
+/** How long an owner stays in a preview before the workbench is asked again. */
+const ownerVisit = 12 * 3600_000;
+export const shareLifetime = 7 * 86400_000;
 // The gateway proxies only to ports the worker published: on loopback, or on
 // the configured host of a remote engine.
 export function previewTarget(target: string, config: Config) {
@@ -66,23 +124,6 @@ const savedData = z.object({
   savedFrom: idSchema,
 });
 const deliveryLease = 120_000;
-/**
- * The last address an open command printed on the port's own origin. Anything
- * else is ignored, so the command cannot send the owner elsewhere.
- */
-export function openAddress(output: string, origin: string) {
-  const expected = new URL(origin).origin;
-  return output
-    .split(/\s+/)
-    .filter((word) => {
-      try {
-        return /^https?:\/\//.test(word) && new URL(word).origin === expected;
-      } catch {
-        return false;
-      }
-    })
-    .at(-1);
-}
 export function createApp(
   store: Store,
   config: Config,
@@ -91,6 +132,8 @@ export function createApp(
     config.workerToken || "",
   ),
   github?: GitHubConnection,
+  /** Whether the door listens on a session address (server/preview.ts). */
+  doorOpen: (port: number) => boolean = () => true,
 ) {
   const app = new Hono<{ Variables: { owner: string } }>();
   const domain = new Domain(store);
@@ -129,10 +172,9 @@ export function createApp(
       if (!env || !env.services.some((s) => s.port === port))
         return c.text("Preview unavailable", 404);
       if (c.req.path === "/__auth") {
-        const token = c.req.query("token");
-        if (!previewAccess(store, id, port, token))
-          return c.text("Preview access denied", 403);
-        setCookie(c, "workbench_preview", token!, {
+        const grant = previewExchange(store, id, port, c.req.query("token"));
+        if (!grant) return c.text("Preview access denied", 403);
+        setCookie(c, "workbench_preview", grant.cookie, {
           httpOnly: true,
           // Previews are embedded across origins. Partitioning confines the
           // capability to this workspace's top-level browser site.
@@ -140,7 +182,7 @@ export function createApp(
           secure: true,
           partitioned: true,
           path: "/",
-          maxAge: 8 * 3600,
+          maxAge: grant.maxAge,
         });
         return c.redirect("/");
       }
@@ -917,24 +959,56 @@ export function createApp(
       "Preview service is unavailable",
       409,
     );
-    const token = randomBytes(32).toString("hex");
-    store.put("meta", {
-      ...entity(`preview:${digest(token)}`),
-      value: JSON.stringify({
-        sessionId: s.id,
-        port,
-        expires: Date.now() + 8 * 3600_000,
-      }),
-    });
+    // One visit: the address sits in the page, but only the cookie it
+    // becomes, confined to the workspace's own pages, keeps the preview open.
+    const token = previewGrant(store, s.id, port, "owner", 600_000, true);
     const url = previewHost(config, s.id, port);
     url.pathname = "/__auth";
     url.searchParams.set("token", token);
     store.put("environments", { ...e, lastUsedAt: now() });
     return c.json({ url: url.toString() });
   });
-  // Opens a port in its own tab, at the address the definition's open command
-  // prints (for example a development sign-in link) or the port's own origin.
-  app.post("/api/sessions/:id/open", async (c) => {
+  // Every owner visit to a session's own address passes through here: the
+  // door sends a browser without access, and Open in tab links here, so the
+  // owner never handles a sign-in link.
+  app.get("/api/sessions/:id/preview/open", (c) => {
+    const s = session(c);
+    const port = z.coerce.number().int().parse(c.req.query("port"));
+    const e = env(s);
+    const service = e.services.find((x) => x.port === port);
+    ensure(
+      e.status === "ready" && service && (service.url || config.previewOrigin),
+      "This preview is not running. Start the session's environment first.",
+      409,
+    );
+    store.put("environments", { ...e, lastUsedAt: now() });
+    const token = () => previewGrant(store, s.id, port, "owner", 120_000, true);
+    // Without a local address (a remote engine), the tab uses the gateway.
+    if (!service.url) {
+      const gateway = previewHost(config, s.id, port);
+      gateway.pathname = "/__auth";
+      gateway.searchParams.set("token", token());
+      return c.redirect(gateway.href);
+    }
+    const home = new URL(service.url);
+    const to = new URL(c.req.query("to") || home.href);
+    ensure(
+      to.protocol === home.protocol &&
+        to.port === home.port &&
+        (to.hostname === home.hostname ||
+          to.hostname.endsWith(`.${home.hostname}`)),
+      "That address is not this session's preview",
+    );
+    // A runtime started before the door still holds its address until the
+    // session next wakes, and serves it directly.
+    if (!doorOpen(Number(home.port))) return c.redirect(to.href);
+    return c.redirect(
+      `${to.origin}/__auth?token=${token()}&to=${encodeURIComponent(to.pathname + to.search)}`,
+    );
+  });
+  // A link anyone can open for a week to view the preview, without the
+  // owner's identity.
+  app.post("/api/sessions/:id/preview/share", async (c) => {
     const s = session(c);
     const port = z
       .number()
@@ -943,24 +1017,20 @@ export function createApp(
     const e = env(s);
     const service = e.services.find((x) => x.port === port);
     ensure(
-      e.status === "ready" &&
-        (!e.preview || e.preview.status === "ready") &&
-        service?.url,
-      "This port cannot be opened in its own tab",
+      e.status === "ready" && service && (service.url || config.previewOrigin),
+      "This preview cannot be shared",
       409,
     );
-    store.put("environments", { ...e, lastUsedAt: now() });
-    if (!e.definition.open?.[port]) return c.json({ url: service.url });
-    const r = await call(s, "open", { port });
-    const url = openAddress(r.output, service.url);
-    ensure(
-      r.code === 0 && url,
-      r.code === 0
-        ? `The open command printed no address on ${new URL(service.url).origin}`
-        : `The open command failed (${r.code}): ${redact(r.output).trim().slice(-500)}`,
-      502,
-    );
-    return c.json({ url });
+    const token = previewGrant(store, s.id, port, "visitor", shareLifetime);
+    const url = service.url
+      ? new URL(service.url)
+      : previewHost(config, s.id, port);
+    url.pathname = "/__auth";
+    url.searchParams.set("token", token);
+    return c.json({
+      url: url.toString(),
+      expiresAt: new Date(Date.now() + shareLifetime).toISOString(),
+    });
   });
   app.patch("/api/settings", async (c) => {
     const b = z

@@ -4,7 +4,6 @@ import { Store, entity } from "../server/store.ts";
 import { Domain, DomainError } from "../server/domain.ts";
 import {
   createApp,
-  openAddress,
   previewAccess,
   previewHost,
   previewTarget,
@@ -13,7 +12,7 @@ import {
   digest,
   localOwnerCookie,
   localOwnerKey,
-  localSignIn,
+  previewOwnerToken,
 } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
@@ -183,19 +182,26 @@ test("preview tokens bind a session and port, expire, and use separate hosts", a
   const u = new URL(v.url),
     token = u.searchParams.get("token")!;
   assert.notEqual(u.hostname, new URL(config.origin).hostname);
-  assert.equal(previewAccess(store, session.id, 5173, token), true);
+  assert.equal(previewAccess(store, session.id, 5173, token), "owner");
   assert.equal(previewAccess(store, "other", 5173, token), false);
   assert.equal(previewAccess(store, session.id, 9999, token), false);
   const exchange = await app.request(u.toString());
   assert.equal(exchange.status, 302);
-  assert.match(exchange.headers.get("set-cookie")!, /SameSite=None/i);
-  assert.match(exchange.headers.get("set-cookie")!, /Secure/);
-  assert.match(exchange.headers.get("set-cookie")!, /Partitioned/);
+  const cookie = exchange.headers.get("set-cookie")!;
+  assert.match(cookie, /SameSite=None/i);
+  assert.match(cookie, /Secure/);
+  assert.match(cookie, /Partitioned/);
+  // The address works once; the cookie it became is what keeps access.
+  assert.equal(previewAccess(store, session.id, 5173, token), false);
+  assert.equal((await app.request(u.toString())).status, 403);
+  const kept = /workbench_preview=([a-f0-9]+)/.exec(cookie)![1];
+  assert.notEqual(kept, token);
+  assert.equal(previewAccess(store, session.id, 5173, kept), "owner");
   store.put("meta", {
-    ...store.require("meta", `preview:${digest(token)}`),
+    ...store.require("meta", `preview:${digest(kept)}`),
     value: JSON.stringify({ sessionId: session.id, port: 5173, expires: 0 }),
   });
-  assert.equal(previewAccess(store, session.id, 5173, token), false);
+  assert.equal(previewAccess(store, session.id, 5173, kept), false);
 });
 test("development authentication never permits a preview to call workspace APIs", async () => {
   const { app, session } = setup();
@@ -1166,17 +1172,140 @@ test("local development trusts the launcher's owner cookie, never a localhost Ho
     ).status,
     401,
   );
+  // The owner key itself is no sign-in address.
   assert.equal(
-    (await app.request(config.origin + "/auth/local?key=wrong")).status,
+    (
+      await app.request(
+        `${config.origin}/auth/local?key=${localOwnerKey(config.workerToken!)}`,
+      )
+    ).status,
     403,
   );
-  const signIn = await app.request(
-    localSignIn(config.origin, config.workerToken!),
+  // Only the owner gets a one-time code, and only from the workspace origin.
+  const code = (headers: Record<string, string>) =>
+    app.request(config.origin + "/auth/local/code", {
+      method: "POST",
+      headers,
+    });
+  assert.equal((await code({ origin: config.origin })).status, 401);
+  assert.equal(
+    (await code({ cookie: ownerCookie, origin: "http://evil.example" })).status,
+    403,
   );
+  const { url } = await (
+    await code({ cookie: ownerCookie, origin: config.origin })
+  ).json();
+  assert.ok(!url.includes(localOwnerKey(config.workerToken!)));
+  const signIn = await app.request(url);
   assert.equal(signIn.status, 302);
   const cookie = signIn.headers.get("set-cookie")!;
   assert.match(cookie, /^workbench_local_3080=[a-f0-9]{64};.*HttpOnly/);
   assert.equal((await state({ cookie: cookie.split(";")[0] })).status, 200);
+  assert.equal((await app.request(url)).status, 403);
+});
+test("inside a workbench preview, the enclosing workbench's owner header signs in", async () => {
+  const { store } = setup();
+  const vouched = createApp(store, {
+    ...config,
+    previewOwner: "session-owner",
+  });
+  const state = (headers: Record<string, string> = {}) =>
+    vouched.request(config.origin + "/api/state", { headers });
+  assert.equal(
+    (await state({ "x-workbench-owner": "session-owner" })).status,
+    200,
+  );
+  assert.equal((await state({ "x-workbench-owner": "guess" })).status, 401);
+  // Without an enclosing workbench the header means nothing.
+  const { app } = setup();
+  assert.equal(
+    (
+      await app.request(config.origin + "/api/state", {
+        headers: { "x-workbench-owner": "" },
+      })
+    ).status,
+    401,
+  );
+});
+test("open in tab sends the owner through the workbench to the session's own address", async () => {
+  const { store, session, request } = setup();
+  const home = `http://s-${session.id}.localhost:41000`;
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    services: [{ port: 5173, target: "http://127.0.0.1:12345", url: home }],
+  });
+  const open = (query: string) =>
+    request(`/api/sessions/${session.id}/preview/open?port=5173${query}`);
+  const r = await open("");
+  assert.equal(r.status, 302);
+  const to = new URL(r.headers.get("location")!);
+  assert.equal(to.origin, home);
+  assert.equal(to.pathname, "/__auth");
+  assert.equal(to.searchParams.get("to"), "/");
+  const token = to.searchParams.get("token")!;
+  assert.equal(previewAccess(store, session.id, 5173, token), "owner");
+  // The address the owner was heading to, subdomains included, survives.
+  const deep = await open(
+    `&to=${encodeURIComponent(`http://preview.s-${session.id}.localhost:41000/a?b=1`)}`,
+  );
+  const back = new URL(deep.headers.get("location")!);
+  assert.equal(back.host, `preview.s-${session.id}.localhost:41000`);
+  assert.equal(back.searchParams.get("to"), "/a?b=1");
+  for (const elsewhere of [
+    "http://evil.example:41000/",
+    `http://s-${session.id}.localhost.evil.example:41000/`,
+    `http://s-${session.id}.localhost:41001/`,
+  ])
+    assert.equal(
+      (await open(`&to=${encodeURIComponent(elsewhere)}`)).status,
+      400,
+    );
+  assert.equal(
+    (
+      await request(
+        `/api/sessions/${session.id}/preview/open?port=5173`,
+        "GET",
+        undefined,
+        { cookie: "" },
+      )
+    ).status,
+    401,
+  );
+  // Without a local address, the tab opens through the gateway.
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+  });
+  const gateway = new URL((await open("")).headers.get("location")!);
+  assert.equal(gateway.origin, previewHost(config, session.id, 5173).origin);
+  assert.equal(
+    previewAccess(store, session.id, 5173, gateway.searchParams.get("token")!),
+    "owner",
+  );
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    services: [{ port: 5173, target: "http://127.0.0.1:12345", url: home }],
+  });
+  // Until a runtime from before the door is replaced, it serves its address.
+  const legacy = createApp(store, config, undefined, undefined, () => false);
+  const direct = await legacy.request(
+    `${config.origin}/api/sessions/${session.id}/preview/open?port=5173`,
+    { headers: { cookie: ownerCookie } },
+  );
+  assert.equal(direct.headers.get("location"), `${home}/`);
+  // A share link is a visitor's, reusable until it expires.
+  const share = await (
+    await request(`/api/sessions/${session.id}/preview/share`, "POST", {
+      port: 5173,
+    })
+  ).json();
+  const link = new URL(share.url);
+  assert.equal(link.origin, home);
+  assert.equal(
+    previewAccess(store, session.id, 5173, link.searchParams.get("token")!),
+    "visitor",
+  );
 });
 test("project data and the container engine are owner settings agents cannot change", async () => {
   const { request, domain, session, project, store, calls } = setup();
@@ -1508,63 +1637,5 @@ test("the worker names new sessions after their opening request unless the owner
   assert.deepEqual(
     await (await request("/api/worker/titles", "POST", {}, worker)).json(),
     [],
-  );
-});
-
-test("open in tab uses the port's origin or the address its open command prints there", async () => {
-  const { store, session, request, gateway, calls } = setup();
-  const origin = `http://s-${session.id}.localhost:41000`;
-  const environment = store.require("environments", session.id);
-  store.put("environments", {
-    ...environment,
-    status: "ready",
-    services: [{ port: 5173, target: "http://127.0.0.1:41000", url: origin }],
-  });
-  const open = () =>
-    request(`/api/sessions/${session.id}/open`, "POST", { port: 5173 });
-  assert.deepEqual(await (await open()).json(), { url: origin });
-  assert.equal(calls.filter((c) => c.op === "open").length, 0);
-  store.put("environments", {
-    ...store.require("environments", session.id),
-    definition: { ...environment.definition, open: { "5173": "sign-in" } },
-  });
-  let output = "";
-  const call = gateway.call.bind(gateway);
-  gateway.call = async (op, ...rest) =>
-    op === "open" ? { code: 0, output } : call(op, ...rest);
-  // A sign-in link is returned to the owner as printed, never redacted.
-  output = `Workspace: ${origin}\nSign in once with: ${origin}/auth/local?key=abc\n`;
-  assert.deepEqual(await (await open()).json(), {
-    url: `${origin}/auth/local?key=abc`,
-  });
-  // Addresses elsewhere are never opened.
-  output = "http://evil.example/auth/local?key=abc";
-  const elsewhere = await open();
-  assert.equal(elsewhere.status, 502);
-  assert.match((await elsewhere.json()).error, /printed no address/);
-  assert.equal(
-    (
-      await request(
-        `/api/sessions/${session.id}/open`,
-        "POST",
-        { port: 5173 },
-        {
-          cookie: "",
-        },
-      )
-    ).status,
-    401,
-  );
-});
-test("open addresses must be on the expected origin", () => {
-  const origin = "http://s-a.localhost:41000";
-  assert.equal(
-    openAddress(`${origin}/x then http://s-a.localhost:41001/y`, origin),
-    `${origin}/x`,
-  );
-  assert.equal(openAddress("/data/.env.local not-a-url", origin), undefined);
-  assert.equal(
-    openAddress(`http://s-a.localhost:41000.evil.example/`, origin),
-    undefined,
   );
 });

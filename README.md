@@ -14,7 +14,7 @@ npm run build
 npm run local
 ```
 
-Open the **Sign in once with** link the launcher prints for **http://localhost:3080**; local sign-in is a cookie, never the hostname. For agent execution and hosted development environments, start Docker, and prepare subscription logins, then run:
+The launcher opens **http://localhost:3080** in your browser, already signed in; `npm run local:open` does the same for another browser. Local sign-in is a cookie, never the hostname. For agent execution and hosted development environments, start Docker, and prepare subscription logins, then run:
 
 ```sh
 npm run local:image

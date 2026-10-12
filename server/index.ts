@@ -2,7 +2,7 @@ import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
-import { previewGateway } from "./preview.ts";
+import { previewDoors, previewGateway } from "./preview.ts";
 import { WebSocket, WebSocketServer } from "ws";
 import { Store, entity } from "./store.ts";
 import { hostNoticeSchema } from "./validation.ts";
@@ -24,7 +24,10 @@ if (migrated.to !== migrated.from)
 const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
 const github = createGitHubConnection(store, config.dataDir);
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
-const app = createApp(store, config, gateway, github),
+// Each session's own address is served by the workbench, which lets in only
+// its owner and holders of a share link.
+const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
+const app = createApp(store, config, gateway, github, doors.listening),
   domain = new Domain(store);
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) {
@@ -33,6 +36,8 @@ if (!developing) {
 }
 const listener = getRequestListener(app.fetch);
 const preview = previewGateway(store, config);
+doors.reconcile();
+const doorTimer = setInterval(() => doors.reconcile(), 1000);
 export const server = createServer((req, res) => {
   if (preview.http(req, res)) return;
   if (ui?.handles(req))
@@ -113,6 +118,8 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   for (const ws of sockets.clients) ws.close();
+  clearInterval(doorTimer);
+  doors.close();
   server.close();
   setTimeout(() => server.closeAllConnections(), 500);
   await ui?.close();

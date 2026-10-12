@@ -23,6 +23,8 @@ export interface WorkerConfig {
   previewPorts?: [number, number];
   /** Image of the session-private container engine. */
   engineImage?: string;
+  /** Derives each runtime's WORKBENCH_OWNER_TOKEN (see server/auth.ts). */
+  workerToken?: string;
 }
 export function command(
   command: string,

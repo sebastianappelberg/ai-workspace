@@ -2149,6 +2149,7 @@ function Workbench({
     [modelSaving, setModelSaving] = useState(false),
     [model, setModel] = useState(s.model),
     [preview, setPreview] = useState(""),
+    [shared, setShared] = useState(""),
     [chosenPort, setPort] = useState(e.definition.ports[0]),
     [diagnostics, setDiagnostics] = useState("");
   // A changed definition may no longer declare the chosen port.
@@ -2215,8 +2216,12 @@ function Workbench({
     } else if (following.current) node.scrollTop = node.scrollHeight;
     following.current = atBottom(node);
   }, [view]);
+  // Each preview address is good for one visit, so showing the panel again
+  // asks for a new one.
   useEffect(() => {
+    setShared("");
     if (
+      memory.panel === "preview" &&
       e.status === "ready" &&
       (!e.preview || e.preview.status === "ready") &&
       port
@@ -2225,7 +2230,14 @@ function Workbench({
         .then((v) => setPreview(v.url))
         .catch(() => setPreview(""));
     else setPreview("");
-  }, [e.status, e.preview?.status, e.generation, e.previewRevision, port]);
+  }, [
+    memory.panel,
+    e.status,
+    e.preview?.status,
+    e.generation,
+    e.previewRevision,
+    port,
+  ]);
   const messages = useMemo(() => {
     const seen = new Set<string>();
     return [...olderMessages, ...view.messages].filter((message) => {
@@ -2612,101 +2624,105 @@ function Workbench({
                           <Icon icon={RotateCw} />
                         </button>
                         {(!e.preview || e.preview.status === "ready") &&
-                          e.services.find((x) => x.port === port)?.url &&
-                          (e.definition.open?.[port] ? (
-                            <button
-                              className="open-tab"
-                              title="Open the running application in its own tab at the address its open command prints, such as a sign-in link"
-                              onClick={() => {
-                                // Opened before the request, so popup blockers
-                                // still see the click.
-                                const tab = window.open("", "_blank");
-                                void action(async () => {
-                                  try {
-                                    const { url } = await api<{
-                                      url: string;
-                                    }>(path + "/open", "POST", { port });
-                                    if (tab) {
-                                      tab.opener = null;
-                                      tab.location.href = url;
-                                    } else
-                                      window.open(url, "_blank", "noopener");
-                                  } catch (error) {
-                                    tab?.close();
-                                    throw error;
-                                  }
-                                });
-                              }}
-                            >
-                              Open in tab <Icon icon={ArrowUpRight} />
-                            </button>
-                          ) : (
+                          (e.services.find((x) => x.port === port)?.url ||
+                            preview) && (
                             <a
                               className="open-tab"
-                              href={
-                                e.services.find((x) => x.port === port)!.url
-                              }
+                              // Entered through the workbench, which knows the
+                              // owner, so no sign-in link is involved.
+                              href={`/api${path}/preview/open?port=${port}`}
                               target="_blank"
                               rel="noreferrer"
                               title="Open the running application in its own tab, as when it runs locally"
                             >
                               Open in tab <Icon icon={ArrowUpRight} />
                             </a>
-                          ))}
-                        {e.definition.refresh && (
-                          <details
-                            className="preview-actions"
-                            onBlur={(event) => {
-                              if (
-                                !event.currentTarget.contains(
-                                  event.relatedTarget,
-                                )
-                              )
-                                event.currentTarget.open = false;
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Escape") {
-                                event.currentTarget.open = false;
-                                event.currentTarget
-                                  .querySelector("summary")
-                                  ?.focus();
-                              }
-                            }}
+                          )}
+                        <details
+                          className="preview-actions"
+                          onBlur={(event) => {
+                            if (
+                              !event.currentTarget.contains(event.relatedTarget)
+                            )
+                              event.currentTarget.open = false;
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              event.currentTarget.open = false;
+                              event.currentTarget
+                                .querySelector("summary")
+                                ?.focus();
+                            }
+                          }}
+                        >
+                          <summary
+                            aria-label="Preview actions"
+                            title="Preview actions"
                           >
-                            <summary
-                              aria-label="Preview actions"
-                              title="Preview actions"
-                            >
-                              <Icon icon={MoreHorizontal} />
-                            </summary>
-                            <div className="preview-actions-popover">
-                              <button
-                                disabled={
-                                  !!s.activeExecutionId ||
-                                  (s.writer !== null && s.writer !== "owner")
-                                }
-                                onClick={(event) => {
-                                  event.currentTarget.closest("details")!.open =
-                                    false;
-                                  void action(() =>
-                                    api(path + "/environment/refresh", "POST"),
+                            <Icon icon={MoreHorizontal} />
+                          </summary>
+                          <div className="preview-actions-popover">
+                            {e.definition.refresh && (
+                              <>
+                                <button
+                                  disabled={
+                                    !!s.activeExecutionId ||
+                                    (s.writer !== null && s.writer !== "owner")
+                                  }
+                                  onClick={(event) => {
+                                    event.currentTarget.closest(
+                                      "details",
+                                    )!.open = false;
+                                    void action(() =>
+                                      api(
+                                        path + "/environment/refresh",
+                                        "POST",
+                                      ),
+                                    );
+                                  }}
+                                >
+                                  Rebuild preview
+                                </button>
+                                <p>
+                                  Build and restart the preview server. Changes
+                                  rebuild automatically.
+                                </p>
+                              </>
+                            )}
+                            <button
+                              disabled={
+                                !!e.preview && e.preview.status !== "ready"
+                              }
+                              onClick={() =>
+                                void action(async () => {
+                                  const v = await api<{ url: string }>(
+                                    path + "/preview/share",
+                                    "POST",
+                                    { port },
                                   );
-                                }}
-                              >
-                                Rebuild preview
-                              </button>
-                              <p>
-                                Build and restart the preview server. Changes
-                                rebuild automatically.
-                              </p>
-                            </div>
-                          </details>
-                        )}
-                        {preview && (
-                          <a href={preview} target="_blank" rel="noreferrer">
-                            Open <Icon icon={ArrowUpRight} />
-                          </a>
-                        )}
+                                  setShared(v.url);
+                                  await navigator.clipboard
+                                    ?.writeText(v.url)
+                                    .catch(() => undefined);
+                                })
+                              }
+                            >
+                              Copy share link
+                            </button>
+                            {shared ? (
+                              <input
+                                aria-label="Share link"
+                                readOnly
+                                value={shared}
+                                onFocus={(event) => event.target.select()}
+                              />
+                            ) : null}
+                            <p>
+                              Anyone with the link can view this preview for 7
+                              days, without your identity.
+                            </p>
+                          </div>
+                        </details>
                       </>
                     ) : (
                       <button

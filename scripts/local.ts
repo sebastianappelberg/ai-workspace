@@ -11,6 +11,7 @@ import { createServer } from "node:net";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  browserCommand,
   loadLocal,
   localChecks,
   localEnvironments,
@@ -21,11 +22,7 @@ import {
   latestVersions,
   verifyAdapters,
 } from "../server/harnesses.ts";
-import {
-  localOwnerCookie,
-  localOwnerKey,
-  localSignIn,
-} from "../server/auth.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import { command } from "../server/execution.ts";
 import {
   dataVersionAt,
@@ -142,6 +139,41 @@ async function inspectCheckout(): Promise<HostCheckout> {
             .filter(Boolean),
     launcherFiles: graphPaths(root, "scripts/local.ts"),
   };
+}
+// Host tools act as the owner by presenting the owner cookie, never a link.
+const ownerFetch = (path: string, init: RequestInit = {}) =>
+  fetch(`http://127.0.0.1:${config.port}${path}`, {
+    ...init,
+    headers: {
+      cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken)}`,
+      origin: config.origin,
+      ...init.headers,
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+// Opens the workspace in the default browser, signed in through a one-time
+// code that expires within minutes. Only without a browser is it printed.
+async function openWorkspace() {
+  const response = await ownerFetch("/auth/local/code", { method: "POST" });
+  if (!response.ok)
+    throw new Error(
+      `The workspace at ${config.origin} did not respond (${response.status}). Start it with npm run local.`,
+    );
+  const { url } = (await response.json()) as { url: string };
+  const [executable, args] = browserCommand(url);
+  const opened = await new Promise<boolean>((done) => {
+    const child = spawn(executable, args, { stdio: "ignore", detached: true });
+    child.once("error", () => done(false));
+    // Some openers return before the browser starts, others never return.
+    child.once("exit", (code) => done(code === 0));
+    setTimeout(() => done(true), 5000).unref();
+    child.unref();
+  });
+  if (!opened)
+    console.log(
+      `No browser could be opened here. Within two minutes, open this one-time address: ${url}`,
+    );
+  return opened;
 }
 const short = (revision: string) => revision.slice(0, 7);
 const describe = (error: unknown) =>
@@ -534,8 +566,16 @@ async function start(withAgents: boolean, develop = false) {
     if (develop) watchSources();
     if (config.autoUpdate)
       setInterval(() => void hostUpdate("a poll"), 60_000).unref();
+    // A relaunch after an update keeps the tabs that are already open.
+    const opened =
+      config.openBrowser &&
+      !process.env.WORKBENCH_UPDATED_TO &&
+      (await openWorkspace().catch((error) => {
+        console.error(describe(error));
+        return false;
+      }));
     console.log(
-      `\nWorkspace: ${config.origin}\nSign in once with: ${localSignIn(config.origin, config.workerToken)}\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
+      `\nWorkspace: ${config.origin}${opened ? " (opened in your browser, signed in)" : ""}\nOpen it signed in from another browser with npm run local:open.\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
     );
     await done;
   } catch (error) {
@@ -547,11 +587,9 @@ async function start(withAgents: boolean, develop = false) {
 try {
   if (action === "setup")
     console.log(
-      `Local configuration: ${config.envFile}\nSign in once with: ${localSignIn(config.origin, config.workerToken)}\nOpen the workspace with npm run local. Agent readiness: npm run local:doctor.`,
+      `Local configuration: ${config.envFile}\nStart the workspace with npm run local; it opens in your browser, signed in. Agent readiness: npm run local:doctor.`,
     );
-  // Only the link, for an environment's open command (Open in tab).
-  else if (action === "sign-in")
-    console.log(localSignIn(config.origin, config.workerToken));
+  else if (action === "open") await openWorkspace();
   else if (action === "doctor") {
     const checks = await localChecks(config);
     for (const c of checks)

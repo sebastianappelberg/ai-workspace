@@ -1223,6 +1223,15 @@ button.nav-toggle {
   margin: 8px 0 0;
   line-height: 1.5;
 }
+.preview-actions-popover button + button,
+.preview-actions-popover p + button {
+  margin-top: 10px;
+}
+.preview-actions-popover input {
+  width: 100%;
+  margin-top: 8px;
+  font-size: 10px;
+}
 .message-model {
   font-weight: 400;
 }

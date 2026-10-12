@@ -1,20 +1,28 @@
 import {
+  createServer,
   type IncomingMessage,
+  type Server,
   type ServerResponse,
   type ClientRequest,
 } from "node:http";
 import type { Duplex } from "node:stream";
 import httpProxy from "http-proxy";
 import type { Store } from "./store.ts";
-import type { Config } from "./auth.ts";
-import { previewSession, previewAccess, previewTarget } from "./app.ts";
+import { ownerHeader, previewOwnerToken, type Config } from "./auth.ts";
+import {
+  previewSession,
+  previewAccess,
+  previewExchange,
+  previewTarget,
+  type PreviewRole,
+} from "./app.ts";
 
 function stripGatewayCookies(request: ClientRequest) {
   const value = String(request.getHeader("cookie") || "")
     .split(";")
     .filter(
       (part) =>
-        !/^\s*(?:workbench_preview|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
+        !/^\s*(?:workbench_preview|workbench_door|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
           part,
         ),
     )
@@ -23,29 +31,44 @@ function stripGatewayCookies(request: ClientRequest) {
   else request.removeHeader("cookie");
 }
 
+const cookies = (req: IncomingMessage) =>
+  Object.fromEntries(
+    (req.headers.cookie || "").split(";").map((x) => x.trim().split("=")),
+  );
+/**
+ * Only the workbench says who the owner is: a header a browser sent is
+ * dropped, and owner requests get the session's own value.
+ */
+function vouch(
+  req: IncomingMessage,
+  config: Config,
+  sessionId: string,
+  role: PreviewRole,
+): Record<string, string> {
+  delete req.headers[ownerHeader];
+  return role === "owner" && config.workerToken
+    ? { [ownerHeader]: previewOwnerToken(config.workerToken, sessionId) }
+    : {};
+}
+
 export function previewGateway(store: Store, config: Config) {
   const proxy = httpProxy.createProxyServer({
     ws: true,
     changeOrigin: true,
     xfwd: false,
   });
-  const cookies = (req: IncomingMessage) =>
-    Object.fromEntries(
-      (req.headers.cookie || "").split(";").map((x) => x.trim().split("=")),
-    );
   function target(req: IncomingMessage) {
     const match = previewSession(req.headers.host || "", config);
     if (!match) return;
     const id = match[1],
       port = Number(match[2]),
       env = store.get("environments", id);
-    if (
-      !env ||
-      env.status !== "ready" ||
-      (env.preview && env.preview.status !== "ready") ||
-      !previewAccess(store, id, port, cookies(req).workbench_preview)
-    )
-      return;
+    const role =
+      env &&
+      env.status === "ready" &&
+      (!env.preview || env.preview.status === "ready") &&
+      previewAccess(store, id, port, cookies(req).workbench_preview);
+    if (!env || !role) return;
     const service = env.services.find((x) => x.port === port);
     if (service && !previewTarget(service.target, config)) return;
     if (service) {
@@ -53,7 +76,7 @@ export function previewGateway(store: Store, config: Config) {
         ...env,
         lastUsedAt: new Date().toISOString(),
       });
-      return service.target;
+      return { target: service.target, headers: vouch(req, config, id, role) };
     }
   }
   proxy.on("proxyReq", (p) => {
@@ -87,7 +110,7 @@ export function previewGateway(store: Store, config: Config) {
       if (!service) {
         res.writeHead(403);
         res.end("Preview access denied or environment unavailable");
-      } else proxy.web(req, res, { target: service });
+      } else proxy.web(req, res, service);
       return true;
     },
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
@@ -96,10 +119,231 @@ export function previewGateway(store: Store, config: Config) {
       const service = target(req);
       const origin = `${config.previewOrigin!.startsWith("https:") ? "https" : "http"}://${req.headers.host}`;
       if (!service || req.headers.origin !== origin) socket.destroy();
-      else proxy.ws(req, socket, head, { target: service });
+      else proxy.ws(req, socket, head, service);
       return true;
     },
     close() {
+      proxy.close();
+    },
+  };
+}
+
+const doorCookie = "workbench_door";
+/**
+ * The door is each session's own address (s-SESSION.localhost:PORT, the
+ * runtime's WORKBENCH_PUBLIC_URL_<port>): the workbench listens on that port
+ * and forwards only browsers it let in, so a preview opened in its own tab is
+ * as private as the embedded one. The application receives the Host as sent,
+ * including subdomains, and its own cookies and headers untouched.
+ */
+export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
+  const servers = new Map<number, Server>();
+  const blocked = new Set<number>();
+  const proxy = httpProxy.createProxyServer({ ws: true, xfwd: false });
+  proxy.on("error", (_e, _req, res) => {
+    if ("writeHead" in res) {
+      if (!res.headersSent)
+        res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("Preview is starting or unavailable. Inspect session logs.");
+    } else res.destroy();
+  });
+  const touched = new Map<string, number>();
+  function entry(listening: number, hostname: string) {
+    const found = store
+      .list("environments")
+      .flatMap((env) =>
+        (env.services ?? [])
+          .filter(
+            (service) =>
+              service.url && Number(new URL(service.url).port) === listening,
+          )
+          .map((service) => ({ env, service, home: new URL(service.url!) })),
+      );
+    const named = (x: (typeof found)[number]) =>
+      hostname === x.home.hostname || hostname.endsWith(`.${x.home.hostname}`);
+    // A stopped session may still list an address another one now uses.
+    return (
+      found.find((x) => named(x) && x.env.status === "ready") ??
+      found.find((x) => x.env.status === "ready") ??
+      found[0]
+    );
+  }
+  function admit(listening: number, req: IncomingMessage) {
+    let hostname = "";
+    try {
+      hostname = new URL(`http://${req.headers.host}`).hostname;
+    } catch {
+      /* A malformed Host names no session. */
+    }
+    const found = entry(listening, hostname);
+    if (
+      !found ||
+      found.env.status !== "ready" ||
+      (found.env.preview && found.env.preview.status !== "ready") ||
+      !previewTarget(found.service.target, config)
+    )
+      return { found: undefined };
+    // Only the session's own hostnames: a rebound foreign name never gets in.
+    const ours =
+      hostname === found.home.hostname ||
+      hostname.endsWith(`.${found.home.hostname}`);
+    const role =
+      ours &&
+      previewAccess(
+        store,
+        found.env.id,
+        found.service.port,
+        cookies(req)[doorCookie],
+      );
+    if (role) {
+      const last = touched.get(found.env.id) ?? 0;
+      if (Date.now() - last > 60_000) {
+        touched.set(found.env.id, Date.now());
+        store.put("environments", {
+          ...found.env,
+          lastUsedAt: new Date().toISOString(),
+        });
+      }
+      const value = String(req.headers.cookie || "")
+        .split(";")
+        .filter((part) => !part.trim().startsWith(`${doorCookie}=`))
+        .join(";");
+      if (value.trim()) req.headers.cookie = value;
+      else delete req.headers.cookie;
+    }
+    return { found, ours, role };
+  }
+  function handle(
+    listening: number,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ) {
+    const { found, ours, role } = admit(listening, req);
+    if (!found) {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      return res.end(
+        "This preview is not running. Open its session in the workbench to start it.",
+      );
+    }
+    const url = new URL(req.url || "/", "http://door");
+    if (url.pathname === "/__auth" && ours) {
+      const grant = previewExchange(
+        store,
+        found.env.id,
+        found.service.port,
+        url.searchParams.get("token") ?? undefined,
+      );
+      const to = url.searchParams.get("to") || "/";
+      if (!grant) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        return res.end(
+          "This preview link has expired. Ask for a new one, or open the preview from the workbench.",
+        );
+      }
+      res.writeHead(302, {
+        // The application's subdomains, such as its own previews, share it.
+        "Set-Cookie": `${doorCookie}=${grant.cookie}; Domain=${found.home.hostname}; Path=/; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+        Location: /^\/(?![/\\])/.test(to) ? to : "/",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      });
+      return res.end();
+    }
+    if (!role) {
+      // A page visit by the owner returns signed in after a round trip
+      // through the workbench; anyone else meets its sign-in.
+      if (
+        ours &&
+        req.method === "GET" &&
+        (req.headers["sec-fetch-mode"] === "navigate" ||
+          /text\/html/.test(String(req.headers.accept)))
+      ) {
+        const back = `${found.home.protocol}//${req.headers.host}${req.url || "/"}`;
+        res.writeHead(302, {
+          Location: `${config.origin}/api/sessions/${found.env.id}/preview/open?port=${found.service.port}&to=${encodeURIComponent(back)}`,
+          "Cache-Control": "no-store",
+        });
+        return res.end();
+      }
+      res.writeHead(401, { "Content-Type": "text/plain" });
+      return res.end("Open this preview from the workbench.");
+    }
+    proxy.web(req, res, {
+      target: found.service.target,
+      headers: vouch(req, config, found.env.id, role),
+    });
+  }
+  function upgrade(
+    listening: number,
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ) {
+    const { found, role } = admit(listening, req);
+    let origin: URL | undefined;
+    try {
+      origin = new URL(String(req.headers.origin));
+    } catch {
+      /* Browsers always send an origin with a WebSocket. */
+    }
+    if (
+      !found ||
+      !role ||
+      !origin ||
+      Number(origin.port) !== listening ||
+      !(
+        origin.hostname === found.home.hostname ||
+        origin.hostname.endsWith(`.${found.home.hostname}`)
+      )
+    )
+      return socket.destroy();
+    proxy.ws(req, socket, head, {
+      target: found.service.target,
+      headers: vouch(req, config, found.env.id, role),
+    });
+  }
+  /** Listens on every session address in use and closes the rest. */
+  function reconcile() {
+    const wanted = new Set<number>();
+    for (const env of store.list("environments"))
+      for (const service of env.services ?? [])
+        if (service.url) wanted.add(Number(new URL(service.url).port));
+    for (const [port, server] of servers)
+      if (!wanted.has(port)) {
+        servers.delete(port);
+        server.close();
+        server.closeAllConnections();
+      }
+    for (const port of wanted)
+      if (!servers.has(port)) {
+        const server = createServer((req, res) => handle(port, req, res));
+        server.on("upgrade", (req, socket, head) =>
+          upgrade(port, req, socket, head),
+        );
+        server.once("error", (error) => {
+          // Retried on the next reconciliation, reported once.
+          if (!blocked.has(port))
+            console.error(
+              `Preview door on port ${port}: ${error.message}. It opens once the port is free.`,
+            );
+          blocked.add(port);
+          if (servers.get(port) === server) servers.delete(port);
+        });
+        server.once("listening", () => blocked.delete(port));
+        servers.set(port, server);
+        server.listen(port, host);
+      }
+  }
+  return {
+    reconcile,
+    ports: () => [...servers.keys()],
+    listening: (port: number) => !!servers.get(port)?.listening,
+    close() {
+      for (const server of servers.values()) {
+        server.close();
+        server.closeAllConnections();
+      }
+      servers.clear();
       proxy.close();
     },
   };

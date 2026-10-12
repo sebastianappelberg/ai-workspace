@@ -35,6 +35,7 @@ import type {
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
+import { previewOwnerToken } from "./auth.ts";
 import {
   builtinCaches,
   dataVolumes,
@@ -554,6 +555,20 @@ export class Runtime {
           await this.docker(["build", "-t", image, "-f", dockerfile, context]);
         }
         const name = this.name(id);
+        // A runtime from before the preview door published the session's
+        // address itself; replace it once so the door can listen there.
+        if (!this.config.publishHost) {
+          const bindings = await this.run("docker", [
+            "inspect",
+            "--format",
+            "{{json .HostConfig.PortBindings}}",
+            name,
+          ]);
+          if (!bindings.code && /"HostPort":"[1-9]/.test(bindings.stdout)) {
+            await this.run("docker", ["rm", "-f", this.name(id, "engine")]);
+            await this.run("docker", ["rm", "-f", name]);
+          }
+        }
         const check = await this.run("docker", [
           "inspect",
           "--format",
@@ -617,6 +632,14 @@ export class Runtime {
             ...(await this.cacheArgs(project.id, definition.caches)),
             ...(engine ? await this.engineClientArgs(id, image) : []),
             // Trusted: the reserved WORKBENCH_ prefix cannot come from a definition.
+            // The owner header the preview gateway and door send carries this
+            // value, so the application can recognise the owner.
+            ...(this.config.workerToken
+              ? [
+                  "-e",
+                  `WORKBENCH_OWNER_TOKEN=${previewOwnerToken(this.config.workerToken, id)}`,
+                ]
+              : []),
             ...(this.config.publishHost
               ? []
               : definition.ports.flatMap((port) => [
@@ -627,9 +650,13 @@ export class Runtime {
               "-e",
               `${k}=${v}`,
             ]),
+            // Locally the workbench's door holds the session's stable port and
+            // forwards to a loopback port Docker picks.
             ...definition.ports.flatMap((port) => [
               "-p",
-              `${this.config.publishHost ? "0.0.0.0" : "127.0.0.1"}:${ports[port]}:${port}`,
+              this.config.publishHost
+                ? `0.0.0.0:${ports[port]}:${port}`
+                : `127.0.0.1::${port}`,
             ]),
             ...(definition.volumes ?? []).flatMap((volume) => [
               "--mount",
@@ -1141,12 +1168,10 @@ export class Runtime {
             taken.add(port);
       const result: Record<string, number> = {};
       for (const port of ports) {
+        // A session keeps its address; locally the workbench's own door
+        // listens there, so it is never free.
         let candidate = previous[port];
-        if (
-          !candidate ||
-          taken.has(candidate) ||
-          !(await this.portFree(candidate))
-        )
+        if (!candidate || taken.has(candidate))
           for (candidate = first; candidate <= last; candidate++)
             if (!taken.has(candidate) && (await this.portFree(candidate)))
               break;
@@ -2507,21 +2532,6 @@ export class Runtime {
     return {
       code: r.code,
       output: redact(r.stdout + "\n" + r.stderr).slice(-100_000),
-    };
-  }
-  /**
-   * Runs a definition's open command for the owner. Its output is returned
-   * unredacted and never logged: it may carry the application's sign-in link.
-   */
-  async open(id: string, script: string) {
-    const r = await this.run(
-      "docker",
-      ["exec", this.name(id), "sh", "-c", script],
-      { timeout: 60_000 },
-    );
-    return {
-      code: r.code,
-      output: (r.stdout + "\n" + r.stderr).slice(-20_000),
     };
   }
   async logs(id: string) {

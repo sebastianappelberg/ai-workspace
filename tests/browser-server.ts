@@ -10,12 +10,14 @@ import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
-import { previewGateway } from "../server/preview.ts";
+import { previewDoors, previewGateway } from "../server/preview.ts";
 import { WebSocketServer } from "ws";
 import { createGitHubConnection } from "../server/github.ts";
 // Each Playwright worker runs its own server on its own ports and data.
 const port = Number(process.env.BROWSER_PORT || 4173),
-  previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2);
+  previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2),
+  // Sessions' own addresses share one door port; the newest session's wins.
+  doorPort = port + 3;
 const root = mkdtempSync(resolve(tmpdir(), "workbench-browser-"));
 const database = resolve(root, "workbench.sqlite");
 const store = new Store(database);
@@ -88,16 +90,10 @@ const gateway: Gateway = {
           {
             port: e.definition.ports[0] ?? 5173,
             target: `http://127.0.0.1:${previewAppPort}`,
-            url: `http://s-${session.id}.localhost:${previewAppPort}`,
+            url: `http://s-${session.id}.localhost:${doorPort}`,
           },
         ],
         definition: e.definition,
-      };
-    // A definition's open command printing a sign-in link on the port's origin.
-    if (op === "open")
-      return {
-        code: 0,
-        output: `Sign in once with: ${e.services[0].url}/auth/local?key=fixture\n`,
       };
     if (op === "save-data")
       return {
@@ -194,7 +190,9 @@ const github = createGitHubConnection(
       );
     }),
 );
-const app = createApp(store, config, gateway, github);
+const doors = previewDoors(store, config);
+const doorTimer = setInterval(() => doors.reconcile(), 200);
+const app = createApp(store, config, gateway, github, doors.listening);
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
 app.post("/api/test/review-step", async (c) => {
@@ -361,6 +359,11 @@ server.on("upgrade", (req, socket, head) => {
 });
 let notes = 0;
 const application = createServer((req, res) => {
+  // Whether the workbench vouched for the owner.
+  if (req.url === "/whoami") {
+    res.end(req.headers["x-workbench-owner"] ? "owner" : "visitor");
+    return;
+  }
   if (req.url === "/note") {
     notes++;
     res.end(String(notes));
@@ -386,6 +389,8 @@ const stop = async () => {
   application.closeAllConnections();
   application.close();
   preview.close();
+  clearInterval(doorTimer);
+  doors.close();
   server.closeAllConnections();
   server.close();
   store.close();

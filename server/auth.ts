@@ -1,4 +1,9 @@
-import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import {
+  randomBytes,
+  createHash,
+  createHmac,
+  timingSafeEqual,
+} from "node:crypto";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Context, Hono } from "hono";
 import { Store, entity } from "./store.ts";
@@ -13,8 +18,18 @@ export const localOwnerCookie = (origin: string) =>
   `workbench_local_${new URL(origin).port || "80"}`;
 export const localOwnerKey = (workerToken: string) =>
   digest(`local-owner:${workerToken}`);
-export const localSignIn = (origin: string, workerToken: string) =>
-  `${new URL(origin).origin}/auth/local?key=${localOwnerKey(workerToken)}`;
+/** Lifetime of a one-time local sign-in code; the launcher opens it at once. */
+export const signInCodeLifetime = 120_000;
+/**
+ * Header the preview gateway and doors send with each request from the
+ * workbench owner. Its value is the session's WORKBENCH_OWNER_TOKEN, so an
+ * application in a preview can recognise its owner without a login of its own.
+ */
+export const ownerHeader = "x-workbench-owner";
+export const previewOwnerToken = (workerToken: string, sessionId: string) =>
+  createHmac("sha256", workerToken)
+    .update(`preview-owner:${sessionId}`)
+    .digest("hex");
 export const localHostname = (hostname: string) =>
   ["localhost", "127.0.0.1", "[::1]"].includes(hostname) ||
   hostname.endsWith(".localhost");
@@ -27,6 +42,11 @@ export interface Config {
   allowedLogin?: string;
   workerToken?: string;
   dataDir: string;
+  /**
+   * Inside a workbench preview, the value of the owner header that the
+   * enclosing workbench sends for its owner (development only).
+   */
+  previewOwner?: string;
   /** Host where a remote engine publishes preview ports. */
   publishHost?: string;
 }
@@ -66,6 +86,7 @@ export function readConfig(): Config {
     allowedLogin: process.env.GITHUB_ALLOWED_LOGIN,
     workerToken: process.env.WORKER_TOKEN,
     dataDir: process.env.DATA_DIR || "./data",
+    previewOwner: process.env.WORKBENCH_OWNER_TOKEN || undefined,
     publishHost: process.env.PUBLISH_HOST || undefined,
   };
 }
@@ -76,9 +97,15 @@ export function authenticated(
 ): string | undefined {
   if (config.devAuth) {
     const key = getCookie(c, localOwnerCookie(config.origin));
-    return key &&
+    // An enclosing workbench vouches for its owner; it strips this header
+    // from everyone else's requests.
+    const vouched = c.req.header(ownerHeader);
+    return (key &&
       config.workerToken &&
-      secureEqual(key, localOwnerKey(config.workerToken))
+      secureEqual(key, localOwnerKey(config.workerToken))) ||
+      (vouched &&
+        config.previewOwner &&
+        secureEqual(vouched, config.previewOwner))
       ? "local-owner"
       : undefined;
   }
@@ -107,20 +134,38 @@ export function installAuth(
     path: "/",
   };
   const localHint =
-    "Open the sign-in link printed by the local launcher (npm run local).";
+    "Open the workspace with npm run local:open; it signs this browser in.";
+  // The launcher asks for a one-time code and opens the browser with it, so
+  // the owner key never appears in a link, a terminal or a process list.
+  app.post("/auth/local/code", (c) => {
+    if (!config.devAuth || !authenticated(c, store, config))
+      return c.json({ error: "Owner authentication required" }, 401);
+    if (c.req.header("origin") !== config.origin)
+      return c.json({ error: "Invalid origin" }, 403);
+    const code = randomBytes(32).toString("hex");
+    store.put("meta", {
+      ...entity(`sign-in:${digest(code)}`),
+      value: JSON.stringify({ expires: Date.now() + signInCodeLifetime }),
+    });
+    return c.json({ url: `${config.origin}/auth/local?code=${code}` });
+  });
   app.get("/auth/local", (c) => {
-    const key = c.req.query("key");
+    const code = c.req.query("code");
+    const record = code && store.get("meta", `sign-in:${digest(code)}`);
+    if (record) store.remove("meta", `sign-in:${digest(code)}`);
     if (
       !config.devAuth ||
       !config.workerToken ||
-      !key ||
-      !secureEqual(key, localOwnerKey(config.workerToken))
+      !record ||
+      JSON.parse(record.value).expires < Date.now()
     )
       return c.text(localHint, 403);
-    setCookie(c, localOwnerCookie(config.origin), key, {
-      ...cookie,
-      maxAge: 400 * 86400,
-    });
+    setCookie(
+      c,
+      localOwnerCookie(config.origin),
+      localOwnerKey(config.workerToken),
+      { ...cookie, maxAge: 400 * 86400 },
+    );
     return c.redirect("/");
   });
   app.get("/auth/github", (c) => {

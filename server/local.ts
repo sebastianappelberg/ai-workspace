@@ -29,6 +29,8 @@ export interface LocalConfig {
   host: string;
   /** Follow origin/main of the checkout (scripts/local.ts). */
   autoUpdate: boolean;
+  /** Open the workspace in a signed-in browser when the launcher starts. */
+  openBrowser: boolean;
   /** Host where runtime containers publish ports, for a remote engine. */
   publishHost: string;
   /** Agent-facing worker address, for a remote engine. */
@@ -62,6 +64,7 @@ const relocatable = [
   "WORKER_PUBLIC_URL",
   "PREVIEW_PORTS",
   "AUTO_UPDATE",
+  "OPEN_BROWSER",
 ];
 // Preview hostnames sit below the workspace's own, as preview.localhost does.
 export function previewOriginFor(origin: string) {
@@ -125,6 +128,9 @@ export function loadLocal(
     home,
     host: env.HOST || "127.0.0.1",
     autoUpdate: env.AUTO_UPDATE !== "false",
+    // Inside a workbench preview there is no browser here; its owner arrives
+    // through the enclosing workbench, which vouches for them.
+    openBrowser: env.OPEN_BROWSER !== "false" && !parent.WORKBENCH_OWNER_TOKEN,
     publishHost: env.PUBLISH_HOST || "",
     workerPublicUrl: env.WORKER_PUBLIC_URL || "",
     previewPorts: env.PREVIEW_PORTS || "",
@@ -174,6 +180,10 @@ export function localEnvironments(
     WORKER_URL: `http://127.0.0.1:${config.port + 1}`,
     CODEX_MODEL: config.codexModel,
     CLAUDE_MODEL: config.claudeModel,
+    // Set by an enclosing workbench for an installation running in its preview.
+    ...(parent.WORKBENCH_OWNER_TOKEN
+      ? { WORKBENCH_OWNER_TOKEN: parent.WORKBENCH_OWNER_TOKEN }
+      : {}),
   };
   const worker: NodeJS.ProcessEnv = {
     ...base,
@@ -200,6 +210,23 @@ export function localEnvironments(
   ])
     if (parent[name]) worker[name] = parent[name];
   return { app, worker };
+}
+
+/** The system command that opens an address in the default browser. */
+export function browserCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  wsl = platform === "linux" &&
+    /microsoft/i.test(
+      existsSync("/proc/version") ? readFileSync("/proc/version", "utf8") : "",
+    ),
+): [string, string[]] {
+  // url.dll needs no shell quoting, unlike cmd's start.
+  if (platform === "win32")
+    return ["rundll32", ["url.dll,FileProtocolHandler", url]];
+  if (platform === "darwin") return ["open", [url]];
+  if (wsl) return ["rundll32.exe", ["url.dll,FileProtocolHandler", url]];
+  return ["xdg-open", [url]];
 }
 
 export interface Check {

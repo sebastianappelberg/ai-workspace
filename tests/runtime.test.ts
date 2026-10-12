@@ -21,6 +21,7 @@ import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { definitionSchema } from "../server/validation.ts";
+import { previewOwnerToken } from "../server/auth.ts";
 test("file boundary rejects traversal, git writes, symlinks, special files and stale writes", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-files-"));
   try {
@@ -658,6 +659,7 @@ test("runtimes get project caches, stable preview ports, data volumes and a one-
         repositoryRoot: root,
         image: "agent",
         previewPorts: [42100, 42199],
+        workerToken: "worker-test-secret",
       },
       docker.run,
     );
@@ -672,7 +674,14 @@ test("runtimes get project caches, stable preview ports, data volumes and a one-
     const run = docker.started("workbench-one-runtime")!.join(" ");
     const port = r.state("one")!.publicPorts![5173];
     assert.ok(port >= 42100 && port <= 42199);
-    assert.ok(run.includes(`-p 127.0.0.1:${port}:5173`));
+    // The workbench's door holds the session's address; Docker picks the
+    // loopback port it forwards to.
+    assert.ok(run.includes("-p 127.0.0.1::5173"));
+    assert.ok(
+      run.includes(
+        `WORKBENCH_OWNER_TOKEN=${previewOwnerToken("worker-test-secret", "one")}`,
+      ),
+    );
     assert.ok(
       run.includes(`WORKBENCH_PUBLIC_URL_5173=http://s-one.localhost:${port}`),
     );
@@ -1629,12 +1638,9 @@ test("definitions validate data volumes, seeds and engines with reserved names",
       volumes: [{ name: "home", mount: "/data" }],
       seed: "npm run seed",
       engine: { preload: ["workspace-agent:local"] },
-      open: { "5173": "npm run -s sign-in" },
     }).success,
   );
   for (const invalid of [
-    { open: { "3000": "npm run -s sign-in" } },
-    { open: { "5173": "" } },
     { volumes: [{ name: "home", mount: "/home/agent" }] },
     { volumes: [{ name: "home", mount: "/var/lib/docker" }] },
     { volumes: [{ name: "Home", mount: "/data" }] },
@@ -2219,3 +2225,55 @@ test("session files reject .git aliases, links and stale writes", () =>
   sessionFileBoundary());
 test("session file reads never follow a concurrently swapped directory link", () =>
   sessionFileRace(200));
+test("a runtime that published the session's address itself is replaced so the door can listen there", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-door-migration-"));
+  try {
+    const docker = fakeDocker();
+    let legacy = false;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (
+          cmd === "docker" &&
+          args[0] === "inspect" &&
+          args.includes("{{json .HostConfig.PortBindings}}")
+        ) {
+          docker.calls.push(args);
+          if (!docker.containers.has(args.at(-1)!))
+            return { code: 1, stdout: "", stderr: "No such object" };
+          return {
+            code: 0,
+            stdout: `{"5173/tcp":[{"HostIp":"127.0.0.1","HostPort":"${legacy ? "41000" : ""}"}]}`,
+            stderr: "",
+          };
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    const definition = { ...defaultDefinition(), ports: [5173] };
+    const removals = () =>
+      docker.calls.filter(
+        (a) => a[0] === "rm" && a.at(-1) === "workbench-one-runtime",
+      ).length;
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.equal(removals(), 0);
+    // Created before the door: the stable port is bound by Docker itself.
+    // It is replaced when the session next wakes.
+    legacy = true;
+    await r.sleep("one");
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.equal(removals(), 1);
+    assert.equal(
+      docker.calls.filter(
+        (a) => a[0] === "run" && a.includes("workbench-one-runtime"),
+      ).length,
+      2,
+    );
+    legacy = false;
+    await r.sleep("one");
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.equal(removals(), 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -10,7 +10,12 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { loadLocal, localEnvironments, loginArgs } from "../server/local.ts";
+import {
+  browserCommand,
+  loadLocal,
+  localEnvironments,
+  loginArgs,
+} from "../server/local.ts";
 import {
   hostUpdatePlan,
   normalizeRemote,
@@ -185,6 +190,7 @@ test("an installation can run from a relocated home inside a session preview", (
       EXECUTION_DIR: "/engine/runtime",
       APP_ORIGIN: "http://s-session.localhost:41000",
       OPENAI_API_KEY: "paid",
+      WORKBENCH_OWNER_TOKEN: "session-owner",
     });
     assert.equal(c.envFile, resolve(home, ".env.local"));
     assert.equal(c.dataDir, resolve(home, ".local/workbench-data"));
@@ -195,11 +201,26 @@ test("an installation can run from a relocated home inside a session preview", (
     // The relocated profile does not follow the checkout it runs from.
     assert.equal(c.autoUpdate, false);
     assert.equal(localEnvironments(c, {}).app.HOST, "0.0.0.0");
+    // Its owner arrives vouched for by the enclosing workbench, not through a
+    // browser opened here.
+    assert.equal(c.openBrowser, false);
+    assert.equal(
+      localEnvironments(c, { WORKBENCH_OWNER_TOKEN: "session-owner" }).app
+        .WORKBENCH_OWNER_TOKEN,
+      "session-owner",
+    );
+    assert.equal(
+      localEnvironments(c, { WORKBENCH_OWNER_TOKEN: "session-owner" }).worker
+        .WORKBENCH_OWNER_TOKEN,
+      undefined,
+    );
     // A machine name exported as HOST is not a listen address.
     const owner = loadLocal(code, { HOST: "workstation" });
     assert.equal(owner.host, "127.0.0.1");
     assert.equal(owner.autoUpdate, true);
     assert.equal(owner.previewOrigin, "http://preview.localhost:3080");
+    assert.equal(owner.openBrowser, true);
+    assert.equal(loadLocal(code, { OPEN_BROWSER: "false" }).openBrowser, false);
   } finally {
     rmSync(code, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
@@ -232,4 +253,18 @@ test("the development UI serves forwarded hosts but never preview hosts", () => 
     "s-other-p-5173.preview.s-session.localhost:41000",
   ])
     assert.equal(uiHost(config, host), false, host);
+});
+
+test("the launcher opens the workspace with each platform's own browser opener", () => {
+  const url = "http://localhost:3080/auth/local?code=abc";
+  assert.deepEqual(browserCommand(url, "darwin"), ["open", [url]]);
+  assert.deepEqual(browserCommand(url, "linux", false), ["xdg-open", [url]]);
+  for (const [platform, wsl, executable] of [
+    ["win32", false, "rundll32"],
+    ["linux", true, "rundll32.exe"],
+  ] as const)
+    assert.deepEqual(browserCommand(url, platform, wsl), [
+      executable,
+      ["url.dll,FileProtocolHandler", url],
+    ]);
 });

@@ -1716,6 +1716,7 @@ test("Changes shows the running change summary and notes when code moved past it
 });
 test("project data saves, resets and opens the preview in its own tab", async ({
   baseURL,
+  browser,
   page,
   request,
 }) => {
@@ -1764,11 +1765,59 @@ test("project data saves, resets and opens the preview in its own tab", async ({
   await page
     .getByRole("button", { name: "Start environment", exact: true })
     .click();
-  // Its own hostname keeps the workbench's cookies away from the application.
+  // One link opens the session's own address, entered through the workbench
+  // so the owner never handles a sign-in link.
   await expect(page.getByRole("link", { name: "Open in tab" })).toHaveAttribute(
     "href",
-    new RegExp(`^http://s-${session.id}[.]localhost:[0-9]+$`),
+    `/api/sessions/${session.id}/preview/open?port=${project.definition.ports[0]}`,
   );
+  await expect(
+    page.getByRole("link", { name: "Open", exact: true }),
+  ).toHaveCount(0);
+  // Visitors get a share link to the same address, without the owner's identity.
+  await page.getByLabel("Preview actions", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Copy share link", exact: true })
+    .click();
+  await expect(page.getByLabel("Share link")).toHaveValue(
+    new RegExp(
+      `^http://s-${session.id}[.]localhost:[0-9]+/__auth[?]token=[a-f0-9]{64}$`,
+    ),
+  );
+  const share = await page.getByLabel("Share link").inputValue();
+  await page.getByLabel("Preview actions", { exact: true }).press("Escape");
+  // The tab arrives at the session's own address already admitted, and the
+  // application learns from the workbench that this is its owner.
+  const popup = page.waitForEvent("popup");
+  await page.getByRole("link", { name: "Open in tab" }).click();
+  const tab = await popup;
+  await expect(
+    tab.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  expect(new URL(tab.url()).hostname).toBe(`s-${session.id}.localhost`);
+  await expect(tab.locator("#socket")).toHaveText(
+    "Preview WebSocket connected",
+  );
+  await tab.goto(new URL("/whoami", tab.url()).href);
+  await expect(tab.locator("body")).toHaveText("owner");
+  await tab.close();
+  // A visitor with the share link gets in, without the owner's identity;
+  // without it, a browser is sent to the workbench, which turns it away.
+  const visitor = await browser.newContext();
+  const guest = await visitor.newPage();
+  await guest.goto(share);
+  await expect(
+    guest.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  await guest.goto(new URL("/whoami", guest.url()).href);
+  await expect(guest.locator("body")).toHaveText("visitor");
+  await visitor.close();
+  const stranger = await browser.newContext();
+  const outsider = await stranger.newPage();
+  await outsider.goto(new URL("/", share).href);
+  expect(new URL(outsider.url()).origin).toBe(new URL(baseURL!).origin);
+  await expect(outsider.locator("body")).toContainText("Sign in");
+  await stranger.close();
   await page.getByRole("tab", { name: "Context", exact: true }).click();
   await page.getByText("Project data", { exact: true }).click();
   await expect(
@@ -1784,65 +1833,6 @@ test("project data saves, resets and opens the preview in its own tab", async ({
   await expect
     .poll(async () => (await request.get("/api/test/data-resets")).json())
     .toContain(session.id);
-});
-test("open in tab follows the address an open command prints", async ({
-  baseURL,
-  page,
-  request,
-}) => {
-  const headers = { origin: baseURL! };
-  const project = await (
-    await request.post("/api/projects", {
-      headers,
-      data: { name: "Token app" },
-    })
-  ).json();
-  await request.patch(`/api/projects/${project.id}`, {
-    headers,
-    data: {
-      definition: {
-        ...project.definition,
-        open: { [project.definition.ports[0]]: "npm run -s sign-in" },
-      },
-    },
-  });
-  const session = await (
-    await request.post("/api/sessions", {
-      headers,
-      data: {
-        projectId: project.id,
-        prompt: "Open the signed-in app",
-        requestId: "open-command",
-      },
-    })
-  ).json();
-  expect(
-    (
-      await request.post("/api/test/review-step", {
-        headers,
-        data: { sessionId: session.id },
-      })
-    ).ok(),
-  ).toBe(true);
-  await page.goto("/");
-  await page
-    .getByRole("button", { name: session.title, exact: true })
-    .first()
-    .click();
-  await page.getByRole("tab", { name: "Preview", exact: true }).click();
-  await page
-    .getByRole("button", { name: "Start environment", exact: true })
-    .click();
-  const popup = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Open in tab" }).click();
-  const tab = await popup;
-  await expect
-    .poll(() => tab.url())
-    .toMatch(
-      new RegExp(
-        `^http://s-${session.id}[.]localhost:[0-9]+/auth/local[?]key=fixture$`,
-      ),
-    );
 });
 test("the workspace reports updates of its own checkout until dismissed", async ({
   baseURL,

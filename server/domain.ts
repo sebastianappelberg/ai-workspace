@@ -44,7 +44,7 @@ export function redact(value: string) {
       "$1[redacted]",
     )
     .replace(
-      /https?:\/\/[^\s"']+\/auth\/local\?key=[^\s"']+/gi,
+      /https?:\/\/[^\s"']+\/(?:auth\/local|__auth)\?[^\s"']+/gi,
       "[redacted sign-in link]",
     )
     .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
