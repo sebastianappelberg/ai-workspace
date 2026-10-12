@@ -1,21 +1,8 @@
 // openat-style traversal keeps a concurrently replaced directory from redirecting a host file operation.
-// Windows has no openat or O_NOFOLLOW, so Windows hosts use a Node version that
-// rechecks every path component after opening instead.
-import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readSync,
-  renameSync,
-  rmSync,
-  writeSync,
-} from "node:fs";
-import { join } from "node:path";
+// Windows has no openat or O_NOFOLLOW, so Windows hosts run the same helper in
+// Linux: in the session's runtime container, or a disposable container mounting
+// only the checkout. Either reaches nothing the session cannot already reach.
+import { spawn } from "node:child_process";
 import { DomainError } from "./domain.ts";
 const script = String.raw`import os,sys,json,stat,hashlib,uuid
 request=json.load(sys.stdin)
@@ -23,7 +10,9 @@ def fail(message,status=400):
  print(json.dumps({'error':message,'status':status}));sys.exit(0)
 path=request['path']
 parts=path.split('/')
-if not path or path.startswith('/') or any(p in ('','..','.','.git') for p in parts) or chr(92) in path or chr(0) in path: fail('Invalid session path',403)
+# Case-insensitive, Windows trailing-dot/space and 8.3 aliases also reach .git.
+def reserved(p): return p in ('','..','.') or p.rstrip('. ').lower()=='.git' or (p.lower().startswith('git~') and p[4:].isdigit())
+if not path or path.startswith('/') or any(reserved(p) for p in parts) or chr(92) in path or chr(0) in path or (request.get('windows') and ':' in path): fail('Invalid session path',403)
 flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 try: root=os.open(request['root'],flags)
 except OSError: fail('Session path is unavailable or unsafe',403)
@@ -76,33 +65,87 @@ finally:
  if fd!=root: os.close(fd)
  os.close(root)
 `;
-const limit = 1_000_000;
 type SessionFile = { path: string; content: string; version: string };
-type Write = { content: string; version: string };
-export function sessionFile(
+export async function sessionFile(
   root: string,
   path: string,
-  write?: Write,
-  portable = process.platform === "win32",
-): SessionFile {
-  if (portable) return portableSessionFile(root, path, write);
-  const r = spawnSync("python3", ["-I", "-c", script], {
-    input: JSON.stringify({
-      root,
-      path,
-      operation: write ? "write" : "read",
-      ...write,
-    }),
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
-    timeout: 10_000,
-    env: { PATH: process.env.PATH },
+  write?: { content: string; version: string },
+  /** For hosts without openat (Windows): a python3 image, the runtime user
+   * and the session's runtime container, used while it is running. */
+  container?: { image: string; user: string; runtime?: string },
+): Promise<SessionFile> {
+  const helper = ["-I", "-c", script];
+  const input = JSON.stringify({
+    root: container ? "/repo" : root,
+    path,
+    windows: !!container,
+    operation: write ? "write" : "read",
+    ...write,
   });
-  if (r.error || r.status !== 0) {
+  let r;
+  if (!container)
+    r = await run("python3", helper, input, 10_000, {
+      PATH: process.env.PATH,
+    });
+  else {
+    // The running runtime already mounts the checkout at /repo and starts in
+    // well under a second; a new container takes seconds.
+    if (container.runtime)
+      r = await run(
+        "docker",
+        [
+          "exec",
+          "-i",
+          "--user",
+          container.user,
+          container.runtime,
+          "python3",
+          ...helper,
+        ],
+        input,
+        60_000,
+        process.env,
+      );
+    // Without a running runtime or python3 in its image, exec prints nothing.
+    if (!r || (r.code !== 0 && !r.stdout))
+      r = await run(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "-i",
+          "--pull=never",
+          "--network=none",
+          "--log-driver=none",
+          "--user",
+          container.user,
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges",
+          "--pids-limit=16",
+          "--memory=256m",
+          "--read-only",
+          "--mount",
+          `type=bind,src=${root},dst=/repo`,
+          "--entrypoint",
+          "python3",
+          container.image,
+          ...helper,
+        ],
+        input,
+        60_000,
+        process.env,
+      );
+  }
+  if (r.code !== 0) {
     const cause =
-      (r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
-        ? "python3 is not installed on the workbench host"
-        : (r.error?.message ?? r.stderr?.trim().split("\n").pop());
+      r.error?.code === "ENOENT"
+        ? `${container ? "docker" : "python3"} is not installed on the workbench host`
+        : (r.error?.message ??
+          r.stderr
+            .trim()
+            .split("\n")
+            .filter((line) => line.trim() && !line.startsWith("Run 'docker"))
+            .pop());
     throw new DomainError(
       `Secure session file operation failed${cause ? `: ${cause}` : ""}`,
       500,
@@ -112,124 +155,46 @@ export function sessionFile(
   if (result.error) throw new DomainError(result.error, result.status);
   return result;
 }
-function portableSessionFile(
-  root: string,
-  path: string,
-  write?: Write,
-): SessionFile {
-  const parts = path.split("/");
-  if (
-    !path ||
-    path.startsWith("/") ||
-    parts.some((p) => ["", "..", ".", ".git"].includes(p)) ||
-    /[\\\0:]/.test(path)
-  )
-    throw new DomainError("Invalid session path", 403);
-  const directories = parts
-    .slice(0, -1)
-    .map((_, i) => join(root, ...parts.slice(0, i + 1)));
-  const file = join(root, ...parts);
-  // Junctions and symlinks both report as symbolic links to lstat.
-  const verify = (depth = directories.length) => {
-    for (const directory of [root, ...directories.slice(0, depth)]) {
-      const info = lstatSync(directory);
-      if (!info.isDirectory() || info.isSymbolicLink())
-        throw new DomainError("Session path is unavailable or unsafe", 403);
-    }
-  };
-  const unsafe = (error: unknown): never => {
-    if (error instanceof DomainError) throw error;
-    throw new DomainError("Session path is unavailable or unsafe", 403);
-  };
-  try {
-    verify(0);
-    if (write)
-      for (const [i, directory] of directories.entries()) {
-        try {
-          mkdirSync(directory, 0o755);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        }
-        verify(i + 1);
-      }
-    verify();
-    let old: Buffer | undefined;
-    let fd: number | undefined;
-    try {
-      fd = openSync(file, "r");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (fd !== undefined)
-      try {
-        const info = fstatSync(fd, { bigint: true });
-        const link = lstatSync(file, { bigint: true });
-        verify();
-        if (
-          !info.isFile() ||
-          info.nlink !== 1n ||
-          link.isSymbolicLink() ||
-          link.ino !== info.ino ||
-          link.dev !== info.dev
-        )
-          throw new DomainError(
-            "Expected an unlinked regular session file",
-            403,
-          );
-        if (info.size > limit)
-          throw new DomainError("File is too large for the editor", 400);
-        const buffer = Buffer.alloc(limit + 1);
-        let length = 0;
-        for (let n; length <= limit; length += n)
-          if (!(n = readSync(fd, buffer, length, limit + 1 - length, null)))
-            break;
-        if (length > limit)
-          throw new DomainError("File is too large for the editor", 400);
-        old = buffer.subarray(0, length);
-      } finally {
-        closeSync(fd);
-      }
-    const version = old ? sha256(old) : "missing";
-    let data: Buffer;
-    if (!write) {
-      if (!old) throw new DomainError("File not found", 404);
-      data = old;
-    } else {
-      if (version !== write.version)
-        throw new DomainError(
-          "File changed since it was opened; reload before saving",
-          409,
-        );
-      data = Buffer.from(write.content);
-      if (data.length > limit || data.includes(0))
-        throw new DomainError("Invalid editor content", 400);
-      const temp = join(
-        directories.at(-1) ?? root,
-        `.workbench-${randomUUID()}`,
-      );
-      const out = openSync(temp, "wx", 0o644);
-      try {
-        for (let offset = 0; offset < data.length; )
-          offset += writeSync(out, data, offset);
-        fsyncSync(out);
-      } finally {
-        closeSync(out);
-      }
-      try {
-        verify();
-        renameSync(temp, file);
-      } catch (error) {
-        rmSync(temp, { force: true });
-        throw error;
-      }
-    }
-    if (data.includes(0))
-      throw new DomainError("Binary files cannot be edited", 400);
-    return { path, content: data.toString("utf8"), version: sha256(data) };
-  } catch (error) {
-    return unsafe(error);
-  }
-}
-function sha256(data: Buffer) {
-  return createHash("sha256").update(data).digest("hex");
+function run(
+  executable: string,
+  args: string[],
+  input: string,
+  timeout: number,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  error?: NodeJS.ErrnoException;
+}> {
+  return new Promise((done) => {
+    const proc = spawn(executable, args, {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout,
+    });
+    const stdout: Buffer[] = [];
+    let size = 0;
+    let stderr = "";
+    let error: NodeJS.ErrnoException | undefined;
+    proc.stdout.on("data", (data: Buffer) => {
+      size += data.length;
+      if (size > 8 * 1024 * 1024) proc.kill();
+      else stdout.push(data);
+    });
+    proc.stderr.on("data", (data) => {
+      stderr = (stderr + data).slice(-10_000);
+    });
+    proc.stdin.on("error", () => {});
+    proc.on("error", (e) => (error = e));
+    proc.on("close", (code) =>
+      done({
+        code: error ? null : code,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr,
+        error,
+      }),
+    );
+    proc.stdin.end(input);
+  });
 }

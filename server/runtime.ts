@@ -893,10 +893,12 @@ export class Runtime {
   ) {
     if (!definition.setupCache) return;
     idSchema.parse(projectId);
-    const inputs = definition.setupCache.inputs.map((path) => [
-      path,
-      this.read(id, path).version,
-    ]);
+    const inputs = await Promise.all(
+      definition.setupCache.inputs.map(async (path) => [
+        path,
+        (await this.read(id, path)).version,
+      ]),
+    );
     const imageId = await this.docker([
       "inspect",
       "--format",
@@ -2319,14 +2321,25 @@ export class Runtime {
     visit(root);
     return files.sort();
   }
-  read(id: string, path: string) {
+  async read(id: string, path: string) {
     idSchema.parse(id);
-    return sessionFile(this.repo(id), path);
+    return sessionFile(this.repo(id), path, undefined, this.fileHelper(id));
   }
   async write(id: string, path: string, content: string, version: string) {
     return this.lock(id, async () =>
-      sessionFile(this.repo(id), path, { content, version }),
+      sessionFile(
+        this.repo(id),
+        path,
+        { content, version },
+        this.fileHelper(id),
+      ),
     );
+  }
+  /** Windows has no openat, so its file helper runs in a Linux container. */
+  private fileHelper(id: string) {
+    return process.platform === "win32"
+      ? { image: this.config.image, user: runtimeUser, runtime: this.name(id) }
+      : undefined;
   }
   async checkpoint(id: string, label: string, message?: string) {
     return this.lock(id, async () => {

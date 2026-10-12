@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Runtime, hash } from "../server/runtime.ts";
+import { sessionFileBoundary, sessionFileRace } from "./session-files.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
@@ -27,16 +28,19 @@ test("file boundary rejects traversal, git writes, symlinks, special files and s
     mkdirSync(runtime.repo("session"), { recursive: true });
     writeFileSync(resolve(runtime.repo("session"), "file.txt"), "original");
     symlinkSync("/etc", resolve(runtime.repo("session"), "escape"));
-    assert.throws(() => runtime.read("session", "../file.txt"));
-    assert.throws(() => runtime.read("session", "escape/passwd"));
-    assert.throws(() => runtime.read("session", ".git/config"));
+    await assert.rejects(runtime.read("session", "../file.txt"));
+    await assert.rejects(runtime.read("session", "escape/passwd"));
+    await assert.rejects(runtime.read("session", ".git/config"));
     assert.throws(() => runtime.directory("../other"));
-    const old = runtime.read("session", "file.txt");
+    const old = await runtime.read("session", "file.txt");
     await runtime.write("session", "file.txt", "changed", old.version);
     await assert.rejects(
       runtime.write("session", "file.txt", "stale", old.version),
     );
-    assert.equal(runtime.read("session", "file.txt").content, "changed");
+    assert.equal(
+      (await runtime.read("session", "file.txt")).content,
+      "changed",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -333,13 +337,13 @@ test("editor rejects hard links and binary writes without changing files", async
     mkdirSync(r.repo("session"), { recursive: true });
     const target = resolve(r.repo("session"), "file.txt");
     writeFileSync(target, "original");
-    const old = r.read("session", "file.txt");
+    const old = await r.read("session", "file.txt");
     await assert.rejects(
       r.write("session", "file.txt", "binary\u0000content", old.version),
     );
     assert.equal(readFileSync(target, "utf8"), "original");
     fs.linkSync(target, resolve(r.repo("session"), "hardlink.txt"));
-    assert.throws(() => r.read("session", "hardlink.txt"));
+    await assert.rejects(r.read("session", "hardlink.txt"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2208,71 +2212,7 @@ test("setup cache rejects tracked source and input links and never caches a fail
   }
 });
 
-test("session files keep the same boundary with and without Python openat", async () => {
-  const { sessionFile } = await import("../server/files.ts");
-  const fs = await import("node:fs");
-  for (const portable of [false, true]) {
-    const root = mkdtempSync(resolve(tmpdir(), "workbench-session-file-"));
-    try {
-      const repo = resolve(root, "repo");
-      mkdirSync(resolve(repo, "dir"), { recursive: true });
-      writeFileSync(resolve(repo, "dir", "file.txt"), "original");
-      symlinkSync("/etc", resolve(repo, "escape"));
-      symlinkSync(resolve(repo, "dir", "file.txt"), resolve(repo, "link.txt"));
-      fs.linkSync(resolve(repo, "dir", "file.txt"), resolve(root, "outside"));
-      for (const path of ["../x", "escape/passwd", ".git/config", "link.txt"])
-        assert.throws(() => sessionFile(repo, path, undefined, portable));
-      assert.throws(
-        () => sessionFile(repo, "dir/file.txt", undefined, portable),
-        /unlinked regular/,
-      );
-      fs.rmSync(resolve(root, "outside"));
-      const old = sessionFile(repo, "dir/file.txt", undefined, portable);
-      assert.equal(old.content, "original");
-      assert.throws(
-        () => sessionFile(repo, "missing.txt", undefined, portable),
-        /File not found/,
-      );
-      sessionFile(
-        repo,
-        "dir/file.txt",
-        { ...old, content: "changed" },
-        portable,
-      );
-      assert.throws(
-        () =>
-          sessionFile(repo, "dir/file.txt", { ...old, content: "x" }, portable),
-        /File changed/,
-      );
-      const created = sessionFile(
-        repo,
-        "new/deep/file.txt",
-        { content: "new", version: "missing" },
-        portable,
-      );
-      assert.equal(
-        readFileSync(resolve(repo, "new/deep/file.txt"), "utf8"),
-        "new",
-      );
-      assert.equal(
-        sessionFile(repo, "new/deep/file.txt", undefined, portable).version,
-        created.version,
-      );
-      assert.equal(
-        sessionFile(repo, "dir/file.txt", undefined, portable).version,
-        sessionFile(repo, "dir/file.txt", undefined, !portable).version,
-      );
-      assert.deepEqual(
-        fs.readdirSync(resolve(repo, "dir")).filter((n) => n.startsWith(".")),
-        [],
-      );
-      assert.throws(
-        () =>
-          sessionFile(resolve(root, "absent"), "file.txt", undefined, portable),
-        /unavailable or unsafe/,
-      );
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
-});
+test("session files reject .git aliases, links and stale writes", () =>
+  sessionFileBoundary());
+test("session file reads never follow a concurrently swapped directory link", () =>
+  sessionFileRace(200));
