@@ -66,6 +66,23 @@ const savedData = z.object({
   savedFrom: idSchema,
 });
 const deliveryLease = 120_000;
+/**
+ * The last address an open command printed on the port's own origin. Anything
+ * else is ignored, so the command cannot send the owner elsewhere.
+ */
+export function openAddress(output: string, origin: string) {
+  const expected = new URL(origin).origin;
+  return output
+    .split(/\s+/)
+    .filter((word) => {
+      try {
+        return /^https?:\/\//.test(word) && new URL(word).origin === expected;
+      } catch {
+        return false;
+      }
+    })
+    .at(-1);
+}
 export function createApp(
   store: Store,
   config: Config,
@@ -914,6 +931,36 @@ export function createApp(
     url.searchParams.set("token", token);
     store.put("environments", { ...e, lastUsedAt: now() });
     return c.json({ url: url.toString() });
+  });
+  // Opens a port in its own tab, at the address the definition's open command
+  // prints (for example a development sign-in link) or the port's own origin.
+  app.post("/api/sessions/:id/open", async (c) => {
+    const s = session(c);
+    const port = z
+      .number()
+      .int()
+      .parse((await c.req.json()).port);
+    const e = env(s);
+    const service = e.services.find((x) => x.port === port);
+    ensure(
+      e.status === "ready" &&
+        (!e.preview || e.preview.status === "ready") &&
+        service?.url,
+      "This port cannot be opened in its own tab",
+      409,
+    );
+    store.put("environments", { ...e, lastUsedAt: now() });
+    if (!e.definition.open?.[port]) return c.json({ url: service.url });
+    const r = await call(s, "open", { port });
+    const url = openAddress(r.output, service.url);
+    ensure(
+      r.code === 0 && url,
+      r.code === 0
+        ? `The open command printed no address on ${new URL(service.url).origin}`
+        : `The open command failed (${r.code}): ${redact(r.output).trim().slice(-500)}`,
+      502,
+    );
+    return c.json({ url });
   });
   app.patch("/api/settings", async (c) => {
     const b = z

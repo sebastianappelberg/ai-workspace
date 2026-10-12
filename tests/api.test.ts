@@ -4,6 +4,7 @@ import { Store, entity } from "../server/store.ts";
 import { Domain, DomainError } from "../server/domain.ts";
 import {
   createApp,
+  openAddress,
   previewAccess,
   previewHost,
   previewTarget,
@@ -1507,5 +1508,63 @@ test("the worker names new sessions after their opening request unless the owner
   assert.deepEqual(
     await (await request("/api/worker/titles", "POST", {}, worker)).json(),
     [],
+  );
+});
+
+test("open in tab uses the port's origin or the address its open command prints there", async () => {
+  const { store, session, request, gateway, calls } = setup();
+  const origin = `http://s-${session.id}.localhost:41000`;
+  const environment = store.require("environments", session.id);
+  store.put("environments", {
+    ...environment,
+    status: "ready",
+    services: [{ port: 5173, target: "http://127.0.0.1:41000", url: origin }],
+  });
+  const open = () =>
+    request(`/api/sessions/${session.id}/open`, "POST", { port: 5173 });
+  assert.deepEqual(await (await open()).json(), { url: origin });
+  assert.equal(calls.filter((c) => c.op === "open").length, 0);
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    definition: { ...environment.definition, open: { "5173": "sign-in" } },
+  });
+  let output = "";
+  const call = gateway.call.bind(gateway);
+  gateway.call = async (op, ...rest) =>
+    op === "open" ? { code: 0, output } : call(op, ...rest);
+  // A sign-in link is returned to the owner as printed, never redacted.
+  output = `Workspace: ${origin}\nSign in once with: ${origin}/auth/local?key=abc\n`;
+  assert.deepEqual(await (await open()).json(), {
+    url: `${origin}/auth/local?key=abc`,
+  });
+  // Addresses elsewhere are never opened.
+  output = "http://evil.example/auth/local?key=abc";
+  const elsewhere = await open();
+  assert.equal(elsewhere.status, 502);
+  assert.match((await elsewhere.json()).error, /printed no address/);
+  assert.equal(
+    (
+      await request(
+        `/api/sessions/${session.id}/open`,
+        "POST",
+        { port: 5173 },
+        {
+          cookie: "",
+        },
+      )
+    ).status,
+    401,
+  );
+});
+test("open addresses must be on the expected origin", () => {
+  const origin = "http://s-a.localhost:41000";
+  assert.equal(
+    openAddress(`${origin}/x then http://s-a.localhost:41001/y`, origin),
+    `${origin}/x`,
+  );
+  assert.equal(openAddress("/data/.env.local not-a-url", origin), undefined);
+  assert.equal(
+    openAddress(`http://s-a.localhost:41000.evil.example/`, origin),
+    undefined,
   );
 });

@@ -549,6 +549,9 @@ try {
     console.log(
       `Local configuration: ${config.envFile}\nSign in once with: ${localSignIn(config.origin, config.workerToken)}\nOpen the workspace with npm run local. Agent readiness: npm run local:doctor.`,
     );
+  // Only the link, for an environment's open command (Open in tab).
+  else if (action === "sign-in")
+    console.log(localSignIn(config.origin, config.workerToken));
   else if (action === "doctor") {
     const checks = await localChecks(config);
     for (const c of checks)

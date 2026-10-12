@@ -205,6 +205,15 @@ async function operate(operation: string, id: string, input: any) {
       return runtime.restore(id, z.string().parse(input.revision));
     case "command":
       return runtime.exec(id, z.string().max(20_000).parse(input.script));
+    case "open": {
+      const script = e.definition.open?.[z.number().int().parse(input.port)];
+      ensure(
+        e.status === "ready" && script,
+        "No open command for this port",
+        409,
+      );
+      return runtime.open(id, script);
+    }
     case "interrupt":
       await interruptSession(id);
       return { ok: true };

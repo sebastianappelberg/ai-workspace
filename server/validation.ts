@@ -76,6 +76,9 @@ export const definitionSchema = z
       .strict()
       .optional(),
     ports: z.array(z.number().int().min(1024).max(65535)).max(8),
+    open: z
+      .record(z.string().regex(/^\d{4,5}$/), z.string().min(1).max(2000))
+      .optional(),
     services: z
       .array(
         z
@@ -160,6 +163,10 @@ export const definitionSchema = z
       new Set(v.services.map((s) => s.name)).size === v.services.length &&
       new Set(v.ports).size === v.ports.length,
     "Service names and preview ports must be unique",
+  )
+  .refine(
+    (v) => Object.keys(v.open ?? {}).every((p) => v.ports.includes(Number(p))),
+    "Open commands must name declared preview ports",
   )
   .refine((v) => {
     const names = dataVolumes(v);

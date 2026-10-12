@@ -93,6 +93,12 @@ const gateway: Gateway = {
         ],
         definition: e.definition,
       };
+    // A definition's open command printing a sign-in link on the port's origin.
+    if (op === "open")
+      return {
+        code: 0,
+        output: `Sign in once with: ${e.services[0].url}/auth/local?key=fixture\n`,
+      };
     if (op === "save-data")
       return {
         snapshot: `s${Date.now().toString(36)}`,

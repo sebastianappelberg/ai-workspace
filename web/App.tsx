@@ -2612,7 +2612,35 @@ function Workbench({
                           <Icon icon={RotateCw} />
                         </button>
                         {(!e.preview || e.preview.status === "ready") &&
-                          e.services.find((x) => x.port === port)?.url && (
+                          e.services.find((x) => x.port === port)?.url &&
+                          (e.definition.open?.[port] ? (
+                            <button
+                              className="open-tab"
+                              title="Open the running application in its own tab at the address its open command prints, such as a sign-in link"
+                              onClick={() => {
+                                // Opened before the request, so popup blockers
+                                // still see the click.
+                                const tab = window.open("", "_blank");
+                                void action(async () => {
+                                  try {
+                                    const { url } = await api<{
+                                      url: string;
+                                    }>(path + "/open", "POST", { port });
+                                    if (tab) {
+                                      tab.opener = null;
+                                      tab.location.href = url;
+                                    } else
+                                      window.open(url, "_blank", "noopener");
+                                  } catch (error) {
+                                    tab?.close();
+                                    throw error;
+                                  }
+                                });
+                              }}
+                            >
+                              Open in tab <Icon icon={ArrowUpRight} />
+                            </button>
+                          ) : (
                             <a
                               className="open-tab"
                               href={
@@ -2624,7 +2652,7 @@ function Workbench({
                             >
                               Open in tab <Icon icon={ArrowUpRight} />
                             </a>
-                          )}
+                          ))}
                         {e.definition.refresh && (
                           <details
                             className="preview-actions"

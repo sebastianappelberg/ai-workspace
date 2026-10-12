@@ -1629,9 +1629,12 @@ test("definitions validate data volumes, seeds and engines with reserved names",
       volumes: [{ name: "home", mount: "/data" }],
       seed: "npm run seed",
       engine: { preload: ["workspace-agent:local"] },
+      open: { "5173": "npm run -s sign-in" },
     }).success,
   );
   for (const invalid of [
+    { open: { "3000": "npm run -s sign-in" } },
+    { open: { "5173": "" } },
     { volumes: [{ name: "home", mount: "/home/agent" }] },
     { volumes: [{ name: "home", mount: "/var/lib/docker" }] },
     { volumes: [{ name: "Home", mount: "/data" }] },

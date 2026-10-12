@@ -36,6 +36,12 @@ export interface EnvironmentDefinition {
   /** Reuse ignored dependency directories when these setup inputs and image match. */
   setupCache?: { inputs: string[]; directories: string[] };
   ports: number[];
+  /**
+   * Per preview port, a command run in the runtime when the owner opens that
+   * port in its own tab. It prints the address to open on the port's own
+   * origin, such as a sign-in link carrying a development token.
+   */
+  open?: Record<string, string>;
   services: Service[];
   variables: Record<string, string>;
   idleMinutes: number;

@@ -1785,6 +1785,65 @@ test("project data saves, resets and opens the preview in its own tab", async ({
     .poll(async () => (await request.get("/api/test/data-resets")).json())
     .toContain(session.id);
 });
+test("open in tab follows the address an open command prints", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Token app" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      definition: {
+        ...project.definition,
+        open: { [project.definition.ports[0]]: "npm run -s sign-in" },
+      },
+    },
+  });
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Open the signed-in app",
+        requestId: "open-command",
+      },
+    })
+  ).json();
+  expect(
+    (
+      await request.post("/api/test/review-step", {
+        headers,
+        data: { sessionId: session.id },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Start environment", exact: true })
+    .click();
+  const popup = page.waitForEvent("popup");
+  await page.getByRole("button", { name: "Open in tab" }).click();
+  const tab = await popup;
+  await expect
+    .poll(() => tab.url())
+    .toMatch(
+      new RegExp(
+        `^http://s-${session.id}[.]localhost:[0-9]+/auth/local[?]key=fixture$`,
+      ),
+    );
+});
 test("the workspace reports updates of its own checkout until dismissed", async ({
   baseURL,
   page,

@@ -2509,6 +2509,21 @@ export class Runtime {
       output: redact(r.stdout + "\n" + r.stderr).slice(-100_000),
     };
   }
+  /**
+   * Runs a definition's open command for the owner. Its output is returned
+   * unredacted and never logged: it may carry the application's sign-in link.
+   */
+  async open(id: string, script: string) {
+    const r = await this.run(
+      "docker",
+      ["exec", this.name(id), "sh", "-c", script],
+      { timeout: 60_000 },
+    );
+    return {
+      code: r.code,
+      output: (r.stdout + "\n" + r.stderr).slice(-20_000),
+    };
+  }
   async logs(id: string) {
     const logs = resolve(this.directory(id), "logs");
     if (!existsSync(logs)) return [];
