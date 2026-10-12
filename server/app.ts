@@ -9,6 +9,7 @@ import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import {
   authenticated,
+  validOwnerOrigin,
   installAuth,
   secureEqual,
   digest,
@@ -217,7 +218,7 @@ export function createApp(
     c.set("owner", owner);
     if (
       !["GET", "HEAD"].includes(c.req.method) &&
-      c.req.header("origin") !== config.origin
+      !validOwnerOrigin(c.req.raw.headers, config)
     )
       return c.json({ error: "Invalid origin" }, 403);
     await next();

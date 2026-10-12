@@ -13,6 +13,7 @@ import {
   localOwnerCookie,
   localOwnerKey,
   previewOwnerToken,
+  validOwnerOrigin,
 } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
@@ -1216,6 +1217,54 @@ test("inside a workbench preview, the enclosing workbench's owner header signs i
     200,
   );
   assert.equal((await state({ "x-workbench-owner": "guess" })).status, 401);
+  const publicOrigin = "http://s-session-p-3080.preview.localhost:3080";
+  const forwarded = {
+    origin: publicOrigin,
+    "x-forwarded-host": new URL(publicOrigin).host,
+    "x-forwarded-proto": "http",
+  };
+  const createProject = (headers: Record<string, string>) =>
+    vouched.request(config.origin + "/api/projects", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ name: "Embedded project" }),
+    });
+  assert.equal(
+    (
+      await createProject({
+        ...forwarded,
+        "x-workbench-owner": "session-owner",
+      })
+    ).status,
+    201,
+  );
+  assert.equal(
+    (await createProject({ ...forwarded, "x-workbench-owner": "guess" }))
+      .status,
+    401,
+  );
+  assert.equal(
+    (await createProject({ ...forwarded, cookie: ownerCookie })).status,
+    403,
+  );
+  assert.equal(
+    (
+      await createProject({
+        ...forwarded,
+        origin: "http://evil.example",
+        "x-workbench-owner": "session-owner",
+      })
+    ).status,
+    403,
+  );
+  // Terminals use the same origin check with the forwarded handshake headers.
+  assert.equal(
+    validOwnerOrigin(
+      new Headers({ ...forwarded, "x-workbench-owner": "session-owner" }),
+      { ...config, previewOwner: "session-owner" },
+    ),
+    true,
+  );
   // Without an enclosing workbench the header means nothing.
   const { app } = setup();
   assert.equal(

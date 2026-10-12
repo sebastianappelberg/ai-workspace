@@ -7,7 +7,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { Store, entity } from "./store.ts";
 import { hostNoticeSchema } from "./validation.ts";
 import { migrate } from "./migrations.ts";
-import { readConfig, authenticated } from "./auth.ts";
+import { readConfig, authenticated, validOwnerOrigin } from "./auth.ts";
 import { createApp } from "./app.ts";
 import { WorkerGateway } from "./gateway.ts";
 import { createGitHubConnection } from "./github.ts";
@@ -50,7 +50,6 @@ server.on("upgrade", async (req, socket, head) => {
   if (preview.upgrade(req, socket, head)) return;
   if (ui?.socket(req)) return;
   try {
-    if (req.headers.origin !== config.origin) throw new Error("Origin denied");
     const path = /^\/api\/sessions\/([a-zA-Z0-9-]+)\/terminal$/.exec(
       req.url || "",
     );
@@ -63,6 +62,8 @@ server.on("upgrade", async (req, socket, head) => {
         }),
       },
     } as any;
+    if (!validOwnerOrigin(c.req.raw.headers, config))
+      throw new Error("Origin denied");
     const owner = authenticated(c, store, config);
     if (!owner) throw new Error("Unauthorized");
     const session = domain.session(path[1], owner);

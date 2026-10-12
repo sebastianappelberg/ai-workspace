@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -11,7 +11,8 @@ import { engineDnsLauncher, engineDnsServer } from "../../server/engine-dns.ts";
 import { saveProjectData } from "../../server/data-snapshots.ts";
 import { command } from "../../server/execution.ts";
 import { builtinCaches } from "../../server/validation.ts";
-import { createApp } from "../../server/app.ts";
+import { createApp, previewGrant } from "../../server/app.ts";
+import { previewDoors } from "../../server/preview.ts";
 import { Store, entity } from "../../server/store.ts";
 import { defaultDefinition } from "../../shared/types.ts";
 import type { EnvironmentDefinition, Project } from "../../shared/types.ts";
@@ -247,7 +248,7 @@ test("caches and data volumes belong to the runtime user, and project data start
   }
 });
 
-test("a stable preview port is reachable on loopback and survives replacing the runtime", async () => {
+test("a stable preview door protects the runtime and survives replacing it", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-port-")),
     r = new Runtime({
       root,
@@ -263,19 +264,58 @@ test("a stable preview port is reachable on loopback and survives replacing the 
     start: "python3 -m http.server 4173 --bind 0.0.0.0",
   };
   const project = projectFor(`port-project-${id}`, definition);
+  const store = new Store();
+  const doors = previewDoors(store, {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    dataDir: root,
+  });
   try {
     const f = fixture(id, definition, project);
     const state = await r.prepare(f.session, f.environment, project);
     const port = state.publicPorts![4173];
     assert.ok(port >= 43100 && port <= 43199);
-    assert.deepEqual(state.services, [
-      {
-        port: 4173,
-        target: `http://127.0.0.1:${port}`,
-        url: `http://s-${id}.localhost:${port}`,
-      },
-    ]);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+    const service = state.services[0];
+    assert.equal(service.port, 4173);
+    assert.equal(service.url, `http://s-${id}.localhost:${port}`);
+    assert.notEqual(new URL(service.target).port, String(port));
+    assert.equal((await fetch(service.target)).status, 200);
+    store.put("environments", { ...f.environment, ...state });
+    doors.reconcile();
+    for (let attempt = 0; !doors.listening(port) && attempt < 100; attempt++)
+      await new Promise((done) => setTimeout(done, 10));
+    assert.ok(doors.listening(port));
+    const visit = (path: string, cookie?: string) =>
+      new Promise<{ status: number; cookie?: string }>((done, fail) => {
+        const req = request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path,
+            headers: {
+              host: new URL(service.url!).host,
+              ...(cookie ? { cookie } : {}),
+            },
+          },
+          (response) => {
+            response.resume();
+            response.on("end", () =>
+              done({
+                status: response.statusCode!,
+                cookie: response.headers["set-cookie"]?.[0].split(";")[0],
+              }),
+            );
+          },
+        );
+        req.on("error", fail);
+        req.end();
+      });
+    assert.equal((await visit("/")).status, 401);
+    const grant = previewGrant(store, id, 4173, "owner", 60_000, true);
+    const entered = await visit(`/__auth?token=${grant}`);
+    assert.equal(entered.status, 302);
+    const cookie = entered.cookie!;
+    assert.equal((await visit("/", cookie)).status, 200);
     assert.equal(
       await exec(r, id, "printenv WORKBENCH_PUBLIC_URL_4173"),
       `http://s-${id}.localhost:${port}`,
@@ -290,8 +330,15 @@ test("a stable preview port is reachable on loopback and survives replacing the 
       project,
     );
     assert.equal(replaced.publicPorts![4173], port);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+    assert.equal(replaced.services[0].url, service.url);
+    assert.notEqual(new URL(replaced.services[0].target).port, String(port));
+    store.put("environments", { ...f.environment, ...replaced });
+    doors.reconcile();
+    assert.equal((await visit("/", cookie)).status, 200);
+    assert.equal((await visit("/")).status, 401);
   } finally {
+    doors.close();
+    store.close();
     await cleanup(r, [id], cacheVolumes(project.id));
     rmSync(root, { recursive: true, force: true });
   }

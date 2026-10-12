@@ -22,7 +22,7 @@ function stripGatewayCookies(request: ClientRequest) {
     .split(";")
     .filter(
       (part) =>
-        !/^\s*(?:workbench_preview|workbench_door|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
+        !/^\s*(?:workbench_preview|workbench_door(?:_\d+)?|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
           part,
         ),
     )
@@ -44,11 +44,25 @@ function vouch(
   config: Config,
   sessionId: string,
   role: PreviewRole,
+  protocol: string,
 ): Record<string, string> {
   delete req.headers[ownerHeader];
-  return role === "owner" && config.workerToken
-    ? { [ownerHeader]: previewOwnerToken(config.workerToken, sessionId) }
-    : {};
+  // Never extend forwarding information supplied by preview code or browsers.
+  for (const name of [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+  ])
+    delete req.headers[name];
+  return {
+    "x-forwarded-host": req.headers.host || "",
+    "x-forwarded-proto": protocol.replace(/:$/, ""),
+    ...(role === "owner" && config.workerToken
+      ? { [ownerHeader]: previewOwnerToken(config.workerToken, sessionId) }
+      : {}),
+  };
 }
 
 export function previewGateway(store: Store, config: Config) {
@@ -76,7 +90,16 @@ export function previewGateway(store: Store, config: Config) {
         ...env,
         lastUsedAt: new Date().toISOString(),
       });
-      return { target: service.target, headers: vouch(req, config, id, role) };
+      return {
+        target: service.target,
+        headers: vouch(
+          req,
+          config,
+          id,
+          role,
+          new URL(config.previewOrigin!).protocol,
+        ),
+      };
     }
   }
   proxy.on("proxyReq", (p) => {
@@ -128,7 +151,8 @@ export function previewGateway(store: Store, config: Config) {
   };
 }
 
-const doorCookie = "workbench_door";
+// Cookies are shared across a hostname's ports; each door needs its own.
+const doorCookie = (port: number) => `workbench_door_${port}`;
 /**
  * The door is each session's own address (s-SESSION.localhost:PORT, the
  * runtime's WORKBENCH_PUBLIC_URL_<port>): the workbench listens on that port
@@ -193,7 +217,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
         store,
         found.env.id,
         found.service.port,
-        cookies(req)[doorCookie],
+        cookies(req)[doorCookie(listening)],
       );
     if (role) {
       const last = touched.get(found.env.id) ?? 0;
@@ -206,7 +230,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       }
       const value = String(req.headers.cookie || "")
         .split(";")
-        .filter((part) => !part.trim().startsWith(`${doorCookie}=`))
+        .filter((part) => !/^\s*workbench_door(?:_\d+)?\s*=/.test(part))
         .join(";");
       if (value.trim()) req.headers.cookie = value;
       else delete req.headers.cookie;
@@ -225,7 +249,13 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
         "This preview is not running. Open its session in the workbench to start it.",
       );
     }
-    const url = new URL(req.url || "/", "http://door");
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", "http://door");
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      return res.end("Invalid preview address");
+    }
     if (url.pathname === "/__auth" && ours) {
       const grant = previewExchange(
         store,
@@ -242,7 +272,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       }
       res.writeHead(302, {
         // The application's subdomains, such as its own previews, share it.
-        "Set-Cookie": `${doorCookie}=${grant.cookie}; Domain=${found.home.hostname}; Path=/; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+        "Set-Cookie": `${doorCookie(listening)}=${grant.cookie}; Domain=${found.home.hostname}; Path=/; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
         Location: /^\/(?![/\\])/.test(to) ? to : "/",
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
@@ -270,7 +300,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
     }
     proxy.web(req, res, {
       target: found.service.target,
-      headers: vouch(req, config, found.env.id, role),
+      headers: vouch(req, config, found.env.id, role, found.home.protocol),
     });
   }
   function upgrade(
@@ -299,7 +329,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       return socket.destroy();
     proxy.ws(req, socket, head, {
       target: found.service.target,
-      headers: vouch(req, config, found.env.id, role),
+      headers: vouch(req, config, found.env.id, role, found.home.protocol),
     });
   }
   /** Listens on every session address in use and closes the rest. */

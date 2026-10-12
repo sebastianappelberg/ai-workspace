@@ -121,6 +121,21 @@ export function authenticated(
     return;
   return value.login;
 }
+/** A verified preview proxy supplies the browser's public origin. */
+export function validOwnerOrigin(headers: Headers, config: Config) {
+  const origin = headers.get("origin");
+  if (origin === config.origin) return true;
+  const vouched = headers.get(ownerHeader);
+  return !!(
+    config.devAuth &&
+    config.previewOwner &&
+    vouched &&
+    secureEqual(vouched, config.previewOwner) &&
+    origin &&
+    origin ===
+      `${headers.get("x-forwarded-proto")}://${headers.get("x-forwarded-host")}`
+  );
+}
 export function installAuth(
   app: Hono<any>,
   store: Store,

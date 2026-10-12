@@ -94,6 +94,7 @@ test("a session's own address lets in its owner and share-link visitors only", a
     );
     // Other requests, and foreign hostnames, are simply refused.
     assert.equal((await get(doorPort, "/api", { host })).status, 401);
+    assert.equal((await get(doorPort, "http://[", { host })).status, 400);
     assert.equal(
       (await get(doorPort, "/", { ...page, host: `evil.example:${doorPort}` }))
         .status,
@@ -127,6 +128,8 @@ test("a session's own address lets in its owner and share-link visitors only", a
       host: `preview.${host}`,
       cookie: `${owner}; app=1`,
       "x-workbench-owner": "forged",
+      "x-forwarded-host": "evil.example",
+      "x-forwarded-proto": "https",
     });
     assert.equal(
       ownerView["x-workbench-owner"],
@@ -134,6 +137,8 @@ test("a session's own address lets in its owner and share-link visitors only", a
     );
     assert.equal(ownerView.cookie, "app=1");
     assert.equal(ownerView.host, `preview.${host}`);
+    assert.equal(ownerView["x-forwarded-host"], `preview.${host}`);
+    assert.equal(ownerView["x-forwarded-proto"], "http");
     // An unsafe return address falls back to the application's root.
     const elsewhere = previewGrant(
       store,
@@ -162,17 +167,65 @@ test("a session's own address lets in its owner and share-link visitors only", a
       );
     const visitor = await seen({
       host,
-      cookie: `workbench_door=${share}`,
+      cookie: `workbench_door_${doorPort}=${share}`,
       "x-workbench-owner": previewOwnerToken(config.workerToken!, session.id),
     });
     assert.equal(visitor["x-workbench-owner"], undefined);
     // Another session's grant opens nothing here.
     const other = previewGrant(store, "other", 5173, "owner", 60_000);
     assert.equal(
-      (await get(doorPort, "/x", { host, cookie: `workbench_door=${other}` }))
-        .status,
+      (
+        await get(doorPort, "/x", {
+          host,
+          cookie: `workbench_door_${doorPort}=${other}`,
+        })
+      ).status,
       401,
     );
+    // A second port on the same session hostname gets a separate cookie.
+    // Both cookies are sent by browsers, and neither reaches the application.
+    const secondPort = await freePort();
+    store.put("environments", {
+      ...ready,
+      services: [
+        ...ready.services,
+        {
+          ...ready.services[0],
+          port: 8080,
+          url: `http://${home}:${secondPort}`,
+        },
+      ],
+    });
+    doors.reconcile();
+    await new Promise((done) => setTimeout(done, 100));
+    const secondGrant = previewGrant(
+      store,
+      session.id,
+      8080,
+      "owner",
+      60_000,
+      true,
+    );
+    const secondEntry = await get(secondPort, `/__auth?token=${secondGrant}`, {
+      host: `${home}:${secondPort}`,
+      cookie: owner,
+    });
+    assert.equal(secondEntry.status, 302);
+    const secondCookie = secondEntry.headers["set-cookie"]![0].split(";")[0];
+    assert.notEqual(secondCookie.split("=")[0], owner.split("=")[0]);
+    for (const port of [doorPort, secondPort]) {
+      const response = await get(port, "/x", {
+        host: `${home}:${port}`,
+        cookie: `${owner}; ${secondCookie}; app=1`,
+      });
+      assert.equal(response.status, 200);
+      const headers = JSON.parse(response.body).headers;
+      assert.equal(headers.cookie, "app=1");
+      assert.equal(
+        headers["x-workbench-owner"],
+        previewOwnerToken(config.workerToken!, session.id),
+      );
+    }
     // A sleeping session has no door.
     store.put("environments", { ...ready, status: "sleeping" });
     assert.equal(

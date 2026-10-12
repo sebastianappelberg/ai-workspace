@@ -649,6 +649,44 @@ test("new sessions clone a shared mirror and fetch only upstream changes", async
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("preview addresses use the stable door port instead of Docker's published port", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-door-address-"));
+  const server = createServer((_request, response) => response.end("ready"));
+  try {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const target = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const docker = fakeDocker();
+    const r = new Runtime(
+      {
+        root,
+        repositoryRoot: root,
+        image: "agent",
+        previewPorts: [42100, 42199],
+      },
+      (cmd, args, options) =>
+        cmd === "docker" && args[0] === "port"
+          ? Promise.resolve({ code: 0, stdout: target.slice(7), stderr: "" })
+          : docker.run(cmd, args, options),
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [5173],
+      start: "preview",
+    };
+    const prepared = await r.prepareChecked(fixtureSession("door", definition));
+    assert.equal(prepared.error, undefined);
+    const state = r.state("door")!;
+    const port = state.publicPorts![5173];
+    assert.deepEqual(state.services, [
+      { port: 5173, target, url: `http://s-door.localhost:${port}` },
+    ]);
+    assert.notEqual(new URL(target).port, String(port));
+  } finally {
+    server.close();
+    server.closeAllConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("runtimes get project caches, stable preview ports, data volumes and a one-time seed", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-prepare-args-"));
   try {

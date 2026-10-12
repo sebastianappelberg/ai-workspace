@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Store, entity } from "../server/store.ts";
@@ -11,6 +11,7 @@ import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
 import { previewDoors, previewGateway } from "../server/preview.ts";
+import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
 import { WebSocketServer } from "ws";
 import { createGitHubConnection } from "../server/github.ts";
 // Each Playwright worker runs its own server on its own ports and data.
@@ -358,6 +359,22 @@ server.on("upgrade", (req, socket, head) => {
   if (!preview.upgrade(req, socket, head)) socket.destroy();
 });
 let notes = 0;
+// Model an app that authenticates the proxy's owner and checks browser origins.
+function nestedConfig(req: IncomingMessage) {
+  const session = store
+    .list("sessions")
+    .find(
+      (session) =>
+        req.headers["x-workbench-owner"] ===
+        previewOwnerToken(config.workerToken, session.id),
+    );
+  if (!session) return;
+  return {
+    ...config,
+    origin: `http://s-${session.id}.localhost:${doorPort}`,
+    previewOwner: previewOwnerToken(config.workerToken, session.id),
+  };
+}
 const application = createServer((req, res) => {
   // Whether the workbench vouched for the owner.
   if (req.url === "/whoami") {
@@ -365,6 +382,15 @@ const application = createServer((req, res) => {
     return;
   }
   if (req.url === "/note") {
+    const nested = nestedConfig(req);
+    if (
+      !nested ||
+      !validOwnerOrigin(new Headers(req.headers as HeadersInit), nested)
+    ) {
+      res.writeHead(403);
+      res.end("Invalid owner or origin");
+      return;
+    }
     notes++;
     res.end(String(notes));
     return;
@@ -376,7 +402,19 @@ const application = createServer((req, res) => {
     ws.onopen=()=>ws.send('warm');ws.onmessage=e=>document.querySelector('#socket').textContent=e.data;
   </script>`);
 });
-const ws = new WebSocketServer({ server: application });
+const ws = new WebSocketServer({
+  server: application,
+  verifyClient: ({ req }: { req: IncomingMessage }) => {
+    const nested = nestedConfig(req);
+    return (
+      !req.headers["x-workbench-owner"] ||
+      !!(
+        nested &&
+        validOwnerOrigin(new Headers(req.headers as HeadersInit), nested)
+      )
+    );
+  },
+});
 ws.on("connection", (socket) =>
   socket.on("message", () => socket.send("Preview WebSocket connected")),
 );

@@ -50,7 +50,7 @@ export interface RuntimeState {
   baseRevision: string;
   revision: string;
   branch: string;
-  services: { port: number; target: string }[];
+  services: { port: number; target: string; url?: string }[];
   previewRevision?: string;
   preview?: PreviewState;
   startup?: StartupTiming;
@@ -760,7 +760,7 @@ export class Runtime {
             target: `http://${this.config.publishHost || "127.0.0.1"}:${mapped}`,
             ...(this.config.publishHost
               ? {}
-              : { url: this.publicUrl(id, Number(mapped)) }),
+              : { url: this.publicUrl(id, state.publicPorts![port]) }),
           });
         }
         const attempt = hash(
