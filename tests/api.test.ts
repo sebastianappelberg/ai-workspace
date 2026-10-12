@@ -1082,6 +1082,52 @@ test("archived projects hide their sessions, reject new work and restore them un
     [other.id],
   );
 });
+test("preview owner credentials are redacted from stored evidence and diagnostics", async () => {
+  const { request, domain, store, project, session } = setup();
+  const job = domain.claim()!;
+  const credential = previewOwnerToken(config.workerToken!, session.id);
+  const content = [
+    `WORKBENCH_OWNER_TOKEN=${credential}`,
+    JSON.stringify({ WORKBENCH_OWNER_TOKEN: credential }),
+    JSON.stringify([`WORKBENCH_OWNER_TOKEN=${credential}`]),
+    `X-Workbench-Owner: ${credential}`,
+    JSON.stringify({ "x-workbench-owner": credential }),
+    "Preview ready on port 5173",
+  ].join("\n");
+  const recorded = await request(
+    `/api/worker/executions/${job.execution.id}/evidence`,
+    "POST",
+    {
+      leaseToken: job.execution.leaseToken,
+      artifact: {
+        kind: "test",
+        name: "Command output",
+        content,
+        mime: "text/plain",
+      },
+    },
+    { Authorization: "Bearer worker-test-secret" },
+  );
+  assert.equal(recorded.status, 200);
+  const artifact = store.latestArtifact(session.id, "test", "Command output")!;
+  const check = (value: string) => {
+    assert.ok(!value.includes(credential));
+    assert.ok(value.includes("[redacted]"));
+    assert.ok(value.includes("Preview ready on port 5173"));
+  };
+  check(artifact.content);
+  check(await (await request(`/api/artifacts/${artifact.id}`)).text());
+  // Diagnostics also protect evidence persisted before this redaction rule.
+  store.put("artifacts", { ...artifact, content });
+  for (const path of [
+    `/api/projects/${project.id}/diagnostics`,
+    `/api/sessions/${session.id}/diagnostics`,
+  ]) {
+    const response = await request(path);
+    assert.equal(response.status, 200);
+    check(await response.text());
+  }
+});
 test("harness activity is recorded in order, redacted, bounded and readable only within its session", async () => {
   const { request, domain, store, project, session } = setup();
   const job = domain.claim()!;

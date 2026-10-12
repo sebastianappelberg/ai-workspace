@@ -687,6 +687,25 @@ test("JSON credential fields and diagnostic bearer tokens are redacted", async (
   assert.ok(!value.includes("opaque-fixture"));
   assert.ok(!value.includes("private-password"));
 });
+test("preview owner credentials are redacted from environment, JSON and header output", () => {
+  const credential = "synthetic-preview-owner";
+  const formats = [
+    `WORKBENCH_OWNER_TOKEN=${credential}`,
+    `export workbench_owner_token = '${credential}'`,
+    JSON.stringify({ WORKBENCH_OWNER_TOKEN: credential, port: 5173 }),
+    JSON.stringify([`WORKBENCH_OWNER_TOKEN=${credential}`, "PORT=5173"]),
+    `X-Workbench-Owner: ${credential}`,
+    JSON.stringify({ "x-workbench-owner": credential, port: 5173 }),
+  ];
+  for (const input of formats) {
+    const safe = redact(input);
+    assert.ok(!safe.includes(credential));
+    assert.ok(safe.includes("[redacted]"));
+    assert.equal(redact(safe), safe);
+    if (input.startsWith("{") || input.startsWith("["))
+      assert.doesNotThrow(() => JSON.parse(safe));
+  }
+});
 
 test("manual mode belongs to each queued turn, so a follow-up cannot change active write permissions", () => {
   const { store, domain, session } = setup();
