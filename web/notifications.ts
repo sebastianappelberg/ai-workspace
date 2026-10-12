@@ -7,7 +7,8 @@ const enabledKey = "turn-notifications",
   // The tab and session the owner is looking at, shared so a background tab
   // stays quiet about the session that is focused in another tab.
   focusKey = "turn-notifications:focus",
-  tab = crypto.randomUUID(),
+  // Only tells open tabs apart; crypto.randomUUID() is missing on plain HTTP.
+  tab = Math.random().toString(36).slice(2),
   supported = "Notification" in window && isSecureContext,
   listeners = new Set<() => void>();
 

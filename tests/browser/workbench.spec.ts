@@ -2389,3 +2389,21 @@ test("turn notifications fire only for sessions the owner is not looking at", as
     .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
     .toBe(background.id);
 });
+test("the workspace starts on plain HTTP where notifications are unavailable", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "isSecureContext", { value: false });
+    delete (Crypto.prototype as Partial<Crypto>).randomUUID;
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(
+    page.getByRole("checkbox", {
+      name: "Notify when a turn finishes, asks a question or stops",
+    }),
+  ).toBeDisabled();
+  await expect(
+    page.getByText("They need HTTPS or localhost", { exact: false }),
+  ).toBeVisible();
+});
