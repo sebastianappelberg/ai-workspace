@@ -2279,3 +2279,113 @@ test("a queued session held by a restarting worker explains why, can be stopped 
     });
   }
 });
+test("turn notifications fire only for sessions the owner is not looking at", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.shown = [];
+    w.focused = true;
+    Document.prototype.hasFocus = () => w.focused;
+    w.Notification = class {
+      static permission = "default";
+      static requestPermission = async () =>
+        (w.Notification.permission = "granted");
+      onclick?: () => void;
+      constructor(title: string, options: NotificationOptions) {
+        w.shown.push(this);
+        Object.assign(this, { title, ...options });
+      }
+      close() {}
+    };
+  });
+  const state = await (await request.get("/api/state")).json();
+  const create = async (prompt: string) =>
+    (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: state.projects[0].id,
+          prompt,
+          requestId: prompt,
+        },
+      })
+    ).json();
+  const watched = await create("Notify watched session");
+  const background = await create("Notify background session");
+  const step = async (sessionId: string, data = {}) =>
+    expect(
+      (
+        await request.post("/api/test/review-step", {
+          headers,
+          data: { sessionId, ...data },
+        })
+      ).ok(),
+    ).toBe(true);
+  const shown = () =>
+    page.evaluate(() =>
+      (window as any).shown.map(({ title, body, tag }: any) => ({
+        title,
+        body,
+        tag,
+      })),
+    );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const toggle = page.getByRole("checkbox", {
+    name: "Notify when a turn finishes, asks a question or stops",
+  });
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page
+    .getByRole("button", { name: watched.title, exact: true })
+    .first()
+    .click();
+
+  // A turn ending in another session notifies; history loaded earlier does not.
+  await step(background.id);
+  await expect.poll(shown).toEqual([
+    {
+      title: background.title,
+      body: "Turn finished",
+      tag: `turn:${background.id}`,
+    },
+  ]);
+
+  // The focused session ends quietly.
+  await step(watched.id, { output: "Watched turn done" });
+  await expect(
+    page.getByRole("article").filter({ hasText: "Watched turn done" }),
+  ).toBeVisible();
+  expect(await shown()).toHaveLength(1);
+
+  // With another application in front, the selected session notifies too.
+  await request.post(`/api/sessions/${watched.id}/messages`, {
+    headers,
+    data: { content: "Ask me first", mode: "build", requestId: "ask" },
+  });
+  await expect(page.locator(".status-pill .status-dot")).toHaveClass(/queued/);
+  await page.evaluate(() => {
+    (window as any).focused = false;
+    dispatchEvent(new Event("blur"));
+  });
+  await step(watched.id, { output: "Which option?", question: true });
+  await expect
+    .poll(async () => (await shown()).at(-1))
+    .toEqual({
+      title: watched.title,
+      body: "Agent has a question",
+      tag: `turn:${watched.id}`,
+    });
+
+  // Clicking a notification opens its session.
+  await page.evaluate(() => (window as any).shown[0].onclick());
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
+    .toBe(background.id);
+});
