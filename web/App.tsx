@@ -4,6 +4,8 @@ import {
   useRef,
   useId,
   useState,
+  useMemo,
+  memo,
   lazy,
   Suspense,
   type FormEvent,
@@ -102,6 +104,8 @@ type Memory = {
   fileSearch?: string;
   showIgnored?: boolean;
 };
+type WorkbenchMemory = Omit<Memory, "draft" | "mode">;
+type ComposerMemory = Pick<Memory, "draft" | "mode">;
 const defaults: Memory = {
   draft: "",
   mode: "build",
@@ -132,6 +136,23 @@ const readDraft = (): NewSessionDraft => {
     return {};
   }
 };
+/** Why a queued session has not started, when it is the worker holding it back. */
+function heldBy(worker: State["worker"]) {
+  if (worker.status === "draining")
+    return "The worker restarts with changed code once running turns finish. Queued sessions start after that.";
+  if (worker.status !== "ready")
+    return "The worker is offline. Queued sessions start once it is running.";
+}
+/** A queued session the worker cannot start reads as waiting, not as running. */
+function StatusDot({ session: s, state }: { session: Session; state: State }) {
+  const held = s.status === "queued" && heldBy(state.worker);
+  return (
+    <span
+      className={`status-dot ${s.status}${held ? " held" : ""}`}
+      title={held || s.status}
+    />
+  );
+}
 function Icon({
   icon: Component,
   className = "",
@@ -192,10 +213,10 @@ export async function api<T = any>(
   if (!r.ok) throw new Error(value.error || `Request failed (${r.status})`);
   return value;
 }
-function Markdown({ content }: { content: string }) {
+const Markdown = memo(function Markdown({ content }: { content: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>;
-}
-function Review({ content }: { content: string }) {
+});
+const Review = memo(function Review({ content }: { content: string }) {
   try {
     const value = JSON.parse(
       content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim(),
@@ -244,7 +265,7 @@ function Review({ content }: { content: string }) {
     /* Incomplete streamed verdicts retain their readable response. */
   }
   return <Markdown content={content} />;
-}
+});
 function Modal({
   title,
   onClose,
@@ -570,7 +591,7 @@ export default function App() {
                     className={`session-link ${selected === s.id ? "selected" : ""}`}
                     onClick={() => choose(s.id)}
                   >
-                    <span className={`status-dot ${s.status}`} />
+                    <StatusDot session={s} state={state} />
                     <span className="sidebar-text">{s.title}</span>
                     <span className="session-initial">{s.title[0]}</span>
                     {["question", "blocked", "review"].includes(s.status) && (
@@ -665,14 +686,22 @@ export default function App() {
                 {n.message}
               </div>
             ))}
-            {state?.worker.status !== "ready" && (
+            {state?.worker.status === "draining" ? (
               <div className="notice">
-                <strong>Environments are offline</strong>
-                <p>
-                  Start the local worker with <code>npm run local:agents</code>{" "}
-                  to run agents and applications.
-                </p>
+                <strong>The worker is restarting</strong>
+                <p>{heldBy(state.worker)}</p>
               </div>
+            ) : (
+              state?.worker.status !== "ready" && (
+                <div className="notice">
+                  <strong>Environments are offline</strong>
+                  <p>
+                    Start the local worker with{" "}
+                    <code>npm run local:agents</code> to run agents and
+                    applications.
+                  </p>
+                </div>
+              )
             )}
             {notices.length > 0 && (
               <section className="attention">
@@ -762,7 +791,7 @@ export default function App() {
                       .slice(0, 4)
                       .map((s) => (
                         <button key={s.id} onClick={() => choose(s.id)}>
-                          <span className={`status-dot ${s.status}`} />
+                          <StatusDot session={s} state={state} />
                           <span>{s.title}</span>
                           <small>{s.status}</small>
                         </button>
@@ -1087,7 +1116,7 @@ function Switcher({
             tabIndex={-1}
             onClick={() => choose(s.id)}
           >
-            <span className={`status-dot ${s.status}`} />
+            <StatusDot session={s} state={state} />
             <span>
               {s.title}
               <small>
@@ -1576,7 +1605,9 @@ function ProjectSetup({
                           },
                           volume: "postgres",
                           mount: "/var/lib/postgresql/data",
-                          health: ["pg_isready -U workbench -d app"],
+                          health: [
+                            "pg_isready -h 127.0.0.1 -U workbench -d app",
+                          ],
                         },
                       ],
                       variables: {
@@ -1899,131 +1930,39 @@ function SettingsDialog({
     </Modal>
   );
 }
-function Workbench({
-  view,
-  project,
-  state,
+// Keep draft updates local: typing must not render the history or supporting panels.
+function Composer({
+  session: s,
   action,
-  refresh,
-  setup,
-  nav,
 }: {
-  view: SessionView;
-  project: Project;
-  state: State;
+  session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  refresh: () => Promise<void>;
-  setup: () => void;
-  nav: ReactNode;
 }) {
-  const { session: s, environment: e } = view;
-  const [memory, setMemory] = useState(() => readMemory(s.id)),
-    [olderMessages, setOlderMessages] = useState<typeof view.messages>([]),
-    [olderOffset, setOlderOffset] = useState(view.messageOffset),
-    [attachments, setAttachments] = useState<Artifact[]>([]),
-    [sending, setSending] = useState(false),
-    [modelOpen, setModelOpen] = useState(false),
-    [modelSaving, setModelSaving] = useState(false),
-    [model, setModel] = useState(s.model),
-    [preview, setPreview] = useState(""),
-    [chosenPort, setPort] = useState(e.definition.ports[0]),
-    [diagnostics, setDiagnostics] = useState("");
-  // A changed definition may no longer declare the chosen port.
-  const port = e.definition.ports.includes(chosenPort)
-    ? chosenPort
-    : e.definition.ports[0];
-  const conversation = useRef<HTMLDivElement>(null),
-    composer = useRef<HTMLTextAreaElement>(null),
+  const [memory, setMemory] = useState<ComposerMemory>(() => {
+    const { draft, mode } = readMemory(s.id);
+    return { draft, mode };
+  });
+  const [attachments, setAttachments] = useState<Artifact[]>([]),
+    [sending, setSending] = useState(false);
+  const composer = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
-    lastArtifact = useRef(view.artifacts.at(-1)?.id),
-    savedScroll = useRef(memory.scroll),
-    isInitial = useRef(true),
-    // Whether the reader is at the bottom of the conversation. Set from their
-    // own scrolling, so refreshes only follow new content when they were there.
-    following = useRef(true),
     fileUpload = useRef<HTMLInputElement>(null);
-  const dividerDrag = useRef<{
-    x: number;
-    width: number;
-    available: number;
-  } | null>(null);
+  const path = `/sessions/${s.id}`;
+  const update = (value: Partial<ComposerMemory>) =>
+    setMemory((m) => ({ ...m, ...value }));
   useLayoutEffect(() => {
     if (nextCaret.current !== undefined) {
       composer.current?.setSelectionRange(nextCaret.current, nextCaret.current);
       nextCaret.current = undefined;
     }
   }, [memory.draft]);
-  const update = (value: Partial<Memory>) =>
-    setMemory((m) => ({ ...m, ...value }));
   useEffect(() => {
-    localStorage.setItem(`session:${s.id}`, JSON.stringify(memory));
+    // Merge only the fields this component owns, preserving panel preferences.
+    localStorage.setItem(
+      `session:${s.id}`,
+      JSON.stringify({ ...readMemory(s.id), ...memory }),
+    );
   }, [memory, s.id]);
-  useEffect(() => {
-    if (!modelSaving) setModel(s.model);
-  }, [s.model.harness, s.model.model, s.model.effort, modelSaving]);
-  function changeModel(next: Model) {
-    setModel(next);
-    setModelSaving(true);
-    void action(async () => {
-      try {
-        await api(`/sessions/${s.id}`, "PATCH", { model: next });
-      } catch (error) {
-        setModel(s.model);
-        throw error;
-      }
-    }).finally(() => setModelSaving(false));
-  }
-  useEffect(() => {
-    const newest = view.artifacts
-      .filter((a) => a.kind !== "attachment" && a.kind !== "log")
-      .at(-1);
-    if (newest && newest.id !== lastArtifact.current) {
-      lastArtifact.current = newest.id;
-      if (!memory.pinned)
-        update({
-          panel: newest.kind === "diff" ? "changes" : "artifacts",
-          artifactId: newest.id,
-        });
-    }
-  }, [view.artifacts]);
-  useLayoutEffect(() => {
-    const node = conversation.current;
-    // A hidden conversation (another tab on narrow screens) has no layout to
-    // measure; keep the reader's position and follow state for their return.
-    if (!node?.clientHeight) return;
-    if (isInitial.current) {
-      node.scrollTop = savedScroll.current || node.scrollHeight;
-      isInitial.current = false;
-    } else if (following.current) node.scrollTop = node.scrollHeight;
-    following.current = atBottom(node);
-  }, [view]);
-  useEffect(() => {
-    if (e.status === "ready" && port)
-      void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
-        .then((v) => setPreview(v.url))
-        .catch(() => setPreview(""));
-    else setPreview("");
-  }, [e.status, e.generation, e.previewRevision, port]);
-  const messages = [...olderMessages, ...view.messages].filter(
-    (m, i, a) => a.findIndex((x) => x.id === m.id) === i,
-  );
-  const path = `/sessions/${s.id}`;
-  const active = view.executions.find((x) => x.id === s.activeExecutionId);
-  const pending = view.messages.filter(
-    (m) => m.state === "queued" && m.role === "user",
-  ).length;
-  const artifact =
-    view.artifacts.find((a) => a.id === memory.artifactId) ||
-    view.artifacts.filter((a) => a.kind !== "attachment").at(-1);
-  const tabs: { id: Panel; name: string }[] = [
-    { id: "preview", name: "Preview" },
-    { id: "artifacts", name: "Artifacts" },
-    { id: "changes", name: "Changes" },
-    { id: "files", name: "Files" },
-    { id: "terminal", name: "Terminal" },
-    { id: "activity", name: "Activity" },
-    { id: "context", name: "Context" },
-  ];
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!memory.draft.trim() || sending) return;
@@ -2074,6 +2013,244 @@ function Workbench({
       }
     });
   }
+  return (
+    <form className="composer" onSubmit={submit}>
+      {attachments.length > 0 && (
+        <div className="attachment-list">
+          {attachments.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              onClick={() =>
+                setAttachments(attachments.filter((x) => x.id !== a.id))
+              }
+            >
+              {a.name} <Icon icon={X} />
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea
+        aria-label="Message"
+        ref={composer}
+        placeholder={
+          s.activeExecutionId
+            ? "Add a follow-up while work continues…"
+            : "Discuss an idea or ask for a change…"
+        }
+        value={memory.draft}
+        onChange={(ev) => update({ draft: ev.target.value })}
+        onKeyDown={(ev) => {
+          if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
+            ev.preventDefault();
+            update({ mode: memory.mode === "plan" ? "build" : "plan" });
+            return;
+          }
+          if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
+          if (ev.ctrlKey) {
+            ev.preventDefault();
+            const input = ev.currentTarget,
+              start = input.selectionStart,
+              end = input.selectionEnd;
+            nextCaret.current = start + 1;
+            update({
+              draft:
+                input.value.slice(0, start) + "\n" + input.value.slice(end),
+            });
+          } else if (!ev.shiftKey && !ev.altKey) {
+            ev.preventDefault();
+            ev.currentTarget.form?.requestSubmit();
+          }
+        }}
+      />
+      <div className="composer-footer">
+        <div>
+          <input
+            type="file"
+            ref={fileUpload}
+            hidden
+            multiple
+            accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
+            onChange={(e) => void attach(e.target.files)}
+          />
+          <button
+            type="button"
+            aria-label="Attach files"
+            onClick={() => fileUpload.current?.click()}
+          >
+            <Icon icon={Plus} />
+          </button>
+          <ModeToggle
+            mode={s.readOnly ? "plan" : memory.mode}
+            locked={s.readOnly}
+            onChange={(mode) => update({ mode })}
+          />
+        </div>
+        <div>
+          {s.activeExecutionId || s.status === "queued" ? (
+            <button
+              type="button"
+              title={
+                s.activeExecutionId
+                  ? undefined
+                  : "Hold the queued turn; Resume starts it later"
+              }
+              onClick={() =>
+                void action(() => api(path + "/interrupt", "POST"))
+              }
+            >
+              <Icon icon={Square} /> Stop
+            </button>
+          ) : s.status === "paused" && s.writer !== "owner" ? (
+            <button
+              type="button"
+              onClick={() => void action(() => api(path + "/resume", "POST"))}
+            >
+              Resume
+            </button>
+          ) : null}
+          <button
+            className="primary send"
+            disabled={!memory.draft.trim() || sending}
+          >
+            {s.activeExecutionId ? "Queue" : "Send"} <Icon icon={ArrowUp} />
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function Workbench({
+  view,
+  project,
+  state,
+  action,
+  refresh,
+  setup,
+  nav,
+}: {
+  view: SessionView;
+  project: Project;
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+  refresh: () => Promise<void>;
+  setup: () => void;
+  nav: ReactNode;
+}) {
+  const { session: s, environment: e } = view;
+  const [memory, setMemory] = useState<WorkbenchMemory>(() => {
+      const { draft, mode, ...panels } = readMemory(s.id);
+      return panels;
+    }),
+    [olderMessages, setOlderMessages] = useState<typeof view.messages>([]),
+    [olderOffset, setOlderOffset] = useState(view.messageOffset),
+    [modelOpen, setModelOpen] = useState(false),
+    [modelSaving, setModelSaving] = useState(false),
+    [model, setModel] = useState(s.model),
+    [preview, setPreview] = useState(""),
+    [chosenPort, setPort] = useState(e.definition.ports[0]),
+    [diagnostics, setDiagnostics] = useState("");
+  // A changed definition may no longer declare the chosen port.
+  const port = e.definition.ports.includes(chosenPort)
+    ? chosenPort
+    : e.definition.ports[0];
+  const conversation = useRef<HTMLDivElement>(null),
+    lastArtifact = useRef(view.artifacts.at(-1)?.id),
+    savedScroll = useRef(memory.scroll),
+    isInitial = useRef(true),
+    // Whether the reader is at the bottom of the conversation. Set from their
+    // own scrolling, so refreshes only follow new content when they were there.
+    following = useRef(true);
+  const dividerDrag = useRef<{
+    x: number;
+    width: number;
+    available: number;
+  } | null>(null);
+  const update = (value: Partial<WorkbenchMemory>) =>
+    setMemory((m) => ({ ...m, ...value }));
+  useEffect(() => {
+    // Preserve the draft and mode owned by Composer during panel/scroll updates.
+    localStorage.setItem(
+      `session:${s.id}`,
+      JSON.stringify({ ...readMemory(s.id), ...memory }),
+    );
+  }, [memory, s.id]);
+  useEffect(() => {
+    if (!modelSaving) setModel(s.model);
+  }, [s.model.harness, s.model.model, s.model.effort, modelSaving]);
+  function changeModel(next: Model) {
+    setModel(next);
+    setModelSaving(true);
+    void action(async () => {
+      try {
+        await api(`/sessions/${s.id}`, "PATCH", { model: next });
+      } catch (error) {
+        setModel(s.model);
+        throw error;
+      }
+    }).finally(() => setModelSaving(false));
+  }
+  useEffect(() => {
+    const newest = view.artifacts
+      .filter((a) => a.kind !== "attachment" && a.kind !== "log")
+      .at(-1);
+    if (newest && newest.id !== lastArtifact.current) {
+      lastArtifact.current = newest.id;
+      if (!memory.pinned)
+        update({
+          panel: newest.kind === "diff" ? "changes" : "artifacts",
+          artifactId: newest.id,
+        });
+    }
+  }, [view.artifacts]);
+  useLayoutEffect(() => {
+    const node = conversation.current;
+    // A hidden conversation (another tab on narrow screens) has no layout to
+    // measure; keep the reader's position and follow state for their return.
+    if (!node?.clientHeight) return;
+    if (isInitial.current) {
+      node.scrollTop = savedScroll.current || node.scrollHeight;
+      isInitial.current = false;
+    } else if (following.current) node.scrollTop = node.scrollHeight;
+    following.current = atBottom(node);
+  }, [view]);
+  useEffect(() => {
+    if (
+      e.status === "ready" &&
+      (!e.preview || e.preview.status === "ready") &&
+      port
+    )
+      void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
+        .then((v) => setPreview(v.url))
+        .catch(() => setPreview(""));
+    else setPreview("");
+  }, [e.status, e.preview?.status, e.generation, e.previewRevision, port]);
+  const messages = useMemo(() => {
+    const seen = new Set<string>();
+    return [...olderMessages, ...view.messages].filter((message) => {
+      if (seen.has(message.id)) return false;
+      seen.add(message.id);
+      return true;
+    });
+  }, [olderMessages, view.messages]);
+  const path = `/sessions/${s.id}`;
+  const active = view.executions.find((x) => x.id === s.activeExecutionId);
+  const pending = view.messages.filter(
+    (m) => m.state === "queued" && m.role === "user",
+  ).length;
+  const artifact =
+    view.artifacts.find((a) => a.id === memory.artifactId) ||
+    view.artifacts.filter((a) => a.kind !== "attachment").at(-1);
+  const tabs: { id: Panel; name: string }[] = [
+    { id: "preview", name: "Preview" },
+    { id: "artifacts", name: "Artifacts" },
+    { id: "changes", name: "Changes" },
+    { id: "files", name: "Files" },
+    { id: "terminal", name: "Terminal" },
+    { id: "activity", name: "Activity" },
+    { id: "context", name: "Context" },
+  ];
   function select(panel: Panel) {
     update({ panel, pinned: true, mobile: "panel" });
   }
@@ -2090,7 +2267,7 @@ function Workbench({
         </div>
         <div className="session-tools">
           <span className={`status-pill ${s.status}`}>
-            <span className={`status-dot ${s.status}`} />
+            <StatusDot session={s} state={state} />
             {s.status === "working" ? "Working" : s.status}
           </span>
           <DeliveryActions path={path} view={view} action={action} />
@@ -2115,8 +2292,10 @@ function Workbench({
               s.archivedAt
                 ? "Restore session"
                 : s.activeExecutionId || s.writer
-                  ? "Finish or interrupt active work before archiving"
-                  : "Archive session"
+                  ? "Stop the running turn and release control before archiving"
+                  : s.status === "queued"
+                    ? "Archive session; its queued turn waits until you restore and resume it"
+                    : "Archive session"
             }
             disabled={!s.archivedAt && (!!s.activeExecutionId || !!s.writer)}
             onClick={() => void archive(!s.archivedAt)}
@@ -2272,6 +2451,11 @@ function Workbench({
                 </button>
               </div>
             )}
+            {!active && s.status === "queued" && (
+              <div className="agent-progress queued" role="status">
+                <span>{heldBy(state.worker) || "Waiting to start."}</span>
+              </div>
+            )}
             {pending > 1 && (
               <p className="hint">
                 {pending - 1} follow-up {pending === 2 ? "message" : "messages"}{" "}
@@ -2287,110 +2471,7 @@ function Workbench({
               </button>
             </div>
           ) : (
-            <form className="composer" onSubmit={submit}>
-              {attachments.length > 0 && (
-                <div className="attachment-list">
-                  {attachments.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onClick={() =>
-                        setAttachments(attachments.filter((x) => x.id !== a.id))
-                      }
-                    >
-                      {a.name} <Icon icon={X} />
-                    </button>
-                  ))}
-                </div>
-              )}
-              <textarea
-                aria-label="Message"
-                ref={composer}
-                placeholder={
-                  s.activeExecutionId
-                    ? "Add a follow-up while work continues…"
-                    : "Discuss an idea or ask for a change…"
-                }
-                value={memory.draft}
-                onChange={(ev) => update({ draft: ev.target.value })}
-                onKeyDown={(ev) => {
-                  if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
-                    ev.preventDefault();
-                    update({ mode: memory.mode === "plan" ? "build" : "plan" });
-                    return;
-                  }
-                  if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-                  if (ev.ctrlKey) {
-                    ev.preventDefault();
-                    const input = ev.currentTarget,
-                      start = input.selectionStart,
-                      end = input.selectionEnd;
-                    nextCaret.current = start + 1;
-                    update({
-                      draft:
-                        input.value.slice(0, start) +
-                        "\n" +
-                        input.value.slice(end),
-                    });
-                  } else if (!ev.shiftKey && !ev.altKey) {
-                    ev.preventDefault();
-                    ev.currentTarget.form?.requestSubmit();
-                  }
-                }}
-              />
-              <div className="composer-footer">
-                <div>
-                  <input
-                    type="file"
-                    ref={fileUpload}
-                    hidden
-                    multiple
-                    accept="text/plain,text/markdown,application/pdf,image/png,image/jpeg,image/webp"
-                    onChange={(e) => void attach(e.target.files)}
-                  />
-                  <button
-                    type="button"
-                    aria-label="Attach files"
-                    onClick={() => fileUpload.current?.click()}
-                  >
-                    <Icon icon={Plus} />
-                  </button>
-                  <ModeToggle
-                    mode={s.readOnly ? "plan" : memory.mode}
-                    locked={s.readOnly}
-                    onChange={(mode) => update({ mode })}
-                  />
-                </div>
-                <div>
-                  {s.activeExecutionId ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void action(() => api(path + "/interrupt", "POST"))
-                      }
-                    >
-                      <Icon icon={Square} /> Stop
-                    </button>
-                  ) : s.status === "paused" && s.writer !== "owner" ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void action(() => api(path + "/resume", "POST"))
-                      }
-                    >
-                      Resume
-                    </button>
-                  ) : null}
-                  <button
-                    className="primary send"
-                    disabled={!memory.draft.trim() || sending}
-                  >
-                    {s.activeExecutionId ? "Queue" : "Send"}{" "}
-                    <Icon icon={ArrowUp} />
-                  </button>
-                </div>
-              </div>
-            </form>
+            <Composer session={s} action={action} />
           )}
         </section>
         <div
@@ -2497,7 +2578,13 @@ function Workbench({
                       <span
                         className={`status-dot ${e.status === "ready" ? "idle" : "paused"}`}
                       />
-                      {e.status === "ready" ? "Environment running" : e.status}
+                      {e.status === "ready"
+                        ? e.preview?.status === "starting"
+                          ? "Preview starting"
+                          : e.preview?.status === "failed"
+                            ? "Preview unavailable"
+                            : "Environment running"
+                        : e.status}
                     </span>
                     {e.status === "ready" ? (
                       <>
@@ -2514,6 +2601,7 @@ function Workbench({
                         </select>
                         <button
                           aria-label="Reload preview"
+                          disabled={!!e.preview && e.preview.status !== "ready"}
                           title="Reload preview page"
                           onClick={() =>
                             void api(path + "/preview", "POST", { port }).then(
@@ -2523,17 +2611,20 @@ function Workbench({
                         >
                           <Icon icon={RotateCw} />
                         </button>
-                        {e.services.find((x) => x.port === port)?.url && (
-                          <a
-                            className="open-tab"
-                            href={e.services.find((x) => x.port === port)!.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Open the running application in its own tab, as when it runs locally"
-                          >
-                            Open in tab <Icon icon={ArrowUpRight} />
-                          </a>
-                        )}
+                        {(!e.preview || e.preview.status === "ready") &&
+                          e.services.find((x) => x.port === port)?.url && (
+                            <a
+                              className="open-tab"
+                              href={
+                                e.services.find((x) => x.port === port)!.url
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Open the running application in its own tab, as when it runs locally"
+                            >
+                              Open in tab <Icon icon={ArrowUpRight} />
+                            </a>
+                          )}
                         {e.definition.refresh && (
                           <details
                             className="preview-actions"
@@ -2603,7 +2694,7 @@ function Workbench({
                       </button>
                     )}
                   </div>
-                  {preview ? (
+                  {preview && (!e.preview || e.preview.status === "ready") ? (
                     <iframe
                       title="Live application preview"
                       src={preview}
@@ -2614,9 +2705,17 @@ function Workbench({
                       <div className="preview-symbol">
                         <Icon icon={Monitor} className="illustration-icon" />
                       </div>
-                      <h3>Your application, right here.</h3>
+                      <h3>
+                        {e.preview?.status === "starting"
+                          ? "Your preview is starting."
+                          : "Your application, right here."}
+                      </h3>
                       <p>
-                        {e.error ||
+                        {e.preview?.error ||
+                          e.error ||
+                          (e.preview?.status === "starting"
+                            ? "You can keep working while the application starts."
+                            : "") ||
                           "Keep a preview open while you discuss, experiment, and make changes."}
                       </p>
                       {!e.definition.start && (
@@ -2703,6 +2802,10 @@ function Workbench({
                 <Files
                   path={path}
                   session={s}
+                  prepared={
+                    e.status !== "new" &&
+                    !(e.status === "preparing" && !e.revision)
+                  }
                   memory={memory}
                   update={update}
                   action={action}
@@ -2763,6 +2866,34 @@ function Workbench({
                       action={action}
                     />
                   </details>
+                  {e.startup && (
+                    <details>
+                      <summary>Startup timings</summary>
+                      <p>
+                        Workspace ready after{" "}
+                        {((e.startup.workspaceMs ?? 0) / 1000).toFixed(1)}{" "}
+                        seconds.
+                        {e.startup.previewMs !== undefined &&
+                          ` Preview checked after ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
+                      </p>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Step</th>
+                            <th>Started after</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {e.startup.steps.map((step, index) => (
+                            <tr key={index}>
+                              <td>{step.name}</td>
+                              <td>{(step.elapsedMs / 1000).toFixed(1)} s</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </details>
+                  )}
                   <p className="hint">
                     {s.repositoryId
                       ? project.repositories.find(
@@ -3403,14 +3534,17 @@ function Changes({
 function Files({
   path,
   session: s,
+  prepared,
   memory,
   update,
   action,
 }: {
   path: string;
   session: Session;
-  memory: Memory;
-  update: (v: Partial<Memory>) => void;
+  /** The session's checkout exists once its environment was first prepared. */
+  prepared: boolean;
+  memory: WorkbenchMemory;
+  update: (v: Partial<WorkbenchMemory>) => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const [files, setFiles] = useState<string[]>([]),
@@ -3422,14 +3556,18 @@ function Files({
     [content, setContent] = useState(""),
     [fileError, setFileError] = useState("");
   useEffect(() => {
+    if (!prepared) return;
     void api<string[]>(
       path + "/files?includeIgnored=" + (memory.showIgnored === true),
     )
-      .then(setFiles)
+      .then((v) => {
+        setFiles(v);
+        setFileError("");
+      })
       .catch((e) => setFileError(e.message));
-  }, [path, s.writer, memory.showIgnored]);
+  }, [path, s.writer, memory.showIgnored, prepared]);
   useEffect(() => {
-    if (!memory.file) return;
+    if (!memory.file || !prepared) return;
     if (file?.path === memory.file && file.version === "missing") return;
     void api(path + "/file?path=" + encodeURIComponent(memory.file))
       .then((v) => {
@@ -3438,7 +3576,16 @@ function Files({
         setFileError("");
       })
       .catch((e) => setFileError(e.message));
-  }, [memory.file]);
+  }, [memory.file, prepared]);
+  if (!prepared)
+    return (
+      <div className="files-panel">
+        <p className="hint">
+          This session is not prepared yet. Its files appear once its first turn
+          starts.
+        </p>
+      </div>
+    );
   return (
     <div className="files-panel">
       <div className="file-controls">
@@ -3613,7 +3760,17 @@ function EnvironmentForm({
         reload. Changes then rebuild and restart the preview while keeping
         services and data. Set <code>testOnTurn: true</code> to run the full
         test command after every edit; otherwise the agent chooses targeted
-        checks.
+        checks. Watching development servers can set{" "}
+        <code>refreshOnPrepare: false</code>
+        to skip the initial build while retaining explicit rebuilds. To reuse
+        installed dependencies across sessions, set <code>setupCache</code> with
+        tracked input files and ignored directories, for example{" "}
+        <code>
+          {
+            '{"inputs":["package.json","package-lock.json"],"directories":["node_modules"]}'
+          }
+        </code>
+        . Cached setup must have no other required per-session side effects.
       </p>
     </form>
   );

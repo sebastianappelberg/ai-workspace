@@ -1209,13 +1209,13 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(summary.nth(3)).toHaveText("Week");
   await expect(summary.nth(4)).toHaveText("62% left");
   await expect(summary.nth(5)).toHaveText(/^resets (1d|23h 59m)$/);
-  // Labels and amounts line up in columns. The rows sit in the mobile drawer,
-  // which may still be sliding, so all positions are read in the same frame.
-  const lefts = await summary.evaluateAll((spans) =>
+  // Measure columns in one frame so the mobile drawer's animation cannot
+  // move the entire panel between the two row measurements.
+  const left = await summary.evaluateAll((spans) =>
     spans.map((span) => span.getBoundingClientRect().x),
   );
-  expect(lefts[3]).toBe(lefts[0]);
-  expect(lefts[5]).toBe(lefts[2]);
+  expect(left[3]).toBe(left[0]);
+  expect(left[5]).toBe(left[2]);
   await expect(
     dialog
       .getByRole("region", { name: "Claude quota" })
@@ -1373,8 +1373,14 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
 });
 
 test("file tools hide ignored build output, support searching, and release without an extra resume", async ({
+  baseURL,
   page,
+  request,
 }) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (s: any) => s.title === "Explore a better garden planner",
+  );
   await page.goto("/");
   await page
     .getByRole("button", {
@@ -1383,6 +1389,18 @@ test("file tools hide ignored build output, support searching, and release witho
     })
     .click();
   await page.getByRole("tab", { name: "Files", exact: true }).click();
+  // A session's checkout exists once its environment was first prepared.
+  if (
+    (await (await request.get(`/api/sessions/${garden.id}`)).json()).environment
+      .status === "new"
+  ) {
+    await expect(
+      page.getByText("This session is not prepared yet."),
+    ).toBeVisible();
+    await request.post(`/api/sessions/${garden.id}/environment/prepare`, {
+      headers: { origin: baseURL! },
+    });
+  }
   const files = page.getByLabel("Session file", { exact: true });
   await expect(files.locator("option")).not.toContainText([
     "tmp/build-cache.txt",
@@ -2020,4 +2038,244 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
   await page.waitForTimeout(300);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
+});
+
+test("typing stays responsive with a long Markdown conversation and preserves drafts during updates", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Long conversation typing",
+        requestId: "long-conversation-typing",
+      },
+    })
+  ).json();
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const markdown = Array.from(
+    { length: 8 },
+    (_, i) =>
+      `## Step ${i + 1}\n\nKeep **persistent sessions** and preserve the \`requestId\`.\n\n` +
+      "- Inspect the current project.\n- Validate the behavior in the browser.\n\n" +
+      '```ts\nconst next = { ...session, status: "ready" };\nawait save(next);\n```\n',
+  ).join("\n");
+  let messages: typeof view.messages = [];
+  await page.route(`**/api/sessions/${session.id}`, (route) =>
+    route.fulfill({ json: { ...view, messages, messageOffset: 0 } }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const scriptTime = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return metrics.find((metric) => metric.name === "ScriptDuration")!.value;
+  };
+  const draft = "abcdefghijklmnopqrstuvwxyzabcd";
+  const costs: number[] = [];
+  for (const count of [2, 100]) {
+    messages = Array.from({ length: count }, (_, i) => ({
+      ...view.messages[0],
+      id: `typing-message-${i}`,
+      role: i % 2 ? "assistant" : "user",
+      state: "complete",
+      content: i % 2 ? markdown : `Inspect step ${i}`,
+      attachments: [],
+    }));
+    await page.goto("/");
+    await expect(page.locator(".message")).toHaveCount(count);
+    const input = page.getByLabel("Message", { exact: true });
+    await input.fill("");
+    await input.pressSequentially("warmup");
+    await input.fill("");
+    const before = await scriptTime();
+    await input.pressSequentially(draft);
+    costs.push((await scriptTime()) - before);
+    await expect(input).toHaveValue(draft);
+  }
+  // Compare CPU work on the same browser, rather than asserting wall-clock
+  // keystroke latency. The allowance tolerates CI noise but catches reparsing
+  // the entire history for each character (seconds of work at this size).
+  expect(costs[1]).toBeLessThan(costs[0] * 5 + 0.15);
+
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  messages = messages.map((message: { id: string }) =>
+    message.id === "typing-message-99"
+      ? { ...message, content: "Updated **response** while typing" }
+      : message,
+  );
+  const input = page.getByLabel("Message", { exact: true });
+  await input.focus();
+  // A worker event refreshes unchanged history alongside the changed response.
+  await request.post("/api/test/lease", {
+    headers,
+    data: { sessionId: session.id },
+  });
+  await expect(page.locator(".message").last()).toContainText(
+    "Updated response while typing",
+  );
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(draft);
+  await page.reload();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(draft);
+  await expect(
+    page.getByRole("tab", { name: "Context", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".message").last()).toContainText(
+    "Updated response while typing",
+  );
+});
+
+test("a starting or failed preview keeps the session usable and opens when readiness arrives", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Independent preview readiness",
+        requestId: "preview-readiness",
+      },
+    })
+  ).json();
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  let preview = {
+    status: "starting",
+    attempt: "browser-preview",
+    error: undefined as string | undefined,
+  };
+  await page.route(`**/api/sessions/${session.id}`, (route) =>
+    route.fulfill({
+      json: {
+        ...view,
+        environment: {
+          ...view.environment,
+          preview,
+          startup: {
+            startedAt: new Date().toISOString(),
+            workspaceMs: 10,
+            steps: [{ name: "Running setup", elapsedMs: 2 }],
+          },
+        },
+      },
+    }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  await expect(
+    page.getByText("Your preview is starting.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("You can keep working while the application starts."),
+  ).toBeVisible();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toHaveCount(0);
+  const input = page.getByLabel("Message", { exact: true });
+  await input.fill("Continue implementing while the preview starts");
+  preview = { ...preview, status: "ready" };
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toBeVisible();
+  await expect(input).toHaveValue(
+    "Continue implementing while the preview starts",
+  );
+  preview = {
+    ...preview,
+    status: "failed",
+    error: "Preview process exited before port 5173 opened.",
+  };
+  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: { leaseToken: execution.leaseToken, progress: "Code work continues" },
+  });
+  await expect(page.getByText(preview.error!, { exact: true })).toBeVisible();
+  await expect(
+    page.locator('iframe[title="Live application preview"]'),
+  ).toHaveCount(0);
+  await expect(input).toHaveValue(
+    "Continue implementing while the preview starts",
+  );
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Startup timings", { exact: true }).click();
+  await expect(
+    page.getByRole("cell", { name: "Running setup", exact: true }),
+  ).toBeVisible();
+});
+
+test("a queued session held by a restarting worker explains why, can be stopped and archived", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Stuck in the queue",
+        requestId: "stuck-queue",
+      },
+    })
+  ).json();
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: "draining" },
+  });
+  try {
+    await page.goto("/");
+    await expect(page.getByText("The worker is restarting")).toBeVisible();
+    const link = page.getByRole("button", {
+      name: "Stuck in the queue",
+      exact: true,
+    });
+    // Waiting work is a hollow amber ring, never the green of running work.
+    await expect(link.locator(".status-dot")).toHaveClass(/queued held/);
+    await link.click();
+    await expect(
+      page.getByRole("status").getByText(/worker restarts with changed code/),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Archive session" }).click();
+    await expect(page.getByText("This session is archived.")).toBeVisible();
+    const archived = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    expect(archived.session.status).toBe("paused");
+  } finally {
+    await request.post("/api/test/worker-status", {
+      headers,
+      data: { status: null },
+    });
+  }
 });

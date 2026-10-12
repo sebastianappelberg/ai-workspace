@@ -958,7 +958,6 @@ test("new sessions start with the model of the configured default provider", asy
 test("archived sessions leave the workspace list, reject new turns and can be restored", async () => {
   const { request, domain, session } = setup();
   const path = `/api/sessions/${session.id}`;
-  assert.equal((await request(path + "/archive", "POST")).status, 409);
   const job = domain.claim()!;
   assert.equal((await request(path + "/archive", "POST")).status, 409);
   domain.complete(job.execution.id, job.execution.leaseToken!, {
@@ -1353,6 +1352,101 @@ test("the worker sees archive state and engine permission, and its storage repor
     ).status,
     400,
   );
+  // A draining worker tells queued sessions why they wait.
+  assert.equal(
+    (await status({ id: "worker", status: "draining", storage })).status,
+    200,
+  );
+  assert.equal(
+    (await (await request("/api/state")).json()).worker.status,
+    "draining",
+  );
+});
+test("files of a session that was never prepared explain why they are missing", async () => {
+  const { request, store, session } = setup();
+  const path = `/api/sessions/${session.id}`;
+  for (const url of [path + "/files", path + "/file?path=README.md"]) {
+    const response = await request(url);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /not prepared yet/);
+  }
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    revision: "a".repeat(40),
+  });
+  assert.equal((await request(path + "/file?path=README.md")).status, 200);
+});
+
+test("preview readiness is reported separately and only the current worker start can update it", async () => {
+  const { store, session, request, domain } = setup();
+  const environment = store.require("environments", session.id);
+  store.put("environments", {
+    ...environment,
+    status: "ready",
+    generation: 2,
+    services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+    preview: { status: "starting", attempt: "current" },
+  });
+  const report = (attempt: string, generation = 2, authorization = true) =>
+    request(
+      `/api/worker/environments/${session.id}/preview`,
+      "POST",
+      { generation, preview: { status: "ready", attempt } },
+      authorization ? { Authorization: "Bearer worker-test-secret" } : {},
+    );
+  assert.equal((await report("current", 2, false)).status, 401);
+  assert.equal((await report("old")).status, 200);
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "starting",
+  );
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/preview`, "POST", {
+        port: 5173,
+      })
+    ).status,
+    409,
+  );
+  await report("current", 1);
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "starting",
+  );
+  await report("current");
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}/preview`, "POST", {
+        port: 5173,
+      })
+    ).status,
+    200,
+  );
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    preview: {
+      status: "failed",
+      attempt: "current",
+      error: "Preview process exited",
+    },
+  });
+  const diagnostics = domain.sessionDiagnostics(session.id, "local-owner");
+  assert.equal(diagnostics.environments[0].status, "ready");
+  assert.equal(
+    diagnostics.environments[0].preview?.error,
+    "Preview process exited",
+  );
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "sleeping",
+  });
+  await report("current");
+  assert.equal(
+    store.require("environments", session.id).preview?.status,
+    "failed",
+  );
+  store.close();
 });
 test("the worker names new sessions after their opening request unless the owner renamed them", async () => {
   const { request, domain, project, session } = setup();

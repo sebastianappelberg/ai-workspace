@@ -42,6 +42,7 @@ export function previewGateway(store: Store, config: Config) {
     if (
       !env ||
       env.status !== "ready" ||
+      (env.preview && env.preview.status !== "ready") ||
       !previewAccess(store, id, port, cookies(req).workbench_preview)
     )
       return;

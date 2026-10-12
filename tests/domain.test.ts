@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
-import { Domain, inferIntent, DomainError } from "../server/domain.ts";
+import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
 import { defaultDefinition } from "../shared/types.ts";
 const model = {
   harness: "codex" as const,
@@ -320,6 +320,38 @@ test("interruption pauses only the agent and leaves environment ready", () => {
   assert.equal(store.require("sessions", session.id).status, "paused");
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.id, job.execution.id);
+});
+test("a session stuck in the queue can be stopped, archived and later resumed", () => {
+  const { store, domain, session } = setup();
+  const queued = store
+    .list("executions", { sessionId: session.id, limit: 5 })
+    .at(-1)!;
+  domain.interrupt(session.id, "local-owner");
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  assert.equal(domain.claim(), null);
+  domain.resume(session.id, "local-owner");
+  assert.equal(store.require("sessions", session.id).status, "queued");
+  // Archiving holds the queued turn instead of refusing.
+  domain.archive(session.id, "local-owner", true);
+  const archived = store.require("sessions", session.id);
+  assert.ok(archived.archivedAt);
+  assert.equal(archived.status, "paused");
+  assert.equal(domain.claim(), null);
+  // Even a queued status never lets an archived session start.
+  store.put("sessions", { ...archived, status: "queued" });
+  assert.equal(domain.claim(), null);
+  domain.archive(session.id, "local-owner", false);
+  domain.resume(session.id, "local-owner");
+  assert.equal(domain.claim()!.execution.id, queued.id);
+});
+test("archiving a project holds its queued sessions", () => {
+  const { store, domain, project, session } = setup();
+  domain.archiveProject(project.id, "local-owner", true);
+  assert.equal(store.require("sessions", session.id).status, "paused");
+  assert.equal(domain.claim(), null);
+  domain.archiveProject(project.id, "local-owner", false);
+  domain.resume(session.id, "local-owner");
+  assert.ok(domain.claim());
 });
 test("handoff fences queued work until manual control is released", () => {
   const { store, domain, session } = setup();
@@ -981,4 +1013,14 @@ test("the latest change summary stays visible and versioned behind many newer ar
   const job = domain.claim()!;
   assert.equal(job.summary?.content, "Second change");
   assert.equal(job.summary?.version, 2);
+});
+
+test("startup logs and causal errors redact local owner sign-in links", () => {
+  const input =
+    "Preview failed. Sign in once with: http://session.localhost:41000/auth/local?key=fixture-private-owner-key\nMore context";
+  const safe = redact(input);
+  assert.ok(!safe.includes("fixture-private-owner-key"));
+  assert.ok(!safe.includes("/auth/local?key="));
+  assert.match(safe, /Preview failed/);
+  assert.match(safe, /More context/);
 });

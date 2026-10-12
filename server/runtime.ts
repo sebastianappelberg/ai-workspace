@@ -1,6 +1,7 @@
 // Trusted Docker boundary. No application, worker or GitHub credential is mounted into a development container.
 import {
   mkdirSync,
+  cpSync,
   existsSync,
   readFileSync,
   writeFileSync,
@@ -20,6 +21,7 @@ import { resolve, dirname, relative, sep, basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer, isIPv4 } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
 import { sessionFile } from "./files.ts";
 import { command, type WorkerConfig } from "./execution.ts";
@@ -28,6 +30,8 @@ import type {
   Environment,
   EnvironmentDefinition,
   Project,
+  PreviewState,
+  StartupTiming,
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
@@ -47,6 +51,8 @@ export interface RuntimeState {
   branch: string;
   services: { port: number; target: string }[];
   previewRevision?: string;
+  preview?: PreviewState;
+  startup?: StartupTiming;
   previewTree?: string;
   generation: number;
   status: Environment["status"];
@@ -108,6 +114,11 @@ export const projectVolume = (
 ) => `workbench-project-${idSchema.parse(projectId)}-${snapshot}-data-${name}`;
 export class Runtime {
   private locks = new Map<string, Promise<unknown>>();
+  private previewChecks = new Map<
+    string,
+    { controller: AbortController; promise: Promise<void> }
+  >();
+  onPreviewChanged?: (id: string, state: RuntimeState) => Promise<unknown>;
   // A preview that already timed out with the same code and definition is not
   // given minutes again before a turn's agent can start repairing it.
   previewWait = { start: previewStartTimeout, repeat: 30_000 };
@@ -130,9 +141,14 @@ export class Runtime {
   }
   state(id: string): RuntimeState | undefined {
     try {
-      return JSON.parse(
+      const state: RuntimeState = JSON.parse(
         readFileSync(resolve(this.directory(id), "runtime.json"), "utf8"),
       );
+      state.preview ??= {
+        status:
+          state.status === "ready" && state.services.length ? "ready" : "none",
+      };
+      return state;
     } catch {
       return;
     }
@@ -370,9 +386,9 @@ export class Runtime {
     project: Project,
     token?: string,
     phase: PreparePhase = () => {},
-    { fullPreviewWait = false } = {},
+    { fullPreviewWait = false, deferPreview = false } = {},
   ) {
-    return this.lock(session.id, async () => {
+    const prepared = await this.lock(session.id, async () => {
       const id = session.id;
       let state = this.state(id);
       if (state?.status === "ready") {
@@ -382,8 +398,35 @@ export class Runtime {
           "{{.State.Running}}",
           this.name(id),
         ]);
-        if (alive.code === 0 && alive.stdout.trim() === "true") return state;
+        if (
+          alive.code === 0 &&
+          alive.stdout.trim() === "true" &&
+          (deferPreview || state.preview?.status !== "failed")
+        ) {
+          const cache = await this.setupCache(id, project.id, state.definition);
+          const done = resolve(this.directory(id), "setup.done");
+          const setupChanged =
+            cache &&
+            (!existsSync(done) || readFileSync(done, "utf8") !== cache);
+          if (!setupChanged) {
+            if (state.preview?.status === "starting")
+              this.resumePreviewCheck(id);
+            return state;
+          }
+        }
       }
+      this.cancelPreviewCheck(id);
+      const started = Date.now();
+      const startup: StartupTiming = {
+        startedAt: new Date(started).toISOString(),
+        steps: [],
+      };
+      const notify = phase;
+      phase = (title, detail) => {
+        if (startup.steps.length < 40)
+          startup.steps.push({ name: title, elapsedMs: Date.now() - started });
+        notify(title, detail);
+      };
       if (!state?.baseRevision) phase("Cloning the repository");
       const base =
         state?.baseRevision ??
@@ -405,6 +448,8 @@ export class Runtime {
         publicPorts: state?.publicPorts,
         previewTimeout: state?.previewTimeout,
         engineVolume: state?.engineVolume,
+        preview: { status: "none" },
+        startup,
       };
       this.save(id, state);
       const network = this.name(id, "network");
@@ -427,6 +472,7 @@ export class Runtime {
         engineData?.catch(() => {});
         const found = await this.run("docker", ["network", "inspect", network]);
         if (found.code) await this.docker(["network", "create", network]);
+        phase("Preparing session data and network");
         await this.prepareData(id, definition, project);
         for (const service of definition.services) {
           const name = this.name(id, service.name);
@@ -610,12 +656,24 @@ export class Runtime {
           await this.startEngine(id, definition, restarted, phase, engineData);
         }
         await engineData;
+        const cache = await this.setupCache(id, project.id, definition);
+        const done = resolve(this.directory(id), "setup.done");
         if (
-          !existsSync(resolve(this.directory(id), "setup.done")) &&
-          definition.setup
+          definition.setup &&
+          (!existsSync(done) || (cache && readFileSync(done, "utf8") !== cache))
         ) {
           phase("Running setup", definition.setup);
-          const result = await this.exec(id, definition.setup);
+          // An older watching process must not race replacement dependencies.
+          await this.stopPreview(id);
+          const restored =
+            cache && (await this.restoreSetupCache(id, cache, definition));
+          const result = restored
+            ? {
+                code: 0,
+                output:
+                  "Restored installed dependencies from the project setup cache.\n",
+              }
+            : await this.exec(id, definition.setup);
           writeFileSync(
             resolve(this.directory(id), "logs", "setup.log"),
             result.output,
@@ -624,7 +682,17 @@ export class Runtime {
             throw new Error(
               `Environment setup failed:\n${result.output.slice(-3000)}`,
             );
-          writeFileSync(resolve(this.directory(id), "setup.done"), "done");
+          if (cache && !restored) {
+            try {
+              await this.saveSetupCache(id, cache, definition);
+            } catch {
+              phase(
+                "Dependency snapshot unavailable; setup completed normally",
+              );
+            }
+          }
+          if (restored) phase("Reused installed dependencies");
+          writeFileSync(done, cache || "done");
         }
         const seeding = resolve(this.directory(id), "seed.pending");
         if (existsSync(seeding) && definition.seed) {
@@ -638,7 +706,7 @@ export class Runtime {
             throw new Error(`Data seed failed:\n${result.output.slice(-3000)}`);
         }
         rmSync(seeding, { force: true });
-        if (definition.refresh) {
+        if (definition.refresh && definition.refreshOnPrepare !== false) {
           phase("Rebuilding the preview", definition.refresh);
           const rebuilt = await this.exec(id, definition.refresh);
           ensure(
@@ -681,23 +749,44 @@ export class Runtime {
             "Checking the preview briefly",
             "It did not open last time with this code and definition.",
           );
-        try {
-          await this.awaitPreview(
-            id,
-            state.services,
-            repeat ? this.previewWait.repeat : this.previewWait.start,
-          );
-        } catch (error) {
-          if (error instanceof PreviewTimeout) state.previewTimeout = attempt;
-          throw error;
-        }
-        delete state.previewTimeout;
-        state.status = "ready";
+        state.preview = {
+          status: state.services.length ? "starting" : "none",
+          attempt: randomUUID(),
+        };
         if (!(await this.mergeHead(id))) {
           await this.git(id, ["add", "--all"]);
           state.previewTree = await this.git(id, ["write-tree"]);
         }
+        state.status = "ready";
+        state.startup!.workspaceMs = Date.now() - started;
+        if (!deferPreview) {
+          try {
+            await this.awaitPreview(
+              id,
+              state.services,
+              repeat ? this.previewWait.repeat : this.previewWait.start,
+            );
+            state.preview.status = state.services.length ? "ready" : "none";
+            delete state.previewTimeout;
+            state.startup!.previewMs = Date.now() - started;
+          } catch (error) {
+            if (error instanceof PreviewTimeout) state.previewTimeout = attempt;
+            state.preview = {
+              ...state.preview,
+              status: "failed",
+              error: redact(String(error)).slice(-5000),
+            };
+            throw error;
+          }
+        }
         this.save(id, state);
+        if (deferPreview && state.preview.status === "starting")
+          this.beginPreviewCheck(
+            id,
+            state,
+            repeat ? this.previewWait.repeat : this.previewWait.start,
+            attempt,
+          );
         return state;
       } catch (error) {
         await engineData?.catch(() => {});
@@ -706,7 +795,222 @@ export class Runtime {
         throw error;
       }
     });
+    if (!deferPreview && prepared.preview?.status === "starting")
+      return this.waitForPreview(session.id);
+    return prepared;
   }
+  private cancelPreviewCheck(id: string) {
+    this.previewChecks.get(id)?.controller.abort();
+    this.previewChecks.delete(id);
+  }
+  /** Stop polling on worker shutdown; the application's process keeps running. */
+  async stopPreviewChecks() {
+    const checks = [...this.previewChecks.values()];
+    for (const check of checks) check.controller.abort();
+    await Promise.all(checks.map((check) => check.promise));
+  }
+  resumePreviewCheck(id: string) {
+    const state = this.state(id);
+    if (
+      state?.status === "ready" &&
+      state.preview?.status === "starting" &&
+      !this.previewChecks.has(id)
+    )
+      this.beginPreviewCheck(id, state, this.previewWait.start);
+  }
+  private beginPreviewCheck(
+    id: string,
+    state: RuntimeState,
+    timeout: number,
+    timeoutKey?: string,
+  ) {
+    if (this.previewChecks.has(id)) return;
+    const controller = new AbortController();
+    const promise = (async () => {
+      let error: string | undefined;
+      try {
+        await this.awaitPreview(id, state.services, timeout, controller.signal);
+      } catch (failure) {
+        if (controller.signal.aborted) return;
+        error = redact(String(failure)).slice(-5000);
+      }
+      if (controller.signal.aborted) return;
+      const updated = await this.lock(id, async () => {
+        const current = this.state(id);
+        if (
+          controller.signal.aborted ||
+          current?.status !== "ready" ||
+          current.generation !== state.generation ||
+          current.preview?.attempt !== state.preview?.attempt
+        )
+          return;
+        current.preview = {
+          ...current.preview,
+          status: error ? "failed" : "ready",
+          error,
+        };
+        if (current.startup)
+          current.startup.previewMs =
+            Date.now() - Date.parse(current.startup.startedAt);
+        if (error && timeoutKey) current.previewTimeout = timeoutKey;
+        else delete current.previewTimeout;
+        return this.save(id, current);
+      });
+      if (updated) await this.onPreviewChanged?.(id, updated);
+    })()
+      .catch(() => {
+        // State is retained on disk; maintenance retries publishing it if the app restarts.
+      })
+      .finally(() => {
+        if (this.previewChecks.get(id)?.controller === controller)
+          this.previewChecks.delete(id);
+      });
+    this.previewChecks.set(id, { controller, promise });
+  }
+  /** Used only when a caller actually needs a ready preview. */
+  async waitForPreview(id: string) {
+    this.resumePreviewCheck(id);
+    await this.previewChecks.get(id)?.promise;
+    const state = this.state(id);
+    ensure(
+      state?.status === "ready",
+      "Prepare the environment before using its preview",
+      409,
+    );
+    ensure(
+      state.preview?.status === "ready" ||
+        (!state.preview && state.services.length),
+      state.preview?.error || "No preview is ready for this session",
+      409,
+    );
+    return state;
+  }
+  /** Opt-in, project-private snapshots of installed, ignored dependencies. */
+  private async setupCache(
+    id: string,
+    projectId: string,
+    definition: EnvironmentDefinition,
+  ) {
+    if (!definition.setupCache) return;
+    idSchema.parse(projectId);
+    const inputs = definition.setupCache.inputs.map((path) => [
+      path,
+      this.read(id, path).version,
+    ]);
+    const imageId = await this.docker([
+      "inspect",
+      "--format",
+      "{{.Image}}",
+      this.name(id),
+    ]);
+    const key = hash(
+      JSON.stringify({
+        imageId,
+        setup: definition.setup,
+        variables: definition.variables,
+        directories: definition.setupCache.directories,
+        inputs,
+      }),
+    );
+    // Tracked source and linked directories never enter the dependency cache.
+    for (const directory of definition.setupCache.directories) {
+      this.safePath(id, directory, true);
+      const tracked = await this.git(id, ["ls-files", "--", directory]);
+      const ignored = await this.gitResult(id, [
+        "check-ignore",
+        "-q",
+        "--",
+        `${directory}/`,
+      ]);
+      ensure(
+        !tracked && ignored.code === 0,
+        "Setup cache directories must be wholly ignored by Git",
+      );
+    }
+    return resolve(this.config.root, "setup-cache", projectId, key);
+  }
+  private async restoreSetupCache(
+    id: string,
+    cache: string,
+    definition: EnvironmentDefinition,
+  ) {
+    return this.lock(`setup-cache:${dirname(cache)}`, async () => {
+      if (!existsSync(resolve(cache, "complete"))) return false;
+      const directories = definition.setupCache!.directories;
+      if (
+        !directories.every((directory) => existsSync(resolve(cache, directory)))
+      )
+        return false;
+      const temporary = resolve(
+        this.repo(id),
+        `.workbench-setup-${randomUUID()}`,
+      );
+      try {
+        mkdirSync(temporary);
+        for (const directory of directories)
+          cpSync(resolve(cache, directory), resolve(temporary, directory), {
+            recursive: true,
+            dereference: false,
+            verbatimSymlinks: true,
+          });
+        for (const directory of directories) {
+          const target = this.safePath(id, directory, true);
+          rmSync(target, { recursive: true, force: true });
+          renameSync(resolve(temporary, directory), target);
+        }
+        return true;
+      } catch {
+        // A damaged/unavailable optimization falls back to the configured setup.
+        return false;
+      } finally {
+        rmSync(temporary, { recursive: true, force: true });
+      }
+    });
+  }
+  private async saveSetupCache(
+    id: string,
+    cache: string,
+    definition: EnvironmentDefinition,
+  ) {
+    return this.lock(`setup-cache:${dirname(cache)}`, async () => {
+      if (existsSync(resolve(cache, "complete"))) return;
+      const directories = definition.setupCache!.directories;
+      if (
+        !directories.every((directory) =>
+          existsSync(this.safePath(id, directory, true)),
+        )
+      )
+        return;
+      const temporary = `${cache}-${randomUUID()}`;
+      mkdirSync(temporary, { recursive: true });
+      try {
+        for (const directory of directories)
+          cpSync(
+            this.safePath(id, directory, true),
+            resolve(temporary, directory),
+            { recursive: true, dereference: false, verbatimSymlinks: true },
+          );
+        writeFileSync(resolve(temporary, "complete"), "done");
+        rmSync(cache, { recursive: true, force: true });
+        renameSync(temporary, cache);
+        // Keep a bounded set of completed snapshots per project. The project lock
+        // also protects restores from pruning while a copy is in progress.
+        const completed = readdirSync(dirname(cache), { withFileTypes: true })
+          .filter(
+            (entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name),
+          )
+          .map((entry) => resolve(dirname(cache), entry.name))
+          .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
+        for (const obsolete of completed
+          .filter((entry) => entry !== cache)
+          .slice(3))
+          rmSync(obsolete, { recursive: true, force: true });
+      } finally {
+        rmSync(temporary, { recursive: true, force: true });
+      }
+    });
+  }
+
   /** Creates a volume if missing, owned by the runtime user unless `owned` is false. */
   async volume(name: string, owned = true, labels: string[] = []) {
     if ((await this.run("docker", ["volume", "inspect", name])).code === 0)
@@ -1622,7 +1926,7 @@ export class Runtime {
     target: { session: Session; environment: Environment; project: Project },
     token?: string,
     phase?: PreparePhase,
-    options?: { fullPreviewWait?: boolean },
+    options?: { fullPreviewWait?: boolean; deferPreview?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }> {
     try {
       return {
@@ -1677,52 +1981,68 @@ export class Runtime {
     id: string,
     services: { port: number; target: string }[],
     timeout = this.previewWait.start,
+    signal?: AbortSignal,
   ) {
     const deadline = Date.now() + timeout;
+    const controller = new AbortController();
+    const polling = signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal;
     const failure = async (reason: string, timedOut = false) => {
       const log = (await this.logs(id)).find((l) => l.name === "preview.log");
       const message = `${reason} ${log?.content.slice(-3000) || "Inspect the start command."}`;
       return timedOut ? new PreviewTimeout(message) : new Error(message);
     };
-    await Promise.all(
-      services.map(async (service) => {
-        for (;;) {
-          try {
-            const response = await fetch(service.target, {
-              signal: AbortSignal.timeout(1000),
-              redirect: "manual",
-            });
-            await response.body?.cancel();
-            return;
-          } catch {
-            /* Docker's published socket can open before the app starts. */
-          }
-          // A pid file not yet written means the start command is still launching.
-          const running = await this.run("docker", [
-            "exec",
-            this.name(id),
-            "python3",
-            "-c",
-            previewProbe,
-            String(service.port),
-          ]);
-          if (running.code === loopbackOnly)
-            throw await failure(
-              `Preview port ${service.port} listens only on loopback inside the container, so the preview cannot reach it. Make the start command listen on 0.0.0.0:${service.port}.`,
-            );
-          if (running.code !== 0)
-            throw await failure(
-              `Preview process exited before port ${service.port} opened.`,
-            );
-          if (Date.now() > deadline)
-            throw await failure(
-              `Preview port ${service.port} did not open within ${Math.round(timeout / 1000)} seconds.`,
-              true,
-            );
-          await new Promise((done) => setTimeout(done, 500));
+    const checks = services.map(async (service) => {
+      for (;;) {
+        polling.throwIfAborted();
+        try {
+          const response = await fetch(service.target, {
+            signal: AbortSignal.any([polling, AbortSignal.timeout(1000)]),
+            redirect: "manual",
+          });
+          await response.body?.cancel();
+          return;
+        } catch {
+          /* Docker's published socket can open before the app starts. */
         }
-      }),
-    );
+        polling.throwIfAborted();
+        // A pid file not yet written means the start command is still launching.
+        const running = await this.run("docker", [
+          "exec",
+          this.name(id),
+          "python3",
+          "-c",
+          previewProbe,
+          String(service.port),
+        ]);
+        polling.throwIfAborted();
+        if (running.code === loopbackOnly)
+          throw await failure(
+            `Preview port ${service.port} listens only on loopback inside the container, so the preview cannot reach it. Make the start command listen on 0.0.0.0:${service.port}.`,
+          );
+        if (running.code !== 0)
+          throw await failure(
+            `Preview process exited before port ${service.port} opened.`,
+          );
+        if (Date.now() > deadline)
+          throw await failure(
+            `Preview port ${service.port} did not open within ${Math.round(timeout / 1000)} seconds.`,
+            true,
+          );
+        await delay(500, undefined, { signal: polling });
+      }
+    });
+    try {
+      await Promise.all(checks);
+    } catch (error) {
+      // A failed port must not leave siblings polling after their owner returns.
+      // Drain them before publishing failure or removing the background check,
+      // and retain the first causal error instead of a sibling's cancellation.
+      controller.abort();
+      await Promise.allSettled(checks);
+      throw error;
+    }
   }
   async stopPreview(id: string) {
     await this.run("docker", [
@@ -1741,6 +2061,7 @@ export class Runtime {
         state?.status === "ready",
         "Prepare the environment before refreshing its preview",
       );
+      this.cancelPreviewCheck(id);
       // A runtime stopped or removed outside the workbench, for example by a
       // Docker restart or prune, is asleep; preparation recreates it.
       const alive = await this.run("docker", [
@@ -1758,7 +2079,10 @@ export class Runtime {
       );
       await this.git(id, ["add", "--all"]);
       const tree = await this.git(id, ["write-tree"]);
-      if (!force && state.previewTree === tree) return state;
+      if (!force && state.previewTree === tree) {
+        this.resumePreviewCheck(id);
+        return state;
+      }
       if (state.definition.refresh) {
         const result = await this.exec(id, state.definition.refresh);
         writeFileSync(
@@ -1781,11 +2105,20 @@ export class Runtime {
           throw error;
         }
       }
-      return this.save(id, {
+      const updated = this.save(id, {
         ...state,
         previewTree: tree,
         previewRevision: String(Date.now()),
+        preview: state.definition.refresh
+          ? {
+              status: state.services.length ? "ready" : "none",
+              attempt: randomUUID(),
+            }
+          : state.preview,
       });
+      // Saving an edit for a watcher does not prove its HTTP port has opened.
+      this.resumePreviewCheck(id);
+      return updated;
     });
   }
   async reviewSnapshot(id: string, directory: string, revision: string) {
@@ -1839,6 +2172,7 @@ export class Runtime {
     return this.lock(id, async () => {
       const state = this.state(id);
       ensure(state, "Prepare the environment before configuring it");
+      this.cancelPreviewCheck(id);
       const topology = (d: EnvironmentDefinition) =>
         JSON.stringify({
           image: d.image,
@@ -1867,16 +2201,30 @@ export class Runtime {
       } else if (
         state.definition.start !== definition.start ||
         state.definition.setup !== definition.setup ||
-        state.definition.refresh !== definition.refresh
+        state.definition.refresh !== definition.refresh ||
+        state.definition.refreshOnPrepare !== definition.refreshOnPrepare ||
+        JSON.stringify(state.definition.setupCache) !==
+          JSON.stringify(definition.setupCache) ||
+        state.preview?.status === "starting"
       ) {
         await this.stopPreview(id);
         state.status = "sleeping";
       }
-      if (state.definition.setup !== definition.setup)
+      if (
+        state.definition.setup !== definition.setup ||
+        topology(state.definition) !== topology(definition) ||
+        JSON.stringify(state.definition.setupCache) !==
+          JSON.stringify(definition.setupCache)
+      )
         rmSync(resolve(this.directory(id), "setup.done"), { force: true });
       if (state.definition.setup !== definition.setup)
         state.status = "sleeping";
-      return this.save(id, { ...state, definition });
+      return this.save(id, {
+        ...state,
+        definition,
+        preview:
+          state.status === "sleeping" ? { status: "none" } : state.preview,
+      });
     });
   }
   safePath(id: string, path: string, directory = false) {
@@ -2191,6 +2539,7 @@ export class Runtime {
     return this.lock(id, async () => {
       const s = this.state(id);
       if (!s) return;
+      this.cancelPreviewCheck(id);
       for (const suffix of this.containers(s.definition))
         await this.run("docker", [
           "stop",
@@ -2209,6 +2558,7 @@ export class Runtime {
         status: "sleeping",
         services: [],
         engineVolume: undefined,
+        preview: { status: "none" },
       });
     });
   }

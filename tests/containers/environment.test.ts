@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -143,16 +143,7 @@ with open('/session-logs/test-dns.log', 'a') as log:
 with open('/session-logs/test-resolv.conf', 'w') as target:
     target.write('nameserver 127.0.0.2\noptions ndots:0\n')
 `;
-  await r.docker([
-    "exec",
-    "--user",
-    "0",
-    r.name(id),
-    "python3",
-    "-c",
-    launcher,
-    server,
-  ]);
+  await r.docker(["exec", r.name(id), "python3", "-c", launcher, server]);
   const address = await r.docker([
     "inspect",
     "--format",
@@ -451,6 +442,108 @@ test("a session engine runs containers with shared bind mounts, preloaded images
       [...cacheVolumes(project.id), ...r.templates().map((t) => t.volume)],
     );
     await command("docker", ["rmi", layered]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("agents can use a prepared runtime before its delayed preview opens, and new sessions reuse setup", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-startup-container-"));
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [5173],
+    setup: "mkdir -p node_modules && printf installed > node_modules/installed",
+    setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
+    refresh: "false",
+    refreshOnPrepare: false,
+    start: `python3 -u -c 'import time; from http.server import HTTPServer,SimpleHTTPRequestHandler; time.sleep(2); HTTPServer(("0.0.0.0",5173),SimpleHTTPRequestHandler).serve_forever()'`,
+  };
+  const project = projectFor(`startup-project-${Date.now()}`, definition);
+  const r = new Runtime({ root, repositoryRoot: root, image });
+  const ids = [`startup-one-${Date.now()}`, `startup-two-${Date.now()}`];
+  try {
+    for (const id of ids) {
+      await r.initialize(id, project);
+      writeFileSync(resolve(r.repo(id), "lock.txt"), "same-input");
+    }
+    const one = fixture(ids[0], definition, project);
+    const prepared = await r.prepareChecked(one, undefined, undefined, {
+      deferPreview: true,
+    });
+    assert.equal(prepared.error, undefined);
+    assert.equal(prepared.state.status, "ready");
+    assert.equal(prepared.state.preview?.status, "starting");
+    assert.equal(
+      await exec(r, ids[0], "cat node_modules/installed"),
+      "installed",
+    );
+    const opened = await r.waitForPreview(ids[0]);
+    assert.equal(opened.preview?.status, "ready");
+    assert.ok(opened.startup!.previewMs! >= opened.startup!.workspaceMs!);
+    const second = await r.prepareChecked(
+      fixture(ids[1], definition, project),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(second.error, undefined);
+    assert.equal(
+      await exec(r, ids[1], "cat node_modules/installed"),
+      "installed",
+    );
+    assert.match(
+      (await r.logs(ids[1])).find((entry) => entry.name === "setup.log")!
+        .content,
+      /Restored installed dependencies/,
+    );
+    assert.equal((await r.waitForPreview(ids[1])).preview?.status, "ready");
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, ids, cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed preview port stops sibling probes in the installed runtime", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-cancel-"));
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [5173, 5174],
+    start: `python3 -u -c 'from http.server import HTTPServer,SimpleHTTPRequestHandler; HTTPServer(("127.0.0.1",5173),SimpleHTTPRequestHandler).serve_forever()'`,
+  };
+  const id = `preview-cancel-${Date.now()}`;
+  const project = projectFor(`cancel-project-${id}`, definition);
+  let siblingProbes = 0;
+  const r = new Runtime(
+    { root, repositoryRoot: root, image },
+    async (cmd, args, options) => {
+      if (cmd === "docker" && args[0] === "exec" && args.at(-1) === "5174")
+        siblingProbes++;
+      return command(cmd, args, options);
+    },
+  );
+  try {
+    const prepared = await r.prepareChecked(
+      fixture(id, definition, project),
+      undefined,
+      undefined,
+      { deferPreview: true },
+    );
+    assert.equal(prepared.error, undefined);
+    await assert.rejects(
+      r.waitForPreview(id),
+      /Preview port 5173 listens only on loopback/,
+    );
+    assert.equal(r.state(id)?.status, "ready");
+    assert.equal(r.state(id)?.preview?.status, "failed");
+    await r.stopPreviewChecks();
+    const stopped = siblingProbes;
+    await new Promise((done) => setTimeout(done, 1100));
+    assert.equal(siblingProbes, stopped);
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, [id], cacheVolumes(project.id));
     rmSync(root, { recursive: true, force: true });
   }
 });

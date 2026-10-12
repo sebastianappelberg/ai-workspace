@@ -18,6 +18,8 @@ import type { Gateway } from "./gateway.ts";
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
+  previewStateSchema,
+  startupTimingSchema,
   definitionSchema,
   projectPatch,
   modelSchema,
@@ -596,16 +598,28 @@ export function createApp(
       }),
     );
   });
+  // A session's checkout exists only once its environment was first prepared.
+  const prepared = (s: Session) => {
+    const e = env(s);
+    ensure(
+      e.status !== "new" && !(e.status === "preparing" && !e.revision),
+      e.status === "new"
+        ? "This session is not prepared yet. Its files appear once its first turn starts."
+        : "Files appear once the environment is prepared.",
+      409,
+    );
+    return s;
+  };
   app.get("/api/sessions/:id/files", async (c) =>
     c.json(
-      await call(session(c), "files", {
+      await call(prepared(session(c)), "files", {
         includeIgnored: c.req.query("includeIgnored") === "true",
       }),
     ),
   );
   app.get("/api/sessions/:id/file", async (c) =>
     c.json(
-      await call(session(c), "read", {
+      await call(prepared(session(c)), "read", {
         path: z.string().min(1).max(1000).parse(c.req.query("path")),
       }),
     ),
@@ -880,7 +894,9 @@ export function createApp(
       .parse((await c.req.json()).port);
     const e = env(s);
     ensure(
-      e.status === "ready" && e.services.some((x) => x.port === port),
+      e.status === "ready" &&
+        (!e.preview || e.preview.status === "ready") &&
+        e.services.some((x) => x.port === port),
       "Preview service is unavailable",
       409,
     );
@@ -1005,7 +1021,9 @@ export function createApp(
     const b = z
       .object({
         id: z.string().max(100),
-        status: z.enum(["ready", "stopping"]),
+        // A draining worker finishes running turns and starts nothing new
+        // before the launcher replaces it with changed code.
+        status: z.enum(["ready", "draining", "stopping"]),
         error: z.string().max(2000).optional(),
         // Engine storage figures the worker measures for diagnostics.
         storage: z
@@ -1152,6 +1170,8 @@ export function createApp(
             error: z.string().max(5000).optional(),
             generation: z.number().optional(),
             previewRevision: z.string().optional(),
+            preview: previewStateSchema.optional(),
+            startup: startupTimingSchema.optional(),
           })
           .optional(),
         integration: z
@@ -1325,6 +1345,39 @@ export function createApp(
       }),
     ),
   );
+  // Background readiness may outlive a turn; it can update only its own current start.
+  app.post("/api/worker/environments/:id/preview", async (c) => {
+    const s = store.require("sessions", c.req.param("id"));
+    const b = z
+      .object({
+        generation: z.number().int(),
+        preview: previewStateSchema,
+        startup: startupTimingSchema.optional(),
+      })
+      .parse(await c.req.json());
+    return c.json(
+      store.transaction(() => {
+        const environment = env(s);
+        if (
+          environment.status !== "ready" ||
+          environment.generation !== b.generation ||
+          !b.preview.attempt ||
+          environment.preview?.attempt !== b.preview.attempt
+        )
+          return { updated: false };
+        store.put("environments", {
+          ...environment,
+          preview: {
+            ...b.preview,
+            error: b.preview.error && redact(b.preview.error),
+          },
+          startup: b.startup ?? environment.startup,
+        });
+        event(s, "environment.preview.updated", { id: s.id });
+        return { updated: true };
+      }),
+    );
+  });
   app.post("/api/worker/environments/:id/sleep", async (c) => {
     const s = store.require("sessions", c.req.param("id"));
     ensure(!s.writer && !s.activeExecutionId, "Environment is busy", 409);
@@ -1334,6 +1387,7 @@ export function createApp(
         ...env(s),
         status: "sleeping",
         services: [],
+        preview: { status: "none" },
         generation: b.generation ?? env(s).generation,
       });
       event(s, "environment.sleeping", { id: s.id });

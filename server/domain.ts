@@ -43,6 +43,10 @@ export function redact(value: string) {
       /(["']?(?:access_token|refresh_token|accessToken|refreshToken|password|secret|worker_token|delivery_token|api_key)["']?\s*[=:]\s*)["']?[^"'\s,;}]+["']?/gi,
       "$1[redacted]",
     )
+    .replace(
+      /https?:\/\/[^\s"']+\/auth\/local\?key=[^\s"']+/gi,
+      "[redacted sign-in link]",
+    )
     .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
 }
 export function inferIntent(text: string): Message["intent"] {
@@ -144,18 +148,18 @@ export class Domain {
     const settings = this.store.require("settings", "settings");
     return settings.providers[settings.defaultProvider];
   }
+  // Turns that have not started never block archiving, so a session stuck in
+  // the queue can always be put away; see held().
   private ensureSettled(s: Session) {
     ensure(
-      !s.activeExecutionId &&
-        !s.writer &&
-        !this.store.list("executions", {
-          sessionId: s.id,
-          status: "queued",
-          limit: 1,
-        }).length,
-      "Finish or interrupt active work and release control before archiving",
+      !s.activeExecutionId && !s.writer,
+      "Stop the running turn and release control before archiving",
       409,
     );
+  }
+  /** An archived session keeps its queued turns paused until the owner resumes it. */
+  private held(s: Session): Session {
+    return s.status === "queued" ? { ...s, status: "paused" } : s;
   }
   /** Archived sessions, and every session of an archived project, accept no new work. */
   private ensureContinuable(s: Session) {
@@ -172,7 +176,7 @@ export class Domain {
     return this.store.transaction(() => {
       if (archived) this.ensureSettled(s);
       const value = this.store.put("sessions", {
-        ...s,
+        ...(archived ? this.held(s) : s),
         archivedAt: archived ? (s.archivedAt ?? now()) : undefined,
       });
       this.store.event(
@@ -189,12 +193,15 @@ export class Domain {
   archiveProject(id: string, owner: string, archived: boolean): Project {
     const p = this.project(id, owner);
     return this.store.transaction(() => {
-      if (archived)
-        for (const s of this.store.list("sessions", {
+      if (archived) {
+        const sessions = this.store.list("sessions", {
           projectId: p.id,
           limit: 500,
-        }))
-          this.ensureSettled(s);
+        });
+        for (const s of sessions) this.ensureSettled(s);
+        for (const s of sessions)
+          if (s.status === "queued") this.store.put("sessions", this.held(s));
+      }
       const value = this.store.put("projects", {
         ...p,
         archivedAt: archived ? (p.archivedAt ?? now()) : undefined,
@@ -439,7 +446,7 @@ export class Domain {
       parentExecutionId: parent?.id,
       reviewAndFix,
       attempt: 0,
-      progress: "Waiting for execution capacity",
+      progress: "Waiting to start",
     });
     if (
       !s.activeExecutionId &&
@@ -723,7 +730,9 @@ export class Domain {
           s.writer ||
           s.activeExecutionId ||
           s.status === "paused" ||
-          s.status === "blocked"
+          s.status === "blocked" ||
+          s.archivedAt ||
+          this.store.require("projects", s.projectId).archivedAt
         )
           continue;
         if (s.readOnly && e.editable) {
@@ -1555,6 +1564,11 @@ export class Domain {
           status: e.status,
           error: e.error && redact(e.error),
           revision: e.revision,
+          preview: e.preview && {
+            ...e.preview,
+            error: e.preview.error && redact(e.preview.error),
+          },
+          startup: e.startup,
           services: e.services.map((x) => ({ port: x.port })),
         })),
       executions: this.store

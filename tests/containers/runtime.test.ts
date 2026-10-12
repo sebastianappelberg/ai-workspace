@@ -315,6 +315,9 @@ test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume an
       readFileSync("examples/database.environment.json", "utf8"),
     );
     definition.image = image;
+    // Disposable fixtures exercise container restarts, not host power loss.
+    // Avoid slow initdb fsyncs through the nested engine's overlay filesystem.
+    definition.services[0].environment.POSTGRES_INITDB_ARGS = "--no-sync";
     const project = {
       ...entity("project"),
       ownerId: "owner",
