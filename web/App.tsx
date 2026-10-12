@@ -530,7 +530,6 @@ export default function App() {
             aria-label="Workbench"
             onClick={() => setSelected(undefined)}
           >
-            <span className="brand-mark">w</span>
             <span className="sidebar-text">Workbench</span>
           </button>
           {compact ? (

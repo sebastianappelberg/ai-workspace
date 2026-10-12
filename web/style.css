@@ -240,19 +240,6 @@ details[open] > summary {
   padding: 0 12px;
   text-align: left;
 }
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 29px;
-  height: 29px;
-  border-radius: 9px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font:
-    600 24px Georgia,
-    serif;
-}
 .new-button {
   display: flex;
   align-items: center;
@@ -272,7 +259,7 @@ details[open] > summary {
 }
 .sidebar-heading .brand {
   margin-bottom: 0;
-  padding-left: 8px;
+  padding-left: 10px;
 }
 button.nav-toggle {
   display: none;
@@ -296,8 +283,9 @@ button.nav-toggle {
   flex-direction: column;
   gap: 12px;
 }
+/* The name is the whole brand; the collapsed rail has no room for it. */
 .sidebar.collapsed .brand {
-  padding: 0;
+  display: none;
 }
 .sidebar.collapsed .sidebar-text,
 .sidebar.collapsed kbd,
