@@ -38,6 +38,23 @@ export const runGitHub: GitHubRunner = (args, env, signal, onOutput) =>
 const REPOSITORY_PAGES = 10;
 const REPOSITORY_STALE_MS = 5 * 60_000;
 
+// The page number of a GitHub `Link` header's rel="last" URL, wherever the
+// page parameter sits among the others.
+export function lastPage(link: string | null): number | undefined {
+  // URLs may hold unencoded commas, so links are split at their brackets.
+  for (const [, url, params] of (link || "").matchAll(/<([^>]*)>([^<]*)/g)) {
+    const rel = /;\s*rel="([^"]*)"/.exec(params)?.[1];
+    if (!rel?.split(/\s+/).includes("last")) continue;
+    try {
+      const page = Number(new URL(url).searchParams.get("page"));
+      return Number.isSafeInteger(page) && page > 0 ? page : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 export function githubEnvironment(directory: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH,
@@ -146,9 +163,7 @@ export function createGitHubConnection(
       throw new Error(
         `GitHub did not list repositories (HTTP ${response.status}).`,
       );
-    const last = /[?&]page=(\d+)>;\s*rel="last"/.exec(
-      response.headers.get("link") || "",
-    )?.[1];
+    const last = lastPage(response.headers.get("link"));
     const batch = (await response.json()) as {
       full_name?: string;
       html_url?: string;
@@ -157,7 +172,7 @@ export function createGitHubConnection(
       pushed_at?: string | null;
     }[];
     return {
-      last: Number(last) || n,
+      last: last ?? n,
       repositories: batch.flatMap((r): GitHubRepository[] =>
         r.full_name &&
         /^[\w.-]+\/[\w.-]+$/.test(r.full_name) &&

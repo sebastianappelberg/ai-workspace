@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Store } from "../server/store.ts";
-import { createGitHubConnection, type GitHubRunner } from "../server/github.ts";
+import {
+  createGitHubConnection,
+  lastPage,
+  type GitHubRunner,
+} from "../server/github.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -163,7 +167,10 @@ function listing(pages: number) {
       await new Promise((done) => setImmediate(done));
       inFlight--;
       const n = Number(new URL(url).searchParams.get("page"));
-      const last = `<https://api.github.com/user/repos?per_page=100&page=${pages}>; rel="last"`;
+      // GitHub keeps the request's parameter order, so page sits mid-URL.
+      const link = (page: number, rel: string) =>
+        `<https://api.github.com/user/repos?sort=pushed&per_page=100&page=${page}&affiliation=owner,collaborator,organization_member>; rel="${rel}"`;
+      const last = `${link(Math.min(n + 1, pages), "next")}, ${link(pages, "last")}`;
       return Response.json(
         n < pages
           ? page(n, 100)
@@ -266,4 +273,17 @@ test("GitHub repositories are answered from memory, refreshed in the background 
     t.mock.timers.reset();
     await f.cleanup();
   }
+});
+test("the last page is read from GitHub's Link header wherever page sits", () => {
+  const url = (page: number) =>
+    `https://api.github.com/user/repos?sort=pushed&per_page=100&page=${page}&affiliation=owner,collaborator,organization_member`;
+  assert.equal(lastPage(`<${url(2)}>; rel="next", <${url(7)}>; rel="last"`), 7);
+  assert.equal(
+    lastPage(`<${url(1)}>; rel="prev", <${url(1)}>; rel="first"`),
+    undefined,
+    "the last page has no rel=last link",
+  );
+  assert.equal(lastPage(`<${url(3)}>; rel="lastly"`), undefined);
+  assert.equal(lastPage(null), undefined);
+  assert.equal(lastPage('<not a url>; rel="last"'), undefined);
 });
