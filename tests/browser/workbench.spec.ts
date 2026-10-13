@@ -2328,6 +2328,200 @@ test("a queued session held by a restarting worker explains why, can be stopped 
     });
   }
 });
+test("the pinned Workspace starts sessions, answers ⌘K questions about the viewed session, and its actions open, undo and apply", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const worker = { Authorization: "Bearer browser-worker" };
+  const orchard = await (
+    await request.post("/api/projects", { headers, data: { name: "Orchard" } })
+  ).json();
+  await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: orchard.id,
+      prompt: "Plan the apple rows",
+      requestId: "orchard-rows",
+    },
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+  await expect(nav.locator(".project-group").first()).toContainText(
+    "Workspace",
+  );
+  // The Workspace has no repository, environment or archive.
+  await nav
+    .getByTitle("Workspace: sessions that see and act on every project")
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Workspace setup" }),
+  ).toBeVisible();
+  await expect(dialog.getByLabel("GitHub repository")).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Archive project" }),
+  ).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // New sessions start in the Workspace unless a project is chosen.
+  await page.getByRole("button", { name: "New session", exact: true }).click();
+  await expect(
+    dialog.getByLabel("Project", { exact: true }).locator("option:checked"),
+  ).toHaveText("Workspace · all projects");
+  await expect(dialog.getByText("You can undo what they do.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // ⌘K asks the Workspace about the session being viewed.
+  await nav.getByRole("button", { name: "Plan the apple rows" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Plan the apple rows", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await page
+    .getByRole("combobox", { name: "Find a session", exact: true })
+    .fill("Why is this preview blank?");
+  const ask = dialog.getByRole("option", {
+    name: /Ask Workspace: Why is this preview blank\?/,
+  });
+  await expect(ask).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("heading", { name: "Why is this preview blank?" }),
+  ).toBeVisible();
+  await expect(page.locator(".session-heading .breadcrumb")).toHaveText(
+    "Workspace",
+  );
+  const question = page
+    .getByRole("article")
+    .filter({ hasText: "Why is this preview blank?" });
+  await expect(
+    question.getByRole("button", { name: "about “Plan the apple rows”" }),
+  ).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Preview" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Artifacts" })).toBeVisible();
+  // The agent acts through the workspace tools.
+  const state = await (await request.get("/api/state")).json();
+  const ws = state.sessions.find(
+    (s: any) => s.title === "Why is this preview blank?",
+  );
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: ws.id },
+    })
+  ).json();
+  const act = async (action: string, input: object) =>
+    (
+      await request.post(`/api/worker/executions/${execution.id}/workspace`, {
+        headers: worker,
+        data: { leaseToken: execution.leaseToken, action, input },
+      })
+    ).json();
+  const started = await act("create_session", {
+    projectId: orchard.id,
+    prompt: "Sketch a watering schedule",
+    mode: "plan",
+  });
+  expect(started.sessionId).toBeTruthy();
+  await act("update_project", {
+    projectId: orchard.id,
+    instructions: "Water at dawn",
+  });
+  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+    headers: worker,
+    data: {
+      leaseToken: execution.leaseToken,
+      progress: "Answering",
+      reply: "The preview has no start command. I set up a watering session.",
+    },
+  });
+  await request.post(`/api/worker/executions/${execution.id}/evidence`, {
+    headers: worker,
+    data: {
+      leaseToken: execution.leaseToken,
+      artifact: {
+        kind: "document",
+        name: "Allow Docker in Orchard",
+        mime: "application/vnd.workbench.action+json",
+        content: JSON.stringify({
+          format: "workbench-action/1",
+          action: "allow_container_engine",
+          input: { projectId: orchard.id, allow: true },
+          reason: "Its tests start containers.",
+        }),
+      },
+    },
+  });
+  const actions = page.getByRole("list", { name: "Workspace actions" });
+  await expect(
+    actions.getByText(
+      "Started session “Sketch a watering schedule” in Orchard",
+    ),
+  ).toBeVisible();
+  await actions
+    .getByRole("button", {
+      name: "Undo: Updated instructions of project Orchard",
+    })
+    .click();
+  await expect(actions.getByText("Undone")).toBeVisible();
+  expect(
+    (await (await request.get("/api/state")).json()).projects.find(
+      (p: any) => p.id === orchard.id,
+    ).instructions,
+  ).toBe("");
+  // Owner-only changes arrive as proposals the owner applies.
+  await page.getByRole("tab", { name: "Artifacts" }).click();
+  await page.getByRole("button", { name: /Allow Docker in Orchard/ }).click();
+  await expect(
+    page.getByText("Allow a container engine in Orchard’s sessions"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
+  expect(
+    (await (await request.get("/api/state")).json()).projects.find(
+      (p: any) => p.id === orchard.id,
+    ).allowContainerEngine,
+  ).toBe(true);
+  // The proposal stays applied after a reload.
+  await page.reload();
+  await page.getByRole("tab", { name: "Artifacts" }).click();
+  await page.getByRole("button", { name: /Allow Docker in Orchard/ }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Apply", exact: true }),
+  ).toHaveCount(0);
+  // A session the Workspace started links back to it.
+  await actions
+    .getByRole("button", {
+      name: "Open the session of: Started session “Sketch a watering schedule” in Orchard",
+    })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Sketch a watering schedule" }),
+  ).toBeVisible();
+  const sent = page
+    .getByRole("article")
+    .filter({ hasText: "Sketch a watering schedule" });
+  await expect(sent.locator(".message-label")).toContainText("Workspace");
+  await sent
+    .getByRole("button", { name: "from “Why is this preview blank?”" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Why is this preview blank?" }),
+  ).toBeVisible();
+  await request.post(`/api/worker/executions/${execution.id}/complete`, {
+    headers: worker,
+    data: {
+      leaseToken: execution.leaseToken,
+      status: "succeeded",
+      output: "The preview has no start command. I set up a watering session.",
+    },
+  });
+});
 test("turn notifications fire only for sessions the owner is not looking at", async ({
   page,
   request,

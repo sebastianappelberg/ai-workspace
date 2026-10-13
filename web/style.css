@@ -2281,3 +2281,78 @@ dialog .inline + details {
 .theme-artifact .inline {
   align-items: center;
 }
+/* The Workspace is pinned above the projects it acts on. */
+.workspace-group {
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.project-label .ui-icon.workspace-mark {
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  color: var(--accent);
+}
+.sidebar.collapsed .project-label .ui-icon.workspace-mark {
+  margin: 0;
+}
+.overview-header .hint {
+  margin-top: 14px;
+}
+.message-label .origin-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: 10px;
+  color: var(--muted);
+  text-decoration: underline;
+}
+.workspace-actions {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--accent-soft);
+}
+.workspace-actions li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 3px 0;
+}
+.workspace-actions li > span {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-actions li.undone > span {
+  text-decoration: line-through;
+  color: var(--faint);
+}
+.workspace-actions small {
+  font-size: 10px;
+  color: var(--faint);
+}
+.workspace-actions .text-button {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: var(--ink);
+  gap: 4px;
+}
+.workspace-actions .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.switch-results .ask-workspace .ui-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+.proposal .eyebrow {
+  margin-bottom: 8px;
+}
+.proposal .inline {
+  align-items: center;
+  margin-top: 12px;
+}

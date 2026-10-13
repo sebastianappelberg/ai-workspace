@@ -66,6 +66,11 @@ export interface ProjectData {
 export interface Project extends Entity {
   ownerId: string;
   name: string;
+  /**
+   * The owner's built-in Workspace project: repo-free sessions whose agent can
+   * read and act on every other project through the shared action layer.
+   */
+  scope?: "workspace";
   instructions: string;
   documents: { id: string; name: string; content: string; version: number }[];
   repositories: { id: string; remote: string; name: string }[];
@@ -101,6 +106,19 @@ export interface Session extends Entity {
   panelRevision: number;
   contextDocumentIds: string[];
   archivedAt?: string;
+  /** The workspace session that started this session. */
+  origin?: Origin;
+  /** Workspace sessions: follow-ups requested before this were cancelled. */
+  followUpsCancelledAt?: string;
+}
+/** Work a workspace session started or sent to another session. */
+export interface Origin {
+  sessionId: string;
+  executionId?: string;
+  /** Report the turn's outcome back to the workspace session. */
+  followUp?: boolean;
+  requestedAt?: string;
+  reportedAt?: string;
 }
 export interface Message extends Entity {
   projectId: string;
@@ -113,6 +131,12 @@ export interface Message extends Entity {
   state: "queued" | "complete" | "streaming";
   intent: "discuss" | "edit" | "review" | "review_fix" | "deliver" | "merge";
   mode?: TurnMode;
+  /** Sent by a workspace session's agent rather than the owner. */
+  origin?: Origin;
+  /** Asked from another session: the session the owner was viewing. */
+  focus?: { sessionId: string };
+  /** A report of other sessions' outcomes; its turn cannot request more. */
+  followUp?: boolean;
 }
 export interface PreviewState {
   status: "none" | "starting" | "ready" | "failed";
@@ -209,6 +233,8 @@ export interface Artifact extends Entity {
   mime: string;
   revision?: string;
   version: number;
+  /** A Workspace proposal the owner applied. */
+  appliedAt?: string;
 }
 export interface Checkpoint extends Entity {
   projectId: string;
@@ -316,6 +342,21 @@ export interface DocumentRevision extends Entity {
   content: string;
   version: number;
 }
+/** One action a workspace session's agent took through the shared action layer. */
+export interface WorkspaceAction extends Entity {
+  projectId: string;
+  sessionId: string;
+  executionId: string;
+  action: string;
+  /** What the action did, in a sentence. */
+  title: string;
+  target: { projectId?: string; sessionId?: string };
+  /** The inverse action, when the action can be undone. */
+  undo?: { action: string; input: Record<string, unknown> };
+  /** The values the action set, so undo can tell whether they changed since. */
+  applied?: Record<string, unknown>;
+  undoneAt?: string;
+}
 export interface Tables {
   documentRevisions: DocumentRevision;
   projects: Project;
@@ -330,6 +371,7 @@ export interface Tables {
   harnesses: HarnessCatalog;
   quotas: ProviderQuota;
   activity: Activity;
+  actions: WorkspaceAction;
   meta: Entity & { value: string };
 }
 export interface Event {
@@ -351,6 +393,8 @@ export interface SessionView {
   delivery?: Delivery;
   /** Latest agent-maintained summary of the session's changes. */
   summary?: Artifact;
+  /** Workspace sessions: the actions their agent took. */
+  actions?: WorkspaceAction[];
   cursor: number;
 }
 export interface Job {
@@ -373,4 +417,9 @@ export const defaultDefinition = (): EnvironmentDefinition => ({
   services: [],
   variables: {},
   idleMinutes: 60,
+});
+/** Workspace sessions have no repository or application to preview. */
+export const workspaceDefinition = (): EnvironmentDefinition => ({
+  ...defaultDefinition(),
+  ports: [],
 });

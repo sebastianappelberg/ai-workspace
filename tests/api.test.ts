@@ -590,7 +590,14 @@ test("only the authenticated worker reports quota; failed refreshes preserve sna
     );
     const state = await (await request("/api/state")).json();
     assert.equal(state.quotas[0].buckets[0].windows[0].usedPercent, 36);
-    assert.equal(store.events(0).at(-1)!.type, "quota.updated");
+    // Reading state first creates the owner's Workspace.
+    assert.equal(
+      store
+        .events(0)
+        .filter((e) => e.type !== "project.created")
+        .at(-1)!.type,
+      "quota.updated",
+    );
     assert.equal(
       (
         await request(

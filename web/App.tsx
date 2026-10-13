@@ -35,6 +35,8 @@ import {
   Archive,
   ArchiveRestore,
   Menu,
+  Orbit,
+  Undo2,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -50,7 +52,14 @@ import type {
   TurnMode,
   ProviderQuota,
   Activity,
+  WorkspaceAction,
 } from "../shared/types.ts";
+import {
+  proposalActions,
+  proposalFormat,
+  proposalMime,
+  type ProposalAction,
+} from "../shared/workspace.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import {
@@ -473,6 +482,26 @@ export default function App() {
     setNavOpen(false);
   }
   const project = state?.projects.find((p) => p.id === view?.session.projectId);
+  // The Workspace is pinned apart from the projects it acts on.
+  const workspace = state?.projects.find((p) => p.scope);
+  const projects = state?.projects.filter((p) => !p.scope) || [];
+  async function ask(content: string) {
+    await action(async () => {
+      const { sessionId } = await api<{ sessionId: string }>(
+        "/workspace/ask",
+        "POST",
+        {
+          content,
+          requestId: uuid(),
+          focusSessionId:
+            view?.session.id === selected && !project?.scope
+              ? selected
+              : undefined,
+        },
+      );
+      choose(sessionId);
+    });
+  }
   const notices =
     state?.sessions.filter((s) =>
       ["question", "blocked", "review"].includes(s.status),
@@ -567,17 +596,28 @@ export default function App() {
           <kbd>⌘ K</kbd>
         </button>
         <nav aria-label="Projects and sessions">
-          {state?.projects.map((p) => (
-            <section key={p.id} className="project-group">
+          {[...(workspace ? [workspace] : []), ...projects].map((p) => (
+            <section
+              key={p.id}
+              className={`project-group ${p.scope ? "workspace-group" : ""}`}
+            >
               <div className="project-label">
                 <button
-                  title={p.name}
+                  title={
+                    p.scope
+                      ? "Workspace: sessions that see and act on every project"
+                      : p.name
+                  }
                   onClick={() => {
                     setProjectId(p.id);
                     setDialog("project");
                   }}
                 >
-                  <span className="project-initial">{p.name[0]}</span>
+                  {p.scope ? (
+                    <Icon icon={Orbit} className="workspace-mark" />
+                  ) : (
+                    <span className="project-initial">{p.name[0]}</span>
+                  )}
                   <span className="sidebar-text">{p.name}</span>
                 </button>
                 <button
@@ -590,7 +630,7 @@ export default function App() {
                   <Icon icon={Plus} />
                 </button>
               </div>
-              {state.sessions
+              {state!.sessions
                 .filter((s) => s.projectId === p.id)
                 .map((s) => (
                   <button
@@ -600,7 +640,7 @@ export default function App() {
                     className={`session-link ${selected === s.id ? "selected" : ""}`}
                     onClick={() => choose(s.id)}
                   >
-                    <StatusDot session={s} state={state} />
+                    <StatusDot session={s} state={state!} />
                     <span className="sidebar-text">{s.title}</span>
                     <span className="session-initial">{s.title[0]}</span>
                     {["question", "blocked", "review"].includes(s.status) && (
@@ -686,9 +726,19 @@ export default function App() {
               <p className="eyebrow">YOUR WORKSPACE</p>
               <h1>A place to work things out.</h1>
               <p>Discuss an idea, try a change, and keep going.</p>
-              <button className="primary" onClick={() => setDialog("new")}>
+              <button
+                className="primary"
+                onClick={() => {
+                  setProjectId(undefined);
+                  setDialog("new");
+                }}
+              >
                 Start a session <Icon icon={ArrowUpRight} />
               </button>
+              <p className="hint">
+                Press <kbd>⌘ K</kbd> anywhere to ask Workspace about any
+                project.
+              </p>
             </header>
             {state?.authNotices?.map((n) => (
               <div key={n.provider} className="notice">
@@ -753,7 +803,7 @@ export default function App() {
                   <Icon icon={Plus} /> Add project
                 </button>
               </div>
-              {state?.projects.length === 0 && (
+              {state && projects.length === 0 && (
                 <div className="empty">
                   <h3>Start with a project</h3>
                   <p>
@@ -770,7 +820,7 @@ export default function App() {
                   </button>
                 </div>
               )}
-              {state?.projects.map((p) => (
+              {projects.map((p) => (
                 <article className="project-card" key={p.id}>
                   <header>
                     <div>
@@ -795,12 +845,12 @@ export default function App() {
                       : "No repository connected"}
                   </p>
                   <div className="project-sessions">
-                    {state.sessions
+                    {state!.sessions
                       .filter((s) => s.projectId === p.id)
                       .slice(0, 4)
                       .map((s) => (
                         <button key={s.id} onClick={() => choose(s.id)}>
-                          <StatusDot session={s} state={state} />
+                          <StatusDot session={s} state={state!} />
                           <span>{s.title}</span>
                           <small>{s.status}</small>
                         </button>
@@ -839,6 +889,7 @@ export default function App() {
               setProjectId(project?.id);
               setDialog("project");
             }}
+            open={choose}
             nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
           />
         ) : (
@@ -849,6 +900,7 @@ export default function App() {
         <Switcher
           state={state}
           choose={choose}
+          ask={ask}
           onClose={() => setDialog(null)}
         />
       )}
@@ -1049,10 +1101,12 @@ function QuotaDialog({
 function Switcher({
   state,
   choose,
+  ask,
   onClose,
 }: {
   state: State;
   choose: (id: string) => void;
+  ask: (content: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [search, setSearch] = useState(""),
@@ -1065,7 +1119,11 @@ function Switcher({
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
-  const selectedIndex = Math.min(activeIndex, Math.max(0, results.length - 1));
+  // Text that finds no session becomes a question for the Workspace.
+  const question = archived ? "" : search.trim();
+  const options = results.length + (question ? 1 : 0);
+  const selectedIndex = Math.min(activeIndex, Math.max(0, options - 1));
+  const asking = !!question && selectedIndex === results.length;
   useEffect(() => {
     document
       .getElementById(`${listId}-${selectedIndex}`)
@@ -1081,9 +1139,9 @@ function Switcher({
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={
-          results[selectedIndex] ? `${listId}-${selectedIndex}` : undefined
+          options ? `${listId}-${selectedIndex}` : undefined
         }
-        placeholder="Find a session or project…"
+        placeholder="Find a session, or ask Workspace…"
         aria-label="Find a session"
         value={search}
         onChange={(e) => {
@@ -1092,19 +1150,17 @@ function Switcher({
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
-          if (
-            (e.key === "ArrowDown" || e.key === "ArrowUp") &&
-            results.length
-          ) {
+          if ((e.key === "ArrowDown" || e.key === "ArrowUp") && options) {
             e.preventDefault();
             setActiveIndex(
-              (selectedIndex +
-                (e.key === "ArrowDown" ? 1 : -1) +
-                results.length) %
-                results.length,
+              (selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + options) %
+                options,
             );
           }
-          if (e.key === "Enter" && results[selectedIndex]) {
+          if (e.key === "Enter" && asking) {
+            e.preventDefault();
+            void ask(question);
+          } else if (e.key === "Enter" && results[selectedIndex]) {
             e.preventDefault();
             choose(results[selectedIndex].id);
           }
@@ -1135,7 +1191,26 @@ function Switcher({
             <kbd>↵</kbd>
           </button>
         ))}
-        {!results.length && (
+        {question && (
+          <button
+            id={`${listId}-${results.length}`}
+            role="option"
+            aria-selected={asking}
+            tabIndex={-1}
+            className="ask-workspace"
+            onClick={() => void ask(question)}
+          >
+            <Icon icon={Orbit} />
+            <span>
+              Ask Workspace: {question}
+              <small>
+                Workspace sees every project and the session you’re viewing.
+              </small>
+            </span>
+            <kbd>↵</kbd>
+          </button>
+        )}
+        {!results.length && !question && (
           <p className="hint">
             {archived
               ? "No matching archived sessions."
@@ -1289,7 +1364,10 @@ function NewSession({
   create: (b: unknown) => Promise<void>;
 }) {
   const [draft] = useState(readDraft);
-  const [pid, setPid] = useState(projectId || state.projects[0]?.id || ""),
+  const workspace = state.projects.find((p) => p.scope);
+  const [pid, setPid] = useState(
+      projectId || workspace?.id || state.projects[0]?.id || "",
+    ),
     [rid, setRid] = useState(""),
     [prompt, setPrompt] = useState(draft.prompt || ""),
     [model, setModel] = useState(
@@ -1336,13 +1414,25 @@ function NewSession({
             <option value="" disabled>
               Select a project
             </option>
-            {state.projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            {workspace && (
+              <option value={workspace.id}>Workspace · all projects</option>
+            )}
+            {state.projects
+              .filter((p) => !p.scope)
+              .map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
           </select>
         </label>
+        {p?.scope && (
+          <p className="hint">
+            Workspace sessions see every project and can configure them, start
+            and steer their sessions, and debug the workbench. You can undo what
+            they do.
+          </p>
+        )}
         {p && p.repositories.length > 1 && (
           <label>
             Repository
@@ -1446,24 +1536,35 @@ function ProjectSetup({
     setError("");
     setBusy(true);
     try {
-      await save({
-        name,
-        instructions,
-        repositories: repos,
-        definition: JSON.parse(definition),
-        documents: docs,
-        allowContainerEngine: engine,
-        data: { promoteOnMerge: promote },
-      });
+      await save(
+        project?.scope
+          ? { name, instructions, documents: docs }
+          : {
+              name,
+              instructions,
+              repositories: repos,
+              definition: JSON.parse(definition),
+              documents: docs,
+              allowContainerEngine: engine,
+              data: { promoteOnMerge: promote },
+            },
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
+  const workspace = !!project?.scope;
   return (
     <Modal
-      title={project ? "Project setup" : "Create a project"}
+      title={
+        workspace
+          ? "Workspace setup"
+          : project
+            ? "Project setup"
+            : "Create a project"
+      }
       onClose={onClose}
     >
       <form onSubmit={submit}>
@@ -1476,34 +1577,43 @@ function ProjectSetup({
             required
           />
         </label>
-        <label>Repositories</label>
-        {repos.map((r) => (
-          <div className="repository" key={r.id}>
-            <span>{r.name}</span>
-            <button
-              type="button"
-              aria-label={`Remove ${r.name}`}
-              onClick={() => setRepos(repos.filter((x) => x.id !== r.id))}
-            >
-              <Icon icon={X} />
-            </button>
-          </div>
-        ))}
-        <div className="inline">
-          <input
-            aria-label="GitHub repository"
-            placeholder="owner/repository or GitHub URL"
-            value={remote}
-            onChange={(e) => setRemote(e.target.value)}
-          />
-          <button type="button" onClick={addRepo}>
-            Add
-          </button>
-        </div>
-        <details>
+        {workspace ? (
+          <p className="hint">
+            Workspace sessions have no repository. Their agent reads every
+            project and acts through the same controls you use.
+          </p>
+        ) : (
+          <>
+            <label>Repositories</label>
+            {repos.map((r) => (
+              <div className="repository" key={r.id}>
+                <span>{r.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${r.name}`}
+                  onClick={() => setRepos(repos.filter((x) => x.id !== r.id))}
+                >
+                  <Icon icon={X} />
+                </button>
+              </div>
+            ))}
+            <div className="inline">
+              <input
+                aria-label="GitHub repository"
+                placeholder="owner/repository or GitHub URL"
+                value={remote}
+                onChange={(e) => setRemote(e.target.value)}
+              />
+              <button type="button" onClick={addRepo}>
+                Add
+              </button>
+            </div>
+          </>
+        )}
+        <details open={workspace}>
           <summary>Instructions and documents</summary>
           <label>
-            Project instructions
+            {workspace ? "Workspace instructions" : "Project instructions"}
             <textarea
               rows={5}
               value={instructions}
@@ -1577,122 +1687,126 @@ function ProjectSetup({
             <Icon icon={Plus} /> Add document
           </button>
         </details>
-        <details>
-          <summary>Environment definition</summary>
-          <p className="hint">
-            Setup is inferred from the repository when commands are empty.
-            Changes apply to new sessions. Services and data volumes are
-            isolated per session.
-          </p>
-          <label>
-            Versioned environment configuration
-            <textarea
-              className="code-input"
-              rows={16}
-              value={definition}
-              onChange={(e) => setDefinition(e.target.value)}
-            />
-          </label>
-          <div className="inline">
-            <button
-              type="button"
-              onClick={() =>
-                setDefinition(
-                  JSON.stringify(
-                    {
-                      ...defaultDefinition(),
-                      services: [
+        {!workspace && (
+          <>
+            <details>
+              <summary>Environment definition</summary>
+              <p className="hint">
+                Setup is inferred from the repository when commands are empty.
+                Changes apply to new sessions. Services and data volumes are
+                isolated per session.
+              </p>
+              <label>
+                Versioned environment configuration
+                <textarea
+                  className="code-input"
+                  rows={16}
+                  value={definition}
+                  onChange={(e) => setDefinition(e.target.value)}
+                />
+              </label>
+              <div className="inline">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDefinition(
+                      JSON.stringify(
                         {
-                          name: "db",
-                          image: "postgres:17-alpine",
-                          port: 5432,
-                          user: "postgres",
-                          environment: {
-                            POSTGRES_USER: "workbench",
-                            POSTGRES_PASSWORD: "development",
-                            POSTGRES_DB: "app",
-                          },
-                          volume: "postgres",
-                          mount: "/var/lib/postgresql/data",
-                          health: [
-                            "pg_isready -h 127.0.0.1 -U workbench -d app",
+                          ...defaultDefinition(),
+                          services: [
+                            {
+                              name: "db",
+                              image: "postgres:17-alpine",
+                              port: 5432,
+                              user: "postgres",
+                              environment: {
+                                POSTGRES_USER: "workbench",
+                                POSTGRES_PASSWORD: "development",
+                                POSTGRES_DB: "app",
+                              },
+                              volume: "postgres",
+                              mount: "/var/lib/postgresql/data",
+                              health: [
+                                "pg_isready -h 127.0.0.1 -U workbench -d app",
+                              ],
+                            },
                           ],
+                          variables: {
+                            DATABASE_URL:
+                              "postgres://workbench:development@db:5432/app",
+                          },
                         },
-                      ],
-                      variables: {
-                        DATABASE_URL:
-                          "postgres://workbench:development@db:5432/app",
-                      },
-                    },
-                    null,
-                    2,
-                  ),
-                )
-              }
-            >
-              Use PostgreSQL example
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setDefinition(
-                  JSON.stringify(
-                    {
-                      ...defaultDefinition(),
-                      services: [
+                        null,
+                        2,
+                      ),
+                    )
+                  }
+                >
+                  Use PostgreSQL example
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDefinition(
+                      JSON.stringify(
                         {
-                          name: "cache",
-                          image: "redis:8-alpine",
-                          port: 6379,
-                          user: "redis",
-                          environment: {},
-                          volume: "redis",
-                          mount: "/data/store",
-                          health: ["redis-cli ping"],
+                          ...defaultDefinition(),
+                          services: [
+                            {
+                              name: "cache",
+                              image: "redis:8-alpine",
+                              port: 6379,
+                              user: "redis",
+                              environment: {},
+                              volume: "redis",
+                              mount: "/data/store",
+                              health: ["redis-cli ping"],
+                            },
+                          ],
+                          variables: { REDIS_URL: "redis://cache:6379" },
                         },
-                      ],
-                      variables: { REDIS_URL: "redis://cache:6379" },
-                    },
-                    null,
-                    2,
-                  ),
-                )
-              }
-            >
-              Use Redis example
-            </button>
-          </div>
-        </details>
-        <details>
-          <summary>Data and container engine</summary>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={promote}
-              onChange={(e) => setPromote(e.target.checked)}
-            />
-            Update project data when a session merges to main
-          </label>
-          <p className="hint">
-            New sessions start from the project data. Without this, it changes
-            only when you choose Save as project data in a session.
-          </p>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={engine}
-              onChange={(e) => setEngine(e.target.checked)}
-            />
-            Allow a container engine in sessions
-          </label>
-          <p className="hint warning">
-            An environment with <code>"engine": true</code> gets its own Docker
-            engine, so the application can run containers as it would locally.
-            Locally that engine is a privileged container: code in the session
-            effectively gets access to this computer. Allow it only for projects
-            you trust.
-          </p>
-        </details>
+                        null,
+                        2,
+                      ),
+                    )
+                  }
+                >
+                  Use Redis example
+                </button>
+              </div>
+            </details>
+            <details>
+              <summary>Data and container engine</summary>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={promote}
+                  onChange={(e) => setPromote(e.target.checked)}
+                />
+                Update project data when a session merges to main
+              </label>
+              <p className="hint">
+                New sessions start from the project data. Without this, it
+                changes only when you choose Save as project data in a session.
+              </p>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={engine}
+                  onChange={(e) => setEngine(e.target.checked)}
+                />
+                Allow a container engine in sessions
+              </label>
+              <p className="hint warning">
+                An environment with <code>"engine": true</code> gets its own
+                Docker engine, so the application can run containers as it would
+                locally. Locally that engine is a privileged container: code in
+                the session effectively gets access to this computer. Allow it
+                only for projects you trust.
+              </p>
+            </details>
+          </>
+        )}
         {project && (
           <details>
             <summary>Diagnostics</summary>
@@ -1718,7 +1832,7 @@ function ProjectSetup({
           </p>
         )}
         <div className="dialog-actions">
-          {project && (
+          {project && !workspace && (
             <button
               type="button"
               className="archive-project"
@@ -1978,9 +2092,11 @@ function NotificationSettings() {
 function Composer({
   session: s,
   action,
+  workspace = false,
 }: {
   session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
+  workspace?: boolean;
 }) {
   const [memory, setMemory] = useState<ComposerMemory>(() => {
     const { draft, mode } = readMemory(s.id);
@@ -2080,7 +2196,9 @@ function Composer({
         placeholder={
           s.activeExecutionId
             ? "Add a follow-up while work continues…"
-            : "Discuss an idea or ask for a change…"
+            : workspace
+              ? "Ask about any project, or ask for something to be done…"
+              : "Discuss an idea or ask for a change…"
         }
         value={memory.draft}
         onChange={(ev) => update({ draft: ev.target.value })}
@@ -2165,6 +2283,174 @@ function Composer({
   );
 }
 
+/** What a workspace agent did in a turn; the owner can undo each while nothing changed since. */
+function WorkspaceActions({
+  actions,
+  state,
+  open,
+  action,
+}: {
+  actions: WorkspaceAction[];
+  state: State;
+  open: (id: string) => void;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  if (!actions.length) return null;
+  return (
+    <ul className="workspace-actions" aria-label="Workspace actions">
+      {actions.map((a) => (
+        <li key={a.id} className={a.undoneAt ? "undone" : ""}>
+          <span>{a.title}</span>
+          {a.target.sessionId && (
+            <button
+              type="button"
+              className="text-button"
+              aria-label={`Open the session of: ${a.title}`}
+              onClick={() => open(a.target.sessionId!)}
+            >
+              Open
+            </button>
+          )}
+          {a.undoneAt ? (
+            <small>Undone</small>
+          ) : a.undo ? (
+            <button
+              type="button"
+              className="text-button"
+              aria-label={`Undo: ${a.title}`}
+              onClick={() =>
+                void action(() => api(`/actions/${a.id}/undo`, "POST"))
+              }
+            >
+              <Icon icon={Undo2} /> Undo
+            </button>
+          ) : (
+            <small title="Sent messages, requested deliveries and the turns they start stay in that session.">
+              Can’t be undone
+            </small>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+/** An owner-only change a workspace agent proposed: published as JSON in the action format. */
+const isProposal = (a: Artifact) =>
+  a.mime === proposalMime ||
+  (a.mime.includes("json") && a.content.includes(proposalFormat));
+function Proposal({
+  artifact,
+  state,
+  action,
+  open,
+}: {
+  artifact: Artifact;
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+  open: (id: string) => void;
+}) {
+  const content = artifact.content;
+  const [applied, setApplied] = useState(!!artifact.appliedAt);
+  let value: {
+    action?: string;
+    input?: Record<string, unknown>;
+    reason?: unknown;
+  };
+  try {
+    value = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim());
+  } catch {
+    value = {};
+  }
+  const input = value.input ?? {};
+  const projectId = typeof input.projectId === "string" ? input.projectId : "",
+    sessionId = typeof input.sessionId === "string" ? input.sessionId : "";
+  const p = state.projects.find((x) => x.id === projectId),
+    s = state.sessions.find((x) => x.id === sessionId),
+    sp = s && state.projects.find((x) => x.id === s.projectId);
+  const session = s ? `“${s.title}”${sp ? ` in ${sp.name}` : ""}` : "a session",
+    project = p?.name ?? "a project";
+  const plans: Record<
+    ProposalAction,
+    { text: string; warn?: string; ready: boolean; run: () => Promise<unknown> }
+  > = {
+    allow_container_engine: {
+      text: `${input.allow ? "Allow" : "Stop allowing"} a container engine in ${project}’s sessions`,
+      warn: input.allow
+        ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
+        : undefined,
+      ready: !!projectId,
+      run: () =>
+        api(`/projects/${projectId}`, "PATCH", {
+          allowContainerEngine: !!input.allow,
+        }),
+    },
+    promote_data_on_merge: {
+      text: `${input.promote ? "Update" : "Stop updating"} ${project}’s project data when a session merges to main`,
+      ready: !!projectId,
+      run: () =>
+        api(`/projects/${projectId}`, "PATCH", {
+          data: { promoteOnMerge: !!input.promote },
+        }),
+    },
+    save_project_data: {
+      text: `Save the data of ${session} as its project’s data`,
+      ready: !!sessionId,
+      run: () => api(`/sessions/${sessionId}/data/save-default`, "POST"),
+    },
+    reset_session_data: {
+      text: `Reset the development data of ${session}`,
+      warn: "Its databases and file volumes are replaced. Code and checkpoints are kept.",
+      ready: !!sessionId,
+      run: () => api(`/sessions/${sessionId}/data/reset`, "POST"),
+    },
+  };
+  const plan =
+    value.action && value.action in proposalActions
+      ? plans[value.action as ProposalAction]
+      : undefined;
+  if (!plan || !plan.ready)
+    return (
+      <p className="error-text">
+        This proposal isn’t in a form the workbench can apply.
+      </p>
+    );
+  return (
+    <div className="proposal">
+      <p className="eyebrow">Proposed by Workspace</p>
+      <p>
+        <strong>{plan.text}</strong>
+      </p>
+      {typeof value.reason === "string" && <Markdown content={value.reason} />}
+      {plan.warn && <p className="hint warning">{plan.warn}</p>}
+      <div className="inline">
+        {applied ? (
+          <span role="status" className="hint">
+            Applied.
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            onClick={() =>
+              void action(async () => {
+                await plan.run();
+                setApplied(true);
+                await api(`/artifacts/${artifact.id}/applied`, "POST");
+              })
+            }
+          >
+            Apply
+          </button>
+        )}
+        {s && (
+          <button type="button" onClick={() => open(s.id)}>
+            Open session
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 function Workbench({
   view,
   project,
@@ -2172,6 +2458,7 @@ function Workbench({
   action,
   refresh,
   setup,
+  open,
   nav,
 }: {
   view: SessionView;
@@ -2180,9 +2467,13 @@ function Workbench({
   action: (fn: () => Promise<unknown>) => Promise<void>;
   refresh: () => Promise<void>;
   setup: () => void;
+  /** Opens another session, such as the workspace session that sent a message. */
+  open: (id: string) => void;
   nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
+  // Workspace sessions have no repository or application of their own.
+  const isWorkspace = !!project.scope;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
       const { draft, mode, ...panels } = readMemory(s.id);
       return panels;
@@ -2238,7 +2529,12 @@ function Workbench({
   }
   useEffect(() => {
     const newest = view.artifacts
-      .filter((a) => a.kind !== "attachment" && a.kind !== "log")
+      .filter(
+        (a) =>
+          a.kind !== "attachment" &&
+          a.kind !== "log" &&
+          !(isWorkspace && a.kind === "diff"),
+      )
       .at(-1);
     if (newest && newest.id !== lastArtifact.current) {
       lastArtifact.current = newest.id;
@@ -2295,18 +2591,28 @@ function Workbench({
   const pending = view.messages.filter(
     (m) => m.state === "queued" && m.role === "user",
   ).length;
+  const listed = view.artifacts.filter(
+    (a) => a.kind !== "attachment" && !(isWorkspace && a.kind === "diff"),
+  );
   const artifact =
-    view.artifacts.find((a) => a.id === memory.artifactId) ||
-    view.artifacts.filter((a) => a.kind !== "attachment").at(-1);
+    listed.find((a) => a.id === memory.artifactId) || listed.at(-1);
   const tabs: { id: Panel; name: string }[] = [
-    { id: "preview", name: "Preview" },
-    { id: "artifacts", name: "Artifacts" },
-    { id: "changes", name: "Changes" },
-    { id: "files", name: "Files" },
-    { id: "terminal", name: "Terminal" },
-    { id: "activity", name: "Activity" },
-    { id: "context", name: "Context" },
-  ];
+    { id: "preview" as const, name: "Preview" },
+    { id: "artifacts" as const, name: "Artifacts" },
+    { id: "changes" as const, name: "Changes" },
+    { id: "files" as const, name: "Files" },
+    { id: "terminal" as const, name: "Terminal" },
+    { id: "activity" as const, name: "Activity" },
+    { id: "context" as const, name: "Context" },
+  ].filter(
+    (t) => !isWorkspace || ["artifacts", "activity", "context"].includes(t.id),
+  );
+  const panel = tabs.some((t) => t.id === memory.panel)
+    ? memory.panel
+    : "artifacts";
+  // Actions the workspace agent took, shown with the reply of their turn.
+  const actions = view.actions || [];
+  const replied = new Set(messages.map((m) => m.executionId));
   function select(panel: Panel) {
     update({ panel, pinned: true, mobile: "panel" });
   }
@@ -2326,7 +2632,9 @@ function Workbench({
             <StatusDot session={s} state={state} />
             {s.status === "working" ? "Working" : s.status}
           </span>
-          <DeliveryActions path={path} view={view} action={action} />
+          {!isWorkspace && (
+            <DeliveryActions path={path} view={view} action={action} />
+          )}
           <button
             onClick={() => setModelOpen(!modelOpen)}
             disabled={!!s.activeExecutionId}
@@ -2405,7 +2713,7 @@ function Workbench({
           className={memory.mobile === "panel" ? "active" : ""}
           onClick={() => update({ mobile: "panel" })}
         >
-          {tabs.find((t) => t.id === memory.panel)?.name}
+          {tabs.find((t) => t.id === panel)?.name}
         </button>
       </div>
       <div
@@ -2452,14 +2760,44 @@ function Workbench({
                 <article className={`message ${m.role}`} key={m.id}>
                   <div className="message-label">
                     <span>
-                      {m.role === "user"
-                        ? "You"
-                        : m.role === "assistant"
-                          ? (execution?.harness ?? s.model.harness) === "codex"
-                            ? "Codex"
-                            : "Claude"
-                          : "Session"}
+                      {m.origin
+                        ? "Workspace"
+                        : m.followUp
+                          ? "Report back"
+                          : m.role === "user"
+                            ? "You"
+                            : m.role === "assistant"
+                              ? (execution?.harness ?? s.model.harness) ===
+                                "codex"
+                                ? "Codex"
+                                : "Claude"
+                              : "Session"}
                     </span>
+                    {m.origin && (
+                      <button
+                        type="button"
+                        className="text-button origin-link"
+                        onClick={() => open(m.origin!.sessionId)}
+                      >
+                        from “
+                        {state.sessions.find(
+                          (x) => x.id === m.origin!.sessionId,
+                        )?.title || "a workspace session"}
+                        ”
+                      </button>
+                    )}
+                    {m.focus && (
+                      <button
+                        type="button"
+                        className="text-button origin-link"
+                        onClick={() => open(m.focus!.sessionId)}
+                      >
+                        about “
+                        {state.sessions.find((x) => x.id === m.focus!.sessionId)
+                          ?.title || "a session"}
+                        ”
+                      </button>
+                    )}
                     {m.role === "assistant" && execution?.actualModel && (
                       <small
                         className="message-model"
@@ -2491,9 +2829,25 @@ function Workbench({
                       ))}
                     </div>
                   )}
+                  {m.role === "assistant" && m.executionId && (
+                    <WorkspaceActions
+                      actions={actions.filter(
+                        (a) => a.executionId === m.executionId,
+                      )}
+                      state={state}
+                      open={open}
+                      action={action}
+                    />
+                  )}
                 </article>
               );
             })}
+            <WorkspaceActions
+              actions={actions.filter((a) => !replied.has(a.executionId))}
+              state={state}
+              open={open}
+              action={action}
+            />
             {active && (
               <div className="agent-progress" role="status">
                 <span className="pulse" />
@@ -2527,7 +2881,7 @@ function Workbench({
               </button>
             </div>
           ) : (
-            <Composer session={s} action={action} />
+            <Composer session={s} action={action} workspace={isWorkspace} />
           )}
         </section>
         <div
@@ -2605,7 +2959,7 @@ function Workbench({
               {tabs.map((t) => (
                 <button
                   role="tab"
-                  aria-selected={memory.panel === t.id}
+                  aria-selected={panel === t.id}
                   key={t.id}
                   onClick={() => select(t.id)}
                 >
@@ -2627,7 +2981,7 @@ function Workbench({
           </header>
           <div className="panel-content">
             <Suspense fallback={<div className="loading">Opening tool…</div>}>
-              {memory.panel === "preview" && (
+              {panel === "preview" && (
                 <div className="preview-panel">
                   <div className="panel-toolbar">
                     <span>
@@ -2830,23 +3184,21 @@ function Workbench({
                   </footer>
                 </div>
               )}
-              {memory.panel === "artifacts" && (
+              {panel === "artifacts" && (
                 <div className="artifacts-panel">
                   <div className="artifact-list">
-                    {view.artifacts
-                      .filter((a) => a.kind !== "attachment")
-                      .map((a) => (
-                        <button
-                          key={a.id}
-                          className={artifact?.id === a.id ? "active" : ""}
-                          onClick={() =>
-                            update({ artifactId: a.id, pinned: true })
-                          }
-                        >
-                          <small>{a.kind}</small>
-                          {a.name}
-                        </button>
-                      ))}
+                    {listed.map((a) => (
+                      <button
+                        key={a.id}
+                        className={artifact?.id === a.id ? "active" : ""}
+                        onClick={() =>
+                          update({ artifactId: a.id, pinned: true })
+                        }
+                      >
+                        <small>{a.kind}</small>
+                        {a.name}
+                      </button>
+                    ))}
                   </div>
                   {artifact ? (
                     <div className="artifact-content">
@@ -2862,6 +3214,14 @@ function Workbench({
                         <ThemeArtifact
                           key={artifact.id}
                           content={artifact.content}
+                        />
+                      ) : isProposal(artifact) ? (
+                        <Proposal
+                          key={artifact.id}
+                          artifact={artifact}
+                          state={state}
+                          action={action}
+                          open={open}
                         />
                       ) : artifact.mime === "text/markdown" ? (
                         <Markdown content={artifact.content} />
@@ -2880,13 +3240,13 @@ function Workbench({
                   )}
                 </div>
               )}
-              {memory.panel === "changes" && (
+              {panel === "changes" && (
                 <Changes path={path} view={view} action={action} />
               )}
-              {memory.panel === "activity" && (
+              {panel === "activity" && (
                 <ActivityPanel path={path} view={view} />
               )}
-              {memory.panel === "files" && (
+              {panel === "files" && (
                 <Files
                   path={path}
                   session={s}
@@ -2899,7 +3259,7 @@ function Workbench({
                   action={action}
                 />
               )}
-              {memory.panel === "terminal" && (
+              {panel === "terminal" && (
                 <div className="terminal-panel">
                   {s.writer === "owner" ? (
                     <>
@@ -2934,7 +3294,7 @@ function Workbench({
                   )}
                 </div>
               )}
-              {memory.panel === "context" && (
+              {panel === "context" && (
                 <div className="context-panel">
                   <h3>Session context</h3>
                   <p className="hint">
@@ -2943,52 +3303,58 @@ function Workbench({
                     deselecting a document doesn’t erase earlier conversation
                     context.
                   </p>
-                  <details>
-                    <summary>Session environment</summary>
-                    <EnvironmentForm
-                      path={path}
-                      definition={e.definition}
-                      disabled={
-                        !!s.activeExecutionId || s.writer === "delivery"
-                      }
-                      action={action}
-                    />
-                  </details>
-                  {e.startup && (
-                    <details>
-                      <summary>Startup timings</summary>
-                      <p>
-                        Workspace ready after{" "}
-                        {((e.startup.workspaceMs ?? 0) / 1000).toFixed(1)}{" "}
-                        seconds.
-                        {e.startup.previewMs !== undefined &&
-                          ` Preview checked after ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
+                  {!isWorkspace && (
+                    <>
+                      <details>
+                        <summary>Session environment</summary>
+                        <EnvironmentForm
+                          path={path}
+                          definition={e.definition}
+                          disabled={
+                            !!s.activeExecutionId || s.writer === "delivery"
+                          }
+                          action={action}
+                        />
+                      </details>
+                      {e.startup && (
+                        <details>
+                          <summary>Startup timings</summary>
+                          <p>
+                            Workspace ready after{" "}
+                            {((e.startup.workspaceMs ?? 0) / 1000).toFixed(1)}{" "}
+                            seconds.
+                            {e.startup.previewMs !== undefined &&
+                              ` Preview checked after ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
+                          </p>
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Step</th>
+                                <th>Started after</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {e.startup.steps.map((step, index) => (
+                                <tr key={index}>
+                                  <td>{step.name}</td>
+                                  <td>
+                                    {(step.elapsedMs / 1000).toFixed(1)} s
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </details>
+                      )}
+                      <p className="hint">
+                        {s.repositoryId
+                          ? project.repositories.find(
+                              (r) => r.id === s.repositoryId,
+                            )?.name
+                          : "Workspace without a repository"}
                       </p>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Step</th>
-                            <th>Started after</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {e.startup.steps.map((step, index) => (
-                            <tr key={index}>
-                              <td>{step.name}</td>
-                              <td>{(step.elapsedMs / 1000).toFixed(1)} s</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </details>
+                    </>
                   )}
-                  <p className="hint">
-                    {s.repositoryId
-                      ? project.repositories.find(
-                          (r) => r.id === s.repositoryId,
-                        )?.name
-                      : "Workspace without a repository"}
-                  </p>
                   <details>
                     <summary>Advanced settings</summary>
                     <label className="checkbox">
@@ -3015,10 +3381,17 @@ function Workbench({
                     </p>
                   </details>
                   <details>
-                    <summary>Project instructions</summary>
+                    <summary>
+                      {isWorkspace
+                        ? "Workspace instructions"
+                        : "Project instructions"}
+                    </summary>
                     <Markdown
                       content={
-                        project.instructions || "No project instructions yet."
+                        project.instructions ||
+                        (isWorkspace
+                          ? "No Workspace instructions yet."
+                          : "No project instructions yet.")
                       }
                     />
                   </details>
@@ -3070,65 +3443,71 @@ function Workbench({
                     </button>
                     <pre>{diagnostics}</pre>
                   </details>
-                  <details className="project-data">
-                    <summary>Project data</summary>
-                    <p>
-                      {project.data?.savedAt
-                        ? `New sessions start from data saved ${new Date(project.data.savedAt).toLocaleString()}${project.data.savedFrom === s.id ? " from this session" : ""}.`
-                        : e.definition.seed
-                          ? "New sessions start with empty data volumes and run the seed command."
-                          : "New sessions start with empty data volumes."}{" "}
-                      Sign-ins and records you set up here can become the
-                      starting point for every new session.
-                    </p>
-                    <button
-                      disabled={
-                        e.status === "new" ||
-                        e.status === "preparing" ||
-                        (!e.definition.volumes?.length &&
-                          !e.definition.services.some((x) => x.volume))
-                      }
-                      title="Copy this session’s data volumes as the project’s default data"
-                      onClick={() => {
-                        if (
-                          !project.data?.savedAt ||
-                          window.confirm(
-                            "Replace the project’s saved data with this session’s data?",
+                  {!isWorkspace && (
+                    <details className="project-data">
+                      <summary>Project data</summary>
+                      <p>
+                        {project.data?.savedAt
+                          ? `New sessions start from data saved ${new Date(project.data.savedAt).toLocaleString()}${project.data.savedFrom === s.id ? " from this session" : ""}.`
+                          : e.definition.seed
+                            ? "New sessions start with empty data volumes and run the seed command."
+                            : "New sessions start with empty data volumes."}{" "}
+                        Sign-ins and records you set up here can become the
+                        starting point for every new session.
+                      </p>
+                      <button
+                        disabled={
+                          e.status === "new" ||
+                          e.status === "preparing" ||
+                          (!e.definition.volumes?.length &&
+                            !e.definition.services.some((x) => x.volume))
+                        }
+                        title="Copy this session’s data volumes as the project’s default data"
+                        onClick={() => {
+                          if (
+                            !project.data?.savedAt ||
+                            window.confirm(
+                              "Replace the project’s saved data with this session’s data?",
+                            )
                           )
-                        )
-                          void action(() =>
-                            api(path + "/data/save-default", "POST"),
-                          );
-                      }}
-                    >
-                      Save as project data
-                    </button>
-                    <p>
-                      Resetting data does not restore code. It replaces this
-                      session’s database and file volumes with
-                      {project.data?.savedAt
-                        ? " the project data"
-                        : " empty volumes"}
-                      .
-                    </p>
-                    <button
-                      className="danger"
-                      disabled={!!s.writer || !!s.activeExecutionId}
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            "Replace this session’s data? Code and checkpoints are preserved.",
+                            void action(() =>
+                              api(path + "/data/save-default", "POST"),
+                            );
+                        }}
+                      >
+                        Save as project data
+                      </button>
+                      <p>
+                        Resetting data does not restore code. It replaces this
+                        session’s database and file volumes with
+                        {project.data?.savedAt
+                          ? " the project data"
+                          : " empty volumes"}
+                        .
+                      </p>
+                      <button
+                        className="danger"
+                        disabled={!!s.writer || !!s.activeExecutionId}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              "Replace this session’s data? Code and checkpoints are preserved.",
+                            )
                           )
-                        )
-                          void action(() => api(path + "/data/reset", "POST"));
-                      }}
-                    >
-                      {project.data?.savedAt
-                        ? "Reset to project data"
-                        : "Reset development data"}
-                    </button>
-                  </details>
-                  <button onClick={setup}>Project setup</button>
+                            void action(() =>
+                              api(path + "/data/reset", "POST"),
+                            );
+                        }}
+                      >
+                        {project.data?.savedAt
+                          ? "Reset to project data"
+                          : "Reset development data"}
+                      </button>
+                    </details>
+                  )}
+                  <button onClick={setup}>
+                    {isWorkspace ? "Workspace setup" : "Project setup"}
+                  </button>
                 </div>
               )}
             </Suspense>

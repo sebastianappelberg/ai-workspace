@@ -268,7 +268,10 @@ app.post("/tools", async (c) => {
         "commit_message",
         "summary",
         "resolve_conflicts",
+        "workspace",
       ]),
+      action: z.string().max(100).optional(),
+      input: z.unknown().optional(),
       command: z.string().max(20_000).optional(),
       message: z.string().trim().min(1).max(120).optional(),
       content: z.string().trim().min(1).max(20_000).optional(),
@@ -298,6 +301,18 @@ app.post("/tools", async (c) => {
     );
     ensure(b.paths, "Conflict paths are required");
     return c.json(await runtime.resolveMergeConflicts(s.id, b.paths));
+  }
+  // Workspace sessions read and act on the owner's other projects; the
+  // application checks the lease, the action and the turn's permissions.
+  if (b.operation === "workspace") {
+    ensure(b.action, "Action is required");
+    return c.json(
+      await api(`/executions/${e.id}/workspace`, {
+        leaseToken: e.leaseToken,
+        action: b.action,
+        input: b.input,
+      }),
+    );
   }
   if (b.operation === "commit_message") {
     ensure(e.editable, "Only a writable turn changes code", 409);
@@ -669,6 +684,7 @@ async function execute(job: Job) {
             error: environmentError,
           },
           continuation?.history,
+          diagnostics.workspace,
         ),
         null,
         2,

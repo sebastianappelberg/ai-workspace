@@ -61,6 +61,9 @@ store.put("harnesses", {
     { id: "fixture-claude-fast", name: "Haiku 4.5", efforts: ["low"] },
   ],
 });
+// Created first, as on an installation that already had it, so journeys that
+// pick the most recent project get one with a repository and preview.
+domain.workspace("local-owner");
 const project = domain.createProject("local-owner", "Garden"),
   other = domain.createProject("local-owner", "Notebook");
 const s = domain.createSession("local-owner", {

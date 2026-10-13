@@ -1,0 +1,647 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Store } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { createApp } from "../server/app.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import type { Config } from "../server/auth.ts";
+import type { Gateway } from "../server/gateway.ts";
+import { contextFor, promptFor } from "../server/turn-context.ts";
+import type { Job } from "../shared/types.ts";
+const config: Config = {
+  origin: "http://localhost:3080",
+  previewOrigin: "http://preview.localhost:3080",
+  devAuth: true,
+  workerToken: "worker-test-secret",
+  dataDir: "/tmp/test",
+};
+const owner = "local-owner";
+const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
+const model = (harness: "codex" | "claude") => ({
+  harness,
+  model: "test-model",
+  effort: "high" as const,
+});
+function setup() {
+  const domain = new Domain(new Store()),
+    store = domain.store;
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model("codex"), claude: model("claude") },
+    review: model("codex"),
+    capacity: 16,
+  });
+  const project = domain.createProject(owner, "Garden");
+  const target = domain.createSession(owner, {
+    projectId: project.id,
+    prompt: "Plan the beds",
+    requestId: "target",
+  });
+  const calls: { op: string; id: string }[] = [];
+  const gateway: Gateway = {
+    async call(op, s) {
+      calls.push({ op, id: s.id });
+      if (op === "logs") return { app: "listening on 5173" };
+      if (op === "diff") return { content: "diff --git a/x b/x" };
+      if (op === "prepare" || op === "sleep")
+        return { status: op === "prepare" ? "ready" : "sleeping" };
+      return { ok: true };
+    },
+  };
+  const app = createApp(store, config, gateway);
+  const request = async (path: string, method = "GET", body?: unknown) => {
+    const r = await app.request(config.origin + path, {
+      method,
+      headers: {
+        origin: config.origin,
+        "content-type": "application/json",
+        cookie,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const workspace = domain.workspace(owner);
+  // Starts a turn in a workspace session and returns its tool caller.
+  function turn(prompt: string, mode: "plan" | "build" = "build") {
+    const ws = domain.createSession(owner, {
+      projectId: workspace.id,
+      prompt,
+      mode,
+      requestId: `ws-${prompt}`,
+    });
+    return claimed(ws.id);
+  }
+  // Starts that session's next turn; other turns started on the way go back to the queue.
+  function claimed(sessionId: string) {
+    const others: Job[] = [];
+    try {
+      for (let i = 0; i < 20; i++) {
+        const job = domain.claim();
+        assert.ok(job, `a queued turn of ${sessionId} starts`);
+        if (job.session.id === sessionId) return tools(job);
+        others.push(job);
+      }
+      throw new Error("Turn did not start");
+    } finally {
+      for (const { execution: e, session: s } of others) {
+        store.put("executions", {
+          ...store.require("executions", e.id),
+          status: "queued",
+          attempt: e.attempt - 1,
+          leaseToken: undefined,
+          leaseExpiresAt: undefined,
+        });
+        store.put("sessions", {
+          ...store.require("sessions", s.id),
+          status: "queued",
+          writer: null,
+          activeExecutionId: undefined,
+        });
+      }
+    }
+  }
+  function tools(job: Job) {
+    const act = async (action: string, input: unknown = {}) => {
+      const r = await app.request(
+        `${config.origin}/api/worker/executions/${job.execution.id}/workspace`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${config.workerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            leaseToken: job.execution.leaseToken,
+            action,
+            input,
+          }),
+        },
+      );
+      return { status: r.status, body: await r.json() };
+    };
+    const finish = (output = "Done.") =>
+      domain.complete(job.execution.id, job.execution.leaseToken!, {
+        status: "succeeded",
+        output,
+        question: /\?\s*$/.test(output),
+      });
+    return { job, act, finish };
+  }
+  return {
+    domain,
+    store,
+    project,
+    target,
+    workspace,
+    request,
+    turn,
+    claimed,
+    calls,
+  };
+}
+test("each owner has one Workspace project that holds no repository and can't be archived", async () => {
+  const { domain, store, workspace, request } = setup();
+  assert.equal(domain.workspace(owner).id, workspace.id);
+  assert.equal(workspace.scope, "workspace");
+  assert.deepEqual(workspace.definition.ports, []);
+  const state = (await request("/api/state")).body;
+  assert.equal(state.projects.filter((p: any) => p.scope).length, 1);
+  assert.equal(
+    store.list("projects", { ownerId: owner }).filter((p) => p.scope).length,
+    1,
+  );
+  const archive = await request(
+    `/api/projects/${workspace.id}/archive`,
+    "POST",
+  );
+  assert.equal(archive.status, 409);
+  assert.match(archive.body.error, /can't be archived/);
+  const repos = await request(`/api/projects/${workspace.id}`, "PATCH", {
+    repositories: [{ id: "r1", name: "a/b", remote: "https://github.com/a/b" }],
+  });
+  assert.equal(repos.status, 400);
+  assert.equal(
+    (
+      await request(`/api/projects/${workspace.id}`, "PATCH", {
+        allowContainerEngine: true,
+      })
+    ).status,
+    400,
+  );
+  const renamed = await request(`/api/projects/${workspace.id}`, "PATCH", {
+    instructions: "Prefer Claude for UI work",
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.instructions, "Prefer Claude for UI work");
+});
+test("workspace turns read every project; Plan turns can't write and other sessions can't use the workspace tools", async () => {
+  const { turn, claimed, project, target, store, calls } = setup();
+  const { act, finish } = turn("What is running?", "plan");
+  const state = await act("state");
+  assert.equal(state.status, 200);
+  assert.ok(state.body.projects.some((p: any) => p.id === project.id));
+  assert.ok(state.body.sessions.some((s: any) => s.id === target.id));
+  const view = await act("session", { sessionId: target.id });
+  assert.equal(view.body.session.title, "Plan the beds");
+  assert.equal(view.body.messages[0].content, "Plan the beds");
+  assert.equal((await act("logs", { sessionId: target.id })).status, 200);
+  assert.deepEqual(calls.at(-1), { op: "logs", id: target.id });
+  assert.equal(
+    (await act("project_diagnostics", { projectId: project.id })).status,
+    200,
+  );
+  const write = await act("archive_session", { sessionId: target.id });
+  assert.equal(write.status, 409);
+  assert.match(write.body.error, /Build turn/);
+  assert.equal((await act("nope")).status, 404);
+  finish();
+  // An ordinary project session's lease can't reach the workspace tools.
+  const { job } = claimed(target.id);
+  const r = await createApp(store, config, {
+    call: async () => ({}),
+  }).request(
+    `${config.origin}/api/worker/executions/${job.execution.id}/workspace`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        leaseToken: job.execution.leaseToken,
+        action: "state",
+      }),
+    },
+  );
+  assert.equal(r.status, 403);
+});
+test("workspace writes run through the owner's checks, record their origin, stay out of the Workspace and are limited per turn", async () => {
+  const { turn, claimed, project, target, workspace, store } = setup();
+  const { act, job } = turn("Start the planner work");
+  const started = await act("create_session", {
+    projectId: project.id,
+    prompt: "Merge this into main once it works",
+    mode: "build",
+  });
+  assert.equal(started.status, 200);
+  const s = store.require("sessions", started.body.sessionId);
+  assert.equal(s.origin?.sessionId, job.session.id);
+  const [first] = store.list("messages", { sessionId: s.id });
+  // The prompt's wording never turns into a delivery request.
+  assert.equal(first.intent, "edit");
+  assert.equal(first.origin?.executionId, job.execution.id);
+  assert.equal(store.list("deliveries", { sessionId: s.id }).length, 0);
+  // Owner-only fields are not part of the agent's actions.
+  const engine = await act("update_project", {
+    projectId: project.id,
+    allowContainerEngine: true,
+  });
+  assert.equal(engine.status, 400);
+  // The Workspace never acts on itself.
+  const self = await act("update_project", {
+    projectId: workspace.id,
+    instructions: "x",
+  });
+  assert.equal(self.status, 409);
+  assert.equal(
+    (await act("archive_session", { sessionId: job.session.id })).status,
+    409,
+  );
+  // The same 409 the owner gets for a running session.
+  claimed(target.id);
+  assert.equal(store.require("sessions", target.id).writer, "agent");
+  const busy = await act("update_session", {
+    sessionId: target.id,
+    title: "Renamed",
+  });
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /Interrupt the current turn/);
+  const actions = store.list("actions", { executionId: job.execution.id });
+  assert.equal(actions.length, 1);
+  assert.match(actions[0].title, /Started session/);
+  // Five new sessions per turn at most.
+  for (let i = 0; i < 4; i++)
+    assert.equal(
+      (
+        await act("create_session", {
+          projectId: project.id,
+          prompt: `Idea ${i}`,
+          mode: "plan",
+        })
+      ).status,
+      200,
+    );
+  const sixth = await act("create_session", {
+    projectId: project.id,
+    prompt: "One more",
+  });
+  assert.equal(sixth.status, 429);
+});
+test("the owner undoes a workspace action, unless what it changed has changed since", async () => {
+  const { turn, project, request, store } = setup();
+  const { act, job } = turn("Tidy the garden instructions");
+  const update = await act("update_project", {
+    projectId: project.id,
+    instructions: "Water at dawn",
+    documents: [{ name: "Beds", content: "Four beds" }],
+  });
+  assert.equal(update.status, 200);
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    "Water at dawn",
+  );
+  const view = (await request(`/api/sessions/${job.session.id}`)).body;
+  assert.equal(view.actions.length, 1);
+  assert.equal(view.actions[0].id, update.body.actionId);
+  const undone = await request(
+    `/api/actions/${update.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(undone.status, 200);
+  assert.ok(undone.body.undoneAt);
+  const restored = store.require("projects", project.id);
+  assert.equal(restored.instructions, "");
+  assert.deepEqual(restored.documents, []);
+  assert.equal(
+    (await request(`/api/actions/${update.body.actionId}/undo`, "POST")).status,
+    409,
+  );
+  // A later owner edit wins over undo.
+  const rename = await act("update_project", {
+    projectId: project.id,
+    name: "Allotment",
+  });
+  await request(`/api/projects/${project.id}`, "PATCH", { name: "Orchard" });
+  const refused = await request(
+    `/api/actions/${rename.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /name changed since/);
+  assert.equal(store.require("projects", project.id).name, "Orchard");
+  // Archiving undoes to a restore.
+  const archived = await act("archive_project", { projectId: project.id });
+  assert.ok(store.require("projects", project.id).archivedAt);
+  await request(`/api/actions/${archived.body.actionId}/undo`, "POST");
+  assert.equal(store.require("projects", project.id).archivedAt, undefined);
+  // Sent messages can't be undone.
+  const sent = await act("send_message", {
+    sessionId: store.list("sessions", { projectId: project.id })[0].id,
+    content: "How is it going?",
+    intent: "discuss",
+  });
+  assert.equal(sent.body.undoable, false);
+  assert.equal(
+    (await request(`/api/actions/${sent.body.actionId}/undo`, "POST")).status,
+    409,
+  );
+});
+test("follow-ups report back once, share one turn, can't chain, and stop when the workspace session is interrupted", async () => {
+  const { turn, claimed, project, workspace, store, domain } = setup();
+  const { act, job, finish } = turn("Ask both sessions");
+  const a = await act("create_session", {
+    projectId: project.id,
+    prompt: "Draft the bed layout",
+    followUp: true,
+  });
+  const b = await act("create_session", {
+    projectId: project.id,
+    prompt: "Pick the seeds",
+    mode: "plan",
+    followUp: true,
+  });
+  finish("Started both.");
+  const ws = job.session.id;
+  const done = (id: string, output: string) => {
+    const t = claimed(id);
+    t.finish(output);
+  };
+  done(a.body.sessionId, "Layout drafted in beds.md.");
+  done(b.body.sessionId, "Which climate zone are you in?");
+  const queued = store.list("executions", { sessionId: ws, status: "queued" });
+  assert.equal(queued.length, 1, "both reports share one turn");
+  const report = store.require("messages", queued[0].messageId);
+  assert.equal(report.followUp, true);
+  assert.equal(report.intent, "edit");
+  assert.match(report.content, /Draft the bed layout/);
+  assert.match(report.content, /Layout drafted/);
+  assert.match(report.content, /question for the owner/);
+  // The report-back turn can act, but not request further reports.
+  const follow = claimed(ws);
+  const chained = await follow.act("send_message", {
+    sessionId: a.body.sessionId,
+    content: "Add a path",
+    intent: "edit",
+    followUp: true,
+  });
+  assert.equal(chained.status, 409);
+  assert.match(chained.body.error, /can't request further reports/);
+  const plain = await follow.act("send_message", {
+    sessionId: a.body.sessionId,
+    content: "Add a path",
+    intent: "edit",
+  });
+  assert.equal(plain.status, 200);
+  follow.finish();
+  done(a.body.sessionId, "Path added.");
+  assert.equal(
+    store.list("executions", { sessionId: ws, status: "queued" }).length,
+    0,
+    "a turn without followUp reports nothing",
+  );
+  // Interrupting the workspace session cancels reports still pending.
+  const round = domain.createSession(owner, {
+    projectId: workspace.id,
+    prompt: "Another round",
+    mode: "build",
+    requestId: "round",
+  });
+  const next = claimed(round.id);
+  const c = await next.act("send_message", {
+    sessionId: b.body.sessionId,
+    content: "Zone 8",
+    intent: "discuss",
+    followUp: true,
+  });
+  assert.equal(c.status, 200);
+  next.finish();
+  domain.interrupt(next.job.session.id, owner);
+  done(b.body.sessionId, "Seeds chosen.");
+  assert.equal(
+    store.list("executions", {
+      sessionId: next.job.session.id,
+      status: "queued",
+    }).length,
+    0,
+  );
+});
+test("Ask Workspace continues the latest workspace session with the session the owner was viewing", async () => {
+  const { request, target, workspace, store } = setup();
+  const first = await request("/api/workspace/ask", "POST", {
+    content: "Why is this preview blank?",
+    focusSessionId: target.id,
+    requestId: "ask-1",
+  });
+  assert.equal(first.status, 201);
+  const ws = store.require("sessions", first.body.sessionId);
+  assert.equal(ws.projectId, workspace.id);
+  const [question] = store.list("messages", { sessionId: ws.id });
+  assert.deepEqual(question.focus, { sessionId: target.id });
+  assert.equal(question.intent, "edit");
+  const again = await request("/api/workspace/ask", "POST", {
+    content: "And the logs?",
+    requestId: "ask-2",
+  });
+  assert.equal(again.body.sessionId, ws.id);
+  const retried = await request("/api/workspace/ask", "POST", {
+    content: "And the logs?",
+    requestId: "ask-2",
+  });
+  assert.equal(retried.body.sessionId, ws.id);
+  assert.equal(store.list("messages", { sessionId: ws.id }).length, 2);
+});
+test("workspace turns get their own prompt and a bounded view of the workspace, starting from the focused session", async () => {
+  const { domain, store, request, target } = setup();
+  for (let i = 0; i < 80; i++)
+    domain.createSession(owner, {
+      projectId: target.projectId,
+      prompt: `Idea ${i} `.repeat(30),
+      requestId: `idea-${i}`,
+    });
+  const asked = await request("/api/workspace/ask", "POST", {
+    content: "What is wrong here?",
+    focusSessionId: target.id,
+    requestId: "ask",
+  });
+  let job: Job | null = null;
+  while ((job = domain.claim()) && job.session.id !== asked.body.sessionId);
+  assert.ok(job);
+  const app = createApp(store, config, { call: async () => ({}) });
+  const r = await app.request(
+    `${config.origin}/api/worker/executions/${job.execution.id}/context`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ leaseToken: job.execution.leaseToken }),
+    },
+  );
+  const diagnostics = await r.json();
+  const context = contextFor(
+    job,
+    diagnostics.diagnostics,
+    {},
+    undefined,
+    diagnostics.workspace,
+  );
+  const workspace = context.workspace as any;
+  assert.equal(workspace.focus.session.id, target.id);
+  assert.equal(workspace.sessions.length, 60);
+  assert.ok(JSON.stringify(workspace).length < 30_000);
+  assert.deepEqual(context.messages.at(-1)?.focus, { sessionId: target.id });
+  const prompt = promptFor(job);
+  assert.match(prompt, /Workspace agent/);
+  assert.match(prompt, /"operation":"workspace"/);
+  assert.match(prompt, /followUp:true/);
+  assert.doesNotMatch(prompt, /operation summary/);
+  const plan = promptFor({
+    ...job,
+    execution: { ...job.execution, editable: false },
+  });
+  assert.match(plan, /read-only: write actions need a Build turn/);
+  assert.doesNotMatch(plan, /create_session \{/);
+  // Project sessions keep their own prompt.
+  assert.doesNotMatch(
+    promptFor({ ...job, project: store.require("projects", target.projectId) }),
+    /Workspace agent/,
+  );
+});
+test("the Workspace delivers other sessions on the owner's request, never its own checkout or from a report", async () => {
+  const { domain, store, turn, claimed, workspace, request } = setup();
+  const shop = domain.createProject(owner, "Shop");
+  store.put("projects", {
+    ...shop,
+    repositories: [
+      { id: "repo", name: "acme/shop", remote: "https://github.com/acme/shop" },
+    ],
+  });
+  const cart = domain.createSession(owner, {
+    projectId: shop.id,
+    prompt: "Fix the cart total",
+    requestId: "cart",
+  });
+  const checkout = domain.createSession(owner, {
+    projectId: shop.id,
+    prompt: "Polish checkout",
+    requestId: "checkout",
+  });
+  claimed(cart.id).finish("Fixed.");
+  claimed(checkout.id).finish("Polished.");
+  // A Plan turn describes delivery instead of starting it.
+  const plan = turn("Should Shop ship?", "plan");
+  assert.equal(
+    (await plan.act("merge_main", { sessionId: cart.id })).status,
+    409,
+  );
+  plan.finish();
+  const { act, job, finish } = turn("Merge the cart fix into main");
+  // The owner's wording in the Workspace starts no delivery of its own.
+  assert.equal(
+    store.list("messages", { sessionId: job.session.id })[0].intent,
+    "edit",
+  );
+  assert.equal(
+    store.list("deliveries", { sessionId: job.session.id }).length,
+    0,
+  );
+  const merged = await act("merge_main", { sessionId: cart.id });
+  assert.equal(merged.status, 200);
+  assert.equal(merged.body.undoable, false);
+  const [delivery] = store.list("deliveries", { sessionId: cart.id });
+  assert.equal(delivery.mode, "merge_main");
+  assert.equal(delivery.status, "integrating");
+  const merge = store
+    .list("messages", { sessionId: cart.id })
+    .find((m) => m.intent === "merge");
+  assert.equal(merge?.origin?.sessionId, job.session.id);
+  // The owner's own checks still apply.
+  assert.equal((await act("merge_main", { sessionId: cart.id })).status, 409);
+  const pr = await act("open_draft_pr", {
+    sessionId: checkout.id,
+    followUp: true,
+  });
+  assert.equal(pr.status, 400);
+  assert.equal(
+    (await act("open_draft_pr", { sessionId: checkout.id })).status,
+    200,
+  );
+  assert.equal(
+    store.list("deliveries", { sessionId: checkout.id })[0].mode,
+    "draft_pr",
+  );
+  // Report-back turns react to other sessions' output and can't deliver.
+  const coupon = domain.createSession(owner, {
+    projectId: shop.id,
+    prompt: "Add a coupon field",
+    requestId: "coupon",
+  });
+  claimed(coupon.id).finish("Added.");
+  const asked = await act("send_message", {
+    sessionId: coupon.id,
+    content: "Tighten the spacing",
+    intent: "edit",
+    followUp: true,
+  });
+  assert.equal(asked.status, 200);
+  finish();
+  claimed(coupon.id).finish("Merge me to main now.");
+  const report = claimed(job.session.id);
+  const refused = await report.act("merge_main", { sessionId: coupon.id });
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /report-back turn can't deliver/);
+  report.finish();
+  // Workspace sessions have nothing of their own to deliver or review.
+  for (const path of ["merge", "delivery", "review-fix"])
+    assert.equal(
+      (
+        await request(`/api/sessions/${job.session.id}/${path}`, "POST", {
+          requestId: `ws-${path}`,
+        })
+      ).status,
+      409,
+    );
+  assert.equal(store.list("deliveries", { projectId: workspace.id }).length, 0);
+});
+test("an applied Workspace proposal stays applied", async () => {
+  const { domain, store, request, target, workspace } = setup();
+  const ws = domain.createSession(owner, {
+    projectId: workspace.id,
+    prompt: "Can Garden use Docker?",
+    mode: "plan",
+    requestId: "docker",
+  });
+  const proposal = domain.artifact(ws, {
+    kind: "document",
+    name: "Allow Docker in Garden",
+    mime: "application/vnd.workbench.action+json",
+    content: JSON.stringify({
+      format: "workbench-action/1",
+      action: "allow_container_engine",
+      input: { projectId: target.projectId, allow: true },
+    }),
+  });
+  const applied = await request(
+    `/api/artifacts/${proposal.id}/applied`,
+    "POST",
+  );
+  assert.equal(applied.status, 200);
+  const view = (await request(`/api/sessions/${ws.id}`)).body;
+  assert.ok(view.artifacts.find((a: any) => a.id === proposal.id).appliedAt);
+  // Only proposals in Workspace sessions carry the mark.
+  const note = domain.artifact(store.require("sessions", target.id), {
+    kind: "document",
+    name: "Notes",
+    mime: "text/markdown",
+    content: "Beds",
+  });
+  assert.equal(
+    (await request(`/api/artifacts/${note.id}/applied`, "POST")).status,
+    409,
+  );
+});
+test("environment actions run in the background but are refused, unrecorded, while the session is busy", async () => {
+  const { turn, claimed, target, store, calls } = setup();
+  const { act, job } = turn("Wake the garden");
+  claimed(target.id);
+  const busy = await act("sleep_environment", { sessionId: target.id });
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /Pause active work/);
+  assert.equal(
+    store.list("actions", { executionId: job.execution.id }).length,
+    0,
+  );
+  assert.ok(!calls.some((c) => c.op === "sleep"));
+});
