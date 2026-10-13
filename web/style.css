@@ -1686,10 +1686,10 @@ dialog .inline + details {
 }
 .repository-picker {
   list-style: none;
-  margin: 8px 0 0;
+  margin: 8px 0 16px;
   padding: 0;
-  /* A fixed height: loading, filtering and empty never resize the dialog. */
-  height: 236px;
+  /* Five rows at a fixed height: loading, filtering and empty never resize the dialog. */
+  height: calc(5 * 34px + 2px);
   overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1699,30 +1699,27 @@ dialog .inline + details {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 10px;
+  height: 34px;
+  padding: 0 10px;
   font-size: 12px;
   cursor: pointer;
-}
-.repository-picker li + li {
-  border-top: 1px solid var(--line);
 }
 .repository-picker li.active {
   background: var(--surface-hover);
 }
 .repository-picker li > span {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 2px 6px;
+  gap: 6px;
   min-width: 0;
+  white-space: nowrap;
 }
 .repository-picker li > span small {
-  flex-basis: 100%;
+  min-width: 0;
   color: var(--muted);
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .repository-picker em {
   font-style: normal;
@@ -1745,14 +1742,9 @@ dialog .inline + details {
   height: 100%;
   justify-content: center;
   text-align: center;
+  white-space: normal;
   color: var(--faint);
   cursor: default;
-}
-.repository-picker-count {
-  min-height: 1.7em;
-  margin: 4px 0 0;
-  font-size: 11px;
-  color: var(--faint);
 }
 .code-input {
   font: 11px var(--mono);

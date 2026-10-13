@@ -1872,12 +1872,6 @@ function ProjectSetup({
                     </li>
                   )}
                 </ul>
-                <p className="repository-picker-count" aria-live="polite">
-                  {available &&
-                    (remote.trim()
-                      ? `${matches.length} of ${available.length} match`
-                      : `${available.length} ${available.length === 1 ? "repository" : "repositories"}, most recently pushed first`)}
-                </p>
               </>
             ) : (
               <p className="hint">

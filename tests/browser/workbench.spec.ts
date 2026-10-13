@@ -564,20 +564,17 @@ test("a connected GitHub account's repositories create a project from the keyboa
     });
     const option = (name: string) =>
       list.getByRole("option", { name: new RegExp(`^${name}`) });
-    const count = dialog.locator(".repository-picker-count");
     // Every repository is listed, most recently pushed first.
     await expect(list.getByRole("option")).toHaveCount(3);
-    await expect(count).toHaveText(
-      "3 repositories, most recently pushed first",
-    );
     await expect(option("fixture-owner/website")).toContainText("In Site");
     await expect(option("fixture-owner/orchard")).toContainText("Private");
     // Filtering never resizes the list.
     const height = async () => (await list.boundingBox())!.height;
     const full = await height();
+    const row = (await option("fixture/app").boundingBox())!.height;
+    expect(full, "the list is five rows tall").toBe(5 * row + 2);
     await search.fill("orch");
     await expect(list.getByRole("option")).toHaveCount(1);
-    await expect(count).toHaveText("1 of 3 match");
     expect(await height()).toBe(full);
     await search.fill("nothing-like-this");
     await expect(list).toContainText("No matching repository");
