@@ -142,7 +142,7 @@ const readMemory = (id: string): Memory => {
   }
 };
 const uuid = () => crypto.randomUUID();
-// What the owner wrote in the start dialog survives closing it until it starts a session.
+// What the owner wrote in the launcher survives closing it until it starts a session.
 type NewSessionDraft = { prompt?: string; mode?: TurnMode; model?: Model };
 const draftKey = "new-session-draft";
 const readDraft = (): NewSessionDraft => {
@@ -152,6 +152,34 @@ const readDraft = (): NewSessionDraft => {
     return {};
   }
 };
+type LaunchRequest = {
+  projectId: string;
+  /** Workspace questions also tell the agent which session the owner is viewing. */
+  workspace: boolean;
+  prompt: string;
+  mode: TurnMode;
+  model: Model;
+  repositoryId?: string;
+};
+// Sessions the owner viewed, newest first, and the project they last used.
+const recentKey = "recent-sessions",
+  lastProjectKey = "last-project";
+const readRecent = (): string[] => {
+  try {
+    const ids = JSON.parse(localStorage.getItem(recentKey) || "[]");
+    return Array.isArray(ids) ? ids : [];
+  } catch {
+    return [];
+  }
+};
+const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+/** ⌘E on Mac and Ctrl+E elsewhere: Mac text fields keep Ctrl+E for the line end. */
+const launchKey = mac ? "⌘ E" : "Ctrl E";
+const isLaunchKey = (e: KeyboardEvent) =>
+  e.key.toLowerCase() === "e" &&
+  !e.altKey &&
+  !e.shiftKey &&
+  (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
 /** Why a queued session has not started, when it is the worker holding it back. */
 function heldBy(worker: State["worker"]) {
   if (worker.status === "draining")
@@ -358,7 +386,7 @@ export default function App() {
     [view, setView] = useState<SessionView>(),
     [error, setError] = useState(""),
     [dialog, setDialog] = useState<
-      "new" | "switch" | "settings" | "project" | "quota" | null
+      "launch" | "settings" | "project" | "quota" | null
     >(null),
     [projectId, setProjectId] = useState<string>(),
     [connected, setConnected] = useState(false),
@@ -424,35 +452,43 @@ export default function App() {
   }, []);
   useEffect(() => {
     setFocusedSession(selected);
-    if (selected) localStorage.setItem("selected-session", selected);
-    else localStorage.removeItem("selected-session");
-    setView(undefined);
+    if (selected) {
+      localStorage.setItem("selected-session", selected);
+      localStorage.setItem(
+        recentKey,
+        JSON.stringify(
+          [selected, ...readRecent().filter((id) => id !== selected)].slice(
+            0,
+            20,
+          ),
+        ),
+      );
+    } else localStorage.removeItem("selected-session");
+    // A session just started arrives with its view already loaded.
+    setView((v) => (v?.session.id === selected ? v : undefined));
     void refresh();
   }, [selected]);
+  // Viewing a session's project makes it the one new work starts in.
+  useEffect(() => {
+    if (view && view.session.id === selected)
+      localStorage.setItem(lastProjectKey, view.session.projectId);
+  }, [view?.session.id, selected]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if (
+        isLaunchKey(e) &&
+        // A shell keeps Ctrl+E for the end of the line.
+        !(e.target instanceof HTMLElement && e.target.closest(".xterm"))
+      ) {
         e.preventDefault();
         e.stopPropagation();
-        setDialog((current) => (current === "switch" ? null : "switch"));
+        setProjectId(undefined);
+        setDialog((current) => (current === "launch" ? null : "launch"));
       }
       if (e.key === "Escape" && dialog) {
         e.preventDefault();
         e.stopPropagation();
         setDialog(null);
-      }
-      const editing =
-        e.target instanceof HTMLElement &&
-        !!e.target.closest("input, textarea, select, [contenteditable='true']");
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        e.key === "Enter" &&
-        !editing &&
-        !dialog
-      ) {
-        e.preventDefault();
-        setProjectId(undefined);
-        setDialog("new");
       }
     };
     window.addEventListener("keydown", key, true);
@@ -492,24 +528,47 @@ export default function App() {
     setDialog(null);
     setNavOpen(false);
   }
+  /** Opens the launcher, starting new work in the given project. */
+  function launch(id?: string) {
+    if (id) localStorage.setItem(lastProjectKey, id);
+    setProjectId(id);
+    setDialog("launch");
+  }
   const project = state?.projects.find((p) => p.id === view?.session.projectId);
   // The Workspace is pinned apart from the projects it acts on.
   const workspace = state?.projects.find((p) => p.scope);
   const projects = state?.projects.filter((p) => !p.scope) || [];
-  async function ask(content: string) {
+  async function start(b: LaunchRequest) {
     await action(async () => {
-      const { sessionId } = await api<{ sessionId: string }>(
-        "/workspace/ask",
-        "POST",
-        {
-          content,
-          requestId: uuid(),
-          focusSessionId:
-            view?.session.id === selected && !project?.scope
-              ? selected
-              : undefined,
-        },
+      const { sessionId } = b.workspace
+        ? await api<{ sessionId: string }>("/workspace/ask", "POST", {
+            content: b.prompt,
+            requestId: uuid(),
+            model: b.model,
+            mode: b.mode,
+            focusSessionId:
+              view?.session.id === selected && !project?.scope
+                ? selected
+                : undefined,
+          })
+        : await api<Session>("/sessions", "POST", {
+            projectId: b.projectId,
+            repositoryId: b.repositoryId,
+            prompt: b.prompt,
+            model: b.model,
+            mode: b.mode,
+            requestId: uuid(),
+          }).then((s) => ({ sessionId: s.id }));
+      localStorage.removeItem(draftKey);
+      localStorage.setItem(lastProjectKey, b.projectId);
+      if (b.repositoryId)
+        localStorage.setItem(`last-repository:${b.projectId}`, b.repositoryId);
+      localStorage.setItem(
+        `session:${sessionId}`,
+        JSON.stringify({ ...defaults, mode: b.mode }),
       );
+      // Open the new session with its prompt showing, not a loading screen.
+      setView(await api<SessionView>(`/sessions/${sessionId}`));
       choose(sessionId);
     });
   }
@@ -584,26 +643,13 @@ export default function App() {
         </div>
         <button
           className="new-button"
-          title="New session (⌘/Ctrl+Enter)"
-          aria-label="New session"
-          onClick={() => {
-            setProjectId(undefined);
-            setDialog("new");
-          }}
+          title={`Find a session, start one, or ask Workspace (${launchKey})`}
+          aria-label="Search or start"
+          onClick={() => launch()}
         >
-          <Icon icon={Plus} />
-          <span className="sidebar-text">New session</span>
-          <kbd>⌘ ↵</kbd>
-        </button>
-        <button
-          className="switcher"
-          aria-label="Switch sessions"
-          title="Switch sessions (⌘/Ctrl+K)"
-          onClick={() => setDialog("switch")}
-        >
-          <Icon icon={Search} className="sidebar-switch-icon" />
-          <span className="sidebar-text">Switch sessions</span>
-          <kbd>⌘ K</kbd>
+          <Icon icon={Search} />
+          <span className="sidebar-text">Search or start…</span>
+          <kbd>{launchKey}</kbd>
         </button>
         <nav aria-label="Projects and sessions">
           {[...(workspace ? [workspace] : []), ...projects].map((p) => (
@@ -632,10 +678,7 @@ export default function App() {
                 </button>
                 <button
                   aria-label={`New session in ${p.name}`}
-                  onClick={() => {
-                    setProjectId(p.id);
-                    setDialog("new");
-                  }}
+                  onClick={() => launch(p.id)}
                 >
                   <Icon icon={Plus} />
                 </button>
@@ -736,18 +779,12 @@ export default function App() {
               <p className="eyebrow">YOUR WORKSPACE</p>
               <h1>A place to work things out.</h1>
               <p>Discuss an idea, try a change, and keep going.</p>
-              <button
-                className="primary"
-                onClick={() => {
-                  setProjectId(undefined);
-                  setDialog("new");
-                }}
-              >
+              <button className="primary" onClick={() => launch()}>
                 <Icon icon={Plus} /> Start a session
               </button>
               <p className="hint">
-                Press <kbd>⌘ K</kbd> anywhere to ask Workspace about any
-                project.
+                Press <kbd>{launchKey}</kbd> anywhere to find a session, start
+                one, or ask Workspace.
               </p>
             </header>
             {state?.authNotices?.map((n) => (
@@ -872,10 +909,7 @@ export default function App() {
                   </div>
                   <button
                     className="project-start"
-                    onClick={() => {
-                      setProjectId(p.id);
-                      setDialog("new");
-                    }}
+                    onClick={() => launch(p.id)}
                   >
                     <Icon icon={Plus} /> Start a session
                   </button>
@@ -910,33 +944,14 @@ export default function App() {
           <div className="loading">Opening session…</div>
         )}
       </main>
-      {dialog === "switch" && state && (
-        <Switcher
+      {dialog === "launch" && state && (
+        <Launcher
           state={state}
-          choose={choose}
-          ask={ask}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog === "new" && state && (
-        <NewSession
-          state={state}
+          viewing={selected}
           projectId={projectId}
+          choose={choose}
+          start={start}
           onClose={() => setDialog(null)}
-          create={async (b) => {
-            await action(async () => {
-              const s = await api<Session>("/sessions", "POST", b);
-              localStorage.removeItem(draftKey);
-              localStorage.setItem(
-                `session:${s.id}`,
-                JSON.stringify({
-                  ...defaults,
-                  mode: (b as { mode?: TurnMode }).mode || "build",
-                }),
-              );
-              choose(s.id);
-            });
-          }}
         />
       )}
       {dialog === "project" && state && (
@@ -1112,123 +1127,339 @@ function QuotaDialog({
     </Modal>
   );
 }
-function Switcher({
+type LaunchRow =
+  | { kind: "session"; session: Session; archived?: boolean }
+  | { kind: "start"; project: Project }
+  | { kind: "project"; project: Project };
+/** One place to find a session, start one in any project, or ask Workspace. */
+function Launcher({
   state,
+  viewing,
+  projectId,
   choose,
-  ask,
+  start,
   onClose,
 }: {
   state: State;
+  /** The open session: left out of the results and shown to Workspace. */
+  viewing?: string;
+  projectId?: string;
   choose: (id: string) => void;
-  ask: (content: string) => Promise<void>;
+  start: (b: LaunchRequest) => Promise<void>;
   onClose: () => void;
 }) {
-  const [search, setSearch] = useState(""),
+  const [draft] = useState(readDraft);
+  const workspace = state.projects.find((p) => p.scope);
+  const known = (id?: string | null) => state.projects.find((p) => p.id === id);
+  const [pid, setPid] = useState(
+      () =>
+        (
+          known(projectId) ||
+          known(localStorage.getItem(lastProjectKey)) ||
+          known(state.sessions[0]?.projectId) ||
+          workspace ||
+          state.projects[0]
+        )?.id || "",
+    ),
+    [chosenRepository, setRepository] = useState<string>(),
+    [text, setText] = useState(draft.prompt || ""),
+    [mode, setMode] = useState<TurnMode>(draft.mode || "build"),
+    [model, setModel] = useState(
+      draft.model || state.settings.providers[state.settings.defaultProvider],
+    ),
+    [modelOpen, setModelOpen] = useState(false),
+    [busy, setBusy] = useState(false),
     [activeIndex, setActiveIndex] = useState(0),
     [archived, setArchived] = useState<Session[]>(),
     [archivedError, setArchivedError] = useState("");
   const listId = useId();
-  const results = (archived ?? state.sessions).filter((s) =>
-    (s.title + " " + state.projects.find((p) => p.id === s.projectId)?.name)
+  const input = useRef<HTMLTextAreaElement>(null);
+  const target = known(pid);
+  const repositories = target?.repositories || [];
+  // A project with several repositories starts where the owner last started.
+  const repositoryId = (
+    repositories.find(
+      (r) =>
+        r.id ===
+        (chosenRepository ?? localStorage.getItem(`last-repository:${pid}`)),
+    ) || repositories[0]
+  )?.id;
+  const query = text.trim();
+  // "@name" picks the project new work starts in.
+  const picking = /^@(\S*)$/.exec(query)?.[1].toLowerCase();
+  useEffect(() => {
+    if (text.trim()) {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({ prompt: text, mode, model }),
+      );
+    } else localStorage.removeItem(draftKey);
+  }, [text, mode, model]);
+  // Archived sessions are found by searching; fetched once there is a query.
+  useEffect(() => {
+    if (query && !archived && !archivedError)
+      void api<Session[]>("/sessions/archived").then(setArchived, (e) =>
+        setArchivedError((e as Error).message),
+      );
+  }, [!!query]);
+  useLayoutEffect(() => {
+    const node = input.current;
+    if (!node) return;
+    node.style.height = "auto";
+    // Measured once the dialog shows; until then one row is enough.
+    if (node.scrollHeight) node.style.height = `${node.scrollHeight + 2}px`;
+  }, [text]);
+  const projectName = (id: string) =>
+    state.projects.find((p) => p.id === id)?.name;
+  const matches = (s: Session) =>
+    (s.title + " " + (projectName(s.projectId) || ""))
       .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
-  // Text that finds no session becomes a question for the Workspace.
-  const question = archived ? "" : search.trim();
-  const options = results.length + (question ? 1 : 0);
-  const selectedIndex = Math.min(activeIndex, Math.max(0, options - 1));
-  const asking = !!question && selectedIndex === results.length;
+      .includes(query.toLowerCase());
+  // The previously viewed session comes first, so the launcher goes back.
+  const previous = readRecent().find((id) => id !== viewing);
+  const rows: LaunchRow[] =
+    picking !== undefined
+      ? [...(workspace ? [workspace] : []), ...state.projects]
+          .filter(
+            (p, i, all) =>
+              all.indexOf(p) === i &&
+              p.name.toLowerCase().replace(/\s+/g, "").includes(picking),
+          )
+          .map((project) => ({ kind: "project", project }))
+      : [
+          ...state.sessions
+            .filter((s) => s.id !== viewing && matches(s))
+            .sort((a, b) => +(b.id === previous) - +(a.id === previous))
+            .map((session) => ({ kind: "session" as const, session })),
+          ...(query && target
+            ? [
+                target,
+                ...(workspace && workspace !== target ? [workspace] : []),
+              ]
+            : []
+          ).map((project) => ({ kind: "start" as const, project })),
+          ...(query ? archived || [] : []).filter(matches).map((session) => ({
+            kind: "session" as const,
+            session,
+            archived: true,
+          })),
+        ];
+  const selectedIndex = Math.min(activeIndex, Math.max(0, rows.length - 1));
   useEffect(() => {
     document
       .getElementById(`${listId}-${selectedIndex}`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [listId, selectedIndex, search]);
+  }, [listId, selectedIndex, text]);
+  async function launch(project: Project) {
+    if (busy || !query) return;
+    setBusy(true);
+    try {
+      await start({
+        projectId: project.id,
+        workspace: !!project.scope,
+        prompt: query,
+        mode,
+        model,
+        repositoryId: project.id === pid ? repositoryId : undefined,
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  function activate(row: LaunchRow) {
+    if (row.kind === "project") {
+      setPid(row.project.id);
+      setRepository(undefined);
+      setText("");
+      setActiveIndex(0);
+      input.current?.focus();
+    } else if (row.kind === "start") void launch(row.project);
+    else {
+      // Text that found a session was a search, not new work.
+      localStorage.removeItem(draftKey);
+      choose(row.session.id);
+    }
+  }
+  const catalog = state.harnesses.find((c) => c.harness === model.harness);
+  const modelName =
+    catalog?.models.find((m) => m.id === model.model)?.name ||
+    modelDisplayName(model.model);
   return (
-    <Modal title="Switch sessions" onClose={onClose}>
-      <input
+    <Modal title="Search or start" onClose={onClose}>
+      <textarea
+        ref={input}
         autoFocus
         data-dialog-autofocus
+        rows={1}
+        className="launcher-input"
         role="combobox"
         aria-expanded="true"
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={
-          options ? `${listId}-${selectedIndex}` : undefined
+          rows.length ? `${listId}-${selectedIndex}` : undefined
         }
-        placeholder="Find a session, or ask Workspace…"
-        aria-label="Find a session"
-        value={search}
+        placeholder="Find a session, or describe new work…"
+        aria-label="Find a session or describe new work"
+        value={text}
         onChange={(e) => {
-          setSearch(e.target.value);
+          setText(e.target.value);
           setActiveIndex(0);
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
-          if ((e.key === "ArrowDown" || e.key === "ArrowUp") && options) {
+          if (e.key === "Tab" && e.shiftKey) {
+            e.preventDefault();
+            setMode(mode === "plan" ? "build" : "plan");
+          } else if (
+            (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+            rows.length &&
+            !text.includes("\n")
+          ) {
             e.preventDefault();
             setActiveIndex(
-              (selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + options) %
-                options,
+              (selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + rows.length) %
+                rows.length,
             );
-          }
-          if (e.key === "Enter" && asking) {
+          } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
             e.preventDefault();
-            void ask(question);
-          } else if (e.key === "Enter" && results[selectedIndex]) {
-            e.preventDefault();
-            choose(results[selectedIndex].id);
+            // ⌘/Ctrl+Enter starts new work even when sessions match.
+            if (e.metaKey || e.ctrlKey) {
+              if (target && picking === undefined) void launch(target);
+            } else if (rows[selectedIndex]) activate(rows[selectedIndex]);
           }
         }}
       />
+      <div className="launcher-options">
+        <Select
+          aria-label="Project"
+          value={pid}
+          onChange={(e) => {
+            setPid(e.target.value);
+            setRepository(undefined);
+          }}
+        >
+          {workspace && <option value={workspace.id}>Workspace</option>}
+          {state.projects
+            .filter((p) => !p.scope)
+            .map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+        </Select>
+        {repositories.length > 1 && (
+          <Select
+            aria-label="Repository"
+            value={repositoryId}
+            onChange={(e) => setRepository(e.target.value)}
+          >
+            {repositories.map((r) => (
+              <option value={r.id} key={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </Select>
+        )}
+        <ModeToggle mode={mode} onChange={setMode} />
+        <button
+          type="button"
+          className="model-summary"
+          aria-expanded={modelOpen}
+          aria-label={`Model settings: ${model.harness === "claude" ? "Claude" : "Codex"} ${modelName} ${model.effort}`}
+          onClick={() => setModelOpen(!modelOpen)}
+        >
+          {model.harness === "claude" ? "Claude" : "Codex"} · {modelName} ·{" "}
+          {model.effort}
+          <Icon icon={ChevronDown} />
+        </button>
+      </div>
+      {modelOpen && (
+        <ModelFields
+          value={model}
+          onChange={setModel}
+          catalogs={state.harnesses}
+          defaults={state.settings.providers}
+        />
+      )}
       <div
         className="switch-results"
         role="listbox"
         id={listId}
-        aria-label="Sessions"
+        aria-label="Sessions and new work"
       >
-        {results.map((s, index) => (
-          <button
-            key={s.id}
-            id={`${listId}-${index}`}
-            role="option"
-            aria-selected={selectedIndex === index}
-            tabIndex={-1}
-            onClick={() => choose(s.id)}
-          >
-            <StatusDot session={s} state={state} />
-            <span>
-              {s.title}
-              <small>
-                {state.projects.find((p) => p.id === s.projectId)?.name}
-              </small>
-            </span>
-            <kbd>↵</kbd>
-          </button>
-        ))}
-        {question && (
-          <button
-            id={`${listId}-${results.length}`}
-            role="option"
-            aria-selected={asking}
-            tabIndex={-1}
-            className="ask-workspace"
-            onClick={() => void ask(question)}
-          >
-            <Icon icon={Orbit} />
-            <span>
-              Ask Workspace: {question}
-              <small>
-                Workspace sees every project and the session you’re viewing.
-              </small>
-            </span>
-            <kbd>↵</kbd>
-          </button>
-        )}
-        {!results.length && !question && (
+        {rows.map((row, index) => {
+          const shared = {
+            id: `${listId}-${index}`,
+            role: "option",
+            "aria-selected": selectedIndex === index,
+            tabIndex: -1,
+            onClick: () => activate(row),
+          };
+          if (row.kind === "session")
+            return (
+              <button key={row.session.id} {...shared}>
+                <StatusDot session={row.session} state={state} />
+                <span>
+                  {row.session.title}
+                  <small>
+                    {projectName(row.session.projectId)}
+                    {row.archived && " · archived"}
+                  </small>
+                </span>
+                <kbd>↵</kbd>
+              </button>
+            );
+          const p = row.project,
+            name = p.scope ? "Workspace" : p.name;
+          return (
+            <button
+              key={`${row.kind}-${p.id}`}
+              {...shared}
+              className="start-row"
+              disabled={row.kind === "start" && busy}
+            >
+              <Icon
+                icon={
+                  p.scope ? Orbit : row.kind === "start" ? Plus : ArrowRight
+                }
+              />
+              {row.kind === "project" ? (
+                <span>
+                  Start in {name}
+                  <small>
+                    {p.scope
+                      ? "Every project"
+                      : p.repositories.map((r) => r.name).join(", ") ||
+                        "No repository connected"}
+                  </small>
+                </span>
+              ) : (
+                <span>
+                  Start in {name}: <q>{query}</q>
+                  <small>
+                    {p.scope
+                      ? "Workspace sees every project and the session you’re viewing."
+                      : [
+                          mode === "plan" ? "Plan" : "Build",
+                          repositories.find((r) => r.id === repositoryId)?.name,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                  </small>
+                </span>
+              )}
+              <kbd>{row.kind === "start" && busy ? "Starting…" : "↵"}</kbd>
+            </button>
+          );
+        })}
+        {!rows.length && (
           <p className="hint">
-            {archived
-              ? "No matching archived sessions."
-              : "No matching sessions."}
+            {picking !== undefined
+              ? "No matching projects."
+              : query
+                ? "No matching sessions."
+                : "Type to find a session, or describe new work and press ↵ to start it. Type @ to choose a project."}
           </p>
         )}
         {archivedError && (
@@ -1237,21 +1468,6 @@ function Switcher({
           </p>
         )}
       </div>
-      <button
-        type="button"
-        className="text-button switch-archived"
-        onClick={() => {
-          setActiveIndex(0);
-          setArchivedError("");
-          if (archived) setArchived(undefined);
-          else
-            void api<Session[]>("/sessions/archived").then(setArchived, (e) =>
-              setArchivedError((e as Error).message),
-            );
-        }}
-      >
-        {archived ? "Show active sessions" : "Show archived sessions"}
-      </button>
     </Modal>
   );
 }
@@ -1364,149 +1580,6 @@ function ModelFields({
         </Select>
       </label>
     </div>
-  );
-}
-function NewSession({
-  state,
-  projectId,
-  onClose,
-  create,
-}: {
-  state: State;
-  projectId?: string;
-  onClose: () => void;
-  create: (b: unknown) => Promise<void>;
-}) {
-  const [draft] = useState(readDraft);
-  const workspace = state.projects.find((p) => p.scope);
-  const [pid, setPid] = useState(
-      projectId || workspace?.id || state.projects[0]?.id || "",
-    ),
-    [rid, setRid] = useState(""),
-    [prompt, setPrompt] = useState(draft.prompt || ""),
-    [model, setModel] = useState(
-      draft.model || state.settings.providers[state.settings.defaultProvider],
-    ),
-    [busy, setBusy] = useState(false),
-    [mode, setMode] = useState<TurnMode>(draft.mode || "build");
-  const p = state.projects.find((p) => p.id === pid);
-  useEffect(() => {
-    if (prompt.trim())
-      localStorage.setItem(draftKey, JSON.stringify({ prompt, mode, model }));
-    else localStorage.removeItem(draftKey);
-  }, [prompt, mode, model]);
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      await create({
-        projectId: pid,
-        repositoryId: rid || undefined,
-        prompt,
-        model,
-        mode,
-        requestId: uuid(),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Modal title="Start a session" onClose={onClose}>
-      <form onSubmit={submit}>
-        <label>
-          Project
-          <Select
-            aria-label="Project"
-            required
-            value={pid}
-            onChange={(e) => {
-              setPid(e.target.value);
-              setRid("");
-            }}
-          >
-            <option value="" disabled>
-              Select a project
-            </option>
-            {workspace && (
-              <option value={workspace.id}>Workspace · all projects</option>
-            )}
-            {state.projects
-              .filter((p) => !p.scope)
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-          </Select>
-        </label>
-        {p?.scope && (
-          <p className="hint">
-            Workspace sessions see every project and can configure them, start
-            and steer their sessions, and debug the workbench. You can undo what
-            they do.
-          </p>
-        )}
-        {p && p.repositories.length > 1 && (
-          <label>
-            Repository
-            <Select
-              required
-              value={rid}
-              onChange={(e) => setRid(e.target.value)}
-            >
-              <option value="">Select a repository</option>
-              {p.repositories.map((r) => (
-                <option value={r.id} key={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </Select>
-          </label>
-        )}
-        {p?.repositories.length === 1 && (
-          <p className="hint">Repository: {p.repositories[0].name}</p>
-        )}
-        <label>
-          What would you like to work on?
-          <textarea
-            autoFocus
-            data-dialog-autofocus
-            required
-            rows={5}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Tab" && e.shiftKey) {
-                e.preventDefault();
-                setMode(mode === "plan" ? "build" : "plan");
-              }
-            }}
-            placeholder="An idea to explore, a problem to solve, or a change to make…"
-          />
-        </label>
-        <div className="new-session-mode">
-          <ModeToggle mode={mode} onChange={setMode} />
-        </div>
-        <details open>
-          <summary>Model settings</summary>
-          <ModelFields
-            value={model}
-            onChange={setModel}
-            catalogs={state.harnesses}
-            defaults={state.settings.providers}
-          />
-        </details>
-        <div className="dialog-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" disabled={busy || !pid}>
-            {busy ? "Starting…" : "Start session"}
-          </button>
-        </div>
-      </form>
-    </Modal>
   );
 }
 function ProjectSetup({

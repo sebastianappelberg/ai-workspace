@@ -1,4 +1,6 @@
 import { test, expect } from "./fixtures.ts";
+// The launcher's one box finds sessions and describes new work.
+const LAUNCHER = "Find a session or describe new work";
 
 test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
   page,
@@ -554,12 +556,15 @@ test("quiet overview, visible project selection, and continuous queued conversat
   await page
     .getByLabel("Project", { exact: true })
     .selectOption({ label: "Garden" });
-  await page
-    .getByLabel("What would you like to work on?")
-    .fill("Could we experiment with a seasonal calendar?");
-  await page
-    .getByRole("button", { name: "Start session", exact: true })
-    .click();
+  const launcher = page.getByLabel(LAUNCHER, { exact: true });
+  await launcher.fill("Could we experiment with a seasonal calendar?");
+  // Work that matches no session is started where the owner chose.
+  await expect(
+    page.getByRole("option", {
+      name: /Start in Garden: Could we experiment with a seasonal calendar\?/,
+    }),
+  ).toHaveAttribute("aria-selected", "true");
+  await launcher.press("Enter");
   await expect(
     page.getByRole("heading", {
       name: "Could we experiment with a seasonal calendar?",
@@ -591,8 +596,8 @@ test("session switching and reconnect preserve drafts and pinned panel", async (
     .getByLabel("Message", { exact: true })
     .fill("Draft feedback that should survive switching");
   await page.getByRole("tab", { name: "Context", exact: true }).click();
-  await page.keyboard.press("Control+k");
-  await page.getByLabel("Find a session", { exact: true }).fill("writing");
+  await page.keyboard.press("Control+e");
+  await page.getByLabel(LAUNCHER, { exact: true }).fill("writing");
   await page
     .getByRole("dialog")
     .getByRole("option", { name: /Think through a writing tool/ })
@@ -709,9 +714,9 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
-  await page.keyboard.press("Control+k");
-  await page.getByLabel("Find a session", { exact: true }).fill("garden");
-  await page.getByLabel("Find a session", { exact: true }).press("Enter");
+  await page.keyboard.press("Control+e");
+  await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+  await page.getByLabel(LAUNCHER, { exact: true }).press("Enter");
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
   await page.locator(".mobile-tabs").getByRole("button").nth(1).click();
   await expect(
@@ -800,11 +805,18 @@ test("model dropdowns persist choices and keep provider and effort selections va
     .getByLabel("Project", { exact: true })
     .selectOption({ label: "Garden" });
   await dialog
-    .getByLabel("What would you like to work on?")
+    .getByLabel(LAUNCHER, { exact: true })
     .fill("Explore selectable models");
   await expect(
     dialog.getByRole("checkbox", { name: /read-only/i }),
   ).toHaveCount(0);
+  // Model choices stay folded into one line until opened.
+  await expect(
+    dialog.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Model settings: Codex Codex Fast medium" })
+    .click();
   await expect(
     dialog.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("fixture-codex-fast");
@@ -828,9 +840,7 @@ test("model dropdowns persist choices and keep provider and effort selections va
   await expect(
     dialog.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveValue("low");
-  await dialog
-    .getByRole("button", { name: "Start session", exact: true })
-    .click();
+  await dialog.getByRole("option", { name: /Start in Garden/ }).click();
   await expect(
     page.getByRole("heading", {
       name: "Explore selectable models",
@@ -911,38 +921,32 @@ test("Enter sends chat while Shift+Enter and Ctrl+Enter insert newlines and comp
   );
 });
 
-test("new-session and switcher shortcuts focus content, toggle closed, and navigate results with arrows", async ({
+test("the launcher shortcut focuses its box, keeps drafts, goes back to the previous session, toggles closed, and leaves the shell its keys", async ({
   page,
 }) => {
   await page.goto("/");
-  await page.keyboard.press("Meta+Enter");
   const dialog = page.getByRole("dialog");
+  // Browser tests run on Linux, where the shortcut is Ctrl+E, not ⌘E.
+  await page.keyboard.press("Meta+e");
+  await expect(dialog).not.toBeVisible();
+  await page.keyboard.press("Control+e");
   await expect(
-    dialog.getByRole("heading", { name: "Start a session" }),
+    dialog.getByRole("heading", { name: "Search or start" }),
   ).toBeVisible();
-  await expect(
-    dialog.getByLabel("What would you like to work on?"),
-  ).toBeFocused();
-  await expect(
-    dialog.getByRole("combobox", { name: "Model", exact: true }),
-  ).toBeVisible();
+  const search = page.getByRole("combobox", { name: LAUNCHER, exact: true });
+  await expect(search).toBeFocused();
   await page.keyboard.type("Draft that survives closing");
+  await expect(
+    dialog.getByRole("option", { name: /Start in Workspace: Draft/ }),
+  ).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
-  await page.keyboard.press("Control+Enter");
-  await expect(dialog).toBeVisible();
-  await expect(
-    dialog.getByLabel("What would you like to work on?"),
-  ).toHaveValue("Draft that survives closing");
-  await dialog.getByLabel("What would you like to work on?").fill("");
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Meta+k");
-  const search = page.getByRole("combobox", {
-    name: "Find a session",
-    exact: true,
-  });
-  await expect(search).toBeFocused();
-  const options = dialog.getByRole("option");
+  await page.keyboard.press("Control+e");
+  await expect(search).toHaveValue("Draft that survives closing");
+  await search.fill("");
+  const options = dialog
+    .getByRole("listbox", { name: "Sessions and new work" })
+    .getByRole("option");
   await expect(options.first()).toHaveAttribute("aria-selected", "true");
   await search.press("ArrowDown");
   await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
@@ -957,10 +961,32 @@ test("new-session and switcher shortcuts focus content, toggle closed, and navig
   await expect(
     page.getByRole("heading", { name: title, exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("Meta+k");
-  await page.keyboard.press("Meta+k");
+  // The launcher works from the message box and leaves out the open session.
+  await page.getByLabel("Message", { exact: true }).fill("Half a thought");
+  await page.getByLabel("Message", { exact: true }).press("Control+e");
+  await expect(dialog).toBeVisible();
+  await expect(options.filter({ hasText: title })).toHaveCount(0);
+  const other = (
+    await options.first().locator("span").nth(1).innerText()
+  ).split("\n")[0];
+  await search.press("Enter");
+  await expect(
+    page.getByRole("heading", { name: other, exact: true }),
+  ).toBeVisible();
+  // ↵ right away goes back to the session viewed before.
+  await page.keyboard.press("Control+e");
+  await expect(options.first()).toContainText(title);
+  await search.press("Enter");
+  await expect(
+    page.getByRole("heading", { name: title, exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(
+    "Half a thought",
+  );
+  await page.keyboard.press("Control+e");
+  await page.keyboard.press("Control+e");
   await expect(dialog).not.toBeVisible();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("Control+e");
   const prevented = await page.evaluate(() => {
     const event = new KeyboardEvent("keydown", {
       key: "Escape",
@@ -971,6 +997,24 @@ test("new-session and switcher shortcuts focus content, toggle closed, and navig
     return event.defaultPrevented;
   });
   expect(prevented).toBe(true);
+  await expect(dialog).not.toBeVisible();
+  // A shell keeps Ctrl+E for the end of the line.
+  const shell = await page.evaluate(() => {
+    const node = document.createElement("div");
+    node.className = "xterm";
+    node.tabIndex = 0;
+    document.body.append(node);
+    const event = new KeyboardEvent("keydown", {
+      key: "e",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    node.dispatchEvent(event);
+    node.remove();
+    return event.defaultPrevented;
+  });
+  expect(shell).toBe(false);
   await expect(dialog).not.toBeVisible();
 });
 
@@ -1016,10 +1060,7 @@ test("divider drags in the pointer direction and compact sidebar preferences sur
   ).toBeHidden();
   expect(collapsed.width).toBeLessThan(initialSidebar.width / 2);
   await expect(
-    page.getByRole("button", { name: "New session", exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Switch sessions", exact: true }),
+    page.getByRole("button", { name: "Search or start", exact: true }),
   ).toBeVisible();
   await page.reload();
   await expect(
@@ -1045,16 +1086,14 @@ test("manual modes persist from session creation, Shift+Tab keeps draft focus, a
   await dialog
     .getByLabel("Project", { exact: true })
     .selectOption({ label: "Garden" });
-  const prompt = dialog.getByLabel("What would you like to work on?");
+  const prompt = dialog.getByLabel(LAUNCHER, { exact: true });
   await prompt.fill("Fix the sample app with manual modes");
   await prompt.press("Shift+Tab");
   await expect(
     dialog.getByRole("button", { name: "Turn mode: Plan" }),
   ).toBeVisible();
   await expect(prompt).toBeFocused();
-  await dialog
-    .getByRole("button", { name: "Start session", exact: true })
-    .click();
+  await prompt.press("Enter");
   await expect(
     page.getByRole("heading", {
       name: "Fix the sample app with manual modes",
@@ -1132,12 +1171,7 @@ test("navigation uses visible SVG icons with consistent sizing and a panel icon 
   page,
 }) => {
   await page.goto("/");
-  for (const name of [
-    "New session",
-    "Switch sessions",
-    "Settings",
-    "Collapse sidebar",
-  ]) {
+  for (const name of ["Search or start", "Settings", "Collapse sidebar"]) {
     const button = page.getByRole("button", { name, exact: true });
     const bounds = (await button.locator("svg").boundingBox())!;
     expect(bounds.width).toBeGreaterThanOrEqual(20);
@@ -2328,7 +2362,7 @@ test("a queued session held by a restarting worker explains why, can be stopped 
     });
   }
 });
-test("the pinned Workspace starts sessions, answers ⌘K questions about the viewed session, and its actions open, undo and apply", async ({
+test("the pinned Workspace starts sessions, answers launcher questions about the viewed session, and its actions open, undo and apply", async ({
   baseURL,
   page,
   request,
@@ -2364,25 +2398,39 @@ test("the pinned Workspace starts sessions, answers ⌘K questions about the vie
     dialog.getByRole("button", { name: "Archive project" }),
   ).toHaveCount(0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  // New sessions start in the Workspace unless a project is chosen.
-  await page.getByRole("button", { name: "New session", exact: true }).click();
+  // New work starts in the project used last: here, the latest session's.
+  await page
+    .getByRole("button", { name: "Search or start", exact: true })
+    .click();
+  const target = dialog.getByLabel("Project", { exact: true });
+  await expect(target.locator("option:checked")).toHaveText("Orchard");
+  // "@" picks another project.
+  const box = dialog.getByRole("combobox", { name: LAUNCHER, exact: true });
+  await box.fill("@work");
   await expect(
-    dialog.getByLabel("Project", { exact: true }).locator("option:checked"),
-  ).toHaveText("Workspace · all projects");
-  await expect(dialog.getByText("You can undo what they do.")).toBeVisible();
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  // ⌘K asks the Workspace about the session being viewed.
+    dialog.getByRole("option", { name: /Start in Workspace/ }),
+  ).toHaveAttribute("aria-selected", "true");
+  await box.press("Enter");
+  await expect(target.locator("option:checked")).toHaveText("Workspace");
+  await expect(box).toHaveValue("");
+  await expect(box).toBeFocused();
+  await page.keyboard.press("Escape");
+  // The launcher asks the Workspace about the session being viewed.
   await nav.getByRole("button", { name: "Plan the apple rows" }).click();
   await expect(
     page.getByRole("heading", { name: "Plan the apple rows", exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("Control+k");
-  await page
-    .getByRole("combobox", { name: "Find a session", exact: true })
-    .fill("Why is this preview blank?");
+  await page.keyboard.press("Control+e");
+  await box.fill("Why is this preview blank?");
+  await expect(
+    dialog.getByRole("option", {
+      name: /Start in Orchard: Why is this preview blank\?/,
+    }),
+  ).toHaveAttribute("aria-selected", "true");
   const ask = dialog.getByRole("option", {
-    name: /Ask Workspace: Why is this preview blank\?/,
+    name: /Start in Workspace: Why is this preview blank\?/,
   });
+  await box.press("ArrowDown");
   await expect(ask).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Enter");
   await expect(

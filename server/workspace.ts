@@ -10,9 +10,11 @@ import { definitionSchema, idSchema, modelSchema } from "./validation.ts";
 import { workspaceLimits } from "../shared/workspace.ts";
 import type {
   Execution,
+  Model,
   Origin,
   Project,
   Session,
+  TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
 const clip = (value: string, max: number) =>
@@ -922,10 +924,16 @@ export function createWorkspace(
       return value;
     });
   }
-  /** Ask Workspace: every question starts a new Workspace session. */
+  /** Ask Workspace: every question starts a new Workspace session, in Build mode unless asked to plan. */
   function ask(
     owner: string,
-    b: { content: string; requestId: string; focusSessionId?: string },
+    b: {
+      content: string;
+      requestId: string;
+      focusSessionId?: string;
+      model?: Model;
+      mode?: TurnMode;
+    },
   ): { sessionId: string } {
     return store.dedupe(`workspace-ask:${owner}`, b.requestId, () => {
       const wp = domain.workspace(owner);
@@ -939,7 +947,8 @@ export function createWorkspace(
       const s = domain.createSession(owner, {
         projectId: wp.id,
         prompt: b.content,
-        mode: "build",
+        model: b.model,
+        mode: b.mode ?? "build",
         requestId: b.requestId,
         focus,
       });

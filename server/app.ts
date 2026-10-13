@@ -874,6 +874,8 @@ export function createApp(
         content: z.string().trim().min(1).max(100_000),
         requestId: z.string().min(1).max(100),
         focusSessionId: idSchema.optional(),
+        model: modelSchema.optional(),
+        mode: z.enum(["plan", "build"]).optional(),
       })
       .parse(await c.req.json());
     return c.json(workspace.ask(owner(c), b), 201);

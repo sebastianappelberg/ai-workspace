@@ -447,6 +447,24 @@ test("each Ask Workspace question starts its own Workspace session about the ses
   assert.equal(retried.body.sessionId, again.body.sessionId);
   assert.equal(store.list("messages", { sessionId: ws.id }).length, 1);
   assert.equal(store.list("sessions", { projectId: workspace.id }).length, 2);
+  // The launcher's model and mode choices carry over to the question.
+  const model = { harness: "claude", model: "claude-opus-4-6", effort: "low" };
+  const planned = await request("/api/workspace/ask", "POST", {
+    content: "Only discuss this",
+    requestId: "ask-3",
+    model,
+    mode: "plan",
+  });
+  assert.equal(planned.status, 201);
+  assert.deepEqual(
+    store.require("sessions", planned.body.sessionId).model,
+    model,
+  );
+  const [discussed] = store.list("messages", {
+    sessionId: planned.body.sessionId,
+  });
+  assert.equal(discussed.mode, "plan");
+  assert.equal(discussed.intent, "discuss");
 });
 test("workspace turns get their own prompt and a bounded view of the workspace, starting from the focused session", async () => {
   const { domain, store, request, target } = setup();
