@@ -109,7 +109,8 @@ type Panel =
   | "context";
 type Memory = {
   draft: string;
-  mode: TurnMode;
+  /** Unset until the session's composer first opens; see defaultMode. */
+  mode?: TurnMode;
   panel: Panel;
   pinned: boolean;
   artifactId?: string;
@@ -121,10 +122,9 @@ type Memory = {
   showIgnored?: boolean;
 };
 type WorkbenchMemory = Omit<Memory, "draft" | "mode">;
-type ComposerMemory = Pick<Memory, "draft" | "mode">;
+type ComposerMemory = { draft: string; mode: TurnMode };
 const defaults: Memory = {
   draft: "",
-  mode: "build",
   panel: "preview",
   pinned: false,
   scroll: 0,
@@ -142,6 +142,10 @@ const readMemory = (id: string): Memory => {
   }
 };
 const uuid = () => crypto.randomUUID();
+// Unless the owner picks a mode, project work starts in Plan and the Workspace,
+// whose actions need a Build turn, starts in Build.
+const defaultMode = (workspace: boolean): TurnMode =>
+  workspace ? "build" : "plan";
 // What the owner wrote and chose in the launcher survives closing it until it starts a session.
 type NewSessionDraft = {
   prompt?: string;
@@ -1170,7 +1174,7 @@ function Launcher({
     ),
     [chosenRepository, setRepository] = useState(draft.repositoryId),
     [text, setText] = useState(draft.prompt || ""),
-    [mode, setMode] = useState<TurnMode>(draft.mode || "build"),
+    [chosenMode, setMode] = useState(draft.mode),
     [model, setModel] = useState(
       draft.model || state.settings.providers[state.settings.defaultProvider],
     ),
@@ -1182,6 +1186,7 @@ function Launcher({
   const listId = useId();
   const input = useRef<HTMLTextAreaElement>(null);
   const target = known(pid);
+  const mode = chosenMode ?? defaultMode(!!target?.scope);
   const repositories = target?.repositories || [];
   // A project with several repositories starts where the owner last started.
   const repositoryId = (
@@ -1200,14 +1205,14 @@ function Launcher({
         draftKey,
         JSON.stringify({
           prompt: text,
-          mode,
+          mode: chosenMode,
           model,
           projectId: pid,
           repositoryId: chosenRepository,
         }),
       );
     } else localStorage.removeItem(draftKey);
-  }, [text, mode, model, pid, chosenRepository]);
+  }, [text, chosenMode, model, pid, chosenRepository]);
   // Choosing a project makes it the one new work starts in next time too.
   function pick(id: string) {
     setPid(id);
@@ -1277,7 +1282,7 @@ function Launcher({
         projectId: project.id,
         workspace: !!project.scope,
         prompt: query,
-        mode,
+        mode: chosenMode ?? defaultMode(!!project.scope),
         model,
         repositoryId: project.id === pid ? repositoryId : undefined,
       });
@@ -2202,7 +2207,7 @@ function Composer({
 }) {
   const [memory, setMemory] = useState<ComposerMemory>(() => {
     const { draft, mode } = readMemory(s.id);
-    return { draft, mode };
+    return { draft, mode: mode ?? defaultMode(workspace) };
   });
   const [attachments, setAttachments] = useState<Artifact[]>([]),
     [sending, setSending] = useState(false);

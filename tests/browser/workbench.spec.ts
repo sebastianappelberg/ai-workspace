@@ -219,6 +219,8 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
           })
         ).status(),
       ).toBe(409);
+      // Sessions start in Plan; only a Build reply continues the merge.
+      await page.getByRole("button", { name: "Turn mode: Plan" }).click();
       await page
         .getByLabel("Message", { exact: true })
         .fill("Keep both behaviors and continue");
@@ -1087,16 +1089,30 @@ test("manual modes persist from session creation, Shift+Tab keeps draft focus, a
     .getByRole("button", { name: "Start a session", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await dialog
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: "Garden" });
+  const target = dialog.getByLabel("Project", { exact: true });
+  // Project work starts in Plan; the Workspace, whose actions need Build, in Build.
+  await target.selectOption({ label: "Workspace" });
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeVisible();
+  await target.selectOption({ label: "Garden" });
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
   const prompt = dialog.getByLabel(LAUNCHER, { exact: true });
   await prompt.fill("Fix the sample app with manual modes");
   await prompt.press("Shift+Tab");
   await expect(
-    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+    dialog.getByRole("button", { name: "Turn mode: Build" }),
   ).toBeVisible();
   await expect(prompt).toBeFocused();
+  // A mode the owner picks stays when the target changes.
+  await prompt.press("Shift+Tab");
+  await target.selectOption({ label: "Workspace" });
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await target.selectOption({ label: "Garden" });
   await prompt.press("Enter");
   await expect(
     page.getByRole("heading", {
