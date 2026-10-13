@@ -415,7 +415,8 @@ export function createWorkspace(
         .strict(),
       run(owner, b, ctx) {
         const p = project(owner, b.projectId);
-        const mode = b.mode ?? "build";
+        // Sessions started for the owner discuss first unless asked to build.
+        const mode = b.mode ?? "plan";
         const s = domain.createSession(owner, {
           projectId: p.id,
           repositoryId: b.repositoryId,

@@ -347,6 +347,10 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
     prompt: "Draft the bed layout",
     followUp: true,
   });
+  // Without a mode, a started session discusses first.
+  const [opening] = store.list("messages", { sessionId: a.body.sessionId });
+  assert.equal(opening.mode, "plan");
+  assert.equal(opening.intent, "discuss");
   const b = await act("create_session", {
     projectId: project.id,
     prompt: "Pick the seeds",
