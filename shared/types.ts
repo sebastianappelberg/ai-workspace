@@ -335,6 +335,15 @@ export interface GitHubConnectionState {
   expiresAt?: string;
   message?: string;
 }
+/** A repository the connected GitHub account can reach, offered when adding projects. */
+export interface GitHubRepository {
+  /** owner/name */
+  name: string;
+  remote: string;
+  private: boolean;
+  description?: string;
+  pushedAt?: string;
+}
 export interface DocumentRevision extends Entity {
   projectId: string;
   documentId: string;

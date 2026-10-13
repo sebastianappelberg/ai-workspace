@@ -48,6 +48,7 @@ import type {
   Model,
   Artifact,
   GitHubConnectionState,
+  GitHubRepository,
   EnvironmentDefinition,
   HarnessCatalog,
   TurnMode,
@@ -964,6 +965,8 @@ export default function App() {
         <ProjectSetup
           key={projectId || "new"}
           project={state.projects.find((p) => p.id === projectId)}
+          projects={state.projects}
+          github={state.github}
           onClose={() => setDialog(null)}
           archive={async () => {
             await api(`/projects/${projectId}/archive`, "POST");
@@ -1599,11 +1602,15 @@ function ModelFields({
 }
 function ProjectSetup({
   project,
+  projects,
+  github,
   onClose,
   save,
   archive,
 }: {
   project?: Project;
+  projects: Project[];
+  github: GitHubConnectionState;
   onClose: () => void;
   save: (b: any) => Promise<void>;
   archive: () => Promise<void>;
@@ -1620,7 +1627,48 @@ function ProjectSetup({
     [engine, setEngine] = useState(project?.allowContainerEngine ?? false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [diagnostics, setDiagnostics] = useState("");
+    [diagnostics, setDiagnostics] = useState(""),
+    [available, setAvailable] = useState<GitHubRepository[]>(),
+    [availableError, setAvailableError] = useState("");
+  const workspace = !!project?.scope;
+  const connected = github.status === "connected";
+  // A new project starts from the account's repositories when GitHub is connected.
+  const pickFirst = connected && !project;
+  // The connected account's repositories, offered as one-click additions.
+  useEffect(() => {
+    if (workspace || !connected) return;
+    let current = true;
+    api<GitHubRepository[]>("/github/repositories")
+      .then((v) => current && setAvailable(v))
+      .catch((e) => current && setAvailableError(e.message));
+    return () => {
+      current = false;
+    };
+  }, [workspace, connected]);
+  const query = remote.trim().toLowerCase();
+  const suggestions = (available || [])
+    .filter(
+      (r) =>
+        !repos.some((x) => x.remote === r.remote) &&
+        (!query ||
+          r.name.toLowerCase().includes(query) ||
+          r.remote.toLowerCase() === query.replace(/\.git$/, "")),
+    )
+    .slice(0, query ? 8 : 5);
+  const usedBy = (remote: string) =>
+    projects
+      .filter((p) => p.id !== project?.id && !p.scope)
+      .filter((p) => p.repositories.some((r) => r.remote === remote))
+      .map((p) => p.name)
+      .join(", ");
+  function pick(r: { name: string; remote: string }) {
+    setRepos([...repos, { id: uuid(), name: r.name, remote: r.remote }]);
+    // A new project is named after its first repository unless already named.
+    if (!project && !name.trim() && !repos.length)
+      setName(r.name.split("/")[1]);
+    setRemote("");
+    setError("");
+  }
   function addRepo() {
     let url = remote.trim().replace(/\.git$/, "");
     if (!url.startsWith("https://github.com/"))
@@ -1630,8 +1678,7 @@ function ProjectSetup({
       setError("Use a GitHub URL or owner/repository.");
       return;
     }
-    setRepos([...repos, { id: uuid(), name: repo, remote: url }]);
-    setRemote("");
+    pick({ name: repo, remote: url });
   }
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -1657,7 +1704,6 @@ function ProjectSetup({
       setBusy(false);
     }
   }
-  const workspace = !!project?.scope;
   return (
     <Modal
       title={
@@ -1702,14 +1748,70 @@ function ProjectSetup({
             <div className="inline">
               <input
                 aria-label="GitHub repository"
-                placeholder="owner/repository or GitHub URL"
+                data-dialog-autofocus={pickFirst || undefined}
+                placeholder={
+                  connected
+                    ? "Search your repositories, owner/repository or URL"
+                    : "owner/repository or GitHub URL"
+                }
                 value={remote}
                 onChange={(e) => setRemote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" || !remote.trim()) return;
+                  e.preventDefault();
+                  if (suggestions.length) pick(suggestions[0]);
+                  else addRepo();
+                }}
               />
               <button type="button" onClick={addRepo}>
                 Add
               </button>
             </div>
+            {connected ? (
+              availableError ? (
+                <p className="hint">{availableError}</p>
+              ) : !available ? (
+                <p className="hint">Loading repositories for {github.login}…</p>
+              ) : suggestions.length ? (
+                <ul
+                  className="repository-suggestions"
+                  aria-label={`Repositories for ${github.login}`}
+                >
+                  {suggestions.map((r) => {
+                    const used = usedBy(r.remote);
+                    return (
+                      <li key={r.remote}>
+                        <button
+                          type="button"
+                          aria-label={`Add ${r.name}`}
+                          onClick={() => pick(r)}
+                        >
+                          <span>
+                            <strong>{r.name}</strong>
+                            {r.private && <small>Private</small>}
+                          </span>
+                          {(used || r.description) && (
+                            <small>
+                              {used ? `Already in ${used}` : r.description}
+                            </small>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="hint">
+                  {query
+                    ? "No matching repository. Add owner/repository or a URL."
+                    : "Every repository of this account is added."}
+                </p>
+              )
+            ) : (
+              <p className="hint">
+                Connect GitHub in Settings to pick from your repositories.
+              </p>
+            )}
           </>
         )}
         <details open={workspace}>

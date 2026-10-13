@@ -509,6 +509,84 @@ test("GitHub connection gives immediate feedback, selects the code, and streams 
     releaseConnect();
   }
 });
+test("a connected GitHub account's repositories create a project from the keyboard", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const site = await (
+    await request.post("/api/projects", { headers, data: { name: "Site" } })
+  ).json();
+  await request.patch(`/api/projects/${site.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "site",
+          name: "fixture-owner/website",
+          remote: "https://github.com/fixture-owner/website",
+        },
+      ],
+    },
+  });
+  expect(
+    (await request.get("/api/github/repositories")).status(),
+    "listing needs a connected account",
+  ).toBe(409);
+  const connected = await request.post("/api/github/connect", { headers });
+  expect(connected.ok()).toBe(true);
+  try {
+    for (const step of ["code", "authorized"])
+      await request.post("/api/test/github", { headers, data: { step } });
+    await expect
+      .poll(async () => {
+        await request.post("/api/test/github", {
+          headers,
+          data: { step: "verified" },
+        });
+        return (await (await request.get("/api/state")).json()).github.status;
+      })
+      .toBe("connected");
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: /^(Add|Create) project$/ })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Create a project" }),
+    ).toBeVisible();
+    const search = dialog.getByLabel("GitHub repository");
+    await expect(search).toBeFocused();
+    const list = dialog.getByRole("list", {
+      name: "Repositories for fixture-owner",
+    });
+    await expect(
+      list.getByRole("button", { name: "Add fixture-owner/website" }),
+    ).toContainText("Already in Site");
+    await expect(
+      list.getByRole("button", { name: "Add fixture-owner/orchard" }),
+    ).toContainText("Private");
+    await search.fill("orch");
+    await expect(list.getByRole("button")).toHaveCount(1);
+    await search.press("Enter");
+    await expect(dialog.locator(".repository")).toHaveText(
+      "fixture-owner/orchard",
+    );
+    await expect(dialog.getByLabel("Name")).toHaveValue("orchard");
+    await expect(
+      list.getByRole("button", { name: "Add fixture-owner/orchard" }),
+    ).toHaveCount(0);
+    await search.press("Enter");
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.locator(".project-card", { hasText: "fixture-owner/orchard" }),
+    ).toContainText("orchard");
+  } finally {
+    await request.delete("/api/github/connect", { headers });
+  }
+});
 test("separate-origin embedded preview supports interaction and authenticated WebSockets", async ({
   page,
   browser,

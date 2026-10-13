@@ -127,3 +127,72 @@ test("cancelling GitHub verification publishes disconnection and rejects a late 
     await f.cleanup();
   }
 });
+test("GitHub repositories list every page for the connected account and drop malformed entries", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "workbench-github-"));
+  const store = new Store();
+  const requests: { url: string; authorization: string | null }[] = [];
+  const page = (n: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      full_name: `owner/repo-${n}-${i}`,
+      html_url: `https://github.com/owner/repo-${n}-${i}`,
+      private: i === 0,
+      description: i === 0 ? "First" : null,
+      pushed_at: "2026-10-01T00:00:00Z",
+    }));
+  const github = createGitHubConnection(
+    store,
+    directory,
+    async (args) => (args[1] === "login" ? "" : "synthetic-private-credential"),
+    async (input, init) => {
+      const url = String(input);
+      requests.push({
+        url,
+        authorization: new Headers(init?.headers).get("Authorization"),
+      });
+      if (url.endsWith("/user")) return Response.json({ login: "owner" });
+      const n = Number(new URL(url).searchParams.get("page"));
+      return Response.json(
+        n === 1
+          ? page(1, 100)
+          : [
+              ...page(2, 2),
+              { full_name: "../escape", html_url: "https://example.com/x" },
+              {
+                full_name: "owner/elsewhere",
+                html_url: "https://example.com/owner/elsewhere",
+              },
+            ],
+      );
+    },
+  );
+  try {
+    await assert.rejects(github.repositories(), /Connect GitHub/);
+    github.connect();
+    while (github.status().status !== "connected")
+      await new Promise((done) => setImmediate(done));
+    const repositories = await github.repositories();
+    assert.equal(repositories.length, 102);
+    assert.deepEqual(repositories[0], {
+      name: "owner/repo-1-0",
+      remote: "https://github.com/owner/repo-1-0",
+      private: true,
+      description: "First",
+      pushedAt: "2026-10-01T00:00:00Z",
+    });
+    assert.equal(repositories[1].description, undefined);
+    const listed = requests.filter((r) => r.url.includes("/user/repos"));
+    assert.deepEqual(
+      listed.map((r) => new URL(r.url).searchParams.get("page")),
+      ["1", "2"],
+    );
+    assert.ok(
+      listed.every(
+        (r) => r.authorization === "Bearer synthetic-private-credential",
+      ),
+    );
+  } finally {
+    await github.stop();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

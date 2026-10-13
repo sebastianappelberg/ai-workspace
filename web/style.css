@@ -1677,6 +1677,54 @@ dialog .inline + details {
   background: none;
   font-size: 17px;
 }
+.repository-suggestions {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.repository-suggestions li + li {
+  border-top: 1px solid var(--line);
+}
+.repository-suggestions button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 12px;
+}
+.repository-suggestions button:hover,
+.repository-suggestions button:focus-visible {
+  background: var(--surface-hover);
+}
+.repository-suggestions span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.repository-suggestions small {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.repository-suggestions span small {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+}
 .code-input {
   font: 11px var(--mono);
 }

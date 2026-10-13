@@ -184,15 +184,34 @@ const github = createGitHubConnection(
     }
     return "browser-fixture-private-credential";
   },
-  async (_url, init) =>
-    new Promise<Response>((done, fail) => {
-      verifyGithub = done;
-      init!.signal!.addEventListener(
-        "abort",
-        () => fail(new Error("Cancelled")),
-        { once: true },
-      );
-    }),
+  async (url, init) =>
+    String(url).includes("/user/repos")
+      ? Response.json([
+          {
+            full_name: "fixture-owner/orchard",
+            html_url: "https://github.com/fixture-owner/orchard",
+            private: true,
+            description: "Fruit tracker",
+          },
+          {
+            full_name: "fixture-owner/website",
+            html_url: "https://github.com/fixture-owner/website",
+            private: false,
+          },
+          {
+            full_name: "fixture/app",
+            html_url: "https://github.com/fixture/app",
+            private: false,
+          },
+        ])
+      : new Promise<Response>((done, fail) => {
+          verifyGithub = done;
+          init!.signal!.addEventListener(
+            "abort",
+            () => fail(new Error("Cancelled")),
+            { once: true },
+          );
+        }),
 );
 const doors = previewDoors(store, config);
 const doorTimer = setInterval(() => doors.reconcile(), 200);
