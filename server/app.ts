@@ -1195,6 +1195,11 @@ export function createApp(
       "This execution does not hold a writable session capability",
       409,
     );
+    ensure(
+      !domain.inWorkspace(s),
+      "Workspace sessions have no environment to change",
+      409,
+    );
     return c.json(
       store.transaction(() => {
         const p = store.require("projects", s.projectId);

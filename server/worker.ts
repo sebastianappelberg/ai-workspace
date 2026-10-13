@@ -333,6 +333,13 @@ app.post("/tools", async (c) => {
       "This execution does not hold a writable session capability",
       409,
     );
+    // The Workspace has no application; its environment changes only
+    // through the owner, never from its own agent.
+    ensure(
+      b.operation !== "environment" || !state.project.scope,
+      "Workspace sessions have no environment to change; act on other sessions with the workspace operation",
+      409,
+    );
     if (b.operation === "command") {
       ensure(b.command, "Command is required");
       const result = await runtime.exec(s.id, b.command);

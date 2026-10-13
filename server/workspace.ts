@@ -448,13 +448,14 @@ export function createWorkspace(
         .strict(),
       run(owner, b, ctx) {
         const s = session(owner, b.sessionId);
-        // A Build reply continues a merge waiting for the owner; only the
-        // owner's own request may do that, never a report of other output.
+        // A Build reply continues a merge waiting for the owner, and any
+        // message wakes a paused session's queued delivery; only the owner's
+        // own request may do that, never a report of other output.
         ensure(
           !(
             ctx?.reportTurn &&
-            b.intent === "edit" &&
-            domain.pendingMerge(s.id)
+            ((b.intent === "edit" && domain.pendingMerge(s.id)) ||
+              domain.deliveryHeld(s.id))
           ),
           "A report-back turn can't continue a delivery; tell the owner and let them ask for it",
           409,

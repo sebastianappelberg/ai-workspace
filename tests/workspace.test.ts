@@ -817,3 +817,92 @@ test("a report-back turn can't continue a waiting merge or resume a delivery", a
   );
   assert.equal(store.require("deliveries", "merge").status, "integrating");
 });
+test("a report-back turn can't wake a paused session whose delivery is queued", async () => {
+  const { domain, store, turn, claimed, project } = setup();
+  const start = (prompt: string) => {
+    const s = domain.createSession(owner, {
+      projectId: project.id,
+      prompt,
+      requestId: prompt,
+    });
+    claimed(s.id).finish("Done.");
+    return s;
+  };
+  const held = start("Ship the beds"),
+    other = start("Water the roses");
+  const { act, finish, job } = turn("Check on the roses");
+  await act("send_message", {
+    sessionId: other.id,
+    content: "Any news?",
+    intent: "discuss",
+    followUp: true,
+  });
+  finish();
+  claimed(other.id).finish("Roses watered.");
+  const report = claimed(job.session.id);
+  // The owner paused the session before its requested delivery started.
+  domain.requestDelivery(held.id, owner);
+  domain.interrupt(held.id, owner);
+  const queued = () =>
+    store
+      .list("executions", { sessionId: held.id, status: "queued" })
+      .filter((e) => e.deliveryId);
+  assert.equal(queued().length, 1);
+  for (const [action, input] of [
+    ["send_message", { sessionId: held.id, content: "Hi", intent: "discuss" }],
+    ["resume", { sessionId: held.id }],
+  ] as const) {
+    const r = await report.act(action, input);
+    assert.equal(r.status, 409, action);
+    assert.match(r.body.error, /report-back turn can't/);
+  }
+  assert.equal(store.require("sessions", held.id).status, "paused");
+  assert.equal(queued().length, 1);
+});
+test("reports back redact every part of the outcome, including batched ones", async () => {
+  const { domain, store, turn, claimed } = setup();
+  const token = "ghp_" + "b".repeat(36);
+  const secretive = domain.createProject(owner, `Vault ${token}`);
+  const { act, finish, job } = turn("Ask the vault");
+  const started = [];
+  for (const prompt of ["Count the coins", "Polish the lock"])
+    started.push(
+      (
+        await act("create_session", {
+          projectId: secretive.id,
+          prompt,
+          followUp: true,
+        })
+      ).body.sessionId,
+    );
+  finish();
+  for (const id of started) claimed(id).finish(`Done with password=hunter2`);
+  const [queued] = store.list("executions", {
+    sessionId: job.session.id,
+    status: "queued",
+  });
+  const report = store.require("messages", queued.messageId);
+  assert.match(report.content, /Count the coins[\s\S]*Polish the lock/);
+  assert.doesNotMatch(report.content, /ghp_b|hunter2/);
+});
+test("a Workspace turn can't change its own environment through the session tools", async () => {
+  const { store, turn, workspace } = setup();
+  const { job } = turn("Add a preview port");
+  const before = store.require("projects", workspace.id).definition;
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/worker/executions/${job.execution.id}/project-definition`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        leaseToken: job.execution.leaseToken,
+        definition: { ...before, ports: [5173] },
+      }),
+    },
+  );
+  assert.equal(r.status, 409);
+  assert.deepEqual(store.require("projects", workspace.id).definition, before);
+});
