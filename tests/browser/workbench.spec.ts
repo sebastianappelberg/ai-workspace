@@ -1692,62 +1692,120 @@ test("activity panel streams the harness's full processing and opens from the pr
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
   // Finished turns show the tokens they used, here and in the session's context.
-  const completed = await request.post(
-    `/api/worker/executions/${execution.id}/complete`,
-    {
+  const usage = (peakContext: number, opening: number) => ({
+    input: 1200,
+    cacheRead: 45_000,
+    cacheWrite: 2000,
+    output: 3100,
+    reasoning: 400,
+    calls: 12,
+    peakContext,
+    opening: { prompt: opening, cacheRead: Math.round(opening * 0.93) },
+  });
+  const complete = (leased: { id: string; leaseToken: string }, data: object) =>
+    request.post(`/api/worker/executions/${leased.id}/complete`, {
       headers: { Authorization: "Bearer browser-worker" },
       data: {
-        leaseToken: execution.leaseToken,
+        leaseToken: leased.leaseToken,
         status: "succeeded",
         output: "Done",
-        usage: {
-          input: 1200,
-          cacheRead: 45_000,
-          cacheWrite: 2000,
-          output: 3100,
-          reasoning: 400,
-          calls: 12,
-          peakContext: 49_000,
-          opening: { prompt: 30_000, cacheRead: 28_000 },
-        },
-        context: {
-          bytes: 12_000,
-          promptBytes: 4000,
-          resumed: true,
-          messages: 2,
-          artifacts: 1,
-          sections: [
-            { name: "artifacts", bytes: 8000 },
-            { name: "diagnostics", bytes: 3000 },
-          ],
-          largest: [{ name: "artifacts: test “npm test”", bytes: 6000 }],
-          tools: [
-            { name: "Bash", bytes: 40_000, calls: 9 },
-            { name: "Context files", bytes: 12_000, calls: 1 },
-          ],
-        },
+        sessionId: "native-conversation",
+        ...data,
       },
+    });
+  const completed = await complete(execution, {
+    usage: usage(49_000, 30_000),
+    context: {
+      bytes: 12_000,
+      promptBytes: 4000,
+      resumed: false,
+      messages: 2,
+      artifacts: 1,
+      sections: [
+        { name: "artifacts", bytes: 8000 },
+        { name: "diagnostics", bytes: 3000 },
+      ],
+      largest: [{ name: "artifacts: test “npm test”", bytes: 6000 }],
+      tools: [
+        { name: "Bash", bytes: 40_000, calls: 9 },
+        { name: "Context files", bytes: 12_000, calls: 1 },
+      ],
     },
-  );
+  });
   expect(completed.ok()).toBe(true);
   await expect(
     panel.getByText(
-      "48k in · 93% cached · 3.1k out · 12 calls · peak 49k · start Resumed · 93%",
+      "48k in · 93% cached · 3.1k out · 12 calls · peak 49k · start Fresh · 93%",
     ),
   ).toBeVisible();
+  // A follow-up resumes the same native conversation.
+  const sent = await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: { content: "Now the docs", requestId: "activity-follow-up" },
+  });
+  expect(sent.ok()).toBe(true);
+  const followUp = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const resumed = await complete(followUp, {
+    usage: usage(80_000, 60_000),
+    context: {
+      bytes: 6000,
+      promptBytes: 4000,
+      resumed: true,
+      messages: 1,
+      artifacts: 0,
+      sections: [{ name: "messages", bytes: 3000 }],
+      tools: [{ name: "Read", bytes: 20_000, calls: 2 }],
+      output: [
+        { name: "Messages", bytes: 2000 },
+        { name: "Tool calls", bytes: 8000 },
+      ],
+    },
+  });
+  expect(resumed.ok()).toBe(true);
   await page.getByRole("tab", { name: "Context", exact: true }).click();
   await page.getByText("Token usage", { exact: true }).click();
-  const row = page.locator(".usage-table tbody tr");
-  await expect(row).toHaveCount(1);
+  const rows = page.locator(".usage-table tbody tr");
+  await expect(rows).toHaveCount(2);
+  for (const cell of ["1. turn", "Fresh · 93%", "48k", "93%", "12 KB"])
+    await expect(
+      rows.first().getByRole("cell", { name: cell, exact: true }),
+    ).toBeVisible();
   const breakdown = page.locator(".context-breakdown");
+  await expect(
+    breakdown.getByText("Largest request: 80k tokens."),
+  ).toBeVisible();
+  const part = (list: string, name: string) =>
+    breakdown
+      .getByRole("list", { name: list })
+      .getByRole("listitem")
+      .filter({ hasText: name });
+  // The harness part is the fresh turn's first request less its instructions.
+  await expect(
+    part("Sent with every request", "Harness system prompt and tools"),
+  ).toContainText("29k");
+  const earlier = "Earlier in this conversation: 1 turn";
+  await expect(part(earlier, "Bash results")).toContainText("≈10k");
+  await expect(part(earlier, "Workbench instructions (×1)")).toBeVisible();
+  await expect(part("This turn", "Read results")).toContainText("≈5k");
+  await expect(part("This turn", "Agent tool calls")).toContainText("≈2k");
+  await expect(
+    breakdown.getByText(
+      "context.json: ≈1.5k tokens if read in full; this turn did not read it.",
+    ),
+  ).toBeVisible();
+  // Earlier turns can be chosen too.
+  await breakdown
+    .getByRole("combobox", { name: "Breakdown turn" })
+    .selectOption({ label: "1. turn" });
   await expect(
     breakdown.getByText("Largest request: 49k tokens."),
   ).toBeVisible();
-  const largest = breakdown.getByRole("list", { name: "Largest request" });
-  await expect(largest.getByText("Bash results (9)")).toBeVisible();
-  await expect(
-    largest.getByRole("listitem").filter({ hasText: "Harness and earlier" }),
-  ).toContainText("29k");
+  await expect(part("This turn", "Bash results")).toContainText("≈10k");
   await expect(
     breakdown
       .getByRole("list", { name: "Largest items" })
@@ -1756,10 +1814,6 @@ test("activity panel streams the harness's full processing and opens from the pr
   await expect(
     breakdown.getByText("context.json: ≈3k tokens if read in full."),
   ).toBeVisible();
-  for (const cell of ["1. turn", "Resumed · 93%", "48k", "93%", "12 KB"])
-    await expect(
-      row.getByRole("cell", { name: cell, exact: true }),
-    ).toBeVisible();
 });
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,

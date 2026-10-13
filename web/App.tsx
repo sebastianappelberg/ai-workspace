@@ -76,7 +76,8 @@ import {
   estimateTokens,
   formatTokens,
   promptTokens,
-  requestBreakdown,
+  conversationBreakdown,
+  type BreakdownPart,
   usageLine,
 } from "../shared/usage.ts";
 import {
@@ -3845,11 +3846,13 @@ function TokenUsagePanel({ view }: { view: SessionView }) {
 function Breakdown({
   label,
   parts,
+  total = parts.reduce((sum, part) => sum + part.tokens, 0) || 1,
 }: {
   label: string;
   parts: { name: string; tokens: number; estimated?: boolean }[];
+  /** What the bars are a share of; by default the parts' sum. */
+  total?: number;
 }) {
-  const total = parts.reduce((sum, part) => sum + part.tokens, 0) || 1;
   return (
     <ul className="breakdown" aria-label={label}>
       {parts.map((part, i) => (
@@ -3882,7 +3885,22 @@ function ContextBreakdown({
   const turn = turns.find(({ x }) => x.id === chosen) ?? turns.at(-1);
   if (!turn) return null;
   const { x } = turn;
-  const request = requestBreakdown(x);
+  const request = conversationBreakdown(executions, x.id);
+  const groups: [BreakdownPart["group"], string][] = request
+    ? [
+        ["harness", "Sent with every request"],
+        [
+          "earlier",
+          `Earlier in this conversation: ${request.earlierTurns} ${request.earlierTurns === 1 ? "turn" : "turns"}${
+            request.measuredTurns < request.earlierTurns
+              ? `, ${request.measuredTurns} with figures`
+              : ""
+          }${request.compacted ? "; scaled to the measured size, which the harness compacted" : ""}`,
+        ],
+        ["current", "This turn"],
+        ["rest", "Other"],
+      ]
+    : [];
   const file = (parts: { name: string; bytes: number }[] = []) =>
     parts.map((part) => ({
       name: part.name,
@@ -3909,8 +3927,20 @@ function ContextBreakdown({
       </div>
       {request && (
         <>
-          <p>Largest request: {formatTokens(x.usage!.peakContext!)} tokens.</p>
-          <Breakdown label="Largest request" parts={request} />
+          <p>Largest request: {formatTokens(request.total)} tokens.</p>
+          {groups.map(([group, heading]) => {
+            const parts = request.parts.filter((p) => p.group === group);
+            return parts.length ? (
+              <div key={group} className="breakdown-group">
+                <h5>{heading}</h5>
+                <Breakdown
+                  label={heading}
+                  parts={parts}
+                  total={request.total}
+                />
+              </div>
+            ) : null;
+          })}
         </>
       )}
       <p>
@@ -3932,9 +3962,11 @@ function ContextBreakdown({
         </>
       )}
       <p className="hint">
-        ≈ marks sizes estimated at four bytes per token; the rest is reported by
-        the provider. Tool results count what each tool returned during the
-        turn, including reads of the context files.
+        Bars are shares of the largest request. ≈ marks sizes estimated at four
+        bytes per token; the rest is reported by the provider. Tool results
+        count what each tool returned, including reads of the context files,
+        which hold the conversation, artifacts and diagnostics. Agent tool calls
+        are the commands, edits and other input the agent wrote.
       </p>
     </div>
   );

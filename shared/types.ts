@@ -232,6 +232,8 @@ export interface ExecutionContext {
   largest?: ContextPart[];
   /** What the run's tools returned into the conversation, per tool. */
   tools?: ContextPart[];
+  /** What the agent wrote into the conversation: messages and tool calls. */
+  output?: ContextPart[];
 }
 export interface ContextPart {
   name: string;

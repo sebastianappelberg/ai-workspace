@@ -72,8 +72,11 @@ const withRequests = (total: Tokens, requests: Tokens[], calls?: number) => ({
  * thread's running total, so it is this run's usage only for a new thread;
  * codexRolloutUsage measures resumed threads.
  *
- * It also sizes what each tool returned into the conversation. Reads of the
- * workbench's /context files count as "Context files". Images are not sized.
+ * It also sizes what each tool returned into the conversation, and what the
+ * agent wrote into it: its messages and its tool calls (commands, edits and
+ * other tool input). Reads of the workbench's /context files count as
+ * "Context files". Images are not sized. Each Claude assistant event carries
+ * one content block, so every block is counted once.
  */
 export class UsageMeter {
   private requests = new Map<string, Tokens>();
@@ -82,6 +85,7 @@ export class UsageMeter {
   private turns?: number;
   private toolNames = new Map<string, string>();
   private toolResults = new Map<string, ContextPart>();
+  private written = { messages: 0, toolCalls: 0 };
   constructor(private harness: Provider) {}
   private returned(name: string, text: string) {
     const part = this.toolResults.get(name) ?? { name, bytes: 0, calls: 0 };
@@ -101,12 +105,15 @@ export class UsageMeter {
       if (e.type === "turn.completed" && e.usage)
         this.total = codexTokens(e.usage);
       const item = e.type === "item.completed" ? e.item : undefined;
-      if (item?.type === "command_execution")
+      if (item?.type === "agent_message")
+        this.written.messages += Buffer.byteLength(String(item.text ?? ""));
+      if (item?.type === "command_execution") {
+        this.written.toolCalls += Buffer.byteLength(String(item.command ?? ""));
         this.returned(
           contextRead(item.command) ? "Context files" : "Shell",
           String(item.aggregated_output ?? ""),
         );
-      else if (item?.type === "mcp_tool_call")
+      } else if (item?.type === "mcp_tool_call")
         this.returned(
           `MCP ${item.tool ?? "tool"}`,
           JSON.stringify(item.result ?? item.error ?? ""),
@@ -116,12 +123,19 @@ export class UsageMeter {
       return;
     }
     if (e.type === "assistant" && Array.isArray(e.message?.content))
-      for (const b of e.message.content)
-        if (b?.type === "tool_use" && b.id)
+      for (const b of e.message.content) {
+        if (b?.type === "text")
+          this.written.messages += Buffer.byteLength(String(b.text ?? ""));
+        if (b?.type === "tool_use" && b.id) {
+          this.written.toolCalls += Buffer.byteLength(
+            JSON.stringify(b.input ?? {}),
+          );
           this.toolNames.set(
             b.id,
             contextRead(b.input) ? "Context files" : String(b.name),
           );
+        }
+      }
     if (e.type === "user" && Array.isArray(e.message?.content))
       for (const b of e.message.content)
         if (b?.type === "tool_result")
@@ -153,6 +167,13 @@ export class UsageMeter {
         undefined,
       );
     return total && withRequests(total, requests, this.turns);
+  }
+  /** Bytes of the agent's messages and tool calls. */
+  output(): ContextPart[] {
+    return [
+      { name: "Messages", bytes: this.written.messages },
+      { name: "Tool calls", bytes: this.written.toolCalls },
+    ].filter((part) => part.bytes);
   }
   /** Bytes each tool returned, largest first. */
   tools(): ContextPart[] {

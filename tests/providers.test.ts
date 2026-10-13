@@ -10,7 +10,7 @@ import {
 import {
   addUsage,
   cacheHitRate,
-  requestBreakdown,
+  conversationBreakdown,
   usageLine,
 } from "../shared/usage.ts";
 
@@ -445,44 +445,133 @@ test("tool results are sized per tool, with reads of the context files apart", (
   ]);
 });
 
-test("a turn's largest request is broken into harness, instructions, tools, output and the rest", () => {
-  const usage = {
-    input: 10,
-    cacheRead: 60_000,
-    cacheWrite: 5000,
-    output: 3000,
-    reasoning: 0,
-    calls: 8,
-    peakContext: 40_000,
-    opening: { prompt: 20_000, cacheRead: 18_000 },
-  };
-  const context = {
-    bytes: 30_000,
-    promptBytes: 8000,
-    resumed: false,
-    messages: 1,
-    artifacts: 2,
-    tools: [
-      { name: "Read", bytes: 24_000, calls: 3 },
-      { name: "Context files", bytes: 12_000, calls: 1 },
-    ],
-  };
-  assert.deepEqual(requestBreakdown({ usage, context }), [
-    {
-      name: "Harness system prompt and tools",
-      tokens: 18_000,
-      estimated: false,
+test("a resumed turn's request is broken into the harness, earlier turns by source, this turn and the rest", () => {
+  const turn = (
+    id: string,
+    resumed: boolean,
+    opening: number,
+    peakContext: number,
+    tools: { name: string; bytes: number; calls: number }[],
+  ) => ({
+    id,
+    harness: "claude" as const,
+    sessionIdNative: "conversation",
+    usage: {
+      input: 10,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 3000,
+      reasoning: 1000,
+      calls: 5,
+      peakContext,
+      opening: { prompt: opening, cacheRead: 0 },
     },
-    { name: "Workbench instructions", tokens: 2000, estimated: true },
-    { name: "Read results (3)", tokens: 6000, estimated: true },
-    { name: "Context files results (1)", tokens: 3000, estimated: true },
-    { name: "Agent output and reasoning", tokens: 3000, estimated: false },
-    { name: "Not attributed", tokens: 8000, estimated: true },
+    context: {
+      bytes: 20_000,
+      promptBytes: 8000,
+      resumed,
+      messages: 1,
+      artifacts: 0,
+      tools,
+      output: [
+        { name: "Messages", bytes: 2000 },
+        { name: "Tool calls", bytes: 6000 },
+      ],
+    },
+  });
+  // A fresh turn: the harness part is its first request minus the instructions.
+  const first = turn("a", false, 20_000, 40_000, [
+    { name: "Bash", bytes: 40_000, calls: 9 },
+    { name: "Context files", bytes: 8000, calls: 1 },
   ]);
-  assert.equal(
-    requestBreakdown({ usage, context: { ...context, resumed: true } })?.[0]
-      .name,
-    "Harness and earlier conversation",
+  const fresh = conversationBreakdown([first], "a")!;
+  assert.deepEqual(
+    fresh.parts.map((p) => [p.group, p.name, p.tokens]),
+    [
+      ["harness", "Harness system prompt and tools", 18_000],
+      ["current", "Workbench instructions", 2000],
+      ["current", "Bash results", 10_000],
+      ["current", "Context files results", 2000],
+      ["current", "Agent tool calls", 1500],
+      ["current", "Agent messages", 500],
+      ["current", "Reasoning", 1000],
+      ["rest", "Not attributed", 5000],
+    ],
   );
-  assert.equal(requestBreakdown({ usage }), undefined);
+  assert.equal(fresh.earlierTurns, 0);
+  // A review in its own conversation and a turn before tracking are told apart.
+  const review = { ...first, id: "review", sessionIdNative: "review" };
+  const untracked = {
+    id: "b",
+    harness: "claude" as const,
+    sessionIdNative: "conversation",
+  };
+  const resumed = turn("c", true, 40_000, 60_000, [
+    { name: "Read", bytes: 20_000, calls: 4 },
+  ]);
+  const breakdown = conversationBreakdown(
+    [first, review, untracked, resumed],
+    "c",
+  )!;
+  assert.equal(breakdown.earlierTurns, 2);
+  assert.equal(breakdown.measuredTurns, 1);
+  assert.equal(breakdown.compacted, false);
+  assert.deepEqual(
+    breakdown.parts
+      .filter((p) => p.group === "earlier")
+      .map((p) => [p.name, p.tokens]),
+    [
+      ["Workbench instructions (×1)", 2000],
+      ["Bash results", 10_000],
+      ["Context files results", 2000],
+      ["Agent tool calls", 1500],
+      ["Agent messages", 500],
+    ],
+  );
+  assert.equal(breakdown.parts.at(-1)?.name, "Not attributed");
+  // When the harness compacted the conversation, earlier parts shrink to the
+  // measured size: 24k first request - 18k harness - 2k instructions = 4k.
+  const compacted = conversationBreakdown(
+    [
+      first,
+      {
+        ...resumed,
+        usage: { ...resumed.usage, opening: { prompt: 24_000, cacheRead: 0 } },
+      },
+    ],
+    "c",
+  )!;
+  assert.equal(compacted.compacted, true);
+  assert.equal(
+    compacted.parts
+      .filter((p) => p.group === "earlier")
+      .reduce((sum, p) => sum + p.tokens, 0),
+    4000,
+  );
+  assert.equal(
+    conversationBreakdown([{ ...first, context: undefined }], "a"),
+    undefined,
+  );
+});
+
+test("the meter sizes what the agent wrote: messages and tool calls", () => {
+  const meter = new UsageMeter("claude");
+  for (const block of [
+    { type: "thinking", thinking: "Plan" },
+    { type: "text", text: "Checking the tests." },
+    { type: "tool_use", id: "1", name: "Bash", input: { command: "npm test" } },
+  ])
+    meter.line(
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m", content: [block] },
+      }),
+    );
+  assert.deepEqual(meter.output(), [
+    { name: "Messages", bytes: 19 },
+    {
+      name: "Tool calls",
+      bytes: JSON.stringify({ command: "npm test" }).length,
+    },
+  ]);
 });

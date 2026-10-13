@@ -265,4 +265,5 @@ export const executionContextSchema = z.object({
   sections: z.array(contextPart).max(50).optional(),
   largest: z.array(contextPart).max(50).optional(),
   tools: z.array(contextPart).max(50).optional(),
+  output: z.array(contextPart).max(10).optional(),
 });

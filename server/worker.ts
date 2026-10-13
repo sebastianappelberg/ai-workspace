@@ -914,6 +914,7 @@ async function execute(job: Job) {
       parsed.output ||= latestReply;
       usage = meter.usage();
       context.tools = meter.tools();
+      context.output = meter.output();
       // Codex reports the thread's running total; its rollout separates this run.
       if (e.harness === "codex") {
         const rollout =
