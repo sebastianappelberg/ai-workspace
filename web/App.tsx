@@ -142,8 +142,14 @@ const readMemory = (id: string): Memory => {
   }
 };
 const uuid = () => crypto.randomUUID();
-// What the owner wrote in the launcher survives closing it until it starts a session.
-type NewSessionDraft = { prompt?: string; mode?: TurnMode; model?: Model };
+// What the owner wrote and chose in the launcher survives closing it until it starts a session.
+type NewSessionDraft = {
+  prompt?: string;
+  mode?: TurnMode;
+  model?: Model;
+  projectId?: string;
+  repositoryId?: string;
+};
 const draftKey = "new-session-draft";
 const readDraft = (): NewSessionDraft => {
   try {
@@ -1155,13 +1161,14 @@ function Launcher({
       () =>
         (
           known(projectId) ||
+          known(draft.projectId) ||
           known(localStorage.getItem(lastProjectKey)) ||
           known(state.sessions[0]?.projectId) ||
           workspace ||
           state.projects[0]
         )?.id || "",
     ),
-    [chosenRepository, setRepository] = useState<string>(),
+    [chosenRepository, setRepository] = useState(draft.repositoryId),
     [text, setText] = useState(draft.prompt || ""),
     [mode, setMode] = useState<TurnMode>(draft.mode || "build"),
     [model, setModel] = useState(
@@ -1191,10 +1198,22 @@ function Launcher({
     if (text.trim()) {
       localStorage.setItem(
         draftKey,
-        JSON.stringify({ prompt: text, mode, model }),
+        JSON.stringify({
+          prompt: text,
+          mode,
+          model,
+          projectId: pid,
+          repositoryId: chosenRepository,
+        }),
       );
     } else localStorage.removeItem(draftKey);
-  }, [text, mode, model]);
+  }, [text, mode, model, pid, chosenRepository]);
+  // Choosing a project makes it the one new work starts in next time too.
+  function pick(id: string) {
+    setPid(id);
+    setRepository(undefined);
+    localStorage.setItem(lastProjectKey, id);
+  }
   // Archived sessions are found by searching; fetched once there is a query.
   useEffect(() => {
     if (query && !archived && !archivedError)
@@ -1268,8 +1287,7 @@ function Launcher({
   }
   function activate(row: LaunchRow) {
     if (row.kind === "project") {
-      setPid(row.project.id);
-      setRepository(undefined);
+      pick(row.project.id);
       setText("");
       setActiveIndex(0);
       input.current?.focus();
@@ -1334,10 +1352,7 @@ function Launcher({
         <Select
           aria-label="Project"
           value={pid}
-          onChange={(e) => {
-            setPid(e.target.value);
-            setRepository(undefined);
-          }}
+          onChange={(e) => pick(e.target.value)}
         >
           {workspace && <option value={workspace.id}>Workspace</option>}
           {state.projects

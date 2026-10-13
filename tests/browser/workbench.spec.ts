@@ -939,10 +939,14 @@ test("the launcher shortcut focuses its box, keeps drafts, goes back to the prev
   await expect(
     dialog.getByRole("option", { name: /Start in Workspace: Draft/ }),
   ).toBeVisible();
+  const target = dialog.getByLabel("Project", { exact: true });
+  await target.selectOption({ label: "Notebook" });
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   await page.keyboard.press("Control+e");
   await expect(search).toHaveValue("Draft that survives closing");
+  // The draft keeps the project it was written for.
+  await expect(target.locator("option:checked")).toHaveText("Notebook");
   await search.fill("");
   const options = dialog
     .getByRole("listbox", { name: "Sessions and new work" })
