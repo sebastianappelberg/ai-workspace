@@ -4,7 +4,7 @@
 // Claude is not signed in or fails.
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import type { HarnessModel, Provider } from "../shared/types.ts";
+import type { HarnessModel, Provider, TokenUsage } from "../shared/types.ts";
 import {
   command,
   credentials,
@@ -112,13 +112,13 @@ export function titleRuns(
   return runs;
 }
 
-/** Undefined when no provider can name sessions; the prompt then stays the title. */
+/** No title when no provider can name sessions; the prompt then stays the title. */
 export async function generateTitle(
   config: WorkerConfig,
   prompt: string,
   codexModels: HarnessModel[] = [],
   runner = command,
-): Promise<string | undefined> {
+): Promise<{ title?: string; usage?: TokenUsage }> {
   let failure: unknown;
   for (const run of titleRuns(config, codexModels))
     try {
@@ -127,6 +127,7 @@ export async function generateTitle(
       failure = error;
     }
   if (failure) throw failure;
+  return {};
 }
 
 async function titleFrom(
@@ -159,7 +160,7 @@ async function titleFrom(
     const reply = parseProvider(run.harness, result.stdout);
     if (result.code || reply.failed)
       throw new Error(reply.error || "Session title run failed");
-    return cleanTitle(reply.output);
+    return { title: cleanTitle(reply.output), usage: reply.usage };
   } finally {
     returnCredentials(config, run.harness, home);
   }

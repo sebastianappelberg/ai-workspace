@@ -15,8 +15,11 @@ import type {
   ReviewVerdict,
   ActivityKind,
   Origin,
+  TokenUsage,
+  ExecutionContext,
 } from "../shared/types.ts";
 import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
+import { addUsage } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
 export class DomainError extends Error {
   constructor(
@@ -789,12 +792,16 @@ export class Domain {
       });
   }
   /** A generated title never replaces one the owner chose meanwhile. */
-  generatedTitle(id: string, title?: string) {
+  generatedTitle(id: string, title?: string, usage?: TokenUsage) {
     return this.store.transaction(() => {
       const s = this.store.get("sessions", id);
       if (!s?.titlePending) return;
       const { titlePending: _, ...rest } = s;
-      this.store.put("sessions", { ...rest, ...(title && { title }) });
+      this.store.put("sessions", {
+        ...rest,
+        ...(title && { title }),
+        ...(usage && { titleUsage: usage }),
+      });
       this.store.event("session.updated", { id }, s.projectId, id);
     });
   }
@@ -1027,6 +1034,8 @@ export class Domain {
       mainRevision?: string;
       conflictPaths?: string[];
       reusedReviewId?: string;
+      usage?: TokenUsage;
+      context?: ExecutionContext;
     },
   ) {
     return this.store.transaction(() => {
@@ -1045,6 +1054,8 @@ export class Domain {
         status: result.status,
         sessionIdNative: result.sessionId,
         actualModel: result.actualModel,
+        usage: addUsage(e.usage, result.usage),
+        context: result.context ?? e.context,
         error: redact(result.error || "").slice(-5000) || undefined,
         retryAt: result.retryAt,
         leaseToken: undefined,
@@ -1656,6 +1667,7 @@ export class Domain {
       sessions: d.sessions.filter((x) => x.id === id),
       environments: d.environments.filter((x) => x.id === id),
       executions: d.executions.filter((x) => x.sessionId === id),
+      usage: d.usage.filter((x) => x.sessionId === id),
       evidence: d.evidence.filter((x) => x.sessionId === id),
     };
   }
@@ -1720,6 +1732,36 @@ export class Domain {
       return value;
     });
   }
+  /**
+   * Tokens a project's sessions used, per session, execution kind and model.
+   * Title runs appear with kind "title".
+   */
+  usage(projectId: string) {
+    const sum = (field: string) =>
+      `COALESCE(SUM(json_extract(data,'$.usage.${field}')),0) ${field}`;
+    const rows = this.store.db
+      .prepare(
+        `SELECT json_extract(data,'$.sessionId') sessionId, json_extract(data,'$.kind') executionKind, COALESCE(json_extract(data,'$.actualModel'),json_extract(data,'$.model')) model, COUNT(*) executions, ${["input", "cacheRead", "cacheWrite", "output", "reasoning", "calls"].map(sum).join(",")}, MAX(json_extract(data,'$.usage.peakContext')) peakContext, SUM(json_extract(data,'$.context.resumed')=0) freshConversations FROM records WHERE kind='executions' AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.usage') IS NOT NULL GROUP BY 1,2,3 ORDER BY MIN(rowid) LIMIT 500`,
+      )
+      .all(projectId) as Record<string, string | number | null>[];
+    const titles = this.store.db
+      .prepare(
+        "SELECT id, json_extract(data,'$.titleUsage') usage FROM records WHERE kind='sessions' AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.titleUsage') IS NOT NULL ORDER BY rowid LIMIT 500",
+      )
+      .all(projectId) as { id: string; usage: string }[];
+    return [
+      ...rows.map(({ peakContext, ...r }) => ({
+        ...r,
+        sessionId: String(r.sessionId),
+        ...(peakContext === null ? {} : { peakContext }),
+      })),
+      ...titles.map((t) => ({
+        sessionId: t.id,
+        executionKind: "title",
+        ...JSON.parse(t.usage),
+      })),
+    ];
+  }
   diagnostics(id: string, owner: string) {
     const p = this.project(id, owner);
     const sessions = this.store.list("sessions", { projectId: id, limit: 500 });
@@ -1761,7 +1803,10 @@ export class Domain {
           progress: redact(e.progress),
           error: e.error && redact(e.error),
           retryAt: e.retryAt,
+          usage: e.usage,
+          context: e.context,
         })),
+      usage: this.usage(id),
       evidence: this.store
         .list("artifacts", { projectId: id, limit: 500 })
         .filter((a) => ["log", "test", "review", "screenshot"].includes(a.kind))

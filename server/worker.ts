@@ -3,7 +3,13 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  readdirSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -24,9 +30,11 @@ import {
 } from "./turn-context.ts";
 import {
   activityEvents,
+  codexRolloutUsage,
   parseProvider,
   progressEvent,
   reviewVerdict,
+  UsageMeter,
   type ActivityEntry,
 } from "./providers.ts";
 import {
@@ -53,8 +61,11 @@ import {
   publishMain,
   reusableMainReview,
 } from "./main-delivery.ts";
+import { usageLine } from "../shared/usage.ts";
 import type {
+  ExecutionContext,
   Job,
+  TokenUsage,
   Session,
   Environment,
   Project,
@@ -474,6 +485,8 @@ async function execute(job: Job) {
     dirty = false,
     reporting: Promise<void> | undefined;
   let parsed: ReturnType<typeof parseProvider> | undefined;
+  // Measured only when this attempt runs the harness, so a recovered result is not counted twice.
+  let usage: TokenUsage | undefined, context: ExecutionContext | undefined;
   const activity: ActivityEntry[] = [];
   const record = (entry: ActivityEntry) =>
     activity.push({
@@ -677,27 +690,21 @@ async function execute(job: Job) {
     const diagnostics = await api(`/executions/${e.id}/context`, {
       leaseToken: e.leaseToken,
     });
-    writeFileSync(
-      resolve(ctx, "context.json"),
-      JSON.stringify(
-        contextFor(
-          job,
-          diagnostics.diagnostics,
-          {
-            ...runtime.state(id),
-            ...(e.kind === "review" && job.delivery?.mode === "merge_main"
-              ? { baseRevision: job.delivery.mainRevision }
-              : {}),
-            error: environmentError,
-          },
-          continuation?.history,
-          diagnostics.workspace,
-        ),
-        null,
-        2,
-      ),
-      { mode: 0o644 },
+    const supplied = contextFor(
+      job,
+      diagnostics.diagnostics,
+      {
+        ...runtime.state(id),
+        ...(e.kind === "review" && job.delivery?.mode === "merge_main"
+          ? { baseRevision: job.delivery.mainRevision }
+          : {}),
+        error: environmentError,
+      },
+      continuation?.history,
+      diagnostics.workspace,
     );
+    const contextJson = JSON.stringify(supplied, null, 2);
+    writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
     const attachmentDir = resolve(ctx, "attachments");
     mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
     for (const a of job.artifacts.filter(
@@ -733,6 +740,18 @@ async function execute(job: Job) {
       if (before.session.readOnly || before.session.writer !== "agent")
         ensure(!e.editable, "Session no longer authorizes writes", 409);
       const native = continuation?.nativeId;
+      const prompt =
+        promptFor(job) +
+        (native && e.attempt > 1
+          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+          : "");
+      context = {
+        bytes: Buffer.byteLength(contextJson),
+        promptBytes: Buffer.byteLength(prompt),
+        resumed: !!native,
+        messages: supplied.messages.length,
+        artifacts: supplied.artifacts.length,
+      };
       capabilities.set(cap, { job, expires: Date.now() + 2 * 3600_000 });
       const snapshot =
         e.kind === "review"
@@ -792,18 +811,20 @@ async function execute(job: Job) {
         "-w",
         "/repo",
         config.image,
-        ...harnessArgs(
-          { ...e, sessionId: native },
-          promptFor(job) +
-            (native && e.attempt > 1
-              ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
-              : ""),
-        ),
+        ...harnessArgs({ ...e, sessionId: native }, prompt),
       ];
       const harnessStarted = Date.now();
       let firstActivity = false;
       let log = "",
         lineBuffer = "";
+      const meter = new UsageMeter(e.harness);
+      // A resumed Codex thread's rollout before the run is the baseline of its usage.
+      const rolloutBefore =
+        e.harness !== "codex"
+          ? undefined
+          : native
+            ? codexRollout(home, native)
+            : Buffer.alloc(0);
       record({
         kind: "event",
         title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
@@ -823,6 +844,7 @@ async function execute(job: Job) {
           const lines = lineBuffer.split("\n");
           lineBuffer = lines.pop() || "";
           for (const line of lines) {
+            meter.line(line);
             for (const entry of activityEvents(e.harness, line)) {
               if (
                 !firstActivity &&
@@ -877,6 +899,7 @@ async function execute(job: Job) {
             });
         });
         child.on("close", (code) => {
+          meter.line(lineBuffer);
           for (const entry of activityEvents(e.harness, lineBuffer))
             record(entry);
           record({ kind: "event", title: `Harness exited with code ${code}` });
@@ -887,6 +910,28 @@ async function execute(job: Job) {
       parsed = parseProvider(e.harness, log);
       parsed.nativeId ||= nativeId;
       parsed.output ||= latestReply;
+      usage = meter.usage();
+      // Codex reports the thread's running total; its rollout separates this run.
+      if (e.harness === "codex") {
+        const rollout =
+          !native || parsed.nativeId === native
+            ? codexRollout(home, parsed.nativeId)
+            : undefined;
+        usage =
+          (rolloutBefore &&
+            rollout &&
+            codexRolloutUsage(
+              rolloutBefore.toString("utf8"),
+              rollout.subarray(rolloutBefore.length).toString("utf8"),
+            )) ||
+          (native ? undefined : usage);
+      }
+      if (usage)
+        record({
+          kind: "event",
+          title: `Used ${usageLine(usage)}`,
+          detail: JSON.stringify({ usage, context }, null, 2),
+        });
       saveProviderPhase(
         runDir,
         e.harness,
@@ -1011,6 +1056,8 @@ async function execute(job: Job) {
       output: redact(parsed.output).slice(-200_000),
       sessionId: parsed.nativeId,
       actualModel: parsed.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
       error: stopped
         ? "Interrupted by owner or worker shutdown"
         : parsed.limited
@@ -1063,6 +1110,8 @@ async function execute(job: Job) {
       output: redact(parsed?.output || latestReply).slice(-200_000),
       sessionId: parsed?.nativeId || nativeId,
       actualModel: parsed?.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
       error: redact(String(error)).slice(-5000),
       ...(conflictPaths?.length
         ? { conflictPaths: conflictPaths.slice(0, 1000) }
@@ -1078,6 +1127,20 @@ async function execute(job: Job) {
     commitMessages.delete(e.id);
     summaries.delete(e.id);
     active.delete(e.id);
+  }
+}
+/** The Codex rollout of a thread in an agent home, which records its token counts. */
+function codexRollout(home: string, threadId: string | undefined) {
+  const sessions = resolve(home, ".codex", "sessions");
+  if (!threadId || !existsSync(sessions)) return;
+  try {
+    const file = readdirSync(sessions, {
+      recursive: true,
+      encoding: "utf8",
+    }).find((f) => f.endsWith(`-${threadId}.jsonl`));
+    return file ? readFileSync(resolve(sessions, file)) : undefined;
+  } catch (error) {
+    console.error(`Codex rollout: ${redact(String(error))}`);
   }
 }
 const firstLineOf = (text: string) =>
@@ -1179,13 +1242,15 @@ function nameSessions() {
       await api("/titles");
     for (const { sessionId, prompt } of pending) {
       if (stopping) break;
-      const title = await generateTitle(config, prompt, codexModels).catch(
-        (error) => {
-          console.error(`Session title: ${redact(String(error))}`);
-          return undefined;
-        },
-      );
-      await api(`/sessions/${sessionId}/title`, { title });
+      const { title, usage } = await generateTitle(
+        config,
+        prompt,
+        codexModels,
+      ).catch((error) => {
+        console.error(`Session title: ${redact(String(error))}`);
+        return { title: undefined, usage: undefined };
+      });
+      await api(`/sessions/${sessionId}/title`, { title, usage });
     }
   })()
     .catch((error) => console.error(`Session titles: ${redact(String(error))}`))

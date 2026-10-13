@@ -1,4 +1,5 @@
-import type { ActivityKind, Provider } from "../shared/types.ts";
+import type { ActivityKind, Provider, TokenUsage } from "../shared/types.ts";
+import { addUsage, promptTokens } from "../shared/usage.ts";
 export interface ProviderResult {
   output: string;
   nativeId?: string;
@@ -6,6 +7,161 @@ export interface ProviderResult {
   limited: boolean;
   actualModel?: string;
   error?: string;
+  usage?: TokenUsage;
+}
+type Tokens = Omit<TokenUsage, "calls" | "peakContext" | "opening">;
+const count = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+const claudeTokens = (u: any, into?: Tokens): Tokens => ({
+  input:
+    u?.input_tokens === undefined ? (into?.input ?? 0) : count(u.input_tokens),
+  cacheRead:
+    u?.cache_read_input_tokens === undefined
+      ? (into?.cacheRead ?? 0)
+      : count(u.cache_read_input_tokens),
+  cacheWrite:
+    u?.cache_creation_input_tokens === undefined
+      ? (into?.cacheWrite ?? 0)
+      : count(u.cache_creation_input_tokens),
+  output:
+    u?.output_tokens === undefined
+      ? (into?.output ?? 0)
+      : count(u.output_tokens),
+  reasoning:
+    u?.output_tokens_details?.thinking_tokens === undefined
+      ? (into?.reasoning ?? 0)
+      : count(u.output_tokens_details.thinking_tokens),
+});
+// Codex counts cached and cache-written tokens as part of input_tokens.
+function codexTokens(u: any): Tokens {
+  const cacheRead = count(u?.cached_input_tokens),
+    cacheWrite = count(u?.cache_write_input_tokens);
+  return {
+    input: Math.max(0, count(u?.input_tokens) - cacheRead - cacheWrite),
+    cacheRead,
+    cacheWrite,
+    output: count(u?.output_tokens),
+    reasoning: count(u?.reasoning_output_tokens),
+  };
+}
+const withRequests = (total: Tokens, requests: Tokens[], calls?: number) => ({
+  ...total,
+  ...(requests.length || calls ? { calls: requests.length || calls } : {}),
+  ...(requests.length
+    ? {
+        peakContext: Math.max(...requests.map(promptTokens)),
+        opening: {
+          prompt: promptTokens(requests[0]),
+          cacheRead: requests[0].cacheRead,
+        },
+      }
+    : {}),
+});
+/**
+ * Counts tokens from harness output one line at a time, so long runs keep
+ * every request. Claude reports each request in its message_start and
+ * message_delta stream events; its assistant events repeat a request's usage
+ * per content block, before the final output count, so they are ignored.
+ * Claude's result usage covers this run only, while its cost and modelUsage
+ * accumulate over a resumed conversation. Codex's turn.completed usage is the
+ * thread's running total, so it is this run's usage only for a new thread;
+ * codexRolloutUsage measures resumed threads.
+ */
+export class UsageMeter {
+  private requests = new Map<string, Tokens>();
+  private current?: Tokens;
+  private total?: Tokens;
+  private turns?: number;
+  constructor(private harness: Provider) {}
+  line(line: string) {
+    let e: any;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!e || typeof e !== "object") return;
+    if (this.harness === "codex") {
+      if (e.type === "turn.completed" && e.usage)
+        this.total = codexTokens(e.usage);
+      return;
+    }
+    const event = e.type === "stream_event" ? e.event : undefined;
+    if (event?.type === "message_start" && event.message?.usage) {
+      this.current = claudeTokens(event.message.usage);
+      this.requests.set(
+        String(event.message.id ?? this.requests.size),
+        this.current,
+      );
+    } else if (event?.type === "message_delta" && event.usage && this.current)
+      // Delta usage is cumulative for the message, so it replaces earlier counts.
+      Object.assign(this.current, claudeTokens(event.usage, this.current));
+    else if (e.type === "result" && e.usage) {
+      this.total = claudeTokens(e.usage);
+      if (typeof e.num_turns === "number") this.turns = e.num_turns;
+    }
+  }
+  usage(): TokenUsage | undefined {
+    const requests = [...this.requests.values()];
+    const total =
+      this.total ??
+      requests.reduce<Tokens | undefined>(
+        (sum, r) => addUsage(sum, r) as Tokens,
+        undefined,
+      );
+    return total && withRequests(total, requests, this.turns);
+  }
+}
+/**
+ * One run's usage from a Codex rollout file, given its content before the run
+ * ("" for a new thread) and what the run appended. Its token_count events carry
+ * the thread's running total and the latest request's usage; the run's share is
+ * its last total minus the last total before it.
+ */
+export function codexRolloutUsage(
+  before: string,
+  appended: string,
+): TokenUsage | undefined {
+  const counts = (text: string) =>
+    text.split("\n").flatMap((line) => {
+      try {
+        const e = JSON.parse(line);
+        const info =
+          e?.type === "event_msg" &&
+          e.payload?.type === "token_count" &&
+          e.payload.info;
+        return info?.total_token_usage ? [info] : [];
+      } catch {
+        return [];
+      }
+    });
+  const previous = counts(before).at(-1)?.total_token_usage;
+  let first: any, last: any;
+  const requests: Tokens[] = [];
+  for (const info of counts(appended)) {
+    // Rate-limit updates repeat the latest count without a new request.
+    if (last && JSON.stringify(last) === JSON.stringify(info.total_token_usage))
+      continue;
+    first ??= info.total_token_usage;
+    last = info.total_token_usage;
+    if (info.last_token_usage)
+      requests.push(codexTokens(info.last_token_usage));
+  }
+  if (!last) return;
+  const end = codexTokens(last);
+  // A thread whose total restarted on resume has nothing to subtract.
+  if (!previous || count(first.input_tokens) < count(previous.input_tokens))
+    return withRequests(end, requests);
+  const base = codexTokens(previous);
+  return withRequests(
+    Object.fromEntries(
+      Object.entries(end).map(([k, v]) => [
+        k,
+        Math.max(0, v - base[k as keyof Tokens]),
+      ]),
+    ) as Tokens,
+    requests,
+  );
 }
 export function parseProvider(harness: Provider, log: string): ProviderResult {
   let output = "",
@@ -17,6 +173,7 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
     messages: string[] = [],
     completed = false;
   const stray: string[] = [];
+  const meter = new UsageMeter(harness);
   const message = (value: unknown): string => {
     if (typeof value === "string") return value;
     if (value && typeof value === "object" && "message" in value)
@@ -25,6 +182,7 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
   };
   for (const line of log.split("\n"))
     try {
+      meter.line(line);
       const e = JSON.parse(line);
       if (harness === "codex") {
         nativeId = e.thread_id || nativeId;
@@ -81,6 +239,7 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
     failed = true;
     error ||= "Provider returned no response";
   }
+  const usage = meter.usage();
   // Placeholder errors carry no provider text, so limits are also read from raw output.
   const evidence = failed
     ? [error, ...(output ? stray : [log])].join("\n")
@@ -95,6 +254,7 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
         evidence,
       ),
     actualModel,
+    ...(usage ? { usage } : {}),
   };
 }
 export function progressEvent(

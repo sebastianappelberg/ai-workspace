@@ -240,3 +240,21 @@ export const startupTimingSchema = z.object({
   workspaceMs: z.number().nonnegative().optional(),
   previewMs: z.number().nonnegative().optional(),
 });
+const tokens = z.number().int().nonnegative().max(1e12);
+export const tokenUsageSchema = z.object({
+  input: tokens,
+  cacheRead: tokens,
+  cacheWrite: tokens,
+  output: tokens,
+  reasoning: tokens,
+  calls: tokens.optional(),
+  peakContext: tokens.optional(),
+  opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
+});
+export const executionContextSchema = z.object({
+  bytes: tokens,
+  promptBytes: tokens,
+  resumed: z.boolean(),
+  messages: tokens,
+  artifacts: tokens,
+});

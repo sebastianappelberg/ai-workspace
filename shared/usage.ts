@@ -1,0 +1,63 @@
+import type { TokenUsage } from "./types.ts";
+
+/** Every prompt token, whether the cache served it, stored it or neither. */
+export const promptTokens = (u: TokenUsage) =>
+  u.input + u.cacheRead + u.cacheWrite;
+
+/** Share of prompt tokens read from the cache, or undefined without prompts. */
+export function cacheHitRate(u: TokenUsage): number | undefined {
+  const prompt = promptTokens(u);
+  return prompt ? u.cacheRead / prompt : undefined;
+}
+
+/** Totals of several runs. The opening request stays the earliest one. */
+export function addUsage(
+  a: TokenUsage | undefined,
+  b: TokenUsage | undefined,
+): TokenUsage | undefined {
+  if (!a || !b) return a ?? b;
+  const optional = (x?: number, y?: number) =>
+    x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0);
+  const calls = optional(a.calls, b.calls),
+    peakContext =
+      a.peakContext === undefined && b.peakContext === undefined
+        ? undefined
+        : Math.max(a.peakContext ?? 0, b.peakContext ?? 0),
+    opening = a.opening ?? b.opening;
+  return {
+    input: a.input + b.input,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    output: a.output + b.output,
+    reasoning: a.reasoning + b.reasoning,
+    ...(calls === undefined ? {} : { calls }),
+    ...(peakContext === undefined ? {} : { peakContext }),
+    ...(opening ? { opening } : {}),
+  };
+}
+
+/** Compact token count, e.g. 950, 8.1k, 412k or 1.2M. */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(Math.round(n));
+  if (n < 10_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
+/** One line such as "412k in · 94% cached · 8.1k out · 23 calls · peak 96k". */
+export function usageLine(u: TokenUsage): string {
+  const rate = cacheHitRate(u);
+  return [
+    `${formatTokens(promptTokens(u))} in`,
+    rate === undefined ? undefined : `${Math.round(rate * 100)}% cached`,
+    `${formatTokens(u.output)} out`,
+    u.calls === undefined
+      ? undefined
+      : `${u.calls} ${u.calls === 1 ? "call" : "calls"}`,
+    u.peakContext === undefined
+      ? undefined
+      : `peak ${formatTokens(u.peakContext)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}

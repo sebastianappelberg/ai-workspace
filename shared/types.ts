@@ -110,6 +110,8 @@ export interface Session extends Entity {
   origin?: Origin;
   /** Workspace sessions: follow-ups requested before this were cancelled. */
   followUpsCancelledAt?: string;
+  /** Tokens spent naming the session. */
+  titleUsage?: TokenUsage;
 }
 /** Work a workspace session started or sent to another session. */
 export interface Origin {
@@ -195,6 +197,35 @@ export interface Execution extends Entity {
   reviewedRevision?: string;
   /** Number of recorded harness activity entries. */
   activityCount?: number;
+  /** Tokens the harness reported, summed over attempts. */
+  usage?: TokenUsage;
+  /** What the workbench supplied to the latest attempt that ran the harness. */
+  context?: ExecutionContext;
+}
+/** Tokens a harness reported, in one shape for both providers. */
+export interface TokenUsage {
+  /** Prompt tokens neither read from nor written to the prompt cache. */
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** Includes reasoning tokens. */
+  output: number;
+  reasoning: number;
+  /** Model requests, when the harness reports them. */
+  calls?: number;
+  /** The largest prompt of a single request. */
+  peakContext?: number;
+  /** The first request's prompt and how much of it the cache served. */
+  opening?: { prompt: number; cacheRead: number };
+}
+export interface ExecutionContext {
+  /** Size of /context/context.json. */
+  bytes: number;
+  promptBytes: number;
+  /** Continued the provider's native conversation instead of starting fresh. */
+  resumed: boolean;
+  messages: number;
+  artifacts: number;
 }
 export type ActivityKind =
   | "thinking"

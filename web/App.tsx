@@ -54,6 +54,8 @@ import type {
   ProviderQuota,
   Activity,
   WorkspaceAction,
+  Execution,
+  TokenUsage,
 } from "../shared/types.ts";
 import {
   proposalActions,
@@ -68,6 +70,13 @@ import {
   quotaRemaining,
   quotaResetIn,
 } from "../shared/quotas.ts";
+import {
+  addUsage,
+  cacheHitRate,
+  formatTokens,
+  promptTokens,
+  usageLine,
+} from "../shared/usage.ts";
 import {
   AppearanceSettings,
   ThemeArtifact,
@@ -3462,6 +3471,7 @@ function Workbench({
                       </p>
                     </>
                   )}
+                  <TokenUsagePanel view={view} />
                   <details>
                     <summary>Advanced settings</summary>
                     <label className="checkbox">
@@ -3737,6 +3747,98 @@ function PRSummary({
     </details>
   );
 }
+const percent = (rate: number | undefined) =>
+  rate === undefined ? "–" : `${Math.round(rate * 100)}%`;
+/** How a turn began: a fresh conversation, or how much of a resumed one the cache served. */
+function turnStart(e: Pick<Execution, "usage" | "context">) {
+  const opening = e.usage?.opening;
+  const served =
+    opening && opening.prompt
+      ? ` · ${percent(opening.cacheRead / opening.prompt)} cached`
+      : "";
+  if (!e.context) return served ? served.slice(3) : "–";
+  return `${e.context.resumed ? "Resumed" : "Fresh"}${served}`;
+}
+function TokenUsagePanel({ view }: { view: SessionView }) {
+  const runs = view.executions.filter((x) => x.usage);
+  const title = view.session.titleUsage;
+  const total = runs.reduce<TokenUsage | undefined>(
+    (sum, x) => addUsage(sum, x.usage),
+    title,
+  );
+  const overhead = runs
+    .filter((x) => x.kind !== "turn")
+    .reduce<
+      TokenUsage | undefined
+    >((sum, x) => addUsage(sum, x.usage), undefined);
+  return (
+    <details className="token-usage">
+      <summary>Token usage</summary>
+      {!total ? (
+        <p className="hint">
+          Tokens appear here after the agent finishes a turn.
+        </p>
+      ) : (
+        <>
+          <p>
+            {usageLine(total)}
+            {overhead &&
+              ` · reviews, repairs and integrations ${percent(promptTokens(overhead) / promptTokens(total))} of input`}
+            {title && ` · naming ${formatTokens(promptTokens(title))} in`}
+          </p>
+          <p className="hint">
+            “In” counts every prompt token, including those the cache served.
+            Peak is the largest single request. A resumed turn that starts with
+            little cached rebuilt its conversation.
+          </p>
+          <table className="usage-table">
+            <thead>
+              <tr>
+                <th>Turn</th>
+                <th>Model</th>
+                <th>Start</th>
+                <th>In</th>
+                <th>Cached</th>
+                <th>Out</th>
+                <th>Calls</th>
+                <th>Peak</th>
+                <th>Context</th>
+              </tr>
+            </thead>
+            <tbody>
+              {view.executions.map((x, i) =>
+                x.usage ? (
+                  <tr key={x.id}>
+                    <td>
+                      {i + 1}. {x.kind}
+                      {x.attempt > 1 ? ` ×${x.attempt}` : ""}
+                    </td>
+                    <td>{x.actualModel || x.model}</td>
+                    <td>{turnStart(x)}</td>
+                    <td>{formatTokens(promptTokens(x.usage))}</td>
+                    <td>{percent(cacheHitRate(x.usage))}</td>
+                    <td>{formatTokens(x.usage.output)}</td>
+                    <td>{x.usage.calls ?? "–"}</td>
+                    <td>
+                      {x.usage.peakContext === undefined
+                        ? "–"
+                        : formatTokens(x.usage.peakContext)}
+                    </td>
+                    <td>
+                      {x.context
+                        ? `${Math.ceil(x.context.bytes / 1024)} KB`
+                        : "–"}
+                    </td>
+                  </tr>
+                ) : null,
+              )}
+            </tbody>
+          </table>
+        </>
+      )}
+    </details>
+  );
+}
 const activityLabels: Record<Activity["kind"], string> = {
   thinking: "Thinking",
   message: "Message",
@@ -3832,6 +3934,11 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
       {error && (
         <p role="alert" className="error-text">
           {error}
+        </p>
+      )}
+      {run?.usage && (
+        <p className="activity-usage">
+          {usageLine(run.usage)} · {turnStart(run)}
         </p>
       )}
       <div

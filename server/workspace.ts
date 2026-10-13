@@ -722,6 +722,8 @@ export function createWorkspace(
           error: x.error && redact(x.error),
           createdAt: x.createdAt,
           activityCount: x.activityCount ?? 0,
+          usage: x.usage,
+          context: x.context,
         })),
         messageCount: v.messageOffset + v.messages.length,
         messages: v.messages.slice(-30).map((m) => ({
