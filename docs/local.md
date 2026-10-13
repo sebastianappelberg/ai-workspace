@@ -2,6 +2,8 @@
 
 Use Node.js 24+, Docker, and the repository's launcher. `npm run local` runs the application on loopback without a worker. `npm run local:agents` checks Docker/image, and both subscription credential formats before starting the application and worker. Ctrl+C stops the worker first and saves paused execution state before closing SQLite. Do not start another app or worker against the same data/runtime directories.
 
+Shutdown allows the worker 55 seconds to interrupt active turns, checkpoint edits, record paused completion and close background work. The launcher enforces a 60-second limit per service, kills remaining processes in that service's own process group and then closes the application. A timeout is reported and exits with a failure status: existing durable state and session services are retained, but the latest checkpoint or pause report may be incomplete. The next worker reconciles orphan agent containers before claiming work. Repeated Ctrl+C signals keep the same shutdown sequence; they do not skip saving state.
+
 `.env.local` is independent of `.env` and shell API keys. New profiles use:
 
 | Path                                     | Purpose                                                                                                                  |

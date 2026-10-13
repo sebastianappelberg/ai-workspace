@@ -24,6 +24,7 @@ import {
 } from "../server/harnesses.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import { command } from "../server/execution.ts";
+import { killChild } from "../server/child-process.ts";
 import {
   dataVersionAt,
   drainChild,
@@ -48,6 +49,18 @@ const npmCli = process.env.npm_execpath;
 const npm = npmCli?.endsWith(".js")
   ? { executable: process.execPath, args: [npmCli] }
   : { executable: "npm", args: [] };
+const hostChildren = new Set<ChildProcess>();
+let managingServices = false;
+function trackHostChild(child: ChildProcess) {
+  hostChildren.add(child);
+  child.once("close", () => hostChildren.delete(child));
+}
+const hostCommand = (executable: string, args: string[]) =>
+  command(executable, args, {
+    timeout: 120_000,
+    detached: managingServices && process.platform !== "win32",
+    onSpawn: trackHostChild,
+  });
 function foreground(
   executable: string,
   args: string[],
@@ -59,7 +72,9 @@ function foreground(
       env: environment,
       stdio: "inherit",
       shell: process.platform === "win32" && executable === "npm",
+      detached: managingServices && process.platform !== "win32",
     });
+    trackHostChild(child);
     child.once("error", reject);
     child.once("exit", (code) =>
       code === 0
@@ -106,7 +121,7 @@ function buildStale() {
 }
 // The host checkout is the owner's: Git runs with their normal configuration.
 async function git(args: string[]) {
-  const r = await command("git", ["-C", root, ...args], { timeout: 120_000 });
+  const r = await hostCommand("git", ["-C", root, ...args]);
   if (r.code)
     throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
   return r.stdout.trim();
@@ -122,8 +137,16 @@ async function inspectCheckout(): Promise<HostCheckout> {
   const head = await git(["rev-parse", "HEAD"]);
   const remote = await git(["rev-parse", "refs/remotes/origin/main"]);
   const ancestor = async (a: string, b: string) =>
-    (await command("git", ["-C", root, "merge-base", "--is-ancestor", a, b]))
-      .code === 0;
+    (
+      await hostCommand("git", [
+        "-C",
+        root,
+        "merge-base",
+        "--is-ancestor",
+        a,
+        b,
+      ])
+    ).code === 0;
   return {
     branch: await git(["branch", "--show-current"]),
     dirty: !!(await git(["status", "--porcelain", "--untracked-files=no"])),
@@ -221,15 +244,32 @@ async function start(withAgents: boolean, develop = false) {
     : undefined;
   let finished!: () => void;
   const done = new Promise<void>((resolve) => (finished = resolve));
+  const stopService = async (child: ChildProcess | undefined, name: string) => {
+    if (
+      await stopChild(child, {
+        onForce: () =>
+          console.error(
+            `${name} did not stop within 60 seconds; forcing its local processes to exit. Saved state is retained, but final shutdown reporting may be incomplete.`,
+          ),
+      })
+    )
+      exitCode = 1;
+    if (child?.exitCode) exitCode = 1;
+  };
   // Children replaced on purpose; their exit is not a failure.
   const replaced = new WeakSet<ChildProcess>();
-  const spawnService = (entry: string, environment: NodeJS.ProcessEnv) =>
-    spawn(process.execPath, ["--import", "tsx", entry], {
+  const spawnService = (entry: string, environment: NodeJS.ProcessEnv) => {
+    const child = spawn(process.execPath, ["--import", "tsx", entry], {
       cwd: root,
       env: environment,
       stdio: ["inherit", "inherit", "inherit", "ipc"],
       detached: process.platform !== "win32",
     });
+    // Includes spontaneous exits and development drains, which do not always
+    // pass through stopChild. Persistent containers aren't process descendants.
+    child.once("exit", () => killChild(child, "SIGKILL"));
+    return child;
+  };
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
@@ -237,10 +277,13 @@ async function start(withAgents: boolean, develop = false) {
     console.log(
       "Stopping the worker before closing the workspace; preserving local state…",
     );
-    await stopChild(worker);
-    await stopChild(app);
-    process.exitCode = exitCode;
+    await stopService(worker, "Worker");
+    await stopService(app, "Application");
+    // An update fetch/install or pending network request must not keep the
+    // launcher alive after services stopped. Only children it spawned belong here.
+    for (const child of hostChildren) killChild(child, "SIGKILL");
     finished();
+    process.exit(exitCode);
   };
   // npm or the controlling terminal may end the launcher before its async
   // shutdown finishes. Never leave a detached app or worker behind.
@@ -257,6 +300,7 @@ async function start(withAgents: boolean, develop = false) {
     successor?.kill("SIGTERM");
     void shutdown();
   });
+  managingServices = true;
   const report = (next: HostNotice) => {
     notice = next;
     console.log(next.message);
@@ -318,9 +362,11 @@ async function start(withAgents: boolean, develop = false) {
     return false;
   };
   const startServices = async () => {
+    if (stopping) return;
     startApp();
-    if (!(await healthy(app, 600)))
-      throw new Error("The local application did not become ready.");
+    const ready = await healthy(app, 600);
+    if (stopping) return;
+    if (!ready) throw new Error("The local application did not become ready.");
     if (notice) app!.send({ type: "host-update", notice });
     if (withAgents) startWorker();
   };
@@ -334,7 +380,7 @@ async function start(withAgents: boolean, develop = false) {
     }
     if (running(app)) {
       replaced.add(app);
-      await stopChild(app);
+      await stopService(app, "Application");
     }
   };
   // Lifecycle changes run one at a time, so two applications or workers never
@@ -349,7 +395,7 @@ async function start(withAgents: boolean, develop = false) {
     serialized(async () => {
       if (running(app)) {
         replaced.add(app);
-        await stopChild(app);
+        await stopService(app, "Application");
       }
       if (stopping) return;
       startApp();
@@ -417,6 +463,7 @@ async function start(withAgents: boolean, develop = false) {
         console.error(`Workbench update check failed: ${describe(error)}`);
         return;
       }
+      if (stopping) return;
       const plan = hostUpdatePlan(checkout);
       if (plan.action === "current") return;
       const target = short(checkout.remote);
@@ -455,8 +502,11 @@ async function start(withAgents: boolean, develop = false) {
         }
         await git(["merge", "--ff-only", "--quiet", checkout.remote]);
         merged = true;
+        if (stopping) return;
         if (plan.install) await npmRun("ci");
+        if (stopping) return;
         if (!develop && buildStale()) await npmRun("run", "build");
+        if (stopping) return;
         if (plan.relaunch) return relaunch(checkout.remote);
         notice = {
           status: "updated",
@@ -467,6 +517,7 @@ async function start(withAgents: boolean, develop = false) {
         if (live && plan.restart) await startServices();
         report(notice);
       } catch (error) {
+        if (stopping) return;
         console.error(
           `Workbench update to ${target} failed; restoring ${short(checkout.head)}: ${describe(error)}`,
         );
@@ -580,6 +631,7 @@ async function start(withAgents: boolean, develop = false) {
     await done;
   } catch (error) {
     exitCode = 1;
+    console.error(describe(error));
     await shutdown();
     throw error;
   }

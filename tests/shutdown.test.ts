@@ -1,0 +1,500 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  drainChild,
+  killChild,
+  stopChild,
+  waitExit,
+} from "../server/child-process.ts";
+import { Runtime } from "../server/runtime.ts";
+import { defaultDefinition } from "../shared/types.ts";
+
+async function within<T>(promise: Promise<T>, ms = 5000): Promise<T> {
+  let timer: NodeJS.Timeout;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Shutdown test deadline exceeded")),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+async function until(check: () => boolean) {
+  const deadline = Date.now() + 5000;
+  while (!check()) {
+    if (Date.now() >= deadline)
+      throw new Error("Shutdown test deadline exceeded");
+    await delay(20);
+  }
+}
+function child(source: string) {
+  return spawn(process.execPath, ["-e", source], {
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+}
+async function ready(c: ChildProcess) {
+  await within(new Promise<void>((done) => c.once("message", () => done())));
+}
+async function reap(c: ChildProcess) {
+  killChild(c, "SIGKILL");
+  await within(waitExit(c));
+}
+
+test("stop waits for saved work; repeated signals cannot bypass it", async () => {
+  const c = child(
+    `process.on('SIGTERM',()=>{}); process.on('message',()=>setTimeout(()=>process.exit(0),100)); process.send('ready');`,
+  );
+  try {
+    await ready(c);
+    const stopped = stopChild(c, { graceMs: 2000 });
+    if (process.platform !== "win32") c.kill("SIGTERM");
+    assert.equal(await within(stopped), false);
+    assert.equal(c.exitCode, 0);
+    assert.equal(await stopChild(c), false);
+  } finally {
+    await reap(c);
+  }
+});
+
+test(
+  "stop forcibly bounds a child that ignores IPC and SIGTERM and reaps its descendants",
+  { skip: process.platform === "win32" },
+  async () => {
+    const c = child(
+      `const {spawn}=require('node:child_process'); const d=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"]); process.on('message',()=>{}); process.on('SIGTERM',()=>{}); process.send(d.pid);`,
+    );
+    let descendant = 0,
+      forced = 0;
+    c.once("message", (pid) => (descendant = Number(pid)));
+    try {
+      await ready(c);
+      assert.equal(
+        await within(stopChild(c, { graceMs: 100, onForce: () => forced++ })),
+        true,
+      );
+      assert.equal(forced, 1);
+      assert.equal(c.signalCode, "SIGKILL");
+      // close requires the inherited stdout/stderr pipes to be released too.
+      await until(() => c.stdout!.destroyed && c.stderr!.destroyed);
+      assert.ok(descendant > 0);
+    } finally {
+      await reap(c);
+    }
+  },
+);
+
+test("exit listeners precede synchronous exit/error requests, and drain remains graceful", async () => {
+  // EventEmitter fixtures exercise events delivered during send(), without timing luck.
+  const { EventEmitter } = await import("node:events");
+  for (const event of ["exit", "error"] as const) {
+    const events = new EventEmitter();
+    const c = Object.assign(events, {
+      exitCode: null as number | null,
+      signalCode: null,
+      connected: true,
+      send() {
+        if (event === "exit") this.exitCode = 0;
+        events.emit(event, event === "error" ? new Error("spawn failed") : 0);
+      },
+      kill() {
+        return false;
+      },
+    }) as unknown as ChildProcess;
+    assert.equal(await within(stopChild(c, { graceMs: 100 })), false);
+    assert.equal(c.listenerCount("exit"), 0);
+    assert.equal(c.listenerCount("error"), 0);
+  }
+  const c = child(
+    `process.on('message',m=>{if(m==='drain') setTimeout(()=>process.exit(0),80)}); process.send('ready');`,
+  );
+  try {
+    await ready(c);
+    await within(drainChild(c));
+    assert.equal(c.exitCode, 0);
+  } finally {
+    await reap(c);
+  }
+});
+
+type Handler = (path: string, body: any) => unknown | Promise<unknown>;
+async function worker(handler: Handler, stallDocker = false) {
+  // /tmp is noexec in agent containers. Only this fixture executable uses the
+  // ignored checkout-local directory; all worker state is disposable here.
+  const local = resolve(".local");
+  mkdirSync(local, { recursive: true });
+  const root = mkdtempSync(resolve(local, "shutdown-test-"));
+  const script = `#!${process.execPath}
+import fs from 'node:fs'; import path from 'node:path';
+const root=process.env.SHUTDOWN_FIXTURE_ROOT, args=process.argv.slice(2);
+if(args[0]==='image') process.exit(1);
+if(args[0]==='system' && ${stallDocker}) {
+ fs.writeFileSync(path.join(root,'stalled'),String(process.pid)); process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);
+} else if(args.includes('workbench.role=agent')) {
+ const mount=args.find(a=>a.startsWith('type=bind,src=') && a.endsWith('dst=/repo'));
+ fs.writeFileSync(path.join(mount.slice(14,-10),'saved.txt'),'saved edit\\n');
+ fs.writeFileSync(path.join(root,'agent'),String(process.pid));
+ console.log(JSON.stringify({type:'thread.started',thread_id:'native-fixture'}));
+ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Saved edit.'}}));
+ process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),100)); setInterval(()=>{},1000);
+} else if(args[0]==='stop') {
+ fs.writeFileSync(path.join(root,'interrupted'),'yes');
+ if(fs.existsSync(path.join(root,'agent'))) {try{process.kill(Number(fs.readFileSync(path.join(root,'agent'))),'SIGTERM')}catch{}}
+} else if(args[0]==='inspect') console.log('true');
+`;
+  writeFileSync(resolve(root, "docker"), script);
+  chmodSync(resolve(root, "docker"), 0o755);
+  writeFileSync(
+    resolve(root, "fixture-auth.json"),
+    JSON.stringify({
+      tokens: { access_token: "fixture-only", account_id: "fixture" },
+    }),
+  );
+  const requests: { path: string; body: any }[] = [];
+  const api = createServer(async (req, res) => {
+    let data = "";
+    for await (const b of req) data += b;
+    const path = req.url!.replace("/api/worker", ""),
+      body = JSON.parse(data || "{}");
+    requests.push({ path, body });
+    try {
+      const value = await handler(path, body);
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify(
+          value === undefined
+            ? ["/environments", "/deliveries", "/titles"].includes(path)
+              ? []
+              : path === "/claim"
+                ? null
+                : {}
+            : value,
+        ),
+      );
+    } catch {
+      res.statusCode = 500;
+      res.end('{"error":"fixture failure"}');
+    }
+  });
+  await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+  const port = (api.address() as { port: number }).port;
+  const c = spawn(process.execPath, ["--import", "tsx", "server/worker.ts"], {
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    env: {
+      PATH: root + ":" + process.env.PATH,
+      WORKER_TOKEN: "fixture",
+      WORKSPACE_URL: `http://127.0.0.1:${port}`,
+      WORKER_PORT: "0",
+      EXECUTION_DIR: resolve(root, "runtime"),
+      CODEX_AUTH_FILE: resolve(root, "fixture-auth.json"),
+      SHUTDOWN_FIXTURE_ROOT: root,
+    },
+  });
+  let output = "";
+  c.stdout!.on("data", (b) => (output += b));
+  c.stderr!.on("data", (b) => (output += b));
+  return {
+    c,
+    root,
+    requests,
+    output: () => output,
+    close: async () => {
+      await reap(c);
+      api.closeAllConnections();
+      await new Promise<void>((done) => api.close(() => done()));
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test(
+  "idle worker and a blocked session need no active turn to stop cleanly",
+  { skip: process.platform === "win32" },
+  async () => {
+    const w = await worker((path) =>
+      path === "/environments"
+        ? [
+            {
+              session: { id: "blocked", writer: null, status: "blocked" },
+              project: {},
+              environment: {
+                status: "new",
+                definition: defaultDefinition(),
+                lastUsedAt: new Date().toISOString(),
+              },
+            },
+          ]
+        : undefined,
+    );
+    try {
+      await until(() => w.requests.some((r) => r.path === "/claim"));
+      assert.equal(await within(stopChild(w.c, { graceMs: 3000 })), false);
+      assert.equal(w.c.exitCode, 0, w.output());
+      assert.equal(
+        w.requests.filter(
+          (r) => r.path === "/status" && r.body.status === "stopping",
+        ).length,
+        1,
+      );
+    } finally {
+      await w.close();
+    }
+  },
+);
+
+test(
+  "a claim returned during shutdown is paused without preparing or launching it",
+  { skip: process.platform === "win32" },
+  async () => {
+    let release!: (value: unknown) => void;
+    const claim = new Promise((done) => (release = done));
+    const w = await worker((path) => (path === "/claim" ? claim : undefined));
+    try {
+      await until(() => w.requests.some((r) => r.path === "/claim"));
+      const stopped = stopChild(w.c, { graceMs: 3000 });
+      await until(() => w.requests.some((r) => r.body.status === "stopping"));
+      release({ execution: { id: "late-claim", leaseToken: "fixture-lease" } });
+      assert.equal(await within(stopped), false);
+      assert.equal(w.c.exitCode, 0, w.output());
+      const completed = w.requests.find(
+        (r) => r.path === "/executions/late-claim/complete",
+      )!;
+      assert.equal(completed.body.status, "paused");
+      assert.equal(completed.body.leaseToken, "fixture-lease");
+      assert.equal(
+        existsSync(resolve(w.root, "runtime/sessions/late-claim")),
+        false,
+      );
+    } finally {
+      release(null);
+      await w.close();
+    }
+  },
+);
+
+test(
+  "stalled idle maintenance is forcibly bounded without deleting durable session state",
+  { skip: process.platform === "win32" },
+  async () => {
+    const w = await worker(() => undefined, true);
+    try {
+      mkdirSync(resolve(w.root, "runtime"), { recursive: true });
+      const saved = resolve(w.root, "runtime/saved-state.json");
+      writeFileSync(saved, '{"checkpoint":"retained"}');
+      await until(() => existsSync(resolve(w.root, "stalled")));
+      assert.equal(await within(stopChild(w.c, { graceMs: 300 })), true);
+      assert.equal(readFileSync(saved, "utf8"), '{"checkpoint":"retained"}');
+      await until(() => w.c.stdout!.destroyed && w.c.stderr!.destroyed);
+    } finally {
+      await w.close();
+    }
+  },
+);
+
+test(
+  "active turn saves its edit and native continuation before recording paused completion",
+  { skip: process.platform === "win32" },
+  async () => {
+    const definition = {
+      ...defaultDefinition(),
+      setup: "",
+      start: "",
+      test: "",
+      ports: [],
+    };
+    const job = {
+      execution: {
+        id: "active-execution",
+        kind: "turn",
+        harness: "codex",
+        model: "fixture",
+        effort: "low",
+        editable: true,
+        leaseToken: "fixture-lease",
+        createdAt: new Date().toISOString(),
+        attempt: 1,
+      },
+      session: {
+        id: "active-session",
+        title: "Fixture",
+        readOnly: false,
+        writer: "agent",
+        contextDocumentIds: [],
+      },
+      environment: { definition, branch: "workbench/active-session" },
+      project: {
+        id: "fixture-project",
+        name: "Fixture",
+        documents: [],
+        instructions: "",
+        repositories: [],
+        definition,
+      },
+      artifacts: [],
+      messages: [],
+    };
+    let claimed = false;
+    const w = await worker((path, body) => {
+      if (path === "/claim" && !claimed) {
+        claimed = true;
+        return job;
+      }
+      if (path.endsWith("/context"))
+        return { diagnostics: {}, session: job.session };
+      // The status endpoint cannot delay interruption of the active harness.
+      if (path === "/status" && body.status === "stopping")
+        return until(() => existsSync(resolve(w.root, "interrupted"))).then(
+          () => ({}),
+        );
+    });
+    try {
+      await until(() => existsSync(resolve(w.root, "agent"))).catch(() => {
+        throw new Error(
+          w.output() +
+            "\n" +
+            w.requests
+              .filter((r) => r.body.error)
+              .map((r) => r.body.error)
+              .join("\n"),
+        );
+      });
+      const stopped = stopChild(w.c, { graceMs: 4000 });
+      assert.equal(await within(stopped), false);
+      assert.equal(w.c.exitCode, 0, w.output());
+      const completed = w.requests.find(
+        (r) => r.path === "/executions/active-execution/complete",
+      )!;
+      assert.equal(completed.body.status, "paused", w.output());
+      assert.equal(completed.body.sessionId, "native-fixture");
+      const runtime = new Runtime({
+        root: resolve(w.root, "runtime"),
+        repositoryRoot: w.root,
+        image: "fixture",
+      });
+      assert.equal(
+        readFileSync(
+          resolve(runtime.repo(job.session.id), "saved.txt"),
+          "utf8",
+        ),
+        "saved edit\n",
+      );
+      assert.equal(
+        await runtime.git(job.session.id, [
+          "show",
+          `${completed.body.revision}:saved.txt`,
+        ]),
+        "saved edit",
+      );
+      assert.ok(
+        w.requests.some(
+          (r) => r.body.checkpoint?.revision === completed.body.revision,
+        ),
+      );
+    } finally {
+      await w.close();
+    }
+  },
+);
+
+test(
+  "the worker's own deadline reports the stalled phase and exits before the launcher deadline",
+  { timeout: 65000, skip: process.platform === "win32" },
+  async () => {
+    const w = await worker(() => undefined, true);
+    try {
+      await until(() => existsSync(resolve(w.root, "stalled")));
+      assert.equal(await within(stopChild(w.c), 60000), false);
+      assert.equal(w.c.exitCode, 1);
+      assert.match(
+        w.output(),
+        /shutdown timed out while finishing background work/,
+      );
+      await until(() => w.c.stdout!.destroyed && w.c.stderr!.destroyed);
+    } finally {
+      await w.close();
+    }
+  },
+);
+
+test(
+  "Ctrl+C closes a disposable launcher and its application while retaining its database",
+  { skip: process.platform === "win32" },
+  async () => {
+    const { loadLocal } = await import("../server/local.ts");
+    const { createServer: portProbe } = await import("node:net");
+    mkdirSync(resolve(".local"), { recursive: true });
+    const home = mkdtempSync(resolve(".local/shutdown-launcher-"));
+    const probe = portProbe();
+    await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>((done) => probe.close(() => done()));
+    const config = loadLocal(process.cwd(), {
+      WORKBENCH_HOME: home,
+      OPEN_BROWSER: "false",
+    });
+    // Never print the generated profile or owner key.
+    writeFileSync(
+      config.envFile,
+      readFileSync(config.envFile, "utf8").replace("PORT=3080", `PORT=${port}`),
+    );
+    const c = spawn(
+      process.execPath,
+      ["--import", "tsx", "scripts/local.ts", "start"],
+      {
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          PATH: process.env.PATH,
+          WORKBENCH_HOME: home,
+          OPEN_BROWSER: "false",
+          AUTO_UPDATE: "false",
+          HOST: "127.0.0.1",
+        },
+      },
+    );
+    let output = "";
+    c.stdout!.on("data", (b) => (output += b));
+    c.stderr!.on("data", (b) => (output += b));
+    try {
+      await until(() => output.includes("Press Ctrl+C to stop.")).catch(() => {
+        throw new Error(output);
+      });
+      c.kill("SIGINT");
+      await within(waitExit(c));
+      assert.equal(c.exitCode, 0, output);
+      assert.match(output, /Stopping the worker before closing the workspace/);
+      assert.equal(
+        existsSync(resolve(config.dataDir, "workbench.sqlite")),
+        true,
+      );
+      await assert.rejects(
+        fetch(`http://127.0.0.1:${port}/api/health`, {
+          signal: AbortSignal.timeout(1000),
+        }),
+      );
+    } finally {
+      await reap(c);
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+);

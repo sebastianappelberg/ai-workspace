@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import type { WebSocket } from "ws";
 import { Runtime } from "./runtime.ts";
 import { redact } from "./domain.ts";
+import { stopChild } from "./child-process.ts";
 // The PTY lives in the development container. Docker stdin transports resize and input messages.
 export const terminalScript = `import os,pty,sys,select,json,fcntl,termios,struct,signal
 pid,fd=pty.fork()
@@ -59,7 +60,10 @@ export class Terminals {
           "-c",
           terminalScript,
         ],
-        { stdio: ["pipe", "pipe", "pipe"] },
+        {
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+        },
       );
       s = { child, clients: new Set(), output: "" };
       this.states.set(id, s);
@@ -110,11 +114,10 @@ export class Terminals {
     const s = this.states.get(id);
     if (!s) return;
     for (const client of s.clients) client.close();
+    const closed = new Promise<void>((done) => s.child.once("close", done));
     s.child.stdin.end();
-    s.child.kill("SIGTERM");
-    await new Promise<void>((resolve) =>
-      s.child.once("close", () => resolve()),
-    );
+    await stopChild(s.child, { graceMs: 2000 });
+    await closed;
   }
   async stop() {
     for (const id of this.states.keys()) await this.close(id);
