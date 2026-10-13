@@ -24,6 +24,7 @@ import {
 } from "./execution.ts";
 import {
   contextFor,
+  contextParts,
   promptFor,
   turnCommitMessage,
   shouldRunFullTests,
@@ -751,6 +752,7 @@ async function execute(job: Job) {
         resumed: !!native,
         messages: supplied.messages.length,
         artifacts: supplied.artifacts.length,
+        ...contextParts(supplied),
       };
       capabilities.set(cap, { job, expires: Date.now() + 2 * 3600_000 });
       const snapshot =
@@ -911,6 +913,7 @@ async function execute(job: Job) {
       parsed.nativeId ||= nativeId;
       parsed.output ||= latestReply;
       usage = meter.usage();
+      context.tools = meter.tools();
       // Codex reports the thread's running total; its rollout separates this run.
       if (e.harness === "codex") {
         const rollout =

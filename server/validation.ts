@@ -251,10 +251,18 @@ export const tokenUsageSchema = z.object({
   peakContext: tokens.optional(),
   opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
 });
+const contextPart = z.object({
+  name: z.string().max(300),
+  bytes: tokens,
+  calls: tokens.optional(),
+});
 export const executionContextSchema = z.object({
   bytes: tokens,
   promptBytes: tokens,
   resumed: z.boolean(),
   messages: tokens,
   artifacts: tokens,
+  sections: z.array(contextPart).max(50).optional(),
+  largest: z.array(contextPart).max(50).optional(),
+  tools: z.array(contextPart).max(50).optional(),
 });

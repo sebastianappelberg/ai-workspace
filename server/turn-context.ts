@@ -1,4 +1,4 @@
-import type { Job } from "../shared/types.ts";
+import type { ContextPart, Job } from "../shared/types.ts";
 import { themeColors, themeFormat, themeMime } from "../shared/theme.ts";
 import {
   proposalActions,
@@ -88,6 +88,46 @@ export function contextFor(
       worker: diagnostics.worker,
     },
     ...(workspace !== undefined && { workspace }),
+  };
+}
+const jsonBytes = (value: unknown) =>
+  Buffer.byteLength(JSON.stringify(value, null, 2) ?? "");
+function itemLabel(item: any, index: number) {
+  if (item?.name)
+    return `${item.kind ? `${item.kind} ` : ""}“${String(item.name).slice(0, 100)}”`;
+  if (item?.role) return `${item.role} message ${index + 1}`;
+  return `item ${index + 1}`;
+}
+/**
+ * What a context file is made of: the size of each top-level section and of the
+ * largest items within them, such as one artifact or one diagnostics entry.
+ */
+export function contextParts(context: Record<string, unknown>): {
+  sections: ContextPart[];
+  largest: ContextPart[];
+} {
+  const bySize = (a: ContextPart, b: ContextPart) => b.bytes - a.bytes;
+  const entries = Object.entries(context).filter(([, v]) => v !== undefined);
+  return {
+    sections: entries
+      .map(([name, v]) => ({ name, bytes: jsonBytes(v) }))
+      .sort(bySize),
+    largest: entries
+      .flatMap(([name, v]) =>
+        Array.isArray(v)
+          ? v.map((x, i) => ({
+              name: `${name}: ${itemLabel(x, i)}`,
+              bytes: jsonBytes(x),
+            }))
+          : v && typeof v === "object"
+            ? Object.entries(v).map(([key, x]) => ({
+                name: `${name}.${key}`,
+                bytes: jsonBytes(x),
+              }))
+            : [],
+      )
+      .sort(bySize)
+      .slice(0, 8),
   };
 }
 // Owners apply agent-proposed palettes to their workspace from the artifact; agents never change settings.

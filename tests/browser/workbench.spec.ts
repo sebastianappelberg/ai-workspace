@@ -1716,6 +1716,15 @@ test("activity panel streams the harness's full processing and opens from the pr
           resumed: true,
           messages: 2,
           artifacts: 1,
+          sections: [
+            { name: "artifacts", bytes: 8000 },
+            { name: "diagnostics", bytes: 3000 },
+          ],
+          largest: [{ name: "artifacts: test “npm test”", bytes: 6000 }],
+          tools: [
+            { name: "Bash", bytes: 40_000, calls: 9 },
+            { name: "Context files", bytes: 12_000, calls: 1 },
+          ],
         },
       },
     },
@@ -1730,6 +1739,23 @@ test("activity panel streams the harness's full processing and opens from the pr
   await page.getByText("Token usage", { exact: true }).click();
   const row = page.locator(".usage-table tbody tr");
   await expect(row).toHaveCount(1);
+  const breakdown = page.locator(".context-breakdown");
+  await expect(
+    breakdown.getByText("Largest request: 49k tokens."),
+  ).toBeVisible();
+  const largest = breakdown.getByRole("list", { name: "Largest request" });
+  await expect(largest.getByText("Bash results (9)")).toBeVisible();
+  await expect(
+    largest.getByRole("listitem").filter({ hasText: "Harness and earlier" }),
+  ).toContainText("29k");
+  await expect(
+    breakdown
+      .getByRole("list", { name: "Largest items" })
+      .getByText("artifacts: test “npm test”"),
+  ).toBeVisible();
+  await expect(
+    breakdown.getByText("context.json: ≈3k tokens if read in full."),
+  ).toBeVisible();
   for (const cell of ["1. turn", "Resumed · 93%", "48k", "93%", "12 KB"])
     await expect(
       row.getByRole("cell", { name: cell, exact: true }),

@@ -73,8 +73,10 @@ import {
 import {
   addUsage,
   cacheHitRate,
+  estimateTokens,
   formatTokens,
   promptTokens,
+  requestBreakdown,
   usageLine,
 } from "../shared/usage.ts";
 import {
@@ -3834,9 +3836,107 @@ function TokenUsagePanel({ view }: { view: SessionView }) {
               )}
             </tbody>
           </table>
+          <ContextBreakdown executions={view.executions} />
         </>
       )}
     </details>
+  );
+}
+function Breakdown({
+  label,
+  parts,
+}: {
+  label: string;
+  parts: { name: string; tokens: number; estimated?: boolean }[];
+}) {
+  const total = parts.reduce((sum, part) => sum + part.tokens, 0) || 1;
+  return (
+    <ul className="breakdown" aria-label={label}>
+      {parts.map((part, i) => (
+        <li key={i}>
+          <span className="breakdown-name" title={part.name}>
+            {part.name}
+          </span>
+          <span className="breakdown-bar">
+            <span style={{ width: `${(100 * part.tokens) / total}%` }} />
+          </span>
+          <span className="breakdown-tokens">
+            {part.estimated ? "≈" : ""}
+            {formatTokens(part.tokens)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+/** What one turn's context consisted of, to see where tokens go. */
+function ContextBreakdown({
+  executions,
+}: {
+  executions: SessionView["executions"];
+}) {
+  const turns = executions
+    .map((x, i) => ({ x, label: `${i + 1}. ${x.kind}` }))
+    .filter(({ x }) => x.context?.sections);
+  const [chosen, setChosen] = useState<string>();
+  const turn = turns.find(({ x }) => x.id === chosen) ?? turns.at(-1);
+  if (!turn) return null;
+  const { x } = turn;
+  const request = requestBreakdown(x);
+  const file = (parts: { name: string; bytes: number }[] = []) =>
+    parts.map((part) => ({
+      name: part.name,
+      tokens: estimateTokens(part.bytes),
+      estimated: true,
+    }));
+  return (
+    <div className="context-breakdown">
+      <div className="breakdown-heading">
+        <h4>Context breakdown</h4>
+        <Select
+          aria-label="Breakdown turn"
+          value={x.id}
+          onChange={(e) => setChosen(e.target.value)}
+        >
+          {turns
+            .map((t) => (
+              <option key={t.x.id} value={t.x.id}>
+                {t.label}
+              </option>
+            ))
+            .reverse()}
+        </Select>
+      </div>
+      {request && (
+        <>
+          <p>Largest request: {formatTokens(x.usage!.peakContext!)} tokens.</p>
+          <Breakdown label="Largest request" parts={request} />
+        </>
+      )}
+      <p>
+        context.json: ≈{formatTokens(estimateTokens(x.context!.bytes))} tokens
+        if read in full
+        {x.context!.tools?.some((t) => t.name === "Context files")
+          ? ""
+          : "; this turn did not read it"}
+        .
+      </p>
+      <Breakdown
+        label="context.json sections"
+        parts={file(x.context!.sections)}
+      />
+      {!!x.context!.largest?.length && (
+        <>
+          <p>Largest items</p>
+          <Breakdown label="Largest items" parts={file(x.context!.largest)} />
+        </>
+      )}
+      <p className="hint">
+        ≈ marks sizes estimated at four bytes per token; the rest is reported by
+        the provider. Tool results count what each tool returned during the
+        turn, including reads of the context files.
+      </p>
+    </div>
   );
 }
 const activityLabels: Record<Activity["kind"], string> = {

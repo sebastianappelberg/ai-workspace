@@ -1,4 +1,9 @@
-import type { ActivityKind, Provider, TokenUsage } from "../shared/types.ts";
+import type {
+  ActivityKind,
+  ContextPart,
+  Provider,
+  TokenUsage,
+} from "../shared/types.ts";
 import { addUsage, promptTokens } from "../shared/usage.ts";
 export interface ProviderResult {
   output: string;
@@ -66,13 +71,24 @@ const withRequests = (total: Tokens, requests: Tokens[], calls?: number) => ({
  * accumulate over a resumed conversation. Codex's turn.completed usage is the
  * thread's running total, so it is this run's usage only for a new thread;
  * codexRolloutUsage measures resumed threads.
+ *
+ * It also sizes what each tool returned into the conversation. Reads of the
+ * workbench's /context files count as "Context files". Images are not sized.
  */
 export class UsageMeter {
   private requests = new Map<string, Tokens>();
   private current?: Tokens;
   private total?: Tokens;
   private turns?: number;
+  private toolNames = new Map<string, string>();
+  private toolResults = new Map<string, ContextPart>();
   constructor(private harness: Provider) {}
+  private returned(name: string, text: string) {
+    const part = this.toolResults.get(name) ?? { name, bytes: 0, calls: 0 };
+    part.bytes += Buffer.byteLength(text);
+    part.calls! += 1;
+    this.toolResults.set(name, part);
+  }
   line(line: string) {
     let e: any;
     try {
@@ -84,8 +100,35 @@ export class UsageMeter {
     if (this.harness === "codex") {
       if (e.type === "turn.completed" && e.usage)
         this.total = codexTokens(e.usage);
+      const item = e.type === "item.completed" ? e.item : undefined;
+      if (item?.type === "command_execution")
+        this.returned(
+          contextRead(item.command) ? "Context files" : "Shell",
+          String(item.aggregated_output ?? ""),
+        );
+      else if (item?.type === "mcp_tool_call")
+        this.returned(
+          `MCP ${item.tool ?? "tool"}`,
+          JSON.stringify(item.result ?? item.error ?? ""),
+        );
+      else if (item?.type === "web_search")
+        this.returned("Web search", JSON.stringify(item));
       return;
     }
+    if (e.type === "assistant" && Array.isArray(e.message?.content))
+      for (const b of e.message.content)
+        if (b?.type === "tool_use" && b.id)
+          this.toolNames.set(
+            b.id,
+            contextRead(b.input) ? "Context files" : String(b.name),
+          );
+    if (e.type === "user" && Array.isArray(e.message?.content))
+      for (const b of e.message.content)
+        if (b?.type === "tool_result")
+          this.returned(
+            this.toolNames.get(b.tool_use_id) ?? "Tool",
+            resultText(b.content),
+          );
     const event = e.type === "stream_event" ? e.event : undefined;
     if (event?.type === "message_start" && event.message?.usage) {
       this.current = claudeTokens(event.message.usage);
@@ -111,7 +154,15 @@ export class UsageMeter {
       );
     return total && withRequests(total, requests, this.turns);
   }
+  /** Bytes each tool returned, largest first. */
+  tools(): ContextPart[] {
+    return [...this.toolResults.values()].sort((a, b) => b.bytes - a.bytes);
+  }
 }
+const contextRead = (input: unknown) =>
+  /\/context\//.test(
+    typeof input === "string" ? input : JSON.stringify(input ?? ""),
+  );
 /**
  * One run's usage from a Codex rollout file, given its content before the run
  * ("" for a new thread) and what the run appended. Its token_count events carry

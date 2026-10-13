@@ -226,6 +226,18 @@ export interface ExecutionContext {
   resumed: boolean;
   messages: number;
   artifacts: number;
+  /** context.json's top-level sections, largest first. */
+  sections?: ContextPart[];
+  /** context.json's largest single items, such as one artifact. */
+  largest?: ContextPart[];
+  /** What the run's tools returned into the conversation, per tool. */
+  tools?: ContextPart[];
+}
+export interface ContextPart {
+  name: string;
+  bytes: number;
+  /** Tool calls that returned these bytes. */
+  calls?: number;
 }
 export type ActivityKind =
   | "thinking"

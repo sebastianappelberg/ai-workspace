@@ -17,6 +17,7 @@ import type {
   Origin,
   TokenUsage,
   ExecutionContext,
+  ContextPart,
 } from "../shared/types.ts";
 import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
 import { addUsage } from "../shared/usage.ts";
@@ -88,6 +89,8 @@ export function inferIntent(text: string): Message["intent"] {
     return "edit";
   return "discuss";
 }
+const redactParts = (parts?: ContextPart[]) =>
+  parts?.map((part) => ({ ...part, name: redact(part.name) }));
 export class Domain {
   constructor(public store: Store) {
     if (!store.get("settings", "settings"))
@@ -1055,7 +1058,14 @@ export class Domain {
         sessionIdNative: result.sessionId,
         actualModel: result.actualModel,
         usage: addUsage(e.usage, result.usage),
-        context: result.context ?? e.context,
+        context: result.context
+          ? {
+              ...result.context,
+              sections: redactParts(result.context.sections),
+              largest: redactParts(result.context.largest),
+              tools: redactParts(result.context.tools),
+            }
+          : e.context,
         error: redact(result.error || "").slice(-5000) || undefined,
         retryAt: result.retryAt,
         leaseToken: undefined,

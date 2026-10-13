@@ -1,4 +1,4 @@
-import type { TokenUsage } from "./types.ts";
+import type { ExecutionContext, TokenUsage } from "./types.ts";
 
 /** Every prompt token, whether the cache served it, stored it or neither. */
 export const promptTokens = (u: TokenUsage) =>
@@ -60,4 +60,65 @@ export function usageLine(u: TokenUsage): string {
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+/** Rough token count of text: about four bytes per token for English, code and JSON. */
+export const estimateTokens = (bytes: number) => Math.round(bytes / 4);
+
+export interface BreakdownPart {
+  name: string;
+  tokens: number;
+  /** Sized from bytes rather than reported by the provider. */
+  estimated: boolean;
+}
+/**
+ * What a turn's largest request held. The harness's own part comes from the
+ * measured first request; the workbench instructions and tool results are
+ * estimated from their size; whatever the parts don't explain is left over.
+ */
+export function requestBreakdown(e: {
+  usage?: TokenUsage;
+  context?: ExecutionContext;
+}): BreakdownPart[] | undefined {
+  const { usage, context } = e;
+  if (!usage?.peakContext || !context) return;
+  const instructions = estimateTokens(context.promptBytes);
+  const parts: BreakdownPart[] = [];
+  if (usage.opening)
+    parts.push({
+      name: context.resumed
+        ? "Harness and earlier conversation"
+        : "Harness system prompt and tools",
+      tokens: Math.max(0, usage.opening.prompt - instructions),
+      estimated: false,
+    });
+  parts.push({
+    name: "Workbench instructions",
+    tokens: instructions,
+    estimated: true,
+  });
+  const tools = context.tools ?? [];
+  for (const tool of tools.slice(0, 6))
+    parts.push({
+      name: `${tool.name} results${tool.calls ? ` (${tool.calls})` : ""}`,
+      tokens: estimateTokens(tool.bytes),
+      estimated: true,
+    });
+  const otherTools = tools.slice(6).reduce((sum, t) => sum + t.bytes, 0);
+  if (otherTools)
+    parts.push({
+      name: "Other tool results",
+      tokens: estimateTokens(otherTools),
+      estimated: true,
+    });
+  parts.push({
+    name: "Agent output and reasoning",
+    tokens: usage.output,
+    estimated: false,
+  });
+  const rest =
+    usage.peakContext - parts.reduce((sum, part) => sum + part.tokens, 0);
+  if (rest > 0)
+    parts.push({ name: "Not attributed", tokens: rest, estimated: true });
+  return parts;
 }

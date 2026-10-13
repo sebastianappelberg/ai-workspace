@@ -7,7 +7,12 @@ import {
   progressEvent,
   UsageMeter,
 } from "../server/providers.ts";
-import { addUsage, cacheHitRate, usageLine } from "../shared/usage.ts";
+import {
+  addUsage,
+  cacheHitRate,
+  requestBreakdown,
+  usageLine,
+} from "../shared/usage.ts";
 
 const log = (...events: unknown[]) =>
   events.map((e) => JSON.stringify(e)).join("\n");
@@ -392,4 +397,92 @@ test("usage totals add runs and describe the cache hit rate", () => {
     "20k in · 90% cached · 1k out · 5 calls · peak 8k",
   );
   assert.equal(addUsage(undefined, run), run);
+});
+
+test("tool results are sized per tool, with reads of the context files apart", () => {
+  const claude = new UsageMeter("claude");
+  const use = (id: string, name: string, input: object) => ({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id, name, input }] },
+  });
+  const result = (id: string, content: unknown) => ({
+    type: "user",
+    message: { content: [{ type: "tool_result", tool_use_id: id, content }] },
+  });
+  for (const e of [
+    use("1", "Bash", { command: "cat /context/context.json" }),
+    result("1", "x".repeat(3000)),
+    use("2", "Read", { file_path: "/repo/server/a.ts" }),
+    // Assistant events repeat a message's blocks; a tool is named once.
+    use("2", "Read", { file_path: "/repo/server/a.ts" }),
+    result("2", [{ type: "text", text: "y".repeat(800) }]),
+    use("3", "Read", { file_path: "/repo/server/b.ts" }),
+    result("3", "z".repeat(200)),
+  ])
+    claude.line(JSON.stringify(e));
+  assert.deepEqual(claude.tools(), [
+    { name: "Context files", bytes: 3000, calls: 1 },
+    { name: "Read", bytes: 1000, calls: 2 },
+  ]);
+  const codex = new UsageMeter("codex");
+  for (const item of [
+    {
+      type: "command_execution",
+      command: "bash -lc 'npm test'",
+      aggregated_output: "ok".repeat(100),
+    },
+    {
+      type: "command_execution",
+      command:
+        "python3 -c 'import json; json.load(open(\"/context/context.json\"))'",
+      aggregated_output: "{}",
+    },
+  ])
+    codex.line(JSON.stringify({ type: "item.completed", item }));
+  assert.deepEqual(codex.tools(), [
+    { name: "Shell", bytes: 200, calls: 1 },
+    { name: "Context files", bytes: 2, calls: 1 },
+  ]);
+});
+
+test("a turn's largest request is broken into harness, instructions, tools, output and the rest", () => {
+  const usage = {
+    input: 10,
+    cacheRead: 60_000,
+    cacheWrite: 5000,
+    output: 3000,
+    reasoning: 0,
+    calls: 8,
+    peakContext: 40_000,
+    opening: { prompt: 20_000, cacheRead: 18_000 },
+  };
+  const context = {
+    bytes: 30_000,
+    promptBytes: 8000,
+    resumed: false,
+    messages: 1,
+    artifacts: 2,
+    tools: [
+      { name: "Read", bytes: 24_000, calls: 3 },
+      { name: "Context files", bytes: 12_000, calls: 1 },
+    ],
+  };
+  assert.deepEqual(requestBreakdown({ usage, context }), [
+    {
+      name: "Harness system prompt and tools",
+      tokens: 18_000,
+      estimated: false,
+    },
+    { name: "Workbench instructions", tokens: 2000, estimated: true },
+    { name: "Read results (3)", tokens: 6000, estimated: true },
+    { name: "Context files results (1)", tokens: 3000, estimated: true },
+    { name: "Agent output and reasoning", tokens: 3000, estimated: false },
+    { name: "Not attributed", tokens: 8000, estimated: true },
+  ]);
+  assert.equal(
+    requestBreakdown({ usage, context: { ...context, resumed: true } })?.[0]
+      .name,
+    "Harness and earlier conversation",
+  );
+  assert.equal(requestBreakdown({ usage }), undefined);
 });

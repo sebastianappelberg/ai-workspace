@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   contextFor,
+  contextParts,
   promptFor,
   turnCommitMessage,
   shouldRunFullTests,
@@ -163,4 +164,36 @@ test("the running change summary is always in context and only writable turns ar
   assert.doesNotMatch(promptFor(j), /operation summary/);
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /operation summary/);
+});
+
+test("context parts size each section and name the largest items", () => {
+  const value = {
+    ...contextFor(job(), { worker: { status: "ready" } }, { status: "ready" }),
+    artifacts: [
+      { kind: "test", name: "npm test", content: "x".repeat(5000) },
+      { kind: "diff", name: "Current changes", content: "y".repeat(800) },
+    ],
+  };
+  const { sections, largest } = contextParts(value);
+  const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v, null, 2));
+  assert.deepEqual(sections[0], {
+    name: "artifacts",
+    bytes: bytes(value.artifacts),
+  });
+  assert.ok(sections.some((s) => s.name === "messages"));
+  // Undefined sections, such as a missing summary, are left out.
+  assert.ok(!sections.some((s) => s.name === "summary"));
+  assert.deepEqual(largest.slice(0, 2), [
+    {
+      name: "artifacts: test “npm test”",
+      bytes: bytes(value.artifacts[0]),
+    },
+    {
+      name: "artifacts: diff “Current changes”",
+      bytes: bytes(value.artifacts[1]),
+    },
+  ]);
+  assert.ok(largest.some((p) => p.name === "messages: user message 1"));
+  assert.ok(largest.some((p) => p.name === "diagnostics.worker"));
+  assert.ok(largest.length <= 8);
 });
