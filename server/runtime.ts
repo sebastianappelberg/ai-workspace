@@ -428,7 +428,13 @@ export class Runtime {
           startup.steps.push({ name: title, elapsedMs: Date.now() - started });
         notify(title, detail);
       };
-      if (!state?.baseRevision) phase("Cloning the repository");
+      // Sessions without a repository start from an empty checkout.
+      if (!state?.baseRevision)
+        phase(
+          project.repositories.some((r) => r.id === session.repositoryId)
+            ? "Cloning the repository"
+            : "Creating an empty checkout",
+        );
       const base =
         state?.baseRevision ??
         (await this.initialize(id, project, session.repositoryId, token));

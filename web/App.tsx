@@ -2792,7 +2792,7 @@ function Workbench({
                         className="text-button origin-link"
                         onClick={() => open(m.focus!.sessionId)}
                       >
-                        about “
+                        while viewing “
                         {state.sessions.find((x) => x.id === m.focus!.sessionId)
                           ?.title || "a session"}
                         ”

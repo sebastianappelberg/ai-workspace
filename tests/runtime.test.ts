@@ -845,8 +845,9 @@ test("preparation reports only the steps that run", async () => {
     const phase = (title: string, detail?: string) =>
       steps.push(detail ? `${title}: ${detail}` : title);
     await r.prepareChecked(fixtureSession("s", definition), undefined, phase);
+    // Without a repository nothing is cloned.
     assert.deepEqual(steps, [
-      "Cloning the repository",
+      "Creating an empty checkout",
       "Preparing session data and network",
       "Starting the runtime container: workspace-agent:local",
       "Running setup: go mod download",

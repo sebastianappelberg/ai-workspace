@@ -2395,7 +2395,9 @@ test("the pinned Workspace starts sessions, answers ⌘K questions about the vie
     .getByRole("article")
     .filter({ hasText: "Why is this preview blank?" });
   await expect(
-    question.getByRole("button", { name: "about “Plan the apple rows”" }),
+    question.getByRole("button", {
+      name: "while viewing “Plan the apple rows”",
+    }),
   ).toBeVisible();
   await expect(page.getByRole("tab", { name: "Preview" })).toHaveCount(0);
   await expect(page.getByRole("tab", { name: "Artifacts" })).toBeVisible();
