@@ -416,7 +416,7 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
     0,
   );
 });
-test("Ask Workspace continues the latest workspace session with the session the owner was viewing", async () => {
+test("each Ask Workspace question starts its own Workspace session about the session the owner was viewing", async () => {
   const { request, target, workspace, store } = setup();
   const first = await request("/api/workspace/ask", "POST", {
     content: "Why is this preview blank?",
@@ -433,13 +433,20 @@ test("Ask Workspace continues the latest workspace session with the session the 
     content: "And the logs?",
     requestId: "ask-2",
   });
-  assert.equal(again.body.sessionId, ws.id);
+  assert.equal(again.status, 201);
+  assert.notEqual(again.body.sessionId, ws.id);
+  assert.equal(
+    store.require("sessions", again.body.sessionId).projectId,
+    workspace.id,
+  );
+  // A retried request returns the session it already started.
   const retried = await request("/api/workspace/ask", "POST", {
     content: "And the logs?",
     requestId: "ask-2",
   });
-  assert.equal(retried.body.sessionId, ws.id);
-  assert.equal(store.list("messages", { sessionId: ws.id }).length, 2);
+  assert.equal(retried.body.sessionId, again.body.sessionId);
+  assert.equal(store.list("messages", { sessionId: ws.id }).length, 1);
+  assert.equal(store.list("sessions", { projectId: workspace.id }).length, 2);
 });
 test("workspace turns get their own prompt and a bounded view of the workspace, starting from the focused session", async () => {
   const { domain, store, request, target } = setup();

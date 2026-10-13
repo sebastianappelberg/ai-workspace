@@ -894,7 +894,7 @@ export function createWorkspace(
       return value;
     });
   }
-  /** Ask Workspace: the latest workspace session gets the question, or a new one. */
+  /** Ask Workspace: every question starts a new Workspace session. */
   function ask(
     owner: string,
     b: { content: string; requestId: string; focusSessionId?: string },
@@ -907,22 +907,7 @@ export function createWorkspace(
         viewed && viewed.projectId !== wp.id
           ? { sessionId: viewed.id }
           : undefined;
-      const latest = store.list("sessions", {
-        projectId: wp.id,
-        ownerId: owner,
-        archived: false,
-        limit: 1,
-      })[0];
-      if (latest) {
-        domain.message(latest.id, owner, {
-          content: b.content,
-          attachments: [],
-          requestId: b.requestId,
-          mode: latest.readOnly ? "plan" : "build",
-          focus,
-        });
-        return { sessionId: latest.id };
-      }
+      // Each question starts its own conversation.
       const s = domain.createSession(owner, {
         projectId: wp.id,
         prompt: b.content,
