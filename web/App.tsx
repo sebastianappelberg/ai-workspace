@@ -3754,10 +3754,10 @@ function turnStart(e: Pick<Execution, "usage" | "context">) {
   const opening = e.usage?.opening;
   const served =
     opening && opening.prompt
-      ? ` · ${percent(opening.cacheRead / opening.prompt)} cached`
-      : "";
-  if (!e.context) return served ? served.slice(3) : "–";
-  return `${e.context.resumed ? "Resumed" : "Fresh"}${served}`;
+      ? percent(opening.cacheRead / opening.prompt)
+      : undefined;
+  const start = e.context && (e.context.resumed ? "Resumed" : "Fresh");
+  return [start, served].filter(Boolean).join(" · ") || "–";
 }
 function TokenUsagePanel({ view }: { view: SessionView }) {
   const runs = view.executions.filter((x) => x.usage);
@@ -3788,14 +3788,15 @@ function TokenUsagePanel({ view }: { view: SessionView }) {
           </p>
           <p className="hint">
             “In” counts every prompt token, including those the cache served.
-            Peak is the largest single request. A resumed turn that starts with
-            little cached rebuilt its conversation.
+            Start shows whether a turn resumed its conversation and how much of
+            its first request the cache served; a resumed turn that starts with
+            little cached rebuilt its conversation. Peak is the largest single
+            request.
           </p>
           <table className="usage-table">
             <thead>
               <tr>
                 <th>Turn</th>
-                <th>Model</th>
                 <th>Start</th>
                 <th>In</th>
                 <th>Cached</th>
@@ -3809,11 +3810,10 @@ function TokenUsagePanel({ view }: { view: SessionView }) {
               {view.executions.map((x, i) =>
                 x.usage ? (
                   <tr key={x.id}>
-                    <td>
+                    <td title={`${x.harness} · ${x.actualModel || x.model}`}>
                       {i + 1}. {x.kind}
                       {x.attempt > 1 ? ` ×${x.attempt}` : ""}
                     </td>
-                    <td>{x.actualModel || x.model}</td>
                     <td>{turnStart(x)}</td>
                     <td>{formatTokens(promptTokens(x.usage))}</td>
                     <td>{percent(cacheHitRate(x.usage))}</td>
@@ -3938,7 +3938,7 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
       )}
       {run?.usage && (
         <p className="activity-usage">
-          {usageLine(run.usage)} · {turnStart(run)}
+          {usageLine(run.usage)} · start {turnStart(run)}
         </p>
       )}
       <div

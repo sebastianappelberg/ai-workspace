@@ -1691,6 +1691,49 @@ test("activity panel streams the harness's full processing and opens from the pr
   await expect(panel.getByText("1 failing", { exact: true })).toBeVisible();
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
+  // Finished turns show the tokens they used, here and in the session's context.
+  const completed = await request.post(
+    `/api/worker/executions/${execution.id}/complete`,
+    {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: execution.leaseToken,
+        status: "succeeded",
+        output: "Done",
+        usage: {
+          input: 1200,
+          cacheRead: 45_000,
+          cacheWrite: 2000,
+          output: 3100,
+          reasoning: 400,
+          calls: 12,
+          peakContext: 49_000,
+          opening: { prompt: 30_000, cacheRead: 28_000 },
+        },
+        context: {
+          bytes: 12_000,
+          promptBytes: 4000,
+          resumed: true,
+          messages: 2,
+          artifacts: 1,
+        },
+      },
+    },
+  );
+  expect(completed.ok()).toBe(true);
+  await expect(
+    panel.getByText(
+      "48k in · 93% cached · 3.1k out · 12 calls · peak 49k · start Resumed · 93%",
+    ),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Token usage", { exact: true }).click();
+  const row = page.locator(".usage-table tbody tr");
+  await expect(row).toHaveCount(1);
+  for (const cell of ["1. turn", "Resumed · 93%", "48k", "93%", "12 KB"])
+    await expect(
+      row.getByRole("cell", { name: cell, exact: true }),
+    ).toBeVisible();
 });
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,
