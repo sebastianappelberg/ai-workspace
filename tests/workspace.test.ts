@@ -645,3 +645,32 @@ test("environment actions run in the background but are refused, unrecorded, whi
   );
   assert.ok(!calls.some((c) => c.op === "sleep"));
 });
+test("a project the Workspace creates with only some fields keeps the rest, and later turns still start", async () => {
+  const { turn, store } = setup();
+  const first = turn("Add a project called Stockholm philosophy");
+  const created = await first.act("create_project", {
+    name: "Stockholm philosophy",
+    repositories: [{ remote: "acme/stockholm-philosophy" }],
+  });
+  assert.equal(created.status, 200);
+  first.finish();
+  const p = store.require("projects", created.body.projectId);
+  assert.deepEqual(p.documents, []);
+  assert.equal(p.repositories[0].name, "acme/stockholm-philosophy");
+  // The next turn builds its workspace context from that project.
+  const next = turn("Add an online versus in person filter to that project");
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/worker/executions/${next.job.execution.id}/context`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ leaseToken: next.job.execution.leaseToken }),
+    },
+  );
+  assert.equal(r.status, 200);
+  const { workspace } = await r.json();
+  assert.ok(workspace.projects.some((x: any) => x.id === p.id));
+});

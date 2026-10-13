@@ -328,8 +328,12 @@ export function createWorkspace(
         if (Object.keys(rest).length)
           actions.updateProject(owner, p.id, {
             ...rest,
-            documents: b.documents?.map((d: any) => document(p, d)),
-            repositories: b.repositories?.map((r: any) => repository(p, r)),
+            ...(b.documents && {
+              documents: b.documents.map((d: any) => document(p, d)),
+            }),
+            ...(b.repositories && {
+              repositories: b.repositories.map((r: any) => repository(p, r)),
+            }),
           });
         return {
           result: { projectId: p.id },

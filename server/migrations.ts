@@ -30,6 +30,24 @@ export const migrations: Migration[] = [
       if (rows.length < 500) break;
     }
   },
+  // 3. Projects the Workspace created without documents or repositories
+  // lost those lists; every project has both, even when empty.
+  (store) => {
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("projects", { limit: 500, offset });
+      for (const project of rows)
+        if (
+          !Array.isArray(project.documents) ||
+          !Array.isArray(project.repositories)
+        )
+          store.put("projects", {
+            ...project,
+            documents: project.documents ?? [],
+            repositories: project.repositories ?? [],
+          });
+      if (rows.length < 500) break;
+    }
+  },
 ];
 
 export const dataVersion = (store: Store) =>

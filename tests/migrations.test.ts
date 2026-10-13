@@ -88,3 +88,20 @@ test("preview-readiness migration preserves existing environment status, definit
   assert.equal(dataVersion(store), migrations.length);
   store.close();
 });
+test("projects missing their document or repository lists get empty ones", () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const project = domain.createProject("owner", "Stockholm philosophy");
+  const repositories = [
+    { id: "r", name: "a/b", remote: "https://github.com/a/b" },
+  ];
+  const { documents, ...broken } = { ...project, repositories };
+  store.put("projects", broken as any);
+  const intact = domain.createProject("owner", "Intact");
+  migrate(store);
+  const repaired = store.require("projects", project.id);
+  assert.deepEqual(repaired.documents, []);
+  assert.deepEqual(repaired.repositories, repositories);
+  assert.deepEqual(store.require("projects", intact.id), intact);
+  store.close();
+});

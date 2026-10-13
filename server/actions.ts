@@ -135,9 +135,13 @@ export function createActions(
   function updateProject(
     owner: string,
     id: string,
-    b: z.infer<typeof projectPatch>,
+    patch: z.infer<typeof projectPatch>,
   ) {
     const p = domain.project(id, owner);
+    // An absent field leaves the project's value; it never erases it.
+    const b = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined),
+    ) as typeof patch;
     // The Workspace has no repository, application or data of its own.
     if (p.scope) {
       ensure(!b.repositories?.length, "The Workspace holds no repositories");
