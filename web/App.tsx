@@ -38,6 +38,7 @@ import {
   Menu,
   Orbit,
   Undo2,
+  Check,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -64,6 +65,7 @@ import {
 } from "../shared/workspace.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
+import { matchRepositories } from "../shared/repositories.ts";
 import {
   quotaWindowLabel,
   quotaRemaining,
@@ -492,7 +494,14 @@ export default function App() {
         setProjectId(undefined);
         setDialog((current) => (current === "launch" ? null : "launch"));
       }
-      if (e.key === "Escape" && dialog) {
+      if (
+        e.key === "Escape" &&
+        dialog &&
+        !(
+          e.target instanceof HTMLElement &&
+          e.target.hasAttribute("data-escape-clears")
+        )
+      ) {
         e.preventDefault();
         e.stopPropagation();
         setDialog(null);
@@ -1634,27 +1643,35 @@ function ProjectSetup({
   const connected = github.status === "connected";
   // A new project starts from the account's repositories when GitHub is connected.
   const pickFirst = connected && !project;
-  // The connected account's repositories, offered as one-click additions.
+  // The connected account's repositories, reloaded whenever the server's
+  // cached list changes.
   useEffect(() => {
     if (workspace || !connected) return;
     let current = true;
     api<GitHubRepository[]>("/github/repositories")
-      .then((v) => current && setAvailable(v))
+      .then((v) => {
+        if (!current) return;
+        setAvailable(v);
+        setAvailableError("");
+      })
       .catch((e) => current && setAvailableError(e.message));
     return () => {
       current = false;
     };
-  }, [workspace, connected]);
-  const query = remote.trim().toLowerCase();
-  const suggestions = (available || [])
-    .filter(
-      (r) =>
-        !repos.some((x) => x.remote === r.remote) &&
-        (!query ||
-          r.name.toLowerCase().includes(query) ||
-          r.remote.toLowerCase() === query.replace(/\.git$/, "")),
-    )
-    .slice(0, query ? 8 : 5);
+  }, [workspace, connected, github.repositoriesAt]);
+  const listId = useId();
+  // The highlighted row; -1 until the owner types or moves with the arrows.
+  const [active, setActive] = useState(-1);
+  const matches = useMemo(
+    () => matchRepositories(available || [], remote),
+    [available, remote],
+  );
+  useEffect(() => {
+    if (active >= 0)
+      document
+        .getElementById(`${listId}-${active}`)
+        ?.scrollIntoView({ block: "nearest" });
+  }, [active, listId]);
   const usedBy = (remote: string) =>
     projects
       .filter((p) => p.id !== project?.id && !p.scope)
@@ -1667,7 +1684,14 @@ function ProjectSetup({
     if (!project && !name.trim() && !repos.length)
       setName(r.name.split("/")[1]);
     setRemote("");
+    setActive(-1);
     setError("");
+  }
+  // Rows stay in place: choosing an added repository removes it again.
+  function toggle(r: GitHubRepository) {
+    if (repos.some((x) => x.remote === r.remote))
+      setRepos(repos.filter((x) => x.remote !== r.remote));
+    else pick(r);
   }
   function addRepo() {
     let url = remote.trim().replace(/\.git$/, "");
@@ -1749,18 +1773,50 @@ function ProjectSetup({
               <input
                 aria-label="GitHub repository"
                 data-dialog-autofocus={pickFirst || undefined}
+                // While it holds a search, Escape clears it instead of closing.
+                data-escape-clears={remote ? "" : undefined}
                 placeholder={
                   connected
                     ? "Search your repositories, owner/repository or URL"
                     : "owner/repository or GitHub URL"
                 }
+                {...(connected && {
+                  role: "combobox",
+                  "aria-expanded": true,
+                  "aria-controls": listId,
+                  "aria-autocomplete": "list" as const,
+                  "aria-activedescendant":
+                    active >= 0 && matches[active]
+                      ? `${listId}-${active}`
+                      : undefined,
+                })}
                 value={remote}
-                onChange={(e) => setRemote(e.target.value)}
+                onChange={(e) => {
+                  setRemote(e.target.value);
+                  setActive(e.target.value.trim() ? 0 : -1);
+                }}
                 onKeyDown={(e) => {
-                  if (e.key !== "Enter" || !remote.trim()) return;
-                  e.preventDefault();
-                  if (suggestions.length) pick(suggestions[0]);
-                  else addRepo();
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    if (!matches.length) return;
+                    e.preventDefault();
+                    setActive((i) =>
+                      e.key === "ArrowDown"
+                        ? Math.min(i + 1, matches.length - 1)
+                        : Math.max(i - 1, 0),
+                    );
+                  } else if (e.key === "Escape" && remote) {
+                    e.preventDefault();
+                    setRemote("");
+                    setActive(-1);
+                  } else if (e.key === "Enter") {
+                    if (active >= 0 && matches[active]) {
+                      e.preventDefault();
+                      toggle(matches[active]);
+                    } else if (remote.trim()) {
+                      e.preventDefault();
+                      addRepo();
+                    }
+                  }
                 }}
               />
               <button type="button" onClick={addRepo}>
@@ -1768,45 +1824,61 @@ function ProjectSetup({
               </button>
             </div>
             {connected ? (
-              availableError ? (
-                <p className="hint">{availableError}</p>
-              ) : !available ? (
-                <p className="hint">Loading repositories for {github.login}…</p>
-              ) : suggestions.length ? (
+              <>
                 <ul
-                  className="repository-suggestions"
+                  id={listId}
+                  role="listbox"
+                  aria-multiselectable
+                  className="repository-picker"
                   aria-label={`Repositories for ${github.login}`}
+                  aria-busy={!available && !availableError}
                 >
-                  {suggestions.map((r) => {
-                    const used = usedBy(r.remote);
+                  {matches.map((r, i) => {
+                    const used = usedBy(r.remote),
+                      added = repos.some((x) => x.remote === r.remote);
                     return (
-                      <li key={r.remote}>
-                        <button
-                          type="button"
-                          aria-label={`Add ${r.name}`}
-                          onClick={() => pick(r)}
-                        >
-                          <span>
-                            <strong>{r.name}</strong>
-                            {r.private && <small>Private</small>}
-                          </span>
-                          {(used || r.description) && (
-                            <small>
-                              {used ? `Already in ${used}` : r.description}
-                            </small>
-                          )}
-                        </button>
+                      <li
+                        key={r.remote}
+                        id={`${listId}-${i}`}
+                        role="option"
+                        aria-selected={added}
+                        className={i === active ? "active" : undefined}
+                        onMouseMove={() => i !== active && setActive(i)}
+                        // Keep focus in the search while clicking a row.
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggle(r)}
+                      >
+                        <span>
+                          <strong>{r.name}</strong>
+                          {r.private && <em>Private</em>}
+                          {r.description && <small>{r.description}</small>}
+                        </span>
+                        {added ? (
+                          <Icon icon={Check} />
+                        ) : (
+                          used && <small>In {used}</small>
+                        )}
                       </li>
                     );
                   })}
+                  {!matches.length && (
+                    <li className="repository-picker-note" role="presentation">
+                      {availableError ||
+                        (!available
+                          ? `Loading repositories for ${github.login}…`
+                          : remote.trim()
+                            ? "No matching repository. Press Enter to add it as owner/repository or a URL."
+                            : `${github.login} has no repositories yet.`)}
+                    </li>
+                  )}
                 </ul>
-              ) : (
-                <p className="hint">
-                  {query
-                    ? "No matching repository. Add owner/repository or a URL."
-                    : "Every repository of this account is added."}
+                <p className="repository-picker-count" aria-live="polite">
+                  {available &&
+                    (remote.trim()
+                      ? `${matches.length} of ${available.length} match`
+                      : `${available.length} ${available.length === 1 ? "repository" : "repositories"}, most recently pushed first`)}
                 </p>
-              )
+              </>
             ) : (
               <p className="hint">
                 Connect GitHub in Settings to pick from your repositories.

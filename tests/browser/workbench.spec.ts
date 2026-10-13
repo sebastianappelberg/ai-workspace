@@ -559,25 +559,52 @@ test("a connected GitHub account's repositories create a project from the keyboa
     ).toBeVisible();
     const search = dialog.getByLabel("GitHub repository");
     await expect(search).toBeFocused();
-    const list = dialog.getByRole("list", {
+    const list = dialog.getByRole("listbox", {
       name: "Repositories for fixture-owner",
     });
-    await expect(
-      list.getByRole("button", { name: "Add fixture-owner/website" }),
-    ).toContainText("Already in Site");
-    await expect(
-      list.getByRole("button", { name: "Add fixture-owner/orchard" }),
-    ).toContainText("Private");
+    const option = (name: string) =>
+      list.getByRole("option", { name: new RegExp(`^${name}`) });
+    const count = dialog.locator(".repository-picker-count");
+    // Every repository is listed, most recently pushed first.
+    await expect(list.getByRole("option")).toHaveCount(3);
+    await expect(count).toHaveText(
+      "3 repositories, most recently pushed first",
+    );
+    await expect(option("fixture-owner/website")).toContainText("In Site");
+    await expect(option("fixture-owner/orchard")).toContainText("Private");
+    // Filtering never resizes the list.
+    const height = async () => (await list.boundingBox())!.height;
+    const full = await height();
     await search.fill("orch");
-    await expect(list.getByRole("button")).toHaveCount(1);
+    await expect(list.getByRole("option")).toHaveCount(1);
+    await expect(count).toHaveText("1 of 3 match");
+    expect(await height()).toBe(full);
+    await search.fill("nothing-like-this");
+    await expect(list).toContainText("No matching repository");
+    expect(await height()).toBe(full);
+    // Escape clears the search and keeps the dialog open.
+    await search.press("Escape");
+    await expect(search).toHaveValue("");
+    await expect(dialog).toBeVisible();
+    await expect(list.getByRole("option")).toHaveCount(3);
+    // The arrows move through the list; Enter adds the highlighted repository.
+    await search.press("ArrowDown");
+    await search.press("ArrowDown");
+    await search.press("ArrowUp");
+    await expect(search).toHaveAttribute(
+      "aria-activedescendant",
+      (await option("fixture-owner/orchard").getAttribute("id"))!,
+    );
     await search.press("Enter");
     await expect(dialog.locator(".repository")).toHaveText(
       "fixture-owner/orchard",
     );
     await expect(dialog.getByLabel("Name")).toHaveValue("orchard");
-    await expect(
-      list.getByRole("button", { name: "Add fixture-owner/orchard" }),
-    ).toHaveCount(0);
+    await expect(option("fixture-owner/orchard")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(list.getByRole("option")).toHaveCount(3);
     await search.press("Enter");
     await expect(dialog).toHaveCount(0);
     await expect(

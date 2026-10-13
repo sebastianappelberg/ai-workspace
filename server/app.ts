@@ -889,19 +889,9 @@ export function createApp(
     await github.disconnect();
     return c.json({ ok: true });
   });
-  app.get("/api/github/repositories", async (c) => {
-    ensure(github, "GitHub connection is unavailable", 503);
-    ensure(
-      github.status().status === "connected",
-      "Connect GitHub in Settings to list your repositories.",
-      409,
-    );
-    try {
-      return c.json(await github.repositories());
-    } catch (error) {
-      throw new DomainError((error as Error).message, 502);
-    }
-  });
+  app.get("/api/github/repositories", async (c) =>
+    c.json((await actions.githubRepositories()).repositories),
+  );
   app.get("/api/events", (c) => {
     const after = Number(
       c.req.header("Last-Event-ID") || c.req.query("after") || 0,

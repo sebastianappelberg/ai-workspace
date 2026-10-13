@@ -2,7 +2,7 @@
 // tools so both pass exactly the same checks.
 import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
-import { Domain, ensure, redact } from "./domain.ts";
+import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import { idSchema, modelSchema, projectPatch } from "./validation.ts";
@@ -288,6 +288,24 @@ export function createActions(
       }),
     );
   }
+  // The connected GitHub account's repositories, for adding projects.
+  async function githubRepositories() {
+    ensure(github, "GitHub connection is unavailable", 503);
+    const connection = github.status();
+    ensure(
+      connection.status === "connected",
+      "Connect GitHub in Settings to list your repositories.",
+      409,
+    );
+    try {
+      return {
+        login: connection.login!,
+        repositories: await github.repositories(),
+      };
+    } catch (error) {
+      throw new DomainError((error as Error).message, 502);
+    }
+  }
   return {
     env,
     call,
@@ -299,5 +317,6 @@ export function createActions(
     updateSettings,
     environmentAction,
     refreshPreview,
+    githubRepositories,
   };
 }

@@ -127,14 +127,18 @@ test("cancelling GitHub verification publishes disconnection and rejects a late 
     await f.cleanup();
   }
 });
-test("GitHub repositories list every page for the connected account and drop malformed entries", async () => {
+function listing(pages: number) {
   const directory = mkdtempSync(resolve(tmpdir(), "workbench-github-"));
   const store = new Store();
   const requests: { url: string; authorization: string | null }[] = [];
+  let version = 0,
+    inFlight = 0,
+    maxInFlight = 0;
+  const gate = { hold: false, release: () => {} };
   const page = (n: number, count: number) =>
     Array.from({ length: count }, (_, i) => ({
-      full_name: `owner/repo-${n}-${i}`,
-      html_url: `https://github.com/owner/repo-${n}-${i}`,
+      full_name: `owner/repo-${n}-${i}-v${version}`,
+      html_url: `https://github.com/owner/repo-${n}-${i}-v${version}`,
       private: i === 0,
       description: i === 0 ? "First" : null,
       pushed_at: "2026-10-01T00:00:00Z",
@@ -150,49 +154,116 @@ test("GitHub repositories list every page for the connected account and drop mal
         authorization: new Headers(init?.headers).get("Authorization"),
       });
       if (url.endsWith("/user")) return Response.json({ login: "owner" });
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (gate.hold)
+        await new Promise<void>((done) => {
+          gate.release = done;
+        });
+      await new Promise((done) => setImmediate(done));
+      inFlight--;
       const n = Number(new URL(url).searchParams.get("page"));
+      const last = `<https://api.github.com/user/repos?per_page=100&page=${pages}>; rel="last"`;
       return Response.json(
-        n === 1
-          ? page(1, 100)
+        n < pages
+          ? page(n, 100)
           : [
-              ...page(2, 2),
+              ...page(n, 2),
               { full_name: "../escape", html_url: "https://example.com/x" },
               {
                 full_name: "owner/elsewhere",
                 html_url: "https://example.com/owner/elsewhere",
               },
             ],
+        { headers: pages > 1 ? { link: last } : {} },
       );
     },
   );
+  return {
+    store,
+    github,
+    requests,
+    gate,
+    bump: () => version++,
+    maxInFlight: () => maxInFlight,
+    listed: () => requests.filter((r) => r.url.includes("/user/repos")),
+    async connect() {
+      github.connect();
+      while (github.status().status !== "connected")
+        await new Promise((done) => setImmediate(done));
+    },
+    async cleanup() {
+      await github.stop();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+test("GitHub repositories load every page in parallel after the first and drop malformed entries", async () => {
+  const f = listing(3);
   try {
-    await assert.rejects(github.repositories(), /Connect GitHub/);
-    github.connect();
-    while (github.status().status !== "connected")
-      await new Promise((done) => setImmediate(done));
-    const repositories = await github.repositories();
-    assert.equal(repositories.length, 102);
+    await assert.rejects(f.github.repositories(), /Connect GitHub/);
+    await f.connect();
+    const repositories = await f.github.repositories();
+    assert.equal(repositories.length, 202);
     assert.deepEqual(repositories[0], {
-      name: "owner/repo-1-0",
-      remote: "https://github.com/owner/repo-1-0",
+      name: "owner/repo-1-0-v0",
+      remote: "https://github.com/owner/repo-1-0-v0",
       private: true,
       description: "First",
       pushedAt: "2026-10-01T00:00:00Z",
     });
     assert.equal(repositories[1].description, undefined);
-    const listed = requests.filter((r) => r.url.includes("/user/repos"));
     assert.deepEqual(
-      listed.map((r) => new URL(r.url).searchParams.get("page")),
-      ["1", "2"],
+      f.listed().map((r) => new URL(r.url).searchParams.get("page")),
+      ["1", "2", "3"],
+      "connecting warms the list once; the request shares it",
     );
+    assert.equal(f.maxInFlight(), 2, "pages after the first load together");
     assert.ok(
-      listed.every(
-        (r) => r.authorization === "Bearer synthetic-private-credential",
-      ),
+      f
+        .listed()
+        .every(
+          (r) => r.authorization === "Bearer synthetic-private-credential",
+        ),
     );
   } finally {
-    await github.stop();
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
+    await f.cleanup();
+  }
+});
+test("GitHub repositories are answered from memory, refreshed in the background once stale, and forgotten on disconnect", async (t) => {
+  const f = listing(1);
+  try {
+    await f.connect();
+    const first = await f.github.repositories();
+    assert.equal(first[0].name, "owner/repo-1-0-v0");
+    const loadedAt = f.github.status().repositoriesAt;
+    assert.ok(loadedAt, "status tells pickers when the list changed");
+    assert.ok(
+      f.store.events(0).some((e) => e.type === "github.repositories.updated"),
+    );
+    assert.equal(await f.github.repositories(), first);
+    assert.equal(f.listed().length, 1, "a fresh list is not fetched again");
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 6 * 60_000 });
+    f.bump();
+    f.gate.hold = true;
+    assert.equal(
+      await f.github.repositories(),
+      first,
+      "a stale list is answered at once",
+    );
+    while (f.listed().length < 2)
+      await new Promise((done) => setImmediate(done));
+    f.gate.release();
+    while (f.github.status().repositoriesAt === loadedAt)
+      await new Promise((done) => setImmediate(done));
+    f.gate.hold = false;
+    assert.equal((await f.github.repositories())[0].name, "owner/repo-1-0-v1");
+    await f.github.disconnect();
+    assert.equal(f.github.status().repositoriesAt, undefined);
+    await assert.rejects(f.github.repositories(), /Connect GitHub/);
+  } finally {
+    t.mock.timers.reset();
+    await f.cleanup();
   }
 });

@@ -23,6 +23,7 @@ if (migrated.to !== migrated.from)
   );
 const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
 const github = createGitHubConnection(store, config.dataDir);
+github.warm();
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 // Each session's own address is served by the workbench, which lets in only
 // its owner and holders of a share link.

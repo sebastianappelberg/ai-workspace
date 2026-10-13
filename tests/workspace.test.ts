@@ -6,6 +6,8 @@ import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
+import type { GitHubConnection } from "../server/github.ts";
+import type { GitHubConnectionState } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import type { Job } from "../shared/types.ts";
 const config: Config = {
@@ -22,7 +24,7 @@ const model = (harness: "codex" | "claude") => ({
   model: "test-model",
   effort: "high" as const,
 });
-function setup() {
+function setup(github?: GitHubConnection) {
   const domain = new Domain(new Store()),
     store = domain.store;
   store.put("settings", {
@@ -48,7 +50,7 @@ function setup() {
       return { ok: true };
     },
   };
-  const app = createApp(store, config, gateway);
+  const app = createApp(store, config, gateway, github);
   const request = async (path: string, method = "GET", body?: unknown) => {
     const r = await app.request(config.origin + path, {
       method,
@@ -923,4 +925,70 @@ test("a Workspace turn can't change its own environment through the session tool
   );
   assert.equal(r.status, 409);
   assert.deepEqual(store.require("projects", workspace.id).definition, before);
+});
+test("workspace turns search the connected GitHub account's repositories, best match first, with the projects using them", async () => {
+  let connection: GitHubConnectionState = { status: "disconnected" };
+  const secret = "ghp_" + "a".repeat(36);
+  const github = {
+    status: () => connection,
+    repositories: async () => [
+      {
+        name: "acme/website",
+        remote: "https://github.com/acme/website",
+        private: false,
+        description: "Mentions the orchard",
+      },
+      {
+        name: "acme/orchard",
+        remote: "https://github.com/acme/orchard",
+        private: true,
+        description: `Fruit tracker ${secret}`,
+      },
+      {
+        name: "acme/orchard-api",
+        remote: "https://github.com/acme/orchard-api",
+        private: false,
+      },
+    ],
+  } as unknown as GitHubConnection;
+  const { turn, project, request, domain } = setup(github);
+  domain.store.put("projects", {
+    ...domain.store.require("projects", project.id),
+    repositories: [
+      {
+        id: "orchard",
+        name: "acme/orchard",
+        remote: "https://github.com/acme/orchard",
+      },
+    ],
+  });
+  const { act } = turn("Which repositories can I import?", "plan");
+  const disconnected = await act("github_repositories");
+  assert.equal(disconnected.status, 409);
+  assert.match(disconnected.body.error, /Connect GitHub in Settings/);
+  connection = { status: "connected", login: "acme" };
+  const all = await act("github_repositories");
+  assert.equal(all.status, 200);
+  assert.equal(all.body.login, "acme");
+  assert.equal(all.body.total, 3);
+  const found = await act("github_repositories", { query: "orch", limit: 2 });
+  assert.equal(found.body.matches, 3);
+  assert.deepEqual(
+    found.body.repositories.map((r: any) => r.name),
+    ["acme/orchard", "acme/orchard-api"],
+    "name matches come before description matches, and the limit holds",
+  );
+  assert.deepEqual(found.body.repositories[0].projects, [
+    { id: project.id, name: "Garden" },
+  ]);
+  assert.ok(!JSON.stringify(found.body).includes(secret));
+  assert.equal(
+    (await act("github_repositories", { limit: 500 })).status,
+    400,
+    "results stay bounded",
+  );
+  // The owner's picker reads the same list.
+  const owned = await request("/api/github/repositories");
+  assert.equal(owned.status, 200);
+  assert.equal(owned.body.length, 3);
 });

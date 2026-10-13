@@ -334,6 +334,8 @@ export interface GitHubConnectionState {
   userCode?: string;
   expiresAt?: string;
   message?: string;
+  /** When the connected account's repository list was last loaded. */
+  repositoriesAt?: string;
 }
 /** A repository the connected GitHub account can reach, offered when adding projects. */
 export interface GitHubRepository {

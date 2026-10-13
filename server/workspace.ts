@@ -8,6 +8,7 @@ import { Domain, ensure, redact } from "./domain.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
 import { definitionSchema, idSchema, modelSchema } from "./validation.ts";
 import { workspaceLimits } from "../shared/workspace.ts";
+import { matchRepositories } from "../shared/repositories.ts";
 import type {
   Execution,
   Model,
@@ -834,6 +835,33 @@ export function createWorkspace(
       return {
         ...value,
         content: redact(clip(String(value?.content ?? ""), 100_000)),
+      };
+    },
+    // The connected GitHub account's repositories, to create projects from.
+    async github_repositories(owner, input) {
+      const b = z
+        .object({
+          query: z.string().max(200).optional(),
+          limit: z.number().int().min(1).max(200).optional(),
+        })
+        .strict()
+        .parse(input);
+      const { login, repositories } = await actions.githubRepositories();
+      const projects = store
+        .list("projects", { ownerId: owner, limit: 500 })
+        .filter((p) => !p.scope);
+      const matches = matchRepositories(repositories, b.query ?? "");
+      return {
+        login,
+        total: repositories.length,
+        matches: matches.length,
+        repositories: matches.slice(0, b.limit ?? 50).map((r) => ({
+          ...r,
+          description: r.description && clip(r.description, 300),
+          projects: projects
+            .filter((p) => p.repositories.some((x) => x.remote === r.remote))
+            .map((p) => ({ id: p.id, name: p.name })),
+        })),
       };
     },
   };

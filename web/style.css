@@ -27,10 +27,16 @@ textarea {
 }
 button:focus-visible,
 a:focus-visible,
-input:focus-visible,
+input:is([type="checkbox"], [type="radio"], [type="color"]):focus-visible {
+  outline: 2px solid var(--accent);
+}
+/* Fields show focus in their own border with a soft ring, not an outline. */
+input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 button {
   cursor: pointer;
@@ -963,6 +969,7 @@ button.nav-toggle {
 }
 .composer textarea:focus {
   outline: none;
+  box-shadow: none;
 }
 .composer textarea::placeholder {
   color: var(--faint);
@@ -1677,53 +1684,75 @@ dialog .inline + details {
   background: none;
   font-size: 17px;
 }
-.repository-suggestions {
+.repository-picker {
   list-style: none;
   margin: 8px 0 0;
   padding: 0;
+  /* A fixed height: loading, filtering and empty never resize the dialog. */
+  height: 236px;
+  overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
-  overflow: hidden;
 }
-.repository-suggestions li + li {
-  border-top: 1px solid var(--line);
-}
-.repository-suggestions button {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  width: 100%;
-  border: 0;
-  border-radius: 0;
-  background: none;
-  padding: 7px 10px;
-  text-align: left;
-  font-size: 12px;
-}
-.repository-suggestions button:hover,
-.repository-suggestions button:focus-visible {
-  background: var(--surface-hover);
-}
-.repository-suggestions span {
+.repository-picker li {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  font-size: 12px;
+  cursor: pointer;
 }
-.repository-suggestions small {
+.repository-picker li + li {
+  border-top: 1px solid var(--line);
+}
+.repository-picker li.active {
+  background: var(--surface-hover);
+}
+.repository-picker li > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+}
+.repository-picker li > span small {
+  flex-basis: 100%;
   color: var(--muted);
   font-size: 11px;
-  font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
 }
-.repository-suggestions span small {
+.repository-picker em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--muted);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0 4px;
-  font-size: 10px;
+}
+.repository-picker li > small {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+.repository-picker li > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.repository-picker .repository-picker-note {
+  height: 100%;
+  justify-content: center;
+  text-align: center;
+  color: var(--faint);
+  cursor: default;
+}
+.repository-picker-count {
+  min-height: 1.7em;
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--faint);
 }
 .code-input {
   font: 11px var(--mono);
