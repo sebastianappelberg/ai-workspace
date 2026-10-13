@@ -1480,7 +1480,7 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
     );
   const [header] = await chip(".session-tools > button");
   const toolbar = await chip(
-    ".preview-panel .panel-toolbar > :is(button, select, a), .preview-actions > summary",
+    ".preview-panel .panel-toolbar > :is(button, a), .preview-panel .panel-toolbar > .select > select, .preview-actions > summary",
   );
   expect(toolbar.length).toBeGreaterThanOrEqual(4);
   for (const control of toolbar) expect(control).toBe(header);
