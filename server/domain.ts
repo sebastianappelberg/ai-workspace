@@ -436,14 +436,7 @@ export class Domain {
       this.store.event("message.created", m, s.projectId, id);
       // A merge stopped mid-resolution owns the checkout until it completes, so a
       // Build reply continues it instead of starting a turn that cannot checkpoint.
-      const pending = this.store
-        .list("deliveries", { sessionId: id, limit: 500 })
-        .find(
-          (d) =>
-            d.mode === "merge_main" &&
-            (d.status === "awaiting_input" ||
-              (d.status === "blocked" && !!d.conflictPaths?.length)),
-        );
+      const pending = this.pendingMerge(id);
       if (intent === "deliver" || intent === "merge")
         this.requestDelivery(
           id,
@@ -476,6 +469,28 @@ export class Domain {
         );
       return m;
     });
+  }
+  /** A main merge stopped for the owner's reply; a Build reply continues it. */
+  pendingMerge(sessionId: string) {
+    return this.store
+      .list("deliveries", { sessionId, limit: 500 })
+      .find(
+        (d) =>
+          d.mode === "merge_main" &&
+          (d.status === "awaiting_input" ||
+            (d.status === "blocked" && !!d.conflictPaths?.length)),
+      );
+  }
+  /** Whether resuming the session would restart one of its deliveries. */
+  resumesDelivery(sessionId: string) {
+    const latest = this.store
+      .list("executions", { sessionId, limit: 500 })
+      .filter((e) => e.status !== "queued")
+      .at(-1);
+    return (
+      !!latest?.deliveryId &&
+      (latest.status === "paused" || latest.status === "failed")
+    );
   }
   enqueue(
     s: Session,
@@ -1346,9 +1361,9 @@ export class Domain {
     const clip = (value: string, max: number) =>
       value.length > max ? `${value.slice(0, max)}…` : value;
     const outcome = [
-      `### “${s.title}” in ${project?.name ?? "another project"}`,
+      `### “${redact(s.title)}” in ${project?.name ?? "another project"}`,
       `Session: ${s.id}`,
-      `Asked: ${clip(asked.content, 1000)}`,
+      `Asked: ${clip(redact(asked.content), 1000)}`,
       `Outcome: ${status === "succeeded" ? (question ? "the turn ended with a question for the owner" : "the turn finished") : "the turn failed"}`,
       `Reply:\n${clip(redact(reply), 4000)}`,
     ].join("\n");

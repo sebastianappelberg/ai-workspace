@@ -19,13 +19,23 @@ const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
     : value;
-/** Redacts, and optionally clips, every string in a JSON value. */
-function redactDeep(value: unknown, max = Infinity): unknown {
-  if (typeof value === "string") return clip(redact(value), max);
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, max));
+// Keys whose string values are credentials whatever they look like, such as
+// DB_PASSWORD in a definition's variables or a service's environment.
+const secretKey =
+  /pass(?:word|wd|phrase)?$|secret|token|api_?key|access_?key|private_?key|credential|cookie/i;
+/**
+ * Redacts, and optionally clips, every string in a JSON value. A string under
+ * a key that names a credential is withheld entirely.
+ */
+export function redactDeep(value: unknown, max = Infinity, key = ""): unknown {
+  if (typeof value === "string")
+    return key && secretKey.test(key) && value
+      ? "[redacted]"
+      : clip(redact(value), max);
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, max, key));
   if (value && typeof value === "object")
     return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, redactDeep(v, max)]),
+      Object.entries(value).map(([k, v]) => [k, redactDeep(v, max, k)]),
     );
   return value;
 }
@@ -438,6 +448,17 @@ export function createWorkspace(
         .strict(),
       run(owner, b, ctx) {
         const s = session(owner, b.sessionId);
+        // A Build reply continues a merge waiting for the owner; only the
+        // owner's own request may do that, never a report of other output.
+        ensure(
+          !(
+            ctx?.reportTurn &&
+            b.intent === "edit" &&
+            domain.pendingMerge(s.id)
+          ),
+          "A report-back turn can't continue a delivery; tell the owner and let them ask for it",
+          409,
+        );
         const m = domain.message(s.id, owner, {
           content: b.content,
           attachments: [],
@@ -508,8 +529,13 @@ export function createWorkspace(
     },
     resume: {
       schema: sessionInput,
-      run(owner, b) {
+      run(owner, b, ctx) {
         const s = session(owner, b.sessionId);
+        ensure(
+          !(ctx?.reportTurn && domain.resumesDelivery(s.id)),
+          "A report-back turn can't resume a delivery; tell the owner and let them ask for it",
+          409,
+        );
         const value = domain.resume(s.id, owner);
         return {
           result: { sessionId: s.id, status: value.status },
@@ -823,7 +849,8 @@ export function createWorkspace(
       403,
     );
     const read = reads[action];
-    if (read) return read(ws.ownerId, input ?? {});
+    // Everything the agent reads leaves redacted, whichever read produced it.
+    if (read) return redactDeep(await read(ws.ownerId, input ?? {}));
     const write = writes[action];
     ensure(write, `Unknown workspace action: ${action}`, 404);
     ensure(
@@ -920,6 +947,9 @@ export function createWorkspace(
   }
   /** What a workspace turn knows before it reads anything. */
   function context(e: Execution, ws: Session) {
+    return redactDeep(rawContext(e, ws)) as ReturnType<typeof rawContext>;
+  }
+  function rawContext(e: Execution, ws: Session) {
     const owner = ws.ownerId,
       skip = workspaceIds(owner);
     const m = store.get("messages", e.messageId);

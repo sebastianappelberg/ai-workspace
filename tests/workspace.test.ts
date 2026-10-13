@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../server/store.ts";
+import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
@@ -680,4 +680,140 @@ test("a project the Workspace creates with only some fields keeps the rest, and 
   assert.equal(r.status, 200);
   const { workspace } = await r.json();
   assert.ok(workspace.projects.some((x: any) => x.id === p.id));
+});
+test("workspace reads and context withhold credentials, including ones only their key identifies", async () => {
+  const { domain, store, turn, project, target } = setup();
+  const token = "ghp_" + "a".repeat(36);
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    instructions: `Deploy with ${token}`,
+    definition: {
+      ...store.require("projects", project.id).definition,
+      variables: { DB_PASSWORD: "hunter2", PORT: "5173" },
+      services: [
+        {
+          name: "db",
+          image: "postgres:17-alpine",
+          port: 5432,
+          environment: { POSTGRES_PASSWORD: "hunter2", POSTGRES_DB: "app" },
+        },
+      ],
+    },
+  });
+  domain.message(target.id, owner, {
+    content: `Use ${token} and password=hunter2 for the seed`,
+    attachments: [],
+    requestId: "secret",
+  });
+  const { act, job } = turn("What does Garden need?", "plan");
+  const reads = [
+    await act("project", { projectId: project.id }),
+    await act("session", { sessionId: target.id }),
+    await act("messages", { sessionId: target.id }),
+    await act("state"),
+  ];
+  for (const r of reads) assert.equal(r.status, 200);
+  const seen = JSON.stringify(reads.map((r) => r.body));
+  assert.doesNotMatch(seen, /hunter2|ghp_a/);
+  assert.match(seen, /5173/);
+  assert.match(seen, /"POSTGRES_DB":"app"/);
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/worker/executions/${job.execution.id}/context`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ leaseToken: job.execution.leaseToken }),
+    },
+  );
+  assert.doesNotMatch(
+    JSON.stringify((await r.json()).workspace),
+    /hunter2|ghp_a/,
+  );
+});
+test("a report-back turn can't continue a waiting merge or resume a delivery", async () => {
+  const { domain, store, turn, claimed, project } = setup();
+  const start = (prompt: string) => {
+    const s = domain.createSession(owner, {
+      projectId: project.id,
+      prompt,
+      requestId: prompt,
+    });
+    claimed(s.id).finish("Done.");
+    return s;
+  };
+  const waiting = start("Merge the beds"),
+    stalled = start("Ship the paths"),
+    other = start("Water the roses");
+  // A report about another session starts a report-back turn.
+  const { act, finish, job } = turn("Check on the roses");
+  await act("send_message", {
+    sessionId: other.id,
+    content: "Any news?",
+    intent: "discuss",
+    followUp: true,
+  });
+  finish();
+  claimed(other.id).finish("Roses watered.");
+  const report = claimed(job.session.id);
+  // Meanwhile one merge waits for the owner and another delivery stopped.
+  const delivery = (id: string, sessionId: string, status: any) =>
+    store.put("deliveries", {
+      ...entity(id),
+      projectId: project.id,
+      sessionId,
+      requestedBy: owner,
+      mode: "merge_main",
+      status,
+      awaitingStep: "integration",
+      findings: [],
+      repairs: 0,
+      maxRepairs: 1,
+    });
+  delivery("merge", waiting.id, "awaiting_input");
+  const last = store.list("executions", { sessionId: stalled.id }).at(-1)!;
+  store.put("executions", {
+    ...last,
+    status: "paused",
+    deliveryId: delivery("stalled", stalled.id, "blocked").id,
+  });
+  const reply = await report.act("send_message", {
+    sessionId: waiting.id,
+    content: "Take main's version",
+    intent: "edit",
+  });
+  assert.equal(reply.status, 409);
+  assert.match(reply.body.error, /can't continue a delivery/);
+  assert.equal(store.require("deliveries", "merge").status, "awaiting_input");
+  const resumed = await report.act("resume", { sessionId: stalled.id });
+  assert.equal(resumed.status, 409);
+  assert.match(resumed.body.error, /can't resume a delivery/);
+  assert.equal(store.require("deliveries", "stalled").status, "blocked");
+  // Asking without editing still works.
+  assert.equal(
+    (
+      await report.act("send_message", {
+        sessionId: waiting.id,
+        content: "What are you waiting for?",
+        intent: "discuss",
+      })
+    ).status,
+    200,
+  );
+  report.finish();
+  // The owner's own Build turn may continue the merge.
+  const owned = turn("Answer the merge: take main's version");
+  assert.equal(
+    (
+      await owned.act("send_message", {
+        sessionId: waiting.id,
+        content: "Take main's version",
+        intent: "edit",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(store.require("deliveries", "merge").status, "integrating");
 });
