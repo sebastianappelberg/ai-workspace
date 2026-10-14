@@ -1085,6 +1085,27 @@ test("the view and turns keep the latest version of each named result, however m
   assert.equal(job.artifacts.at(-1)?.id, second.id);
 });
 
+test("project diagnostics report the newest executions and evidence, not the first ones", () => {
+  const { domain, store, session, project } = setup();
+  for (let i = 0; i < 520; i++)
+    domain.artifact(session, {
+      kind: "log",
+      name: `Log ${i}`,
+      content: `log ${i}`,
+      mime: "text/plain",
+    });
+  const evidence = domain.diagnostics(project.id, "local-owner").evidence;
+  assert.equal(evidence.length, 12);
+  assert.equal(evidence.at(-1)?.content, "log 519");
+  assert.equal(evidence[0].content, "log 508");
+  assert.deepEqual(
+    store
+      .list("artifacts", { sessionId: session.id, limit: 3, newest: true })
+      .map((a) => a.content),
+    ["log 517", "log 518", "log 519"],
+  );
+});
+
 test("startup logs and causal errors redact local owner sign-in links", () => {
   const input =
     "Preview failed. Sign in once with: http://session.localhost:41000/auth/local?key=fixture-private-owner-key\nMore context";

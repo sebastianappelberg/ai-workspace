@@ -1726,6 +1726,7 @@ export class Domain {
       return value;
     });
   }
+  // Diagnostics describe current work: each list holds the newest records.
   diagnostics(id: string, owner: string) {
     const p = this.project(id, owner);
     const sessions = this.store.list("sessions", { projectId: id, limit: 500 });
@@ -1740,7 +1741,7 @@ export class Domain {
         writer: s.writer,
       })),
       environments: this.store
-        .list("environments", { projectId: id, limit: 50 })
+        .list("environments", { projectId: id, limit: 50, newest: true })
         .map((e) => ({
           id: e.id,
           status: e.status,
@@ -1754,7 +1755,7 @@ export class Domain {
           services: e.services.map((x) => ({ port: x.port })),
         })),
       executions: this.store
-        .list("executions", { projectId: id, limit: 500 })
+        .list("executions", { projectId: id, limit: 500, newest: true })
         .slice(-30)
         .map((e) => ({
           id: e.id,
@@ -1769,7 +1770,7 @@ export class Domain {
           retryAt: e.retryAt,
         })),
       evidence: this.store
-        .list("artifacts", { projectId: id, limit: 500 })
+        .list("artifacts", { projectId: id, limit: 500, newest: true })
         .filter((a) => ["log", "test", "review", "screenshot"].includes(a.kind))
         .slice(-12)
         .map((a) => ({

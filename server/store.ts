@@ -60,6 +60,8 @@ export class Store {
       projectArchived?: boolean;
       limit?: number;
       offset?: number;
+      /** Take the most recent records, still returned oldest first. */
+      newest?: boolean;
     } = {},
   ): Tables[K][] {
     const clauses = ["kind=?"];
@@ -87,13 +89,16 @@ export class Store {
     const order =
       kind === "sessions" || kind === "projects"
         ? "json_extract(data,'$.lastInteractionAt') DESC,id"
-        : "rowid";
-    return this.db
+        : filter.newest
+          ? "rowid DESC"
+          : "rowid";
+    const rows = this.db
       .prepare(
         `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
       )
       .all(...values, Math.min(filter.limit ?? 100, 500), filter.offset ?? 0)
       .map((r) => JSON.parse(String(r.data)));
+    return filter.newest && order === "rowid DESC" ? rows.reverse() : rows;
   }
   count(kind: keyof Tables, sessionId: string): number {
     return Number(

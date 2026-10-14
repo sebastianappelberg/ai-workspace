@@ -193,12 +193,20 @@ test("the session plan is always complete in context, and recently updated resul
   assert.equal(ids.includes("plan-1"), false);
   assert.equal(context.artifacts.at(-1)?.content?.length, 20_000);
 });
-test("any turn but a review is told to keep the session plan with the plan operation", () => {
+test("any turn but a review is told to record plans with the plan operation, and Plan turns are reminded", () => {
   const j = job();
-  assert.match(promptFor(j), /operation plan/);
+  assert.match(promptFor(j), /plan \{content\}/);
+  assert.match(promptFor(j), /owner asks for a plan.*call operation plan/);
+  assert.doesNotMatch(promptFor(j), /This is a Plan turn/);
+  assert.equal(
+    contextFor(j, { executions: [], environments: [] }, {}).plan,
+    null,
+  );
   j.execution.editable = false;
+  j.messages[1].mode = "plan";
   assert.match(promptFor(j), /operation plan/);
+  assert.match(promptFor(j), /This is a Plan turn/);
   assert.match(promptFor(j), /Do not create a plan document/);
   j.execution.kind = "review";
-  assert.doesNotMatch(promptFor(j), /operation plan/);
+  assert.doesNotMatch(promptFor(j), /operation plan|plan \{content\}/);
 });
