@@ -186,23 +186,46 @@ test("recently updated results are never crowded out", () => {
   assert.equal(ids.includes("plan-1"), false);
   assert.equal(context.artifacts.at(-1)?.content?.length, 20_000);
 });
-test("planning keeps the original guidance without a required plan tool or format", () => {
+test("planning offers a working reference without a prescribed workflow", () => {
   const j = job();
   for (const editable of [true, false]) {
     j.execution.editable = editable;
     j.messages[1].mode = editable ? "build" : "plan";
     const prompt = promptFor(j);
-    assert.doesNotMatch(
-      prompt,
-      /operation plan|plan \{content\}|This is a Plan turn/,
-    );
     assert.match(
       prompt,
-      /Use artifacts for substantial plans or reusable results/,
+      /Use plan \{content\}.*useful findings, open questions, and the emerging plan/,
+    );
+    assert.doesNotMatch(
+      prompt,
+      /This is a Plan turn|one section per topic|before you reply|keep the reply to a short summary/,
     );
     assert.equal(
-      "plan" in contextFor(j, { executions: [], environments: [] }, {}),
-      false,
+      contextFor(j, { executions: [], environments: [] }, {}).plan,
+      null,
     );
   }
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), /plan \{content\}/);
+});
+test("the complete current plan stays in resumed context outside recent artifacts", () => {
+  const j = job();
+  j.plan = {
+    id: "plan-current",
+    kind: "plan",
+    name: "Plan",
+    content: "p".repeat(30_000),
+    version: 3,
+    createdAt: "2026-10-14",
+  } as NonNullable<Job["plan"]>;
+  j.artifacts = [j.plan];
+  const context = contextFor(
+    j,
+    { executions: [], environments: [] },
+    {},
+    { messageIds: [], artifactIds: [j.plan.id] },
+  );
+  assert.equal(context.plan?.content, j.plan.content);
+  assert.equal(context.plan?.version, 3);
+  assert.equal(context.artifacts.length, 0);
 });

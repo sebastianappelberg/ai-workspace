@@ -1081,6 +1081,7 @@ test("the view and turns keep the latest version of each named result, however m
   );
   assert.equal(latest.filter((a) => a.kind === "attachment").length, 2);
   const job = domain.claim()!;
+  assert.equal(job.plan?.id, second.id);
   assert.equal(job.artifacts.at(-1)?.id, second.id);
 });
 

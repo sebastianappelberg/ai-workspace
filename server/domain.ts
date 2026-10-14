@@ -16,7 +16,11 @@ import type {
   ActivityKind,
   Origin,
 } from "../shared/types.ts";
-import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
+import {
+  defaultDefinition,
+  planName,
+  workspaceDefinition,
+} from "../shared/types.ts";
 import { reviewVerdict } from "./providers.ts";
 export class DomainError extends Error {
   constructor(
@@ -882,6 +886,7 @@ export class Domain {
           messages: this.store.transcript(s.id, e.messageId),
           artifacts: this.store.latestArtifacts(s.id, 100),
           summary: this.store.latestArtifact(s.id, "summary"),
+          plan: this.store.latestArtifact(s.id, "plan", planName),
           delivery: e.deliveryId
             ? this.store.require("deliveries", e.deliveryId)
             : undefined,
