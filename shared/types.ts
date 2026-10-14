@@ -236,8 +236,6 @@ export interface Artifact extends Entity {
   /** A Workspace proposal the owner applied. */
   appliedAt?: string;
 }
-/** The name of the session plan the agent keeps with its plan operation. */
-export const planName = "Plan";
 /** An artifact version without its content, for version pickers and turn links. */
 export type ArtifactVersion = Pick<
   Artifact,
@@ -426,8 +424,6 @@ export interface Job {
   messages: Message[];
   artifacts: Artifact[];
   summary?: Artifact;
-  /** The session plan, kept current by the agent's plan operation. */
-  plan?: Artifact;
   delivery?: Delivery;
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({

@@ -64,7 +64,7 @@ import {
   proposalMime,
   type ProposalAction,
 } from "../shared/workspace.ts";
-import { defaultDefinition, planName } from "../shared/types.ts";
+import { defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {

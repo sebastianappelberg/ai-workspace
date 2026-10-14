@@ -60,7 +60,6 @@ import type {
   Project,
   HarnessModel,
 } from "../shared/types.ts";
-import { planName } from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
@@ -276,7 +275,6 @@ app.post("/tools", async (c) => {
         "wait_preview",
         "commit_message",
         "summary",
-        "plan",
         "resolve_conflicts",
         "workspace",
       ]),
@@ -289,7 +287,7 @@ app.post("/tools", async (c) => {
       definition: definitionSchema.optional(),
       artifact: z
         .object({
-          kind: z.enum(["document", "test", "log", "screenshot"]),
+          kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
           name: z.string().max(200),
           content: z.string().max(6_000_000),
           mime: z.string().max(100),
@@ -335,24 +333,6 @@ app.post("/tools", async (c) => {
     ensure(b.content, "Content is required");
     summaries.set(e.id, b.content);
     return c.json({ ok: true });
-  }
-  // The session plan has one name, so every update is a new version of it.
-  // Planning changes no code, so read-only turns keep it current too.
-  if (b.operation === "plan") {
-    ensure(e.kind !== "review", "Reviews do not change the session plan", 409);
-    ensure(b.content, "Content is required");
-    return c.json(
-      await api(`/executions/${e.id}/evidence`, {
-        leaseToken: e.leaseToken,
-        artifact: {
-          kind: "plan",
-          name: planName,
-          content: b.content,
-          mime: "text/markdown",
-          revision: runtime.state(s.id)?.revision,
-        },
-      }),
-    );
   }
   if (b.operation === "environment" || b.operation === "command") {
     const state = await current(s.id);
