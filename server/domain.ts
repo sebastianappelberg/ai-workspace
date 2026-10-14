@@ -928,6 +928,7 @@ export class Domain {
   claim(): Job | null {
     return this.store.transaction(() => {
       this.recover();
+      this.resumeLimited();
       const running = this.store.list("executions", {
         status: "running",
         limit: 500,
@@ -1017,6 +1018,45 @@ export class Domain {
       }
       return null;
     });
+  }
+  /**
+   * Resumes runs a provider limit paused once their retryAt passes, as the
+   * owner's Resume would, while their session is still paused on them.
+   */
+  resumeLimited() {
+    const due = this.store.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='executions' AND json_extract(data,'$.status')='paused' AND json_extract(data,'$.retryAt')<=? AND json_extract(data,'$.sessionId') IN (SELECT id FROM records WHERE kind='sessions' AND json_extract(data,'$.status')='paused') LIMIT 500",
+      )
+      .all(new Date().toISOString())
+      .map((r) => JSON.parse(String(r.data)) as Execution);
+    for (const e of due) {
+      const s = this.store.require("sessions", e.sessionId);
+      if (
+        s.status !== "paused" ||
+        s.writer ||
+        s.activeExecutionId ||
+        (s.readOnly && e.editable) ||
+        s.archivedAt ||
+        this.store.require("projects", s.projectId).archivedAt
+      )
+        continue;
+      this.reconcileDeliveries(s.id);
+      // Later work supersedes the run, unless it is the delivery's current step.
+      if (
+        this.lastFinished(s.id)?.id !== e.id &&
+        this.interruptedDelivery(s.id)?.id !== e.id
+      )
+        continue;
+      if (!this.requeue(e)) continue;
+      this.store.put("sessions", { ...s, status: "queued" });
+      this.store.event(
+        "session.resumed",
+        { id: s.id, automatic: true },
+        s.projectId,
+        s.id,
+      );
+    }
   }
   recover() {
     for (const d of this.store.list("deliveries", {

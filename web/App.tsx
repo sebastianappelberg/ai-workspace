@@ -2813,6 +2813,13 @@ function Workbench({
 }) {
   const { session: s, environment: e } = view;
   const recovery = deliveryRecovery(view);
+  // The worker resumes the session's current run once its provider limit resets.
+  const started = view.executions.filter((x) => x.status !== "queued");
+  const resumeAt = [
+    started.at(-1),
+    view.delivery &&
+      started.filter((x) => x.deliveryId === view.delivery!.id).at(-1),
+  ].find((x) => x?.status === "paused" && x.retryAt)?.retryAt;
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
@@ -3037,6 +3044,9 @@ function Workbench({
               (s.status === "paused"
                 ? "Work is paused."
                 : "Work needs attention.")}
+            {s.status === "paused" &&
+              resumeAt &&
+              ` · Resumes automatically ${new Date(resumeAt).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`}
           </span>
           {s.status === "blocked" && (
             <button

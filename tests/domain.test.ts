@@ -1224,3 +1224,48 @@ test("a provider limit retries at the reported quota reset, else after the backo
   });
   assert.equal(pause().retryAt, backoff);
 });
+test("a run paused by a provider limit resumes by itself once the limit resets", () => {
+  const { domain, store, session } = setup();
+  const past = new Date(Date.now() - 60_000).toISOString(),
+    future = new Date(Date.now() + 3_600_000).toISOString();
+  const job = domain.claim()!;
+  finish(domain, job, { status: "paused", retryAt: future });
+  assert.equal(domain.claim(), null);
+  store.put("executions", {
+    ...store.require("executions", job.execution.id),
+    retryAt: past,
+  });
+  // Manual control holds it like any other paused work.
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: "owner",
+  });
+  assert.equal(domain.claim(), null);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: null,
+  });
+  const resumed = domain.claim()!;
+  assert.equal(resumed.execution.id, job.execution.id);
+  assert.equal(resumed.execution.retryAt, undefined);
+
+  // Later work supersedes a limited turn, which then never restarts.
+  finish(domain, resumed, { status: "paused", retryAt: past });
+  domain.message(session.id, "local-owner", {
+    content: "Try something else",
+    attachments: [],
+    requestId: "later",
+  });
+  finish(domain, domain.claim()!);
+  domain.interrupt(session.id, "local-owner");
+  assert.equal(domain.claim(), null);
+  assert.equal(store.require("executions", job.execution.id).status, "paused");
+
+  // A delivery's limited step continues its delivery.
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  finish(domain, review, { status: "paused", retryAt: past });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(domain.claim()!.execution.id, review.execution.id);
+  assert.equal(store.require("deliveries", d.id).status, "reviewing");
+});
