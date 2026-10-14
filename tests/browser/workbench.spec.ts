@@ -1794,6 +1794,89 @@ test("activity panel streams the harness's full processing and opens from the pr
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
 });
+test("artifacts group the session plan and evidence, follow new versions and link from replies", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Plan project" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Plan an online filter",
+        requestId: "plan-session",
+      },
+    })
+  ).json();
+  const step = async (data: object) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const plan = (content: string) => ({
+    kind: "plan",
+    name: "Plan",
+    content,
+    mime: "text/markdown",
+  });
+  await step({
+    output: "Here is the plan.",
+    artifacts: [
+      plan("## Online filter\n\nFirst plan"),
+      {
+        kind: "test",
+        name: "npm test",
+        content: "Exit code: 0\nok",
+        mime: "text/plain",
+      },
+    ],
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  const panel = page.locator(".artifacts-panel");
+  await expect(
+    panel.getByRole("group", { name: "Plan" }).getByRole("button"),
+  ).toHaveText(/Plan/);
+  await expect(
+    panel.getByRole("group", { name: "Evidence" }).getByRole("button"),
+  ).toContainText("Passed");
+  await panel.getByRole("group", { name: "Plan" }).getByRole("button").click();
+  await expect(panel.locator(".artifact-content")).toContainText("First plan");
+  const sent = await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: { content: "Add a sort order too", mode: "plan", requestId: "more" },
+  });
+  expect(sent.ok()).toBe(true);
+  await step({
+    output: "Updated the plan.",
+    artifacts: [plan("## Online filter\n\nSecond plan")],
+  });
+  await expect(panel.locator(".artifact-content")).toContainText("Second plan");
+  const version = panel.getByRole("combobox", { name: "Version" });
+  await expect(version.locator("option")).toHaveCount(2);
+  // Newest first: the second option is v1.
+  await version.selectOption({ index: 1 });
+  await expect(panel.locator(".artifact-content")).toContainText("First plan");
+  // Each reply links the version its turn published.
+  const links = page.getByLabel("Published results");
+  await expect(links).toHaveCount(2);
+  await links.last().getByRole("button", { name: "Plan v2" }).click();
+  await expect(panel.locator(".artifact-content")).toContainText("Second plan");
+});
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,
   page,
@@ -1823,13 +1906,6 @@ test("Changes shows the running change summary and notes when code moved past it
     });
     expect(response.ok()).toBe(true);
   };
-  const diff = (revision: string) => ({
-    kind: "diff",
-    name: "Current changes",
-    content: "+ filter",
-    mime: "text/plain",
-    revision,
-  });
   await step({
     checkpoints: [{ revision: "a".repeat(40), label: "Add online filter" }],
     artifacts: [
@@ -1840,7 +1916,6 @@ test("Changes shows the running change summary and notes when code moved past it
         mime: "text/markdown",
         revision: "a".repeat(40),
       },
-      diff("a".repeat(40)),
     ],
   });
   await page.goto("/");
@@ -1856,6 +1931,10 @@ test("Changes shows the running change summary and notes when code moved past it
   await expect(summary).toContainText("Updated after “Add online filter”");
   await expect(summary).toContainText("v1");
   await expect(summary).not.toContainText("out of date");
+  // The diff is read live from the session, not from a stored artifact.
+  await expect(page.locator(".changes-panel .diff")).toHaveText(
+    "+ A garden change",
+  );
   const sent = await request.post(`/api/sessions/${session.id}/messages`, {
     headers,
     data: { content: "Rename the toggle", mode: "build", requestId: "rename" },
@@ -1863,7 +1942,6 @@ test("Changes shows the running change summary and notes when code moved past it
   expect(sent.ok()).toBe(true);
   await step({
     checkpoints: [{ revision: "b".repeat(40), label: "Rename toggle" }],
-    artifacts: [diff("b".repeat(40))],
     revision: "b".repeat(40),
   });
   await expect(summary).toContainText(
@@ -2132,21 +2210,30 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
     .first()
     .click();
   await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
-  await page.getByRole("button", { name: /Night theme/ }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Night theme/ })
+    .click();
   const artifact = page.locator(".theme-artifact");
   await expect(artifact).toContainText("Workspace theme “Night” · 1 color");
   await expect(artifact).toContainText('Skipped: Unknown color "unknown"');
   await artifact.getByRole("button", { name: "Apply to workspace" }).click();
   await expect.poll(background).toBe("rgb(16, 24, 40)");
   // Each proposal has its own apply state, so a second one can be applied after the first.
-  await page.getByRole("button", { name: /Dusk theme/ }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Dusk theme/ })
+    .click();
   await expect(artifact).toContainText("Workspace theme “Dusk” · 1 color");
   await expect(artifact.getByRole("button", { name: "Undo" })).toHaveCount(0);
   await artifact.getByRole("button", { name: "Apply to workspace" }).click();
   await expect.poll(background).toBe("rgb(48, 16, 32)");
   await artifact.getByRole("button", { name: "Undo" }).click();
   await expect.poll(background).toBe("rgb(16, 24, 40)");
-  await page.getByRole("button", { name: /Night theme/ }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Night theme/ })
+    .click();
   await expect(
     artifact.getByRole("button", { name: "Apply to workspace" }),
   ).toBeVisible();
@@ -2643,7 +2730,10 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
   ).toBe("");
   // Owner-only changes arrive as proposals the owner applies.
   await page.getByRole("tab", { name: "Artifacts" }).click();
-  await page.getByRole("button", { name: /Allow Docker in Orchard/ }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Allow Docker in Orchard/ })
+    .click();
   await expect(
     page.getByText("Allow a container engine in Orchard’s sessions"),
   ).toBeVisible();
@@ -2659,7 +2749,10 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
   // The proposal stays applied after a reload.
   await page.reload();
   await page.getByRole("tab", { name: "Artifacts" }).click();
-  await page.getByRole("button", { name: /Allow Docker in Orchard/ }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Allow Docker in Orchard/ })
+    .click();
   await expect(
     page.getByRole("status").filter({ hasText: "Applied." }),
   ).toBeVisible();

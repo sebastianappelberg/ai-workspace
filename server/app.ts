@@ -600,12 +600,6 @@ export function createApp(
       .object({ command: z.string().min(1).max(20_000) })
       .parse(await c.req.json());
     const r = await call(s, "command", { script: b.command });
-    domain.artifact(s, {
-      kind: "test",
-      name: b.command.slice(0, 100),
-      content: r.output,
-      mime: "text/plain",
-    });
     domain.invalidate(s);
     return c.json(r);
   });
@@ -1098,7 +1092,6 @@ export function createApp(
             kind: z.enum([
               "plan",
               "document",
-              "diff",
               "test",
               "review",
               "log",

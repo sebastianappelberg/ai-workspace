@@ -39,16 +39,16 @@ const job = (): Job =>
     ],
     artifacts: [
       {
-        id: "old-diff",
-        kind: "diff",
-        name: "Current changes",
-        content: "Old diff",
+        id: "old-notes",
+        kind: "document",
+        name: "Notes",
+        content: "Old notes",
       },
       {
-        id: "new-diff",
-        kind: "diff",
-        name: "Current changes",
-        content: "Current diff",
+        id: "new-notes",
+        kind: "document",
+        name: "Notes",
+        content: "Current notes",
       },
     ],
   }) as unknown as Job;
@@ -63,7 +63,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
     j,
     diagnostics,
     { revision: "current" },
-    { messageIds: ["old"], artifactIds: ["old-diff"] },
+    { messageIds: ["old"], artifactIds: ["old-notes"] },
   );
   assert.deepEqual(
     resumed.messages.map((m) => m.id),
@@ -71,7 +71,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
   );
   assert.deepEqual(
     resumed.artifacts.map((a) => a.id),
-    ["new-diff"],
+    ["new-notes"],
   );
   assert.equal(resumed.project.documents[0].version, 2);
   assert.equal(resumed.continuation, true);
@@ -85,7 +85,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
   assert.equal(recovered.continuation, false);
   assert.deepEqual(
     recovered.artifacts.map((a) => a.id),
-    ["new-diff"],
+    ["new-notes"],
   );
 });
 test("small changes need no generated plan or automatic full suite; requested repairs retain validation", () => {
@@ -163,4 +163,42 @@ test("the running change summary is always in context and only writable turns ar
   assert.doesNotMatch(promptFor(j), /operation summary/);
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /operation summary/);
+});
+test("the session plan is always complete in context, and recently updated results are never crowded out", () => {
+  const j = job();
+  const artifact = (id: string, kind: string, name: string, content = id) =>
+    ({ id, kind, name, content }) as Job["artifacts"][number];
+  j.artifacts = [
+    artifact("plan-1", "plan", "Plan"),
+    ...Array.from({ length: 15 }, (_, i) =>
+      artifact(`check-${i}`, "test", `Check ${i}`),
+    ),
+    artifact("legacy-diff", "diff", "Current changes"),
+    artifact("notes-1", "document", "Notes"),
+    artifact("notes-2", "document", "Notes", "x".repeat(30_000)),
+  ];
+  j.plan = {
+    ...artifact("plan-2", "plan", "Plan", "## Topic\n" + "p".repeat(30_000)),
+    version: 2,
+    createdAt: "2026-10-14T00:00:00.000Z",
+  } as Job["plan"];
+  const context = contextFor(j, { executions: [], environments: [] }, {});
+  assert.equal(context.plan?.content, j.plan!.content);
+  assert.equal(context.plan?.version, 2);
+  const ids = context.artifacts.map((a) => a.id);
+  assert.equal(ids.length, 12);
+  assert.equal(ids.at(-1), "notes-2");
+  assert.equal(ids.includes("notes-1"), false);
+  assert.equal(ids.includes("legacy-diff"), false);
+  assert.equal(ids.includes("plan-1"), false);
+  assert.equal(context.artifacts.at(-1)?.content?.length, 20_000);
+});
+test("any turn but a review is told to keep the session plan with the plan operation", () => {
+  const j = job();
+  assert.match(promptFor(j), /operation plan/);
+  j.execution.editable = false;
+  assert.match(promptFor(j), /operation plan/);
+  assert.match(promptFor(j), /Do not create a plan document/);
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), /operation plan/);
 });

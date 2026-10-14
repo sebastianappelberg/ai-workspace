@@ -48,6 +48,7 @@ import type {
   Settings,
   Model,
   Artifact,
+  ArtifactVersion,
   GitHubConnectionState,
   GitHubRepository,
   EnvironmentDefinition,
@@ -63,7 +64,7 @@ import {
   proposalMime,
   type ProposalAction,
 } from "../shared/workspace.ts";
-import { defaultDefinition } from "../shared/types.ts";
+import { defaultDefinition, planName } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
@@ -116,7 +117,10 @@ type Memory = {
   mode?: TurnMode;
   panel: Panel;
   pinned: boolean;
-  artifactId?: string;
+  /** The result shown in the Artifacts panel, by kind and name. */
+  artifactKey?: string;
+  /** An older version the owner chose; otherwise the latest is shown. */
+  artifactVersionId?: string;
   scroll: number;
   width: number;
   mobile: "conversation" | "panel";
@@ -2767,7 +2771,7 @@ function Workbench({
     ? chosenPort
     : e.definition.ports[0];
   const conversation = useRef<HTMLDivElement>(null),
-    lastArtifact = useRef(view.artifacts.at(-1)?.id),
+    lastArtifact = useRef(view.artifacts.filter(notable).at(-1)?.id),
     savedScroll = useRef(memory.scroll),
     isInitial = useRef(true),
     // Whether the reader is at the bottom of the conversation. Set from their
@@ -2803,20 +2807,15 @@ function Workbench({
     }).finally(() => setModelSaving(false));
   }
   useEffect(() => {
-    const newest = view.artifacts
-      .filter(
-        (a) =>
-          a.kind !== "attachment" &&
-          a.kind !== "log" &&
-          !(isWorkspace && a.kind === "diff"),
-      )
-      .at(-1);
+    // Only results that need the owner's attention take over the panel.
+    const newest = view.artifacts.filter(notable).at(-1);
     if (newest && newest.id !== lastArtifact.current) {
       lastArtifact.current = newest.id;
       if (!memory.pinned)
         update({
-          panel: newest.kind === "diff" ? "changes" : "artifacts",
-          artifactId: newest.id,
+          panel: "artifacts",
+          artifactKey: artifactKey(newest),
+          artifactVersionId: undefined,
         });
     }
   }, [view.artifacts]);
@@ -2866,11 +2865,20 @@ function Workbench({
   const pending = view.messages.filter(
     (m) => m.state === "queued" && m.role === "user",
   ).length;
-  const listed = view.artifacts.filter(
-    (a) => a.kind !== "attachment" && !(isWorkspace && a.kind === "diff"),
-  );
+  const listed = view.artifacts.filter(isResult);
   const artifact =
-    listed.find((a) => a.id === memory.artifactId) || listed.at(-1);
+    listed.find((a) => artifactKey(a) === memory.artifactKey) || listed.at(-1);
+  // Opens a result in the panel; an older version stays chosen until changed.
+  function show(v: ArtifactVersion) {
+    const latest = listed.find((a) => artifactKey(a) === artifactKey(v));
+    update({
+      panel: "artifacts",
+      artifactKey: artifactKey(v),
+      artifactVersionId: latest && latest.id !== v.id ? v.id : undefined,
+      pinned: true,
+      mobile: "panel",
+    });
+  }
   const tabs: { id: Panel; name: string }[] = [
     { id: "preview" as const, name: "Preview" },
     { id: "artifacts" as const, name: "Artifacts" },
@@ -3103,6 +3111,14 @@ function Workbench({
                         </span>
                       ))}
                     </div>
+                  )}
+                  {m.role === "assistant" && m.executionId && (
+                    <Published
+                      versions={(view.artifactIndex ?? []).filter(
+                        (v) => v.executionId === m.executionId,
+                      )}
+                      show={show}
+                    />
                   )}
                   {m.role === "assistant" && m.executionId && (
                     <WorkspaceActions
@@ -3462,54 +3478,62 @@ function Workbench({
               {panel === "artifacts" && (
                 <div className="artifacts-panel">
                   <div className="artifact-list">
-                    {listed.map((a) => (
-                      <button
-                        key={a.id}
-                        className={artifact?.id === a.id ? "active" : ""}
-                        onClick={() =>
-                          update({ artifactId: a.id, pinned: true })
-                        }
+                    {artifactGroups(listed).map(([group, items]) => (
+                      <div
+                        key={group}
+                        className="artifact-group"
+                        role="group"
+                        aria-label={group}
                       >
-                        <small>{a.kind}</small>
-                        {a.name}
-                      </button>
+                        <span className="artifact-group-name">{group}</span>
+                        {items.map((a) => (
+                          <button
+                            key={a.id}
+                            className={artifact?.id === a.id ? "active" : ""}
+                            onClick={() =>
+                              update({
+                                artifactKey: artifactKey(a),
+                                artifactVersionId: undefined,
+                                pinned: true,
+                              })
+                            }
+                          >
+                            <small>
+                              {a.kind}
+                              {a.version > 1 && ` · v${a.version}`}
+                              <TestStatus artifact={a} />
+                            </small>
+                            {a.name}
+                          </button>
+                        ))}
+                      </div>
                     ))}
                   </div>
                   {artifact ? (
-                    <div className="artifact-content">
-                      <h3>{artifact.name}</h3>
-                      {artifact.kind === "screenshot" ? (
-                        <img
-                          alt={artifact.name}
-                          src={`data:${artifact.mime};base64,${artifact.content}`}
-                        />
-                      ) : artifact.kind === "review" ? (
-                        <Review content={artifact.content} />
-                      ) : isThemeArtifact(artifact) ? (
-                        <ThemeArtifact
-                          key={artifact.id}
-                          content={artifact.content}
-                        />
-                      ) : isProposal(artifact) ? (
-                        <Proposal
-                          key={artifact.id}
-                          artifact={artifact}
-                          state={state}
-                          action={action}
-                          open={open}
-                        />
-                      ) : artifact.mime === "text/markdown" ? (
-                        <Markdown content={artifact.content} />
-                      ) : (
-                        <pre>{artifact.content}</pre>
+                    <ArtifactView
+                      key={artifactKey(artifact)}
+                      latest={artifact}
+                      versions={(view.artifactIndex ?? []).filter(
+                        (v) => artifactKey(v) === artifactKey(artifact),
                       )}
-                    </div>
+                      versionId={memory.artifactVersionId}
+                      pick={(id) =>
+                        update({
+                          artifactVersionId:
+                            id === artifact.id ? undefined : id,
+                          pinned: true,
+                        })
+                      }
+                      state={state}
+                      action={action}
+                      open={open}
+                    />
                   ) : (
                     <div className="empty">
                       <h3>Results stay with the session.</h3>
                       <p>
-                        Plans, reviews, screenshots, and test results will
-                        appear here.
+                        Plans, documents, screenshots, reviews and test results
+                        will appear here.
                       </p>
                     </div>
                   )}
@@ -4195,6 +4219,193 @@ function DeliveryActions({
     </div>
   );
 }
+// Kinds the panel lists. Attachments belong to messages, the summary to
+// Changes, and diffs are read live there.
+const isResult = (a: Pick<Artifact, "kind">) =>
+  !["attachment", "summary", "diff"].includes(a.kind);
+const artifactKey = (a: Pick<Artifact, "kind" | "name">) =>
+  `${a.kind}:${a.name}`;
+const isSessionPlan = (a: Pick<Artifact, "kind" | "name">) =>
+  a.kind === "plan" && a.name === planName;
+const isDeliverable = (a: Pick<Artifact, "kind">) =>
+  ["plan", "document", "screenshot"].includes(a.kind);
+/** The exit code a recorded test run reports, if it reports one. */
+function exitCode(a: Artifact) {
+  const code = a.kind === "test" && /^Exit code: (-?\d+)/.exec(a.content);
+  return code ? Number(code[1]) : undefined;
+}
+/** New deliverables, reviews and failing or unreported tests need the owner. */
+const notable = (a: Artifact) =>
+  isResult(a) &&
+  (isDeliverable(a) ||
+    a.kind === "review" ||
+    (a.kind === "test" && exitCode(a) !== 0));
+/** The session plan first, then deliverables and evidence, newest first. */
+function artifactGroups(listed: Artifact[]) {
+  const newest = listed.slice().reverse();
+  return (
+    [
+      ["Plan", newest.filter(isSessionPlan)],
+      [
+        "Deliverables",
+        newest.filter((a) => isDeliverable(a) && !isSessionPlan(a)),
+      ],
+      ["Evidence", newest.filter((a) => !isDeliverable(a))],
+    ] as const
+  ).filter(([, items]) => items.length);
+}
+function TestStatus({ artifact }: { artifact: Artifact }) {
+  const code = exitCode(artifact);
+  if (code === undefined) return null;
+  return code === 0 ? (
+    <span className="test-status passed"> · Passed</span>
+  ) : (
+    <span className="test-status failed"> · Failed</span>
+  );
+}
+/** Results a turn published, linked from its reply. */
+function Published({
+  versions,
+  show,
+}: {
+  versions: ArtifactVersion[];
+  show: (v: ArtifactVersion) => void;
+}) {
+  const latest = [
+    ...new Map(versions.map((v) => [artifactKey(v), v])).values(),
+  ];
+  if (!latest.length) return null;
+  return (
+    <div className="message-artifacts" aria-label="Published results">
+      {latest.map((v) => (
+        <button key={v.id} type="button" onClick={() => show(v)}>
+          {v.name}
+          {v.version > 1 && ` v${v.version}`}
+        </button>
+      ))}
+    </div>
+  );
+}
+/** One result with its version picker; older versions load when chosen. */
+function ArtifactView({
+  latest,
+  versions,
+  versionId,
+  pick,
+  state,
+  action,
+  open,
+}: {
+  latest: Artifact;
+  versions: ArtifactVersion[];
+  versionId?: string;
+  pick: (id: string) => void;
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+  open: (id: string) => void;
+}) {
+  const chosen =
+    versionId &&
+    versionId !== latest.id &&
+    versions.some((v) => v.id === versionId)
+      ? versionId
+      : latest.id;
+  const [older, setOlder] = useState<Artifact | null>();
+  useEffect(() => {
+    if (chosen === latest.id) return setOlder(undefined);
+    let current = true;
+    setOlder(undefined);
+    api<Artifact>(`/artifacts/${chosen}`).then(
+      (a) => current && setOlder(a),
+      () => current && setOlder(null),
+    );
+    return () => {
+      current = false;
+    };
+  }, [chosen, latest.id]);
+  const artifact = chosen === latest.id ? latest : older;
+  const listedVersions = versions.some((v) => v.id === latest.id)
+    ? versions
+    : [...versions, latest];
+  return (
+    <div className="artifact-content">
+      <header className="artifact-header">
+        <h3>{latest.name}</h3>
+        {listedVersions.length > 1 ? (
+          <select
+            aria-label="Version"
+            value={chosen}
+            onChange={(ev) => pick(ev.target.value)}
+          >
+            {listedVersions
+              .slice()
+              .reverse()
+              .map((v) => (
+                <option key={v.id} value={v.id}>
+                  v{v.version}
+                  {v.id === latest.id ? " (latest)" : ""} ·{" "}
+                  {shortDate(v.createdAt)}
+                </option>
+              ))}
+          </select>
+        ) : (
+          <small>
+            v{latest.version} · {shortDate(latest.createdAt)}
+          </small>
+        )}
+        {artifact && <TestStatus artifact={artifact} />}
+      </header>
+      {artifact === undefined ? (
+        <p className="artifact-note">Loading this version…</p>
+      ) : artifact === null ? (
+        <p className="artifact-note">This version couldn’t be loaded.</p>
+      ) : (
+        <ArtifactBody
+          key={artifact.id}
+          artifact={artifact}
+          state={state}
+          action={action}
+          open={open}
+        />
+      )}
+    </div>
+  );
+}
+function ArtifactBody({
+  artifact,
+  state,
+  action,
+  open,
+}: {
+  artifact: Artifact;
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+  open: (id: string) => void;
+}) {
+  return artifact.kind === "screenshot" ? (
+    <img
+      alt={artifact.name}
+      src={`data:${artifact.mime};base64,${artifact.content}`}
+    />
+  ) : artifact.kind === "review" ? (
+    <Review content={artifact.content} />
+  ) : isThemeArtifact(artifact) ? (
+    <ThemeArtifact content={artifact.content} />
+  ) : isProposal(artifact) ? (
+    <Proposal artifact={artifact} state={state} action={action} open={open} />
+  ) : artifact.mime === "text/markdown" ? (
+    <Markdown content={artifact.content} />
+  ) : (
+    <pre>{artifact.content}</pre>
+  );
+}
+const shortDate = (at: string) =>
+  new Date(at).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 function Changes({
   path,
   view,
@@ -4204,13 +4415,23 @@ function Changes({
   view: SessionView;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
-  const [diff, setDiff] = useState(
-    view.artifacts.filter((a) => a.kind === "diff").at(-1)?.content || "",
-  );
+  // The live diff, read again whenever a turn ends or the code moves.
+  const [diff, setDiff] = useState<string | null>();
   useEffect(() => {
-    const a = view.artifacts.filter((a) => a.kind === "diff").at(-1);
-    if (a) setDiff(a.content);
-  }, [view.artifacts]);
+    let current = true;
+    api<{ content: string }>(path + "/diff").then(
+      (d) => current && setDiff(d.content),
+      () => current && setDiff((d) => d ?? null),
+    );
+    return () => {
+      current = false;
+    };
+  }, [
+    path,
+    view.session.activeExecutionId,
+    view.environment.revision,
+    view.checkpoints.at(-1)?.id,
+  ]);
   return (
     <div className="changes-panel">
       <div className="panel-toolbar">
@@ -4227,7 +4448,13 @@ function Changes({
         </button>
       </div>
       <ChangeSummary view={view} />
-      <pre className="diff">{diff || "No changes captured yet."}</pre>
+      <pre className="diff">
+        {diff === undefined
+          ? "Loading changes…"
+          : diff === null
+            ? "Couldn’t read the current changes. Refresh to try again."
+            : diff || "No changes captured yet."}
+      </pre>
       <details className="checkpoints">
         <summary>Code checkpoints ({view.checkpoints.length})</summary>
         <button

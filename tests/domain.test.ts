@@ -1015,9 +1015,9 @@ test("the latest change summary stays visible and versioned behind many newer ar
   summary("First change");
   for (let i = 0; i < 120; i++)
     domain.artifact(session, {
-      kind: "diff",
-      name: "Current changes",
-      content: `diff ${i}`,
+      kind: "test",
+      name: "Checks",
+      content: `Exit code: 0\nrun ${i}`,
       mime: "text/plain",
     });
   assert.equal(
@@ -1026,12 +1026,63 @@ test("the latest change summary stays visible and versioned behind many newer ar
   );
   assert.equal(summary("Second change").version, 2);
   assert.equal(
-    store.latestArtifact(session.id, "diff", "Current changes")?.version,
+    store.latestArtifact(session.id, "test", "Checks")?.version,
     120,
   );
   const job = domain.claim()!;
   assert.equal(job.summary?.content, "Second change");
   assert.equal(job.summary?.version, 2);
+});
+
+test("the view and turns keep the latest version of each named result, however many came after", () => {
+  const { domain, store, session } = setup();
+  const add = (
+    kind: "plan" | "document" | "test" | "diff",
+    name: string,
+    content: string,
+  ) => domain.artifact(session, { kind, name, content, mime: "text/markdown" });
+  const first = add("plan", "Plan", "First plan");
+  for (const n of [1, 2]) add("document", "Notes", `Notes ${n}`);
+  for (const name of ["photo.png", "photo.png"])
+    domain.artifact(session, {
+      kind: "attachment",
+      name,
+      content: "aGVsbG8=",
+      mime: "image/png",
+    });
+  for (let i = 0; i < 120; i++) add("test", `Check ${i}`, "Exit code: 0");
+  add("diff", "Current changes", "+ legacy diff");
+  const second = add("plan", "Plan", "Second plan");
+  const view = domain.view(session.id, "local-owner");
+  assert.equal(view.artifacts.length, 100);
+  assert.equal(view.artifacts.at(-1)?.id, second.id);
+  assert.equal(view.artifacts.filter((a) => a.kind === "plan").length, 1);
+  assert.equal(
+    view.artifacts.some((a) => a.kind === "diff"),
+    false,
+  );
+  assert.deepEqual(
+    view.artifactIndex
+      .filter((v) => v.kind === "plan")
+      .map((v) => [v.id, v.version]),
+    [
+      [first.id, 1],
+      [second.id, 2],
+    ],
+  );
+  assert.equal(
+    view.artifactIndex.some((v) => "content" in v),
+    false,
+  );
+  const latest = store.latestArtifacts(session.id, 500);
+  assert.deepEqual(
+    latest.filter((a) => a.kind === "document").map((a) => a.content),
+    ["Notes 2"],
+  );
+  assert.equal(latest.filter((a) => a.kind === "attachment").length, 2);
+  const job = domain.claim()!;
+  assert.equal(job.plan?.content, "Second plan");
+  assert.equal(job.artifacts.at(-1)?.id, second.id);
 });
 
 test("startup logs and causal errors redact local owner sign-in links", () => {

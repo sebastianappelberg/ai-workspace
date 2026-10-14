@@ -236,6 +236,13 @@ export interface Artifact extends Entity {
   /** A Workspace proposal the owner applied. */
   appliedAt?: string;
 }
+/** The name of the session plan the agent keeps with its plan operation. */
+export const planName = "Plan";
+/** An artifact version without its content, for version pickers and turn links. */
+export type ArtifactVersion = Pick<
+  Artifact,
+  "id" | "kind" | "name" | "version" | "executionId" | "createdAt"
+>;
 export interface Checkpoint extends Entity {
   projectId: string;
   sessionId: string;
@@ -398,7 +405,10 @@ export interface SessionView {
   environment: Environment;
   messages: Message[];
   messageOffset: number;
+  /** The newest version of each named artifact and every attachment. */
   artifacts: Artifact[];
+  /** Recent versions of named artifacts, without content. */
+  artifactIndex: ArtifactVersion[];
   checkpoints: Checkpoint[];
   executions: Omit<Execution, "leaseToken">[];
   delivery?: Delivery;
@@ -416,6 +426,8 @@ export interface Job {
   messages: Message[];
   artifacts: Artifact[];
   summary?: Artifact;
+  /** The session plan, kept current by the agent's plan operation. */
+  plan?: Artifact;
   delivery?: Delivery;
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({
