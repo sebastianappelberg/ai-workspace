@@ -1005,11 +1005,12 @@ export default function App() {
               Back to the overview
             </button>
           </div>
-        ) : view && view.session.id === selected ? (
+        ) : view && view.session.id === selected && project ? (
+          // A view can arrive before the first state; it waits for its project.
           <Workbench
             key={selected}
             view={view}
-            project={project!}
+            project={project}
             state={state!}
             action={action}
             refresh={refresh}

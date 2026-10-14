@@ -761,6 +761,37 @@ test("returning to a session shows it while its view reloads", async ({
   await writing.click();
   await expect(heading).toHaveText("Think through a writing tool");
 });
+test("a restored session waits for the workspace state before opening", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (s: { title: string }) => s.title === "Explore a better garden planner",
+  );
+  await page.addInitScript((id) => {
+    localStorage.setItem("selected-session", id);
+  }, garden.id);
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/state", async (route) => {
+    await held;
+    await route.continue();
+  });
+  const viewed = page.waitForResponse((r) =>
+    r.url().endsWith(`/api/sessions/${garden.id}`),
+  );
+  await page.goto("/");
+  await viewed;
+  await expect(page.getByText("Opening session…")).toBeVisible();
+  release();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Explore a better garden planner",
+  );
+  expect(errors).toEqual([]);
+});
 test("background progress preserves ordering, focus and pinned result", async ({
   page,
   request,
