@@ -613,6 +613,18 @@ test("only the authenticated worker reports quota; failed refreshes preserve sna
     assert.equal(snapshot.checkedAt, checkedAt);
     assert.deepEqual(snapshot.buckets, report.buckets);
     assert.ok(!JSON.stringify(snapshot).includes("private-internal-error"));
+    const safeError = "Claude usage endpoint rejected the login (HTTP 401).";
+    await request(
+      "/api/worker/quotas",
+      "POST",
+      { provider: "claude", buckets: [], error: safeError },
+      headers,
+    );
+    const updated = await (await request("/api/state")).json();
+    assert.equal(
+      updated.quotas.find((q: any) => q.provider === "claude").error,
+      safeError,
+    );
     const invalid = {
       ...report,
       buckets: [

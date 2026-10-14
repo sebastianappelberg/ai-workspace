@@ -3,8 +3,9 @@ import { resolve } from "node:path";
 import { z } from "zod";
 import {
   command,
-  credentials,
-  returnCredentials,
+  runWithCredentials,
+  subscriptionContainer,
+  stopSubscriptionContainer,
   isolationArgs,
   type WorkerConfig,
 } from "./execution.ts";
@@ -29,6 +30,39 @@ export const quotaReportSchema = z.object({
   error: z.string().max(300).optional(),
 });
 export type QuotaReport = z.infer<typeof quotaReportSchema>;
+
+const quotaFailures = {
+  missing: "Claude subscription login is missing. Sign in to connect it.",
+  invalid: "Claude subscription login is unreadable or invalid.",
+  expired:
+    "Claude access token has expired; the next Claude run can attempt renewal.",
+  rejected: "Claude usage endpoint rejected the login (HTTP 401).",
+  restricted: "Claude usage endpoint denied usage access (HTTP 403).",
+  timeout: "Claude usage request timed out.",
+  network: "Cannot reach the Claude usage endpoint.",
+  provider: "Claude usage endpoint failed.",
+  report: "Claude usage endpoint returned an invalid quota report.",
+} as const;
+class QuotaFailure extends Error {
+  constructor(kind: keyof typeof quotaFailures, status?: number) {
+    super(
+      kind === "provider" && status && /^[1-5]\d{2}$/.test(String(status))
+        ? `Claude usage endpoint failed (HTTP ${status}).`
+        : quotaFailures[kind],
+    );
+  }
+}
+/** Only known public categories cross the provider boundary. Never forward
+ * raw provider responses, fetch errors, credential parse errors, or headers. */
+export function quotaFailureMessage(error: unknown) {
+  return error instanceof QuotaFailure ? error.message : "Quota refresh failed";
+}
+export function publicQuotaFailure(message: string) {
+  return Object.values(quotaFailures).some((v) => v === message) ||
+    /^Claude usage endpoint failed \(HTTP [1-5]\d{2}\)\.$/.test(message)
+    ? message
+    : "Quota refresh failed. Last reported values may be out of date.";
+}
 
 export function parseCodexQuota(value: unknown): QuotaReport["buckets"] {
   const response = value as any;
@@ -123,28 +157,41 @@ export async function readCodexQuota(
     empty = resolve(root, "empty");
   mkdirSync(home, { recursive: true, mode: 0o700 });
   mkdirSync(empty, { recursive: true, mode: 0o700 });
-  credentials(config, "codex", home);
-  try {
-    const result = await runner(
-      "docker",
-      [
-        "run",
-        "--rm",
-        ...isolationArgs(config, empty, home, empty, false),
-        config.image,
-        "python3",
-        "-c",
-        quotaProbe,
-      ],
-      { timeout: 30_000 },
-    );
-    if (result.code) throw new Error("Codex quota is unavailable");
-    const buckets = parseCodexQuota(JSON.parse(result.stdout));
-    if (!buckets.length) throw new Error("Codex did not report quota windows");
-    return { provider: "codex", buckets, checkedAt: new Date().toISOString() };
-  } finally {
-    returnCredentials(config, "codex", home);
-  }
+  const container = subscriptionContainer(config, home);
+  const result = await runWithCredentials(
+    config,
+    "codex",
+    home,
+    async () => {
+      const result = await runner(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--name",
+          container.name,
+          ...container.labels,
+          ...isolationArgs(config, empty, home, empty, false),
+          config.image,
+          "python3",
+          "-c",
+          quotaProbe,
+        ],
+        { timeout: 30_000 },
+      );
+      if (result.timedOut) throw new Error("Codex quota timed out");
+      return result;
+    },
+    {
+      stop: () => stopSubscriptionContainer(container.name, runner),
+      report: (outcome) =>
+        console.log(`Subscription quota · codex · ${outcome}`),
+    },
+  );
+  if (result.code) throw new Error("Codex quota is unavailable");
+  const buckets = parseCodexQuota(JSON.parse(result.stdout));
+  if (!buckets.length) throw new Error("Codex did not report quota windows");
+  return { provider: "codex", buckets, checkedAt: new Date().toISOString() };
 }
 
 const claudeWindows = [
@@ -181,24 +228,55 @@ export async function readClaudeQuota(
   config: WorkerConfig,
   fetcher: typeof fetch = fetch,
 ): Promise<QuotaReport> {
-  if (!config.claudeCredentialsFile)
-    throw new Error("Claude subscription is not configured");
-  const login = JSON.parse(
-    readFileSync(config.claudeCredentialsFile, "utf8"),
-  )?.claudeAiOauth;
-  if (!login?.accessToken)
-    throw new Error("Claude subscription is not signed in");
-  if (Number(login.expiresAt) <= Date.now())
-    throw new Error("Claude login refreshes on the next Claude run");
-  const response = await fetcher("https://api.anthropic.com/api/oauth/usage", {
-    headers: {
-      authorization: `Bearer ${login.accessToken}`,
-      "anthropic-beta": "oauth-2025-04-20",
-    },
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!response.ok) throw new Error("Claude quota is unavailable");
-  const buckets = parseClaudeQuota(await response.json());
-  if (!buckets.length) throw new Error("Claude did not report quota windows");
+  if (!config.claudeCredentialsFile) throw new QuotaFailure("missing");
+  let login: any;
+  try {
+    login = JSON.parse(
+      readFileSync(config.claudeCredentialsFile, "utf8"),
+    )?.claudeAiOauth;
+  } catch (error) {
+    throw new QuotaFailure(
+      (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? "missing"
+        : "invalid",
+    );
+  }
+  if (typeof login?.accessToken !== "string" || !login.accessToken)
+    throw new QuotaFailure("invalid");
+  if (!Number.isFinite(Number(login.expiresAt)) || Number(login.expiresAt) <= 0)
+    throw new QuotaFailure("invalid");
+  if (Number(login.expiresAt) <= Date.now()) throw new QuotaFailure("expired");
+  let response: Response;
+  try {
+    response = await fetcher("https://api.anthropic.com/api/oauth/usage", {
+      headers: {
+        authorization: `Bearer ${login.accessToken}`,
+        "anthropic-beta": "oauth-2025-04-20",
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (error) {
+    throw new QuotaFailure(
+      ["TimeoutError", "AbortError"].includes((error as Error)?.name)
+        ? "timeout"
+        : "network",
+    );
+  }
+  if (!response.ok)
+    throw new QuotaFailure(
+      response.status === 401
+        ? "rejected"
+        : response.status === 403
+          ? "restricted"
+          : "provider",
+      response.status,
+    );
+  let buckets: QuotaReport["buckets"];
+  try {
+    buckets = parseClaudeQuota(await response.json());
+  } catch {
+    throw new QuotaFailure("report");
+  }
+  if (!buckets.length) throw new QuotaFailure("report");
   return { provider: "claude", buckets, checkedAt: new Date().toISOString() };
 }

@@ -7,6 +7,17 @@ const claude = (value: unknown) =>
 const codex = (value: unknown) =>
   activityEvents("codex", JSON.stringify(value));
 
+test("Claude error results cannot appear as successful activity", () => {
+  const entries = claude({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    num_turns: 1,
+  });
+  assert.equal(entries[0].kind, "error");
+  assert.equal(entries[0].title, "Finished: failed after 1 turns");
+});
+
 test("Claude activity shows reasoning, tool calls with full input, results and run events but not token deltas", () => {
   assert.deepEqual(
     claude({

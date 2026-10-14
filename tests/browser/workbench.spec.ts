@@ -2,6 +2,99 @@ import { test, expect } from "./fixtures.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
 
+test("authentication failures offer diagnostics before requiring a new login", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const worker = { Authorization: "Bearer browser-worker" };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Authentication recovery" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Check authentication",
+        requestId: "auth-recovery",
+        model: { harness: "claude", model: "fixture-claude", effort: "high" },
+      },
+    })
+  ).json();
+  let selected: any;
+  for (let i = 0; i < 10; i++) {
+    const job = await (
+      await request.post("/api/worker/claim", { headers: worker, data: {} })
+    ).json();
+    expect(job).toBeTruthy();
+    if (job.session.id === session.id) {
+      selected = job;
+      break;
+    }
+    await request.post(`/api/worker/executions/${job.execution.id}/complete`, {
+      headers: worker,
+      data: {
+        leaseToken: job.execution.leaseToken,
+        status: "succeeded",
+        output: "Fixture complete",
+      },
+    });
+  }
+  expect(selected).toBeTruthy();
+  await request.post(
+    `/api/worker/executions/${selected.execution.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: selected.execution.leaseToken,
+        status: "failed",
+        error:
+          "Failed to authenticate: OAuth session expired and could not be refreshed",
+        output: "Authentication failed",
+      },
+    },
+  );
+  await page.goto("/");
+  await expect(
+    page.getByText(
+      "claude authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: project.id,
+      prompt: "Retry authentication",
+      requestId: "auth-recovery-success",
+      model: { harness: "claude", model: "fixture-claude", effort: "high" },
+    },
+  });
+  const recovered = await (
+    await request.post("/api/worker/claim", { headers: worker, data: {} })
+  ).json();
+  expect(recovered.execution.harness).toBe("claude");
+  await request.post(
+    `/api/worker/executions/${recovered.execution.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: recovered.execution.leaseToken,
+        status: "succeeded",
+        output: "Authentication recovered",
+      },
+    },
+  );
+  await expect(
+    page.getByText(/claude authentication failed in a session/),
+  ).toHaveCount(0);
+});
+
 test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
   page,
   request,
@@ -1389,6 +1482,11 @@ test("account quota displays remaining windows and resets, labels stale data, an
     codex.getByText("64% last reported remaining", { exact: true }),
   ).toBeVisible();
   await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  const authError = "Claude usage endpoint rejected the login (HTTP 401).";
+  await publish({ provider: "claude", buckets: [], error: authError });
+  await expect(
+    dialog.getByRole("region", { name: "Claude quota" }).getByText(authError),
+  ).toBeVisible();
   await publish({
     ...report,
     checkedAt: new Date().toISOString(),
