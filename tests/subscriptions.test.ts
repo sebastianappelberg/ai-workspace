@@ -171,9 +171,10 @@ test("exceptions stop the provider before writeback and preserve the original er
   );
 });
 
-test("a failed stop retains the recovery receipt and never reads a still-running provider's refresh", async (t) => {
+test("failed-stop retries confirm the previous container before recovery or home reuse", async (t) => {
   const f = fixture(t);
   const original = new Error("fixture provider failed");
+  const initial = f.read(f.source);
   await assert.rejects(
     runWithCredentials(
       f.config,
@@ -184,33 +185,188 @@ test("a failed stop retains the recovery receipt and never reads a still-running
         throw original;
       },
       {
+        container: "fixture-previous",
         stop: async () => {
-          throw new Error("fixture stop failed");
+          throw new Error("stop failed");
         },
       },
     ),
     (error) => error === original,
   );
+  const pending = f.read(f.target);
+  assert.deepEqual(f.read(f.source), initial);
   assert.equal(
-    f.read(f.source).claudeAiOauth.accessToken,
-    "fixture-access-initial",
+    returnCredentials(f.config, "claude", f.home),
+    "termination_unconfirmed",
   );
-  const recovered: string[] = [];
-  recoverCredentials(f.config, (_, outcome) => recovered.push(outcome));
-  assert.deepEqual(recovered, ["adopted"]);
+  assert.throws(
+    () => credentials(f.config, "claude", f.home),
+    /previous.*stopped/,
+  );
+  let calls = 0;
+  const failedStop = async (name: string) => {
+    assert.equal(name, "fixture-previous");
+    assert.deepEqual(f.read(f.source), initial);
+    assert.deepEqual(f.read(f.target), pending);
+    throw new Error("still running");
+  };
+  await assert.rejects(
+    runWithCredentials(
+      f.config,
+      "claude",
+      f.home,
+      async () => {
+        calls++;
+      },
+      { container: "fixture-next", stopContainer: failedStop },
+    ),
+    /Cannot recover/,
+  );
+  const outcomes: string[] = [];
+  await recoverCredentials({ ...f.config }, (_, o) => outcomes.push(o), {
+    stopContainer: failedStop,
+  });
+  assert.deepEqual(outcomes, ["termination_unconfirmed"]);
+  assert.equal(calls, 0);
+  assert.deepEqual(f.read(f.source), initial);
+  assert.deepEqual(f.read(f.target), pending);
+  let stopped = false;
+  await runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async () => {
+      calls++;
+      assert.ok(stopped);
+      assert.equal(
+        f.read(f.source).claudeAiOauth.accessToken,
+        "fixture-access-final-refresh",
+      );
+      assert.equal(
+        f.read(f.target).claudeAiOauth.accessToken,
+        "fixture-access-final-refresh",
+      );
+    },
+    {
+      container: "fixture-next",
+      stopContainer: async (name) => {
+        assert.equal(name, "fixture-previous");
+        // A provider can update the home right until its stop completes.
+        f.write(f.target, f.auth("final-refresh"));
+        stopped = true;
+      },
+    },
+  );
+  assert.equal(calls, 1);
 });
 
-test("recovery after worker replacement accepts only outstanding trusted receipts", (t) => {
+test("restart recovery stops the receipted container and legacy receipts require orphan cleanup", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(
+    runWithCredentials(
+      f.config,
+      "claude",
+      f.home,
+      async () => {
+        f.write(f.target, f.auth("pending"));
+        throw new Error("disconnected");
+      },
+      { container: "fixture-orphan" },
+    ),
+    /disconnected/,
+  );
+  let stopped = false;
+  await recoverCredentials(
+    { ...f.config },
+    (_, outcome) => {
+      assert.ok(stopped);
+      assert.equal(outcome, "adopted");
+    },
+    {
+      stopContainer: async (name) => {
+        assert.equal(name, "fixture-orphan");
+        stopped = true;
+      },
+    },
+  );
+  credentials(f.config, "claude", f.home);
+  const file = resolve(
+    f.root,
+    "subscription-receipts",
+    readdirSync(resolve(f.root, "subscription-receipts"))[0],
+  );
+  const legacy = f.read(file);
+  delete legacy.terminated;
+  f.write(file, legacy);
+  f.write(f.target, f.auth("legacy"));
+  assert.equal(
+    returnCredentials(f.config, "claude", f.home),
+    "termination_unconfirmed",
+  );
+  await recoverCredentials(f.config, (_, outcome) =>
+    assert.equal(outcome, "termination_unconfirmed"),
+  );
+  await recoverCredentials(
+    f.config,
+    (_, outcome) => assert.equal(outcome, "adopted"),
+    { legacyStopped: true },
+  );
+});
+
+test("same-home invocation and recovery cannot stop or reseed an active invocation", async (t) => {
+  const f = fixture(t);
+  let release!: () => void;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  const first = runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async () => {
+      await gate;
+    },
+    { container: "fixture-active" },
+  );
+  const original = f.read(f.target);
+  let calls = 0;
+  const stopContainer = async () => {
+    calls++;
+  };
+  await assert.rejects(
+    runWithCredentials(
+      f.config,
+      "claude",
+      f.home,
+      async () => {
+        calls++;
+      },
+      { container: "fixture-second", stopContainer },
+    ),
+    /already in use/,
+  );
+  await recoverCredentials(
+    f.config,
+    (_, outcome) => assert.equal(outcome, "termination_unconfirmed"),
+    { stopContainer },
+  );
+  assert.equal(calls, 0);
+  assert.deepEqual(f.read(f.target), original);
+  release();
+  await first;
+});
+
+test("recovery after worker replacement accepts only outstanding trusted receipts", async (t) => {
   const f = fixture(t);
   credentials(f.config, "claude", f.home);
   f.write(f.target, f.auth("pending"));
-  recoverCredentials({ ...f.config }, () => {});
+  await recoverCredentials({ ...f.config }, () => {});
   assert.equal(
     f.read(f.source).claudeAiOauth.accessToken,
     "fixture-access-pending",
   );
   f.write(f.target, f.auth("unreceipted"));
-  recoverCredentials(f.config, () => {});
+  await recoverCredentials(f.config, () => {});
   credentials(f.config, "claude", f.home);
   assert.equal(
     f.read(f.target).claudeAiOauth.accessToken,
@@ -276,7 +432,7 @@ test(
     } finally {
       chmodSync(resolve(f.root, "login"), 0o700);
     }
-    recoverCredentials(f.config, () => {});
+    await recoverCredentials(f.config, () => {});
     assert.equal(
       f.read(f.source).claudeAiOauth.accessToken,
       "fixture-access-pending",

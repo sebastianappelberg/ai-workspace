@@ -13,6 +13,7 @@ import { modelDisplayName, efforts } from "../shared/models.ts";
 import {
   command,
   runWithCredentials,
+  recoverHomeCredentials,
   credentialGeneration,
   subscriptionContainer,
   stopSubscriptionContainer,
@@ -356,9 +357,21 @@ export async function harnessCatalogs(
     };
     // Offline catalogs remain available without launching from an old login.
     const signedIn = credentialGeneration(config, harness);
-    if (!signedIn) discardHomeCredentials(harness, home);
+    if (!signedIn) {
+      const outcome = await recoverHomeCredentials(
+        config,
+        harness,
+        home,
+        (name) => stopSubscriptionContainer(name, runner),
+      );
+      if (["termination_unconfirmed", "writeback_failed"].includes(outcome))
+        throw new Error("Cannot recover previous subscription invocation");
+      discardHomeCredentials(harness, home);
+    }
     const result = signedIn
       ? await runWithCredentials(config, harness, home, run, {
+          container: container.name,
+          stopContainer: (name) => stopSubscriptionContainer(name, runner),
           stop: () => stopSubscriptionContainer(container.name, runner),
           report: (outcome) =>
             console.log(`Subscription catalog · ${harness} · ${outcome}`),

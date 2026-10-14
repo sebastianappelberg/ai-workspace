@@ -183,6 +183,8 @@ export async function readCodexQuota(
       return result;
     },
     {
+      container: container.name,
+      stopContainer: (name) => stopSubscriptionContainer(name, runner),
       stop: () => stopSubscriptionContainer(container.name, runner),
       report: (outcome) =>
         console.log(`Subscription quota · codex · ${outcome}`),

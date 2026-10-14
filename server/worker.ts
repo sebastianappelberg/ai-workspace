@@ -894,6 +894,7 @@ async function execute(job: Job) {
           return { code, log };
         },
         {
+          container: executionName(job),
           stop: () => stopSubscriptionContainer(executionName(job)),
           report: (outcome) =>
             record({
@@ -1439,9 +1440,13 @@ polling = (async () => {
     throw new Error("Cannot inspect orphan subscription probes");
   for (const name of probeOrphans.stdout.trim().split("\n").filter(Boolean))
     await stopSubscriptionContainer(name);
-  recoverCredentials(config, (harness, outcome) => {
-    console.log(`Subscription recovery · ${harness} · ${outcome}`);
-  });
+  await recoverCredentials(
+    config,
+    (harness, outcome) => {
+      console.log(`Subscription recovery · ${harness} · ${outcome}`);
+    },
+    { legacyStopped: true },
+  );
   void harnessCatalogs(config)
     .then((v) => {
       codexModels = v.find((c) => c.harness === "codex")?.models || [];

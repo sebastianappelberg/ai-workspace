@@ -168,6 +168,8 @@ async function titleFrom(
       return result;
     },
     {
+      container: container.name,
+      stopContainer: (name) => stopSubscriptionContainer(name, runner),
       stop: () => stopSubscriptionContainer(container.name, runner),
       report: (outcome) =>
         console.log(`Subscription title · ${run.harness} · ${outcome}`),
