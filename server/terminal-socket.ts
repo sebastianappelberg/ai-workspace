@@ -3,13 +3,48 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "./store.ts";
 import { DomainError, type Domain } from "./domain.ts";
-import { authenticatedRequest, validOwnerOrigin, type Config } from "./auth.ts";
+import {
+  authenticatedRequest,
+  secureEqual,
+  validOwnerOrigin,
+  type Config,
+} from "./auth.ts";
 import {
   closeReason,
   terminalBlocked,
   terminalClose,
 } from "../shared/terminal.ts";
 import type { Session } from "../shared/types.ts";
+/**
+ * Accepts a WebSocket whose protocol errors, such as a client's unmasked
+ * frame, end only that connection. Without an error listener they would be
+ * thrown and stop the whole process.
+ */
+export function acceptSocket(
+  sockets: WebSocketServer,
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  use: (ws: WebSocket) => void,
+) {
+  sockets.handleUpgrade(req, socket, head, (ws) => {
+    ws.on("error", () => ws.terminate());
+    use(ws);
+  });
+}
+/** Accepts a socket only to close it with the reason it is refused. */
+export function refuseSocket(
+  sockets: WebSocketServer,
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  code: number,
+  reason: string,
+) {
+  acceptSocket(sockets, req, socket, head, (ws) =>
+    ws.close(code, closeReason(reason)),
+  );
+}
 /**
  * Bridges the browser's terminal socket to the worker's. Every refusal is
  * sent as a close code and reason, so the browser shows why instead of
@@ -31,10 +66,7 @@ export function terminalSockets(
     head: Buffer,
     code: number,
     reason: string,
-  ) =>
-    sockets.handleUpgrade(req, socket, head, (ws) =>
-      ws.close(code, closeReason(reason)),
-    );
+  ) => refuseSocket(sockets, req, socket, head, code, reason);
   function connect(
     req: IncomingMessage,
     socket: Duplex,
@@ -50,7 +82,8 @@ export function terminalSockets(
     socket.once("close", () => {
       if (!opened) upstream.close();
     });
-    upstream.once("error", (error) => {
+    // Errors after opening are followed by a close, which is forwarded.
+    upstream.on("error", (error) => {
       if (!opened)
         refuse(
           req,
@@ -62,7 +95,7 @@ export function terminalSockets(
     });
     upstream.once("open", () => {
       opened = true;
-      sockets.handleUpgrade(req, socket, head, (ws) => {
+      acceptSocket(sockets, req, socket, head, (ws) => {
         const release = () => {
           const reason = terminalBlocked(store.get("sessions", sessionId));
           if (reason) ws.close(terminalClose.denied, reason);
@@ -124,6 +157,8 @@ export function terminalSockets(
         req.url || "",
       );
       if (!path) return false;
+      // A connection reset while the upgrade is decided must not be thrown.
+      socket.on("error", () => socket.destroy());
       try {
         admit(req, socket, head, path[1]);
       } catch (error) {
@@ -143,5 +178,61 @@ export function terminalSockets(
       }
       return true;
     },
+  };
+}
+
+/** What the worker's terminal upgrade needs from the worker. */
+export interface WorkerTerminal {
+  token: string;
+  sockets: WebSocketServer;
+  session(id: string): Promise<Session>;
+  attach(id: string, ws: WebSocket): void;
+  close(id: string): Promise<void>;
+}
+/**
+ * Opens a session's shell for the application. Refusals close with a reason
+ * the application passes on to the browser.
+ */
+export function workerTerminalUpgrade(worker: WorkerTerminal) {
+  return async (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => socket.destroy());
+    const refuse = (code: number, reason: string) =>
+      refuseSocket(worker.sockets, req, socket, head, code, reason);
+    if (!secureEqual(req.headers.authorization || "", `Bearer ${worker.token}`))
+      return refuse(
+        terminalClose.denied,
+        "The worker rejected the application's credentials",
+      );
+    const m = /^\/terminal\/([a-zA-Z0-9-]+)$/.exec(req.url || "");
+    if (!m) return socket.destroy();
+    let s: Session;
+    try {
+      s = await worker.session(m[1]);
+    } catch (error) {
+      return refuse(
+        terminalClose.unavailable,
+        `The worker could not read the session: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const blocked = terminalBlocked(s);
+    if (blocked) return refuse(terminalClose.denied, blocked);
+    acceptSocket(worker.sockets, req, socket, head, (ws) => {
+      worker.attach(s.id, ws);
+      const timer = setInterval(() => {
+        void worker
+          .session(s.id)
+          .then((v) => {
+            if (v.writer !== "owner" || v.activeExecutionId)
+              void worker.close(s.id);
+          })
+          .catch(() =>
+            ws.close(
+              terminalClose.unavailable,
+              "The worker could not check manual control",
+            ),
+          );
+      }, 2000);
+      ws.on("close", () => clearInterval(timer));
+    });
   };
 }

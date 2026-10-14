@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import type { AddressInfo } from "node:net";
+import { connect as tcp, type AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
@@ -13,7 +13,10 @@ import {
   localOwnerKey,
   type Config,
 } from "../server/auth.ts";
-import { terminalSockets } from "../server/terminal-socket.ts";
+import {
+  terminalSockets,
+  workerTerminalUpgrade,
+} from "../server/terminal-socket.ts";
 import { Terminals } from "../server/terminal.ts";
 import {
   closeReason,
@@ -53,6 +56,39 @@ function open(url: string, headers: Record<string, string>, send?: string) {
     },
   );
 }
+/**
+ * Sends an upgrade followed at once by an unmasked frame, which clients must
+ * never send, and resolves when the server ends the connection.
+ */
+function malformed(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+) {
+  return new Promise<string>((done, fail) => {
+    const socket = tcp(port, "127.0.0.1");
+    let response = "";
+    socket.on("connect", () =>
+      socket.write(
+        [
+          `GET ${path} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+          "",
+          "",
+        ].join("\r\n") + "\x81\x05hello",
+        "latin1",
+      ),
+    );
+    socket.on("data", (data) => (response += data.toString("latin1")));
+    socket.on("close", () => done(response));
+    socket.on("error", fail);
+  });
+}
 async function setup(worker?: (ws: WebSocket) => void) {
   const domain = new Domain(new Store()),
     store = domain.store,
@@ -89,6 +125,7 @@ async function setup(worker?: (ws: WebSocket) => void) {
     store,
     session,
     contacted,
+    port,
     connect: (
       headers: Record<string, string> = { origin: config.origin, cookie },
       send?: string,
@@ -249,6 +286,96 @@ test("a shell that cannot start closes its clients with the failure, and release
     for (const ws of sockets.clients) ws.terminate();
     server.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed frames on refused or accepted terminal sockets end only that connection", async () => {
+  const t = await setup((ws) => {
+    ws.send("$ ");
+    ws.on("message", (data) => ws.send(`echo:${data}`));
+  });
+  const path = `/api/sessions/${t.session.id}/terminal`;
+  try {
+    const foreign = await malformed(t.port, path, {
+      Origin: "http://evil.example",
+    });
+    assert.match(foreign, /^HTTP\/1\.1 101/);
+    t.store.put("sessions", { ...t.session, writer: null });
+    await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
+    t.store.put("sessions", t.session);
+    await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
+    // The application still serves its owner.
+    const result = await t.connect();
+    assert.equal(result.received, "$ ");
+  } finally {
+    t.close();
+  }
+});
+
+test("the worker refuses with reasons and survives malformed frames", async () => {
+  let session = {
+    id: "session",
+    writer: "owner",
+    readOnly: false,
+  } as any;
+  const attached: string[] = [];
+  const server = createServer();
+  server.on(
+    "upgrade",
+    workerTerminalUpgrade({
+      token: "worker-test-secret",
+      sockets: new WebSocketServer({ noServer: true }),
+      session: async (id) => {
+        if (id !== session.id) throw new Error("Session not found");
+        return session;
+      },
+      attach: (id, ws) => {
+        attached.push(id);
+        ws.send("$ ");
+      },
+      close: async () => {},
+    }),
+  );
+  const port = await listen(server);
+  const url = (id = "session") => `ws://127.0.0.1:${port}/terminal/${id}`;
+  const authorized = { Authorization: "Bearer worker-test-secret" };
+  try {
+    const wrong = await open(url(), { Authorization: "Bearer wrong" });
+    assert.deepEqual(
+      [wrong.code, wrong.reason],
+      [
+        terminalClose.denied,
+        "The worker rejected the application's credentials",
+      ],
+    );
+    const missing = await open(url("other"), authorized);
+    assert.deepEqual(
+      [missing.code, missing.reason],
+      [
+        terminalClose.unavailable,
+        "The worker could not read the session: Session not found",
+      ],
+    );
+    session = { ...session, readOnly: true };
+    const locked = await open(url(), authorized);
+    assert.deepEqual(
+      [locked.code, locked.reason],
+      [terminalClose.denied, "Disable the read-only lock to use the terminal"],
+    );
+    await malformed(port, "/terminal/session", {});
+    await malformed(port, "/terminal/session", authorized);
+    session = { ...session, readOnly: false };
+    await malformed(port, "/terminal/session", authorized);
+    assert.deepEqual(attached, ["session"]);
+    const ws = new WebSocket(url(), { headers: authorized });
+    const first = await new Promise<string>((done) =>
+      ws.once("message", (data) => done(data.toString())),
+    );
+    assert.equal(first, "$ ");
+    ws.close();
+  } finally {
+    server.close();
+    server.closeAllConnections();
   }
 });
 
