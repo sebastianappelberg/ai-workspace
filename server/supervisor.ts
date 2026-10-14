@@ -1,6 +1,5 @@
 // Child-process and self-update helpers for the local launcher. The launcher
 // owns the host checkout; nothing here runs inside a container.
-import type { ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, relative, resolve, sep } from "node:path";
@@ -24,30 +23,7 @@ export const graphPaths = (root: string, entry: string) =>
     relative(root, file).split(sep).join("/"),
   );
 
-export const running = (child?: ChildProcess): child is ChildProcess =>
-  !!child && child.exitCode === null && child.signalCode === null;
-export const waitExit = (child?: ChildProcess) =>
-  new Promise<void>((done) => {
-    if (!running(child)) done();
-    else child.once("exit", () => done());
-  });
-// Signals cannot request a graceful exit on Windows, so ask over IPC.
-export async function stopChild(child?: ChildProcess) {
-  if (!running(child)) return;
-  if (child.connected) child.send("stop");
-  else child.kill("SIGTERM");
-  const force = setTimeout(() => child.kill("SIGTERM"), 60_000);
-  await waitExit(child);
-  clearTimeout(force);
-}
-// An agent turn is never interrupted: the worker claims nothing new and exits
-// once idle.
-export async function drainChild(child?: ChildProcess) {
-  if (!running(child)) return;
-  if (child.connected) child.send("drain");
-  else child.kill("SIGTERM");
-  await waitExit(child);
-}
+export { running, waitExit, stopChild, drainChild } from "./child-process.ts";
 
 /** Compares Git remotes regardless of protocol, credentials, case and `.git`. */
 export function normalizeRemote(remote: string) {

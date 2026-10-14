@@ -2,8 +2,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { WebSocket } from "ws";
-import { Runtime } from "./runtime.ts";
+import type { Runtime } from "./runtime.ts";
 import { redact } from "./domain.ts";
+import { stopChild } from "./child-process.ts";
+import { closeReason, terminalClose } from "../shared/terminal.ts";
 // The PTY lives in the development container. Docker stdin transports resize and input messages.
 export const terminalScript = `import os,pty,sys,select,json,fcntl,termios,struct,signal
 pid,fd=pty.fork()
@@ -38,29 +40,32 @@ interface TerminalState {
   child: ChildProcessWithoutNullStreams;
   clients: Set<WebSocket>;
   output: string;
+  /** Why the workbench is stopping the shell, when it is. */
+  closing?: { code: number; reason: string };
 }
+/** Starts the shell process for a session's runtime container. */
+export type ShellCommand = (container: string) => [string, string[]];
+const dockerShell: ShellCommand = (container) => [
+  "docker",
+  ["exec", "-i", container, "python3", "-u", "-c", terminalScript],
+];
 export class Terminals {
   private states = new Map<string, TerminalState>();
-  constructor(private runtime: Runtime) {}
+  constructor(
+    private runtime: Pick<Runtime, "name" | "directory">,
+    private shell = dockerShell,
+  ) {}
   active(id: string) {
     return this.states.has(id);
   }
   attach(id: string, ws: WebSocket) {
     let s = this.states.get(id);
     if (!s) {
-      const child = spawn(
-        "docker",
-        [
-          "exec",
-          "-i",
-          this.runtime.name(id),
-          "python3",
-          "-u",
-          "-c",
-          terminalScript,
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
+      const [file, args] = this.shell(this.runtime.name(id));
+      const child = spawn(file, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
       s = { child, clients: new Set(), output: "" };
       this.states.set(id, s);
       const state = s;
@@ -72,8 +77,15 @@ export class Terminals {
       child.stdout.on("data", chunk);
       child.stderr.on("data", chunk);
       child.on("error", (e) => chunk(Buffer.from(String(e))));
-      child.on("close", () => {
-        for (const client of state.clients) client.close();
+      child.on("close", (code, signal) => {
+        // A shell that fails to start (a stopped container, a missing
+        // python3) exits at once; the reason reaches the browser.
+        const closing = state.closing ?? {
+          code: terminalClose.exited,
+          reason: `The shell exited (${signal ? `signal ${signal}` : `code ${code}`})`,
+        };
+        for (const client of state.clients)
+          client.close(closing.code, closeReason(closing.reason));
         writeFileSync(
           resolve(this.runtime.directory(id), "logs", "terminal.log"),
           redact(state.output),
@@ -106,17 +118,27 @@ export class Terminals {
     });
     ws.on("close", () => state.clients.delete(ws));
   }
-  async close(id: string) {
+  async close(
+    id: string,
+    closing = {
+      code: terminalClose.denied as number,
+      reason: "Manual control was released",
+    },
+  ) {
     const s = this.states.get(id);
     if (!s) return;
-    for (const client of s.clients) client.close();
+    s.closing = closing;
+    for (const client of s.clients) client.close(closing.code, closing.reason);
+    const closed = new Promise<void>((done) => s.child.once("close", done));
     s.child.stdin.end();
-    s.child.kill("SIGTERM");
-    await new Promise<void>((resolve) =>
-      s.child.once("close", () => resolve()),
-    );
+    await stopChild(s.child, { graceMs: 2000 });
+    await closed;
   }
   async stop() {
-    for (const id of this.states.keys()) await this.close(id);
+    for (const id of this.states.keys())
+      await this.close(id, {
+        code: terminalClose.unavailable,
+        reason: "The worker is restarting",
+      });
   }
 }

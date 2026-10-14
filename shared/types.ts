@@ -394,6 +394,17 @@ export interface GitHubConnectionState {
   userCode?: string;
   expiresAt?: string;
   message?: string;
+  /** When the connected account's repository list was last loaded. */
+  repositoriesAt?: string;
+}
+/** A repository the connected GitHub account can reach, offered when adding projects. */
+export interface GitHubRepository {
+  /** owner/name */
+  name: string;
+  remote: string;
+  private: boolean;
+  description?: string;
+  pushedAt?: string;
 }
 export interface DocumentRevision extends Entity {
   projectId: string;
@@ -466,6 +477,12 @@ export interface Job {
   artifacts: Artifact[];
   summary?: Artifact;
   delivery?: Delivery;
+  /** The session's open delivery, for a turn that isn't one of its steps. */
+  pendingDelivery?: {
+    mode: NonNullable<Delivery["mode"]>;
+    status: Delivery["status"];
+    error?: string;
+  };
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({
   version: 1,

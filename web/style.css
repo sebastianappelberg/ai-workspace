@@ -27,10 +27,16 @@ textarea {
 }
 button:focus-visible,
 a:focus-visible,
-input:focus-visible,
+input:is([type="checkbox"], [type="radio"], [type="color"]):focus-visible {
+  outline: 2px solid var(--accent);
+}
+/* Fields show focus in their own border with a soft ring, not an outline. */
+input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 button {
   cursor: pointer;
@@ -963,6 +969,7 @@ button.nav-toggle {
 }
 .composer textarea:focus {
   outline: none;
+  box-shadow: none;
 }
 .composer textarea::placeholder {
   color: var(--faint);
@@ -1758,6 +1765,68 @@ dialog .inline + details {
   border: 0;
   background: none;
   font-size: 17px;
+}
+.repository-picker {
+  list-style: none;
+  margin: 8px 0 16px;
+  padding: 0;
+  /* Five rows at a fixed height: loading, filtering and empty never resize the dialog. */
+  height: calc(5 * 34px + 2px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.repository-picker li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.repository-picker li.active {
+  background: var(--surface-hover);
+}
+.repository-picker li > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.repository-picker li > span small {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.repository-picker em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.repository-picker li > small {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+.repository-picker li > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.repository-picker .repository-picker-note {
+  height: 100%;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  color: var(--faint);
+  cursor: default;
 }
 .code-input {
   font: 11px var(--mono);

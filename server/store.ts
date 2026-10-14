@@ -49,12 +49,15 @@ export class Store {
       executionId?: string;
       ownerId?: string;
       documentId?: string;
+      deliveryId?: string;
       status?: string;
       archived?: boolean;
       /** Sessions whose project is (not) archived. */
       projectArchived?: boolean;
       limit?: number;
       offset?: number;
+      /** Most recently created first, for records ordered by creation. */
+      newest?: boolean;
     } = {},
   ): Tables[K][] {
     const clauses = ["kind=?"];
@@ -65,6 +68,7 @@ export class Store {
       "executionId",
       "ownerId",
       "documentId",
+      "deliveryId",
       "status",
     ] as const)
       if (filter[k] !== undefined) {
@@ -82,7 +86,9 @@ export class Store {
     const order =
       kind === "sessions" || kind === "projects"
         ? "json_extract(data,'$.lastInteractionAt') DESC,id"
-        : "rowid";
+        : filter.newest
+          ? "rowid DESC"
+          : "rowid";
     return this.db
       .prepare(
         `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,

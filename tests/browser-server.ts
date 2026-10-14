@@ -184,15 +184,34 @@ const github = createGitHubConnection(
     }
     return "browser-fixture-private-credential";
   },
-  async (_url, init) =>
-    new Promise<Response>((done, fail) => {
-      verifyGithub = done;
-      init!.signal!.addEventListener(
-        "abort",
-        () => fail(new Error("Cancelled")),
-        { once: true },
-      );
-    }),
+  async (url, init) =>
+    String(url).includes("/user/repos")
+      ? Response.json([
+          {
+            full_name: "fixture-owner/orchard",
+            html_url: "https://github.com/fixture-owner/orchard",
+            private: true,
+            description: "Fruit tracker",
+          },
+          {
+            full_name: "fixture-owner/website",
+            html_url: "https://github.com/fixture-owner/website",
+            private: false,
+          },
+          {
+            full_name: "fixture/app",
+            html_url: "https://github.com/fixture/app",
+            private: false,
+          },
+        ])
+      : new Promise<Response>((done, fail) => {
+          verifyGithub = done;
+          init!.signal!.addEventListener(
+            "abort",
+            () => fail(new Error("Cancelled")),
+            { once: true },
+          );
+        }),
 );
 const doors = previewDoors(store, config);
 const doorTimer = setInterval(() => doors.reconcile(), 200);
@@ -288,6 +307,43 @@ app.post("/api/test/lease", async (c) => {
     session.id,
   );
   return c.json(leased);
+});
+// The worker stops heartbeating a session's running step; recovery runs as on the next claim.
+// legacy leaves the delivery as recovery left it before deliveries were reconciled.
+app.post("/api/test/expire-lease", async (c) => {
+  const { sessionId, legacy } = await c.req.json();
+  const session = domain.session(sessionId, "local-owner");
+  const execution = store
+    .list("executions", { sessionId, status: "running" })
+    .at(0);
+  if (!execution) return c.json({ error: "No running execution" }, 409);
+  if (legacy) {
+    store.put("executions", {
+      ...execution,
+      status: "paused",
+      error: "Worker lease expired; resume to reconcile saved results",
+      leaseToken: undefined,
+    });
+    store.put("sessions", {
+      ...session,
+      status: "idle",
+      writer: null,
+      activeExecutionId: undefined,
+    });
+    store.event(
+      "execution.paused",
+      { id: execution.id },
+      session.projectId,
+      sessionId,
+    );
+  } else {
+    store.put("executions", {
+      ...execution,
+      leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
+    });
+    store.transaction(() => domain.recover());
+  }
+  return c.json({ id: execution.id, kind: execution.kind });
 });
 app.post("/api/test/main-push", async (c) => {
   const { sessionId } = await c.req.json();

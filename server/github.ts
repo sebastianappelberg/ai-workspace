@@ -3,7 +3,10 @@ import { mkdirSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Store, entity } from "./store.ts";
-import type { GitHubConnectionState } from "../shared/types.ts";
+import type {
+  GitHubConnectionState,
+  GitHubRepository,
+} from "../shared/types.ts";
 
 export type GitHubRunner = (
   args: string[],
@@ -32,6 +35,26 @@ export const runGitHub: GitHubRunner = (args, env, signal, onOutput) =>
     );
   });
 
+const REPOSITORY_PAGES = 10;
+const REPOSITORY_STALE_MS = 5 * 60_000;
+
+// The page number of a GitHub `Link` header's rel="last" URL, wherever the
+// page parameter sits among the others.
+export function lastPage(link: string | null): number | undefined {
+  // URLs may hold unencoded commas, so links are split at their brackets.
+  for (const [, url, params] of (link || "").matchAll(/<([^>]*)>([^<]*)/g)) {
+    const rel = /;\s*rel="([^"]*)"/.exec(params)?.[1];
+    if (!rel?.split(/\s+/).includes("last")) continue;
+    try {
+      const page = Number(new URL(url).searchParams.get("page"));
+      return Number.isSafeInteger(page) && page > 0 ? page : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 export function githubEnvironment(directory: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH,
@@ -52,6 +75,9 @@ export interface GitHubConnection {
   connect(): GitHubConnectionState;
   disconnect(): Promise<void>;
   token(): Promise<string | undefined>;
+  repositories(): Promise<GitHubRepository[]>;
+  /** Loads the repository list ahead of the owner opening a picker. */
+  warm(): void;
   stop(): Promise<void>;
 }
 
@@ -111,9 +137,118 @@ export function createGitHubConnection(
       );
     }
   };
+  // The account's repositories, most recently pushed first, for adding
+  // projects. Kept in memory per credential: a stale list is answered at once
+  // and refreshed in the background, announced with an event.
+  let listing:
+    | {
+        id: string;
+        value?: GitHubRepository[];
+        at?: number;
+        pending?: Promise<GitHubRepository[]>;
+      }
+    | undefined;
+  const page = async (secret: string, n: number) => {
+    const response = await fetcher(
+      `https://api.github.com/user/repos?sort=pushed&per_page=100&page=${n}&affiliation=owner,collaborator,organization_member`,
+      {
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          Accept: "application/vnd.github+json",
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!response.ok)
+      throw new Error(
+        `GitHub did not list repositories (HTTP ${response.status}).`,
+      );
+    const last = lastPage(response.headers.get("link"));
+    const batch = (await response.json()) as {
+      full_name?: string;
+      html_url?: string;
+      private?: boolean;
+      description?: string | null;
+      pushed_at?: string | null;
+    }[];
+    return {
+      last: last ?? n,
+      repositories: batch.flatMap((r): GitHubRepository[] =>
+        r.full_name &&
+        /^[\w.-]+\/[\w.-]+$/.test(r.full_name) &&
+        r.html_url === `https://github.com/${r.full_name}`
+          ? [
+              {
+                name: r.full_name,
+                remote: r.html_url,
+                private: !!r.private,
+                description: r.description || undefined,
+                pushedAt: r.pushed_at || undefined,
+              },
+            ]
+          : [],
+      ),
+    };
+  };
+  // The first page tells how many follow; those are fetched together.
+  const load = async () => {
+    const secret = await token();
+    if (!secret)
+      throw new Error("Connect GitHub in Settings to list your repositories.");
+    const first = await page(secret, 1);
+    const rest = await Promise.all(
+      Array.from(
+        { length: Math.min(first.last, REPOSITORY_PAGES) - 1 },
+        (_, i) => page(secret, i + 2),
+      ),
+    );
+    return [first, ...rest].flatMap((p) => p.repositories);
+  };
+  const refresh = () => {
+    const id = storedId();
+    if (!id)
+      return Promise.reject(
+        new Error("Connect GitHub in Settings to list your repositories."),
+      );
+    if (listing?.id !== id) listing = { id };
+    const entry = listing;
+    entry.pending ??= load()
+      .then((value) => {
+        if (listing === entry) {
+          entry.value = value;
+          entry.at = Date.now();
+          store.event("github.repositories.updated", { count: value.length });
+        }
+        return value;
+      })
+      .finally(() => {
+        entry.pending = undefined;
+      });
+    return entry.pending;
+  };
+  const repositories = async (): Promise<GitHubRepository[]> => {
+    const entry = listing?.id === storedId() ? listing : undefined;
+    if (!entry?.value) return refresh();
+    if (Date.now() - entry.at! > REPOSITORY_STALE_MS)
+      refresh().catch(() => undefined);
+    return entry.value;
+  };
+  const warm = () => {
+    if (storedId()) refresh().catch(() => undefined);
+  };
   return {
-    status,
+    // When the cached list last changed, so an open picker reloads it.
+    status() {
+      const value = status();
+      return value.status === "connected" &&
+        listing?.at &&
+        listing.id === storedId()
+        ? { ...value, repositoriesAt: new Date(listing.at).toISOString() }
+        : value;
+    },
     token,
+    repositories,
+    warm,
     connect() {
       if (active || status().status === "connected") return status();
       const task = {
@@ -183,6 +318,7 @@ export function createGitHubConnection(
             });
             save({ status: "connected", login: profile.login });
           });
+          warm();
         } catch (error) {
           if (active === task)
             save({
@@ -209,6 +345,7 @@ export function createGitHubConnection(
       await pending?.finished;
       const id = storedId();
       store.remove("meta", "github:credential");
+      listing = undefined;
       if (id) rmSync(resolve(root, id), { recursive: true, force: true });
       save({ status: "disconnected" });
     },

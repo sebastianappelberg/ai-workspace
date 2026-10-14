@@ -18,6 +18,7 @@ import {
   reusableMainReview,
 } from "../server/main-delivery.ts";
 import { Domain, inferIntent } from "../server/domain.ts";
+import { contextFor, promptFor } from "../server/turn-context.ts";
 import { Store, entity } from "../server/store.ts";
 import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
 import type { DeliveryTarget } from "../server/delivery.ts";
@@ -640,6 +641,316 @@ test("a reusable independent review completes integration without another model 
       undefined,
     );
     assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});
+
+/** The worker stops heartbeating a running step, and the next claim or worker status recovers it. */
+function expireLease(f: ReturnType<typeof domainFixture>, job: Job) {
+  f.store.put("executions", {
+    ...f.store.require("executions", job.execution.id),
+    leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
+  });
+  f.store.transaction(() => f.domain.recover());
+}
+
+/** Runs a merge to main until its repair step is running. */
+function mergeUntilRepair(f: ReturnType<typeof domainFixture>) {
+  const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+  f.finish(f.domain.claim()!, {
+    mainRevision: "c".repeat(40),
+    conflictPaths: [],
+  });
+  f.finish(f.domain.claim()!, {
+    review: { passed: false, findings: ["Fix a regression"] },
+  });
+  const repair = f.domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  assert.equal(f.store.require("deliveries", d.id).status, "repairing");
+  return { d, repair };
+}
+
+test("a repair interrupted by a lease expiry blocks the merge recoverably, and Resume continues it after later turns", () => {
+  const f = domainFixture();
+  try {
+    const { d, repair } = mergeUntilRepair(f);
+    expireLease(f, repair);
+    const repairState = f.store.require("executions", repair.execution.id);
+    assert.equal(repairState.status, "paused");
+    const blocked = f.store.require("deliveries", d.id);
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.error!, /repair step was interrupted/);
+    assert.match(blocked.error!, /Worker lease expired/);
+    assert.match(blocked.error!, /Resume/);
+    assert.equal(f.store.require("sessions", f.session.id).status, "paused");
+    assert.throws(() => f.finish(repair), /lease is no longer valid/);
+
+    // The owner's "continue" runs as an ordinary turn that knows the merge is still pending.
+    f.domain.message(f.session.id, "owner", {
+      content: "continue",
+      mode: "build",
+      requestId: "continue",
+      attachments: [],
+    });
+    const turn = f.domain.claim()!;
+    assert.equal(turn.execution.kind, "turn");
+    assert.equal(turn.execution.deliveryId, undefined);
+    assert.equal(turn.delivery, undefined);
+    assert.equal(turn.pendingDelivery?.mode, "merge_main");
+    assert.equal(turn.pendingDelivery?.status, "blocked");
+    assert.match(turn.pendingDelivery?.error ?? "", /interrupted/);
+    const context = contextFor(turn, {}, {}) as any;
+    assert.equal(context.pendingDelivery.status, "blocked");
+    assert.match(promptFor(turn), /Never say the work is merged/);
+    assert.match(promptFor(turn), /resume, retry or cancel/);
+    f.finish(turn, { revision: "d".repeat(40) });
+    assert.equal(f.store.require("sessions", f.session.id).status, "idle");
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    assert.equal(f.domain.resumesDelivery(f.session.id), true);
+
+    // Resume continues the interrupted repair even though a later turn succeeded.
+    assert.equal(f.domain.resume(f.session.id, "owner").status, "queued");
+    assert.equal(f.store.require("deliveries", d.id).status, "repairing");
+    const resumed = f.domain.claim()!;
+    assert.equal(resumed.execution.id, repair.execution.id);
+    assert.equal(resumed.execution.kind, "repair");
+    assert.equal(resumed.pendingDelivery, undefined);
+    assert.equal(resumed.delivery?.id, d.id);
+    f.finish(resumed, { revision: "e".repeat(40) });
+    const verify = f.domain.claim()!;
+    assert.equal(verify.execution.kind, "review");
+    f.finish(verify, {
+      revision: "e".repeat(40),
+      review: { passed: true, findings: [] },
+    });
+    assert.equal(f.store.require("deliveries", d.id).status, "ready");
+    assert.equal(f.domain.resumesDelivery(f.session.id), false);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a delivery already stuck waiting on a stopped step is reconciled at the next claim", () => {
+  const f = domainFixture();
+  try {
+    const { d, repair } = mergeUntilRepair(f);
+    // State recorded before deliveries were reconciled: the repair paused,
+    // later ordinary turns succeeded, and the delivery still says repairing.
+    f.store.put("executions", {
+      ...f.store.require("executions", repair.execution.id),
+      status: "paused",
+      error: "Worker lease expired; resume to reconcile saved results",
+      leaseToken: undefined,
+    });
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      status: "idle",
+      writer: null,
+      activeExecutionId: undefined,
+    });
+    f.domain.message(f.session.id, "owner", {
+      content: "continue the merge to main",
+      mode: "build",
+      requestId: "later",
+      attachments: [],
+    });
+    const turn = f.store
+      .list("executions", { sessionId: f.session.id, status: "queued" })
+      .at(-1)!;
+    f.store.put("executions", { ...turn, status: "succeeded" });
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      status: "idle",
+    });
+    assert.equal(f.store.require("deliveries", d.id).status, "repairing");
+    assert.equal(f.domain.claim(), null);
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(f.domain.claim()!.execution.id, repair.execution.id);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("resume reconciles a stuck delivery itself when no worker has claimed since", () => {
+  const f = domainFixture();
+  try {
+    const { d, repair } = mergeUntilRepair(f);
+    f.store.put("executions", {
+      ...f.store.require("executions", repair.execution.id),
+      status: "paused",
+      leaseToken: undefined,
+    });
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      status: "idle",
+      writer: null,
+      activeExecutionId: undefined,
+    });
+    assert.equal(f.domain.resume(f.session.id, "owner").status, "queued");
+    assert.equal(f.store.require("deliveries", d.id).status, "repairing");
+    assert.equal(f.domain.claim()!.execution.id, repair.execution.id);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("lease expiry during review or integration blocks the delivery recoverably too", () => {
+  for (const kind of ["integration", "review"] as const) {
+    const f = domainFixture();
+    try {
+      const d = f.domain.requestMerge(f.session.id, "owner", kind);
+      if (kind === "review")
+        f.finish(f.domain.claim()!, {
+          mainRevision: "c".repeat(40),
+          conflictPaths: [],
+        });
+      const step = f.domain.claim()!;
+      assert.equal(step.execution.kind, kind);
+      expireLease(f, step);
+      assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+      assert.match(
+        f.store.require("deliveries", d.id).error!,
+        new RegExp(`${kind} step was interrupted`),
+      );
+      f.domain.resume(f.session.id, "owner");
+      assert.equal(
+        f.store.require("deliveries", d.id).status,
+        kind === "review" ? "reviewing" : "integrating",
+      );
+      assert.equal(f.domain.claim()!.execution.id, step.execution.id);
+    } finally {
+      f.store.close();
+    }
+  }
+});
+
+test("a stopped delivery can be cancelled, never a running or published one, and a new merge can follow", () => {
+  const f = domainFixture();
+  try {
+    const { d, repair } = mergeUntilRepair(f);
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "early"),
+      /Wait for the running delivery step/,
+    );
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "intruder", "cancel"),
+      /not found/i,
+    );
+    expireLease(f, repair);
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      prNumber: 7,
+    });
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "with-pr"),
+      /close it on GitHub/,
+    );
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      prNumber: undefined,
+    });
+    const cancelled = f.domain.cancelDelivery(f.session.id, "owner", "cancel");
+    assert.equal(cancelled.status, "closed");
+    assert.deepEqual(
+      f.domain.cancelDelivery(f.session.id, "owner", "cancel"),
+      JSON.parse(JSON.stringify(cancelled)),
+    );
+    // Resume no longer replays a step of the cancelled delivery.
+    assert.equal(f.domain.resumesDelivery(f.session.id), false);
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(
+      f.store.require("executions", repair.execution.id).status,
+      "paused",
+    );
+    assert.equal(f.domain.claim(), null);
+    const again = f.domain.requestMerge(f.session.id, "owner", "again");
+    assert.notEqual(again.id, d.id);
+    assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("delivery steps are found beyond the first 500 executions, so long sessions neither block nor cancel queued work", () => {
+  const f = domainFixture();
+  try {
+    const [first] = f.store.list("executions", { sessionId: f.session.id });
+    for (let i = 0; i < 600; i++)
+      f.store.put("executions", { ...first, ...entity() });
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.store.transaction(() => f.domain.recover());
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    // A delivery recorded as stopped while its step is still queued keeps that work fenced.
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "blocked",
+    });
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "queued"),
+      /Wait for the running delivery step/,
+    );
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "integrating",
+    });
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    assert.equal(integration.execution.deliveryId, d.id);
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "running"),
+      /Wait for the running delivery step/,
+    );
+    expireLease(f, integration);
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    assert.equal(
+      f.domain.interruptedDelivery(f.session.id)?.id,
+      integration.execution.id,
+    );
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    assert.equal(f.domain.claim()!.execution.id, integration.execution.id);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("resume restarts a retried delivery's current step, never the step its retry superseded, across 500 executions", () => {
+  const f = domainFixture();
+  try {
+    const [first] = f.store.list("executions", { sessionId: f.session.id });
+    // The interrupted repair becomes the session's 500th execution.
+    for (let i = 0; i < 496; i++)
+      f.store.put("executions", { ...first, ...entity() });
+    const { d, repair } = mergeUntilRepair(f);
+    assert.equal(
+      f.store.list("executions", { sessionId: f.session.id, limit: 500 }).at(-1)
+        ?.id,
+      repair.execution.id,
+    );
+    expireLease(f, repair);
+    f.domain.retryDeliveryReview(f.session.id, "owner", "retry");
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    expireLease(f, integration);
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    assert.equal(
+      f.domain.requeue(f.store.require("executions", repair.execution.id)),
+      false,
+    );
+    assert.equal(
+      f.domain.view(f.session.id, "owner").executions.at(-1)?.id,
+      integration.execution.id,
+    );
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    assert.equal(
+      f.store.require("executions", repair.execution.id).status,
+      "paused",
+    );
+    assert.equal(f.domain.claim()!.execution.id, integration.execution.id);
+    assert.equal(f.domain.claim(), null);
   } finally {
     f.store.close();
   }

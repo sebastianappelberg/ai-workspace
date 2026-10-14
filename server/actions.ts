@@ -2,7 +2,7 @@
 // tools so both pass exactly the same checks.
 import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
-import { Domain, ensure, redact } from "./domain.ts";
+import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import { idSchema, modelSchema, projectPatch } from "./validation.ts";
@@ -106,7 +106,7 @@ export function createActions(
       ),
     ].map((provider) => ({
       provider,
-      message: `${provider} subscription access needs attention. Sign in again, then retry affected sessions.`,
+      message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
     }));
     return {
       projects: store.list("projects", {
@@ -205,6 +205,12 @@ export function createActions(
       "Interrupt the current turn before changing session permissions or model",
       409,
     );
+    // The terminal stays open only while the session is unlocked.
+    ensure(
+      !(b.readOnly && !s.readOnly && s.writer === "owner"),
+      "Release manual control before enabling the read-only lock",
+      409,
+    );
     if (b.contextDocumentIds) {
       const p = domain.project(s.projectId, owner);
       ensure(
@@ -288,6 +294,24 @@ export function createActions(
       }),
     );
   }
+  // The connected GitHub account's repositories, for adding projects.
+  async function githubRepositories() {
+    ensure(github, "GitHub connection is unavailable", 503);
+    const connection = github.status();
+    ensure(
+      connection.status === "connected",
+      "Connect GitHub in Settings to list your repositories.",
+      409,
+    );
+    try {
+      return {
+        login: connection.login!,
+        repositories: await github.repositories(),
+      };
+    } catch (error) {
+      throw new DomainError((error as Error).message, 502);
+    }
+  }
   return {
     env,
     call,
@@ -299,5 +323,6 @@ export function createActions(
     updateSettings,
     environmentAction,
     refreshPreview,
+    githubRepositories,
   };
 }

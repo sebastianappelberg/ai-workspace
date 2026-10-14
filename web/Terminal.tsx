@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { currentPalette, onThemeChange } from "./theme.ts";
+import { terminalRetries } from "../shared/terminal.ts";
 const terminalTheme = () => {
   const palette = currentPalette();
   return {
@@ -30,13 +31,16 @@ export default function Shell({ sessionId }: { sessionId: string }) {
     fit.fit();
     let ws: WebSocket,
       closed = false,
-      timer: ReturnType<typeof setTimeout>;
+      timer: ReturnType<typeof setTimeout>,
+      delay = 1500,
+      openedAt = 0;
     const connect = () => {
       ws = new WebSocket(
         `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/sessions/${sessionId}/terminal`,
       );
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
+        openedAt = Date.now();
         terminal.reset();
         ws.send(JSON.stringify({ cols: terminal.cols, rows: terminal.rows }));
       };
@@ -44,11 +48,21 @@ export default function Shell({ sessionId }: { sessionId: string }) {
         terminal.write(
           typeof e.data === "string" ? e.data : new Uint8Array(e.data),
         );
-      ws.onclose = () => {
-        if (!closed) {
-          terminal.writeln("\r\nReconnecting to shell…");
-          timer = setTimeout(connect, 1500);
+      // The server closes with the reason a shell is unavailable; refusals
+      // that need the owner to act are shown without retrying.
+      ws.onclose = (e) => {
+        if (closed) return;
+        const reason = e.reason || "Connection to the shell was lost";
+        if (!terminalRetries(e.code)) {
+          terminal.writeln(`\r\nShell unavailable: ${reason}.`);
+          return;
         }
+        // Shells that keep failing right away are retried less often.
+        if (openedAt && Date.now() - openedAt > 10_000) delay = 1500;
+        openedAt = 0;
+        terminal.writeln(`\r\n${reason}. Reconnecting to shell…`);
+        timer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 15_000);
       };
     };
     connect();

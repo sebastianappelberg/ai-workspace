@@ -17,8 +17,9 @@ import { Runtime, hash } from "./runtime.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
-  credentials,
-  returnCredentials,
+  runWithCredentials,
+  recoverCredentials,
+  stopSubscriptionContainer,
   harnessArgs,
   type WorkerConfig,
 } from "./execution.ts";
@@ -37,6 +38,7 @@ import {
   parseProvider,
   progressEvent,
   reviewVerdict,
+  preInferenceAuthFailure,
   UsageMeter,
   type ActivityEntry,
 } from "./providers.ts";
@@ -50,6 +52,7 @@ import { DomainError, ensure, redact } from "./domain.ts";
 import { definitionSchema, engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
+import { workerTerminalUpgrade } from "./terminal-socket.ts";
 import {
   publish,
   observe,
@@ -58,7 +61,11 @@ import {
 } from "./delivery.ts";
 import { harnessCatalogs } from "./harnesses.ts";
 import { generateTitle } from "./titles.ts";
-import { readClaudeQuota, readCodexQuota } from "./quotas.ts";
+import {
+  readClaudeQuota,
+  readCodexQuota,
+  quotaFailureMessage,
+} from "./quotas.ts";
 import {
   integrateMain,
   publishMain,
@@ -131,6 +138,8 @@ async function api(path: string, body: unknown = {}) {
   return v;
 }
 let stopping = false;
+let polling: Promise<void> = Promise.resolve();
+let shutdown: Promise<void> | undefined;
 const active = new Map<
   string,
   { job: Job; promise: Promise<void>; interrupt: () => Promise<void> }
@@ -426,36 +435,16 @@ app.post("/tools", async (c) => {
 });
 const server = createServer(getRequestListener(app.fetch)),
   sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-server.on("upgrade", async (req, socket, head) => {
-  try {
-    ensure(
-      secureEqual(req.headers.authorization || "", `Bearer ${token}`),
-      "Unauthorized",
-      401,
-    );
-    const m = /^\/terminal\/([a-zA-Z0-9-]+)$/.exec(req.url || "");
-    ensure(m, "Unknown terminal");
-    const { session: s } = await current(m[1]);
-    ensure(
-      s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
-      "Manual writer required",
-    );
-    sockets.handleUpgrade(req, socket, head, (ws) => {
-      terminals.attach(s.id, ws);
-      const timer = setInterval(() => {
-        void current(s.id)
-          .then((v) => {
-            if (v.session.writer !== "owner" || v.session.activeExecutionId)
-              void terminals.close(s.id);
-          })
-          .catch(() => ws.close());
-      }, 2000);
-      ws.on("close", () => clearInterval(timer));
-    });
-  } catch {
-    socket.destroy();
-  }
-});
+server.on(
+  "upgrade",
+  workerTerminalUpgrade({
+    token,
+    sockets,
+    session: async (id) => (await current(id)).session,
+    attach: (id, ws) => terminals.attach(id, ws),
+    close: (id) => terminals.close(id),
+  }),
+);
 server.listen(
   Number(process.env.WORKER_PORT || 3081),
   process.env.WORKER_HOST || "0.0.0.0",
@@ -736,12 +725,6 @@ async function execute(job: Job) {
         }),
         { mode: 0o600 },
       );
-      credentials(config, e.harness, home);
-      const before = await api(`/executions/${e.id}/context`, {
-        leaseToken: e.leaseToken,
-      });
-      if (before.session.readOnly || before.session.writer !== "agent")
-        ensure(!e.editable, "Session no longer authorizes writes", 409);
       const native = continuation?.nativeId;
       const prompt =
         promptFor(job) +
@@ -756,163 +739,207 @@ async function execute(job: Job) {
         artifacts: supplied.artifacts.length,
         ...contextParts(supplied),
       };
-      capabilities.set(cap, { job, expires: Date.now() + 2 * 3600_000 });
-      const snapshot =
-        e.kind === "review"
-          ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
-          : {
-              repo: runtime.repo(id),
-              git: resolve(runtime.directory(id), "git"),
-            };
-      const args = [
-        "run",
-        "--rm",
-        "--name",
-        executionName(job),
-        "--label",
-        `workbench.worker=${scope}`,
-        "--label",
-        "workbench.role=agent",
-        "--label",
-        `workbench.session=${id}`,
-        "--init",
-        "--user",
-        `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=256",
-        "--memory=2048m",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,nosuid,noexec,size=512m",
-        "--network",
-        runtime.name(id, "network"),
-        ...(process.env.WORKER_PUBLIC_URL
-          ? []
-          : ["--add-host", "host.docker.internal:host-gateway"]),
-        "-e",
-        "HOME=/home/agent",
-        "-e",
-        "CODEX_HOME=/home/agent/.codex",
-        "-e",
-        "CLAUDE_CONFIG_DIR=/home/agent/.claude",
-        ...(await runtime.cacheArgs(job.project.id, state.definition.caches)),
-        ...Object.entries(state.definition.variables).flatMap(
-          ([key, value]) => ["-e", `${key}=${value}`],
-        ),
-        "-e",
-        `WORKBENCH_CAPABILITY=${cap}`,
-        "-e",
-        `WORKBENCH_TOOLS_URL=${toolsUrl}`,
-        "--mount",
-        `type=bind,src=${snapshot.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
-        "--mount",
-        `type=bind,src=${snapshot.git},dst=/repo/.git,readonly`,
-        "--mount",
-        `type=bind,src=${home},dst=/home/agent`,
-        "--mount",
-        `type=bind,src=${ctx},dst=/context,readonly`,
-        "-w",
-        "/repo",
-        config.image,
-        ...harnessArgs({ ...e, sessionId: native }, prompt),
-      ];
-      const harnessStarted = Date.now();
-      let firstActivity = false;
-      let log = "",
-        lineBuffer = "";
-      const meter = new UsageMeter(e.harness);
       // The conversation's log before the run separates it from earlier turns,
       // and for Codex is the baseline of the run's usage.
       const logBefore = native
         ? harnessLog(home, e.harness, native)
         : Buffer.alloc(0);
-      record({
-        kind: "event",
-        title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
-        detail: JSON.stringify({
-          queuedMs,
-          launchMs: harnessStarted - turnStarted,
-        }),
-      });
-      code = await new Promise<number>((done, reject) => {
-        const child = spawn("docker", args, {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        child.on("error", reject);
-        child.stdout.on("data", (b) => {
-          log = (log + b).slice(-2_000_000);
-          lineBuffer += b.toString();
-          const lines = lineBuffer.split("\n");
-          lineBuffer = lines.pop() || "";
-          for (const line of lines) {
-            meter.line(line);
-            for (const entry of activityEvents(e.harness, line)) {
-              if (
-                !firstActivity &&
-                ["thinking", "tool", "message"].includes(entry.kind)
-              ) {
-                firstActivity = true;
-                record({
-                  kind: "event",
-                  title: `First agent activity after ${Date.now() - harnessStarted} ms`,
-                  detail: JSON.stringify({
-                    launchMs: harnessStarted - turnStarted,
-                    firstActivityMs: Date.now() - harnessStarted,
-                  }),
-                });
-              }
-              record(entry);
-            }
-            const p = progressEvent(e.harness, line);
-            if (p.nativeId && p.nativeId !== nativeId) {
-              nativeId = p.nativeId;
-              try {
-                saveNativeContinuation(runDir, e.harness, e.kind, nativeId);
-              } catch (error) {
-                reject(error);
-                return;
-              }
-            }
-            if (p.reply !== undefined) {
-              latestReply = (
-                e.harness !== "claude"
-                  ? p.reply
-                  : latestReply
-                    ? latestReply + p.reply
-                    : p.reply.trimStart()
-              ).slice(-200_000);
-              dirty = true;
-            }
-            if (p.progress) {
-              latestProgress = p.progress;
-              dirty = true;
-            }
-          }
-        });
-        child.stderr.on("data", (b) => {
-          stderr = (stderr + b).slice(-50_000);
-          const text = b.toString();
-          if (text.trim())
+      const providerRun = await runWithCredentials(
+        config,
+        e.harness,
+        home,
+        async (credentialAttempt) => {
+          if (credentialAttempt) {
+            latestReply = "";
+            nativeId = undefined;
+            stderr = "";
             record({
               kind: "event",
-              title: `stderr · ${text.trim().split("\n", 1)[0].slice(0, 280)}`,
-              detail: text,
+              title: "Retrying authentication with the updated shared login",
             });
-        });
-        child.on("close", (code) => {
-          meter.line(lineBuffer);
-          for (const entry of activityEvents(e.harness, lineBuffer))
-            record(entry);
-          record({ kind: "event", title: `Harness exited with code ${code}` });
-          done(code ?? 1);
-        });
-      });
-      returnCredentials(config, e.harness, home);
-      parsed = parseProvider(e.harness, log);
+          }
+          const before = await api(`/executions/${e.id}/context`, {
+            leaseToken: e.leaseToken,
+          });
+          if (before.session.readOnly || before.session.writer !== "agent")
+            ensure(!e.editable, "Session no longer authorizes writes", 409);
+          capabilities.set(cap, { job, expires: Date.now() + 2 * 3600_000 });
+          const snapshot =
+            e.kind === "review"
+              ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
+              : {
+                  repo: runtime.repo(id),
+                  git: resolve(runtime.directory(id), "git"),
+                };
+          const args = [
+            "run",
+            "--rm",
+            "--name",
+            executionName(job),
+            "--label",
+            `workbench.worker=${scope}`,
+            "--label",
+            "workbench.role=agent",
+            "--label",
+            `workbench.session=${id}`,
+            "--init",
+            "--user",
+            `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=256",
+            "--memory=2048m",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,noexec,size=512m",
+            "--network",
+            runtime.name(id, "network"),
+            ...(process.env.WORKER_PUBLIC_URL
+              ? []
+              : ["--add-host", "host.docker.internal:host-gateway"]),
+            "-e",
+            "HOME=/home/agent",
+            "-e",
+            "CODEX_HOME=/home/agent/.codex",
+            "-e",
+            "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+            ...(await runtime.cacheArgs(
+              job.project.id,
+              state.definition.caches,
+            )),
+            ...Object.entries(state.definition.variables).flatMap(
+              ([key, value]) => ["-e", `${key}=${value}`],
+            ),
+            "-e",
+            `WORKBENCH_CAPABILITY=${cap}`,
+            "-e",
+            `WORKBENCH_TOOLS_URL=${toolsUrl}`,
+            "--mount",
+            `type=bind,src=${snapshot.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
+            "--mount",
+            `type=bind,src=${snapshot.git},dst=/repo/.git,readonly`,
+            "--mount",
+            `type=bind,src=${home},dst=/home/agent`,
+            "--mount",
+            `type=bind,src=${ctx},dst=/context,readonly`,
+            "-w",
+            "/repo",
+            config.image,
+            ...harnessArgs({ ...e, sessionId: native }, prompt),
+          ];
+          const harnessStarted = Date.now();
+          let firstActivity = false;
+          let log = "",
+            lineBuffer = "";
+          const meter = new UsageMeter(e.harness);
+          record({
+            kind: "event",
+            title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
+            detail: JSON.stringify({
+              queuedMs,
+              launchMs: harnessStarted - turnStarted,
+            }),
+          });
+          code = await new Promise<number>((done, reject) => {
+            const child = spawn("docker", args, {
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            child.on("error", reject);
+            child.stdout.on("data", (b) => {
+              log = (log + b).slice(-2_000_000);
+              lineBuffer += b.toString();
+              const lines = lineBuffer.split("\n");
+              lineBuffer = lines.pop() || "";
+              for (const line of lines) {
+                meter.line(line);
+                for (const entry of activityEvents(e.harness, line)) {
+                  if (
+                    !firstActivity &&
+                    ["thinking", "tool", "message"].includes(entry.kind)
+                  ) {
+                    firstActivity = true;
+                    record({
+                      kind: "event",
+                      title: `First agent activity after ${Date.now() - harnessStarted} ms`,
+                      detail: JSON.stringify({
+                        launchMs: harnessStarted - turnStarted,
+                        firstActivityMs: Date.now() - harnessStarted,
+                      }),
+                    });
+                  }
+                  record(entry);
+                }
+                const p = progressEvent(e.harness, line);
+                if (p.nativeId && p.nativeId !== nativeId) {
+                  nativeId = p.nativeId;
+                  try {
+                    saveNativeContinuation(runDir, e.harness, e.kind, nativeId);
+                  } catch (error) {
+                    reject(error);
+                    return;
+                  }
+                }
+                if (p.reply !== undefined) {
+                  latestReply = (
+                    e.harness !== "claude"
+                      ? p.reply
+                      : latestReply
+                        ? latestReply + p.reply
+                        : p.reply.trimStart()
+                  ).slice(-200_000);
+                  dirty = true;
+                }
+                if (p.progress) {
+                  latestProgress = p.progress;
+                  dirty = true;
+                }
+              }
+            });
+            child.stderr.on("data", (b) => {
+              stderr = (stderr + b).slice(-50_000);
+              const text = b.toString();
+              if (text.trim())
+                record({
+                  kind: "event",
+                  title: `stderr · ${text.trim().split("\n", 1)[0].slice(0, 280)}`,
+                  detail: text,
+                });
+            });
+            child.on("close", (code) => {
+              meter.line(lineBuffer);
+              for (const entry of activityEvents(e.harness, lineBuffer))
+                record(entry);
+              record({
+                kind: "event",
+                title: `Harness exited with code ${code}`,
+              });
+              done(code ?? 1);
+            });
+          });
+          return { code, log, meter };
+        },
+        {
+          container: executionName(job),
+          stop: () => stopSubscriptionContainer(executionName(job)),
+          report: (outcome) =>
+            record({
+              kind: ["writeback_failed", "termination_unconfirmed"].includes(
+                outcome,
+              )
+                ? "error"
+                : "event",
+              title: `Subscription credentials · ${outcome.replaceAll("_", " ")}`,
+              detail: JSON.stringify({ outcome, at: new Date().toISOString() }),
+            }),
+          retry: (run) => preInferenceAuthFailure(e.harness, run.log),
+          interrupted: () => stopped || stopping,
+        },
+      );
+      code = providerRun.code;
+      parsed = parseProvider(e.harness, providerRun.log);
       parsed.nativeId ||= nativeId;
       parsed.output ||= latestReply;
-      usage = meter.usage();
+      usage = providerRun.meter.usage();
       const logAfter = harnessLog(home, e.harness, parsed.nativeId);
       // A different conversation than the one resumed has no earlier part here.
       const start =
@@ -953,7 +980,7 @@ async function execute(job: Job) {
       );
       writeFileSync(
         resolve(runDir, "provider.log"),
-        redact(log + "\n" + stderr),
+        redact(providerRun.log + "\n" + stderr),
         { mode: 0o600 },
       );
     }
@@ -1105,7 +1132,9 @@ async function execute(job: Job) {
           error: redact(String(error)).slice(-5000),
         },
       }).catch(() => {});
-    await command("docker", ["stop", "--time", "10", executionName(job)]);
+    await command("docker", ["stop", "--time", "10", executionName(job)]).catch(
+      () => {},
+    );
     record({ kind: "error", title: firstLineOf(redact(String(error))) });
     await flush().catch(() => {});
     // Unresolved conflicts keep the delivery continuable from a later Build reply.
@@ -1234,17 +1263,28 @@ function refreshQuota() {
       ...(config.claudeCredentialsFile
         ? [["claude", readClaudeQuota] as const]
         : []),
-    ].map(([provider, read]) =>
-      read(config)
+    ].map(([provider, read]) => {
+      const started = Date.now();
+      return read(config)
         .then((report) => api("/quotas", report))
-        .catch(() =>
-          api("/quotas", {
+        .catch((error) => {
+          const message = quotaFailureMessage(error);
+          console.error(
+            JSON.stringify({
+              kind: "quota_failure",
+              provider,
+              at: new Date().toISOString(),
+              durationMs: Date.now() - started,
+              error: message,
+            }),
+          );
+          return api("/quotas", {
             provider,
             buckets: [],
-            error: "Quota refresh failed",
-          }).catch(() => {}),
-        ),
-    ),
+            error: message,
+          }).catch(() => {});
+        });
+    }),
   ).finally(() => {
     quotaRefresh = undefined;
   });
@@ -1286,6 +1326,7 @@ async function maintenance() {
     project: { archived: boolean; allowContainerEngine: boolean };
   }[] = await api("/environments");
   for (const { environment: e, session: s, project } of environments) {
+    if (stopping) return;
     runtime.resumePreviewCheck(s.id);
     const state = runtime.state(s.id);
     if (
@@ -1311,6 +1352,7 @@ async function maintenance() {
       await api(`/environments/${s.id}/sleep`);
     }
   }
+  if (stopping) return;
   if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
     lastEngineMaintenance = Date.now();
     engineMaintenance = maintainStorage(environments)
@@ -1319,6 +1361,7 @@ async function maintenance() {
   }
   const targets: DeliveryTarget[] = await api("/deliveries");
   for (const target of targets) {
+    if (stopping) return;
     const { delivery: d } = target;
     try {
       const secret = config.deliveryToken || (await api("/github/token")).token;
@@ -1393,19 +1436,55 @@ async function maintenance() {
     }
   }
 }
-async function stop() {
-  if (stopping) return;
+function stop() {
+  if (shutdown) return shutdown;
   stopping = true;
-  await api("/status", { id: workerId, status: "stopping" }).catch(() => {});
-  await Promise.all([...active.values()].map((x) => x.interrupt()));
-  await Promise.all([...active.values()].map((x) => x.promise));
-  await quotaRefresh;
-  await titling;
-  await runtime.stopPreviewChecks();
-  await terminals.stop();
-  for (const ws of sockets.clients) ws.close();
-  server.close();
-  server.closeAllConnections();
+  let phase = "interrupting agent turns";
+  // Leave the application running to record paused turns and checkpoints.
+  // A stuck subprocess, provider or network call must not hold shutdown forever.
+  const deadline = setTimeout(() => {
+    console.error(
+      `Worker shutdown timed out while ${phase}. Saved session data is retained; final pause reporting may be incomplete.`,
+    );
+    process.exit(1);
+  }, 55_000);
+  shutdown = (async () => {
+    // A slow status request must not delay the actual interruption.
+    const status = api("/status", { id: workerId, status: "stopping" }).catch(
+      () => {},
+    );
+    await Promise.allSettled([...active.values()].map((x) => x.interrupt()));
+    phase = "finishing worker polling";
+    await polling;
+    // A claim already in flight may have returned during shutdown. Interrupt
+    // it too before waiting for its normal checkpoint/completion path.
+    await Promise.allSettled([...active.values()].map((x) => x.interrupt()));
+    phase = "saving paused turns";
+    await Promise.allSettled([...active.values()].map((x) => x.promise));
+    phase = "finishing background work";
+    await Promise.allSettled([
+      status,
+      quotaRefresh,
+      titling,
+      engineMaintenance,
+    ]);
+    phase = "closing preview checks and terminals";
+    await runtime.stopPreviewChecks();
+    await terminals.stop();
+    // Upgraded connections aren't closed by closeAllConnections. Once saved
+    // work is flushed, terminate them rather than waiting for a peer handshake.
+    for (const ws of sockets.clients) ws.terminate();
+    server.close();
+    server.closeAllConnections();
+    clearTimeout(deadline);
+    process.exit(0);
+  })().catch((error) => {
+    console.error(
+      `Worker shutdown failed while ${phase}: ${redact(String(error))}`,
+    );
+    process.exit(1);
+  });
+  return shutdown;
 }
 process.on("SIGTERM", () => void stop());
 process.on("SIGINT", () => void stop());
@@ -1422,64 +1501,102 @@ process.on("message", (message) => {
   }
 });
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
-const orphans = await command("docker", [
-  "ps",
-  "-q",
-  "--filter",
-  `label=workbench.worker=${scope}`,
-  "--filter",
-  "label=workbench.role=agent",
-]);
-if (orphans.stdout.trim())
-  await command("docker", [
-    "stop",
-    "--time",
-    "10",
-    ...orphans.stdout.trim().split("\n"),
+polling = (async () => {
+  const orphans = await command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=agent",
   ]);
-void harnessCatalogs(config)
-  .then((v) => {
-    codexModels = v.find((c) => c.harness === "codex")?.models || [];
-    return api("/harnesses", v);
-  })
-  .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
-while (!stopping) {
-  if (draining) {
-    if (active.size === 0) {
-      await stop();
-      process.exit(0);
+  if (orphans.code) throw new Error("Cannot inspect orphan agent containers");
+  if (orphans.stdout.trim())
+    for (const name of orphans.stdout.trim().split("\n"))
+      await stopSubscriptionContainer(name);
+  const probeOrphans = await command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=subscription-probe",
+  ]);
+  if (probeOrphans.code)
+    throw new Error("Cannot inspect orphan subscription probes");
+  for (const name of probeOrphans.stdout.trim().split("\n").filter(Boolean))
+    await stopSubscriptionContainer(name);
+  await recoverCredentials(
+    config,
+    (harness, outcome) => {
+      console.log(`Subscription recovery · ${harness} · ${outcome}`);
+    },
+    { legacyStopped: true },
+  );
+  void harnessCatalogs(config)
+    .then((v) => {
+      codexModels = v.find((c) => c.harness === "codex")?.models || [];
+      return api("/harnesses", v);
+    })
+    .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
+  while (!stopping) {
+    if (draining) {
+      if (active.size === 0) {
+        // Resolve polling before stop waits for it.
+        void stop();
+        break;
+      }
+      // Queued sessions show that they wait for this restart, not for capacity.
+      if (Date.now() - lastMaintenance > 20_000) {
+        lastMaintenance = Date.now();
+        await api("/status", {
+          id: workerId,
+          status: "draining",
+          storage,
+        }).catch((e) => console.error(redact(String(e))));
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      continue;
     }
-    // Queued sessions show that they wait for this restart, not for capacity.
-    if (Date.now() - lastMaintenance > 20_000) {
-      lastMaintenance = Date.now();
-      await api("/status", { id: workerId, status: "draining", storage }).catch(
-        (e) => console.error(redact(String(e))),
-      );
+    try {
+      if (Date.now() - lastMaintenance > 20_000) {
+        lastMaintenance = Date.now();
+        await maintenance();
+      }
+      if (stopping) break;
+      nameSessions();
+      const job: Job | null = await api("/claim");
+      if (job && stopping) {
+        // The claim reached the application before stop. Release its lease
+        // without starting environment preparation or an agent subprocess.
+        await api(`/executions/${job.execution.id}/complete`, {
+          leaseToken: job.execution.leaseToken,
+          status: "paused",
+          output: "",
+          error: "Interrupted by owner or worker shutdown",
+        });
+        break;
+      }
+      if (job) {
+        const entry = {
+          job,
+          promise: Promise.resolve(),
+          interrupt: async () => {
+            await command("docker", [
+              "stop",
+              "--time",
+              "10",
+              executionName(job),
+            ]);
+          },
+        };
+        active.set(job.execution.id, entry);
+        entry.promise = execute(job);
+      }
+    } catch (error) {
+      console.error(redact(String(error)));
     }
     await new Promise((r) => setTimeout(r, 500));
-    continue;
   }
-  try {
-    if (Date.now() - lastMaintenance > 20_000) {
-      lastMaintenance = Date.now();
-      await maintenance();
-    }
-    if (stopping) break;
-    nameSessions();
-    const job: Job | null = await api("/claim");
-    if (job) {
-      const entry = {
-        job,
-        promise: Promise.resolve(),
-        interrupt: async () => {
-          await command("docker", ["stop", "--time", "10", executionName(job)]);
-        },
-      };
-      active.set(job.execution.id, entry);
-      entry.promise = execute(job);
-    }
-  } catch (error) {
-    console.error(redact(String(error)));
-  }
-  await new Promise((r) => setTimeout(r, 500));
-}
+})();
+await polling;

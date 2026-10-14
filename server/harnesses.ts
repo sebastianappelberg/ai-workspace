@@ -12,8 +12,12 @@ import type {
 import { modelDisplayName, efforts } from "../shared/models.ts";
 import {
   command,
-  credentials,
-  returnCredentials,
+  runWithCredentials,
+  recoverHomeCredentials,
+  credentialGeneration,
+  subscriptionContainer,
+  stopSubscriptionContainer,
+  discardHomeCredentials,
   harnessArgs,
   isolationArgs,
   type WorkerConfig,
@@ -332,26 +336,54 @@ export async function harnessCatalogs(
   const inImage = async (harness: Harness, args: string[]) => {
     const home = resolve(root, harness);
     mkdirSync(resolve(home, `.${harness}`), { recursive: true, mode: 0o700 });
-    try {
-      credentials(config, harness, home);
-    } catch {
-      // Without a login the harness still lists the models it ships with.
-    }
-    try {
-      return await checked(
-        runner,
+    const container = subscriptionContainer(config, home);
+    const run = async () => {
+      const result = await runner(
+        "docker",
         [
           "run",
           "--rm",
+          "--name",
+          container.name,
+          ...container.labels,
           ...isolationArgs(config, empty, home, empty, false),
           config.image,
           ...args,
         ],
-        45_000,
+        { timeout: 45_000 },
       );
-    } finally {
-      returnCredentials(config, harness, home);
+      if (result.timedOut) throw new Error("docker run timed out after 45s");
+      return result;
+    };
+    // Offline catalogs remain available without launching from an old login.
+    const signedIn = credentialGeneration(config, harness);
+    if (!signedIn) {
+      const outcome = await recoverHomeCredentials(
+        config,
+        harness,
+        home,
+        (name) => stopSubscriptionContainer(name, runner),
+      );
+      if (["termination_unconfirmed", "writeback_failed"].includes(outcome))
+        throw new Error("Cannot recover previous subscription invocation");
+      discardHomeCredentials(harness, home);
     }
+    const result = signedIn
+      ? await runWithCredentials(config, harness, home, run, {
+          container: container.name,
+          stopContainer: (name) => stopSubscriptionContainer(name, runner),
+          stop: () => stopSubscriptionContainer(container.name, runner),
+          report: (outcome) =>
+            console.log(`Subscription catalog · ${harness} · ${outcome}`),
+        })
+      : await run().catch(async (error) => {
+          await stopSubscriptionContainer(container.name, runner).catch(
+            () => {},
+          );
+          throw error;
+        });
+    if (result.code) throw new Error("Provider catalog probe failed");
+    return result.stdout;
   };
   const checkedAt = new Date().toISOString();
   return [
