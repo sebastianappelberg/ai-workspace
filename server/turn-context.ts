@@ -1,4 +1,4 @@
-import type { Artifact, Job } from "../shared/types.ts";
+import type { Artifact, ContextPart, Job } from "../shared/types.ts";
 import { themeColors, themeFormat, themeMime } from "../shared/theme.ts";
 import {
   proposalActions,
@@ -92,10 +92,53 @@ export function contextFor(
       environments: diagnostics.environments?.filter(
         (e: any) => e.id === job.session.id,
       ),
-      executions: diagnostics.executions?.slice(-3),
+      // Token figures help the owner, not the agent; every turn would pay for them.
+      executions: diagnostics.executions
+        ?.slice(-3)
+        .map(({ usage: _, context: __, ...e }: any) => e),
       worker: diagnostics.worker,
     },
     ...(workspace !== undefined && { workspace }),
+  };
+}
+const jsonBytes = (value: unknown) =>
+  Buffer.byteLength(JSON.stringify(value, null, 2) ?? "");
+function itemLabel(item: any, index: number) {
+  if (item?.name)
+    return `${item.kind ? `${item.kind} ` : ""}“${String(item.name).slice(0, 100)}”`;
+  if (item?.role) return `${item.role} message ${index + 1}`;
+  return `item ${index + 1}`;
+}
+/**
+ * What a context file is made of: the size of each top-level section and of the
+ * largest items within them, such as one artifact or one diagnostics entry.
+ */
+export function contextParts(context: Record<string, unknown>): {
+  sections: ContextPart[];
+  largest: ContextPart[];
+} {
+  const bySize = (a: ContextPart, b: ContextPart) => b.bytes - a.bytes;
+  const entries = Object.entries(context).filter(([, v]) => v !== undefined);
+  return {
+    sections: entries
+      .map(([name, v]) => ({ name, bytes: jsonBytes(v) }))
+      .sort(bySize),
+    largest: entries
+      .flatMap(([name, v]) =>
+        Array.isArray(v)
+          ? v.map((x, i) => ({
+              name: `${name}: ${itemLabel(x, i)}`.slice(0, 200),
+              bytes: jsonBytes(x),
+            }))
+          : v && typeof v === "object"
+            ? Object.entries(v).map(([key, x]) => ({
+                name: `${name}.${key}`.slice(0, 200),
+                bytes: jsonBytes(x),
+              }))
+            : [],
+      )
+      .sort(bySize)
+      .slice(0, 8),
   };
 }
 // Owners apply agent-proposed palettes to their workspace from the artifact; agents never change settings.

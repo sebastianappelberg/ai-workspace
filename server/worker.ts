@@ -3,7 +3,13 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  readdirSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -19,16 +25,21 @@ import {
 } from "./execution.ts";
 import {
   contextFor,
+  contextParts,
   promptFor,
   turnCommitMessage,
   shouldRunFullTests,
 } from "./turn-context.ts";
 import {
   activityEvents,
+  claudeConversation,
+  codexConversation,
+  codexRolloutUsage,
   parseProvider,
   progressEvent,
   reviewVerdict,
   preInferenceAuthFailure,
+  UsageMeter,
   type ActivityEntry,
 } from "./providers.ts";
 import {
@@ -60,8 +71,11 @@ import {
   publishMain,
   reusableMainReview,
 } from "./main-delivery.ts";
+import { usageLine } from "../shared/usage.ts";
 import type {
+  ExecutionContext,
   Job,
+  TokenUsage,
   Session,
   Environment,
   Project,
@@ -466,6 +480,8 @@ async function execute(job: Job) {
     dirty = false,
     reporting: Promise<void> | undefined;
   let parsed: ReturnType<typeof parseProvider> | undefined;
+  // Measured only when this attempt runs the harness, so a recovered result is not counted twice.
+  let usage: TokenUsage | undefined, context: ExecutionContext | undefined;
   const activity: ActivityEntry[] = [];
   const record = (entry: ActivityEntry) =>
     activity.push({
@@ -660,27 +676,21 @@ async function execute(job: Job) {
     const diagnostics = await api(`/executions/${e.id}/context`, {
       leaseToken: e.leaseToken,
     });
-    writeFileSync(
-      resolve(ctx, "context.json"),
-      JSON.stringify(
-        contextFor(
-          job,
-          diagnostics.diagnostics,
-          {
-            ...runtime.state(id),
-            ...(e.kind === "review" && job.delivery?.mode === "merge_main"
-              ? { baseRevision: job.delivery.mainRevision }
-              : {}),
-            error: environmentError,
-          },
-          continuation?.history,
-          diagnostics.workspace,
-        ),
-        null,
-        2,
-      ),
-      { mode: 0o644 },
+    const supplied = contextFor(
+      job,
+      diagnostics.diagnostics,
+      {
+        ...runtime.state(id),
+        ...(e.kind === "review" && job.delivery?.mode === "merge_main"
+          ? { baseRevision: job.delivery.mainRevision }
+          : {}),
+        error: environmentError,
+      },
+      continuation?.history,
+      diagnostics.workspace,
     );
+    const contextJson = JSON.stringify(supplied, null, 2);
+    writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
     const attachmentDir = resolve(ctx, "attachments");
     mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
     for (const a of job.artifacts.filter(
@@ -710,6 +720,24 @@ async function execute(job: Job) {
         { mode: 0o600 },
       );
       const native = continuation?.nativeId;
+      const prompt =
+        promptFor(job) +
+        (native && e.attempt > 1
+          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+          : "");
+      context = {
+        bytes: Buffer.byteLength(contextJson),
+        promptBytes: Buffer.byteLength(prompt),
+        resumed: !!native,
+        messages: supplied.messages.length,
+        artifacts: supplied.artifacts.length,
+        ...contextParts(supplied),
+      };
+      // The conversation's log before the run separates it from earlier turns,
+      // and for Codex is the baseline of the run's usage.
+      const logBefore = native
+        ? harnessLog(home, e.harness, native)
+        : Buffer.alloc(0);
       const providerRun = await runWithCredentials(
         config,
         e.harness,
@@ -791,18 +819,13 @@ async function execute(job: Job) {
             "-w",
             "/repo",
             config.image,
-            ...harnessArgs(
-              { ...e, sessionId: native },
-              promptFor(job) +
-                (native && e.attempt > 1
-                  ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
-                  : ""),
-            ),
+            ...harnessArgs({ ...e, sessionId: native }, prompt),
           ];
           const harnessStarted = Date.now();
           let firstActivity = false;
           let log = "",
             lineBuffer = "";
+          const meter = new UsageMeter(e.harness);
           record({
             kind: "event",
             title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
@@ -822,6 +845,7 @@ async function execute(job: Job) {
               const lines = lineBuffer.split("\n");
               lineBuffer = lines.pop() || "";
               for (const line of lines) {
+                meter.line(line);
                 for (const entry of activityEvents(e.harness, line)) {
                   if (
                     !firstActivity &&
@@ -876,6 +900,7 @@ async function execute(job: Job) {
                 });
             });
             child.on("close", (code) => {
+              meter.line(lineBuffer);
               for (const entry of activityEvents(e.harness, lineBuffer))
                 record(entry);
               record({
@@ -885,7 +910,7 @@ async function execute(job: Job) {
               done(code ?? 1);
             });
           });
-          return { code, log };
+          return { code, log, meter };
         },
         {
           container: executionName(job),
@@ -908,6 +933,35 @@ async function execute(job: Job) {
       parsed = parseProvider(e.harness, providerRun.log);
       parsed.nativeId ||= nativeId;
       parsed.output ||= latestReply;
+      usage = providerRun.meter.usage();
+      const logAfter = harnessLog(home, e.harness, parsed.nativeId);
+      // A different conversation than the one resumed has no earlier part here.
+      const start =
+        !native || parsed.nativeId === native ? logBefore?.length : 0;
+      // Codex reports the thread's running total; its rollout separates this run.
+      if (e.harness === "codex")
+        usage =
+          (logAfter &&
+            start !== undefined &&
+            codexRolloutUsage(
+              logAfter.subarray(0, start).toString("utf8"),
+              logAfter.subarray(start).toString("utf8"),
+            )) ||
+          (native ? undefined : usage);
+      if (logAfter)
+        try {
+          context.conversation = (
+            e.harness === "codex" ? codexConversation : claudeConversation
+          )(logAfter.toString("utf8"), start ?? 0);
+        } catch (error) {
+          console.error(`Conversation log: ${redact(String(error))}`);
+        }
+      if (usage)
+        record({
+          kind: "event",
+          title: `Used ${usageLine(usage)}`,
+          detail: JSON.stringify({ usage, context }, null, 2),
+        });
       saveProviderPhase(
         runDir,
         e.harness,
@@ -1021,6 +1075,8 @@ async function execute(job: Job) {
       output: redact(parsed.output).slice(-200_000),
       sessionId: parsed.nativeId,
       actualModel: parsed.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
       error: stopped
         ? "Interrupted by owner or worker shutdown"
         : parsed.limited
@@ -1077,6 +1133,8 @@ async function execute(job: Job) {
       output: redact(parsed?.output || latestReply).slice(-200_000),
       sessionId: parsed?.nativeId || nativeId,
       actualModel: parsed?.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
       error: redact(String(error)).slice(-5000),
       ...(conflictPaths?.length
         ? { conflictPaths: conflictPaths.slice(0, 1000) }
@@ -1092,6 +1150,32 @@ async function execute(job: Job) {
     commitMessages.delete(e.id);
     summaries.delete(e.id);
     active.delete(e.id);
+  }
+}
+/**
+ * A native conversation's log in an agent home: Codex's rollout of a thread,
+ * which also records its token counts, or Claude's session transcript.
+ */
+function harnessLog(
+  home: string,
+  harness: "codex" | "claude",
+  id: string | undefined,
+) {
+  const root =
+    harness === "codex"
+      ? resolve(home, ".codex", "sessions")
+      : resolve(home, ".claude", "projects");
+  if (!id || !existsSync(root)) return;
+  try {
+    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(
+      (f) =>
+        harness === "codex"
+          ? f.endsWith(`-${id}.jsonl`)
+          : f === `${id}.jsonl` || f.endsWith(`/${id}.jsonl`),
+    );
+    return file ? readFileSync(resolve(root, file)) : undefined;
+  } catch (error) {
+    console.error(`Conversation log: ${redact(String(error))}`);
   }
 }
 const firstLineOf = (text: string) =>
@@ -1205,13 +1289,15 @@ function nameSessions() {
       await api("/titles");
     for (const { sessionId, prompt } of pending) {
       if (stopping) break;
-      const title = await generateTitle(config, prompt, codexModels).catch(
-        (error) => {
-          console.error(`Session title: ${redact(String(error))}`);
-          return undefined;
-        },
-      );
-      await api(`/sessions/${sessionId}/title`, { title });
+      const { title, usage } = await generateTitle(
+        config,
+        prompt,
+        codexModels,
+      ).catch((error) => {
+        console.error(`Session title: ${redact(String(error))}`);
+        return { title: undefined, usage: undefined };
+      });
+      await api(`/sessions/${sessionId}/title`, { title, usage });
     }
   })()
     .catch((error) => console.error(`Session titles: ${redact(String(error))}`))

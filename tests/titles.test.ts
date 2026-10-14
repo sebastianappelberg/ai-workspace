@@ -46,7 +46,7 @@ test("sessions are named by Claude Haiku without thinking in an isolated contain
   const { root, claude } = fixture();
   const calls: string[][] = [];
   try {
-    const title = await generateTitle(
+    const { title, usage } = await generateTitle(
       {
         root,
         repositoryRoot: root,
@@ -63,12 +63,27 @@ test("sessions are named by Claude Haiku without thinking in an isolated contain
           stdout: JSON.stringify({
             type: "result",
             result: "Session title generation.",
+            num_turns: 1,
+            usage: {
+              input_tokens: 180,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+              output_tokens: 6,
+            },
           }),
           stderr: "",
         };
       },
     );
     assert.equal(title, "Session title generation");
+    assert.deepEqual(usage, {
+      input: 180,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 6,
+      reasoning: 0,
+      calls: 1,
+    });
     const [args] = calls;
     assert.ok(args.includes("--read-only"));
     assert.ok(args.includes("MAX_THINKING_TOKENS=0"));
@@ -109,15 +124,17 @@ test("without Claude, a small Codex model names sessions, and without either non
         efforts: ["low", "medium"] as const,
       },
     ].map((m) => ({ ...m, efforts: [...m.efforts] }));
-    assert.equal(await generateTitle(config, "x", models, runner), undefined);
+    assert.deepEqual(await generateTitle(config, "x", models, runner), {});
     assert.equal(calls.length, 0);
     assert.equal(
-      await generateTitle(
-        { ...config, codexAuthFile: codex },
-        "Please add a dark mode",
-        models,
-        runner,
-      ),
+      (
+        await generateTitle(
+          { ...config, codexAuthFile: codex },
+          "Please add a dark mode",
+          models,
+          runner,
+        )
+      ).title,
       "Add dark mode",
     );
     const [args] = calls;
@@ -133,7 +150,7 @@ test("a failing Claude login falls back to Codex for the title", async () => {
   const { root, claude, codex } = fixture();
   const used: string[] = [];
   try {
-    const title = await generateTitle(
+    const { title } = await generateTitle(
       {
         root,
         repositoryRoot: root,

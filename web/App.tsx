@@ -57,6 +57,8 @@ import type {
   ProviderQuota,
   Activity,
   WorkspaceAction,
+  Execution,
+  TokenUsage,
 } from "../shared/types.ts";
 import {
   proposalActions,
@@ -72,6 +74,16 @@ import {
   quotaRemaining,
   quotaResetIn,
 } from "../shared/quotas.ts";
+import {
+  addUsage,
+  cacheHitRate,
+  estimateTokens,
+  formatTokens,
+  promptTokens,
+  conversationBreakdown,
+  type BreakdownPart,
+  usageLine,
+} from "../shared/usage.ts";
 import {
   AppearanceSettings,
   ThemeArtifact,
@@ -3736,6 +3748,7 @@ function Workbench({
                       </p>
                     </>
                   )}
+                  <TokenUsagePanel view={view} />
                   <details>
                     <summary>Advanced settings</summary>
                     <label className="checkbox">
@@ -4046,6 +4059,252 @@ function PRSummary({
     </details>
   );
 }
+const percent = (rate: number | undefined) =>
+  rate === undefined ? "–" : `${Math.round(rate * 100)}%`;
+/** How a turn began: a fresh conversation, or how much of a resumed one the cache served. */
+function turnStart(e: Pick<Execution, "usage" | "context">) {
+  const opening = e.usage?.opening;
+  const served =
+    opening && opening.prompt
+      ? percent(opening.cacheRead / opening.prompt)
+      : undefined;
+  const start = e.context && (e.context.resumed ? "Resumed" : "Fresh");
+  return [start, served].filter(Boolean).join(" · ") || "–";
+}
+function TokenUsagePanel({ view }: { view: SessionView }) {
+  const runs = view.executions.filter((x) => x.usage);
+  const title = view.session.titleUsage;
+  const total = runs.reduce<TokenUsage | undefined>(
+    (sum, x) => addUsage(sum, x.usage),
+    title,
+  );
+  const overhead = runs
+    .filter((x) => x.kind !== "turn")
+    .reduce<
+      TokenUsage | undefined
+    >((sum, x) => addUsage(sum, x.usage), undefined);
+  return (
+    <details className="token-usage">
+      <summary>Token usage</summary>
+      {!total ? (
+        <p className="hint">
+          Tokens appear here after the agent finishes a turn.
+        </p>
+      ) : (
+        <>
+          <p>
+            {usageLine(total)}
+            {overhead &&
+              ` · reviews, repairs and integrations ${percent(promptTokens(overhead) / promptTokens(total))} of input`}
+            {title && ` · naming ${formatTokens(promptTokens(title))} in`}
+          </p>
+          <p className="hint">
+            “In” counts every prompt token, including those the cache served.
+            Start shows whether a turn resumed its conversation and how much of
+            its first request the cache served; a resumed turn that starts with
+            little cached rebuilt its conversation. Peak is the largest single
+            request.
+          </p>
+          <table className="usage-table">
+            <thead>
+              <tr>
+                <th>Turn</th>
+                <th>Start</th>
+                <th>In</th>
+                <th>Cached</th>
+                <th>Out</th>
+                <th>Calls</th>
+                <th>Peak</th>
+                <th>Context</th>
+              </tr>
+            </thead>
+            <tbody>
+              {view.executions.map((x, i) =>
+                x.usage ? (
+                  <tr key={x.id}>
+                    <td title={`${x.harness} · ${x.actualModel || x.model}`}>
+                      {i + 1}. {x.kind}
+                      {x.attempt > 1 ? ` ×${x.attempt}` : ""}
+                    </td>
+                    <td>{turnStart(x)}</td>
+                    <td>{formatTokens(promptTokens(x.usage))}</td>
+                    <td>{percent(cacheHitRate(x.usage))}</td>
+                    <td>{formatTokens(x.usage.output)}</td>
+                    <td>{x.usage.calls ?? "–"}</td>
+                    <td>
+                      {x.usage.peakContext === undefined
+                        ? "–"
+                        : formatTokens(x.usage.peakContext)}
+                    </td>
+                    <td>
+                      {x.context
+                        ? `${Math.ceil(x.context.bytes / 1024)} KB`
+                        : "–"}
+                    </td>
+                  </tr>
+                ) : null,
+              )}
+            </tbody>
+          </table>
+          <ContextBreakdown executions={view.executions} />
+        </>
+      )}
+    </details>
+  );
+}
+function Breakdown({
+  label,
+  parts,
+  total = parts.reduce((sum, part) => sum + part.tokens, 0) || 1,
+}: {
+  label: string;
+  parts: { name: string; tokens: number; estimated?: boolean }[];
+  /** What the bars are a share of; by default the parts' sum. */
+  total?: number;
+}) {
+  return (
+    <ul className="breakdown" aria-label={label}>
+      {parts.map((part, i) => (
+        <li key={i}>
+          <span className="breakdown-name" title={part.name}>
+            {part.name}
+          </span>
+          <span className="breakdown-bar">
+            <span style={{ width: `${(100 * part.tokens) / total}%` }} />
+          </span>
+          <span className="breakdown-tokens">
+            {part.estimated ? "≈" : ""}
+            {formatTokens(part.tokens)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+/** What one turn's context consisted of, to see where tokens go. */
+function ContextBreakdown({
+  executions,
+}: {
+  executions: SessionView["executions"];
+}) {
+  const turns = executions
+    .map((x, i) => ({ x, label: `${i + 1}. ${x.kind}` }))
+    .filter(({ x }) => x.context?.sections);
+  const [chosen, setChosen] = useState<string>();
+  const turn = turns.find(({ x }) => x.id === chosen) ?? turns.at(-1);
+  if (!turn) return null;
+  const { x } = turn;
+  const log = x.context!.conversation;
+  const request = conversationBreakdown(x);
+  // Every turn adds one workbench prompt to the conversation.
+  const earlierTurns =
+    log?.parts.find(
+      (p) => p.when === "earlier" && p.name === "Workbench instructions",
+    )?.items ?? 0;
+  const groups: [BreakdownPart["group"], string][] = [
+    ["harness", "Sent with every request"],
+    [
+      "earlier",
+      `Earlier in this conversation${earlierTurns ? `: ${earlierTurns} ${earlierTurns === 1 ? "turn" : "turns"}` : ""}${log?.compacted ? ", since the harness compacted it" : ""}`,
+    ],
+    ["current", "This turn"],
+    ["rest", "Not in the conversation log"],
+  ];
+  const counted = (part: BreakdownPart) =>
+    part.items && /results$|^Workbench instructions$/.test(part.name)
+      ? { ...part, name: `${part.name} (×${part.items})` }
+      : part;
+  const file = (parts: { name: string; bytes: number }[] = []) =>
+    parts.map((part) => ({
+      name: part.name,
+      tokens: estimateTokens(part.bytes),
+      estimated: true,
+    }));
+  return (
+    <div className="context-breakdown">
+      <div className="breakdown-heading">
+        <h4>Context breakdown</h4>
+        <Select
+          aria-label="Breakdown turn"
+          value={x.id}
+          onChange={(e) => setChosen(e.target.value)}
+        >
+          {turns
+            .map((t) => (
+              <option key={t.x.id} value={t.x.id}>
+                {t.label}
+              </option>
+            ))
+            .reverse()}
+        </Select>
+      </div>
+      {request ? (
+        <>
+          <p>Largest request: {formatTokens(x.usage!.peakContext!)} tokens.</p>
+          {groups.map(([group, heading]) => {
+            const parts = request.filter((p) => p.group === group).map(counted);
+            return parts.length ? (
+              <div key={group} className="breakdown-group">
+                <h5>{heading}</h5>
+                <Breakdown
+                  label={heading}
+                  parts={parts}
+                  total={x.usage!.peakContext!}
+                />
+              </div>
+            ) : null;
+          })}
+          {!!log?.largest.length && (
+            <div className="breakdown-group">
+              <h5>Largest items in the conversation</h5>
+              <Breakdown
+                label="Largest items in the conversation"
+                parts={log.largest.map((item) => ({
+                  name: `${item.name}${item.when === "current" ? " · this turn" : ""}`,
+                  tokens: item.tokens,
+                  estimated: true,
+                }))}
+                total={x.usage!.peakContext!}
+              />
+            </div>
+          )}
+        </>
+      ) : (
+        <p className="hint">
+          The harness kept no conversation log for this turn.
+        </p>
+      )}
+      <p>
+        context.json: ≈{formatTokens(estimateTokens(x.context!.bytes))} tokens
+        if read in full
+        {log?.parts.some(
+          (p) => p.when === "current" && p.name === "Context files results",
+        )
+          ? ""
+          : "; this turn did not read it"}
+        .
+      </p>
+      <Breakdown
+        label="context.json sections"
+        parts={file(x.context!.sections)}
+      />
+      {!!x.context!.largest?.length && (
+        <>
+          <p>Largest items</p>
+          <Breakdown label="Largest items" parts={file(x.context!.largest)} />
+        </>
+      )}
+      <p className="hint">
+        Read from the conversation log the harness keeps. Bars are shares of the
+        largest request; ≈ marks sizes estimated at four bytes per token.
+        Context files results are the agent reading /context, which holds the
+        conversation, artifacts and diagnostics. Agent tool calls are the
+        commands, edits and other input the agent wrote. The log has no tool
+        definitions, which stay in the last part.
+      </p>
+    </div>
+  );
+}
 const activityLabels: Record<Activity["kind"], string> = {
   thinking: "Thinking",
   message: "Message",
@@ -4141,6 +4400,11 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
       {error && (
         <p role="alert" className="error-text">
           {error}
+        </p>
+      )}
+      {run?.usage && (
+        <p className="activity-usage">
+          {usageLine(run.usage)} · start {turnStart(run)}
         </p>
       )}
       <div

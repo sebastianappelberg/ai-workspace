@@ -110,6 +110,8 @@ export interface Session extends Entity {
   origin?: Origin;
   /** Workspace sessions: follow-ups requested before this were cancelled. */
   followUpsCancelledAt?: string;
+  /** Tokens spent naming the session. */
+  titleUsage?: TokenUsage;
 }
 /** Work a workspace session started or sent to another session. */
 export interface Origin {
@@ -195,6 +197,64 @@ export interface Execution extends Entity {
   reviewedRevision?: string;
   /** Number of recorded harness activity entries. */
   activityCount?: number;
+  /** Tokens the harness reported, summed over attempts. */
+  usage?: TokenUsage;
+  /** What the workbench supplied to the latest attempt that ran the harness. */
+  context?: ExecutionContext;
+}
+/** Tokens a harness reported, in one shape for both providers. */
+export interface TokenUsage {
+  /** Prompt tokens neither read from nor written to the prompt cache. */
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** Includes reasoning tokens. */
+  output: number;
+  reasoning: number;
+  /** Model requests, when the harness reports them. */
+  calls?: number;
+  /** The largest prompt of a single request. */
+  peakContext?: number;
+  /** The first request's prompt and how much of it the cache served. */
+  opening?: { prompt: number; cacheRead: number };
+}
+export interface ExecutionContext {
+  /** Size of /context/context.json. */
+  bytes: number;
+  promptBytes: number;
+  /** Continued the provider's native conversation instead of starting fresh. */
+  resumed: boolean;
+  messages: number;
+  artifacts: number;
+  /** context.json's top-level sections, largest first. */
+  sections?: ContextPart[];
+  /** context.json's largest single items, such as one artifact. */
+  largest?: ContextPart[];
+  /** What the native conversation held after the run, from the harness's log. */
+  conversation?: ConversationLog;
+}
+/** One source of a conversation's tokens, before this run or during it. */
+export interface ConversationPart {
+  name: string;
+  when: "earlier" | "current";
+  /** Estimated tokens. */
+  tokens: number;
+  items: number;
+}
+export interface ConversationLog {
+  /** The harness system prompt sent with every request, when its log has it. */
+  system?: number;
+  parts: ConversationPart[];
+  /** The largest single items, such as one tool result. */
+  largest: { name: string; when: "earlier" | "current"; tokens: number }[];
+  /** The harness compacted the conversation; only what followed is counted. */
+  compacted?: boolean;
+}
+export interface ContextPart {
+  name: string;
+  bytes: number;
+  /** Tool calls that returned these bytes. */
+  calls?: number;
 }
 export type ActivityKind =
   | "thinking"

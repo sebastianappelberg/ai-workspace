@@ -1377,6 +1377,14 @@ button.nav-toggle {
   flex-direction: column;
   height: 100%;
 }
+.activity-usage {
+  margin: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .activity-list {
   flex: 1;
   min-height: 0;
@@ -1577,6 +1585,80 @@ button.nav-toggle {
 }
 .context-panel .danger {
   color: var(--danger);
+}
+.usage-table {
+  border-collapse: collapse;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.token-usage {
+  overflow-x: auto;
+}
+.usage-table th,
+.usage-table td {
+  padding: 2px 8px 2px 0;
+  text-align: right;
+}
+.usage-table th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.context-breakdown {
+  margin-top: 14px;
+}
+.breakdown-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.breakdown-heading h4 {
+  margin: 0;
+  font-size: 12px;
+}
+.breakdown-group h5 {
+  margin: 8px 0 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.breakdown {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.breakdown li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30% 48px;
+  align-items: center;
+  gap: 8px;
+}
+.breakdown-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.breakdown-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.breakdown-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.breakdown-tokens {
+  text-align: right;
+  color: var(--muted);
+}
+.usage-table th:nth-child(-n + 2),
+.usage-table td:nth-child(-n + 2) {
+  text-align: left;
 }
 .delivery-bar {
   border: 1px solid var(--line);

@@ -1269,3 +1269,87 @@ test("a run paused by a provider limit resumes by itself once the limit resets",
   assert.equal(domain.claim()!.execution.id, review.execution.id);
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
 });
+test("token usage adds up over attempts and appears in diagnostics with title usage", () => {
+  const { domain, store, session, project } = setup();
+  try {
+    const run = {
+      input: 100,
+      cacheRead: 900,
+      cacheWrite: 50,
+      output: 20,
+      reasoning: 5,
+      calls: 2,
+      peakContext: 600,
+      opening: { prompt: 500, cacheRead: 0 },
+    };
+    const context = {
+      bytes: 9000,
+      promptBytes: 4000,
+      resumed: false,
+      messages: 1,
+      artifacts: 0,
+    };
+    domain.generatedTitle(session.id, "Options", {
+      input: 180,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 6,
+      reasoning: 0,
+    });
+    const first = domain.claim()!;
+    finish(domain, first, {
+      status: "paused",
+      error: "Provider limit reached",
+      usage: run,
+      context,
+    });
+    domain.resume(session.id, "local-owner");
+    const retry = domain.claim()!;
+    assert.equal(retry.execution.id, first.execution.id);
+    finish(domain, retry, {
+      usage: { ...run, peakContext: 800, opening: undefined },
+      context: { ...context, resumed: true },
+    });
+    const e = domain.view(session.id, "local-owner").executions.at(-1)!;
+    assert.deepEqual(e.usage, {
+      ...run,
+      input: 200,
+      cacheRead: 1800,
+      cacheWrite: 100,
+      output: 40,
+      reasoning: 10,
+      calls: 4,
+      peakContext: 800,
+    });
+    assert.equal(e.context?.resumed, true);
+    const usage = domain.sessionDiagnostics(session.id, "local-owner").usage;
+    assert.deepEqual(usage, [
+      {
+        sessionId: session.id,
+        executionKind: "turn",
+        model: "test-model",
+        executions: 1,
+        input: 200,
+        cacheRead: 1800,
+        cacheWrite: 100,
+        output: 40,
+        reasoning: 10,
+        calls: 4,
+        peakContext: 800,
+        freshConversations: 0,
+      },
+      {
+        sessionId: session.id,
+        executionKind: "title",
+        input: 180,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 6,
+        reasoning: 0,
+      },
+    ]);
+    assert.deepEqual(domain.usage(project.id), usage);
+  } finally {
+    store.close();
+  }
+});

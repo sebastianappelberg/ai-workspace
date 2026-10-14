@@ -240,3 +240,41 @@ export const startupTimingSchema = z.object({
   workspaceMs: z.number().nonnegative().optional(),
   previewMs: z.number().nonnegative().optional(),
 });
+const tokens = z.number().int().nonnegative().max(1e12);
+export const tokenUsageSchema = z.object({
+  input: tokens,
+  cacheRead: tokens,
+  cacheWrite: tokens,
+  output: tokens,
+  reasoning: tokens,
+  calls: tokens.optional(),
+  peakContext: tokens.optional(),
+  opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
+});
+const contextPart = z.object({
+  name: z.string().max(300),
+  bytes: tokens,
+  calls: tokens.optional(),
+});
+const conversationPart = z.object({
+  name: z.string().max(300),
+  when: z.enum(["earlier", "current"]),
+  tokens,
+});
+export const executionContextSchema = z.object({
+  bytes: tokens,
+  promptBytes: tokens,
+  resumed: z.boolean(),
+  messages: tokens,
+  artifacts: tokens,
+  sections: z.array(contextPart).max(50).optional(),
+  largest: z.array(contextPart).max(50).optional(),
+  conversation: z
+    .object({
+      system: tokens.optional(),
+      parts: z.array(conversationPart.extend({ items: tokens })).max(100),
+      largest: z.array(conversationPart).max(20),
+      compacted: z.boolean().optional(),
+    })
+    .optional(),
+});

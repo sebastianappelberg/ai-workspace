@@ -2138,6 +2138,152 @@ test("activity panel streams the harness's full processing and opens from the pr
   await expect(panel.getByText("1 failing", { exact: true })).toBeVisible();
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
+  // Finished turns show the tokens they used, here and in the session's context.
+  const usage = (peakContext: number, opening: number) => ({
+    input: 1200,
+    cacheRead: 45_000,
+    cacheWrite: 2000,
+    output: 3100,
+    reasoning: 400,
+    calls: 12,
+    peakContext,
+    opening: { prompt: opening, cacheRead: Math.round(opening * 0.93) },
+  });
+  const complete = (leased: { id: string; leaseToken: string }, data: object) =>
+    request.post(`/api/worker/executions/${leased.id}/complete`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: leased.leaseToken,
+        status: "succeeded",
+        output: "Done",
+        sessionId: "native-conversation",
+        ...data,
+      },
+    });
+  const turnOne = [
+    { name: "Workbench instructions", tokens: 1000, items: 1 },
+    { name: "Bash results", tokens: 10_000, items: 9 },
+    { name: "Context files results", tokens: 3000, items: 1 },
+  ];
+  const completed = await complete(execution, {
+    usage: usage(49_000, 30_000),
+    context: {
+      bytes: 12_000,
+      promptBytes: 4000,
+      resumed: false,
+      messages: 2,
+      artifacts: 1,
+      sections: [
+        { name: "artifacts", bytes: 8000 },
+        { name: "diagnostics", bytes: 3000 },
+      ],
+      largest: [{ name: "artifacts: test “npm test”", bytes: 6000 }],
+      conversation: {
+        system: 5000,
+        parts: turnOne.map((p) => ({ ...p, when: "current" })),
+        largest: [{ name: "Bash · npm test", when: "current", tokens: 6000 }],
+      },
+    },
+  });
+  expect(completed.ok()).toBe(true);
+  await expect(
+    panel.getByText(
+      "48k in · 93% cached · 3.1k out · 12 calls · peak 49k · start Fresh · 93%",
+    ),
+  ).toBeVisible();
+  // A follow-up resumes the same native conversation, whose log now holds both turns.
+  const sent = await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: { content: "Now the docs", requestId: "activity-follow-up" },
+  });
+  expect(sent.ok()).toBe(true);
+  const followUp = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const resumed = await complete(followUp, {
+    usage: usage(80_000, 60_000),
+    context: {
+      bytes: 6000,
+      promptBytes: 4000,
+      resumed: true,
+      messages: 1,
+      artifacts: 0,
+      sections: [{ name: "messages", bytes: 3000 }],
+      conversation: {
+        system: 5000,
+        parts: [
+          ...turnOne.map((p) => ({ ...p, when: "earlier" })),
+          {
+            name: "Workbench instructions",
+            when: "current",
+            tokens: 1000,
+            items: 1,
+          },
+          { name: "Read results", when: "current", tokens: 5000, items: 2 },
+          { name: "Agent tool calls", when: "current", tokens: 2000, items: 3 },
+        ],
+        largest: [
+          { name: "Bash · npm test", when: "earlier", tokens: 6000 },
+          { name: "Read · /repo/a.ts", when: "current", tokens: 4000 },
+        ],
+      },
+    },
+  });
+  expect(resumed.ok()).toBe(true);
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Token usage", { exact: true }).click();
+  const rows = page.locator(".usage-table tbody tr");
+  await expect(rows).toHaveCount(2);
+  for (const cell of ["1. turn", "Fresh · 93%", "48k", "93%", "12 KB"])
+    await expect(
+      rows.first().getByRole("cell", { name: cell, exact: true }),
+    ).toBeVisible();
+  const breakdown = page.locator(".context-breakdown");
+  await expect(
+    breakdown.getByText("Largest request: 80k tokens."),
+  ).toBeVisible();
+  const part = (list: string, name: string) =>
+    breakdown
+      .getByRole("list", { name: list, exact: true })
+      .getByRole("listitem")
+      .filter({ hasText: name });
+  await expect(
+    part("Sent with every request", "Harness system prompt"),
+  ).toContainText("≈5k");
+  const earlier = "Earlier in this conversation: 1 turn";
+  await expect(part(earlier, "Bash results (×9)")).toContainText("≈10k");
+  await expect(part(earlier, "Workbench instructions (×1)")).toBeVisible();
+  await expect(part("This turn", "Read results (×2)")).toContainText("≈5k");
+  await expect(part("This turn", "Agent tool calls")).toContainText("≈2k");
+  // The log has no tool definitions; they stay with the estimates' error.
+  await expect(
+    part("Not in the conversation log", "Tool definitions and estimate error"),
+  ).toContainText("≈53k");
+  await expect(
+    part("Largest items in the conversation", "Read · /repo/a.ts · this turn"),
+  ).toContainText("≈4k");
+  await expect(
+    breakdown.getByText(
+      "context.json: ≈1.5k tokens if read in full; this turn did not read it.",
+    ),
+  ).toBeVisible();
+  // Earlier turns can be chosen too.
+  await breakdown
+    .getByRole("combobox", { name: "Breakdown turn" })
+    .selectOption({ label: "1. turn" });
+  await expect(
+    breakdown.getByText("Largest request: 49k tokens."),
+  ).toBeVisible();
+  await expect(part("This turn", "Bash results (×9)")).toContainText("≈10k");
+  await expect(
+    part("Largest items", "artifacts: test “npm test”"),
+  ).toBeVisible();
+  await expect(
+    breakdown.getByText("context.json: ≈3k tokens if read in full."),
+  ).toBeVisible();
 });
 test("artifacts group deliverables and evidence, follow new versions and link from replies", async ({
   baseURL,

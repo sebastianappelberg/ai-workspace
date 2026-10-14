@@ -28,6 +28,8 @@ import {
   projectPatch,
   modelSchema,
   idSchema,
+  tokenUsageSchema,
+  executionContextSchema,
 } from "./validation.ts";
 import type { Session, Environment, Artifact } from "../shared/types.ts";
 export function previewHost(config: Config, sessionId: string, port: number) {
@@ -957,9 +959,12 @@ export function createApp(
   app.post("/api/worker/titles", (c) => c.json(domain.pendingTitles()));
   app.post("/api/worker/sessions/:id/title", async (c) => {
     const b = z
-      .object({ title: z.string().trim().min(1).max(100).optional() })
+      .object({
+        title: z.string().trim().min(1).max(100).optional(),
+        usage: tokenUsageSchema.optional(),
+      })
       .parse(await c.req.json());
-    domain.generatedTitle(c.req.param("id"), b.title);
+    domain.generatedTitle(c.req.param("id"), b.title, b.usage);
     return c.json({ ok: true });
   });
   app.post("/api/worker/status", async (c) => {
@@ -1052,6 +1057,8 @@ export function createApp(
           .optional(),
         conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
         reusedReviewId: idSchema.optional(),
+        usage: tokenUsageSchema.optional(),
+        context: executionContextSchema.optional(),
       })
       .parse(await c.req.json());
     return c.json(domain.complete(c.req.param("id"), b.leaseToken, b));
