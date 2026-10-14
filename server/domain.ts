@@ -20,7 +20,7 @@ import type {
   ContextPart,
 } from "../shared/types.ts";
 import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
-import { addUsage } from "../shared/usage.ts";
+import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
 export class DomainError extends Error {
   constructor(
@@ -1016,7 +1016,7 @@ export class Domain {
           project: p,
           environment: this.store.require("environments", s.id),
           messages: this.store.transcript(s.id, e.messageId),
-          artifacts: this.store.recent("artifacts", s.id, 100),
+          artifacts: this.store.latestArtifacts(s.id, 100),
           summary: this.store.latestArtifact(s.id, "summary"),
           delivery: e.deliveryId
             ? this.store.require("deliveries", e.deliveryId)
@@ -1792,7 +1792,8 @@ export class Domain {
       environment: this.store.require("environments", id),
       messages: this.store.recent("messages", id, 100),
       messageOffset: Math.max(0, this.store.count("messages", id) - 100),
-      artifacts: this.store.recent("artifacts", id, 100),
+      artifacts: this.store.latestArtifacts(id, 100),
+      artifactIndex: this.store.artifactIndex(id),
       checkpoints: this.store.list("checkpoints", {
         sessionId: id,
         limit: 500,
@@ -1915,6 +1916,7 @@ export class Domain {
       })),
     ];
   }
+  // Diagnostics describe current work: each list holds the newest records.
   diagnostics(id: string, owner: string) {
     const p = this.project(id, owner);
     const sessions = this.store.list("sessions", { projectId: id, limit: 500 });
@@ -1929,7 +1931,8 @@ export class Domain {
         writer: s.writer,
       })),
       environments: this.store
-        .list("environments", { projectId: id, limit: 50 })
+        .list("environments", { projectId: id, limit: 50, newest: true })
+        .reverse()
         .map((e) => ({
           id: e.id,
           status: e.status,
@@ -1943,7 +1946,8 @@ export class Domain {
           services: e.services.map((x) => ({ port: x.port })),
         })),
       executions: this.store
-        .list("executions", { projectId: id, limit: 500 })
+        .list("executions", { projectId: id, limit: 500, newest: true })
+        .reverse()
         .slice(-30)
         .map((e) => ({
           id: e.id,
@@ -1957,11 +1961,13 @@ export class Domain {
           error: e.error && redact(e.error),
           retryAt: e.retryAt,
           usage: e.usage,
-          context: e.context,
+          // The full breakdown stays in the session view; diagnostics stay small.
+          context: contextSummary(e.context),
         })),
       usage: this.usage(id),
       evidence: this.store
-        .list("artifacts", { projectId: id, limit: 500 })
+        .list("artifacts", { projectId: id, limit: 500, newest: true })
+        .reverse()
         .filter((a) => ["log", "test", "review", "screenshot"].includes(a.kind))
         .slice(-12)
         .map((a) => ({

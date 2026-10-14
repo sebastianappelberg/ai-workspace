@@ -142,7 +142,13 @@ let polling: Promise<void> = Promise.resolve();
 let shutdown: Promise<void> | undefined;
 const active = new Map<
   string,
-  { job: Job; promise: Promise<void>; interrupt: () => Promise<void> }
+  {
+    job: Job;
+    promise: Promise<void>;
+    interrupt: () => Promise<void>;
+    /** Adds an entry to the running execution's activity. */
+    record?: (entry: ActivityEntry) => void;
+  }
 >();
 const capabilities = new Map<string, { job: Job; expires: number }>();
 // Commit subjects agents give for their own changes, by execution.
@@ -366,14 +372,11 @@ app.post("/tools", async (c) => {
     if (b.operation === "command") {
       ensure(b.command, "Command is required");
       const result = await runtime.exec(s.id, b.command);
-      await api(`/executions/${e.id}/evidence`, {
-        leaseToken: e.leaseToken,
-        artifact: {
-          kind: "test",
-          name: b.command.slice(0, 100),
-          content: `Exit code: ${result.code}\n${result.output}`,
-          mime: "text/plain",
-        },
+      // Command output is part of the turn's work, not a result to keep.
+      active.get(e.id)?.record?.({
+        kind: result.code === 0 ? "output" : "error",
+        title: `Command exited with code ${result.code}: ${firstLineOf(b.command)}`,
+        detail: `$ ${b.command}\n${result.output}`.slice(-50_000),
       });
       return c.json(result);
     }
@@ -487,6 +490,7 @@ async function execute(job: Job) {
       title: entry.title.replaceAll(cap, "[redacted]").slice(0, 500),
       detail: entry.detail?.replaceAll(cap, "[redacted]").slice(0, 50_000),
     });
+  if (activeEntry) activeEntry.record = record;
   const send = async () => {
     const batch = activity.splice(0, 50);
     try {
@@ -637,16 +641,6 @@ async function execute(job: Job) {
           checkpoint.revision,
           integration.mainRevision,
         );
-        const diff = await runtime.diff(id);
-        await evidence({
-          artifact: {
-            kind: "diff",
-            name: "Current changes",
-            mime: "text/plain",
-            content: diff.content.slice(-200_000),
-            revision: checkpoint.revision,
-          },
-        });
         await api(`/executions/${e.id}/complete`, {
           leaseToken: e.leaseToken,
           status: "succeeded",
@@ -994,7 +988,6 @@ async function execute(job: Job) {
       revision = after.revision;
       await evidence({ checkpoint: after });
       const summary = summaries.get(e.id);
-      // Recorded before the diff so the diff stays the newest artifact.
       if (summary)
         await evidence({
           artifact: {
@@ -1032,16 +1025,6 @@ async function execute(job: Job) {
       state = await runtime.refreshPreview(id);
       await evidence({ environment: pickEnvironment(state) });
     }
-    const diff = await runtime.diff(id);
-    await evidence({
-      artifact: {
-        kind: "diff",
-        name: "Current changes",
-        mime: "text/plain",
-        content: diff.content.slice(-200_000),
-        revision,
-      },
-    });
     const conflictPaths =
       e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
     const question =

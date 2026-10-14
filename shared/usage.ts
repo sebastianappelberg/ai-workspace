@@ -1,4 +1,4 @@
-import type { Execution, TokenUsage } from "./types.ts";
+import type { Execution, ExecutionContext, TokenUsage } from "./types.ts";
 
 /** Every prompt token, whether the cache served it, stored it or neither. */
 export const promptTokens = (u: TokenUsage) =>
@@ -61,6 +61,16 @@ export function usageLine(u: TokenUsage): string {
     .filter(Boolean)
     .join(" · ");
 }
+
+/** What an execution was given, without its breakdown, for compact reads. */
+export const contextSummary = (context?: ExecutionContext) =>
+  context && {
+    bytes: context.bytes,
+    promptBytes: context.promptBytes,
+    resumed: context.resumed,
+    messages: context.messages,
+    artifacts: context.artifacts,
+  };
 
 /** Rough token count of text: about four bytes per token for English, code and JSON. */
 export const estimateTokens = (bytes: number) => Math.round(bytes / 4);

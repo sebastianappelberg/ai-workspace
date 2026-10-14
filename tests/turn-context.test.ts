@@ -40,16 +40,16 @@ const job = (): Job =>
     ],
     artifacts: [
       {
-        id: "old-diff",
-        kind: "diff",
-        name: "Current changes",
-        content: "Old diff",
+        id: "old-notes",
+        kind: "document",
+        name: "Notes",
+        content: "Old notes",
       },
       {
-        id: "new-diff",
-        kind: "diff",
-        name: "Current changes",
-        content: "Current diff",
+        id: "new-notes",
+        kind: "document",
+        name: "Notes",
+        content: "Current notes",
       },
     ],
   }) as unknown as Job;
@@ -64,7 +64,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
     j,
     diagnostics,
     { revision: "current" },
-    { messageIds: ["old"], artifactIds: ["old-diff"] },
+    { messageIds: ["old"], artifactIds: ["old-notes"] },
   );
   assert.deepEqual(
     resumed.messages.map((m) => m.id),
@@ -72,7 +72,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
   );
   assert.deepEqual(
     resumed.artifacts.map((a) => a.id),
-    ["new-diff"],
+    ["new-notes"],
   );
   assert.equal(resumed.project.documents[0].version, 2);
   assert.equal(resumed.continuation, true);
@@ -86,7 +86,7 @@ test("resumed turns receive new conversation and artifacts, with current instruc
   assert.equal(recovered.continuation, false);
   assert.deepEqual(
     recovered.artifacts.map((a) => a.id),
-    ["new-diff"],
+    ["new-notes"],
   );
 });
 test("small changes need no generated plan or automatic full suite; requested repairs retain validation", () => {
@@ -196,4 +196,70 @@ test("context parts size each section and name the largest items", () => {
   assert.ok(largest.some((p) => p.name === "messages: user message 1"));
   assert.ok(largest.some((p) => p.name === "diagnostics.worker"));
   assert.ok(largest.length <= 8);
+});
+test("recently updated results are never crowded out", () => {
+  const j = job();
+  const artifact = (id: string, kind: string, name: string, content = id) =>
+    ({ id, kind, name, content }) as Job["artifacts"][number];
+  j.artifacts = [
+    artifact("plan-1", "plan", "Plan"),
+    ...Array.from({ length: 15 }, (_, i) =>
+      artifact(`check-${i}`, "test", `Check ${i}`),
+    ),
+    artifact("legacy-diff", "diff", "Current changes"),
+    artifact("notes-1", "document", "Notes"),
+    artifact("notes-2", "document", "Notes", "x".repeat(30_000)),
+  ];
+  const context = contextFor(j, { executions: [], environments: [] }, {});
+  const ids = context.artifacts.map((a) => a.id);
+  assert.equal(ids.length, 12);
+  assert.equal(ids.at(-1), "notes-2");
+  assert.equal(ids.includes("notes-1"), false);
+  assert.equal(ids.includes("legacy-diff"), false);
+  assert.equal(ids.includes("plan-1"), false);
+  assert.equal(context.artifacts.at(-1)?.content?.length, 20_000);
+});
+test("planning keeps the original guidance without a required plan tool or format", () => {
+  const j = job();
+  for (const editable of [true, false]) {
+    j.execution.editable = editable;
+    j.messages[1].mode = editable ? "build" : "plan";
+    const prompt = promptFor(j);
+    assert.doesNotMatch(
+      prompt,
+      /operation plan|plan \{content\}|This is a Plan turn/,
+    );
+    assert.match(
+      prompt,
+      /Use artifacts for substantial plans or reusable results/,
+    );
+    assert.equal(
+      "plan" in contextFor(j, { executions: [], environments: [] }, {}),
+      false,
+    );
+  }
+});
+test("context.json leaves out execution token figures, which only the owner reads", () => {
+  const execution = {
+    id: "e",
+    status: "succeeded",
+    usage: { input: 1, cacheRead: 2, cacheWrite: 0, output: 3, reasoning: 0 },
+    context: {
+      bytes: 1,
+      promptBytes: 1,
+      resumed: true,
+      messages: 1,
+      artifacts: 0,
+      sections: [{ name: "artifacts", bytes: 9000 }],
+    },
+  };
+  const context = contextFor(
+    job(),
+    { executions: [execution, execution, execution, execution] },
+    {},
+  );
+  assert.equal(context.diagnostics.executions.length, 3);
+  for (const e of context.diagnostics.executions) {
+    assert.deepEqual(e, { id: "e", status: "succeeded" });
+  }
 });

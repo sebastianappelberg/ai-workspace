@@ -1,4 +1,4 @@
-import type { ContextPart, Job } from "../shared/types.ts";
+import type { Artifact, ContextPart, Job } from "../shared/types.ts";
 import { themeColors, themeFormat, themeMime } from "../shared/theme.ts";
 import {
   proposalActions,
@@ -6,6 +6,16 @@ import {
   proposalMime,
   workspaceLimits,
 } from "../shared/workspace.ts";
+// The newest version of each name, ordered by when that version was recorded.
+function latestVersions(artifacts: Artifact[]) {
+  const latest = new Map<string, Artifact>();
+  for (const a of artifacts) {
+    const key = a.kind === "attachment" ? a.id : `${a.kind}:${a.name}`;
+    latest.delete(key);
+    latest.set(key, a);
+  }
+  return [...latest.values()];
+}
 export function contextFor(
   job: Job,
   diagnostics: any,
@@ -57,23 +67,20 @@ export function contextFor(
         ...(m.origin && { fromWorkspaceSession: m.origin.sessionId }),
         ...(m.followUp && { reportBack: true }),
       })),
-    artifacts: [
-      ...new Map(
-        job.artifacts
-          .filter(
-            (a) =>
-              a.kind !== "summary" && !previous?.artifactIds?.includes(a.id),
-          )
-          .map((a) => [a.kind + ":" + a.name, a]),
-      ).values(),
-    ]
+    artifacts: latestVersions(
+      job.artifacts.filter(
+        (a) =>
+          !["summary", "diff"].includes(a.kind) &&
+          !previous?.artifactIds?.includes(a.id),
+      ),
+    )
       .slice(-12)
       .map((a) => ({
         ...a,
         content:
           a.kind === "attachment" || a.kind === "screenshot"
             ? undefined
-            : a.content.slice(-12_000),
+            : a.content.slice(-20_000),
         ...(a.kind === "attachment" || a.kind === "screenshot"
           ? { path: `/context/attachments/${a.id}` }
           : {}),
@@ -85,7 +92,10 @@ export function contextFor(
       environments: diagnostics.environments?.filter(
         (e: any) => e.id === job.session.id,
       ),
-      executions: diagnostics.executions?.slice(-3),
+      // Token figures help the owner, not the agent; every turn would pay for them.
+      executions: diagnostics.executions
+        ?.slice(-3)
+        .map(({ usage: _, context: __, ...e }: any) => e),
       worker: diagnostics.worker,
     },
     ...(workspace !== undefined && { workspace }),

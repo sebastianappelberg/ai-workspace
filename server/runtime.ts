@@ -2506,15 +2506,17 @@ export class Runtime {
       "--others",
       "--exclude-standard",
     ]);
+    // Empty when nothing changed, so callers can say so.
     return {
-      content:
-        committed +
-        "\n" +
-        untracked
+      content: [
+        committed.trimEnd(),
+        ...untracked
           .split("\n")
           .filter(Boolean)
-          .map((p) => `New file: ${p}`)
-          .join("\n"),
+          .map((p) => `New file: ${p}`),
+      ]
+        .filter(Boolean)
+        .join("\n"),
       revision: s.revision,
     };
   }

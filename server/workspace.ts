@@ -9,6 +9,7 @@ import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
 import { definitionSchema, idSchema, modelSchema } from "./validation.ts";
 import { workspaceLimits } from "../shared/workspace.ts";
 import { matchRepositories } from "../shared/repositories.ts";
+import { contextSummary } from "../shared/usage.ts";
 import type {
   Execution,
   Model,
@@ -724,7 +725,7 @@ export function createWorkspace(
           createdAt: x.createdAt,
           activityCount: x.activityCount ?? 0,
           usage: x.usage,
-          context: x.context,
+          context: contextSummary(x.context),
         })),
         messageCount: v.messageOffset + v.messages.length,
         messages: v.messages.slice(-30).map((m) => ({

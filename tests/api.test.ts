@@ -1129,6 +1129,44 @@ test("archived projects hide their sessions, reject new work and restore them un
     [other.id],
   );
 });
+test("workers record plans but no longer diffs, and the view lists each result once", async () => {
+  const { request, domain, session } = setup();
+  const job = domain.claim()!;
+  const evidence = (artifact: object) =>
+    request(
+      `/api/worker/executions/${job.execution.id}/evidence`,
+      "POST",
+      { leaseToken: job.execution.leaseToken, artifact },
+      { Authorization: "Bearer worker-test-secret" },
+    );
+  const plan = (content: string) => ({
+    kind: "plan",
+    name: "Plan",
+    content,
+    mime: "text/markdown",
+  });
+  assert.equal((await evidence(plan("First"))).status, 200);
+  assert.equal((await evidence(plan("Second"))).status, 200);
+  const diff = await evidence({
+    kind: "diff",
+    name: "Current changes",
+    content: "",
+    mime: "text/plain",
+  });
+  assert.equal(diff.status, 400);
+  const view = await (await request(`/api/sessions/${session.id}`)).json();
+  assert.deepEqual(
+    view.artifacts.map((a: any) => [a.name, a.version, a.content]),
+    [["Plan", 2, "Second"]],
+  );
+  assert.deepEqual(
+    view.artifactIndex.map((a: any) => [a.name, a.version, a.executionId]),
+    [
+      ["Plan", 1, job.execution.id],
+      ["Plan", 2, job.execution.id],
+    ],
+  );
+});
 test("preview owner credentials are redacted from stored evidence and diagnostics", async () => {
   const { request, domain, store, project, session } = setup();
   const job = domain.claim()!;
