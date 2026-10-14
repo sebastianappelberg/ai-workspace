@@ -40,6 +40,11 @@ import { definitionSchema, engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
 import {
+  closeReason,
+  terminalBlocked,
+  terminalClose,
+} from "../shared/terminal.ts";
+import {
   publish,
   observe,
   updateDescription,
@@ -415,34 +420,47 @@ app.post("/tools", async (c) => {
 const server = createServer(getRequestListener(app.fetch)),
   sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 server.on("upgrade", async (req, socket, head) => {
+  // Refusals close the accepted socket with a reason the application passes
+  // on to the browser.
+  const refuse = (code: number, reason: string) =>
+    sockets.handleUpgrade(req, socket, head, (ws) =>
+      ws.close(code, closeReason(reason)),
+    );
+  if (!secureEqual(req.headers.authorization || "", `Bearer ${token}`))
+    return refuse(
+      terminalClose.denied,
+      "The worker rejected the application's credentials",
+    );
+  const m = /^\/terminal\/([a-zA-Z0-9-]+)$/.exec(req.url || "");
+  if (!m) return socket.destroy();
+  let s: Session;
   try {
-    ensure(
-      secureEqual(req.headers.authorization || "", `Bearer ${token}`),
-      "Unauthorized",
-      401,
+    s = (await current(m[1])).session;
+  } catch (error) {
+    return refuse(
+      terminalClose.unavailable,
+      `The worker could not read the session: ${error instanceof Error ? error.message : String(error)}`,
     );
-    const m = /^\/terminal\/([a-zA-Z0-9-]+)$/.exec(req.url || "");
-    ensure(m, "Unknown terminal");
-    const { session: s } = await current(m[1]);
-    ensure(
-      s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
-      "Manual writer required",
-    );
-    sockets.handleUpgrade(req, socket, head, (ws) => {
-      terminals.attach(s.id, ws);
-      const timer = setInterval(() => {
-        void current(s.id)
-          .then((v) => {
-            if (v.session.writer !== "owner" || v.session.activeExecutionId)
-              void terminals.close(s.id);
-          })
-          .catch(() => ws.close());
-      }, 2000);
-      ws.on("close", () => clearInterval(timer));
-    });
-  } catch {
-    socket.destroy();
   }
+  const blocked = terminalBlocked(s);
+  if (blocked) return refuse(terminalClose.denied, blocked);
+  sockets.handleUpgrade(req, socket, head, (ws) => {
+    terminals.attach(s.id, ws);
+    const timer = setInterval(() => {
+      void current(s.id)
+        .then((v) => {
+          if (v.session.writer !== "owner" || v.session.activeExecutionId)
+            void terminals.close(s.id);
+        })
+        .catch(() =>
+          ws.close(
+            terminalClose.unavailable,
+            "The worker could not check manual control",
+          ),
+        );
+    }, 2000);
+    ws.on("close", () => clearInterval(timer));
+  });
 });
 server.listen(
   Number(process.env.WORKER_PORT || 3081),

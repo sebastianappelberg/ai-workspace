@@ -132,6 +132,62 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
   expect(released.environment.status).not.toBe("ready");
 });
 
+test("terminal shows why a shell is unavailable and retries only failures that can pass", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Terminal reasons" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Check terminal reasons",
+        requestId: "terminal-reasons",
+      },
+    })
+  ).json();
+  let connections = 0;
+  await page.routeWebSocket(
+    `**/api/sessions/${session.id}/terminal`,
+    (socket) => {
+      connections++;
+      if (connections === 1)
+        socket.close({ code: 4500, reason: "The shell exited (code 1)" });
+      else
+        socket.close({
+          code: 4403,
+          reason: "Disable the read-only lock to use the terminal",
+        });
+    },
+  );
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Take manual control", exact: true })
+    .click();
+  const rows = page.locator(".shell .xterm-rows");
+  await expect(rows).toContainText(
+    "The shell exited (code 1). Reconnecting to shell…",
+  );
+  await expect(rows).toContainText(
+    "Shell unavailable: Disable the read-only lock to use the terminal.",
+  );
+  await page.waitForTimeout(4000);
+  expect(connections).toBe(2);
+});
+
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
   baseURL,
   page,

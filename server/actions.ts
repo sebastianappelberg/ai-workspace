@@ -205,6 +205,12 @@ export function createActions(
       "Interrupt the current turn before changing session permissions or model",
       409,
     );
+    // The terminal stays open only while the session is unlocked.
+    ensure(
+      !(b.readOnly && !s.readOnly && s.writer === "owner"),
+      "Release manual control before enabling the read-only lock",
+      409,
+    );
     if (b.contextDocumentIds) {
       const p = domain.project(s.projectId, owner);
       ensure(
