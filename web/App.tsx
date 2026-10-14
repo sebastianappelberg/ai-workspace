@@ -3609,7 +3609,17 @@ function Workbench({
                           Release control
                         </button>
                       </div>
-                      <Shell sessionId={s.id} />
+                      {s.readOnly ? (
+                        <div className="empty">
+                          <h3>The read-only lock is on.</h3>
+                          <p>
+                            Turn off the read-only lock in Context → Advanced
+                            settings to open the shell.
+                          </p>
+                        </div>
+                      ) : (
+                        <Shell sessionId={s.id} />
+                      )}
                     </>
                   ) : (
                     <div className="empty">

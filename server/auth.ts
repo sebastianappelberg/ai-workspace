@@ -121,6 +121,19 @@ export function authenticated(
     return;
   return value.login;
 }
+/** Authenticates a request outside routing, such as a WebSocket upgrade. */
+export function authenticatedRequest(
+  raw: Request,
+  store: Store,
+  config: Config,
+) {
+  const req = {
+    raw,
+    url: raw.url,
+    header: (name: string) => raw.headers.get(name) ?? undefined,
+  };
+  return authenticated({ req } as unknown as Context, store, config);
+}
 /** A verified preview proxy supplies the browser's public origin. */
 export function validOwnerOrigin(headers: Headers, config: Config) {
   const origin = headers.get("origin");
