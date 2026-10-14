@@ -123,6 +123,8 @@ async function api(path: string, body: unknown = {}) {
   return v;
 }
 let stopping = false;
+let polling: Promise<void> = Promise.resolve();
+let shutdown: Promise<void> | undefined;
 const active = new Map<
   string,
   { job: Job; promise: Promise<void>; interrupt: () => Promise<void> }
@@ -1256,6 +1258,7 @@ async function maintenance() {
     project: { archived: boolean; allowContainerEngine: boolean };
   }[] = await api("/environments");
   for (const { environment: e, session: s, project } of environments) {
+    if (stopping) return;
     runtime.resumePreviewCheck(s.id);
     const state = runtime.state(s.id);
     if (
@@ -1281,6 +1284,7 @@ async function maintenance() {
       await api(`/environments/${s.id}/sleep`);
     }
   }
+  if (stopping) return;
   if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
     lastEngineMaintenance = Date.now();
     engineMaintenance = maintainStorage(environments)
@@ -1289,6 +1293,7 @@ async function maintenance() {
   }
   const targets: DeliveryTarget[] = await api("/deliveries");
   for (const target of targets) {
+    if (stopping) return;
     const { delivery: d } = target;
     try {
       const secret = config.deliveryToken || (await api("/github/token")).token;
@@ -1363,19 +1368,55 @@ async function maintenance() {
     }
   }
 }
-async function stop() {
-  if (stopping) return;
+function stop() {
+  if (shutdown) return shutdown;
   stopping = true;
-  await api("/status", { id: workerId, status: "stopping" }).catch(() => {});
-  await Promise.all([...active.values()].map((x) => x.interrupt()));
-  await Promise.all([...active.values()].map((x) => x.promise));
-  await quotaRefresh;
-  await titling;
-  await runtime.stopPreviewChecks();
-  await terminals.stop();
-  for (const ws of sockets.clients) ws.close();
-  server.close();
-  server.closeAllConnections();
+  let phase = "interrupting agent turns";
+  // Leave the application running to record paused turns and checkpoints.
+  // A stuck subprocess, provider or network call must not hold shutdown forever.
+  const deadline = setTimeout(() => {
+    console.error(
+      `Worker shutdown timed out while ${phase}. Saved session data is retained; final pause reporting may be incomplete.`,
+    );
+    process.exit(1);
+  }, 55_000);
+  shutdown = (async () => {
+    // A slow status request must not delay the actual interruption.
+    const status = api("/status", { id: workerId, status: "stopping" }).catch(
+      () => {},
+    );
+    await Promise.allSettled([...active.values()].map((x) => x.interrupt()));
+    phase = "finishing worker polling";
+    await polling;
+    // A claim already in flight may have returned during shutdown. Interrupt
+    // it too before waiting for its normal checkpoint/completion path.
+    await Promise.allSettled([...active.values()].map((x) => x.interrupt()));
+    phase = "saving paused turns";
+    await Promise.allSettled([...active.values()].map((x) => x.promise));
+    phase = "finishing background work";
+    await Promise.allSettled([
+      status,
+      quotaRefresh,
+      titling,
+      engineMaintenance,
+    ]);
+    phase = "closing preview checks and terminals";
+    await runtime.stopPreviewChecks();
+    await terminals.stop();
+    // Upgraded connections aren't closed by closeAllConnections. Once saved
+    // work is flushed, terminate them rather than waiting for a peer handshake.
+    for (const ws of sockets.clients) ws.terminate();
+    server.close();
+    server.closeAllConnections();
+    clearTimeout(deadline);
+    process.exit(0);
+  })().catch((error) => {
+    console.error(
+      `Worker shutdown failed while ${phase}: ${redact(String(error))}`,
+    );
+    process.exit(1);
+  });
+  return shutdown;
 }
 process.on("SIGTERM", () => void stop());
 process.on("SIGINT", () => void stop());
@@ -1392,76 +1433,98 @@ process.on("message", (message) => {
   }
 });
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
-const orphans = await command("docker", [
-  "ps",
-  "-q",
-  "--filter",
-  `label=workbench.worker=${scope}`,
-  "--filter",
-  "label=workbench.role=agent",
-]);
-if (orphans.code) throw new Error("Cannot inspect orphan agent containers");
-if (orphans.stdout.trim())
-  for (const name of orphans.stdout.trim().split("\n"))
+polling = (async () => {
+  const orphans = await command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=agent",
+  ]);
+  if (orphans.code) throw new Error("Cannot inspect orphan agent containers");
+  if (orphans.stdout.trim())
+    for (const name of orphans.stdout.trim().split("\n"))
+      await stopSubscriptionContainer(name);
+  const probeOrphans = await command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=subscription-probe",
+  ]);
+  if (probeOrphans.code)
+    throw new Error("Cannot inspect orphan subscription probes");
+  for (const name of probeOrphans.stdout.trim().split("\n").filter(Boolean))
     await stopSubscriptionContainer(name);
-const probeOrphans = await command("docker", [
-  "ps",
-  "-q",
-  "--filter",
-  `label=workbench.worker=${scope}`,
-  "--filter",
-  "label=workbench.role=subscription-probe",
-]);
-if (probeOrphans.code)
-  throw new Error("Cannot inspect orphan subscription probes");
-for (const name of probeOrphans.stdout.trim().split("\n").filter(Boolean))
-  await stopSubscriptionContainer(name);
-recoverCredentials(config, (harness, outcome) => {
-  console.log(`Subscription recovery · ${harness} · ${outcome}`);
-});
-void harnessCatalogs(config)
-  .then((v) => {
-    codexModels = v.find((c) => c.harness === "codex")?.models || [];
-    return api("/harnesses", v);
-  })
-  .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
-while (!stopping) {
-  if (draining) {
-    if (active.size === 0) {
-      await stop();
-      process.exit(0);
+  recoverCredentials(config, (harness, outcome) => {
+    console.log(`Subscription recovery · ${harness} · ${outcome}`);
+  });
+  void harnessCatalogs(config)
+    .then((v) => {
+      codexModels = v.find((c) => c.harness === "codex")?.models || [];
+      return api("/harnesses", v);
+    })
+    .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
+  while (!stopping) {
+    if (draining) {
+      if (active.size === 0) {
+        // Resolve polling before stop waits for it.
+        void stop();
+        break;
+      }
+      // Queued sessions show that they wait for this restart, not for capacity.
+      if (Date.now() - lastMaintenance > 20_000) {
+        lastMaintenance = Date.now();
+        await api("/status", {
+          id: workerId,
+          status: "draining",
+          storage,
+        }).catch((e) => console.error(redact(String(e))));
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      continue;
     }
-    // Queued sessions show that they wait for this restart, not for capacity.
-    if (Date.now() - lastMaintenance > 20_000) {
-      lastMaintenance = Date.now();
-      await api("/status", { id: workerId, status: "draining", storage }).catch(
-        (e) => console.error(redact(String(e))),
-      );
+    try {
+      if (Date.now() - lastMaintenance > 20_000) {
+        lastMaintenance = Date.now();
+        await maintenance();
+      }
+      if (stopping) break;
+      nameSessions();
+      const job: Job | null = await api("/claim");
+      if (job && stopping) {
+        // The claim reached the application before stop. Release its lease
+        // without starting environment preparation or an agent subprocess.
+        await api(`/executions/${job.execution.id}/complete`, {
+          leaseToken: job.execution.leaseToken,
+          status: "paused",
+          output: "",
+          error: "Interrupted by owner or worker shutdown",
+        });
+        break;
+      }
+      if (job) {
+        const entry = {
+          job,
+          promise: Promise.resolve(),
+          interrupt: async () => {
+            await command("docker", [
+              "stop",
+              "--time",
+              "10",
+              executionName(job),
+            ]);
+          },
+        };
+        active.set(job.execution.id, entry);
+        entry.promise = execute(job);
+      }
+    } catch (error) {
+      console.error(redact(String(error)));
     }
     await new Promise((r) => setTimeout(r, 500));
-    continue;
   }
-  try {
-    if (Date.now() - lastMaintenance > 20_000) {
-      lastMaintenance = Date.now();
-      await maintenance();
-    }
-    if (stopping) break;
-    nameSessions();
-    const job: Job | null = await api("/claim");
-    if (job) {
-      const entry = {
-        job,
-        promise: Promise.resolve(),
-        interrupt: async () => {
-          await command("docker", ["stop", "--time", "10", executionName(job)]);
-        },
-      };
-      active.set(job.execution.id, entry);
-      entry.promise = execute(job);
-    }
-  } catch (error) {
-    console.error(redact(String(error)));
-  }
-  await new Promise((r) => setTimeout(r, 500));
-}
+})();
+await polling;

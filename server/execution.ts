@@ -1,5 +1,5 @@
 // Subscription login utilities shared by the trusted worker and local launcher.
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   mkdirSync,
@@ -37,6 +37,8 @@ export function command(
     env?: NodeJS.ProcessEnv;
     input?: string;
     timeout?: number;
+    detached?: boolean;
+    onSpawn?: (child: ChildProcess) => void;
   } = {},
 ): Promise<{ code: number; stdout: string; stderr: string; timedOut?: true }> {
   return new Promise((done, reject) => {
@@ -44,7 +46,9 @@ export function command(
       cwd: options.cwd,
       env: options.env || process.env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: options.detached,
     });
+    options.onSpawn?.(proc);
     let stdout = "";
     let stderr = "";
     proc.stdout.on("data", (data) => {

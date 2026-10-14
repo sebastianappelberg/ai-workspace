@@ -819,6 +819,72 @@ test("session switching and reconnect preserve drafts and pinned panel", async (
   );
   await expect(page.getByLabel("Unpin supporting panel")).toBeVisible();
 });
+test("returning to a session shows it while its view reloads", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const garden = page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first();
+  const writing = page
+    .getByRole("button", { name: "Think through a writing tool", exact: true })
+    .first();
+  const heading = page.locator(".session-header h1");
+  // Pausing on a session loads its view before the click.
+  const sessionView = /\/api\/sessions\/[^/?]+$/;
+  const prefetched = page.waitForResponse((r) => sessionView.test(r.url()));
+  await garden.hover();
+  await prefetched;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(sessionView, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await garden.click();
+  await expect(heading).toHaveText("Explore a better garden planner");
+  await writing.click();
+  await expect(page.getByText("Opening session…")).toBeVisible();
+  await garden.click();
+  await expect(heading).toHaveText("Explore a better garden planner");
+  release();
+  await writing.click();
+  await expect(heading).toHaveText("Think through a writing tool");
+});
+test("a restored session waits for the workspace state before opening", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (s: { title: string }) => s.title === "Explore a better garden planner",
+  );
+  await page.addInitScript((id) => {
+    localStorage.setItem("selected-session", id);
+  }, garden.id);
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/state", async (route) => {
+    await held;
+    await route.continue();
+  });
+  const viewed = page.waitForResponse((r) =>
+    r.url().endsWith(`/api/sessions/${garden.id}`),
+  );
+  await page.goto("/");
+  await viewed;
+  await expect(page.getByText("Opening session…")).toBeVisible();
+  release();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Explore a better garden planner",
+  );
+  expect(errors).toEqual([]);
+});
 test("background progress preserves ordering, focus and pinned result", async ({
   page,
   request,
