@@ -1114,3 +1114,113 @@ test("startup logs and causal errors redact local owner sign-in links", () => {
   assert.match(safe, /Preview failed/);
   assert.match(safe, /More context/);
 });
+test("a run paused by a provider limit resumes on the model configured since", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const limited = {
+    status: "paused",
+    error: "Provider limit reached; resume after the limit resets",
+    retryAt: new Date(Date.now() + 3_600_000).toISOString(),
+  };
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  finish(domain, review, limited);
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  const claude = {
+    harness: "claude" as const,
+    model: "opus",
+    effort: "high" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    review: claude,
+  });
+  domain.resume(session.id, "local-owner");
+  const resumed = domain.claim()!;
+  assert.equal(resumed.execution.id, review.execution.id);
+  assert.deepEqual(
+    {
+      harness: resumed.execution.harness,
+      model: resumed.execution.model,
+      retryAt: resumed.execution.retryAt,
+    },
+    { harness: "claude", model: "opus", retryAt: undefined },
+  );
+
+  // Turns follow the session's model; an unchanged model retries as before.
+  finish(domain, resumed, { review: { passed: false, findings: ["Bug"] } });
+  const repair = domain.claim()!;
+  finish(domain, repair, limited);
+  domain.resume(session.id, "local-owner");
+  const same = domain.claim()!;
+  assert.equal(same.execution.id, repair.execution.id);
+  assert.equal(same.execution.model, "test-model");
+  finish(domain, same, limited);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    model: claude,
+  });
+  domain.resume(session.id, "local-owner");
+  const moved = domain.claim()!;
+  assert.equal(moved.execution.id, repair.execution.id);
+  assert.equal(moved.execution.harness, "claude");
+
+  // Pauses without a provider limit keep their model and native conversation.
+  domain.interrupt(session.id, "local-owner");
+  finish(domain, moved, { status: "paused" });
+  store.put("sessions", { ...store.require("sessions", session.id), model });
+  domain.resume(session.id, "local-owner");
+  assert.equal(domain.claim()!.execution.harness, "claude");
+});
+test("a provider limit retries at the reported quota reset, else after the backoff", () => {
+  const { domain, store, session } = setup();
+  const backoff = new Date(Date.now() + 3_600_000).toISOString(),
+    reset = new Date(Date.now() + 3 * 3_600_000).toISOString(),
+    later = new Date(Date.now() + 50 * 3_600_000).toISOString();
+  const pause = () => {
+    const job = domain.claim()!;
+    finish(domain, job, { status: "paused", retryAt: backoff });
+    const { retryAt } = store.require("executions", job.execution.id);
+    domain.resume(session.id, "local-owner");
+    return { retryAt };
+  };
+  assert.equal(pause().retryAt, backoff);
+  store.put("quotas", {
+    ...entity("codex"),
+    provider: "codex",
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          { usedPercent: 100, windowMinutes: 300, resetsAt: reset },
+          { usedPercent: 40, windowMinutes: 10080, resetsAt: later },
+        ],
+      },
+      // Another model's exhausted bucket does not hold this one.
+      {
+        id: "codex_other",
+        name: "Other-Model",
+        windows: [{ usedPercent: 100, windowMinutes: 10080, resetsAt: later }],
+      },
+    ],
+  });
+  assert.equal(pause().retryAt, reset);
+  // A window that has already reset leaves the backoff.
+  store.put("quotas", {
+    ...store.require("quotas", "codex"),
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 100,
+            windowMinutes: 300,
+            resetsAt: new Date(Date.now() - 60_000).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(pause().retryAt, backoff);
+});

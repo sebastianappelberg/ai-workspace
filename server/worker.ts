@@ -1046,6 +1046,8 @@ async function execute(job: Job) {
     if (result.status === "succeeded") {
       writeFileSync(saved, JSON.stringify(result), { mode: 0o600 });
     }
+    // The application takes retryAt from the limited provider's reported reset.
+    if (parsed.limited && !stopped) await refreshQuota();
     await flush();
     await api(`/executions/${e.id}/complete`, {
       ...result,
@@ -1153,7 +1155,7 @@ async function maintainStorage(
 let nextQuotaRefresh = 0,
   quotaRefresh: Promise<unknown> | undefined;
 function refreshQuota() {
-  if (quotaRefresh || stopping) return;
+  if (quotaRefresh || stopping) return quotaRefresh;
   nextQuotaRefresh = Date.now() + 120_000;
   quotaRefresh = Promise.all(
     [
@@ -1187,6 +1189,7 @@ function refreshQuota() {
   ).finally(() => {
     quotaRefresh = undefined;
   });
+  return quotaRefresh;
 }
 let codexModels: HarnessModel[] = [],
   nextTitles = 0,

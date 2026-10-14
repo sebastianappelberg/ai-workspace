@@ -12,6 +12,7 @@ import {
   publicQuotaFailure,
 } from "../server/quotas.ts";
 import {
+  limitResetAt,
   quotaRemaining,
   quotaResetIn,
   quotaWindowLabel,
@@ -318,4 +319,39 @@ test("Claude quota errors preserve safe categories and discard raw provider deta
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+test("a limited model waits for the latest exhausted window that applies to it", () => {
+  const now = Date.parse("2026-10-14T19:23:00Z");
+  const quota = {
+    id: "claude",
+    createdAt: "",
+    updatedAt: "",
+    provider: "claude" as const,
+    buckets: parseClaudeQuota({
+      five_hour: { utilization: 100, resets_at: "2026-10-14T22:29:00Z" },
+      seven_day: { utilization: 60, resets_at: "2026-10-18T10:00:00Z" },
+      seven_day_opus: { utilization: 100, resets_at: "2026-10-16T08:00:00Z" },
+      seven_day_sonnet: { utilization: 100, resets_at: "2026-10-19T08:00:00Z" },
+    }),
+  };
+  assert.equal(
+    limitResetAt(quota, { harness: "claude", model: "opus" }, now),
+    "2026-10-16T08:00:00.000Z",
+  );
+  assert.equal(
+    limitResetAt(quota, { harness: "claude", model: "claude-haiku-5-5" }, now),
+    "2026-10-14T22:29:00.000Z",
+  );
+  assert.equal(
+    limitResetAt(quota, { harness: "codex", model: "opus" }, now),
+    undefined,
+  );
+  assert.equal(
+    limitResetAt(
+      quota,
+      { harness: "claude", model: "claude-haiku-5-5" },
+      Date.parse("2026-10-15T00:00:00Z"),
+    ),
+    undefined,
+  );
 });

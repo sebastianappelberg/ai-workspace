@@ -18,6 +18,7 @@ import type {
 } from "../shared/types.ts";
 import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
 import { reviewVerdict } from "./providers.ts";
+import { limitResetAt } from "../shared/quotas.ts";
 export class DomainError extends Error {
   constructor(
     message: string,
@@ -1176,7 +1177,13 @@ export class Domain {
         sessionIdNative: result.sessionId,
         actualModel: result.actualModel,
         error: redact(result.error || "").slice(-5000) || undefined,
-        retryAt: result.retryAt,
+        // A provider limit retries when its exhausted quota window resets;
+        // the worker's backoff applies only when no reset time is known.
+        retryAt:
+          result.status === "paused" && result.retryAt
+            ? (limitResetAt(this.store.get("quotas", e.harness), e) ??
+              result.retryAt)
+            : undefined,
         leaseToken: undefined,
         leaseExpiresAt: undefined,
       });
@@ -1717,11 +1724,35 @@ export class Domain {
     // not replay this older execution, nor may a step its retry superseded.
     if (d && (d.status !== "blocked" || this.lastStep(d)?.id !== e.id))
       return false;
+    // A run paused by a provider limit follows the model configured since, so
+    // switching models in Settings or the session moves it off that provider.
+    const settings = this.store.require("settings", "settings");
+    const configured =
+      e.status === "paused" && e.retryAt
+        ? this.resolveModel(
+            e.kind === "review"
+              ? settings.review
+              : this.store.require("sessions", e.sessionId).model,
+            e.kind,
+          )
+        : undefined;
+    const switched =
+      configured?.model.trim() &&
+      (configured.harness !== e.harness || configured.model !== e.model)
+        ? configured
+        : undefined;
     this.store.put("executions", {
       ...e,
+      ...(switched && {
+        harness: switched.harness,
+        model: switched.model,
+        effort: switched.effort,
+        actualModel: undefined,
+      }),
       status: "queued",
       interruptRequested: false,
       error: undefined,
+      retryAt: undefined,
       leaseToken: undefined,
       leaseExpiresAt: undefined,
     });
