@@ -2808,6 +2808,7 @@ function Workbench({
   nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
+  const recovery = deliveryRecovery(view);
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
@@ -3890,7 +3891,18 @@ function Workbench({
                   Previous independent review reused; code is unchanged.
                 </small>
               )}
-              {view.delivery.status === "blocked" && (
+              {recovery.interrupted && (
+                <button
+                  disabled={!!s.writer || !!s.activeExecutionId}
+                  title="Continue the interrupted delivery step"
+                  onClick={() =>
+                    void action(() => api(path + "/resume", "POST"))
+                  }
+                >
+                  Resume {recovery.interrupted.kind}
+                </button>
+              )}
+              {(view.delivery.status === "blocked" || recovery.stalled) && (
                 <button
                   disabled={
                     s.readOnly ||
@@ -3911,7 +3923,31 @@ function Workbench({
                     : "Review and retry PR"}
                 </button>
               )}
-              {view.delivery.error && <p>{view.delivery.error}</p>}
+              {recovery.cancellable && (
+                <button
+                  disabled={!!s.activeExecutionId || s.writer === "delivery"}
+                  title="End this delivery without publishing"
+                  onClick={() =>
+                    void action(() =>
+                      api(path + "/delivery/cancel", "POST", {
+                        requestId: uuid(),
+                      }),
+                    )
+                  }
+                >
+                  Cancel delivery
+                </button>
+              )}
+              {view.delivery.error ? (
+                <p>{view.delivery.error}</p>
+              ) : (
+                recovery.stalled && (
+                  <p>
+                    The delivery's {recovery.step?.kind ?? "next"} step is no
+                    longer running.
+                  </p>
+                )
+              )}
               {view.delivery.prNumber && (
                 <PRSummary
                   path={path}
@@ -4160,6 +4196,29 @@ function ChangeSummary({ view }: { view: SessionView }) {
     </section>
   );
 }
+/**
+ * How an open delivery can be recovered once the step it waits on has stopped:
+ * an interrupted step resumes, and a stopped delivery retries or is cancelled.
+ */
+function deliveryRecovery(view: SessionView) {
+  const d = view.delivery;
+  if (!d || ["merged", "closed"].includes(d.status)) return {};
+  const steps = view.executions.filter((e) => e.deliveryId === d.id);
+  const step = steps.at(-1);
+  // The server blocks such a delivery once the worker reconciles it.
+  const stalled =
+    ["integrating", "reviewing", "repairing"].includes(d.status) &&
+    !steps.some((e) => e.status === "queued" || e.status === "running");
+  const stopped =
+    stalled || d.status === "blocked" || d.status === "awaiting_input";
+  return {
+    step,
+    stalled,
+    stopped,
+    interrupted: stopped && step?.status === "paused" ? step : undefined,
+    cancellable: stopped && !d.prNumber && !d.conflictPaths?.length,
+  };
+}
 /** Whether the session's code still matches its last direct merge to main. */
 function mergedToMain(view: SessionView) {
   const d = view.delivery;
@@ -4183,6 +4242,7 @@ function DeliveryActions({
   const delivering =
     !!view.delivery && !["merged", "closed"].includes(view.delivery.status);
   const onMain = mergedToMain(view) === "current";
+  const recovery = deliveryRecovery(view);
   const run = (
     event: { currentTarget: HTMLElement },
     fn: () => Promise<unknown>,
@@ -4254,7 +4314,9 @@ function DeliveryActions({
         title={
           onMain
             ? "Already on main; make new changes to merge again"
-            : "Integrate GitHub main, review changed code, and push to main"
+            : delivering
+              ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
+              : "Integrate GitHub main, review changed code, and push to main"
         }
         disabled={s.readOnly || !s.repositoryId || busy || delivering || onMain}
         onClick={() =>

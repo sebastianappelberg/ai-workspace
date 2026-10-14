@@ -188,6 +188,131 @@ test("terminal shows why a shell is unavailable and retries only failures that c
   expect(connections).toBe(2);
 });
 
+test("a merge whose repair lost its worker lease shows why Merge to main is unavailable and recovers by resume or cancel", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Interrupted delivery" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  for (const legacy of [false, true]) {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          repositoryId: "repo",
+          prompt: legacy ? "Stuck repair" : "Interrupted repair",
+          requestId: `interrupted-${legacy}`,
+        },
+      })
+    ).json();
+    const step = async (data: object = {}) => {
+      const response = await request.post("/api/test/review-step", {
+        headers,
+        data: { sessionId: session.id, ...data },
+      });
+      expect(response.ok()).toBe(true);
+      return response.json();
+    };
+    await step();
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: session.title, exact: true })
+      .first()
+      .click();
+    const merge = page.getByRole("button", {
+      name: "Merge to main",
+      exact: true,
+    });
+    await merge.click();
+    const bar = page.locator(".delivery-bar");
+    await expect(bar).toContainText("integrating");
+    expect((await step({ conflictPaths: [] })).kind).toBe("integration");
+    expect(
+      (await step({ review: { passed: false, findings: ["Fix regression"] } }))
+        .kind,
+    ).toBe("review");
+    await expect(bar).toContainText("repairing");
+    expect(
+      (
+        await request.post("/api/test/lease", {
+          headers,
+          data: { sessionId: session.id },
+        })
+      ).ok(),
+    ).toBe(true);
+    const expired = await request.post("/api/test/expire-lease", {
+      headers,
+      data: { sessionId: session.id, legacy },
+    });
+    expect((await expired.json()).kind).toBe("repair");
+    await expect(merge).toBeDisabled();
+    await expect(merge).toHaveAttribute(
+      "title",
+      /resume, retry or cancel it below/,
+    );
+    const resume = bar.getByRole("button", {
+      name: "Resume repair",
+      exact: true,
+    });
+    await expect(resume).toBeVisible();
+    await expect(
+      bar.getByRole("button", { name: "Retry merge to main", exact: true }),
+    ).toBeVisible();
+    const cancel = bar.getByRole("button", {
+      name: "Cancel delivery",
+      exact: true,
+    });
+    await expect(cancel).toBeEnabled();
+    if (legacy) {
+      // Recovery from before deliveries were reconciled left it "repairing".
+      await expect(bar).toContainText("repairing");
+      await expect(bar).toContainText(
+        "The delivery's repair step is no longer running.",
+      );
+      await cancel.click();
+      await expect(bar).toContainText("closed");
+      await expect(bar).toContainText("Cancelled by the owner");
+      await expect(cancel).toHaveCount(0);
+      await expect(merge).toBeEnabled();
+    } else {
+      await expect(bar).toContainText("blocked");
+      await expect(bar).toContainText("The repair step was interrupted");
+      await resume.click();
+      await expect(bar).toContainText("repairing");
+      await expect(resume).toHaveCount(0);
+      expect((await step({ revision: "b".repeat(40) })).kind).toBe("repair");
+      expect(
+        (
+          await step({
+            revision: "b".repeat(40),
+            review: { passed: true, findings: [] },
+          })
+        ).kind,
+      ).toBe("review");
+      await expect(bar).toContainText("ready");
+    }
+  }
+});
+
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
   baseURL,
   page,

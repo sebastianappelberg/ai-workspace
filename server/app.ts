@@ -772,6 +772,14 @@ export function createApp(
       domain.retryDeliveryReview(c.req.param("id"), owner(c), b.requestId),
     );
   });
+  app.post("/api/sessions/:id/delivery/cancel", async (c) => {
+    const b = z
+      .object({ requestId: z.string().min(1).max(200) })
+      .parse(await c.req.json());
+    return c.json(
+      domain.cancelDelivery(c.req.param("id"), owner(c), b.requestId),
+    );
+  });
   app.post("/api/sessions/:id/preview", async (c) => {
     const s = session(c);
     ensure(config.previewOrigin, "Configure a separate preview origin");
