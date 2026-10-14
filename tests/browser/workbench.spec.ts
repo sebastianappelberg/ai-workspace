@@ -1794,7 +1794,7 @@ test("activity panel streams the harness's full processing and opens from the pr
   await panel.getByRole("button", { name: "Expand all", exact: true }).click();
   await expect(panel.getByText("expected 2", { exact: false })).toBeVisible();
 });
-test("artifacts group the session plan and evidence, follow new versions and link from replies", async ({
+test("artifacts group deliverables and evidence, follow new versions and link from replies", async ({
   baseURL,
   page,
   request,
@@ -1849,12 +1849,15 @@ test("artifacts group the session plan and evidence, follow new versions and lin
   await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
   const panel = page.locator(".artifacts-panel");
   await expect(
-    panel.getByRole("group", { name: "Plan" }).getByRole("button"),
+    panel.getByRole("group", { name: "Deliverables" }).getByRole("button"),
   ).toHaveText(/Plan/);
   await expect(
     panel.getByRole("group", { name: "Evidence" }).getByRole("button"),
   ).toContainText("Passed");
-  await panel.getByRole("group", { name: "Plan" }).getByRole("button").click();
+  await panel
+    .getByRole("group", { name: "Deliverables" })
+    .getByRole("button")
+    .click();
   await expect(panel.locator(".artifact-content")).toContainText("First plan");
   const sent = await request.post(`/api/sessions/${session.id}/messages`, {
     headers,

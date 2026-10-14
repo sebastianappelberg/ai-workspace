@@ -4225,8 +4225,6 @@ const isResult = (a: Pick<Artifact, "kind">) =>
   !["attachment", "summary", "diff"].includes(a.kind);
 const artifactKey = (a: Pick<Artifact, "kind" | "name">) =>
   `${a.kind}:${a.name}`;
-const isSessionPlan = (a: Pick<Artifact, "kind" | "name">) =>
-  a.kind === "plan" && a.name === planName;
 const isDeliverable = (a: Pick<Artifact, "kind">) =>
   ["plan", "document", "screenshot"].includes(a.kind);
 /** The exit code a recorded test run reports, if it reports one. */
@@ -4240,16 +4238,12 @@ const notable = (a: Artifact) =>
   (isDeliverable(a) ||
     a.kind === "review" ||
     (a.kind === "test" && exitCode(a) !== 0));
-/** The session plan first, then deliverables and evidence, newest first. */
+/** Deliverables and evidence, newest first. */
 function artifactGroups(listed: Artifact[]) {
   const newest = listed.slice().reverse();
   return (
     [
-      ["Plan", newest.filter(isSessionPlan)],
-      [
-        "Deliverables",
-        newest.filter((a) => isDeliverable(a) && !isSessionPlan(a)),
-      ],
+      ["Deliverables", newest.filter(isDeliverable)],
       ["Evidence", newest.filter((a) => !isDeliverable(a))],
     ] as const
   ).filter(([, items]) => items.length);

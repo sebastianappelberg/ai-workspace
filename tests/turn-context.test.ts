@@ -164,7 +164,7 @@ test("the running change summary is always in context and only writable turns ar
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /operation summary/);
 });
-test("the session plan is always complete in context, and recently updated results are never crowded out", () => {
+test("recently updated results are never crowded out", () => {
   const j = job();
   const artifact = (id: string, kind: string, name: string, content = id) =>
     ({ id, kind, name, content }) as Job["artifacts"][number];
@@ -177,14 +177,7 @@ test("the session plan is always complete in context, and recently updated resul
     artifact("notes-1", "document", "Notes"),
     artifact("notes-2", "document", "Notes", "x".repeat(30_000)),
   ];
-  j.plan = {
-    ...artifact("plan-2", "plan", "Plan", "## Topic\n" + "p".repeat(30_000)),
-    version: 2,
-    createdAt: "2026-10-14T00:00:00.000Z",
-  } as Job["plan"];
   const context = contextFor(j, { executions: [], environments: [] }, {});
-  assert.equal(context.plan?.content, j.plan!.content);
-  assert.equal(context.plan?.version, 2);
   const ids = context.artifacts.map((a) => a.id);
   assert.equal(ids.length, 12);
   assert.equal(ids.at(-1), "notes-2");
@@ -193,20 +186,23 @@ test("the session plan is always complete in context, and recently updated resul
   assert.equal(ids.includes("plan-1"), false);
   assert.equal(context.artifacts.at(-1)?.content?.length, 20_000);
 });
-test("any turn but a review is told to record plans with the plan operation, and Plan turns are reminded", () => {
+test("planning keeps the original guidance without a required plan tool or format", () => {
   const j = job();
-  assert.match(promptFor(j), /plan \{content\}/);
-  assert.match(promptFor(j), /owner asks for a plan.*call operation plan/);
-  assert.doesNotMatch(promptFor(j), /This is a Plan turn/);
-  assert.equal(
-    contextFor(j, { executions: [], environments: [] }, {}).plan,
-    null,
-  );
-  j.execution.editable = false;
-  j.messages[1].mode = "plan";
-  assert.match(promptFor(j), /operation plan/);
-  assert.match(promptFor(j), /This is a Plan turn/);
-  assert.match(promptFor(j), /Do not create a plan document/);
-  j.execution.kind = "review";
-  assert.doesNotMatch(promptFor(j), /operation plan|plan \{content\}/);
+  for (const editable of [true, false]) {
+    j.execution.editable = editable;
+    j.messages[1].mode = editable ? "build" : "plan";
+    const prompt = promptFor(j);
+    assert.doesNotMatch(
+      prompt,
+      /operation plan|plan \{content\}|This is a Plan turn/,
+    );
+    assert.match(
+      prompt,
+      /Use artifacts for substantial plans or reusable results/,
+    );
+    assert.equal(
+      "plan" in contextFor(j, { executions: [], environments: [] }, {}),
+      false,
+    );
+  }
 });

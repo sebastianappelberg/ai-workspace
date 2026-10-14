@@ -16,10 +16,7 @@ import type {
   ActivityKind,
   Origin,
 } from "../shared/types.ts";
-import {
-  defaultDefinition,
-  workspaceDefinition,
-} from "../shared/types.ts";
+import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
 import { reviewVerdict } from "./providers.ts";
 export class DomainError extends Error {
   constructor(
