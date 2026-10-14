@@ -89,8 +89,8 @@ export function inferIntent(text: string): Message["intent"] {
     return "edit";
   return "discuss";
 }
-const redactParts = (parts?: ContextPart[]) =>
-  parts?.map((part) => ({ ...part, name: redact(part.name) }));
+const redactParts = <T extends { name: string }>(parts: T[]) =>
+  parts.map((part) => ({ ...part, name: redact(part.name) }));
 export class Domain {
   constructor(public store: Store) {
     if (!store.get("settings", "settings"))
@@ -1061,9 +1061,14 @@ export class Domain {
         context: result.context
           ? {
               ...result.context,
-              sections: redactParts(result.context.sections),
-              largest: redactParts(result.context.largest),
-              tools: redactParts(result.context.tools),
+              sections:
+                result.context.sections && redactParts(result.context.sections),
+              largest:
+                result.context.largest && redactParts(result.context.largest),
+              conversation: result.context.conversation && {
+                ...result.context.conversation,
+                largest: redactParts(result.context.conversation.largest),
+              },
             }
           : e.context,
         error: redact(result.error || "").slice(-5000) || undefined,

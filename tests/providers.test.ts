@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { harnessArgs } from "../server/execution.ts";
 import {
+  claudeConversation,
+  codexConversation,
   codexRolloutUsage,
   parseProvider,
   progressEvent,
@@ -399,179 +401,284 @@ test("usage totals add runs and describe the cache hit rate", () => {
   assert.equal(addUsage(undefined, run), run);
 });
 
-test("tool results are sized per tool, with reads of the context files apart", () => {
-  const claude = new UsageMeter("claude");
-  const use = (id: string, name: string, input: object) => ({
-    type: "assistant",
-    message: { content: [{ type: "tool_use", id, name, input }] },
-  });
-  const result = (id: string, content: unknown) => ({
-    type: "user",
-    message: { content: [{ type: "tool_result", tool_use_id: id, content }] },
-  });
-  for (const e of [
-    use("1", "Bash", { command: "cat /context/context.json" }),
-    result("1", "x".repeat(3000)),
-    use("2", "Read", { file_path: "/repo/server/a.ts" }),
-    // Assistant events repeat a message's blocks; a tool is named once.
-    use("2", "Read", { file_path: "/repo/server/a.ts" }),
-    result("2", [{ type: "text", text: "y".repeat(800) }]),
-    use("3", "Read", { file_path: "/repo/server/b.ts" }),
-    result("3", "z".repeat(200)),
-  ])
-    claude.line(JSON.stringify(e));
-  assert.deepEqual(claude.tools(), [
-    { name: "Context files", bytes: 3000, calls: 1 },
-    { name: "Read", bytes: 1000, calls: 2 },
-  ]);
-  const codex = new UsageMeter("codex");
-  for (const item of [
-    {
-      type: "command_execution",
-      command: "bash -lc 'npm test'",
-      aggregated_output: "ok".repeat(100),
-    },
-    {
-      type: "command_execution",
-      command:
-        "python3 -c 'import json; json.load(open(\"/context/context.json\"))'",
-      aggregated_output: "{}",
-    },
-  ])
-    codex.line(JSON.stringify({ type: "item.completed", item }));
-  assert.deepEqual(codex.tools(), [
-    { name: "Shell", bytes: 200, calls: 1 },
-    { name: "Context files", bytes: 2, calls: 1 },
-  ]);
-});
-
-test("a resumed turn's request is broken into the harness, earlier turns by source, this turn and the rest", () => {
-  const turn = (
-    id: string,
-    resumed: boolean,
-    opening: number,
-    peakContext: number,
-    tools: { name: string; bytes: number; calls: number }[],
-  ) => ({
-    id,
-    harness: "claude" as const,
-    sessionIdNative: "conversation",
-    usage: {
-      input: 10,
-      cacheRead: 0,
-      cacheWrite: 0,
-      output: 3000,
-      reasoning: 1000,
-      calls: 5,
-      peakContext,
-      opening: { prompt: opening, cacheRead: 0 },
-    },
-    context: {
-      bytes: 20_000,
-      promptBytes: 8000,
-      resumed,
-      messages: 1,
-      artifacts: 0,
-      tools,
-      output: [
-        { name: "Messages", bytes: 2000 },
-        { name: "Tool calls", bytes: 6000 },
+// Shapes as codex exec 0.162 writes its rollout.
+const codexTurn = (prompt: string, command: string, output: string) => [
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "developer",
+      content: [
+        {
+          type: "input_text",
+          text: "<skills_instructions>" + "s".repeat(3996),
+        },
       ],
     },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: prompt }],
+    },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call",
+      call_id: command,
+      name: "exec",
+      input: `text(await tools.exec_command({cmd:"${command}",max_output_tokens:20000}))`,
+    },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      call_id: command,
+      output: [{ type: "input_text", text: output }],
+    },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "reasoning",
+      summary: [],
+      encrypted_content: "e".repeat(800),
+    },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: "a".repeat(400) }],
+    },
+  },
+  { type: "event_msg", payload: { type: "token_count", info: null } },
+];
+
+test("a Codex rollout shows what the thread holds, split at where the run began", () => {
+  const prompt = "p".repeat(4000);
+  const earlier = log(
+    {
+      type: "session_meta",
+      payload: { base_instructions: { text: "b".repeat(22_000) } },
+    },
+    ...codexTurn(prompt, "cat /context/context.json", "c".repeat(8000)),
+    ...codexTurn(prompt, "cat internal/place/place.go", "g".repeat(36_000)),
+  );
+  const rollout = `${earlier}\n${log(
+    ...codexTurn(prompt, "rg -n Search internal", "r".repeat(12_000)),
+  )}`;
+  const conversation = codexConversation(
+    rollout,
+    Buffer.byteLength(earlier) + 1,
+  );
+  assert.equal(conversation.system, 5500);
+  const part = (when: string, name: string) =>
+    conversation.parts.find((p) => p.when === when && p.name === name);
+  assert.deepEqual(part("earlier", "Shell results"), {
+    name: "Shell results",
+    when: "earlier",
+    tokens: 9000,
+    items: 1,
   });
-  // A fresh turn: the harness part is its first request minus the instructions.
-  const first = turn("a", false, 20_000, 40_000, [
-    { name: "Bash", bytes: 40_000, calls: 9 },
-    { name: "Context files", bytes: 8000, calls: 1 },
+  assert.equal(part("earlier", "Context files results")?.tokens, 2000);
+  assert.equal(part("earlier", "Workbench instructions")?.items, 2);
+  assert.equal(part("earlier", "Harness instructions")?.tokens, 2008);
+  assert.equal(part("earlier", "Reasoning")?.tokens, 400);
+  assert.equal(part("current", "Shell results")?.tokens, 3000);
+  assert.equal(part("current", "Workbench instructions")?.items, 1);
+  assert.ok(part("current", "Agent tool calls"));
+  assert.deepEqual(conversation.largest.slice(0, 2), [
+    {
+      name: "Shell: cat internal/place/place.go",
+      when: "earlier",
+      tokens: 9000,
+    },
+    { name: "Shell: rg -n Search internal", when: "current", tokens: 3000 },
   ]);
-  const fresh = conversationBreakdown([first], "a")!;
-  assert.deepEqual(
-    fresh.parts.map((p) => [p.group, p.name, p.tokens]),
-    [
-      ["harness", "Harness system prompt and tools", 18_000],
-      ["current", "Workbench instructions", 2000],
-      ["current", "Bash results", 10_000],
-      ["current", "Context files results", 2000],
-      ["current", "Agent tool calls", 1500],
-      ["current", "Agent messages", 500],
-      ["current", "Reasoning", 1000],
-      ["rest", "Not attributed", 5000],
-    ],
-  );
-  assert.equal(fresh.earlierTurns, 0);
-  // A review in its own conversation and a turn before tracking are told apart.
-  const review = { ...first, id: "review", sessionIdNative: "review" };
-  const untracked = {
-    id: "b",
-    harness: "claude" as const,
-    sessionIdNative: "conversation",
-  };
-  const resumed = turn("c", true, 40_000, 60_000, [
-    { name: "Read", bytes: 20_000, calls: 4 },
-  ]);
-  const breakdown = conversationBreakdown(
-    [first, review, untracked, resumed],
-    "c",
-  )!;
-  assert.equal(breakdown.earlierTurns, 2);
-  assert.equal(breakdown.measuredTurns, 1);
-  assert.equal(breakdown.compacted, false);
-  assert.deepEqual(
-    breakdown.parts
-      .filter((p) => p.group === "earlier")
-      .map((p) => [p.name, p.tokens]),
-    [
-      ["Workbench instructions (×1)", 2000],
-      ["Bash results", 10_000],
-      ["Context files results", 2000],
-      ["Agent tool calls", 1500],
-      ["Agent messages", 500],
-    ],
-  );
-  assert.equal(breakdown.parts.at(-1)?.name, "Not attributed");
-  // When the harness compacted the conversation, earlier parts shrink to the
-  // measured size: 24k first request - 18k harness - 2k instructions = 4k.
-  const compacted = conversationBreakdown(
-    [
-      first,
-      {
-        ...resumed,
-        usage: { ...resumed.usage, opening: { prompt: 24_000, cacheRead: 0 } },
+  // Compaction replaces what came before with its replacement history.
+  const compacted = codexConversation(
+    `${earlier}\n${log({
+      type: "compacted",
+      payload: {
+        message: "",
+        replacement_history: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "s".repeat(2000) }],
+          },
+        ],
       },
-    ],
-    "c",
-  )!;
-  assert.equal(compacted.compacted, true);
-  assert.equal(
-    compacted.parts
-      .filter((p) => p.group === "earlier")
-      .reduce((sum, p) => sum + p.tokens, 0),
-    4000,
+    })}`,
+    0,
   );
-  assert.equal(
-    conversationBreakdown([{ ...first, context: undefined }], "a"),
-    undefined,
+  assert.equal(compacted.compacted, true);
+  assert.deepEqual(
+    compacted.parts.map((p) => [p.name, p.tokens]),
+    [["Workbench instructions", 500]],
   );
 });
 
-test("the meter sizes what the agent wrote: messages and tool calls", () => {
-  const meter = new UsageMeter("claude");
-  for (const block of [
-    { type: "thinking", thinking: "Plan" },
-    { type: "text", text: "Checking the tests." },
-    { type: "tool_use", id: "1", name: "Bash", input: { command: "npm test" } },
-  ])
-    meter.line(
-      JSON.stringify({
-        type: "assistant",
-        message: { id: "m", content: [block] },
-      }),
-    );
-  assert.deepEqual(meter.output(), [
-    { name: "Messages", bytes: 19 },
+test("a Claude transcript shows what the conversation holds, with reasoning from measured output", () => {
+  const assistant = (id: string, output: number, block: object) => ({
+    type: "assistant",
+    message: { id, usage: { output_tokens: output }, content: [block] },
+  });
+  const earlier = log(
     {
-      name: "Tool calls",
-      bytes: JSON.stringify({ command: "npm test" }).length,
+      type: "attachment",
+      attachment: {
+        type: "prompt_snapshot",
+        systemPrompt: ["x".repeat(20_000)],
+      },
     },
-  ]);
+    { type: "user", message: { role: "user", content: "p".repeat(4000) } },
+    // Thinking is stored without its text; the message's output covers it.
+    assistant("m1", 900, {
+      type: "thinking",
+      thinking: "",
+      signature: "s".repeat(5000),
+    }),
+    assistant("m1", 900, {
+      type: "tool_use",
+      id: "t1",
+      name: "Bash",
+      input: { command: "cat /context/context.json" },
+    }),
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: "c".repeat(8000) },
+        ],
+      },
+    },
+  );
+  const transcript = `${earlier}\n${log(
+    {
+      type: "attachment",
+      attachment: { type: "total_tokens_reminder", text: "r".repeat(400) },
+    },
+    { type: "user", message: { role: "user", content: "p".repeat(4000) } },
+    assistant("m2", 50, {
+      type: "tool_use",
+      id: "t2",
+      name: "Read",
+      input: { file_path: "/repo/a.ts" },
+    }),
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t2",
+            content: [
+              { type: "text", text: "a".repeat(20_000) },
+              { type: "image", source: {} },
+            ],
+          },
+        ],
+      },
+    },
+    assistant("m3", 120, { type: "text", text: "d".repeat(400) }),
+  )}`;
+  const conversation = claudeConversation(
+    transcript,
+    Buffer.byteLength(earlier) + 1,
+  );
+  assert.equal(conversation.system, 5001);
+  const part = (when: string, name: string) =>
+    conversation.parts.find((p) => p.when === when && p.name === name)?.tokens;
+  assert.equal(part("earlier", "Context files results"), 2000);
+  assert.equal(part("earlier", "Workbench instructions"), 1000);
+  // 900 output less the ~10-token tool call.
+  assert.equal(part("earlier", "Reasoning"), 890);
+  assert.equal(part("current", "Read results"), 5000 + 1600);
+  assert.equal(part("current", "Harness reminders"), 100);
+  // 50 less the ~7-token Read call, and 120 less the 100-token message.
+  assert.equal(part("current", "Reasoning"), 43 + 20);
+  assert.deepEqual(conversation.largest[0], {
+    name: "Read · /repo/a.ts",
+    when: "current",
+    tokens: 6600,
+  });
+  // After a compaction boundary only what follows counts.
+  const compacted = claudeConversation(
+    `${transcript}\n${log(
+      { type: "system", subtype: "compact_boundary" },
+      {
+        type: "user",
+        isCompactSummary: true,
+        message: { role: "user", content: "s".repeat(6000) },
+      },
+    )}`,
+    0,
+  );
+  assert.equal(compacted.compacted, true);
+  assert.deepEqual(
+    compacted.parts.map((p) => [p.name, p.tokens]),
+    [["Compaction summary", 1500]],
+  );
+});
+
+test("a turn's largest request is grouped into the system prompt, earlier turns, this turn and the rest", () => {
+  const parts = conversationBreakdown({
+    usage: {
+      input: 0,
+      cacheRead: 50_000,
+      cacheWrite: 0,
+      output: 400,
+      reasoning: 0,
+      peakContext: 56_833,
+    },
+    context: {
+      bytes: 10_000,
+      promptBytes: 4000,
+      resumed: true,
+      messages: 1,
+      artifacts: 0,
+      conversation: {
+        system: 5500,
+        parts: [
+          { name: "Shell results", when: "earlier", tokens: 20_000, items: 6 },
+          {
+            name: "Context files results",
+            when: "earlier",
+            tokens: 10_000,
+            items: 4,
+          },
+          {
+            name: "Context files results",
+            when: "current",
+            tokens: 2700,
+            items: 1,
+          },
+        ],
+        largest: [],
+      },
+    },
+  })!;
+  assert.deepEqual(
+    parts.map((p) => [p.group, p.name, p.tokens, p.items]),
+    [
+      ["harness", "Harness system prompt", 5500, undefined],
+      ["earlier", "Shell results", 20_000, 6],
+      ["earlier", "Context files results", 10_000, 4],
+      ["current", "Context files results", 2700, 1],
+      ["rest", "Tool definitions and estimate error", 18_633, undefined],
+    ],
+  );
+  assert.equal(
+    conversationBreakdown({ usage: undefined, context: undefined }),
+    undefined,
+  );
 });

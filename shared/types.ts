@@ -230,10 +230,25 @@ export interface ExecutionContext {
   sections?: ContextPart[];
   /** context.json's largest single items, such as one artifact. */
   largest?: ContextPart[];
-  /** What the run's tools returned into the conversation, per tool. */
-  tools?: ContextPart[];
-  /** What the agent wrote into the conversation: messages and tool calls. */
-  output?: ContextPart[];
+  /** What the native conversation held after the run, from the harness's log. */
+  conversation?: ConversationLog;
+}
+/** One source of a conversation's tokens, before this run or during it. */
+export interface ConversationPart {
+  name: string;
+  when: "earlier" | "current";
+  /** Estimated tokens. */
+  tokens: number;
+  items: number;
+}
+export interface ConversationLog {
+  /** The harness system prompt sent with every request, when its log has it. */
+  system?: number;
+  parts: ConversationPart[];
+  /** The largest single items, such as one tool result. */
+  largest: { name: string; when: "earlier" | "current"; tokens: number }[];
+  /** The harness compacted the conversation; only what followed is counted. */
+  compacted?: boolean;
 }
 export interface ContextPart {
   name: string;

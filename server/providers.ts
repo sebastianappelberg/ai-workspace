@@ -1,10 +1,11 @@
 import type {
   ActivityKind,
-  ContextPart,
+  ConversationLog,
+  ConversationPart,
   Provider,
   TokenUsage,
 } from "../shared/types.ts";
-import { addUsage, promptTokens } from "../shared/usage.ts";
+import { addUsage, estimateTokens, promptTokens } from "../shared/usage.ts";
 export interface ProviderResult {
   output: string;
   nativeId?: string;
@@ -71,28 +72,13 @@ const withRequests = (total: Tokens, requests: Tokens[], calls?: number) => ({
  * accumulate over a resumed conversation. Codex's turn.completed usage is the
  * thread's running total, so it is this run's usage only for a new thread;
  * codexRolloutUsage measures resumed threads.
- *
- * It also sizes what each tool returned into the conversation, and what the
- * agent wrote into it: its messages and its tool calls (commands, edits and
- * other tool input). Reads of the workbench's /context files count as
- * "Context files". Images are not sized. Each Claude assistant event carries
- * one content block, so every block is counted once.
  */
 export class UsageMeter {
   private requests = new Map<string, Tokens>();
   private current?: Tokens;
   private total?: Tokens;
   private turns?: number;
-  private toolNames = new Map<string, string>();
-  private toolResults = new Map<string, ContextPart>();
-  private written = { messages: 0, toolCalls: 0 };
   constructor(private harness: Provider) {}
-  private returned(name: string, text: string) {
-    const part = this.toolResults.get(name) ?? { name, bytes: 0, calls: 0 };
-    part.bytes += Buffer.byteLength(text);
-    part.calls! += 1;
-    this.toolResults.set(name, part);
-  }
   line(line: string) {
     let e: any;
     try {
@@ -104,45 +90,8 @@ export class UsageMeter {
     if (this.harness === "codex") {
       if (e.type === "turn.completed" && e.usage)
         this.total = codexTokens(e.usage);
-      const item = e.type === "item.completed" ? e.item : undefined;
-      if (item?.type === "agent_message")
-        this.written.messages += Buffer.byteLength(String(item.text ?? ""));
-      if (item?.type === "command_execution") {
-        this.written.toolCalls += Buffer.byteLength(String(item.command ?? ""));
-        this.returned(
-          contextRead(item.command) ? "Context files" : "Shell",
-          String(item.aggregated_output ?? ""),
-        );
-      } else if (item?.type === "mcp_tool_call")
-        this.returned(
-          `MCP ${item.tool ?? "tool"}`,
-          JSON.stringify(item.result ?? item.error ?? ""),
-        );
-      else if (item?.type === "web_search")
-        this.returned("Web search", JSON.stringify(item));
       return;
     }
-    if (e.type === "assistant" && Array.isArray(e.message?.content))
-      for (const b of e.message.content) {
-        if (b?.type === "text")
-          this.written.messages += Buffer.byteLength(String(b.text ?? ""));
-        if (b?.type === "tool_use" && b.id) {
-          this.written.toolCalls += Buffer.byteLength(
-            JSON.stringify(b.input ?? {}),
-          );
-          this.toolNames.set(
-            b.id,
-            contextRead(b.input) ? "Context files" : String(b.name),
-          );
-        }
-      }
-    if (e.type === "user" && Array.isArray(e.message?.content))
-      for (const b of e.message.content)
-        if (b?.type === "tool_result")
-          this.returned(
-            this.toolNames.get(b.tool_use_id) ?? "Tool",
-            resultText(b.content),
-          );
     const event = e.type === "stream_event" ? e.event : undefined;
     if (event?.type === "message_start" && event.message?.usage) {
       this.current = claudeTokens(event.message.usage);
@@ -168,22 +117,7 @@ export class UsageMeter {
       );
     return total && withRequests(total, requests, this.turns);
   }
-  /** Bytes of the agent's messages and tool calls. */
-  output(): ContextPart[] {
-    return [
-      { name: "Messages", bytes: this.written.messages },
-      { name: "Tool calls", bytes: this.written.toolCalls },
-    ].filter((part) => part.bytes);
-  }
-  /** Bytes each tool returned, largest first. */
-  tools(): ContextPart[] {
-    return [...this.toolResults.values()].sort((a, b) => b.bytes - a.bytes);
-  }
 }
-const contextRead = (input: unknown) =>
-  /\/context\//.test(
-    typeof input === "string" ? input : JSON.stringify(input ?? ""),
-  );
 /**
  * One run's usage from a Codex rollout file, given its content before the run
  * ("" for a new thread) and what the run appended. Its token_count events carry
@@ -234,6 +168,242 @@ export function codexRolloutUsage(
     ) as Tokens,
     requests,
   );
+}
+/** Requests count an image at roughly this many tokens. */
+const imageTokens = 1600;
+const contextRead = (input: unknown) =>
+  /\/context\//.test(
+    typeof input === "string" ? input : JSON.stringify(input ?? ""),
+  );
+const snippet = (text: string) =>
+  text.replace(/\s+/g, " ").trim().slice(0, 100);
+const textTokens = (text: unknown) =>
+  estimateTokens(
+    Buffer.byteLength(
+      typeof text === "string" ? text : JSON.stringify(text ?? ""),
+    ),
+  );
+/** Tallies a conversation log by source, split where this run began. */
+class Tally {
+  private parts = new Map<string, ConversationPart>();
+  private items: ConversationLog["largest"] = [];
+  private compacted = false;
+  system?: number;
+  add(name: string, when: Turn, tokens: number, item?: string) {
+    const key = `${when}:${name}`;
+    const part = this.parts.get(key) ?? { name, when, tokens: 0, items: 0 };
+    part.tokens += tokens;
+    part.items += 1;
+    this.parts.set(key, part);
+    if (item && tokens) this.items.push({ name: item, when, tokens });
+  }
+  /** After compaction, only what follows is in the conversation. */
+  compact() {
+    this.parts.clear();
+    this.items = [];
+    this.compacted = true;
+  }
+  log(): ConversationLog {
+    const bySize = (a: { tokens: number }, b: { tokens: number }) =>
+      b.tokens - a.tokens;
+    return {
+      ...(this.system ? { system: this.system } : {}),
+      parts: [...this.parts.values()].filter((p) => p.tokens).sort(bySize),
+      largest: this.items.sort(bySize).slice(0, 8),
+      ...(this.compacted ? { compacted: true } : {}),
+    };
+  }
+}
+type Turn = ConversationPart["when"];
+/** Log entries with whether they precede this run, which began at byte `start`. */
+function* entries(log: string, start: number) {
+  let position = 0;
+  for (const line of log.split("\n")) {
+    const when: Turn = position < start ? "earlier" : "current";
+    position += Buffer.byteLength(line) + 1;
+    try {
+      const e = JSON.parse(line);
+      if (e && typeof e === "object") yield { e, when };
+    } catch {}
+  }
+}
+/**
+ * What a Codex thread holds, from its rollout: the system prompt, the
+ * harness's own instructions, the workbench prompt, AGENTS.md, what each tool
+ * returned, the agent's tool calls, messages and carried reasoning. Tool
+ * definitions are not recorded. Sizes are estimates.
+ */
+export function codexConversation(
+  rollout: string,
+  start: number,
+): ConversationLog {
+  const tally = new Tally();
+  const calls = new Map<string, { name: string; label: string }>();
+  const item = (p: any, when: Turn) => {
+    const type = String(p?.type ?? "");
+    if (type === "message") {
+      const text = (Array.isArray(p.content) ? p.content : [])
+        .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+        .join("");
+      const name =
+        p.role === "assistant"
+          ? "Agent messages"
+          : p.role === "developer" || /^\s*<environment_context>/.test(text)
+            ? "Harness instructions"
+            : /^\s*(# AGENTS\.md|<user_instructions>)/.test(text)
+              ? "AGENTS.md"
+              : "Workbench instructions";
+      tally.add(name, when, textTokens(text));
+    } else if (/(^|_)call$/.test(type) && type !== "web_search_call") {
+      const input = String(
+        p.input ?? p.arguments ?? JSON.stringify(p.action ?? ""),
+      );
+      const command =
+        /"?cmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1] ??
+        /"?command"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1] ??
+        input;
+      const name = contextRead(input)
+        ? "Context files"
+        : p.name === "apply_patch"
+          ? "File edits"
+          : /^(exec|shell|exec_command|local_shell|container\.exec)$/.test(
+                String(p.name ?? "local_shell"),
+              )
+            ? "Shell"
+            : String(p.name);
+      calls.set(String(p.call_id), {
+        name,
+        label: `${name}: ${snippet(command.replace(/\\n/g, " "))}`,
+      });
+      tally.add("Agent tool calls", when, textTokens(input));
+    } else if (type.endsWith("_call_output")) {
+      const call = calls.get(String(p.call_id));
+      const output = Array.isArray(p.output) ? p.output : [p.output];
+      const tokens = output.reduce(
+        (sum: number, o: any) =>
+          sum +
+          (o?.type === "input_image"
+            ? imageTokens
+            : textTokens(typeof o === "string" ? o : (o?.text ?? o))),
+        0,
+      );
+      tally.add(`${call?.name ?? "Tool"} results`, when, tokens, call?.label);
+    } else if (type === "reasoning")
+      tally.add(
+        "Reasoning",
+        when,
+        textTokens(p.encrypted_content ?? p.summary ?? ""),
+      );
+    else tally.add("Other", when, textTokens(p));
+  };
+  for (const { e, when } of entries(rollout, start)) {
+    const p = e.payload;
+    if (e.type === "session_meta") {
+      const base = p?.base_instructions;
+      if (base) tally.system = textTokens(base.text ?? base);
+    } else if (e.type === "compacted") {
+      tally.compact();
+      if (Array.isArray(p?.replacement_history))
+        for (const x of p.replacement_history) item(x, when);
+      else if (p?.message)
+        tally.add("Compaction summary", when, textTokens(p.message));
+    } else if (e.type === "response_item") item(p, when);
+  }
+  return tally.log();
+}
+/**
+ * What a Claude conversation holds, from its session transcript: the system
+ * prompt snapshot, the workbench prompt, harness reminders and context, what
+ * each tool returned, and the agent's tool calls and messages. A message's
+ * reasoning is its measured output less its text and tool calls, since
+ * thinking is stored without its text. Tool definitions are not recorded.
+ */
+export function claudeConversation(
+  transcript: string,
+  start: number,
+): ConversationLog {
+  const tally = new Tally();
+  const tools = new Map<string, { name: string; label: string }>();
+  const messages = new Map<
+    string,
+    { when: Turn; output: number; written: number }
+  >();
+  const userText = (e: any, text: string, when: Turn) =>
+    tally.add(
+      e.isCompactSummary
+        ? "Compaction summary"
+        : /^\s*<system-reminder>/.test(text)
+          ? "Harness reminders"
+          : "Workbench instructions",
+      when,
+      textTokens(text),
+    );
+  for (const { e, when } of entries(transcript, start)) {
+    const m = e.message;
+    if (e.type === "system" && e.subtype === "compact_boundary") {
+      tally.compact();
+      messages.clear();
+    } else if (e.type === "attachment") {
+      const a = e.attachment ?? {};
+      if (a.type === "prompt_snapshot")
+        tally.system = textTokens(a.systemPrompt ?? "");
+      else {
+        const { type: _, ...rest } = a;
+        tally.add("Harness reminders", when, textTokens(a.text ?? rest));
+      }
+    } else if (e.type === "assistant" && m) {
+      const id = String(m.id ?? messages.size);
+      const message = messages.get(id) ?? { when, output: 0, written: 0 };
+      message.output = count(m.usage?.output_tokens) || message.output;
+      for (const b of Array.isArray(m.content) ? m.content : []) {
+        if (b?.type === "text") {
+          const tokens = textTokens(b.text);
+          message.written += tokens;
+          tally.add("Agent messages", when, tokens);
+        } else if (b?.type === "tool_use") {
+          const tokens = textTokens(b.input ?? {});
+          message.written += tokens;
+          tally.add("Agent tool calls", when, tokens);
+          tools.set(String(b.id), {
+            name: contextRead(b.input) ? "Context files" : String(b.name),
+            label: toolSummary(String(b.name), b.input),
+          });
+        }
+      }
+      messages.set(id, message);
+    } else if (e.type === "user" && m) {
+      if (typeof m.content === "string") userText(e, m.content, when);
+      else
+        for (const b of Array.isArray(m.content) ? m.content : []) {
+          if (b?.type === "tool_result") {
+            const tool = tools.get(String(b.tool_use_id));
+            const content = Array.isArray(b.content) ? b.content : [b.content];
+            const tokens = content.reduce(
+              (sum: number, c: any) =>
+                sum +
+                (c?.type === "image"
+                  ? imageTokens
+                  : textTokens(typeof c === "string" ? c : (c?.text ?? ""))),
+              0,
+            );
+            tally.add(
+              `${tool?.name ?? "Tool"} results`,
+              when,
+              tokens,
+              tool?.label,
+            );
+          } else if (b?.type === "text") userText(e, String(b.text), when);
+          else if (b?.type === "image") tally.add("Images", when, imageTokens);
+        }
+    }
+  }
+  for (const message of messages.values())
+    tally.add(
+      "Reasoning",
+      message.when,
+      Math.max(0, message.output - message.written),
+    );
+  return tally.log();
 }
 export function parseProvider(harness: Provider, log: string): ProviderResult {
   let output = "",

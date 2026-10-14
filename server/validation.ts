@@ -256,6 +256,11 @@ const contextPart = z.object({
   bytes: tokens,
   calls: tokens.optional(),
 });
+const conversationPart = z.object({
+  name: z.string().max(300),
+  when: z.enum(["earlier", "current"]),
+  tokens,
+});
 export const executionContextSchema = z.object({
   bytes: tokens,
   promptBytes: tokens,
@@ -264,6 +269,12 @@ export const executionContextSchema = z.object({
   artifacts: tokens,
   sections: z.array(contextPart).max(50).optional(),
   largest: z.array(contextPart).max(50).optional(),
-  tools: z.array(contextPart).max(50).optional(),
-  output: z.array(contextPart).max(10).optional(),
+  conversation: z
+    .object({
+      system: tokens.optional(),
+      parts: z.array(conversationPart.extend({ items: tokens })).max(100),
+      largest: z.array(conversationPart).max(20),
+      compacted: z.boolean().optional(),
+    })
+    .optional(),
 });

@@ -1713,6 +1713,11 @@ test("activity panel streams the harness's full processing and opens from the pr
         ...data,
       },
     });
+  const turnOne = [
+    { name: "Workbench instructions", tokens: 1000, items: 1 },
+    { name: "Bash results", tokens: 10_000, items: 9 },
+    { name: "Context files results", tokens: 3000, items: 1 },
+  ];
   const completed = await complete(execution, {
     usage: usage(49_000, 30_000),
     context: {
@@ -1726,10 +1731,11 @@ test("activity panel streams the harness's full processing and opens from the pr
         { name: "diagnostics", bytes: 3000 },
       ],
       largest: [{ name: "artifacts: test “npm test”", bytes: 6000 }],
-      tools: [
-        { name: "Bash", bytes: 40_000, calls: 9 },
-        { name: "Context files", bytes: 12_000, calls: 1 },
-      ],
+      conversation: {
+        system: 5000,
+        parts: turnOne.map((p) => ({ ...p, when: "current" })),
+        largest: [{ name: "Bash · npm test", when: "current", tokens: 6000 }],
+      },
     },
   });
   expect(completed.ok()).toBe(true);
@@ -1738,7 +1744,7 @@ test("activity panel streams the harness's full processing and opens from the pr
       "48k in · 93% cached · 3.1k out · 12 calls · peak 49k · start Fresh · 93%",
     ),
   ).toBeVisible();
-  // A follow-up resumes the same native conversation.
+  // A follow-up resumes the same native conversation, whose log now holds both turns.
   const sent = await request.post(`/api/sessions/${session.id}/messages`, {
     headers,
     data: { content: "Now the docs", requestId: "activity-follow-up" },
@@ -1759,11 +1765,24 @@ test("activity panel streams the harness's full processing and opens from the pr
       messages: 1,
       artifacts: 0,
       sections: [{ name: "messages", bytes: 3000 }],
-      tools: [{ name: "Read", bytes: 20_000, calls: 2 }],
-      output: [
-        { name: "Messages", bytes: 2000 },
-        { name: "Tool calls", bytes: 8000 },
-      ],
+      conversation: {
+        system: 5000,
+        parts: [
+          ...turnOne.map((p) => ({ ...p, when: "earlier" })),
+          {
+            name: "Workbench instructions",
+            when: "current",
+            tokens: 1000,
+            items: 1,
+          },
+          { name: "Read results", when: "current", tokens: 5000, items: 2 },
+          { name: "Agent tool calls", when: "current", tokens: 2000, items: 3 },
+        ],
+        largest: [
+          { name: "Bash · npm test", when: "earlier", tokens: 6000 },
+          { name: "Read · /repo/a.ts", when: "current", tokens: 4000 },
+        ],
+      },
     },
   });
   expect(resumed.ok()).toBe(true);
@@ -1781,18 +1800,24 @@ test("activity panel streams the harness's full processing and opens from the pr
   ).toBeVisible();
   const part = (list: string, name: string) =>
     breakdown
-      .getByRole("list", { name: list })
+      .getByRole("list", { name: list, exact: true })
       .getByRole("listitem")
       .filter({ hasText: name });
-  // The harness part is the fresh turn's first request less its instructions.
   await expect(
-    part("Sent with every request", "Harness system prompt and tools"),
-  ).toContainText("29k");
+    part("Sent with every request", "Harness system prompt"),
+  ).toContainText("≈5k");
   const earlier = "Earlier in this conversation: 1 turn";
-  await expect(part(earlier, "Bash results")).toContainText("≈10k");
+  await expect(part(earlier, "Bash results (×9)")).toContainText("≈10k");
   await expect(part(earlier, "Workbench instructions (×1)")).toBeVisible();
-  await expect(part("This turn", "Read results")).toContainText("≈5k");
+  await expect(part("This turn", "Read results (×2)")).toContainText("≈5k");
   await expect(part("This turn", "Agent tool calls")).toContainText("≈2k");
+  // The log has no tool definitions; they stay with the estimates' error.
+  await expect(
+    part("Not in the conversation log", "Tool definitions and estimate error"),
+  ).toContainText("≈53k");
+  await expect(
+    part("Largest items in the conversation", "Read · /repo/a.ts · this turn"),
+  ).toContainText("≈4k");
   await expect(
     breakdown.getByText(
       "context.json: ≈1.5k tokens if read in full; this turn did not read it.",
@@ -1805,11 +1830,9 @@ test("activity panel streams the harness's full processing and opens from the pr
   await expect(
     breakdown.getByText("Largest request: 49k tokens."),
   ).toBeVisible();
-  await expect(part("This turn", "Bash results")).toContainText("≈10k");
+  await expect(part("This turn", "Bash results (×9)")).toContainText("≈10k");
   await expect(
-    breakdown
-      .getByRole("list", { name: "Largest items" })
-      .getByText("artifacts: test “npm test”"),
+    part("Largest items", "artifacts: test “npm test”"),
   ).toBeVisible();
   await expect(
     breakdown.getByText("context.json: ≈3k tokens if read in full."),

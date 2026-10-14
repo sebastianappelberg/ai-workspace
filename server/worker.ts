@@ -31,6 +31,8 @@ import {
 } from "./turn-context.ts";
 import {
   activityEvents,
+  claudeConversation,
+  codexConversation,
   codexRolloutUsage,
   parseProvider,
   progressEvent,
@@ -820,13 +822,11 @@ async function execute(job: Job) {
       let log = "",
         lineBuffer = "";
       const meter = new UsageMeter(e.harness);
-      // A resumed Codex thread's rollout before the run is the baseline of its usage.
-      const rolloutBefore =
-        e.harness !== "codex"
-          ? undefined
-          : native
-            ? codexRollout(home, native)
-            : Buffer.alloc(0);
+      // The conversation's log before the run separates it from earlier turns,
+      // and for Codex is the baseline of the run's usage.
+      const logBefore = native
+        ? harnessLog(home, e.harness, native)
+        : Buffer.alloc(0);
       record({
         kind: "event",
         title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
@@ -913,23 +913,28 @@ async function execute(job: Job) {
       parsed.nativeId ||= nativeId;
       parsed.output ||= latestReply;
       usage = meter.usage();
-      context.tools = meter.tools();
-      context.output = meter.output();
+      const logAfter = harnessLog(home, e.harness, parsed.nativeId);
+      // A different conversation than the one resumed has no earlier part here.
+      const start =
+        !native || parsed.nativeId === native ? logBefore?.length : 0;
       // Codex reports the thread's running total; its rollout separates this run.
-      if (e.harness === "codex") {
-        const rollout =
-          !native || parsed.nativeId === native
-            ? codexRollout(home, parsed.nativeId)
-            : undefined;
+      if (e.harness === "codex")
         usage =
-          (rolloutBefore &&
-            rollout &&
+          (logAfter &&
+            start !== undefined &&
             codexRolloutUsage(
-              rolloutBefore.toString("utf8"),
-              rollout.subarray(rolloutBefore.length).toString("utf8"),
+              logAfter.subarray(0, start).toString("utf8"),
+              logAfter.subarray(start).toString("utf8"),
             )) ||
           (native ? undefined : usage);
-      }
+      if (logAfter)
+        try {
+          context.conversation = (
+            e.harness === "codex" ? codexConversation : claudeConversation
+          )(logAfter.toString("utf8"), start ?? 0);
+        } catch (error) {
+          console.error(`Conversation log: ${redact(String(error))}`);
+        }
       if (usage)
         record({
           kind: "event",
@@ -1133,18 +1138,30 @@ async function execute(job: Job) {
     active.delete(e.id);
   }
 }
-/** The Codex rollout of a thread in an agent home, which records its token counts. */
-function codexRollout(home: string, threadId: string | undefined) {
-  const sessions = resolve(home, ".codex", "sessions");
-  if (!threadId || !existsSync(sessions)) return;
+/**
+ * A native conversation's log in an agent home: Codex's rollout of a thread,
+ * which also records its token counts, or Claude's session transcript.
+ */
+function harnessLog(
+  home: string,
+  harness: "codex" | "claude",
+  id: string | undefined,
+) {
+  const root =
+    harness === "codex"
+      ? resolve(home, ".codex", "sessions")
+      : resolve(home, ".claude", "projects");
+  if (!id || !existsSync(root)) return;
   try {
-    const file = readdirSync(sessions, {
-      recursive: true,
-      encoding: "utf8",
-    }).find((f) => f.endsWith(`-${threadId}.jsonl`));
-    return file ? readFileSync(resolve(sessions, file)) : undefined;
+    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(
+      (f) =>
+        harness === "codex"
+          ? f.endsWith(`-${id}.jsonl`)
+          : f === `${id}.jsonl` || f.endsWith(`/${id}.jsonl`),
+    );
+    return file ? readFileSync(resolve(root, file)) : undefined;
   } catch (error) {
-    console.error(`Codex rollout: ${redact(String(error))}`);
+    console.error(`Conversation log: ${redact(String(error))}`);
   }
 }
 const firstLineOf = (text: string) =>

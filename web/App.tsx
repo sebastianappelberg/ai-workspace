@@ -3885,22 +3885,26 @@ function ContextBreakdown({
   const turn = turns.find(({ x }) => x.id === chosen) ?? turns.at(-1);
   if (!turn) return null;
   const { x } = turn;
-  const request = conversationBreakdown(executions, x.id);
-  const groups: [BreakdownPart["group"], string][] = request
-    ? [
-        ["harness", "Sent with every request"],
-        [
-          "earlier",
-          `Earlier in this conversation: ${request.earlierTurns} ${request.earlierTurns === 1 ? "turn" : "turns"}${
-            request.measuredTurns < request.earlierTurns
-              ? `, ${request.measuredTurns} with figures`
-              : ""
-          }${request.compacted ? "; scaled to the measured size, which the harness compacted" : ""}`,
-        ],
-        ["current", "This turn"],
-        ["rest", "Other"],
-      ]
-    : [];
+  const log = x.context!.conversation;
+  const request = conversationBreakdown(x);
+  // Every turn adds one workbench prompt to the conversation.
+  const earlierTurns =
+    log?.parts.find(
+      (p) => p.when === "earlier" && p.name === "Workbench instructions",
+    )?.items ?? 0;
+  const groups: [BreakdownPart["group"], string][] = [
+    ["harness", "Sent with every request"],
+    [
+      "earlier",
+      `Earlier in this conversation${earlierTurns ? `: ${earlierTurns} ${earlierTurns === 1 ? "turn" : "turns"}` : ""}${log?.compacted ? ", since the harness compacted it" : ""}`,
+    ],
+    ["current", "This turn"],
+    ["rest", "Not in the conversation log"],
+  ];
+  const counted = (part: BreakdownPart) =>
+    part.items && /results$|^Workbench instructions$/.test(part.name)
+      ? { ...part, name: `${part.name} (×${part.items})` }
+      : part;
   const file = (parts: { name: string; bytes: number }[] = []) =>
     parts.map((part) => ({
       name: part.name,
@@ -3925,28 +3929,48 @@ function ContextBreakdown({
             .reverse()}
         </Select>
       </div>
-      {request && (
+      {request ? (
         <>
-          <p>Largest request: {formatTokens(request.total)} tokens.</p>
+          <p>Largest request: {formatTokens(x.usage!.peakContext!)} tokens.</p>
           {groups.map(([group, heading]) => {
-            const parts = request.parts.filter((p) => p.group === group);
+            const parts = request.filter((p) => p.group === group).map(counted);
             return parts.length ? (
               <div key={group} className="breakdown-group">
                 <h5>{heading}</h5>
                 <Breakdown
                   label={heading}
                   parts={parts}
-                  total={request.total}
+                  total={x.usage!.peakContext!}
                 />
               </div>
             ) : null;
           })}
+          {!!log?.largest.length && (
+            <div className="breakdown-group">
+              <h5>Largest items in the conversation</h5>
+              <Breakdown
+                label="Largest items in the conversation"
+                parts={log.largest.map((item) => ({
+                  name: `${item.name}${item.when === "current" ? " · this turn" : ""}`,
+                  tokens: item.tokens,
+                  estimated: true,
+                }))}
+                total={x.usage!.peakContext!}
+              />
+            </div>
+          )}
         </>
+      ) : (
+        <p className="hint">
+          The harness kept no conversation log for this turn.
+        </p>
       )}
       <p>
         context.json: ≈{formatTokens(estimateTokens(x.context!.bytes))} tokens
         if read in full
-        {x.context!.tools?.some((t) => t.name === "Context files")
+        {log?.parts.some(
+          (p) => p.when === "current" && p.name === "Context files results",
+        )
           ? ""
           : "; this turn did not read it"}
         .
@@ -3962,11 +3986,12 @@ function ContextBreakdown({
         </>
       )}
       <p className="hint">
-        Bars are shares of the largest request. ≈ marks sizes estimated at four
-        bytes per token; the rest is reported by the provider. Tool results
-        count what each tool returned, including reads of the context files,
-        which hold the conversation, artifacts and diagnostics. Agent tool calls
-        are the commands, edits and other input the agent wrote.
+        Read from the conversation log the harness keeps. Bars are shares of the
+        largest request; ≈ marks sizes estimated at four bytes per token.
+        Context files results are the agent reading /context, which holds the
+        conversation, artifacts and diagnostics. Agent tool calls are the
+        commands, edits and other input the agent wrote. The log has no tool
+        definitions, which stay in the last part.
       </p>
     </div>
   );
