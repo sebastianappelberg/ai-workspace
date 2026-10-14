@@ -161,7 +161,7 @@ const subscriptions = {
   },
 };
 type Receipt = {
-  version: 1;
+  version: 1 | 2;
   harness: Provider;
   home: string;
   source: string;
@@ -218,7 +218,7 @@ function readReceipt(file: string): Receipt | undefined {
   } catch {
     throw new Error("Unreadable subscription receipt");
   }
-  if (value.version !== 1)
+  if (value.version !== 1 && value.version !== 2)
     throw new Error("Unsupported subscription receipt version");
   if (
     !["claude", "codex"].includes(value.harness) ||
@@ -319,7 +319,7 @@ export function credentials(
   harness: Provider | "system",
   home: string,
   report?: CredentialReport,
-  lifecycle: Pick<Receipt, "container" | "terminated"> = { terminated: true },
+  lifecycle: Pick<Receipt, "container" | "terminated"> = { terminated: false },
 ) {
   if (harness === "system") return;
   const subscription = subscriptions[harness];
@@ -343,7 +343,7 @@ export function credentials(
   readReceipt(file);
   writeAtomic(target, subscription.forHome(login));
   writeAtomic(file, {
-    version: 1,
+    version: 2,
     harness,
     home: resolve(home),
     source: resolve(path),
@@ -364,7 +364,7 @@ function markCredentialsTerminated(
 ) {
   const file = receiptFile(config, harness, home);
   const receipt = readReceipt(file);
-  if (receipt) writeAtomic(file, { ...receipt, terminated: true });
+  if (receipt) writeAtomic(file, { ...receipt, version: 2, terminated: true });
 }
 
 async function recoverReceipt(
@@ -378,7 +378,11 @@ async function recoverReceipt(
   if (receipt && receipt.terminated !== true) {
     try {
       if (receipt.container) await stopContainer(receipt.container);
-      else if (!legacyStopped || receipt.terminated !== undefined)
+      else if (
+        !legacyStopped ||
+        receipt.version !== 1 ||
+        receipt.terminated !== undefined
+      )
         return "termination_unconfirmed";
       markCredentialsTerminated(config, harness, home);
     } catch {
@@ -524,8 +528,13 @@ export async function stopSubscriptionContainer(
   name: string,
   runner = command,
 ) {
-  const result = await runner("docker", ["stop", "--time", "10", name]);
-  if (result.code && !/No such container/i.test(result.stderr))
+  const result = await runner("docker", ["stop", "--time", "10", name], {
+    timeout: 20_000,
+  });
+  if (
+    result.timedOut ||
+    (result.code && !/No such container/i.test(result.stderr))
+  )
     throw new Error("Cannot confirm subscription container stopped");
 }
 

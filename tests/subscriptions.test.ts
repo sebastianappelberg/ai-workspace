@@ -51,6 +51,14 @@ function fixture(t: any) {
   return { root, source, config, home, target, auth, write, read };
 }
 
+// Pure credential fixtures have no process; production invocations use the
+// lifecycle wrapper to persist termination only after their container exits.
+function supply(f: ReturnType<typeof fixture>) {
+  return credentials(f.config, "claude", f.home, undefined, {
+    terminated: true,
+  });
+}
+
 test("a retained private login cannot override a fresh owner login with equal or shorter expiry", (t) => {
   const f = fixture(t);
   for (const shorter of [false, true]) {
@@ -61,7 +69,7 @@ test("a retained private login cannot override a fresh owner login with equal or
     );
     f.write(f.target, old);
     f.write(f.source, owner);
-    credentials(f.config, "claude", f.home);
+    supply(f);
     assert.deepEqual(f.read(f.source), owner);
     assert.deepEqual(f.read(f.target), { claudeAiOauth: owner.claudeAiOauth });
     returnCredentials(f.config, "claude", f.home);
@@ -71,7 +79,7 @@ test("a retained private login cannot override a fresh owner login with equal or
 test("a legitimate refresh can change tokens at equal expiry and preserves owner fields", (t) => {
   const f = fixture(t);
   const initial = f.read(f.source);
-  credentials(f.config, "claude", f.home);
+  supply(f);
   f.write(f.target, f.auth("refreshed", initial.claudeAiOauth.expiresAt));
   assert.equal(returnCredentials(f.config, "claude", f.home), "adopted");
   assert.equal(
@@ -84,7 +92,7 @@ test("a legitimate refresh can change tokens at equal expiry and preserves owner
 
 test("owner login replacement during an invocation prevents obsolete writeback", (t) => {
   const f = fixture(t);
-  credentials(f.config, "claude", f.home);
+  supply(f);
   f.write(f.target, f.auth("old-run-refreshed", Date.now() + 7200000));
   const owner = f.auth("new-owner", Date.now() + 3600000);
   f.write(f.source, owner);
@@ -289,13 +297,14 @@ test("restart recovery stops the receipted container and legacy receipts require
       },
     },
   );
-  credentials(f.config, "claude", f.home);
+  supply(f);
   const file = resolve(
     f.root,
     "subscription-receipts",
     readdirSync(resolve(f.root, "subscription-receipts"))[0],
   );
   const legacy = f.read(file);
+  legacy.version = 1;
   delete legacy.terminated;
   f.write(file, legacy);
   f.write(f.target, f.auth("legacy"));
@@ -358,7 +367,7 @@ test("same-home invocation and recovery cannot stop or reseed an active invocati
 
 test("recovery after worker replacement accepts only outstanding trusted receipts", async (t) => {
   const f = fixture(t);
-  credentials(f.config, "claude", f.home);
+  supply(f);
   f.write(f.target, f.auth("pending"));
   await recoverCredentials({ ...f.config }, () => {});
   assert.equal(
@@ -367,7 +376,7 @@ test("recovery after worker replacement accepts only outstanding trusted receipt
   );
   f.write(f.target, f.auth("unreceipted"));
   await recoverCredentials(f.config, () => {});
-  credentials(f.config, "claude", f.home);
+  supply(f);
   assert.equal(
     f.read(f.target).claudeAiOauth.accessToken,
     "fixture-access-pending",
@@ -376,7 +385,7 @@ test("recovery after worker replacement accepts only outstanding trusted receipt
 
 test("invalid refreshes, redirected paths, and unsupported receipt versions are refused", (t) => {
   const f = fixture(t);
-  credentials(f.config, "claude", f.home);
+  supply(f);
   const bad = f.auth("bad");
   delete (bad.claudeAiOauth as any).refreshToken;
   f.write(f.target, bad);
@@ -384,7 +393,7 @@ test("invalid refreshes, redirected paths, and unsupported receipt versions are 
     returnCredentials(f.config, "claude", f.home),
     "invalid_refresh",
   );
-  credentials(f.config, "claude", f.home);
+  supply(f);
   rmSync(f.target);
   symlinkSync(f.source, f.target);
   assert.equal(
@@ -397,7 +406,7 @@ test("invalid refreshes, redirected paths, and unsupported receipt versions are 
     "subscription-receipts",
     readdirSync(resolve(f.root, "subscription-receipts"))[0],
   );
-  const future = { ...f.read(receipt), version: 2 };
+  const future = { ...f.read(receipt), version: 3 };
   f.write(receipt, future);
   assert.throws(
     () => credentials(f.config, "claude", f.home),
