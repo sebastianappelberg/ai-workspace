@@ -506,10 +506,7 @@ export class Domain {
   }
   /** Whether resuming the session would restart one of its deliveries. */
   resumesDelivery(sessionId: string) {
-    const latest = this.store
-      .list("executions", { sessionId, limit: 500 })
-      .filter((e) => e.status !== "queued")
-      .at(-1);
+    const latest = this.lastFinished(sessionId);
     return (
       (!!latest?.deliveryId &&
         (latest.status === "paused" || latest.status === "failed") &&
@@ -518,6 +515,12 @@ export class Domain {
       !!this.interruptedDelivery(sessionId) ||
       this.deliveryHeld(sessionId)
     );
+  }
+  /** The session's most recent execution that has started, however long its history. */
+  private lastFinished(sessionId: string) {
+    return this.store
+      .list("executions", { sessionId, newest: true, limit: 500 })
+      .find((e) => e.status !== "queued");
   }
   /** The session's delivery that is still requested: neither merged nor closed. */
   openDelivery(sessionId: string) {
@@ -1646,10 +1649,7 @@ export class Domain {
       );
       this.reconcileDeliveries(id);
       // Only the most recently finished execution may resume; later successful work supersedes older failures.
-      const latest = this.store
-        .list("executions", { sessionId: id, limit: 500 })
-        .filter((e) => e.status !== "queued")
-        .at(-1);
+      const latest = this.lastFinished(id);
       if (latest && (latest.status === "paused" || latest.status === "failed"))
         this.requeue(latest);
       // An interrupted delivery step is still requested work: ordinary turns
@@ -1713,8 +1713,10 @@ export class Domain {
     const d = e.deliveryId
       ? this.store.require("deliveries", e.deliveryId)
       : undefined;
-    // A delivery that has since been retried, published, merged or closed must not replay this older execution.
-    if (d && d.status !== "blocked") return false;
+    // A delivery that has since been retried, published, merged or closed must
+    // not replay this older execution, nor may a step its retry superseded.
+    if (d && (d.status !== "blocked" || this.lastStep(d)?.id !== e.id))
+      return false;
     this.store.put("executions", {
       ...e,
       status: "queued",
@@ -1769,8 +1771,10 @@ export class Domain {
         sessionId: id,
         limit: 500,
       }),
+      // The latest 500, oldest first, so recovery controls see current steps.
       executions: this.store
-        .list("executions", { sessionId: id, limit: 500 })
+        .list("executions", { sessionId: id, newest: true, limit: 500 })
+        .reverse()
         .map((e) => this.publicExecution(e)),
       delivery: this.store
         .list("deliveries", { sessionId: id, limit: 500 })

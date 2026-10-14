@@ -915,3 +915,43 @@ test("delivery steps are found beyond the first 500 executions, so long sessions
     f.store.close();
   }
 });
+
+test("resume restarts a retried delivery's current step, never the step its retry superseded, across 500 executions", () => {
+  const f = domainFixture();
+  try {
+    const [first] = f.store.list("executions", { sessionId: f.session.id });
+    // The interrupted repair becomes the session's 500th execution.
+    for (let i = 0; i < 496; i++)
+      f.store.put("executions", { ...first, ...entity() });
+    const { d, repair } = mergeUntilRepair(f);
+    assert.equal(
+      f.store.list("executions", { sessionId: f.session.id, limit: 500 }).at(-1)
+        ?.id,
+      repair.execution.id,
+    );
+    expireLease(f, repair);
+    f.domain.retryDeliveryReview(f.session.id, "owner", "retry");
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    expireLease(f, integration);
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    assert.equal(
+      f.domain.requeue(f.store.require("executions", repair.execution.id)),
+      false,
+    );
+    assert.equal(
+      f.domain.view(f.session.id, "owner").executions.at(-1)?.id,
+      integration.execution.id,
+    );
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    assert.equal(
+      f.store.require("executions", repair.execution.id).status,
+      "paused",
+    );
+    assert.equal(f.domain.claim()!.execution.id, integration.execution.id);
+    assert.equal(f.domain.claim(), null);
+  } finally {
+    f.store.close();
+  }
+});
