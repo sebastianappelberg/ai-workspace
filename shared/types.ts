@@ -425,6 +425,12 @@ export interface Job {
   artifacts: Artifact[];
   summary?: Artifact;
   delivery?: Delivery;
+  /** The session's open delivery, for a turn that isn't one of its steps. */
+  pendingDelivery?: {
+    mode: NonNullable<Delivery["mode"]>;
+    status: Delivery["status"];
+    error?: string;
+  };
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({
   version: 1,

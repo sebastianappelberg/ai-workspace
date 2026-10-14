@@ -54,6 +54,29 @@ export function redact(value: string) {
     )
     .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
 }
+/** An ordinary turn learns of a requested delivery it doesn't carry out. */
+function pendingDelivery(d?: Delivery) {
+  return (
+    d && {
+      pendingDelivery: {
+        mode: d.mode ?? "draft_pr",
+        status: d.status,
+        ...(d.error && { error: d.error }),
+      },
+    }
+  );
+}
+/** Why a delivery stopped when the step it waited on ended without completing. */
+function stoppedDeliveryError(d: Delivery, step?: Execution) {
+  const retry =
+    d.mode === "merge_main" ? "retry the merge to main" : "retry the review";
+  if (step?.status !== "paused")
+    return `The delivery's ${step?.kind ?? "next"} step is no longer running. ${retry[0].toUpperCase()}${retry.slice(1)} or cancel the delivery.`;
+  const cause = step.error
+    ? ` (${step.error.replace(/[.;].*$/s, "").slice(0, 200)})`
+    : "";
+  return `The ${step.kind} step was interrupted${cause}. Resume to continue it, ${retry}, or cancel the delivery.`;
+}
 export function inferIntent(text: string): Message["intent"] {
   if (
     /^(?:(?:please|can you|could you)\s+)?merge\b[\s\S]*\b(?:into|to)\s+(?:the\s+)?main\b/i.test(
@@ -483,15 +506,118 @@ export class Domain {
   }
   /** Whether resuming the session would restart one of its deliveries. */
   resumesDelivery(sessionId: string) {
-    const latest = this.store
-      .list("executions", { sessionId, limit: 500 })
-      .filter((e) => e.status !== "queued")
-      .at(-1);
+    const latest = this.lastFinished(sessionId);
     return (
       (!!latest?.deliveryId &&
-        (latest.status === "paused" || latest.status === "failed")) ||
+        (latest.status === "paused" || latest.status === "failed") &&
+        this.store.get("deliveries", latest.deliveryId)?.status ===
+          "blocked") ||
+      !!this.interruptedDelivery(sessionId) ||
       this.deliveryHeld(sessionId)
     );
+  }
+  /** The session's most recent execution that has started, however long its history. */
+  private lastFinished(sessionId: string) {
+    return this.store
+      .list("executions", { sessionId, newest: true, limit: 500 })
+      .find((e) => e.status !== "queued");
+  }
+  /** The session's delivery that is still requested: neither merged nor closed. */
+  openDelivery(sessionId: string) {
+    const [d] = this.store.list("deliveries", {
+      sessionId,
+      newest: true,
+      limit: 1,
+    });
+    return d && !["merged", "closed"].includes(d.status) ? d : undefined;
+  }
+  /** A delivery's most recent step, however long the session's history. */
+  private lastStep(d: Delivery) {
+    return this.store.list("executions", {
+      deliveryId: d.id,
+      newest: true,
+      limit: 1,
+    })[0];
+  }
+  /** Whether one of a delivery's steps is still queued or running. */
+  private stepPending(d: Delivery) {
+    return (["queued", "running"] as const).some(
+      (status) =>
+        this.store.list("executions", { deliveryId: d.id, status, limit: 1 })
+          .length > 0,
+    );
+  }
+  /**
+   * The step an open delivery last ran, when it was interrupted (worker
+   * shutdown, lease expiry, provider limit) instead of finishing. Resume
+   * continues it even after later ordinary turns.
+   */
+  interruptedDelivery(sessionId: string) {
+    const d = this.openDelivery(sessionId);
+    const e = d && this.lastStep(d);
+    return e?.status === "paused" ? e : undefined;
+  }
+  /**
+   * An integrating, reviewing or repairing delivery waits on a queued or
+   * running step. When that step stopped without completing (its lease
+   * expired, or the read-only lock paused it before it started), the delivery
+   * is blocked so the owner can resume, retry or cancel it instead of it
+   * waiting forever.
+   */
+  reconcileDeliveries(sessionId?: string) {
+    for (const status of ["integrating", "reviewing", "repairing"] as const)
+      for (const d of this.store.list("deliveries", {
+        status,
+        limit: 500,
+        ...(sessionId && { sessionId }),
+      })) {
+        if (this.stepPending(d)) continue;
+        const s = this.store.require("sessions", d.sessionId);
+        const value = this.store.put("deliveries", {
+          ...d,
+          status: "blocked",
+          error: stoppedDeliveryError(d, this.lastStep(d)),
+        });
+        this.store.event("delivery.updated", value, s.projectId, s.id);
+      }
+  }
+  /** Ends a stopped delivery without publishing so a new one can be requested. */
+  cancelDelivery(id: string, owner: string, requestId: string) {
+    const s = this.session(id, owner);
+    return this.store.dedupe(`delivery-cancel:${id}`, requestId, () => {
+      this.reconcileDeliveries(id);
+      const d = this.openDelivery(id);
+      ensure(d, "No pending delivery", 409);
+      ensure(
+        (d.status === "blocked" || d.status === "awaiting_input") &&
+          s.writer !== "delivery" &&
+          !this.stepPending(d),
+        "Wait for the running delivery step to stop before cancelling",
+        409,
+      );
+      ensure(
+        !d.prNumber,
+        "This delivery has a pull request; close it on GitHub to end the delivery",
+        409,
+      );
+      ensure(
+        !d.conflictPaths?.length,
+        "A merge is stopped mid-resolution; continue or retry it before cancelling",
+        409,
+      );
+      const value = this.store.put("deliveries", {
+        ...d,
+        status: "closed",
+        awaitingStep: undefined,
+        error: "Cancelled by the owner; nothing was published",
+      });
+      const current = this.store.require("sessions", id);
+      if (current.status === "question" && d.status === "awaiting_input")
+        this.store.put("sessions", { ...current, status: "idle" });
+      this.touch(this.store.require("sessions", id));
+      this.store.event("delivery.updated", value, s.projectId, id);
+      return value;
+    });
   }
   /**
    * A paused or blocked session holds delivery work that hasn't started; a new
@@ -885,6 +1011,7 @@ export class Domain {
           delivery: e.deliveryId
             ? this.store.require("deliveries", e.deliveryId)
             : undefined,
+          ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
         };
       }
       return null;
@@ -937,6 +1064,9 @@ export class Domain {
           s.id,
         );
       }
+    // Blocks the deliveries those steps belonged to, and any other delivery
+    // left waiting on a step that is no longer queued or running.
+    this.reconcileDeliveries();
   }
   leased(id: string, token: string) {
     const e = this.store.require("executions", id);
@@ -1517,13 +1647,15 @@ export class Domain {
         "Release manual control before resuming",
         409,
       );
+      this.reconcileDeliveries(id);
       // Only the most recently finished execution may resume; later successful work supersedes older failures.
-      const latest = this.store
-        .list("executions", { sessionId: id, limit: 500 })
-        .filter((e) => e.status !== "queued")
-        .at(-1);
+      const latest = this.lastFinished(id);
       if (latest && (latest.status === "paused" || latest.status === "failed"))
         this.requeue(latest);
+      // An interrupted delivery step is still requested work: ordinary turns
+      // since then don't supersede it, so Resume continues the delivery.
+      const interrupted = this.interruptedDelivery(id);
+      if (interrupted) this.requeue(interrupted);
       s.status = this.store.list("executions", {
         sessionId: id,
         status: "queued",
@@ -1581,8 +1713,10 @@ export class Domain {
     const d = e.deliveryId
       ? this.store.require("deliveries", e.deliveryId)
       : undefined;
-    // A delivery that has since been retried, published, merged or closed must not replay this older execution.
-    if (d && d.status !== "blocked") return false;
+    // A delivery that has since been retried, published, merged or closed must
+    // not replay this older execution, nor may a step its retry superseded.
+    if (d && (d.status !== "blocked" || this.lastStep(d)?.id !== e.id))
+      return false;
     this.store.put("executions", {
       ...e,
       status: "queued",
@@ -1591,8 +1725,8 @@ export class Domain {
       leaseToken: undefined,
       leaseExpiresAt: undefined,
     });
-    if (d)
-      this.store.put("deliveries", {
+    if (d) {
+      const value = this.store.put("deliveries", {
         ...d,
         status:
           e.kind === "integration"
@@ -1602,6 +1736,8 @@ export class Domain {
               : "repairing",
         error: undefined,
       });
+      this.store.event("delivery.updated", value, d.projectId, d.sessionId);
+    }
     return true;
   }
   invalidate(s: Session) {
@@ -1636,8 +1772,10 @@ export class Domain {
         sessionId: id,
         limit: 500,
       }),
+      // The latest 500, oldest first, so recovery controls see current steps.
       executions: this.store
-        .list("executions", { sessionId: id, limit: 500 })
+        .list("executions", { sessionId: id, newest: true, limit: 500 })
+        .reverse()
         .map((e) => this.publicExecution(e)),
       delivery: this.store
         .list("deliveries", { sessionId: id, limit: 500 })
@@ -1737,6 +1875,7 @@ export class Domain {
       })),
       environments: this.store
         .list("environments", { projectId: id, limit: 50, newest: true })
+        .reverse()
         .map((e) => ({
           id: e.id,
           status: e.status,
@@ -1751,6 +1890,7 @@ export class Domain {
         })),
       executions: this.store
         .list("executions", { projectId: id, limit: 500, newest: true })
+        .reverse()
         .slice(-30)
         .map((e) => ({
           id: e.id,
@@ -1766,6 +1906,7 @@ export class Domain {
         })),
       evidence: this.store
         .list("artifacts", { projectId: id, limit: 500, newest: true })
+        .reverse()
         .filter((a) => ["log", "test", "review", "screenshot"].includes(a.kind))
         .slice(-12)
         .map((a) => ({

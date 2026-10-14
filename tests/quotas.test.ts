@@ -8,6 +8,8 @@ import {
   parseCodexQuota,
   readClaudeQuota,
   readCodexQuota,
+  quotaFailureMessage,
+  publicQuotaFailure,
 } from "../server/quotas.ts";
 import {
   quotaRemaining,
@@ -221,7 +223,97 @@ test("Claude quota reads subscription usage without refreshing the login and kee
     write(Date.now() + 3600_000);
     await assert.rejects(
       readClaudeQuota(config, async () => new Response("", { status: 401 })),
-      /unavailable/,
+      /rejected.*401/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude quota errors preserve safe categories and discard raw provider details", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "quota-errors-"));
+  const file = resolve(root, "login.json");
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture",
+    claudeCredentialsFile: file,
+  };
+  try {
+    const failure = async (fetcher: typeof fetch) => {
+      try {
+        await readClaudeQuota(config, fetcher);
+        assert.fail("expected quota failure");
+      } catch (e) {
+        return quotaFailureMessage(e);
+      }
+    };
+    assert.match(
+      await failure(async () => {
+        throw new Error("unused");
+      }),
+      /missing/,
+    );
+    writeFileSync(file, '{"opaque-secret":');
+    assert.match(
+      await failure(async () => {
+        throw new Error("unused");
+      }),
+      /invalid/,
+    );
+    writeFileSync(
+      file,
+      JSON.stringify({
+        claudeAiOauth: { accessToken: {}, expiresAt: Date.now() + 3600000 },
+      }),
+    );
+    let called = false;
+    assert.match(
+      await failure(async () => {
+        called = true;
+        return Response.json({});
+      }),
+      /invalid/,
+    );
+    assert.equal(called, false);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "fixture-secret",
+          expiresAt: Date.now() + 3600000,
+        },
+      }),
+    );
+    const errors = [
+      await failure(async () => new Response("opaque-secret", { status: 401 })),
+      await failure(async () => new Response("opaque-secret", { status: 403 })),
+      await failure(async () => {
+        throw new TypeError("opaque-secret");
+      }),
+      await failure(async () => {
+        throw new DOMException("opaque-secret", "TimeoutError");
+      }),
+      await failure(async () => new Response("opaque-secret", { status: 503 })),
+      await failure(async () => new Response("opaque-secret", { status: 200 })),
+    ];
+    for (const pattern of [
+      /401/,
+      /403/,
+      /Cannot reach/,
+      /timed out/,
+      /failed.*503/,
+      /invalid quota/,
+    ])
+      assert.match(errors.shift()!, pattern);
+    const safe = await failure(
+      async () => new Response("opaque-secret", { status: 401 }),
+    );
+    assert.equal(publicQuotaFailure(safe), safe);
+    assert.doesNotMatch(publicQuotaFailure("opaque-secret"), /opaque-secret/);
+    assert.equal(
+      quotaFailureMessage(new Error("opaque-secret")),
+      "Quota refresh failed",
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

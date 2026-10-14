@@ -4,7 +4,7 @@ import { streamSSE } from "hono/streaming";
 import { getCookie, setCookie } from "hono/cookie";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { quotaReportSchema } from "./quotas.ts";
+import { quotaReportSchema, publicQuotaFailure } from "./quotas.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import { createActions, sessionPatch, settingsPatch } from "./actions.ts";
@@ -766,6 +766,14 @@ export function createApp(
       domain.retryDeliveryReview(c.req.param("id"), owner(c), b.requestId),
     );
   });
+  app.post("/api/sessions/:id/delivery/cancel", async (c) => {
+    const b = z
+      .object({ requestId: z.string().min(1).max(200) })
+      .parse(await c.req.json());
+    return c.json(
+      domain.cancelDelivery(c.req.param("id"), owner(c), b.requestId),
+    );
+  });
   app.post("/api/sessions/:id/preview", async (c) => {
     const s = session(c);
     ensure(config.previewOrigin, "Configure a separate preview origin");
@@ -1273,9 +1281,7 @@ export function createApp(
           ...report,
           buckets: report.error && previous ? previous.buckets : report.buckets,
           checkedAt: report.error ? previous?.checkedAt : report.checkedAt,
-          error: report.error
-            ? "Quota refresh failed. Last reported values may be out of date."
-            : undefined,
+          error: report.error ? publicQuotaFailure(report.error) : undefined,
         });
         store.event("quota.updated", { provider: report.provider });
         return value;

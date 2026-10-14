@@ -1101,7 +1101,7 @@ test("project diagnostics report the newest executions and evidence, not the fir
     store
       .list("artifacts", { sessionId: session.id, limit: 3, newest: true })
       .map((a) => a.content),
-    ["log 517", "log 518", "log 519"],
+    ["log 519", "log 518", "log 517"],
   );
 });
 

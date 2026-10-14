@@ -97,6 +97,54 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
     actualModel,
   };
 }
+/** A retry must not replay inference or a tool. Require explicit zero API time
+ * and usage, rather than interpreting missing metrics as zero. */
+export function preInferenceAuthFailure(harness: string, log: string): boolean {
+  if (harness !== "claude") return false;
+  let failed = false;
+  for (const line of log.split("\n")) {
+    if (!line.trim()) continue;
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!event || typeof event !== "object" || Array.isArray(event))
+      return false;
+    if (event.message?.content && !Array.isArray(event.message.content))
+      return false;
+    if (
+      event.type === "user" ||
+      event.type === "tool" ||
+      event.message?.content?.some?.((c: any) => c?.type !== "text") ||
+      (event.event?.content_block && event.event.content_block.type !== "text")
+    )
+      return false;
+    if (event.type === "result") {
+      const usage = event.usage;
+      if (
+        !event.is_error ||
+        event.duration_api_ms !== 0 ||
+        !usage ||
+        [
+          "input_tokens",
+          "output_tokens",
+          "cache_read_input_tokens",
+          "cache_creation_input_tokens",
+        ].some((k) => usage[k] !== 0) ||
+        Object.keys(event.modelUsage || {}).length ||
+        !/Failed to authenticate: OAuth session expired and could not be refreshed/i.test(
+          event.result || "",
+        )
+      )
+        return false;
+      failed = true;
+    }
+  }
+  return failed;
+}
+
 export function progressEvent(
   harness: Provider,
   line: string,
@@ -291,7 +339,7 @@ export function activityEvents(
     return [
       {
         kind: e.is_error ? "error" : "event",
-        title: `Finished: ${e.subtype ?? "result"}${e.num_turns ? ` after ${e.num_turns} turns` : ""}`,
+        title: `Finished: ${e.is_error ? "failed" : (e.subtype ?? "result")}${e.num_turns ? ` after ${e.num_turns} turns` : ""}`,
         detail: pretty(e),
       },
     ];

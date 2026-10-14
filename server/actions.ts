@@ -106,7 +106,7 @@ export function createActions(
       ),
     ].map((provider) => ({
       provider,
-      message: `${provider} subscription access needs attention. Sign in again, then retry affected sessions.`,
+      message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
     }));
     return {
       projects: store.list("projects", {
@@ -203,6 +203,12 @@ export function createActions(
     ensure(
       !s.activeExecutionId && s.writer !== "delivery",
       "Interrupt the current turn before changing session permissions or model",
+      409,
+    );
+    // The terminal stays open only while the session is unlocked.
+    ensure(
+      !(b.readOnly && !s.readOnly && s.writer === "owner"),
+      "Release manual control before enabling the read-only lock",
       409,
     );
     if (b.contextDocumentIds) {

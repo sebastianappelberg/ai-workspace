@@ -2,6 +2,99 @@ import { test, expect } from "./fixtures.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
 
+test("authentication failures offer diagnostics before requiring a new login", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const worker = { Authorization: "Bearer browser-worker" };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Authentication recovery" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Check authentication",
+        requestId: "auth-recovery",
+        model: { harness: "claude", model: "fixture-claude", effort: "high" },
+      },
+    })
+  ).json();
+  let selected: any;
+  for (let i = 0; i < 10; i++) {
+    const job = await (
+      await request.post("/api/worker/claim", { headers: worker, data: {} })
+    ).json();
+    expect(job).toBeTruthy();
+    if (job.session.id === session.id) {
+      selected = job;
+      break;
+    }
+    await request.post(`/api/worker/executions/${job.execution.id}/complete`, {
+      headers: worker,
+      data: {
+        leaseToken: job.execution.leaseToken,
+        status: "succeeded",
+        output: "Fixture complete",
+      },
+    });
+  }
+  expect(selected).toBeTruthy();
+  await request.post(
+    `/api/worker/executions/${selected.execution.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: selected.execution.leaseToken,
+        status: "failed",
+        error:
+          "Failed to authenticate: OAuth session expired and could not be refreshed",
+        output: "Authentication failed",
+      },
+    },
+  );
+  await page.goto("/");
+  await expect(
+    page.getByText(
+      "claude authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: project.id,
+      prompt: "Retry authentication",
+      requestId: "auth-recovery-success",
+      model: { harness: "claude", model: "fixture-claude", effort: "high" },
+    },
+  });
+  const recovered = await (
+    await request.post("/api/worker/claim", { headers: worker, data: {} })
+  ).json();
+  expect(recovered.execution.harness).toBe("claude");
+  await request.post(
+    `/api/worker/executions/${recovered.execution.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: recovered.execution.leaseToken,
+        status: "succeeded",
+        output: "Authentication recovered",
+      },
+    },
+  );
+  await expect(
+    page.getByText(/claude authentication failed in a session/),
+  ).toHaveCount(0);
+});
+
 test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
   page,
   request,
@@ -130,6 +223,187 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
   ).json();
   expect(released.session.writer).toBeNull();
   expect(released.environment.status).not.toBe("ready");
+});
+
+test("terminal shows why a shell is unavailable and retries only failures that can pass", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Terminal reasons" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Check terminal reasons",
+        requestId: "terminal-reasons",
+      },
+    })
+  ).json();
+  let connections = 0;
+  await page.routeWebSocket(
+    `**/api/sessions/${session.id}/terminal`,
+    (socket) => {
+      connections++;
+      if (connections === 1)
+        socket.close({ code: 4500, reason: "The shell exited (code 1)" });
+      else
+        socket.close({
+          code: 4403,
+          reason: "Disable the read-only lock to use the terminal",
+        });
+    },
+  );
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Take manual control", exact: true })
+    .click();
+  const rows = page.locator(".shell .xterm-rows");
+  await expect(rows).toContainText(
+    "The shell exited (code 1). Reconnecting to shell…",
+  );
+  await expect(rows).toContainText(
+    "Shell unavailable: Disable the read-only lock to use the terminal.",
+  );
+  await page.waitForTimeout(4000);
+  expect(connections).toBe(2);
+});
+
+test("a merge whose repair lost its worker lease shows why Merge to main is unavailable and recovers by resume or cancel", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Interrupted delivery" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  for (const legacy of [false, true]) {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          repositoryId: "repo",
+          prompt: legacy ? "Stuck repair" : "Interrupted repair",
+          requestId: `interrupted-${legacy}`,
+        },
+      })
+    ).json();
+    const step = async (data: object = {}) => {
+      const response = await request.post("/api/test/review-step", {
+        headers,
+        data: { sessionId: session.id, ...data },
+      });
+      expect(response.ok()).toBe(true);
+      return response.json();
+    };
+    await step();
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: session.title, exact: true })
+      .first()
+      .click();
+    const merge = page.getByRole("button", {
+      name: "Merge to main",
+      exact: true,
+    });
+    await merge.click();
+    const bar = page.locator(".delivery-bar");
+    await expect(bar).toContainText("integrating");
+    expect((await step({ conflictPaths: [] })).kind).toBe("integration");
+    expect(
+      (await step({ review: { passed: false, findings: ["Fix regression"] } }))
+        .kind,
+    ).toBe("review");
+    await expect(bar).toContainText("repairing");
+    expect(
+      (
+        await request.post("/api/test/lease", {
+          headers,
+          data: { sessionId: session.id },
+        })
+      ).ok(),
+    ).toBe(true);
+    const expired = await request.post("/api/test/expire-lease", {
+      headers,
+      data: { sessionId: session.id, legacy },
+    });
+    expect((await expired.json()).kind).toBe("repair");
+    await expect(merge).toBeDisabled();
+    await expect(merge).toHaveAttribute(
+      "title",
+      /resume, retry or cancel it below/,
+    );
+    const resume = bar.getByRole("button", {
+      name: "Resume repair",
+      exact: true,
+    });
+    await expect(resume).toBeVisible();
+    await expect(
+      bar.getByRole("button", { name: "Retry merge to main", exact: true }),
+    ).toBeVisible();
+    const cancel = bar.getByRole("button", {
+      name: "Cancel delivery",
+      exact: true,
+    });
+    await expect(cancel).toBeEnabled();
+    if (legacy) {
+      // Recovery from before deliveries were reconciled left it "repairing".
+      await expect(bar).toContainText("repairing");
+      await expect(bar).toContainText(
+        "The delivery's repair step is no longer running.",
+      );
+      await cancel.click();
+      await expect(bar).toContainText("closed");
+      await expect(bar).toContainText("Cancelled by the owner");
+      await expect(cancel).toHaveCount(0);
+      await expect(merge).toBeEnabled();
+    } else {
+      await expect(bar).toContainText("blocked");
+      await expect(bar).toContainText("The repair step was interrupted");
+      await resume.click();
+      await expect(bar).toContainText("repairing");
+      await expect(resume).toHaveCount(0);
+      expect((await step({ revision: "b".repeat(40) })).kind).toBe("repair");
+      expect(
+        (
+          await step({
+            revision: "b".repeat(40),
+            review: { passed: true, findings: [] },
+          })
+        ).kind,
+      ).toBe("review");
+      await expect(bar).toContainText("ready");
+    }
+  }
 });
 
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
@@ -725,6 +999,72 @@ test("session switching and reconnect preserve drafts and pinned panel", async (
     "Draft feedback that should survive switching",
   );
   await expect(page.getByLabel("Unpin supporting panel")).toBeVisible();
+});
+test("returning to a session shows it while its view reloads", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const garden = page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first();
+  const writing = page
+    .getByRole("button", { name: "Think through a writing tool", exact: true })
+    .first();
+  const heading = page.locator(".session-header h1");
+  // Pausing on a session loads its view before the click.
+  const sessionView = /\/api\/sessions\/[^/?]+$/;
+  const prefetched = page.waitForResponse((r) => sessionView.test(r.url()));
+  await garden.hover();
+  await prefetched;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(sessionView, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await garden.click();
+  await expect(heading).toHaveText("Explore a better garden planner");
+  await writing.click();
+  await expect(page.getByText("Opening session…")).toBeVisible();
+  await garden.click();
+  await expect(heading).toHaveText("Explore a better garden planner");
+  release();
+  await writing.click();
+  await expect(heading).toHaveText("Think through a writing tool");
+});
+test("a restored session waits for the workspace state before opening", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (s: { title: string }) => s.title === "Explore a better garden planner",
+  );
+  await page.addInitScript((id) => {
+    localStorage.setItem("selected-session", id);
+  }, garden.id);
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/state", async (route) => {
+    await held;
+    await route.continue();
+  });
+  const viewed = page.waitForResponse((r) =>
+    r.url().endsWith(`/api/sessions/${garden.id}`),
+  );
+  await page.goto("/");
+  await viewed;
+  await expect(page.getByText("Opening session…")).toBeVisible();
+  release();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Explore a better garden planner",
+  );
+  expect(errors).toEqual([]);
 });
 test("background progress preserves ordering, focus and pinned result", async ({
   page,
@@ -1389,6 +1729,11 @@ test("account quota displays remaining windows and resets, labels stale data, an
     codex.getByText("64% last reported remaining", { exact: true }),
   ).toBeVisible();
   await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  const authError = "Claude usage endpoint rejected the login (HTTP 401).";
+  await publish({ provider: "claude", buckets: [], error: authError });
+  await expect(
+    dialog.getByRole("region", { name: "Claude quota" }).getByText(authError),
+  ).toBeVisible();
   await publish({
     ...report,
     checkedAt: new Date().toISOString(),

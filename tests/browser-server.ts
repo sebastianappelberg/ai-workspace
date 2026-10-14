@@ -308,6 +308,43 @@ app.post("/api/test/lease", async (c) => {
   );
   return c.json(leased);
 });
+// The worker stops heartbeating a session's running step; recovery runs as on the next claim.
+// legacy leaves the delivery as recovery left it before deliveries were reconciled.
+app.post("/api/test/expire-lease", async (c) => {
+  const { sessionId, legacy } = await c.req.json();
+  const session = domain.session(sessionId, "local-owner");
+  const execution = store
+    .list("executions", { sessionId, status: "running" })
+    .at(0);
+  if (!execution) return c.json({ error: "No running execution" }, 409);
+  if (legacy) {
+    store.put("executions", {
+      ...execution,
+      status: "paused",
+      error: "Worker lease expired; resume to reconcile saved results",
+      leaseToken: undefined,
+    });
+    store.put("sessions", {
+      ...session,
+      status: "idle",
+      writer: null,
+      activeExecutionId: undefined,
+    });
+    store.event(
+      "execution.paused",
+      { id: execution.id },
+      session.projectId,
+      sessionId,
+    );
+  } else {
+    store.put("executions", {
+      ...execution,
+      leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
+    });
+    store.transaction(() => domain.recover());
+  }
+  return c.json({ id: execution.id, kind: execution.kind });
+});
 app.post("/api/test/main-push", async (c) => {
   const { sessionId } = await c.req.json();
   const view = domain.view(sessionId, "local-owner");

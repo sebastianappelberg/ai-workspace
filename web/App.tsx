@@ -420,8 +420,50 @@ export default function App() {
     refreshing = useRef(false),
     pending = useRef(false),
     cursor = useRef(0),
-    watchTurns = useRef(turnWatcher(setSelected));
+    watchTurns = useRef(turnWatcher(setSelected)),
+    // Recently opened sessions, oldest first, shown at once when the owner
+    // returns to them while a fresh view loads.
+    views = useRef(new Map<string, SessionView>()),
+    loading = useRef(new Map<string, Promise<SessionView>>()),
+    prefetchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   selectedRef.current = selected;
+  /** Caches a loaded view and shows it if its session is open, unless a newer one is known. */
+  function remember(next: SessionView) {
+    const id = next.session.id,
+      known = views.current.get(id);
+    if (known && known.cursor > next.cursor) return known;
+    views.current.delete(id);
+    views.current.set(id, next);
+    // Views carry artifact content, so only a few stay cached.
+    for (const old of views.current.keys())
+      if (views.current.size > 8 && old !== selectedRef.current)
+        views.current.delete(old);
+    if (selectedRef.current === id) setView(next);
+    return next;
+  }
+  /** Loads a session's view, sharing a request already under way. */
+  function load(id: string) {
+    let request = loading.current.get(id);
+    if (!request) {
+      request = api<SessionView>(`/sessions/${id}`)
+        .then(remember)
+        .finally(() => loading.current.delete(id));
+      loading.current.set(id, request);
+    }
+    return request;
+  }
+  // Pausing on a session that isn't cached loads it before the click.
+  const prefetch = (id: string) => ({
+    onPointerEnter: () => {
+      clearTimeout(prefetchTimer.current);
+      if (!views.current.has(id))
+        prefetchTimer.current = setTimeout(
+          () => void load(id).catch(() => {}),
+          120,
+        );
+    },
+    onPointerLeave: () => clearTimeout(prefetchTimer.current),
+  });
   async function refresh() {
     if (refreshing.current) {
       pending.current = true;
@@ -429,15 +471,15 @@ export default function App() {
     }
     refreshing.current = true;
     try {
+      // The open session's view loads alongside the state, not after it.
+      const id = selectedRef.current,
+        viewing = id ? api<SessionView>(`/sessions/${id}`) : undefined;
+      viewing?.catch(() => {});
       const next = await api<State>("/state");
       setState(next);
       watchTurns.current(next.sessions);
       cursor.current = Math.max(cursor.current, next.cursor);
-      const id = selectedRef.current;
-      if (id) {
-        const nextView = await api<SessionView>(`/sessions/${id}`);
-        if (selectedRef.current === id) setView(nextView);
-      } else setView(undefined);
+      if (viewing) remember(await viewing);
     } catch (e) {
       setError(String((e as Error).message));
     } finally {
@@ -481,9 +523,16 @@ export default function App() {
         ),
       );
     } else localStorage.removeItem("selected-session");
-    // A session just started arrives with its view already loaded.
-    setView((v) => (v?.session.id === selected ? v : undefined));
-    void refresh();
+    // A session just started arrives with its view already loaded; one opened
+    // before shows its cached view while the current one loads.
+    setView((v) =>
+      v?.session.id === selected
+        ? v
+        : selected
+          ? views.current.get(selected)
+          : undefined,
+    );
+    if (selected) void load(selected).catch((e) => setError(String(e.message)));
   }, [selected]);
   // Viewing a session's project makes it the one new work starts in.
   useEffect(() => {
@@ -548,6 +597,8 @@ export default function App() {
     }
   }
   function choose(id: string) {
+    const cached = views.current.get(id);
+    if (cached) setView(cached);
     setSelected(id);
     setDialog(null);
     setNavOpen(false);
@@ -592,7 +643,7 @@ export default function App() {
         JSON.stringify({ ...defaults, mode: b.mode }),
       );
       // Open the new session with its prompt showing, not a loading screen.
-      setView(await api<SessionView>(`/sessions/${sessionId}`));
+      setView(remember(await api<SessionView>(`/sessions/${sessionId}`)));
       choose(sessionId);
     });
   }
@@ -716,6 +767,7 @@ export default function App() {
                     aria-label={s.title}
                     className={`session-link ${selected === s.id ? "selected" : ""}`}
                     onClick={() => choose(s.id)}
+                    {...prefetch(s.id)}
                   >
                     <StatusDot session={s} state={state!} />
                     <span className="sidebar-text">{s.title}</span>
@@ -839,7 +891,11 @@ export default function App() {
                   Needs your attention <span>{notices.length}</span>
                 </h2>
                 {notices.map((s) => (
-                  <button key={s.id} onClick={() => choose(s.id)}>
+                  <button
+                    key={s.id}
+                    onClick={() => choose(s.id)}
+                    {...prefetch(s.id)}
+                  >
                     <span className={`status-dot ${s.status}`} />
                     <div>
                       <strong>{s.title}</strong>
@@ -924,7 +980,11 @@ export default function App() {
                       .filter((s) => s.projectId === p.id)
                       .slice(0, 4)
                       .map((s) => (
-                        <button key={s.id} onClick={() => choose(s.id)}>
+                        <button
+                          key={s.id}
+                          onClick={() => choose(s.id)}
+                          {...prefetch(s.id)}
+                        >
                           <StatusDot session={s} state={state!} />
                           <span>{s.title}</span>
                           <small>{s.status}</small>
@@ -949,11 +1009,12 @@ export default function App() {
               Back to the overview
             </button>
           </div>
-        ) : view && view.session.id === selected ? (
+        ) : view && view.session.id === selected && project ? (
+          // A view can arrive before the first state; it waits for its project.
           <Workbench
             key={selected}
             view={view}
-            project={project!}
+            project={project}
             state={state!}
             action={action}
             refresh={refresh}
@@ -2751,6 +2812,7 @@ function Workbench({
   nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
+  const recovery = deliveryRecovery(view);
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
@@ -3572,7 +3634,17 @@ function Workbench({
                           Release control
                         </button>
                       </div>
-                      <Shell sessionId={s.id} />
+                      {s.readOnly ? (
+                        <div className="empty">
+                          <h3>The read-only lock is on.</h3>
+                          <p>
+                            Turn off the read-only lock in Context → Advanced
+                            settings to open the shell.
+                          </p>
+                        </div>
+                      ) : (
+                        <Shell sessionId={s.id} />
+                      )}
                     </>
                   ) : (
                     <div className="empty">
@@ -3843,7 +3915,18 @@ function Workbench({
                   Previous independent review reused; code is unchanged.
                 </small>
               )}
-              {view.delivery.status === "blocked" && (
+              {recovery.interrupted && (
+                <button
+                  disabled={!!s.writer || !!s.activeExecutionId}
+                  title="Continue the interrupted delivery step"
+                  onClick={() =>
+                    void action(() => api(path + "/resume", "POST"))
+                  }
+                >
+                  Resume {recovery.interrupted.kind}
+                </button>
+              )}
+              {(view.delivery.status === "blocked" || recovery.stalled) && (
                 <button
                   disabled={
                     s.readOnly ||
@@ -3864,7 +3947,31 @@ function Workbench({
                     : "Review and retry PR"}
                 </button>
               )}
-              {view.delivery.error && <p>{view.delivery.error}</p>}
+              {recovery.cancellable && (
+                <button
+                  disabled={!!s.activeExecutionId || s.writer === "delivery"}
+                  title="End this delivery without publishing"
+                  onClick={() =>
+                    void action(() =>
+                      api(path + "/delivery/cancel", "POST", {
+                        requestId: uuid(),
+                      }),
+                    )
+                  }
+                >
+                  Cancel delivery
+                </button>
+              )}
+              {view.delivery.error ? (
+                <p>{view.delivery.error}</p>
+              ) : (
+                recovery.stalled && (
+                  <p>
+                    The delivery's {recovery.step?.kind ?? "next"} step is no
+                    longer running.
+                  </p>
+                )
+              )}
               {view.delivery.prNumber && (
                 <PRSummary
                   path={path}
@@ -4113,6 +4220,29 @@ function ChangeSummary({ view }: { view: SessionView }) {
     </section>
   );
 }
+/**
+ * How an open delivery can be recovered once the step it waits on has stopped:
+ * an interrupted step resumes, and a stopped delivery retries or is cancelled.
+ */
+function deliveryRecovery(view: SessionView) {
+  const d = view.delivery;
+  if (!d || ["merged", "closed"].includes(d.status)) return {};
+  const steps = view.executions.filter((e) => e.deliveryId === d.id);
+  const step = steps.at(-1);
+  // The server blocks such a delivery once the worker reconciles it.
+  const stalled =
+    ["integrating", "reviewing", "repairing"].includes(d.status) &&
+    !steps.some((e) => e.status === "queued" || e.status === "running");
+  const stopped =
+    stalled || d.status === "blocked" || d.status === "awaiting_input";
+  return {
+    step,
+    stalled,
+    stopped,
+    interrupted: stopped && step?.status === "paused" ? step : undefined,
+    cancellable: stopped && !d.prNumber && !d.conflictPaths?.length,
+  };
+}
 /** Whether the session's code still matches its last direct merge to main. */
 function mergedToMain(view: SessionView) {
   const d = view.delivery;
@@ -4136,6 +4266,7 @@ function DeliveryActions({
   const delivering =
     !!view.delivery && !["merged", "closed"].includes(view.delivery.status);
   const onMain = mergedToMain(view) === "current";
+  const recovery = deliveryRecovery(view);
   const run = (
     event: { currentTarget: HTMLElement },
     fn: () => Promise<unknown>,
@@ -4207,7 +4338,9 @@ function DeliveryActions({
         title={
           onMain
             ? "Already on main; make new changes to merge again"
-            : "Integrate GitHub main, review changed code, and push to main"
+            : delivering
+              ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
+              : "Integrate GitHub main, review changed code, and push to main"
         }
         disabled={s.readOnly || !s.repositoryId || busy || delivering || onMain}
         onClick={() =>

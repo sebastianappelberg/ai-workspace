@@ -173,6 +173,34 @@ test("manual writes require handoff, and checkpoints fence editing periods", asy
   assert.equal(store.list("checkpoints", { sessionId: session.id }).length, 2);
   assert.equal(calls.filter((c) => c.op === "write").length, 1);
 });
+test("the read-only lock cannot close a held terminal, but can always be lifted", async () => {
+  const { request, session, store } = setup();
+  await request(`/api/sessions/${session.id}/control`, "POST");
+  const lock = await request(`/api/sessions/${session.id}`, "PATCH", {
+    readOnly: true,
+  });
+  assert.equal(lock.status, 409);
+  assert.match((await lock.json()).error, /Release manual control/);
+  assert.equal(store.require("sessions", session.id).readOnly, false);
+  // Sessions locked under manual control before this check can be unlocked.
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  const unlock = await request(`/api/sessions/${session.id}`, "PATCH", {
+    readOnly: false,
+  });
+  assert.equal(unlock.status, 200);
+  await request(`/api/sessions/${session.id}/control`, "DELETE");
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}`, "PATCH", {
+        readOnly: true,
+      })
+    ).status,
+    200,
+  );
+});
 test("preview tokens bind a session and port, expire, and use separate hosts", async () => {
   const { request, session, store, app } = setup();
   await request(`/api/sessions/${session.id}/environment/prepare`, "POST");
@@ -613,6 +641,18 @@ test("only the authenticated worker reports quota; failed refreshes preserve sna
     assert.equal(snapshot.checkedAt, checkedAt);
     assert.deepEqual(snapshot.buckets, report.buckets);
     assert.ok(!JSON.stringify(snapshot).includes("private-internal-error"));
+    const safeError = "Claude usage endpoint rejected the login (HTTP 401).";
+    await request(
+      "/api/worker/quotas",
+      "POST",
+      { provider: "claude", buckets: [], error: safeError },
+      headers,
+    );
+    const updated = await (await request("/api/state")).json();
+    assert.equal(
+      updated.quotas.find((q: any) => q.provider === "claude").error,
+      safeError,
+    );
     const invalid = {
       ...report,
       buckets: [

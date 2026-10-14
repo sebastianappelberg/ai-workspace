@@ -54,13 +54,14 @@ export class Store {
       executionId?: string;
       ownerId?: string;
       documentId?: string;
+      deliveryId?: string;
       status?: string;
       archived?: boolean;
       /** Sessions whose project is (not) archived. */
       projectArchived?: boolean;
       limit?: number;
       offset?: number;
-      /** Take the most recent records, still returned oldest first. */
+      /** Most recently created first, for records ordered by creation. */
       newest?: boolean;
     } = {},
   ): Tables[K][] {
@@ -72,6 +73,7 @@ export class Store {
       "executionId",
       "ownerId",
       "documentId",
+      "deliveryId",
       "status",
     ] as const)
       if (filter[k] !== undefined) {
@@ -92,13 +94,12 @@ export class Store {
         : filter.newest
           ? "rowid DESC"
           : "rowid";
-    const rows = this.db
+    return this.db
       .prepare(
         `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
       )
       .all(...values, Math.min(filter.limit ?? 100, 500), filter.offset ?? 0)
       .map((r) => JSON.parse(String(r.data)));
-    return filter.newest && order === "rowid DESC" ? rows.reverse() : rows;
   }
   count(kind: keyof Tables, sessionId: string): number {
     return Number(
