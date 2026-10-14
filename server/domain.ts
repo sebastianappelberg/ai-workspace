@@ -521,8 +521,28 @@ export class Domain {
   }
   /** The session's delivery that is still requested: neither merged nor closed. */
   openDelivery(sessionId: string) {
-    const d = this.store.list("deliveries", { sessionId, limit: 500 }).at(-1);
+    const [d] = this.store.list("deliveries", {
+      sessionId,
+      newest: true,
+      limit: 1,
+    });
     return d && !["merged", "closed"].includes(d.status) ? d : undefined;
+  }
+  /** A delivery's most recent step, however long the session's history. */
+  private lastStep(d: Delivery) {
+    return this.store.list("executions", {
+      deliveryId: d.id,
+      newest: true,
+      limit: 1,
+    })[0];
+  }
+  /** Whether one of a delivery's steps is still queued or running. */
+  private stepPending(d: Delivery) {
+    return (["queued", "running"] as const).some(
+      (status) =>
+        this.store.list("executions", { deliveryId: d.id, status, limit: 1 })
+          .length > 0,
+    );
   }
   /**
    * The step an open delivery last ran, when it was interrupted (worker
@@ -531,11 +551,7 @@ export class Domain {
    */
   interruptedDelivery(sessionId: string) {
     const d = this.openDelivery(sessionId);
-    if (!d) return;
-    const e = this.store
-      .list("executions", { sessionId, limit: 500 })
-      .filter((x) => x.deliveryId === d.id)
-      .at(-1);
+    const e = d && this.lastStep(d);
     return e?.status === "paused" ? e : undefined;
   }
   /**
@@ -552,16 +568,12 @@ export class Domain {
         limit: 500,
         ...(sessionId && { sessionId }),
       })) {
-        const steps = this.store
-          .list("executions", { sessionId: d.sessionId, limit: 500 })
-          .filter((e) => e.deliveryId === d.id);
-        if (steps.some((e) => e.status === "queued" || e.status === "running"))
-          continue;
+        if (this.stepPending(d)) continue;
         const s = this.store.require("sessions", d.sessionId);
         const value = this.store.put("deliveries", {
           ...d,
           status: "blocked",
-          error: stoppedDeliveryError(d, steps.at(-1)),
+          error: stoppedDeliveryError(d, this.lastStep(d)),
         });
         this.store.event("delivery.updated", value, s.projectId, s.id);
       }
@@ -575,7 +587,8 @@ export class Domain {
       ensure(d, "No pending delivery", 409);
       ensure(
         (d.status === "blocked" || d.status === "awaiting_input") &&
-          s.writer !== "delivery",
+          s.writer !== "delivery" &&
+          !this.stepPending(d),
         "Wait for the running delivery step to stop before cancelling",
         409,
       );

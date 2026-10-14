@@ -872,3 +872,46 @@ test("a stopped delivery can be cancelled, never a running or published one, and
     f.store.close();
   }
 });
+
+test("delivery steps are found beyond the first 500 executions, so long sessions neither block nor cancel queued work", () => {
+  const f = domainFixture();
+  try {
+    const [first] = f.store.list("executions", { sessionId: f.session.id });
+    for (let i = 0; i < 600; i++)
+      f.store.put("executions", { ...first, ...entity() });
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.store.transaction(() => f.domain.recover());
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    // A delivery recorded as stopped while its step is still queued keeps that work fenced.
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "blocked",
+    });
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "queued"),
+      /Wait for the running delivery step/,
+    );
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "integrating",
+    });
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    assert.equal(integration.execution.deliveryId, d.id);
+    assert.throws(
+      () => f.domain.cancelDelivery(f.session.id, "owner", "running"),
+      /Wait for the running delivery step/,
+    );
+    expireLease(f, integration);
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    assert.equal(
+      f.domain.interruptedDelivery(f.session.id)?.id,
+      integration.execution.id,
+    );
+    f.domain.resume(f.session.id, "owner");
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    assert.equal(f.domain.claim()!.execution.id, integration.execution.id);
+  } finally {
+    f.store.close();
+  }
+});
