@@ -146,238 +146,274 @@ async function setup(worker?: (ws: WebSocket) => void) {
   };
 }
 
-test("the owner's terminal reaches the worker under local cookie sign-in", async () => {
-  const t = await setup((ws) => {
-    ws.send("$ ");
-    ws.on("message", (data) => ws.send(`echo:${data}`));
-  });
-  try {
-    const result = await t.connect(undefined, '{"input":"ls\\n"}');
-    assert.equal(result.code, 1000);
-    assert.equal(result.received, '$ echo:{"input":"ls\\n"}');
-    assert.deepEqual(t.contacted, [`Bearer ${config.workerToken}`]);
-  } finally {
-    t.close();
-  }
-});
-
-test("terminal refusals reach the browser as reasons instead of dropped sockets", async () => {
-  const t = await setup(() => assert.fail("The worker must not be reached"));
-  try {
-    const locked = await (() => {
-      t.store.put("sessions", { ...t.session, readOnly: true });
-      return t.connect();
-    })();
-    assert.deepEqual(
-      [locked.code, locked.reason],
-      [terminalClose.denied, "Disable the read-only lock to use the terminal"],
-    );
-    t.store.put("sessions", { ...t.session, writer: null });
-    const released = await t.connect();
-    assert.deepEqual(
-      [released.code, released.reason],
-      [terminalClose.denied, "Take manual control to use the terminal"],
-    );
-    t.store.put("sessions", t.session);
-    const signedOut = await t.connect({ origin: config.origin });
-    assert.deepEqual(
-      [signedOut.code, signedOut.reason],
-      [terminalClose.denied, "Sign in again to use the terminal"],
-    );
-    const foreign = await t.connect({ origin: "http://evil.example", cookie });
-    assert.equal(foreign.code, terminalClose.denied);
-    assert.match(foreign.reason, /workbench's own address/);
-    assert.equal(t.contacted.length, 0);
-    for (const r of [locked, released, signedOut, foreign])
-      assert.equal(terminalRetries(r.code), false);
-  } finally {
-    t.close();
-  }
-});
-
-test("worker failures and shell exits are reported and retried", async () => {
-  const unreachable = await setup();
-  try {
-    const r = await unreachable.connect();
-    assert.equal(r.code, terminalClose.unavailable);
-    assert.match(r.reason, /^Terminal service unreachable: .*ECONNREFUSED/);
-    assert.equal(terminalRetries(r.code), true);
-  } finally {
-    unreachable.close();
-  }
-  const exiting = await setup((ws) => {
-    ws.send("Error response from daemon: container is not running\n");
-    ws.close(terminalClose.exited, "The shell exited (code 1)");
-  });
-  try {
-    const r = await exiting.connect();
-    assert.equal(
-      r.received,
-      "Error response from daemon: container is not running\n",
-    );
-    assert.deepEqual(
-      [r.code, r.reason],
-      [terminalClose.exited, "The shell exited (code 1)"],
-    );
-    assert.equal(terminalRetries(r.code), true);
-  } finally {
-    exiting.close();
-  }
-  // An abnormal worker close cannot be forwarded as-is.
-  const dropped = await setup((ws) => ws.terminate());
-  try {
-    const r = await dropped.connect();
-    assert.deepEqual(
-      [r.code, r.reason],
-      [terminalClose.unavailable, "The terminal service closed the connection"],
-    );
-  } finally {
-    dropped.close();
-  }
-});
-
-test("a shell that cannot start closes its clients with the failure, and release says so", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-terminal-"));
-  mkdirSync(resolve(root, "logs"));
-  const runtime = { name: (id: string) => id, directory: () => root };
-  const server = createServer(),
-    sockets = new WebSocketServer({ server });
-  const port = await listen(server);
-  const attach = (terminals: Terminals) => {
-    sockets.removeAllListeners("connection");
-    sockets.on("connection", (ws) => terminals.attach("session", ws));
-    return open(`ws://127.0.0.1:${port}`, {});
-  };
-  try {
-    const failing = new Terminals(runtime, () => [
-      process.execPath,
-      [
-        "-e",
-        "process.stderr.write('Error response from daemon: container is not running\\n'); process.exit(1)",
-      ],
-    ]);
-    const failed = await attach(failing);
-    assert.match(failed.received, /container is not running/);
-    assert.deepEqual(
-      [failed.code, failed.reason],
-      [terminalClose.exited, "The shell exited (code 1)"],
-    );
-    assert.equal(failing.active("session"), false);
-
-    const lasting = new Terminals(runtime, () => [
-      process.execPath,
-      ["-e", "process.stdout.write('$ '); process.stdin.resume()"],
-    ]);
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
-    sockets.removeAllListeners("connection");
-    sockets.on("connection", (socket) => lasting.attach("session", socket));
-    const closed = new Promise<[number, string]>((done) =>
-      ws.on("close", (code, reason) => done([code, reason.toString()])),
-    );
-    await new Promise<void>((done) =>
-      ws.on("message", (data) => data.toString() === "$ " && done()),
-    );
-    await lasting.close("session");
-    assert.deepEqual(await closed, [
-      terminalClose.denied,
-      "Manual control was released",
-    ]);
-  } finally {
-    for (const ws of sockets.clients) ws.terminate();
-    server.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("malformed frames on refused or accepted terminal sockets end only that connection", async () => {
-  const t = await setup((ws) => {
-    ws.send("$ ");
-    ws.on("message", (data) => ws.send(`echo:${data}`));
-  });
-  const path = `/api/sessions/${t.session.id}/terminal`;
-  try {
-    const foreign = await malformed(t.port, path, {
-      Origin: "http://evil.example",
+test(
+  "the owner's terminal reaches the worker under local cookie sign-in",
+  { timeout: 10_000 },
+  async () => {
+    const t = await setup((ws) => {
+      ws.send("$ ");
+      ws.on("message", (data) => ws.send(`echo:${data}`));
     });
-    assert.match(foreign, /^HTTP\/1\.1 101/);
-    t.store.put("sessions", { ...t.session, writer: null });
-    await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
-    t.store.put("sessions", t.session);
-    await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
-    // The application still serves its owner.
-    const result = await t.connect();
-    assert.equal(result.received, "$ ");
-  } finally {
-    t.close();
-  }
-});
+    try {
+      const result = await t.connect(undefined, '{"input":"ls\\n"}');
+      assert.equal(result.code, 1000);
+      assert.equal(result.received, '$ echo:{"input":"ls\\n"}');
+      assert.deepEqual(t.contacted, [`Bearer ${config.workerToken}`]);
+    } finally {
+      t.close();
+    }
+  },
+);
 
-test("the worker refuses with reasons and survives malformed frames", async () => {
-  let session = {
-    id: "session",
-    writer: "owner",
-    readOnly: false,
-  } as any;
-  const attached: string[] = [];
-  const server = createServer();
-  server.on(
-    "upgrade",
-    workerTerminalUpgrade({
-      token: "worker-test-secret",
-      sockets: new WebSocketServer({ noServer: true }),
-      session: async (id) => {
-        if (id !== session.id) throw new Error("Session not found");
-        return session;
-      },
-      attach: (id, ws) => {
-        attached.push(id);
-        ws.send("$ ");
-      },
-      close: async () => {},
-    }),
-  );
-  const port = await listen(server);
-  const url = (id = "session") => `ws://127.0.0.1:${port}/terminal/${id}`;
-  const authorized = { Authorization: "Bearer worker-test-secret" };
-  try {
-    const wrong = await open(url(), { Authorization: "Bearer wrong" });
-    assert.deepEqual(
-      [wrong.code, wrong.reason],
-      [
+test(
+  "terminal refusals reach the browser as reasons instead of dropped sockets",
+  { timeout: 10_000 },
+  async () => {
+    const t = await setup(() => assert.fail("The worker must not be reached"));
+    try {
+      const locked = await (() => {
+        t.store.put("sessions", { ...t.session, readOnly: true });
+        return t.connect();
+      })();
+      assert.deepEqual(
+        [locked.code, locked.reason],
+        [
+          terminalClose.denied,
+          "Disable the read-only lock to use the terminal",
+        ],
+      );
+      t.store.put("sessions", { ...t.session, writer: null });
+      const released = await t.connect();
+      assert.deepEqual(
+        [released.code, released.reason],
+        [terminalClose.denied, "Take manual control to use the terminal"],
+      );
+      t.store.put("sessions", t.session);
+      const signedOut = await t.connect({ origin: config.origin });
+      assert.deepEqual(
+        [signedOut.code, signedOut.reason],
+        [terminalClose.denied, "Sign in again to use the terminal"],
+      );
+      const foreign = await t.connect({
+        origin: "http://evil.example",
+        cookie,
+      });
+      assert.equal(foreign.code, terminalClose.denied);
+      assert.match(foreign.reason, /workbench's own address/);
+      assert.equal(t.contacted.length, 0);
+      for (const r of [locked, released, signedOut, foreign])
+        assert.equal(terminalRetries(r.code), false);
+    } finally {
+      t.close();
+    }
+  },
+);
+
+test(
+  "worker failures and shell exits are reported and retried",
+  { timeout: 10_000 },
+  async () => {
+    const unreachable = await setup();
+    try {
+      const r = await unreachable.connect();
+      assert.equal(r.code, terminalClose.unavailable);
+      assert.match(r.reason, /^Terminal service unreachable: .*ECONNREFUSED/);
+      assert.equal(terminalRetries(r.code), true);
+    } finally {
+      unreachable.close();
+    }
+    const exiting = await setup((ws) => {
+      ws.send("Error response from daemon: container is not running\n");
+      ws.close(terminalClose.exited, "The shell exited (code 1)");
+    });
+    try {
+      const r = await exiting.connect();
+      assert.equal(
+        r.received,
+        "Error response from daemon: container is not running\n",
+      );
+      assert.deepEqual(
+        [r.code, r.reason],
+        [terminalClose.exited, "The shell exited (code 1)"],
+      );
+      assert.equal(terminalRetries(r.code), true);
+    } finally {
+      exiting.close();
+    }
+    // An abnormal worker close cannot be forwarded as-is.
+    const dropped = await setup((ws) => ws.terminate());
+    try {
+      const r = await dropped.connect();
+      assert.deepEqual(
+        [r.code, r.reason],
+        [
+          terminalClose.unavailable,
+          "The terminal service closed the connection",
+        ],
+      );
+    } finally {
+      dropped.close();
+    }
+  },
+);
+
+test(
+  "a shell that cannot start closes its clients with the failure, and release says so",
+  { timeout: 10_000 },
+  async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-terminal-"));
+    mkdirSync(resolve(root, "logs"));
+    const runtime = { name: (id: string) => id, directory: () => root };
+    const server = createServer(),
+      sockets = new WebSocketServer({ server });
+    const port = await listen(server);
+    const attach = (terminals: Terminals) => {
+      sockets.removeAllListeners("connection");
+      sockets.on("connection", (ws) => terminals.attach("session", ws));
+      return open(`ws://127.0.0.1:${port}`, {});
+    };
+    try {
+      const failing = new Terminals(runtime, () => [
+        process.execPath,
+        [
+          "-e",
+          "process.stderr.write('Error response from daemon: container is not running\\n'); process.exit(1)",
+        ],
+      ]);
+      const failed = await attach(failing);
+      assert.match(failed.received, /container is not running/);
+      assert.deepEqual(
+        [failed.code, failed.reason],
+        [terminalClose.exited, "The shell exited (code 1)"],
+      );
+      assert.equal(failing.active("session"), false);
+
+      const lasting = new Terminals(runtime, () => [
+        process.execPath,
+        ["-e", "process.stdout.write('$ '); process.stdin.resume()"],
+      ]);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      sockets.removeAllListeners("connection");
+      sockets.on("connection", (socket) => lasting.attach("session", socket));
+      const closed = new Promise<[number, string]>((done) =>
+        ws.on("close", (code, reason) => done([code, reason.toString()])),
+      );
+      await new Promise<void>((done) =>
+        ws.on("message", (data) => data.toString() === "$ " && done()),
+      );
+      await lasting.close("session");
+      assert.deepEqual(await closed, [
         terminalClose.denied,
-        "The worker rejected the application's credentials",
-      ],
+        "Manual control was released",
+      ]);
+    } finally {
+      for (const ws of sockets.clients) ws.terminate();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "malformed frames on refused or accepted terminal sockets end only that connection",
+  { timeout: 10_000 },
+  async () => {
+    const t = await setup((ws) => {
+      ws.send("$ ");
+      ws.on("message", (data) => ws.send(`echo:${data}`));
+    });
+    const path = `/api/sessions/${t.session.id}/terminal`;
+    try {
+      const foreign = await malformed(t.port, path, {
+        Origin: "http://evil.example",
+      });
+      assert.match(foreign, /^HTTP\/1\.1 101/);
+      t.store.put("sessions", { ...t.session, writer: null });
+      await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
+      t.store.put("sessions", t.session);
+      await malformed(t.port, path, { Origin: config.origin, Cookie: cookie });
+      // The application still serves its owner.
+      const result = await t.connect(undefined, '{"input":"ls\\n"}');
+      assert.equal(result.received, '$ echo:{"input":"ls\\n"}');
+    } finally {
+      t.close();
+    }
+  },
+);
+
+test(
+  "the worker refuses with reasons and survives malformed frames",
+  { timeout: 10_000 },
+  async () => {
+    let session = {
+      id: "session",
+      writer: "owner",
+      readOnly: false,
+    } as any;
+    const attached: string[] = [];
+    const server = createServer();
+    server.on(
+      "upgrade",
+      workerTerminalUpgrade({
+        token: "worker-test-secret",
+        sockets: new WebSocketServer({ noServer: true }),
+        session: async (id) => {
+          if (id !== session.id) throw new Error("Session not found");
+          return session;
+        },
+        attach: (id, ws) => {
+          attached.push(id);
+          ws.send("$ ");
+        },
+        close: async () => {},
+      }),
     );
-    const missing = await open(url("other"), authorized);
-    assert.deepEqual(
-      [missing.code, missing.reason],
-      [
-        terminalClose.unavailable,
-        "The worker could not read the session: Session not found",
-      ],
-    );
-    session = { ...session, readOnly: true };
-    const locked = await open(url(), authorized);
-    assert.deepEqual(
-      [locked.code, locked.reason],
-      [terminalClose.denied, "Disable the read-only lock to use the terminal"],
-    );
-    await malformed(port, "/terminal/session", {});
-    await malformed(port, "/terminal/session", authorized);
-    session = { ...session, readOnly: false };
-    await malformed(port, "/terminal/session", authorized);
-    assert.deepEqual(attached, ["session"]);
-    const ws = new WebSocket(url(), { headers: authorized });
-    const first = await new Promise<string>((done) =>
-      ws.once("message", (data) => done(data.toString())),
-    );
-    assert.equal(first, "$ ");
-    ws.close();
-  } finally {
-    server.close();
-    server.closeAllConnections();
-  }
-});
+    const port = await listen(server);
+    const url = (id = "session") => `ws://127.0.0.1:${port}/terminal/${id}`;
+    const authorized = { Authorization: "Bearer worker-test-secret" };
+    try {
+      const wrong = await open(url(), { Authorization: "Bearer wrong" });
+      assert.deepEqual(
+        [wrong.code, wrong.reason],
+        [
+          terminalClose.denied,
+          "The worker rejected the application's credentials",
+        ],
+      );
+      const missing = await open(url("other"), authorized);
+      assert.deepEqual(
+        [missing.code, missing.reason],
+        [
+          terminalClose.unavailable,
+          "The worker could not read the session: Session not found",
+        ],
+      );
+      session = { ...session, readOnly: true };
+      const locked = await open(url(), authorized);
+      assert.deepEqual(
+        [locked.code, locked.reason],
+        [
+          terminalClose.denied,
+          "Disable the read-only lock to use the terminal",
+        ],
+      );
+      await malformed(port, "/terminal/session", {});
+      await malformed(port, "/terminal/session", authorized);
+      session = { ...session, readOnly: false };
+      await malformed(port, "/terminal/session", authorized);
+      assert.deepEqual(attached, ["session"]);
+      const ws = new WebSocket(url(), { headers: authorized });
+      const first = await new Promise<string>((done) =>
+        ws.once("message", (data) => done(data.toString())),
+      );
+      assert.equal(first, "$ ");
+      ws.close();
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  },
+);
 
 test("close reasons fit the WebSocket limit", () => {
   assert.equal(closeReason("short"), "short");
