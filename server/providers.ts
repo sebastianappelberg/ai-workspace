@@ -183,6 +183,9 @@ const textTokens = (text: unknown) =>
       typeof text === "string" ? text : JSON.stringify(text ?? ""),
     ),
   );
+/** Names stay well inside the 300 characters completion accepts. */
+const label = (text: string) =>
+  text.length > 200 ? `${text.slice(0, 199)}…` : text;
 /** Tallies a conversation log by source, split where this run began. */
 class Tally {
   private parts = new Map<string, ConversationPart>();
@@ -190,12 +193,13 @@ class Tally {
   private compacted = false;
   system?: number;
   add(name: string, when: Turn, tokens: number, item?: string) {
+    name = label(name);
     const key = `${when}:${name}`;
     const part = this.parts.get(key) ?? { name, when, tokens: 0, items: 0 };
     part.tokens += tokens;
     part.items += 1;
     this.parts.set(key, part);
-    if (item && tokens) this.items.push({ name: item, when, tokens });
+    if (item && tokens) this.items.push({ name: label(item), when, tokens });
   }
   /** After compaction, only what follows is in the conversation. */
   compact() {

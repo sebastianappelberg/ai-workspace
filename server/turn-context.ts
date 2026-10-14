@@ -117,12 +117,12 @@ export function contextParts(context: Record<string, unknown>): {
       .flatMap(([name, v]) =>
         Array.isArray(v)
           ? v.map((x, i) => ({
-              name: `${name}: ${itemLabel(x, i)}`,
+              name: `${name}: ${itemLabel(x, i)}`.slice(0, 200),
               bytes: jsonBytes(x),
             }))
           : v && typeof v === "object"
             ? Object.entries(v).map(([key, x]) => ({
-                name: `${name}.${key}`,
+                name: `${name}.${key}`.slice(0, 200),
                 bytes: jsonBytes(x),
               }))
             : [],

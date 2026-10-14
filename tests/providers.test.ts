@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { harnessArgs } from "../server/execution.ts";
+import { executionContextSchema } from "../server/validation.ts";
 import {
   claudeConversation,
   codexConversation,
@@ -681,4 +682,73 @@ test("a turn's largest request is grouped into the system prompt, earlier turns,
     conversationBreakdown({ usage: undefined, context: undefined }),
     undefined,
   );
+});
+
+test("long commands get bounded names that completion accepts", () => {
+  const command = `cd /repo && ${"npm test -- --grep 'a very long pattern' ".repeat(12)}`;
+  const claude = claudeConversation(
+    log(
+      {
+        type: "assistant",
+        message: {
+          id: "m",
+          usage: { output_tokens: 10 },
+          content: [
+            { type: "tool_use", id: "t", name: "Bash", input: { command } },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "t",
+              content: "x".repeat(4000),
+            },
+          ],
+        },
+      },
+    ),
+    0,
+  );
+  const codex = codexConversation(
+    log(
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "c",
+          name: `mcp_${"tool".repeat(100)}`,
+          arguments: JSON.stringify({ command }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "c",
+          output: "y".repeat(4000),
+        },
+      },
+    ),
+    0,
+  );
+  for (const conversation of [claude, codex]) {
+    assert.equal(conversation.largest.length, 1);
+    for (const { name } of [...conversation.parts, ...conversation.largest])
+      assert.ok(name.length <= 200, name);
+    const context = executionContextSchema.parse({
+      bytes: 1,
+      promptBytes: 1,
+      resumed: false,
+      messages: 1,
+      artifacts: 0,
+      conversation,
+    });
+    assert.deepEqual(context.conversation, conversation);
+  }
+  assert.match(claude.largest[0].name, /^Bash · cd \/repo && npm test.*…$/);
 });
