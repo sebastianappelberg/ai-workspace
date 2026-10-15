@@ -1889,6 +1889,17 @@ export class Domain {
       d = this.diagnostics(s.projectId, owner);
     return {
       ...d,
+      ...(d.worker.resources && {
+        worker: {
+          ...d.worker,
+          resources: {
+            ...d.worker.resources,
+            sessions: (d.worker.resources.sessions ?? []).filter(
+              (r: { sessionId?: string }) => r.sessionId === id,
+            ),
+          },
+        },
+      }),
       sessions: d.sessions.filter((x) => x.id === id),
       environments: d.environments.filter((x) => x.id === id),
       executions: d.executions.filter((x) => x.sessionId === id),
@@ -1991,11 +2002,21 @@ export class Domain {
   diagnostics(id: string, owner: string) {
     const p = this.project(id, owner);
     const sessions = this.store.list("sessions", { projectId: id, limit: 500 });
+    const worker = this.store.get("meta", "worker:status")
+      ? JSON.parse(this.store.require("meta", "worker:status").value)
+      : { status: "offline" };
+    // Host figures are shared; session rows stay within the project.
+    const own = new Set(sessions.map((s) => s.id));
+    if (Array.isArray(worker.resources?.sessions))
+      worker.resources = {
+        ...worker.resources,
+        sessions: worker.resources.sessions.filter(
+          (r: { sessionId?: string }) => own.has(String(r.sessionId)),
+        ),
+      };
     return {
-      project: { id: p.id, name: p.name },
-      worker: this.store.get("meta", "worker:status")
-        ? JSON.parse(this.store.require("meta", "worker:status").value)
-        : { status: "offline" },
+      project: { id: p.id, name: p.name, tuned: p.tuned },
+      worker,
       sessions: sessions.map((s) => ({
         id: s.id,
         status: s.status,

@@ -24,6 +24,12 @@ import { createServer, isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
 import { sessionFile } from "./files.ts";
+import { inferDefinition } from "./infer.ts";
+import {
+  hostResources,
+  sessionResources,
+  type ResourceReport,
+} from "./resources.ts";
 import { command, type WorkerConfig } from "./execution.ts";
 import type {
   Session,
@@ -362,23 +368,62 @@ export class Runtime {
     return await this.git(id, ["rev-parse", "HEAD"]);
   }
   infer(id: string, definition: EnvironmentDefinition) {
-    const d = structuredClone(definition);
-    if (!d.setup && !d.start) {
-      try {
-        const p = JSON.parse(
-          readFileSync(resolve(this.repo(id), "package.json"), "utf8"),
+    // Repository files are untrusted: read only small regular files, never
+    // through a link that could point outside the checkout.
+    return inferDefinition(definition, (path) => {
+      const file = resolve(this.repo(id), path);
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size > 1_000_000) return undefined;
+      return readFileSync(file, "utf8");
+    });
+  }
+  /**
+   * The session's checkout and network without starting its runtime, for turns
+   * that only read code. A running environment keeps running; one that never
+   * started stays stopped until a Build turn or the owner starts it.
+   */
+  async checkout(
+    session: Session,
+    environment: Environment,
+    project: Project,
+    token?: string,
+    phase: PreparePhase = () => {},
+  ) {
+    return this.lock(session.id, async () => {
+      const id = session.id;
+      let state = this.state(id);
+      if (!state?.baseRevision) {
+        phase(
+          project.repositories.some((r) => r.id === session.repositoryId)
+            ? "Cloning the repository"
+            : "Creating an empty checkout",
         );
-        d.setup = existsSync(resolve(this.repo(id), "package-lock.json"))
-          ? "npm ci"
-          : "npm install";
-        if (p.scripts?.dev) d.start = "npm run dev -- --host 0.0.0.0";
-        else if (p.scripts?.start) d.start = "npm start";
-        if (p.scripts?.test) d.test = "npm test";
-      } catch {
-        /* Keep missing setup visible. */
+        const base = await this.initialize(
+          id,
+          project,
+          session.repositoryId,
+          token,
+        );
+        if (process.platform === "win32")
+          await this.git(id, ["config", "core.fileMode", "false"]);
+        state = this.save(id, {
+          definition: this.infer(id, environment.definition),
+          baseRevision: base,
+          revision: base,
+          branch: environment.branch,
+          services: [],
+          generation: 0,
+          // Nothing runs yet; starting it later finds the checkout in place.
+          status: "sleeping",
+          preview: { status: "none" },
+        });
       }
-    }
-    return d;
+      // Agent containers join the session network.
+      const network = this.name(id, "network");
+      const found = await this.run("docker", ["network", "inspect", network]);
+      if (found.code) await this.docker(["network", "create", network]);
+      return state;
+    });
   }
   /** `phase` hears each preparation step that actually runs, for live progress. */
   async prepare(
@@ -1914,6 +1959,39 @@ export class Runtime {
       throw error;
     }
     this.writeTemplate({ ...t, spare });
+  }
+  /** CPU and memory of session containers and the host, for diagnostics. */
+  async resourceReport(): Promise<ResourceReport> {
+    const listed = await this.run("docker", [
+      "ps",
+      "--no-trunc",
+      "--filter",
+      "label=workbench.session",
+      "--format",
+      '{{.ID}}\t{{.Names}}\t{{.Label "workbench.session"}}\t{{.Label "workbench.role"}}',
+    ]);
+    const ids = listed.code
+      ? []
+      : listed.stdout
+          .split("\n")
+          .map((line) => line.split("\t")[0]?.trim())
+          .filter((id): id is string => !!id && /^[0-9a-f]{12,64}$/.test(id));
+    // A container that exits between listing and sampling is skipped.
+    const stats = ids.length
+      ? await this.run("docker", [
+          "stats",
+          "--no-stream",
+          "--no-trunc",
+          "--format",
+          "{{json .}}",
+          ...ids,
+        ])
+      : { code: 0, stdout: "" };
+    return {
+      checkedAt: new Date().toISOString(),
+      host: hostResources(),
+      sessions: sessionResources(listed.stdout, stats.stdout),
+    };
   }
   /** Bounded storage figures for diagnostics. */
   async storageReport() {

@@ -54,6 +54,13 @@ export interface EnvironmentDefinition {
    */
   engine?: boolean | { preload?: string[] };
 }
+export interface ProjectTuning {
+  by: "agent" | "owner";
+  at: string;
+  /** The session whose environment proved the definition, and its revision. */
+  sessionId?: string;
+  revision?: string;
+}
 /** A project's saved default data, copied into each new session's volumes. */
 export interface ProjectData {
   /** Replace the default with a session's data when it merges to main. */
@@ -75,6 +82,11 @@ export interface Project extends Entity {
   documents: { id: string; name: string; content: string; version: number }[];
   repositories: { id: string; remote: string; name: string }[];
   definition: EnvironmentDefinition;
+  /**
+   * Who last settled the definition. Absent while it is the default or
+   * inferred from the repository, so a project's first Build turn tunes it.
+   */
+  tuned?: ProjectTuning;
   lastInteractionAt: string;
   archivedAt?: string;
   /** Owner-only: sessions may run a privileged, session-private engine. */

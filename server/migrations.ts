@@ -3,6 +3,7 @@
 // its own transaction and records its number in SQLite's user_version.
 import { existsSync, rmSync } from "node:fs";
 import type { Store } from "./store.ts";
+import { canonicalJson } from "./validation.ts";
 
 export type Migration = (store: Store) => void;
 export const migrations: Migration[] = [
@@ -44,6 +45,36 @@ export const migrations: Migration[] = [
             ...project,
             documents: project.documents ?? [],
             repositories: project.repositories ?? [],
+          });
+      if (rows.length < 500) break;
+    }
+  },
+  // 4. Projects record who settled their environment definition. Existing
+  // customized definitions count as the owner's, so no turn re-tunes them.
+  (store) => {
+    // The default as of this step, compared regardless of key order.
+    const untouched = canonicalJson({
+      version: 1,
+      image: "workspace-agent:local",
+      setup: "",
+      start: "",
+      test: "",
+      ports: [5173],
+      services: [],
+      variables: {},
+      idleMinutes: 60,
+    });
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("projects", { limit: 500, offset });
+      for (const project of rows)
+        if (
+          !project.scope &&
+          !project.tuned &&
+          canonicalJson(project.definition) !== untouched
+        )
+          store.put("projects", {
+            ...project,
+            tuned: { by: "owner", at: project.updatedAt ?? project.createdAt },
           });
       if (rows.length < 500) break;
     }

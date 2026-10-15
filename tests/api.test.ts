@@ -330,6 +330,12 @@ test("only a leased writable agent turn saves an environment definition to its p
     store.require("projects", project.id).definition,
     definition,
   );
+  // The saved definition counts as tuned, so later Build turns leave it.
+  assert.equal(store.require("projects", project.id).tuned?.by, "agent");
+  assert.equal(
+    store.require("projects", project.id).tuned?.sessionId,
+    session.id,
+  );
   const evidence = (environment: unknown) =>
     request(
       `/api/worker/executions/${edit.execution.id}/evidence`,
@@ -1817,5 +1823,27 @@ test("the worker names new sessions after their opening request unless the owner
   assert.deepEqual(
     await (await request("/api/worker/titles", "POST", {}, worker)).json(),
     [],
+  );
+});
+
+test("owner edits settle a project's definition and re-tuning hands it back to the next Build turn", async () => {
+  const { request, store, project } = setup();
+  assert.equal(store.require("projects", project.id).tuned, undefined);
+  // Saving other settings with the same definition does not settle it.
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    instructions: "Keep scope",
+    definition: { ...defaultDefinition() },
+  });
+  assert.equal(store.require("projects", project.id).tuned, undefined);
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    definition: { ...defaultDefinition(), start: "npm run dev" },
+  });
+  assert.equal(store.require("projects", project.id).tuned?.by, "owner");
+  const retuned = await request(`/api/projects/${project.id}/retune`, "POST");
+  assert.equal(retuned.status, 200);
+  assert.equal(store.require("projects", project.id).tuned, undefined);
+  assert.equal(
+    store.require("projects", project.id).definition.start,
+    "npm run dev",
   );
 });

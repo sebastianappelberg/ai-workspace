@@ -1145,7 +1145,7 @@ function QuotaDialog({
     <Modal title="Subscription quota" onClose={onClose}>
       <p className="hint">
         Remaining account-wide allowance, including usage outside this
-        workbench. Refreshes about every two minutes; values come from the
+        workbench. Refreshes about every five minutes; values come from the
         provider, not token-count estimates.
       </p>
       {(["codex", "claude"] as const).map((provider) => {
@@ -2044,10 +2044,34 @@ function ProjectSetup({
             <details>
               <summary>Environment definition</summary>
               <p className="hint">
-                Setup is inferred from the repository when commands are empty.
-                Changes apply to new sessions. Services and data volumes are
-                isolated per session.
+                Setup is inferred from the repository when commands are empty,
+                and the project’s first Build turn tunes it. Changes apply to
+                new sessions. Services and data volumes are isolated per
+                session.
               </p>
+              {project && (
+                <div className="inline tuning">
+                  <span>
+                    {!project.tuned
+                      ? "Not tuned yet: the next Build turn tunes it."
+                      : `${project.tuned.by === "agent" ? "Tuned by the agent" : "Edited by you"} ${new Date(project.tuned.at).toLocaleString()}${project.tuned.revision ? ` at ${project.tuned.revision.slice(0, 7)}` : ""}.`}
+                  </span>
+                  {project.tuned && (
+                    <button
+                      type="button"
+                      title="Let the next Build turn tune this definition again"
+                      onClick={() =>
+                        void api(
+                          `/projects/${project.id}/retune`,
+                          "POST",
+                        ).catch((e) => setError(e.message))
+                      }
+                    >
+                      Re-tune environment
+                    </button>
+                  )}
+                </div>
+              )}
               <label>
                 Versioned environment configuration
                 <textarea
@@ -2971,9 +2995,14 @@ function Workbench({
   ].filter(
     (t) => !isWorkspace || ["artifacts", "activity", "context"].includes(t.id),
   );
-  const panel = tabs.some((t) => t.id === memory.panel)
-    ? memory.panel
-    : "artifacts";
+  // A project without preview ports (a CLI or library) has nothing to show
+  // there; results open in Artifacts unless the owner chose Preview.
+  const noPreview = !isWorkspace && !e.definition.ports.length;
+  const panel =
+    tabs.some((t) => t.id === memory.panel) &&
+    !(memory.panel === "preview" && noPreview && !memory.pinned)
+      ? memory.panel
+      : "artifacts";
   // Actions the workspace agent took, shown with the reply of their turn.
   const actions = view.actions || [];
   const replied = new Set(messages.map((m) => m.executionId));
@@ -3505,7 +3534,7 @@ function Workbench({
                           )
                         }
                       >
-                        {e.status === "sleeping"
+                        {e.status === "sleeping" && e.startup
                           ? "Wake environment"
                           : "Start environment"}
                       </button>
@@ -3517,6 +3546,25 @@ function Workbench({
                       src={preview}
                       sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
                     />
+                  ) : noPreview ? (
+                    <div className="empty preview-empty">
+                      <div className="preview-symbol">
+                        <Icon icon={Monitor} className="illustration-icon" />
+                      </div>
+                      <h3>No preview for this project.</h3>
+                      <p>
+                        {e.error ||
+                          "It has no server to preview. Test results appear in Artifacts after each turn, and the terminal runs it directly."}
+                      </p>
+                      <div className="inline">
+                        <button onClick={() => select("artifacts")}>
+                          Show artifacts
+                        </button>
+                        <button onClick={() => select("terminal")}>
+                          Open terminal
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <div className="empty preview-empty">
                       <div className="preview-symbol">
@@ -3748,6 +3796,7 @@ function Workbench({
                       </p>
                     </>
                   )}
+                  {!isWorkspace && <ResourcePanel path={path} />}
                   <TokenUsagePanel view={view} />
                   <details>
                     <summary>Advanced settings</summary>
@@ -4070,6 +4119,106 @@ function turnStart(e: Pick<Execution, "usage" | "context">) {
       : undefined;
   const start = e.context && (e.context.resumed ? "Resumed" : "Fresh");
   return [start, served].filter(Boolean).join(" · ") || "–";
+}
+const formatBytes = (bytes: number) =>
+  bytes >= 1024 ** 3
+    ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
+    : `${Math.round(bytes / 1024 ** 2)} MB`;
+// The worker samples container CPU and memory about once a minute.
+function ResourcePanel({ path }: { path: string }) {
+  const [report, setReport] = useState<{
+    checkedAt: string;
+    host: {
+      cpus: number;
+      load: number[];
+      memoryTotalBytes: number;
+      memoryAvailableBytes: number;
+      swapTotalBytes?: number;
+      swapFreeBytes?: number;
+    };
+    sessions: {
+      cpuPercent: number;
+      memoryBytes: number;
+      containers: {
+        role: string;
+        cpuPercent: number;
+        memoryBytes: number;
+        memoryLimitBytes?: number;
+      }[];
+    }[];
+  } | null>();
+  const [error, setError] = useState("");
+  function load() {
+    api(path + "/diagnostics")
+      .then((d) => {
+        setReport(d.worker?.resources ?? null);
+        setError("");
+      })
+      .catch((e) => setError(e.message));
+  }
+  const own = report?.sessions[0];
+  return (
+    <details
+      className="resource-usage"
+      onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && load()}
+    >
+      <summary>Resource use</summary>
+      {error ? (
+        <p className="hint">{error}</p>
+      ) : report === undefined ? (
+        <p className="hint">Loading…</p>
+      ) : !report ? (
+        <p className="hint">
+          The worker reports resource use about once a minute.
+        </p>
+      ) : (
+        <>
+          <p>
+            {own
+              ? `This session: ${own.cpuPercent.toFixed(1)}% CPU · ${formatBytes(own.memoryBytes)} memory.`
+              : "Nothing runs for this session right now."}
+          </p>
+          {own && (
+            <table>
+              <thead>
+                <tr>
+                  <th>Container</th>
+                  <th>CPU</th>
+                  <th>Memory</th>
+                </tr>
+              </thead>
+              <tbody>
+                {own.containers.map((c, i) => (
+                  <tr key={i}>
+                    <td>{c.role}</td>
+                    <td>{c.cpuPercent.toFixed(1)}%</td>
+                    <td>
+                      {formatBytes(c.memoryBytes)}
+                      {c.memoryLimitBytes
+                        ? ` of ${formatBytes(c.memoryLimitBytes)}`
+                        : ""}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <p className="hint">
+            Host: {report.host.cpus} CPUs, load {report.host.load.join(" / ")},{" "}
+            {formatBytes(report.host.memoryAvailableBytes)} of{" "}
+            {formatBytes(report.host.memoryTotalBytes)} memory available
+            {report.host.swapTotalBytes
+              ? `, ${formatBytes(report.host.swapFreeBytes ?? 0)} of ${formatBytes(report.host.swapTotalBytes)} swap free`
+              : ", no swap"}
+            . Sampled {new Date(report.checkedAt).toLocaleTimeString()}.
+          </p>
+          <button type="button" onClick={load}>
+            Refresh
+          </button>
+        </>
+      )}
+    </details>
+  );
 }
 function TokenUsagePanel({ view }: { view: SessionView }) {
   const runs = view.executions.filter((x) => x.usage);

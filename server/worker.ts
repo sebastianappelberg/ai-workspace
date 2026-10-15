@@ -29,6 +29,7 @@ import {
   promptFor,
   turnCommitMessage,
   shouldRunFullTests,
+  withoutRuntime,
 } from "./turn-context.ts";
 import {
   activityEvents,
@@ -404,6 +405,7 @@ app.post("/tools", async (c) => {
       await api(`/executions/${e.id}/project-definition`, {
         leaseToken: e.leaseToken,
         definition: result.definition,
+        revision: result.revision,
       });
       await api(`/executions/${e.id}/evidence`, {
         leaseToken: e.leaseToken,
@@ -568,16 +570,32 @@ async function execute(job: Job) {
       void heartbeat();
     };
     const preparationStarted = Date.now();
-    let { state, error: environmentError } = await runtime.prepareChecked(
-      job,
-      config.deliveryToken || (await api("/github/token")).token,
-      (title, detail) => {
-        prepared = true;
-        progress(title, "event", detail);
-      },
-      { deferPreview: true },
-    );
-    if (environmentError)
+    const phase = (title: string, detail?: string) => {
+      prepared = true;
+      progress(title, "event", detail);
+    };
+    const token = config.deliveryToken || (await api("/github/token")).token;
+    // Turns that only read code need the checkout, not a running application.
+    const light = withoutRuntime(job);
+    let { state, error: environmentError } = light
+      ? {
+          state: await runtime.checkout(
+            job.session,
+            job.environment,
+            job.project,
+            token,
+            phase,
+          ),
+          // An earlier failure stays visible for the agent to explain.
+          error:
+            job.environment.status === "failed"
+              ? job.environment.error
+              : undefined,
+        }
+      : await runtime.prepareChecked(job, token, phase, {
+          deferPreview: true,
+        });
+    if (environmentError && !light)
       progress("Environment preparation failed", "error", environmentError);
     else if (prepared) progress("Workspace ready; starting the agent");
     await evidence({
@@ -1206,6 +1224,19 @@ let lastEngineMaintenance = 0,
   lastStorageReport = 0,
   engineMaintenance: Promise<unknown> | undefined,
   storage: unknown;
+// Sampled every minute beside other work; `docker stats` takes a few seconds.
+let lastResourceReport = 0,
+  resourceSample: Promise<unknown> | undefined,
+  resources: unknown;
+function sampleResources() {
+  if (resourceSample || Date.now() - lastResourceReport < 60_000) return;
+  lastResourceReport = Date.now();
+  resourceSample = runtime
+    .resourceReport()
+    .then((report) => (resources = report))
+    .catch((e) => console.error(`Resource report: ${redact(String(e))}`))
+    .finally(() => (resourceSample = undefined));
+}
 // Runs beside agent turns: releases sleeping engines' storage (including
 // engines that slept before sleep released them) and archived sessions'
 // installed dependencies, keeps the shared engine templates and their ready
@@ -1240,7 +1271,7 @@ let nextQuotaRefresh = 0,
   quotaRefresh: Promise<unknown> | undefined;
 function refreshQuota() {
   if (quotaRefresh || stopping) return quotaRefresh;
-  nextQuotaRefresh = Date.now() + 120_000;
+  nextQuotaRefresh = Date.now() + 300_000;
   quotaRefresh = Promise.all(
     [
       ["codex", readCodexQuota] as const,
@@ -1305,7 +1336,8 @@ function nameSessions() {
 }
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();
-  await api("/status", { id: workerId, status: "ready", storage });
+  sampleResources();
+  await api("/status", { id: workerId, status: "ready", storage, resources });
   const environments: {
     environment: Environment;
     session: Session;
@@ -1539,6 +1571,7 @@ polling = (async () => {
           id: workerId,
           status: "draining",
           storage,
+          resources,
         }).catch((e) => console.error(redact(String(e))));
       }
       await new Promise((r) => setTimeout(r, 500));
