@@ -105,3 +105,28 @@ test("projects missing their document or repository lists get empty ones", () =>
   assert.deepEqual(store.require("projects", intact.id), intact);
   store.close();
 });
+
+test("projects with a customized definition count as settled by the owner", () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const untouched = domain.createProject("owner", "Untouched");
+  const customized = domain.createProject("owner", "Customized");
+  store.put("projects", {
+    ...customized,
+    definition: { ...customized.definition, start: "npm run dev" },
+  });
+  const reordered = domain.createProject("owner", "Reordered");
+  const { version, ...rest } = reordered.definition;
+  store.put("projects", {
+    ...reordered,
+    definition: { ...rest, version } as typeof reordered.definition,
+  });
+  const workspace = domain.workspace("owner");
+  migrate(store);
+  assert.equal(store.require("projects", untouched.id).tuned, undefined);
+  assert.equal(store.require("projects", reordered.id).tuned, undefined);
+  assert.equal(store.require("projects", customized.id).tuned?.by, "owner");
+  assert.equal(store.require("projects", workspace.id).tuned, undefined);
+  assert.equal(dataVersion(store), migrations.length);
+  store.close();
+});

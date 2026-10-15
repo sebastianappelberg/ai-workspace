@@ -46,6 +46,17 @@ export const builtinCaches = [
   },
   { name: "pip", path: "/var/cache/workbench/pip", variable: "PIP_CACHE_DIR" },
 ];
+/** JSON for comparing values regardless of key order. */
+export const canonicalJson = (value: unknown): string =>
+  Array.isArray(value)
+    ? `[${value.map(canonicalJson).join(",")}]`
+    : value && typeof value === "object"
+      ? `{${Object.entries(value)
+          .filter(([, v]) => v !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
+          .join(",")}}`
+      : JSON.stringify(value);
 export const definitionSchema = z
   .object({
     version: z.number().int().positive(),

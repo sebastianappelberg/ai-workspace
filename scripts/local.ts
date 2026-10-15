@@ -25,6 +25,7 @@ import {
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import { command } from "../server/execution.ts";
 import { killChild } from "../server/child-process.ts";
+import { recordWorkerExit } from "../server/worker-health.ts";
 import {
   dataVersionAt,
   drainChild,
@@ -352,10 +353,16 @@ async function start(withAgents: boolean, develop = false) {
     {
       canRestart: () => !stopping && !updating && running(app),
       expectedExit: (child) => stopping || replaced.has(child),
-      onCrash: (reason, retryMs) =>
+      onCrash: (reason, retryMs) => {
+        try {
+          recordWorkerExit(config.executionDir, reason);
+        } catch (error) {
+          console.error(`Could not record worker exit: ${describe(error)}`);
+        }
         console.error(
           `Worker stopped unexpectedly (${reason}). Restarting in ${retryMs / 1000} seconds; interrupted turns become resumable when their leases expire.`,
-        ),
+        );
+      },
     },
   );
   const startWorker = () => workerSupervisor.start();

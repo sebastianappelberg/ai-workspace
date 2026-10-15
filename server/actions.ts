@@ -5,7 +5,12 @@ import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
-import { idSchema, modelSchema, projectPatch } from "./validation.ts";
+import {
+  canonicalJson,
+  idSchema,
+  modelSchema,
+  projectPatch,
+} from "./validation.ts";
 import type { Session, Settings } from "../shared/types.ts";
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
@@ -180,12 +185,27 @@ export function createActions(
           return { ...d, version };
         });
       }
+      // A definition the owner edits is theirs; turns no longer re-tune it.
+      const edited =
+        !!b.definition &&
+        canonicalJson(b.definition) !== canonicalJson(p.definition);
       const value = store.put("projects", {
         ...p,
         ...b,
         data: b.data ? { ...p.data, ...b.data } : p.data,
+        ...(edited && !p.scope && { tuned: { by: "owner", at: now() } }),
         lastInteractionAt: now(),
       });
+      store.event("project.updated", { id: p.id }, p.id);
+      return value;
+    });
+  }
+  // Hands the definition back to the next Build turn, which tunes it again.
+  function retuneProject(owner: string, id: string) {
+    const p = domain.project(id, owner);
+    ensure(!p.scope, "The Workspace has no environment to tune");
+    return store.transaction(() => {
+      const value = store.put("projects", { ...p, tuned: undefined });
       store.event("project.updated", { id: p.id }, p.id);
       return value;
     });
@@ -315,6 +335,7 @@ export function createActions(
     updateEnvironment,
     state,
     updateProject,
+    retuneProject,
     updateSession,
     updateSettings,
     environmentAction,

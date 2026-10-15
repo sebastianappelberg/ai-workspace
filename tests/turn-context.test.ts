@@ -6,6 +6,8 @@ import {
   promptFor,
   turnCommitMessage,
   shouldRunFullTests,
+  tunesEnvironment,
+  withoutRuntime,
 } from "../server/turn-context.ts";
 import type { Job } from "../shared/types.ts";
 const job = (): Job =>
@@ -262,4 +264,37 @@ test("context.json leaves out execution token figures, which only the owner read
   for (const e of context.diagnostics.executions) {
     assert.deepEqual(e, { id: "e", status: "succeeded" });
   }
+});
+
+test("a project's Build turns tune its untuned environment, and read-only turns start no runtime", () => {
+  const j = job();
+  assert.equal(tunesEnvironment(j), true);
+  assert.match(promptFor(j), /has not been tuned yet/);
+  assert.match(promptFor(j), /Environment profile/);
+  assert.equal(withoutRuntime(j), false);
+  assert.doesNotMatch(promptFor(j), /does not start the session's runtime/);
+  // Once someone settles the definition, turns leave it alone.
+  j.project.tuned = { by: "owner", at: "2026-10-15T00:00:00.000Z" };
+  assert.equal(tunesEnvironment(j), false);
+  assert.doesNotMatch(promptFor(j), /has not been tuned yet/);
+  delete j.project.tuned;
+  // Plan turns neither tune nor start the runtime.
+  j.execution.editable = false;
+  assert.equal(tunesEnvironment(j), false);
+  assert.equal(withoutRuntime(j), true);
+  assert.match(promptFor(j), /does not start the session's runtime/);
+  // Reviews keep their prepared environment and never tune.
+  j.execution.kind = "review";
+  assert.equal(withoutRuntime(j), false);
+  assert.equal(tunesEnvironment(j), false);
+  // A read-only lock blocks tuning even in Build mode.
+  j.execution.kind = "turn";
+  j.execution.editable = true;
+  j.session.readOnly = true;
+  assert.equal(tunesEnvironment(j), false);
+  // Workspace sessions have no application to run or tune.
+  j.session.readOnly = false;
+  j.project.scope = "workspace";
+  assert.equal(withoutRuntime(j), true);
+  assert.equal(tunesEnvironment(j), false);
 });

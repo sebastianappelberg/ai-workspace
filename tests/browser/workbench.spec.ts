@@ -2622,6 +2622,128 @@ test("project data saves, resets and opens the preview in its own tab", async ({
     .poll(async () => (await request.get("/api/test/data-resets")).json())
     .toContain(session.id);
 });
+test("a project without a preview shows its results instead, reports resource use and can be re-tuned", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Command-line tool" },
+    })
+  ).json();
+  expect(project.tuned).toBeUndefined();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      definition: {
+        ...project.definition,
+        setup: "npm ci",
+        start: "",
+        test: "npm test",
+        testOnTurn: true,
+        ports: [],
+      },
+    },
+  });
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Add a --json flag",
+        requestId: "cli-session",
+      },
+    })
+  ).json();
+  const diagnostics = await (
+    await request.get(`/api/sessions/${session.id}/diagnostics`)
+  ).json();
+  await page.route(`**/api/sessions/${session.id}/diagnostics`, (route) =>
+    route.fulfill({
+      json: {
+        ...diagnostics,
+        worker: {
+          ...diagnostics.worker,
+          resources: {
+            checkedAt: new Date().toISOString(),
+            host: {
+              cpus: 8,
+              load: [0.5, 0.4, 0.3],
+              memoryTotalBytes: 16 * 1024 ** 3,
+              memoryAvailableBytes: 9 * 1024 ** 3,
+            },
+            sessions: [
+              {
+                sessionId: session.id,
+                cpuPercent: 12.5,
+                memoryBytes: 512 * 1024 ** 2,
+                containers: [
+                  {
+                    role: "runtime",
+                    cpuPercent: 12.5,
+                    memoryBytes: 512 * 1024 ** 2,
+                    memoryLimitBytes: 2 * 1024 ** 3,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  // Nothing to preview: results open in Artifacts.
+  await expect(
+    page.getByRole("tab", { name: "Artifacts", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await expect(
+    page.getByText("No preview for this project.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Configure start command" }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Open terminal", exact: true })
+    .click();
+  await expect(
+    page.getByRole("tab", { name: "Terminal", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Resource use", { exact: true }).click();
+  await expect(
+    page.getByText("This session: 12.5% CPU · 512 MB memory."),
+  ).toBeVisible();
+  await expect(page.getByRole("cell", { name: "runtime" })).toBeVisible();
+  await expect(page.getByText(/Host: 8 CPUs/)).toBeVisible();
+  // The owner's edit settled the definition; Re-tune hands it back.
+  await page.getByRole("button", { name: "Project settings" }).click();
+  await page.getByText("Environment definition", { exact: true }).click();
+  await expect(page.getByText(/^Edited by you/)).toBeVisible();
+  await page
+    .getByRole("button", { name: "Re-tune environment", exact: true })
+    .click();
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get("/api/state")).json()).projects.find(
+          (p: { id: string }) => p.id === project.id,
+        ).tuned,
+    )
+    .toBeUndefined();
+  await expect(
+    page.getByText("Not tuned yet: the next Build turn tunes it."),
+  ).toBeVisible();
+});
+
 test("the workspace reports updates of its own checkout until dismissed", async ({
   baseURL,
   page,

@@ -5,6 +5,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { quotaReportSchema, publicQuotaFailure } from "./quotas.ts";
+import { workerRuntimeSchema, workerExitSchema } from "./worker-health.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import { createActions, sessionPatch, settingsPatch } from "./actions.ts";
@@ -269,6 +270,9 @@ export function createApp(
       ),
     ),
   );
+  app.post("/api/projects/:id/retune", (c) =>
+    c.json(actions.retuneProject(owner(c), c.req.param("id"))),
+  );
   app.get("/api/projects/:id/documents/:document/revisions", (c) => {
     domain.project(c.req.param("id"), owner(c));
     return c.json(
@@ -414,7 +418,11 @@ export function createApp(
         });
         if (b.saveProject) {
           const p = domain.project(s.projectId, owner(c));
-          store.put("projects", { ...p, definition: b.definition });
+          store.put("projects", {
+            ...p,
+            definition: b.definition,
+            tuned: { by: "owner", at: now(), sessionId: s.id },
+          });
         }
         domain.invalidate(s);
         event(s, "environment.configured", { id: s.id });
@@ -975,10 +983,17 @@ export function createApp(
         // before the launcher replaces it with changed code.
         status: z.enum(["ready", "draining", "stopping"]),
         error: z.string().max(2000).optional(),
+        runtime: workerRuntimeSchema.optional(),
+        lastExit: workerExitSchema.optional(),
         // Engine storage figures the worker measures for diagnostics.
         storage: z
           .unknown()
           .refine((v) => JSON.stringify(v ?? null).length <= 20_000)
+          .optional(),
+        // Session containers' CPU and memory, and the host's.
+        resources: z
+          .unknown()
+          .refine((v) => JSON.stringify(v ?? null).length <= 100_000)
           .optional(),
       })
       .parse(await c.req.json());
@@ -1199,7 +1214,14 @@ export function createApp(
   // has prepared it successfully in the session, and only from a writable turn.
   app.post("/api/worker/executions/:id/project-definition", async (c) => {
     const b = z
-      .object({ leaseToken: z.string(), definition: definitionSchema })
+      .object({
+        leaseToken: z.string(),
+        definition: definitionSchema,
+        revision: z
+          .string()
+          .regex(/^[0-9a-f]{7,64}$/)
+          .optional(),
+      })
       .parse(await c.req.json());
     const e = domain.leased(c.req.param("id"), b.leaseToken),
       s = store.require("sessions", e.sessionId);
@@ -1216,7 +1238,16 @@ export function createApp(
     return c.json(
       store.transaction(() => {
         const p = store.require("projects", s.projectId);
-        const value = store.put("projects", { ...p, definition: b.definition });
+        const value = store.put("projects", {
+          ...p,
+          definition: b.definition,
+          tuned: {
+            by: "agent",
+            at: now(),
+            sessionId: s.id,
+            ...(b.revision && { revision: b.revision }),
+          },
+        });
         store.event("project.updated", { id: p.id }, p.id);
         return value.definition;
       }),

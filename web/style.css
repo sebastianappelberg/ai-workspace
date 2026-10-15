@@ -1592,8 +1592,29 @@ button.nav-toggle {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.token-usage {
+.token-usage,
+.resource-usage {
   overflow-x: auto;
+}
+.resource-usage table {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.resource-usage th,
+.resource-usage td {
+  padding: 2px 12px 2px 0;
+  text-align: left;
+}
+.resource-usage th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.inline.tuning {
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
 }
 .usage-table th,
 .usage-table td {

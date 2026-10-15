@@ -12,6 +12,7 @@ import {
   existsSync,
 } from "node:fs";
 import { dirname, resolve, relative, sep } from "node:path";
+import { pipeline } from "node:stream";
 import type { Provider, Execution } from "../shared/types.ts";
 export interface WorkerConfig {
   root: string;
@@ -51,6 +52,13 @@ export function command(
     options.onSpawn?.(proc);
     let stdout = "";
     let stderr = "";
+    let inputError: Error | undefined;
+    // A child can exit before consuming its input (Docker does this on errors).
+    // Stream errors do not reach ChildProcess's error event.
+    proc.stdin.on("error", (error) => {
+      inputError = error;
+      proc.kill("SIGKILL");
+    });
     proc.stdout.on("data", (data) => {
       stdout = (stdout + data).slice(-1_000_000);
     });
@@ -66,13 +74,67 @@ export function command(
     proc.on("close", (code) => {
       clearTimeout(timeout);
       done({
-        code: code ?? 1,
+        code: code || (inputError ? 1 : (code ?? 1)),
         stdout,
-        stderr,
+        stderr: stderr || inputError?.message || "",
         ...(timedOut && { timedOut: true as const }),
       });
     });
     proc.stdin.end(options.input);
+  });
+}
+/** Join two subprocesses without letting a closed pipe crash their parent. */
+export function pipeCommands(
+  source: ChildProcess,
+  destination: ChildProcess,
+  {
+    timeoutMs = 3600_000,
+    signal,
+  }: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  return new Promise((done, reject) => {
+    let remaining = 2;
+    let piping = true;
+    let failure: Error | undefined;
+    let stderr = "";
+    const fail = (error: Error) => {
+      failure ??= error;
+      for (const child of [source, destination])
+        if (child.exitCode === null && child.signalCode === null)
+          child.kill("SIGKILL");
+    };
+    const finish = () => {
+      if (remaining || piping) return;
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (failure) reject(new Error(stderr.trim() || failure.message));
+      else done();
+    };
+    const timeout = setTimeout(
+      () => fail(new Error("Subprocess pipe timed out")),
+      timeoutMs,
+    );
+    const abort = () => fail(new Error("Subprocess pipe cancelled"));
+    for (const child of [source, destination]) {
+      child.stderr?.on("data", (chunk) => {
+        stderr = (stderr + chunk).slice(-5000);
+      });
+      child.stderr?.on("error", fail);
+      child.once("error", fail);
+      child.once("close", (code, signal) => {
+        if (code !== 0)
+          fail(new Error(`Subprocess exited (${signal || code})`));
+        remaining--;
+        finish();
+      });
+    }
+    pipeline(source.stdout!, destination.stdin!, (error) => {
+      if (error) fail(error);
+      piping = false;
+      finish();
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
   });
 }
 async function checkedCommand(args: string[], runner: typeof command) {
@@ -534,8 +596,23 @@ export async function stopSubscriptionContainer(
   if (
     result.timedOut ||
     (result.code && !/No such container/i.test(result.stderr))
-  )
+  ) {
+    // The daemon can finish stopping after a slow client times out. Confirm
+    // its actual state before rejecting recovery; never infer termination
+    // from the client exit alone.
+    const state = await runner(
+      "docker",
+      ["inspect", "--format", "{{.State.Running}}", name],
+      { timeout: 20_000 },
+    );
+    if (
+      !state.timedOut &&
+      ((!state.code && state.stdout.trim() === "false") ||
+        (state.code && /No such (?:container|object)/i.test(state.stderr)))
+    )
+      return;
     throw new Error("Cannot confirm subscription container stopped");
+  }
 }
 
 // Called only after orphan agent containers are stopped. Receipt storage is
