@@ -8,6 +8,7 @@ import { Store, entity } from "../server/store.ts";
 import { hostNoticeSchema } from "../server/validation.ts";
 import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
+import { startLeaseRecovery } from "../server/recovery.ts";
 import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
 import { previewDoors, previewGateway } from "../server/preview.ts";
@@ -24,6 +25,7 @@ const database = resolve(root, "workbench.sqlite");
 const store = new Store(database);
 migrate(store, database);
 const domain = new Domain(store);
+const stopLeaseRecovery = startLeaseRecovery(domain, 1000);
 const settings = store.require("settings", "settings");
 store.put("settings", {
   ...settings,
@@ -308,10 +310,10 @@ app.post("/api/test/lease", async (c) => {
   );
   return c.json(leased);
 });
-// The worker stops heartbeating a session's running step; recovery runs as on the next claim.
+// The worker stops heartbeating a session's running step.
 // legacy leaves the delivery as recovery left it before deliveries were reconciled.
 app.post("/api/test/expire-lease", async (c) => {
-  const { sessionId, legacy } = await c.req.json();
+  const { sessionId, legacy, deferRecovery } = await c.req.json();
   const session = domain.session(sessionId, "local-owner");
   const execution = store
     .list("executions", { sessionId, status: "running" })
@@ -341,7 +343,7 @@ app.post("/api/test/expire-lease", async (c) => {
       ...execution,
       leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
     });
-    store.transaction(() => domain.recover());
+    if (!deferRecovery) store.transaction(() => domain.recover());
   }
   return c.json({ id: execution.id, kind: execution.kind });
 });
@@ -480,6 +482,7 @@ ws.on("connection", (socket) =>
 application.listen(previewAppPort, "127.0.0.1");
 server.listen(port, "127.0.0.1");
 const stop = async () => {
+  stopLeaseRecovery();
   await github.stop();
   for (const socket of ws.clients) socket.terminate();
   ws.close();

@@ -11,8 +11,6 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime, runtimeUser } from "../../server/runtime.ts";
-import { sessionFileBoundary, sessionFileRace } from "../session-files.ts";
-import { sessionFile } from "../../server/files.ts";
 import { command } from "../../server/execution.ts";
 import { builtinCaches } from "../../server/validation.ts";
 import { gitCredentialSetup } from "../../server/repository-clone.ts";
@@ -771,45 +769,5 @@ test("compiled preview refresh serves edited source without recreating runtime o
   } finally {
     await cleanup(r, [id]);
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("Windows hosts edit session files through the openat helper in the runtime or a disposable container", async () => {
-  const helper = { image, user: runtimeUser };
-  await sessionFileBoundary(helper);
-  // Without a running runtime the helper falls back to a new container.
-  await assert.rejects(
-    sessionFile(tmpdir(), "file.txt", undefined, {
-      ...helper,
-      image: "missing-image",
-      runtime: "missing-runtime",
-    }),
-    /operation failed: .*missing-image/,
-  );
-  const name = "workbench-files-" + Date.now();
-  const start = (repo: string) =>
-    command("docker", [
-      "run",
-      "-d",
-      "--name",
-      name,
-      "--user",
-      runtimeUser,
-      "--network=none",
-      "--read-only",
-      "--mount",
-      `type=bind,src=${repo},dst=/repo`,
-      "--entrypoint",
-      "sleep",
-      image,
-      "infinity",
-    ]).then(() => name);
-  try {
-    // A missing image proves these operations ran in the runtime.
-    await sessionFileBoundary({ ...helper, image: "missing-image" }, start);
-    await command("docker", ["rm", "-f", name]);
-    await sessionFileRace(30, { ...helper, image: "missing-image" }, start);
-  } finally {
-    await command("docker", ["rm", "-f", name]);
   }
 });

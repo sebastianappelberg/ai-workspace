@@ -13,6 +13,7 @@ import { createGitHubConnection } from "./github.ts";
 import { Domain } from "./domain.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
+import { startLeaseRecovery } from "./recovery.ts";
 export const config = readConfig();
 const database = resolve(config.dataDir, "workbench.sqlite");
 export const store = new Store(database);
@@ -30,6 +31,7 @@ const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
 const app = createApp(store, config, gateway, github, doors.listening),
   domain = new Domain(store);
+const stopLeaseRecovery = startLeaseRecovery(domain);
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) {
   app.use("/*", serveStatic({ root: "./dist" }));
@@ -61,6 +63,7 @@ let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
+  stopLeaseRecovery();
   for (const ws of terminals.sockets.clients) ws.close();
   clearInterval(doorTimer);
   doors.close();

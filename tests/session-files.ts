@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   linkSync,
   mkdirSync,
@@ -9,10 +10,13 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { sessionFile } from "../server/files.ts";
+import { stopChild } from "../server/child-process.ts";
+import { command } from "../server/execution.ts";
 
 export async function sessionFileBoundary(
   helper?: { image: string; user: string },
@@ -57,6 +61,14 @@ export async function sessionFileBoundary(
     rmSync(resolve(root, "outside"));
     const old = await read("dir/file.txt");
     assert.equal(old.content, "original");
+    await assert.rejects(
+      write("dir/file.txt", "binary\u0000content", old.version),
+      /Invalid editor content/,
+    );
+    assert.equal(
+      readFileSync(resolve(repo, "dir/file.txt"), "utf8"),
+      "original",
+    );
     await assert.rejects(read("missing.txt"), /File not found/);
     await write("dir/file.txt", "changed", old.version);
     await assert.rejects(
@@ -83,9 +95,12 @@ export async function sessionFileBoundary(
     );
     await assert.rejects(
       sessionFile(resolve(root, "absent"), "file.txt", undefined, helper),
-      helper ? /failed/ : /unavailable or unsafe/,
+      /unavailable or unsafe/,
     );
+    assert.equal(existsSync(resolve(root, "absent")), false);
   } finally {
+    if (container?.runtime)
+      await command("docker", ["rm", "-f", container.runtime]);
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -99,19 +114,38 @@ export async function sessionFileRace(
   const root = mkdtempSync(resolve(tmpdir(), "workbench-session-race-"));
   const repo = resolve(root, "repo");
   mkdirSync(resolve(repo, "dir"), { recursive: true });
-  mkdirSync(resolve(root, "outside"));
+  // A followed link exposes protected content even in a container that only
+  // mounts /repo. An unmounted host sibling would make the race vacuous there.
+  mkdirSync(resolve(repo, ".git", "outside"), { recursive: true });
   writeFileSync(resolve(repo, "dir", "file.txt"), "inside");
-  writeFileSync(resolve(root, "outside", "file.txt"), "outside");
+  writeFileSync(resolve(repo, ".git", "outside", "file.txt"), "outside");
   const container = helper && { ...helper, runtime: await runtime?.(repo) };
   const swapper = spawn(
-    "sh",
+    process.execPath,
     [
-      "-c",
-      "while :; do mv dir real; ln -s ../outside dir; rm dir; mv real dir; done",
+      "-e",
+      `
+    const fs = require('node:fs');
+    let stage = 0;
+    const timer = setInterval(() => {
+      try {
+        if (stage === 0) fs.renameSync('dir', 'real');
+        else if (stage === 1) fs.symlinkSync('.git/outside', 'dir', 'dir');
+        else if (stage === 2) fs.unlinkSync('dir');
+        else fs.renameSync('real', 'dir');
+        stage = (stage + 1) % 4;
+      } catch (error) {
+        if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+      }
+    }, 2);
+    process.on('message', () => { clearInterval(timer); process.exitCode = 0; process.disconnect(); });
+    process.send('ready');
+  `,
     ],
-    { cwd: repo, stdio: "ignore" },
+    { cwd: repo, stdio: ["ignore", "ignore", "pipe", "ipc"] },
   );
   try {
+    await once(swapper, "message", { signal: AbortSignal.timeout(5000) });
     let inside = 0;
     for (let i = 0; i < reads; i++) {
       const result = await sessionFile(
@@ -129,8 +163,9 @@ export async function sessionFileRace(
     }
     assert.ok(inside > 0, "some reads complete between swaps");
   } finally {
-    swapper.kill("SIGKILL");
-    await new Promise((done) => swapper.once("close", done));
+    await stopChild(swapper, { graceMs: 1000 });
+    if (container?.runtime)
+      await command("docker", ["rm", "-f", container.runtime]);
     rmSync(root, { recursive: true, force: true });
   }
 }

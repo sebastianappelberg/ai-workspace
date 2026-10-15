@@ -25,6 +25,7 @@ import {
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import { command } from "../server/execution.ts";
 import { killChild } from "../server/child-process.ts";
+import { recordWorkerExit } from "../server/worker-health.ts";
 import {
   dataVersionAt,
   drainChild,
@@ -35,6 +36,7 @@ import {
   running,
   sourceGraph,
   stopChild,
+  superviseService,
   type HostCheckout,
   type HostNotice,
 } from "../server/supervisor.ts";
@@ -273,6 +275,7 @@ async function start(withAgents: boolean, develop = false) {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    workerSupervisor.cancel();
     if (successor) return;
     console.log(
       "Stopping the worker before closing the workspace; preserving local state…",
@@ -333,19 +336,36 @@ async function start(withAgents: boolean, develop = false) {
     app = spawnService("server/index.ts", appEnvironment);
     watch(app, "Application");
   };
-  const startWorker = () => {
-    worker = spawnService("server/worker.ts", env.worker);
-    watch(worker, "Worker");
-    worker.on("message", (message: any) => {
-      if (
-        message?.type === "main-published" &&
-        typeof message.remote === "string" &&
-        origin &&
-        normalizeRemote(message.remote) === normalizeRemote(origin)
-      )
-        void hostUpdate("a merge to main");
-    });
-  };
+  const workerSupervisor = superviseService(
+    () => {
+      worker = spawnService("server/worker.ts", env.worker);
+      worker.on("message", (message: any) => {
+        if (
+          message?.type === "main-published" &&
+          typeof message.remote === "string" &&
+          origin &&
+          normalizeRemote(message.remote) === normalizeRemote(origin)
+        )
+          void hostUpdate("a merge to main");
+      });
+      return worker;
+    },
+    {
+      canRestart: () => !stopping && !updating && running(app),
+      expectedExit: (child) => stopping || replaced.has(child),
+      onCrash: (reason, retryMs) => {
+        try {
+          recordWorkerExit(config.executionDir, reason);
+        } catch (error) {
+          console.error(`Could not record worker exit: ${describe(error)}`);
+        }
+        console.error(
+          `Worker stopped unexpectedly (${reason}). Restarting in ${retryMs / 1000} seconds; interrupted turns become resumable when their leases expire.`,
+        );
+      },
+    },
+  );
+  const startWorker = () => workerSupervisor.start();
   const healthy = async (child: ChildProcess | undefined, attempts: number) => {
     for (let i = 0; i < attempts && !stopping && running(child); i++) {
       try {
@@ -371,6 +391,7 @@ async function start(withAgents: boolean, develop = false) {
     if (withAgents) startWorker();
   };
   const stopServices = async () => {
+    workerSupervisor.cancel();
     if (running(worker)) {
       replaced.add(worker);
       console.log(

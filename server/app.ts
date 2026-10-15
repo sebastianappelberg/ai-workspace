@@ -5,6 +5,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { quotaReportSchema, publicQuotaFailure } from "./quotas.ts";
+import { workerRuntimeSchema, workerExitSchema } from "./worker-health.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import { createActions, sessionPatch, settingsPatch } from "./actions.ts";
@@ -982,6 +983,8 @@ export function createApp(
         // before the launcher replaces it with changed code.
         status: z.enum(["ready", "draining", "stopping"]),
         error: z.string().max(2000).optional(),
+        runtime: workerRuntimeSchema.optional(),
+        lastExit: workerExitSchema.optional(),
         // Engine storage figures the worker measures for diagnostics.
         storage: z
           .unknown()

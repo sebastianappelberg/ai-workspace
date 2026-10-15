@@ -22,8 +22,8 @@
     "worker": "node --env-file-if-exists=.env --import tsx server/worker.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "test:browser": "playwright test",
-    "test:containers": "node --import tsx --test tests/containers/*.test.ts",
-    "test:operations": "python3 scripts/test-operations.py",
+    "test:containers": "node --import tsx --test --test-concurrency=1 tests/containers/*.test.ts",
+    "test:operations": "node --import tsx scripts/test-operations.ts",
     "check": "tsc --noEmit",
     "format": "prettier --write server shared web tests *.ts package.json tsconfig.json index.html"
   },

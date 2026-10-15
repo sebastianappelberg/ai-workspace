@@ -184,17 +184,18 @@ test("an installation can run from a relocated home inside a session preview", (
   const code = mkdtempSync(resolve(tmpdir(), "workbench-code-"));
   const home = mkdtempSync(resolve(tmpdir(), "workbench-home-"));
   try {
+    const executionDir = resolve(home, "engine/runtime");
     const c = loadLocal(code, {
       WORKBENCH_HOME: home,
       HOST: "0.0.0.0",
-      EXECUTION_DIR: "/engine/runtime",
+      EXECUTION_DIR: executionDir,
       APP_ORIGIN: "http://s-session.localhost:41000",
       OPENAI_API_KEY: "paid",
       WORKBENCH_OWNER_TOKEN: "session-owner",
     });
     assert.equal(c.envFile, resolve(home, ".env.local"));
     assert.equal(c.dataDir, resolve(home, ".local/workbench-data"));
-    assert.equal(c.executionDir, resolve("/engine/runtime"));
+    assert.equal(c.executionDir, executionDir);
     assert.equal(c.host, "0.0.0.0");
     assert.equal(c.origin, "http://s-session.localhost:41000");
     assert.equal(c.previewOrigin, "http://preview.s-session.localhost:41000");

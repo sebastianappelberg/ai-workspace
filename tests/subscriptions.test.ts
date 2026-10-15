@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   mkdtempSync,
   mkdirSync,
@@ -8,7 +10,6 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
-  chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -415,39 +416,48 @@ test("invalid refreshes, redirected paths, and unsupported receipt versions are 
   assert.deepEqual(f.read(receipt), future);
 });
 
-test(
-  "failed persistence keeps the receipt without masking the provider error",
-  { skip: process.getuid?.() === 0 },
-  async (t) => {
-    const f = fixture(t);
-    const original = new Error("fixture original");
-    const outcomes: CredentialOutcome[] = [];
-    try {
-      await assert.rejects(
-        runWithCredentials(
-          f.config,
-          "claude",
-          f.home,
-          async () => {
-            f.write(f.target, f.auth("pending"));
-            chmodSync(resolve(f.root, "login"), 0o500);
-            throw original;
-          },
-          { stop: async () => {}, report: (o) => outcomes.push(o) },
-        ),
-        (e) => e === original,
-      );
-      assert.ok(outcomes.includes("writeback_failed"));
-    } finally {
-      chmodSync(resolve(f.root, "login"), 0o700);
-    }
-    await recoverCredentials(f.config, () => {});
-    assert.equal(
-      f.read(f.source).claudeAiOauth.accessToken,
-      "fixture-access-pending",
+test("failed persistence keeps the receipt without masking the provider error", async (t) => {
+  const f = fixture(t);
+  const original = new Error("fixture original");
+  const outcomes: CredentialOutcome[] = [];
+  const rename = fs.renameSync;
+  const fault = t.mock.method(
+    fs,
+    "renameSync",
+    (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
+      if (to === f.source)
+        throw Object.assign(new Error("Fixture writeback denied"), {
+          code: "EACCES",
+        });
+      return rename(from, to);
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      runWithCredentials(
+        f.config,
+        "claude",
+        f.home,
+        async () => {
+          f.write(f.target, f.auth("pending"));
+          throw original;
+        },
+        { stop: async () => {}, report: (o) => outcomes.push(o) },
+      ),
+      (e) => e === original,
     );
-  },
-);
+    assert.ok(outcomes.includes("writeback_failed"));
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await recoverCredentials(f.config, () => {});
+  assert.equal(
+    f.read(f.source).claudeAiOauth.accessToken,
+    "fixture-access-pending",
+  );
+});
 
 const failedAuth = () =>
   JSON.stringify({

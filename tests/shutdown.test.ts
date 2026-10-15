@@ -38,8 +38,8 @@ async function within<T>(promise: Promise<T>, ms = 5000): Promise<T> {
     clearTimeout(timer!);
   }
 }
-async function until(check: () => boolean) {
-  const deadline = Date.now() + 5000;
+async function until(check: () => boolean, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() >= deadline)
       throw new Error("Shutdown test deadline exceeded");
@@ -476,9 +476,13 @@ test(
     c.stdout!.on("data", (b) => (output += b));
     c.stderr!.on("data", (b) => (output += b));
     try {
-      await until(() => output.includes("Press Ctrl+C to stop.")).catch(() => {
-        throw new Error(output);
-      });
+      // A clean checkout builds the UI on its first launcher start. Wait for
+      // readiness rather than assuming a prebuilt dist and a five-second boot.
+      await until(() => output.includes("Press Ctrl+C to stop."), 60_000).catch(
+        () => {
+          throw new Error(output);
+        },
+      );
       c.kill("SIGINT");
       await within(waitExit(c));
       assert.equal(c.exitCode, 0, output);

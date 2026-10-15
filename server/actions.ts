@@ -83,11 +83,7 @@ export function createActions(
   function state(owner: string) {
     // The Workspace exists from the owner's first look at the workbench.
     domain.workspace(owner);
-    let worker: any = store.get("meta", "worker:status")
-      ? JSON.parse(store.require("meta", "worker:status").value)
-      : { status: "offline" };
-    if (worker.seenAt && Date.now() - Date.parse(worker.seenAt) > 45_000)
-      worker = { ...worker, status: "offline" };
+    const worker = domain.workerStatus();
     const failed = store
       .list("executions", { status: "failed", limit: 500 })
       .filter((e) => store.get("projects", e.projectId)?.ownerId === owner);
