@@ -1208,8 +1208,10 @@ let lastEngineMaintenance = 0,
   storage: unknown;
 // Runs beside agent turns: releases sleeping engines' storage (including
 // engines that slept before sleep released them) and archived sessions'
-// installed dependencies, keeps the shared engine templates and their ready
-// copies current and refreshes the storage figures shown in diagnostics.
+// installed dependencies, containers and network, keeps the shared engine
+// templates and their ready copies current, periodically removes orphaned
+// resources and dangling images and refreshes the storage figures shown in
+// diagnostics.
 async function maintainStorage(
   environments: {
     environment: Environment;
@@ -1219,10 +1221,13 @@ async function maintainStorage(
 ) {
   for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
-  // Archived sessions keep their source but not installed dependencies.
+  // Archived sessions keep their source and data, but not installed
+  // dependencies or containers.
   for (const { session: s, project } of environments)
-    if (s.archivedAt || project.archived)
+    if (s.archivedAt || project.archived) {
       await runtime.releaseDependencies(s.id);
+      await runtime.releaseContainers(s.id);
+    }
   await runtime.maintainEngineTemplates(
     environments
       .filter(
@@ -1233,6 +1238,10 @@ async function maintainStorage(
   );
   if (Date.now() - lastStorageReport > 10 * 60_000) {
     lastStorageReport = Date.now();
+    const orphans = await runtime.releaseOrphans();
+    if (orphans.length)
+      console.log(`Removed orphaned Docker resources: ${orphans.join(", ")}`);
+    await runtime.pruneImages();
     storage = await runtime.storageReport();
   }
 }

@@ -36,7 +36,7 @@ const labels: Record<Harness, string> = {
   codex: "workspace.codex-version",
   claude: "workspace.claude-version",
 };
-const revisionLabel = "workspace.agent-revision";
+export const revisionLabel = "workspace.agent-revision";
 
 /** Identifies the image definition, so a changed Dockerfile is rebuilt. */
 export const agentRevision = (dockerfile: string) =>

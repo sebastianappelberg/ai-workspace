@@ -436,7 +436,11 @@ test("Git inside runtimes on Windows hosts ignores executable bits, including ex
         await r.gitResult("s", ["config", "--local", "core.fileMode"])
       ).stdout.trim();
     await r.initialize("s", { repositories: [] } as any);
-    const unset = await r.gitResult("s", ["config", "--unset", "core.fileMode"]);
+    const unset = await r.gitResult("s", [
+      "config",
+      "--unset",
+      "core.fileMode",
+    ]);
     assert.ok([0, 5].includes(unset.code), unset.stderr);
     await r.prepareChecked(fixtureSession("s", definition));
     assert.equal(await fileMode(), "");
@@ -522,6 +526,7 @@ test("checkpoints are labelled by the commit they create, or by the moment when 
 function fakeDocker() {
   const calls: string[][] = [],
     containers = new Set<string>(),
+    stopped = new Set<string>(),
     volumes = new Set<string>();
   const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
   const missing = { code: 1, stdout: "", stderr: "No such object" };
@@ -537,10 +542,16 @@ function fakeDocker() {
       return ok([...volumes].join("\n"));
     if (args[0] === "inspect")
       return containers.has(last)
-        ? ok(args.some((a) => a.includes(".IPAddress")) ? "172.24.0.2" : "true")
+        ? ok(
+            args.some((a) => a.includes(".IPAddress"))
+              ? "172.24.0.2"
+              : String(!stopped.has(last)),
+          )
         : missing;
     if (args[0] === "run" && args.includes("-d"))
       containers.add(args[args.indexOf("--name") + 1]);
+    if (args[0] === "stop") stopped.add(last);
+    if (args[0] === "start") stopped.delete(last);
     if (args[0] === "rm") containers.delete(last);
     if (args[0] === "image") return ok("PATH=/usr/local/bin:/usr/bin:/bin\n");
     return ok("true");
@@ -2286,6 +2297,179 @@ test("a runtime that published the session's address itself is replaced so the d
     await r.sleep("one");
     await r.prepareChecked(fixtureSession("one", definition));
     assert.equal(removals(), 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("archived sessions give back containers, network and built image but keep their data", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-release-containers-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const service = (name: string, volume?: string) => ({
+      name,
+      image: "postgres:17",
+      port: 5432,
+      environment: {},
+      ...(volume && { volume }),
+    });
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      volumes: [{ name: "home", mount: "/data" }],
+      services: [service("db", "db")],
+    };
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("one", definition))).error,
+      undefined,
+    );
+    // Every session resource names this installation.
+    const [, installation] = r.sessionLabels("one");
+    assert.ok(docker.started("workbench-one-runtime")!.includes(installation));
+    assert.ok(docker.started("workbench-one-db")!.includes(installation));
+    // A running runtime is never released.
+    assert.equal(await r.releaseContainers("one"), false);
+    await r.sleep("one");
+    r.save("one", {
+      ...r.state("one")!,
+      definition: {
+        ...r.state("one")!.definition,
+        build: { dockerfile: "Dockerfile", context: "." },
+      },
+    });
+    docker.calls.length = 0;
+    assert.equal(await r.releaseContainers("one"), true);
+    assert.ok(!docker.containers.has("workbench-one-runtime"));
+    assert.ok(!docker.containers.has("workbench-one-db"));
+    const commands = docker.calls.map((a) => a.join(" "));
+    assert.ok(commands.includes("network rm workbench-one-network"));
+    assert.ok(commands.includes("image rm workbench-one-image"));
+    assert.ok(docker.volumes.has("workbench-one-data-home"));
+    assert.ok(docker.volumes.has("workbench-one-data-db"));
+    // Released once; restoring recreates the containers.
+    docker.calls.length = 0;
+    assert.equal(await r.releaseContainers("one"), false);
+    assert.equal(docker.calls.length, 0);
+    r.save("one", { ...r.state("one")!, definition });
+    assert.equal(
+      (await r.prepareChecked(fixtureSession("one", definition))).error,
+      undefined,
+    );
+    assert.ok(docker.containers.has("workbench-one-runtime"));
+    assert.equal(r.state("one")!.released, undefined);
+    // A service without a volume keeps its container, and so its network.
+    const keeps = { ...definition, services: [service("cache")] };
+    await r.prepareChecked(fixtureSession("two", keeps));
+    await r.sleep("two");
+    docker.calls.length = 0;
+    assert.equal(await r.releaseContainers("two"), true);
+    assert.ok(docker.containers.has("workbench-two-cache"));
+    assert.ok(!docker.containers.has("workbench-two-runtime"));
+    assert.ok(!docker.calls.some((a) => a[0] === "network"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("data volumes a changed definition no longer declares are removed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-configure-volumes-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      docker.run,
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      volumes: [
+        { name: "home", mount: "/data" },
+        { name: "old", mount: "/old" },
+      ],
+    };
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.ok(docker.volumes.has("workbench-one-data-old"));
+    await r.configure("one", {
+      ...definition,
+      volumes: [{ name: "home", mount: "/data" }],
+    });
+    assert.ok(!docker.volumes.has("workbench-one-data-old"));
+    assert.ok(docker.volumes.has("workbench-one-data-home"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("the orphan sweep removes only this installation's resources of sessions that no longer exist", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-orphans-"));
+  try {
+    const calls: string[][] = [];
+    let r: Runtime;
+    const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+    r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (cmd !== "docker") return command(cmd, args, options);
+        calls.push(args);
+        const mine = r.sessionLabels("x")[1].split("=")[1];
+        const listing: Record<string, string[]> = {
+          ps: ["workbench-gone-runtime\tgone", "workbench-one-runtime\tone"],
+          "network ls": [
+            "workbench-gone-network\tgone",
+            "workbench-one-network\tone",
+            "unrelated\tgone",
+          ],
+          "image ls": ["workbench-gone-image", "workbench-one-image"],
+          "volume ls": [
+            `workbench-gone-data-home\tgone\t${mine}`,
+            "workbench-elsewhere-data-home\telsewhere\tother",
+            "workbench-legacy-data-home\tlegacy\t",
+            `workbench-one-data-home\tone\t${mine}`,
+            "workbench-one-data-old\tone\t",
+            `workbench-one-engine-shared\tone\t${mine}`,
+          ],
+        };
+        const key = args[0] === "ps" ? "ps" : `${args[0]} ${args[1]}`;
+        return ok((listing[key] ?? []).join("\n"));
+      },
+    );
+    mkdirSync(r.directory("one"), { recursive: true });
+    r.save("one", {
+      definition: {
+        ...defaultDefinition(),
+        volumes: [{ name: "home", mount: "/data" }],
+      },
+      baseRevision: "a",
+      revision: "a",
+      branch: "b",
+      services: [],
+      generation: 0,
+      status: "sleeping",
+    });
+    const removed = await r.releaseOrphans();
+    assert.deepEqual(removed.sort(), [
+      "workbench-gone-data-home",
+      "workbench-gone-image",
+      "workbench-gone-network",
+      "workbench-gone-runtime",
+      "workbench-one-data-old",
+    ]);
+    const [, installation] = r.sessionLabels("x");
+    for (const list of calls.filter(
+      (a) =>
+        ["ps", "network", "image"].includes(a[0]) && a.includes("--filter"),
+    ))
+      assert.ok(list.includes(`label=${installation}`), list.join(" "));
+    calls.length = 0;
+    await r.pruneImages();
+    assert.deepEqual(
+      calls.map((a) => a.join(" ")),
+      [
+        `image prune --force --filter label=${installation}`,
+        "image prune --force --filter label=workspace.agent-revision",
+      ],
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
