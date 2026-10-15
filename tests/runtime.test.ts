@@ -436,7 +436,11 @@ test("Git inside runtimes on Windows hosts ignores executable bits, including ex
         await r.gitResult("s", ["config", "--local", "core.fileMode"])
       ).stdout.trim();
     await r.initialize("s", { repositories: [] } as any);
-    const unset = await r.gitResult("s", ["config", "--unset", "core.fileMode"]);
+    const unset = await r.gitResult("s", [
+      "config",
+      "--unset",
+      "core.fileMode",
+    ]);
     assert.ok([0, 5].includes(unset.code), unset.stderr);
     await r.prepareChecked(fixtureSession("s", definition));
     assert.equal(await fileMode(), "");
@@ -556,6 +560,63 @@ function fixtureSession(id: string, definition: any, project: any = {}) {
     project: { id: "project-1", repositories: [], ...project } as any,
   };
 }
+
+test("backing services may recover from an early unhealthy check, but exited services fail with their causal logs", async () => {
+  for (const exited of [false, true]) {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-service-start-"));
+    const docker = fakeDocker();
+    let checks = 0;
+    const runner: typeof command = async (exe, args, options) => {
+      if (args.includes("{{.State.Health.Status}}"))
+        return {
+          code: 0,
+          stdout: ++checks < 3 || exited ? "unhealthy" : "healthy",
+          stderr: "",
+        };
+      if (
+        args.includes("{{.State.Running}}") &&
+        args.at(-1) === "workbench-s-db"
+      )
+        return { code: 0, stdout: exited ? "false" : "true", stderr: "" };
+      if (args[0] === "logs")
+        return {
+          code: 0,
+          stdout: "database initialization failed",
+          stderr: "",
+        };
+      return docker.run(exe, args, options);
+    };
+    try {
+      const runtime = new Runtime(
+        { root, repositoryRoot: root, image: "fixture" },
+        runner,
+      );
+      runtime.serviceWait = { timeoutMs: 1000, pollMs: 1 };
+      const definition = {
+        ...defaultDefinition(),
+        ports: [],
+        services: [
+          {
+            name: "db",
+            image: "postgres",
+            environment: {},
+            health: ["pg_isready"],
+          },
+        ],
+      };
+      const result = await runtime.prepareChecked(
+        fixtureSession("s", definition),
+      );
+      if (exited) assert.match(result.error!, /database initialization failed/);
+      else {
+        assert.equal(result.error, undefined);
+        assert.equal(checks, 3);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
 test("new sessions clone a shared mirror and fetch only upstream changes", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-mirror-"));
   try {
@@ -1153,6 +1214,91 @@ const builds = (calls: string[][]) =>
   calls.filter((a) => a[0] === "run" && a.some((x) => x.endsWith("-builder")));
 const clones = (calls: string[][]) =>
   calls.filter((a) => a[0] === "run" && a.at(-1)?.startsWith("cp -a"));
+
+test("interrupted engine copies are scoped, stopped before reuse, and discard only their partial destination", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-copy-recovery-"));
+  const calls: string[][] = [];
+  let unconfirmed = false;
+  const runner: typeof command = async (_exe, args) => {
+    calls.push(args);
+    if (args[0] === "ps")
+      return {
+        code: 0,
+        stdout: "abcdef012345 workbench-session-engine-data\n",
+        stderr: "",
+      };
+    if (args[0] === "rm" && unconfirmed)
+      return { code: 1, stdout: "", stderr: "busy", timedOut: true };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  try {
+    const runtime = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      runner,
+    );
+    await runtime.recoverEngineCopies();
+    assert.ok(
+      calls[0].includes(
+        `label=workbench.engine-copy=${hash(root).slice(0, 12)}`,
+      ),
+    );
+    assert.deepEqual(calls.slice(1), [
+      ["rm", "-f", "abcdef012345"],
+      ["volume", "rm", "workbench-session-engine-data"],
+    ]);
+    calls.length = 0;
+    unconfirmed = true;
+    await assert.rejects(
+      runtime.recoverEngineCopies(),
+      /Cannot stop an interrupted engine copy/,
+    );
+    assert.equal(
+      calls.some((a) => a[0] === "volume"),
+      false,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("failed engine copies remove their helper and partial volume; successful copies retain the volume", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-copy-cleanup-"));
+  const calls: string[][] = [];
+  let failed = true;
+  const runner: typeof command = async (_exe, args) => {
+    calls.push(args);
+    return {
+      code: args[0] === "run" && failed ? 1 : 0,
+      stdout: "",
+      stderr: args[0] === "run" && failed ? "copy failed" : "",
+    };
+  };
+  try {
+    const runtime = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      runner,
+    );
+    await assert.rejects(
+      runtime.cloneEngineData("workbench-template", "workbench-target"),
+      /copy failed/,
+    );
+    const name = calls[0][calls[0].indexOf("--name") + 1];
+    assert.ok(
+      calls[0].includes("workbench.engine-copy-destination=workbench-target"),
+    );
+    assert.deepEqual(calls.slice(1), [
+      ["rm", "-f", name],
+      ["volume", "rm", "workbench-target"],
+    ]);
+    calls.length = 0;
+    failed = false;
+    await runtime.cloneEngineData("workbench-template", "workbench-target");
+    assert.deepEqual(calls.slice(1), [["rm", "-f", name]]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("engines with preloaded images start from one shared template and give their storage back on sleep", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-template-"));
   try {

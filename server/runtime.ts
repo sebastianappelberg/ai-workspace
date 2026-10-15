@@ -1,7 +1,6 @@
 // Trusted Docker boundary. No application, worker or GitHub credential is mounted into a development container.
 import {
   mkdirSync,
-  cpSync,
   existsSync,
   readFileSync,
   writeFileSync,
@@ -17,6 +16,7 @@ import {
   statfsSync,
   constants,
 } from "node:fs";
+import { cp, rm } from "node:fs/promises";
 import { resolve, dirname, relative, sep, basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -24,7 +24,7 @@ import { createServer, isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
 import { sessionFile } from "./files.ts";
-import { command, type WorkerConfig } from "./execution.ts";
+import { command, pipeCommands, type WorkerConfig } from "./execution.ts";
 import type {
   Session,
   Environment,
@@ -114,6 +114,10 @@ export const projectVolume = (
   name: string,
 ) => `workbench-project-${idSchema.parse(projectId)}-${snapshot}-data-${name}`;
 export class Runtime {
+  private transferStop = new AbortController();
+  cancelTransfers() {
+    this.transferStop.abort();
+  }
   private locks = new Map<string, Promise<unknown>>();
   private previewChecks = new Map<
     string,
@@ -123,6 +127,7 @@ export class Runtime {
   // A preview that already timed out with the same code and definition is not
   // given minutes again before a turn's agent can start repairing it.
   previewWait = { start: previewStartTimeout, repeat: 30_000 };
+  serviceWait = { timeoutMs: 300_000, pollMs: 1000 };
   constructor(
     public config: WorkerConfig,
     public run = command,
@@ -255,13 +260,13 @@ export class Runtime {
       const complete = resolve(mirror, "workbench-complete");
       // Removal retries the same transient Windows locks.
       const remove = () =>
-        rmSync(mirror, {
+        rm(mirror, {
           recursive: true,
           force: true,
           maxRetries: 10,
           retryDelay: 200,
         });
-      if (!existsSync(complete)) remove();
+      if (!existsSync(complete)) await remove();
       else {
         await remoteGit([
           "--git-dir",
@@ -281,7 +286,7 @@ export class Runtime {
           "--quiet",
           "HEAD",
         ]);
-        if (head.code) remove();
+        if (head.code) await remove();
       }
       if (!existsSync(complete)) {
         await remoteGit(["clone", "--bare", remote, mirror]);
@@ -523,13 +528,16 @@ export class Runtime {
                     "2s",
                     "--health-retries",
                     "30",
+                    "--health-start-period",
+                    `${Math.ceil(this.serviceWait.timeoutMs / 1000)}s`,
                   ]
                 : []),
               service.image,
             ]);
           } else await this.docker(["start", name]);
           if (service.health) {
-            for (let i = 0; i < 60; i++) {
+            const deadline = Date.now() + this.serviceWait.timeoutMs;
+            for (;;) {
               const h = await this.docker([
                 "inspect",
                 "--format",
@@ -537,7 +545,17 @@ export class Runtime {
                 name,
               ]);
               if (h === "healthy") break;
-              if (h === "unhealthy" || i === 59) {
+              const running = await this.run("docker", [
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                name,
+              ]);
+              if (
+                running.code ||
+                running.stdout.trim() !== "true" ||
+                Date.now() >= deadline
+              ) {
                 const logs = await this.run("docker", [
                   "logs",
                   "--tail",
@@ -548,7 +566,7 @@ export class Runtime {
                   `Backing service ${service.name} did not become healthy:\n${redact(logs.stdout + "\n" + logs.stderr).slice(-5000)}`,
                 );
               }
-              await new Promise((r) => setTimeout(r, 1000));
+              await delay(this.serviceWait.pollMs);
             }
           }
         }
@@ -983,14 +1001,14 @@ export class Runtime {
       try {
         mkdirSync(temporary);
         for (const directory of directories)
-          cpSync(resolve(cache, directory), resolve(temporary, directory), {
+          await cp(resolve(cache, directory), resolve(temporary, directory), {
             recursive: true,
             dereference: false,
             verbatimSymlinks: true,
           });
         for (const directory of directories) {
           const target = this.safePath(id, directory, true);
-          rmSync(target, { recursive: true, force: true });
+          await rm(target, { recursive: true, force: true });
           renameSync(resolve(temporary, directory), target);
         }
         return true;
@@ -998,7 +1016,7 @@ export class Runtime {
         // A damaged/unavailable optimization falls back to the configured setup.
         return false;
       } finally {
-        rmSync(temporary, { recursive: true, force: true });
+        await rm(temporary, { recursive: true, force: true });
       }
     });
   }
@@ -1020,13 +1038,13 @@ export class Runtime {
       mkdirSync(temporary, { recursive: true });
       try {
         for (const directory of directories)
-          cpSync(
+          await cp(
             this.safePath(id, directory, true),
             resolve(temporary, directory),
             { recursive: true, dereference: false, verbatimSymlinks: true },
           );
         writeFileSync(resolve(temporary, "complete"), "done");
-        rmSync(cache, { recursive: true, force: true });
+        await rm(cache, { recursive: true, force: true });
         renameSync(temporary, cache);
         // Keep a bounded set of completed snapshots per project. The project lock
         // also protects restores from pruning while a copy is in progress.
@@ -1039,9 +1057,9 @@ export class Runtime {
         for (const obsolete of completed
           .filter((entry) => entry !== cache)
           .slice(3))
-          rmSync(obsolete, { recursive: true, force: true });
+          await rm(obsolete, { recursive: true, force: true });
       } finally {
-        rmSync(temporary, { recursive: true, force: true });
+        await rm(temporary, { recursive: true, force: true });
       }
     });
   }
@@ -1392,35 +1410,18 @@ export class Runtime {
     }
   }
   /** Copies an image from the host engine into a session engine. */
-  transfer(image: string, engine: string) {
-    return new Promise<void>((done, reject) => {
-      const save = spawn("docker", ["save", image], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const load = spawn("docker", ["exec", "-i", engine, "docker", "load"], {
-        stdio: ["pipe", "ignore", "pipe"],
-      });
-      let errors = "";
-      for (const child of [save, load]) {
-        child.stderr!.on(
-          "data",
-          (chunk) => (errors = (errors + chunk).slice(-5000)),
-        );
-        child.once("error", reject);
-      }
-      save.stdout!.pipe(load.stdin!);
-      let pending = 2,
-        failed = false;
-      const exit = (code: number | null) => {
-        failed ||= code !== 0;
-        if (--pending) return;
-        if (failed)
-          reject(new Error(`Could not preload ${image}: ${redact(errors)}`));
-        else done();
-      };
-      save.once("close", exit);
-      load.once("close", exit);
+  async transfer(image: string, engine: string) {
+    const save = spawn("docker", ["save", image], {
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    const load = spawn("docker", ["exec", "-i", engine, "docker", "load"], {
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    try {
+      await pipeCommands(save, load, { signal: this.transferStop.signal });
+    } catch (error) {
+      throw new Error(`Could not preload ${image}: ${redact(String(error))}`);
+    }
   }
   /** IDs and total size of host images; a missing image is a definition error. */
   async hostImages(images: string[]) {
@@ -1603,36 +1604,87 @@ export class Runtime {
   }
   // overlay2 layers hold whiteout devices and trusted.overlay xattrs, so the
   // copy needs MKNOD and SYS_ADMIN and must fail rather than drop an xattr.
-  cloneEngineData(from: string, to: string) {
-    return this.docker([
-      "run",
-      "--rm",
-      "--network",
-      "none",
-      "--user",
-      "0:0",
-      "--cap-drop=ALL",
-      ...[
-        "CHOWN",
-        "DAC_OVERRIDE",
-        "FOWNER",
-        "FSETID",
-        "MKNOD",
-        "SETFCAP",
-        "SYS_ADMIN",
-      ].flatMap((cap) => ["--cap-add", cap]),
-      "--security-opt=no-new-privileges",
-      "--mount",
-      `type=volume,src=${from},dst=/from,readonly`,
-      "--mount",
-      `type=volume,src=${to},dst=/to`,
-      "--entrypoint",
-      "sh",
-      this.config.image,
-      "-c",
-      // Each engine gets its own identity.
-      "cp -a --preserve=xattr /from/. /to/ && rm -f /to/engine-id",
-    ]);
+  async cloneEngineData(from: string, to: string) {
+    const name = `workbench-engine-copy-${hash(JSON.stringify([this.config.root, to])).slice(0, 24)}`;
+    let complete = false;
+    try {
+      await this.docker([
+        "run",
+        "--name",
+        name,
+        "--label",
+        `workbench.engine-copy=${this.installation()}`,
+        "--label",
+        `workbench.engine-copy-destination=${to}`,
+        "--network",
+        "none",
+        "--user",
+        "0:0",
+        "--cap-drop=ALL",
+        ...[
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "FSETID",
+          "MKNOD",
+          "SETFCAP",
+          "SYS_ADMIN",
+        ].flatMap((cap) => ["--cap-add", cap]),
+        "--security-opt=no-new-privileges",
+        "--mount",
+        `type=volume,src=${from},dst=/from,readonly`,
+        "--mount",
+        `type=volume,src=${to},dst=/to`,
+        "--entrypoint",
+        "sh",
+        this.config.image,
+        "-c",
+        // Each engine gets its own identity.
+        "cp -a --preserve=xattr /from/. /to/ && rm -f /to/engine-id",
+      ]);
+      complete = true;
+    } finally {
+      // A disconnected Docker client does not stop its container. Keep its
+      // identity until cleanup so a replacement worker can reap it as well.
+      await this.run("docker", ["rm", "-f", name], { timeout: 20_000 });
+      if (!complete)
+        await this.run("docker", ["volume", "rm", to], { timeout: 20_000 });
+    }
+  }
+  async recoverEngineCopies() {
+    const copies = await this.run(
+      "docker",
+      [
+        "ps",
+        "-a",
+        "--filter",
+        `label=workbench.engine-copy=${this.installation()}`,
+        "--format",
+        '{{.ID}} {{.Label "workbench.engine-copy-destination"}}',
+      ],
+      { timeout: 20_000 },
+    );
+    ensure(copies.code === 0, "Cannot inspect interrupted engine copies");
+    for (const row of copies.stdout.trim().split("\n").filter(Boolean)) {
+      const [id, destination] = row.trim().split(/\s+/);
+      ensure(
+        /^[a-f0-9]{12,64}$/.test(id) &&
+          /^workbench-[a-zA-Z0-9_.-]+$/.test(destination || ""),
+        "Invalid engine-copy metadata",
+      );
+      const removed = await this.run("docker", ["rm", "-f", id], {
+        timeout: 20_000,
+      });
+      ensure(
+        removed.code === 0 && !removed.timedOut,
+        "Cannot stop an interrupted engine copy",
+      );
+      // Only disposable copied storage. Docker refuses removal if an engine
+      // already adopted it, which preserves a successfully started session.
+      await this.run("docker", ["volume", "rm", destination], {
+        timeout: 20_000,
+      });
+    }
   }
   /** The volume holding a session engine's /var/lib/docker. */
   engineVolume(id: string) {
@@ -1757,7 +1809,7 @@ export class Runtime {
       // Setup is due again even if removal is interrupted.
       rmSync(done, { force: true });
       for (const path of removable)
-        rmSync(resolve(repo, path), {
+        await rm(resolve(repo, path), {
           recursive: true,
           force: true,
           maxRetries: 10,
@@ -2158,8 +2210,8 @@ export class Runtime {
     const repo = resolve(directory, "review-repo"),
       git = resolve(directory, "review-git");
     // A retried review may target a newer revision, so always start from a fresh clone and an empty tree.
-    rmSync(repo, { recursive: true, force: true });
-    rmSync(git, { recursive: true, force: true });
+    await rm(repo, { recursive: true, force: true });
+    await rm(git, { recursive: true, force: true });
     mkdirSync(repo, { recursive: true, mode: 0o755 });
     mkdirSync(resolve(repo, ".git"), { recursive: true });
     const r = await this.run("git", [

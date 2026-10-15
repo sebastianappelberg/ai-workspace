@@ -14,6 +14,7 @@ import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { Runtime, hash } from "./runtime.ts";
+import { workerHealth } from "./worker-health.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
@@ -1305,7 +1306,12 @@ function nameSessions() {
 }
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();
-  await api("/status", { id: workerId, status: "ready", storage });
+  await api("/status", {
+    id: workerId,
+    status: "ready",
+    storage,
+    ...workerHealth(config.root),
+  });
   const environments: {
     environment: Environment;
     session: Session;
@@ -1435,10 +1441,15 @@ function stop() {
     process.exit(1);
   }, 55_000);
   shutdown = (async () => {
+    // Background image copies can be large; close their clients and let their
+    // normal failure cleanup finish before waiting for maintenance to settle.
+    runtime.cancelTransfers();
     // A slow status request must not delay the actual interruption.
-    const status = api("/status", { id: workerId, status: "stopping" }).catch(
-      () => {},
-    );
+    const status = api("/status", {
+      id: workerId,
+      status: "stopping",
+      ...workerHealth(config.root),
+    }).catch(() => {});
     await Promise.allSettled([...active.values()].map((x) => x.interrupt()));
     phase = "finishing worker polling";
     await polling;
@@ -1488,6 +1499,7 @@ process.on("message", (message) => {
 });
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
 polling = (async () => {
+  await runtime.recoverEngineCopies();
   const orphans = await command("docker", [
     "ps",
     "-q",
@@ -1539,6 +1551,7 @@ polling = (async () => {
           id: workerId,
           status: "draining",
           storage,
+          ...workerHealth(config.root),
         }).catch((e) => console.error(redact(String(e))));
       }
       await new Promise((r) => setTimeout(r, 500));
