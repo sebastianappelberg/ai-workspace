@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
@@ -9,6 +9,7 @@ import {
   rmSync,
   existsSync,
   chmodSync,
+  lstatSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -16,36 +17,24 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Runtime, hash } from "../server/runtime.ts";
-import { sessionFileBoundary, sessionFileRace } from "./session-files.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { definitionSchema } from "../server/validation.ts";
 import { previewOwnerToken } from "../server/auth.ts";
-test("file boundary rejects traversal, git writes, symlinks, special files and stale writes", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-files-"));
-  try {
-    const runtime = new Runtime({ root, repositoryRoot: root, image: "test" });
-    mkdirSync(runtime.repo("session"), { recursive: true });
-    writeFileSync(resolve(runtime.repo("session"), "file.txt"), "original");
-    symlinkSync("/etc", resolve(runtime.repo("session"), "escape"));
-    await assert.rejects(runtime.read("session", "../file.txt"));
-    await assert.rejects(runtime.read("session", "escape/passwd"));
-    await assert.rejects(runtime.read("session", ".git/config"));
-    assert.throws(() => runtime.directory("../other"));
-    const old = await runtime.read("session", "file.txt");
-    await runtime.write("session", "file.txt", "changed", old.version);
-    await assert.rejects(
-      runtime.write("session", "file.txt", "stale", old.version),
-    );
-    assert.equal(
-      (await runtime.read("session", "file.txt")).content,
-      "changed",
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+
+// Setup orchestration uses a file-service double, just as it uses fake Docker.
+// The real openat helper and its security boundary run in test:containers.
+function mockSetupInputs(t: TestContext, runtime: Runtime) {
+  t.mock.method(runtime, "read", async (id: string, path: string) => {
+    const file = resolve(runtime.repo(id), path);
+    if (lstatSync(file).isSymbolicLink())
+      throw new Error("Unsafe fixture input");
+    const bytes = readFileSync(file);
+    return { path, content: bytes.toString("utf8"), version: hash(bytes) };
+  });
+}
+
 test("checkpoints restore code without resetting backing database state", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-checkpoints-"));
   try {
@@ -222,7 +211,8 @@ for (const failure of ["network inspect", "network create", "ready inspect"]) {
       const cause = `Docker ${failure} unavailable`;
       const r = new Runtime(
         { root, repositoryRoot: root, image: "test" },
-        async (_cmd, args) => {
+        async (cmd, args, options) => {
+          if (cmd !== "docker") return command(cmd, args, options);
           if (failure === "ready inspect" || failure === "network inspect")
             throw new Error(cause);
           return {
@@ -233,11 +223,12 @@ for (const failure of ["network inspect", "network create", "ready inspect"]) {
         },
       );
       const definition = defaultDefinition();
+      const base = await r.initialize("session", { repositories: [] } as any);
       mkdirSync(r.repo("session"), { recursive: true });
       r.save("session", {
         definition,
-        baseRevision: "base",
-        revision: "base",
+        baseRevision: base,
+        revision: base,
         branch: "workbench/session",
         services: [],
         generation: 0,
@@ -259,7 +250,7 @@ for (const failure of ["network inspect", "network create", "ready inspect"]) {
       assert.equal(result.state.status, "failed");
       assert.equal(r.state("session")?.status, "failed");
       assert.equal(result.error, `Error: ${cause}`);
-      assert.equal(result.state.baseRevision, "base");
+      assert.equal(result.state.baseRevision, base);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -326,25 +317,6 @@ test("independent review uses an immutable snapshot when the live application ch
       "const result = 1;",
     );
     assert.equal(await r.revision("session"), undefined);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-test("editor rejects hard links and binary writes without changing files", async () => {
-  const fs = await import("node:fs");
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-links-"));
-  try {
-    const r = new Runtime({ root, repositoryRoot: root, image: "fixture" });
-    mkdirSync(r.repo("session"), { recursive: true });
-    const target = resolve(r.repo("session"), "file.txt");
-    writeFileSync(target, "original");
-    const old = await r.read("session", "file.txt");
-    await assert.rejects(
-      r.write("session", "file.txt", "binary\u0000content", old.version),
-    );
-    assert.equal(readFileSync(target, "utf8"), "original");
-    fs.linkSync(target, resolve(r.repo("session"), "hardlink.txt"));
-    await assert.rejects(r.read("session", "hardlink.txt"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -453,6 +425,7 @@ test("Git inside runtimes on Windows hosts ignores executable bits, including ex
   const root = mkdtempSync(resolve(tmpdir(), "workbench-file-mode-config-"));
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
+    Object.defineProperty(process, "platform", { value: "linux" });
     const r = new Runtime(
       { root, repositoryRoot: root, image: "agent" },
       fakeDocker().run,
@@ -462,6 +435,9 @@ test("Git inside runtimes on Windows hosts ignores executable bits, including ex
       (
         await r.gitResult("s", ["config", "--local", "core.fileMode"])
       ).stdout.trim();
+    await r.initialize("s", { repositories: [] } as any);
+    const unset = await r.gitResult("s", ["config", "--unset", "core.fileMode"]);
+    assert.ok([0, 5].includes(unset.code), unset.stderr);
     await r.prepareChecked(fixtureSession("s", definition));
     assert.equal(await fileMode(), "");
     // A session created before the setting gets it on its next preparation.
@@ -2068,7 +2044,7 @@ test("watching servers skip only the initial refresh and still support explicit 
   }
 });
 
-test("setup snapshots reuse ignored dependencies only for the same project, image and input contents", async () => {
+test("setup snapshots reuse ignored dependencies only for the same project, image and input contents", async (t) => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-setup-cache-"));
   const docker = fakeDocker();
   const installed: string[] = [];
@@ -2097,6 +2073,7 @@ test("setup snapshots reuse ignored dependencies only for the same project, imag
       return docker.run(cmd, args, options);
     },
   );
+  mockSetupInputs(t, r);
   const definition = {
     ...defaultDefinition(),
     setup: "install",
@@ -2202,7 +2179,7 @@ test("a deferred preview failure retains a usable workspace and its causal error
   }
 });
 
-test("setup cache rejects tracked source and input links and never caches a failed setup", async () => {
+test("setup cache rejects tracked source and unsafe inputs and never caches a failed setup", async (t) => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-cache-boundary-"));
   const docker = fakeDocker();
   const r = new Runtime(
@@ -2213,6 +2190,7 @@ test("setup cache rejects tracked source and input links and never caches a fail
       return docker.run(cmd, args, options);
     },
   );
+  mockSetupInputs(t, r);
   const definition = {
     ...defaultDefinition(),
     setup: "fail",
@@ -2260,10 +2238,6 @@ test("setup cache rejects tracked source and input links and never caches a fail
   }
 });
 
-test("session files reject .git aliases, links and stale writes", () =>
-  sessionFileBoundary());
-test("session file reads never follow a concurrently swapped directory link", () =>
-  sessionFileRace(200));
 test("a runtime that published the session's address itself is replaced so the door can listen there", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-door-migration-"));
   try {

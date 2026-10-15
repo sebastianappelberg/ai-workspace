@@ -95,6 +95,58 @@ function setup() {
     });
   return { store, domain, project, session, calls, app, request, gateway };
 }
+test("Resume recovers an expired turn without a worker and diagnostics agree that its worker is offline", async () => {
+  const { store, domain, session, project, request } = setup();
+  try {
+    const job = domain.claim()!;
+    assert.equal(
+      (await request(`/api/sessions/${session.id}/resume`, "POST")).status,
+      409,
+    );
+    store.put("executions", {
+      ...store.require("executions", job.execution.id),
+      leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
+    });
+    store.put("meta", {
+      ...entity("worker:status"),
+      value: JSON.stringify({
+        id: "crashed-worker",
+        status: "ready",
+        seenAt: new Date(Date.now() - 120_000).toISOString(),
+      }),
+    });
+    const state = await (await request("/api/state")).json();
+    const diagnostics = await (
+      await request(`/api/projects/${project.id}/diagnostics`)
+    ).json();
+    assert.equal(state.worker.status, "offline");
+    assert.equal(diagnostics.worker.status, "offline");
+    const response = await request(
+      `/api/sessions/${session.id}/resume`,
+      "POST",
+    );
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).status, "queued");
+    const view = await (await request(`/api/sessions/${session.id}`)).json();
+    assert.equal(view.session.writer, null);
+    assert.equal(view.executions.at(-1).id, job.execution.id);
+    assert.equal(view.executions.at(-1).status, "queued");
+    assert.equal(
+      (
+        await request(
+          `/api/worker/executions/${job.execution.id}/heartbeat`,
+          "POST",
+          { leaseToken: job.execution.leaseToken },
+          { authorization: `Bearer ${config.workerToken}` },
+        )
+      ).status,
+      409,
+    );
+  } finally {
+    store.close();
+  }
+});
+
 test("owner mutations require origin and worker routes require a distinct credential", async () => {
   const { request } = setup();
   assert.equal(

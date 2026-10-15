@@ -2,6 +2,6 @@
   "name": "workbench-database-example",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "node --watch server.js", "test": "node --test test.js" },
+  "scripts": { "dev": "node dev.js", "test": "node --test test.js" },
   "dependencies": { "pg": "^8.16.3" }
 }

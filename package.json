@@ -23,7 +23,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "test:browser": "playwright test",
     "test:containers": "node --import tsx --test tests/containers/*.test.ts",
-    "test:operations": "python3 scripts/test-operations.py",
+    "test:operations": "node --import tsx scripts/test-operations.ts",
     "check": "tsc --noEmit",
     "format": "prettier --write server shared web tests *.ts package.json tsconfig.json index.html"
   },

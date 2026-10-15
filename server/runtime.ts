@@ -2345,7 +2345,8 @@ export class Runtime {
           continue;
         const full = resolve(path, e.name);
         if (e.isDirectory()) visit(full);
-        else if (e.isFile()) files.push(relative(root, full));
+        else if (e.isFile())
+          files.push(relative(root, full).split(sep).join("/"));
         if (files.length >= 3000) break;
       }
     };

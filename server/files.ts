@@ -3,6 +3,7 @@
 // Linux: in the session's runtime container, or a disposable container mounting
 // only the checkout. Either reaches nothing the session cannot already reach.
 import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { DomainError } from "./domain.ts";
 const script = String.raw`import os,sys,json,stat,hashlib,uuid
 request=json.load(sys.stdin)
@@ -74,6 +75,16 @@ export async function sessionFile(
    * and the session's runtime container, used while it is running. */
   container?: { image: string; user: string; runtime?: string },
 ): Promise<SessionFile> {
+  if (container) {
+    // Docker Desktop can materialize a missing bind source as an empty
+    // directory. Refuse it on the host before asking Docker to mount it.
+    try {
+      const info = lstatSync(root);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error();
+    } catch {
+      throw new DomainError("Session path is unavailable or unsafe", 403);
+    }
+  }
   const helper = ["-I", "-c", script];
   const input = JSON.stringify({
     root: container ? "/repo" : root,

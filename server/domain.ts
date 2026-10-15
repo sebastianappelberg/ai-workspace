@@ -1108,6 +1108,13 @@ export class Domain {
           writer: s.writer === "handoff" ? "handoff" : null,
           activeExecutionId: undefined,
         });
+        // A lost worker cannot finish its streamed message. Keep its text,
+        // but remove the typing/queued indicators together with its writer.
+        for (const id of [e.messageId, `reply-${e.id}`]) {
+          const message = this.store.get("messages", id);
+          if (message && message.state !== "complete")
+            this.store.put("messages", { ...message, state: "complete" });
+        }
         this.store.event(
           "execution.paused",
           { id: e.id, reason: "Worker lease expired" },
@@ -1713,6 +1720,10 @@ export class Domain {
   }
   resume(id: string, owner: string) {
     return this.store.transaction(() => {
+      // Authenticate before recovery, then reload the session whose expired
+      // execution may have been paused. Resume also works before the next tick.
+      this.session(id, owner);
+      this.recover();
       const s = this.session(id, owner);
       this.ensureContinuable(s);
       ensure(
@@ -1987,15 +1998,20 @@ export class Domain {
       })),
     ];
   }
+  workerStatus() {
+    const record = this.store.get("meta", "worker:status");
+    const worker = record ? JSON.parse(record.value) : { status: "offline" };
+    if (worker.seenAt && Date.now() - Date.parse(worker.seenAt) > 45_000)
+      return { ...worker, status: "offline" };
+    return worker;
+  }
   // Diagnostics describe current work: each list holds the newest records.
   diagnostics(id: string, owner: string) {
     const p = this.project(id, owner);
     const sessions = this.store.list("sessions", { projectId: id, limit: 500 });
     return {
       project: { id: p.id, name: p.name },
-      worker: this.store.get("meta", "worker:status")
-        ? JSON.parse(this.store.require("meta", "worker:status").value)
-        : { status: "offline" },
+      worker: this.workerStatus(),
       sessions: sessions.map((s) => ({
         id: s.id,
         status: s.status,

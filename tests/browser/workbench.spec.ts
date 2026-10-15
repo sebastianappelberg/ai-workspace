@@ -281,6 +281,68 @@ test("terminal shows why a shell is unavailable and retries only failures that c
   expect(connections).toBe(2);
 });
 
+test("a worker crash releases an abandoned turn and lets the owner resume without a worker", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Worker crash recovery" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Continue after a worker crash",
+        requestId: "worker-crash",
+      },
+    })
+  ).json();
+  const leased = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toBeVisible();
+  expect(
+    (
+      await request.post("/api/test/expire-lease", {
+        headers,
+        data: { sessionId: session.id, deferRecovery: true },
+      })
+    ).ok(),
+  ).toBe(true);
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  await expect(resume).toBeVisible();
+  await expect(
+    page
+      .getByText("Worker lease expired; resume to reconcile saved results", {
+        exact: false,
+      })
+      .first(),
+  ).toBeVisible();
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  expect(view.session.status).toBe("queued");
+  expect(view.session.writer).toBeNull();
+  expect(view.executions.at(-1).id).toBe(leased.id);
+  expect(view.executions.at(-1).status).toBe("queued");
+});
+
 test("a merge whose repair lost its worker lease shows why Merge to main is unavailable and recovers by resume or cancel", async ({
   baseURL,
   page,
@@ -376,11 +438,9 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
     });
     await expect(cancel).toBeEnabled();
     if (legacy) {
-      // Recovery from before deliveries were reconciled left it "repairing".
-      await expect(bar).toContainText("repairing");
-      await expect(bar).toContainText(
-        "The delivery's repair step is no longer running.",
-      );
+      // The application now reconciles even an old interrupted delivery.
+      await expect(bar).toContainText("blocked");
+      await expect(bar).toContainText("The repair step was interrupted");
       await cancel.click();
       await expect(bar).toContainText("closed");
       await expect(bar).toContainText("Cancelled by the owner");

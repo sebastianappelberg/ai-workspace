@@ -3,6 +3,8 @@
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, relative, resolve, sep } from "node:path";
+import type { ChildProcess } from "node:child_process";
+import { running } from "./child-process.ts";
 
 // Source files reachable through relative imports from an entry point. The
 // development launcher restarts a service only when one of these changes.
@@ -24,6 +26,71 @@ export const graphPaths = (root: string, entry: string) =>
   );
 
 export { running, waitExit, stopChild, drainChild } from "./child-process.ts";
+
+/** Retry unexpected service exits without overlapping children or spinning on bad code. */
+export function superviseService(
+  spawn: () => ChildProcess,
+  {
+    canRestart,
+    expectedExit,
+    onCrash,
+    delayMs = 1000,
+    maxDelayMs = 30_000,
+    stableMs = 60_000,
+  }: {
+    canRestart: () => boolean;
+    expectedExit: (child: ChildProcess) => boolean;
+    onCrash: (reason: string, retryMs: number) => void;
+    delayMs?: number;
+    maxDelayMs?: number;
+    stableMs?: number;
+  },
+) {
+  let child: ChildProcess | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let nextDelay = delayMs;
+  const cancel = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  const start = () => {
+    cancel();
+    if (running(child) && child.pid) return child;
+    const current = (child = spawn());
+    const startedAt = Date.now();
+    let handled = false;
+    const failed = (reason: string) => {
+      if (handled) return;
+      handled = true;
+      if (expectedExit(current)) return;
+      if (Date.now() - startedAt >= stableMs) nextDelay = delayMs;
+      const retryMs = nextDelay;
+      nextDelay = Math.min(maxDelayMs, nextDelay * 2);
+      onCrash(reason, retryMs);
+      const retry = () => {
+        timer = undefined;
+        if (child !== current || expectedExit(current)) return;
+        if (canRestart()) start();
+        else {
+          // An update or application restart can temporarily hold the retry.
+          // Keep it pending so a crash during that window is not forgotten.
+          timer = setTimeout(retry, retryMs);
+          timer.unref();
+        }
+      };
+      timer = setTimeout(retry, retryMs);
+      timer.unref();
+    };
+    current.once("exit", (code, signal) => failed(signal ?? String(code)));
+    current.once("error", (error) => {
+      // A failed spawn has no exit event. Wait for close before replacing it.
+      // Errors on an already running child must never create a second writer.
+      if (!current.pid) current.once("close", () => failed(error.message));
+    });
+    return current;
+  };
+  return { start, cancel };
+}
 
 /** Compares Git remotes regardless of protocol, credentials, case and `.git`. */
 export function normalizeRemote(remote: string) {
