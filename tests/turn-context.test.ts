@@ -300,3 +300,36 @@ test("a project's Build turns tune its untuned environment, and read-only turns 
   assert.equal(withoutRuntime(j), true);
   assert.equal(tunesEnvironment(j), false);
 });
+test("Build turns learn how definitions are proven, and a flagged definition is put in front of them", () => {
+  const j = job();
+  j.project.tuned = { by: "agent", at: "2026-10-16T00:00:00.000Z" };
+  const prompt = promptFor(j);
+  assert.match(
+    prompt,
+    /runs its test command exactly as post-turn validation does/,
+  );
+  assert.match(prompt, /flag:\{reason\}/);
+  assert.match(prompt, /Operation validate runs the test command/);
+  assert.match(
+    prompt,
+    /a failure comes back to you in this conversation to fix, at most 2 times/,
+  );
+  assert.doesNotMatch(prompt, /is flagged/);
+  assert.equal(contextFor(j, {}, {}).project.environmentValidation, undefined);
+  j.project.tuned.validation = {
+    status: "flagged",
+    step: "test",
+    exitCode: 1,
+    reason: "Upstream tests are red",
+    at: "2026-10-16T00:00:00.000Z",
+  };
+  assert.match(promptFor(j), /environment definition is flagged/);
+  assert.equal(
+    contextFor(j, {}, {}).project.environmentValidation?.reason,
+    "Upstream tests are red",
+  );
+  // Read-only turns can neither fix it nor are told validation follows.
+  j.execution.editable = false;
+  assert.doesNotMatch(promptFor(j), /is flagged/);
+  assert.doesNotMatch(promptFor(j), /comes back to you/);
+});

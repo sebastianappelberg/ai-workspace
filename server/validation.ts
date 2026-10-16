@@ -247,6 +247,19 @@ export const previewStateSchema = z.object({
   attempt: z.string().max(100).optional(),
   error: z.string().max(5000).optional(),
 });
+export const definitionValidationSchema = z.object({
+  status: z.enum(["running", "passed", "failed", "flagged"]),
+  step: z.enum(["setup", "start", "test"]).optional(),
+  exitCode: z.number().int().optional(),
+  output: z.string().max(5000).optional(),
+  reason: z.string().max(1000).optional(),
+  by: z.enum(["agent", "owner"]).optional(),
+  revision: z
+    .string()
+    .regex(/^[0-9a-f]{7,64}$/)
+    .optional(),
+  at: z.string().max(100),
+});
 export const startupTimingSchema = z.object({
   startedAt: z.string().datetime(),
   steps: z

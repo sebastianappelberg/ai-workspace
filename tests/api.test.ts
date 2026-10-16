@@ -1954,3 +1954,184 @@ test("owner edits settle a project's definition and re-tuning hands it back to t
     "npm run dev",
   );
 });
+test("an owner's save reaches the project only once it proves itself; a failure starts a fix turn and a flagged save is recorded", async () => {
+  const { request, domain, session, project, store, gateway, calls } = setup();
+  try {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+    const original = store.require("projects", project.id).definition;
+    let proof: Record<string, unknown> = { passed: true };
+    let settle!: () => void;
+    let proving = Promise.resolve();
+    const call = gateway.call.bind(gateway);
+    gateway.call = async (op, s, e, input) => {
+      if (op !== "prove") return call(op, s, e, input);
+      calls.push({ op });
+      await proving;
+      return {
+        status: "ready",
+        services: [],
+        definition: store.require("environments", s.id).definition,
+        revision: "b".repeat(40),
+        proof,
+      };
+    };
+    const save = (start: string, extra: object = {}) =>
+      request(`/api/sessions/${session.id}/environment`, "PATCH", {
+        definition: { ...defaultDefinition(), start, test: "go test ./..." },
+        saveProject: true,
+        ...extra,
+      });
+    const settled = () => new Promise((done) => setTimeout(done, 20));
+
+    // The project waits while the proof runs.
+    proving = new Promise((done) => (settle = done));
+    const pending = await save("go run . --port 3000");
+    assert.equal(pending.status, 202);
+    assert.equal((await pending.json()).validation.status, "running");
+    assert.deepEqual(
+      store.require("projects", project.id).definition,
+      original,
+    );
+    settle();
+    await settled();
+    const passed = store.require("projects", project.id);
+    assert.equal(passed.definition.start, "go run . --port 3000");
+    assert.equal(passed.tuned?.by, "owner");
+    assert.equal(passed.tuned?.validation?.status, "passed");
+    assert.equal(passed.tuned?.revision, "b".repeat(40));
+    assert.equal(
+      store.require("environments", session.id).validation?.status,
+      "passed",
+    );
+
+    // A failing proof keeps the project's definition and asks the agent to fix it.
+    proof = {
+      passed: false,
+      step: "test",
+      exitCode: 1,
+      error:
+        "The test command failed with exit code 1: go test ./...\nfork/exec /tmp/go-build1/a.test: permission denied",
+    };
+    assert.equal((await save("go run . --port 4000")).status, 202);
+    await settled();
+    assert.equal(
+      store.require("projects", project.id).definition.start,
+      "go run . --port 3000",
+    );
+    const failed = store.require("environments", session.id).validation!;
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.step, "test");
+    assert.match(failed.output!, /permission denied/);
+    const fix = domain.claim()!;
+    assert.equal(fix.execution.editable, true);
+    assert.equal(fix.execution.kind, "turn");
+    const message = fix.messages.find((m) => m.id === fix.execution.messageId)!;
+    assert.equal(message.role, "system");
+    assert.match(message.content, /validation failed at test \(exit code 1\)/);
+    assert.match(message.content, /go run \. --port 4000/);
+    assert.match(message.content, /flag:\{reason\}/);
+    domain.complete(fix.execution.id, fix.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Fixed",
+    });
+
+    // Saving anyway records the flag without a proof.
+    const flagged = await save("go run . --port 5000", {
+      flag: { reason: "Upstream tests are red" },
+    });
+    assert.equal(flagged.status, 200);
+    const tuned = store.require("projects", project.id).tuned!;
+    assert.equal(
+      store.require("projects", project.id).definition.start,
+      "go run . --port 5000",
+    );
+    assert.equal(tuned.validation?.status, "flagged");
+    assert.equal(tuned.validation?.reason, "Upstream tests are red");
+    assert.equal(tuned.validation?.by, "owner");
+    assert.equal(calls.filter((c) => c.op === "prove").length, 2);
+  } finally {
+    store.close();
+  }
+});
+test("an agent's saved definition records its validation, and a turn whose validation it could not fix asks the owner", async () => {
+  const { request, domain, session, project, store } = setup();
+  try {
+    const worker = { Authorization: "Bearer worker-test-secret" };
+    const discuss = domain.claim()!;
+    domain.complete(discuss.execution.id, discuss.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+    domain.message(session.id, "local-owner", {
+      content: "Tune the environment",
+      attachments: [],
+      requestId: "edit",
+      mode: "build",
+    });
+    const edit = domain.claim()!;
+    const save = (validation: object) =>
+      request(
+        `/api/worker/executions/${edit.execution.id}/project-definition`,
+        "POST",
+        {
+          leaseToken: edit.execution.leaseToken,
+          definition: { ...defaultDefinition(), test: "go test ./..." },
+          validation,
+        },
+        worker,
+      );
+    const at = "2026-10-16T00:00:00.000Z";
+    // Only a passing or flagged definition is saved.
+    assert.equal(
+      (await save({ status: "failed", step: "test", by: "agent", at })).status,
+      400,
+    );
+    assert.equal(
+      (
+        await save({
+          status: "flagged",
+          step: "test",
+          exitCode: 1,
+          reason: "Upstream tests are red",
+          by: "agent",
+          at,
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      store.require("projects", project.id).tuned?.validation?.status,
+      "flagged",
+    );
+    assert.equal(
+      store.require("environments", session.id).validation?.status,
+      "flagged",
+    );
+    domain.complete(edit.execution.id, edit.execution.leaseToken!, {
+      status: "failed",
+      output: "The tests need a database I cannot start. Should I add one?",
+      error: "Validation still fails after 2 fix rounds: Test command.",
+      question: true,
+    });
+    assert.equal(store.require("sessions", session.id).status, "question");
+    domain.message(session.id, "local-owner", {
+      content: "Try again",
+      attachments: [],
+      requestId: "again",
+      mode: "build",
+    });
+    const again = domain.claim()!;
+    domain.complete(again.execution.id, again.execution.leaseToken!, {
+      status: "failed",
+      output: "",
+      error: "Provider execution failed",
+    });
+    assert.equal(store.require("sessions", session.id).status, "blocked");
+  } finally {
+    store.close();
+  }
+});

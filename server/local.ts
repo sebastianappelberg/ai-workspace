@@ -344,7 +344,7 @@ export function loginArgs(
     "--security-opt=no-new-privileges",
     "--read-only",
     "--tmpfs",
-    "/tmp:rw,nosuid,size=256m",
+    "/tmp:rw,noexec,nosuid,nodev,size=256m",
     "-e",
     "HOME=/home/agent",
     "-e",

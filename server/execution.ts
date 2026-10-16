@@ -652,6 +652,8 @@ export async function recoverCredentials(
   }
 }
 
+// Credential-bearing probes run only the harness, never project code, so their
+// /tmp stays noexec; containers that build project code use projectTmpfs.
 export function isolationArgs(
   config: WorkerConfig,
   directory: string,

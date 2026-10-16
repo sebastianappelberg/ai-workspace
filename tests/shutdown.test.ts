@@ -138,7 +138,7 @@ test("exit listeners precede synchronous exit/error requests, and drain remains 
 
 type Handler = (path: string, body: any) => unknown | Promise<unknown>;
 async function worker(handler: Handler, stallDocker = false) {
-  // /tmp is noexec in agent containers. Only this fixture executable uses the
+  // /tmp may be noexec where tests run. Only this fixture executable uses the
   // ignored checkout-local directory; all worker state is disposable here.
   const local = resolve(".local");
   mkdirSync(local, { recursive: true });

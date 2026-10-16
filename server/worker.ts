@@ -13,7 +13,7 @@ import {
 import { resolve } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
-import { Runtime, hash } from "./runtime.ts";
+import { Runtime, hash, projectTmpfs } from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
@@ -43,6 +43,7 @@ import {
   preInferenceAuthFailure,
   UsageMeter,
   type ActivityEntry,
+  type ProviderResult,
 } from "./providers.ts";
 import {
   loadProviderPhase,
@@ -51,6 +52,21 @@ import {
   saveNativeContinuation,
 } from "./provider-phase.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
+import {
+  failureLine,
+  fixPrompt,
+  flaggable,
+  flagsUnsaved,
+  knownFailure,
+  maxFixRounds,
+  pendingAttempt,
+  proofRefusal,
+  proveDefinition,
+  validationRecord,
+  type Attempt,
+  type CheckFailure,
+  type Proof,
+} from "./environment-proof.ts";
 import { definitionSchema, engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
@@ -73,7 +89,7 @@ import {
   publishMain,
   reusableMainReview,
 } from "./main-delivery.ts";
-import { usageLine } from "../shared/usage.ts";
+import { addUsage, usageLine } from "../shared/usage.ts";
 import type {
   ExecutionContext,
   Job,
@@ -82,6 +98,7 @@ import type {
   Environment,
   Project,
   HarnessModel,
+  DefinitionValidation,
 } from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -159,6 +176,8 @@ const capabilities = new Map<string, { job: Job; expires: number }>();
 const commitMessages = new Map<string, string>();
 // Running summaries of the session's changes, recorded once per turn after its checkpoint.
 const summaries = new Map<string, string>();
+// Definitions each execution's agent tried to save, in order.
+const attempts = new Map<string, Attempt[]>();
 async function current(
   id: string,
 ): Promise<{ session: Session; environment: Environment; project: Project }> {
@@ -207,6 +226,31 @@ async function operate(operation: string, id: string, input: any) {
         p,
         config.deliveryToken || (await api("/github/token")).token,
       );
+    // The owner's save: the same proof an agent's save gets, of the
+    // definition already configured in the session.
+    case "prove": {
+      ensure(
+        !s.activeExecutionId && s.writer !== "agent" && s.writer !== "delivery",
+        "Stop active work before validating the environment",
+        409,
+      );
+      const { state, proof } = await proveDefinition(
+        runtime,
+        { session: s, environment: e, project: p },
+        undefined,
+        { token: config.deliveryToken || (await api("/github/token")).token },
+      );
+      return {
+        ...pickEnvironment(state),
+        error: state.status === "failed" ? proof.error : undefined,
+        proof: {
+          passed: proof.passed,
+          step: proof.step,
+          exitCode: proof.exitCode,
+          error: proof.error,
+        },
+      };
+    }
     case "prepare-manual": {
       ensure(
         !s.activeExecutionId &&
@@ -310,6 +354,7 @@ app.post("/tools", async (c) => {
         "diff",
         "artifact",
         "environment",
+        "validate",
         "command",
         "wait_preview",
         "commit_message",
@@ -324,6 +369,8 @@ app.post("/tools", async (c) => {
       content: z.string().trim().min(1).max(20_000).optional(),
       paths: z.array(z.string().min(1).max(1000)).max(1000).optional(),
       definition: definitionSchema.optional(),
+      // Saves a definition whose test command still fails, for a later turn to fix.
+      flag: z.object({ reason: z.string().trim().min(1).max(1000) }).optional(),
       artifact: z
         .object({
           kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
@@ -373,7 +420,11 @@ app.post("/tools", async (c) => {
     summaries.set(e.id, b.content);
     return c.json({ ok: true });
   }
-  if (b.operation === "environment" || b.operation === "command") {
+  if (
+    b.operation === "environment" ||
+    b.operation === "command" ||
+    b.operation === "validate"
+  ) {
     const state = await current(s.id);
     ensure(
       e.editable && !state.session.readOnly && state.session.writer === "agent",
@@ -387,6 +438,21 @@ app.post("/tools", async (c) => {
       "Workspace sessions have no environment to change; act on other sessions with the workspace operation",
       409,
     );
+    if (b.operation === "validate") {
+      const run = await runtime.validate(s.id);
+      active.get(e.id)?.record?.({
+        kind:
+          run.status === "failed" || run.status === "timed_out"
+            ? "error"
+            : "output",
+        title: `Test command ${run.status.replace("_", " ")}${run.cached ? " (reused passing result)" : ""}`,
+        detail:
+          `$ ${runtime.state(s.id)?.definition.test ?? ""}\n${run.output}`.slice(
+            -50_000,
+          ),
+      });
+      return c.json(run);
+    }
     if (b.operation === "command") {
       ensure(b.command, "Command is required");
       const result = await runtime.exec(s.id, b.command);
@@ -398,45 +464,97 @@ app.post("/tools", async (c) => {
       });
       return c.json(result);
     }
+    ensure(
+      !b.flag || b.definition,
+      "Flag a definition: pass it with flag",
+      400,
+    );
+    const turn = attempts.get(e.id) ?? [];
+    attempts.set(e.id, turn);
+    if (b.definition) {
+      const refusal = proofRefusal(turn, !!b.flag);
+      ensure(!refusal, refusal!, 409);
+    }
     const definition =
       b.definition ??
       runtime.infer(
         s.id,
         runtime.state(s.id)?.definition ?? state.environment.definition,
       );
-    await runtime.configure(s.id, definition);
-    // An explicit retry gets the full wait even after an earlier timeout.
-    const { state: result, error } = await runtime.prepareChecked(
-      state,
-      undefined,
-      undefined,
-      { fullPreviewWait: true },
-    );
+    // A retry without a definition prepares again; saving one also proves its test.
+    const { state: result, proof } = b.definition
+      ? await proveDefinition(runtime, state, definition, {
+          phase: (title, detail) =>
+            active.get(e.id)?.record?.({ kind: "event", title, detail }),
+        })
+      : await runtime.configure(s.id, definition).then(async () => {
+          const prepared = await runtime.prepareChecked(
+            state,
+            undefined,
+            undefined,
+            // An explicit retry gets the full wait even after an earlier timeout.
+            { fullPreviewWait: true },
+          );
+          return {
+            state: prepared.state,
+            proof: {
+              passed: !prepared.error,
+              error: prepared.error,
+            } as Proof,
+          };
+        });
+    const error = result.status === "failed" ? proof.error : undefined;
     await api(`/executions/${e.id}/evidence`, {
       leaseToken: e.leaseToken,
       environment: { ...pickEnvironment(result), error },
     });
-    if (error) return c.json({ ...pickEnvironment(result), error }, 422);
-    // Only a definition that prepared successfully becomes the project default.
-    if (b.definition) {
-      await api(`/executions/${e.id}/project-definition`, {
-        leaseToken: e.leaseToken,
-        definition: result.definition,
-        revision: result.revision,
-      });
+    if (!b.definition) {
+      if (proof.error)
+        return c.json({ ...pickEnvironment(result), error }, 422);
+      return c.json({ ...pickEnvironment(result), savedToProject: false });
+    }
+    const attempt: Attempt = { definition: result.definition, proof };
+    turn.push(attempt);
+    if (proof.validation && proof.validation.status !== "skipped")
       await api(`/executions/${e.id}/evidence`, {
         leaseToken: e.leaseToken,
         artifact: {
-          kind: "log",
-          name: "Project environment",
-          content: JSON.stringify(result.definition, null, 2),
-          mime: "application/json",
+          kind: "test",
+          name: `Environment validation: ${result.definition.test}`.slice(
+            0,
+            200,
+          ),
+          mime: "text/plain",
+          content: `Exit code: ${proof.validation.code}${proof.validation.cached ? " (reused passing result)" : ""}\n${proof.validation.output}`,
         },
       });
-    }
+    const flagged = !proof.passed && !!b.flag && flaggable(proof);
+    if (!proof.passed && !flagged)
+      return c.json(
+        {
+          ...pickEnvironment(result),
+          error: proof.error,
+          step: proof.step,
+          exitCode: proof.exitCode,
+          savedToProject: false,
+          next:
+            b.flag && !flaggable(proof)
+              ? "Only a definition whose setup and start succeed can be flagged. The project keeps its definition; fix setup or start, or explain what is needed."
+              : "Not saved. The definition stays applied to this session. Fix the cause and call environment again; if only the test command fails and you cannot fix it, call environment with the definition and flag:{reason}.",
+        },
+        422,
+      );
+    // Only a definition that prepared and passed its test, or that the agent
+    // flagged after trying to fix it, becomes the project default.
+    attempt.saved = await saveProjectDefinition(
+      e,
+      result,
+      validationRecord(proof, "agent", result.revision, b.flag?.reason),
+    );
     return c.json({
       ...pickEnvironment(result),
-      savedToProject: !!b.definition,
+      savedToProject: true,
+      validation: attempt.saved,
     });
   }
   if (b.operation === "diagnostics")
@@ -471,6 +589,33 @@ server.listen(
   Number(process.env.WORKER_PORT || 3081),
   process.env.WORKER_HOST || "0.0.0.0",
 );
+/** Saves a session's proven or flagged definition as its project's default. */
+async function saveProjectDefinition(
+  e: Job["execution"],
+  state: { definition: unknown; revision?: string },
+  validation: DefinitionValidation,
+) {
+  await api(`/executions/${e.id}/project-definition`, {
+    leaseToken: e.leaseToken,
+    definition: state.definition,
+    revision: state.revision,
+    validation,
+  });
+  await api(`/executions/${e.id}/evidence`, {
+    leaseToken: e.leaseToken,
+    artifact: {
+      kind: "log",
+      name: "Project environment",
+      content: JSON.stringify(
+        { definition: state.definition, validation },
+        null,
+        2,
+      ),
+      mime: "application/json",
+    },
+  });
+  return validation;
+}
 function executionName(job: Job) {
   return `workbench-exec-${job.execution.id}`;
 }
@@ -745,29 +890,13 @@ async function execute(job: Job) {
     parsed = loadProviderPhase(runDir, e.harness, e.kind, checkpoint.revision);
     let code = 0,
       stderr = "";
-    if (!parsed) {
-      writeFileSync(
-        resolve(runDir, "context-state.json"),
-        JSON.stringify({
-          messageIds: job.messages.map((m) => m.id),
-          artifactIds: job.artifacts.map((a) => a.id),
-        }),
-        { mode: 0o600 },
-      );
-      const native = continuation?.nativeId;
-      const prompt =
-        promptFor(job) +
-        (native && e.attempt > 1
-          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
-          : "");
-      context = {
-        bytes: Buffer.byteLength(contextJson),
-        promptBytes: Buffer.byteLength(prompt),
-        resumed: !!native,
-        messages: supplied.messages.length,
-        artifacts: supplied.artifacts.length,
-        ...contextParts(supplied),
-      };
+    // Runs the harness once: the turn itself, or a fix round that continues
+    // the same native conversation with a follow-up.
+    const runHarness = async (
+      prompt: string,
+      native: string | undefined,
+      logName: string,
+    ) => {
       // The conversation's log before the run separates it from earlier turns,
       // and for Codex is the baseline of the run's usage.
       const logBefore = native
@@ -820,7 +949,7 @@ async function execute(job: Job) {
             "--memory=2048m",
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,nosuid,noexec,size=512m",
+            projectTmpfs,
             "--network",
             runtime.name(id, "network"),
             ...(process.env.WORKER_PUBLIC_URL
@@ -965,26 +1094,25 @@ async function execute(job: Job) {
           interrupted: () => stopped || stopping,
         },
       );
-      code = providerRun.code;
-      parsed = parseProvider(e.harness, providerRun.log);
-      parsed.nativeId ||= nativeId;
-      parsed.output ||= latestReply;
-      usage = providerRun.meter.usage();
-      const logAfter = harnessLog(home, e.harness, parsed.nativeId);
+      const result = parseProvider(e.harness, providerRun.log);
+      result.nativeId ||= nativeId;
+      result.output ||= latestReply;
+      let runUsage = providerRun.meter.usage();
+      const logAfter = harnessLog(home, e.harness, result.nativeId);
       // A different conversation than the one resumed has no earlier part here.
       const start =
-        !native || parsed.nativeId === native ? logBefore?.length : 0;
+        !native || result.nativeId === native ? logBefore?.length : 0;
       // Codex reports the thread's running total; its rollout separates this run.
       if (e.harness === "codex")
-        usage =
+        runUsage =
           (logAfter &&
             start !== undefined &&
             codexRolloutUsage(
               logAfter.subarray(0, start).toString("utf8"),
               logAfter.subarray(start).toString("utf8"),
             )) ||
-          (native ? undefined : usage);
-      if (logAfter)
+          (native ? undefined : runUsage);
+      if (logAfter && context)
         try {
           context.conversation = (
             e.harness === "codex" ? codexConversation : claudeConversation
@@ -992,12 +1120,47 @@ async function execute(job: Job) {
         } catch (error) {
           console.error(`Conversation log: ${redact(String(error))}`);
         }
-      if (usage)
+      if (runUsage)
         record({
           kind: "event",
-          title: `Used ${usageLine(usage)}`,
-          detail: JSON.stringify({ usage, context }, null, 2),
+          title: `Used ${usageLine(runUsage)}`,
+          detail: JSON.stringify({ usage: runUsage, context }, null, 2),
         });
+      writeFileSync(
+        resolve(runDir, logName),
+        redact(providerRun.log + "\n" + stderr),
+        { mode: 0o600 },
+      );
+      return { code: providerRun.code, parsed: result, usage: runUsage };
+    };
+    if (!parsed) {
+      writeFileSync(
+        resolve(runDir, "context-state.json"),
+        JSON.stringify({
+          messageIds: job.messages.map((m) => m.id),
+          artifactIds: job.artifacts.map((a) => a.id),
+        }),
+        { mode: 0o600 },
+      );
+      const native = continuation?.nativeId;
+      const prompt =
+        promptFor(job) +
+        (native && e.attempt > 1
+          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+          : "");
+      context = {
+        bytes: Buffer.byteLength(contextJson),
+        promptBytes: Buffer.byteLength(prompt),
+        resumed: !!native,
+        messages: supplied.messages.length,
+        artifacts: supplied.artifacts.length,
+        ...contextParts(supplied),
+      };
+      ({ code, parsed, usage } = await runHarness(
+        prompt,
+        native,
+        "provider.log",
+      ));
       saveProviderPhase(
         runDir,
         e.harness,
@@ -1008,83 +1171,217 @@ async function execute(job: Job) {
         stopped,
         native,
       );
-      writeFileSync(
-        resolve(runDir, "provider.log"),
-        redact(providerRun.log + "\n" + stderr),
-        { mode: 0o600 },
-      );
     }
     let revision = checkpoint.revision;
-    if (e.editable) {
-      const after = await runtime.checkpoint(
-        id,
-        "After changes",
-        commitMessages.get(e.id) ?? turnCommitMessage(job),
-      );
-      revision = after.revision;
-      await evidence({ checkpoint: after });
-      const summary = summaries.get(e.id);
-      if (summary)
-        await evidence({
-          artifact: {
-            kind: "summary",
-            name: "Session summary",
-            mime: "text/markdown",
-            content: summary,
-            revision,
-          },
-        });
-    }
-    if (e.editable && !stopped) {
-      state = runtime.state(id) ?? state;
-      const inferred = runtime.infer(id, state.definition);
-      if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
-        await runtime.configure(id, inferred);
-        ({ state, error: environmentError } =
-          await runtime.prepareChecked(job));
-        await evidence({
-          environment: { ...pickEnvironment(state), error: environmentError },
-        });
+    let conflictPaths: string[] | undefined,
+      question = false,
+      failures: CheckFailure[] = [];
+    // Rounds already run survive a worker restart, so recovery stays bounded.
+    const roundsFile = resolve(runDir, "fix-rounds.json");
+    let rounds = existsSync(roundsFile)
+      ? Number(JSON.parse(readFileSync(roundsFile, "utf8")).rounds) || 0
+      : 0;
+    const turnAttempts = () => attempts.get(e.id) ?? [];
+    // What this turn's agent saved replaces what the job started with.
+    const tuning = () => {
+      const saved = turnAttempts().findLast((a) => a.saved);
+      return saved
+        ? {
+            tuned: {
+              ...job.project.tuned,
+              validation: saved.saved,
+            } as Project["tuned"],
+            definition: saved.definition,
+          }
+        : { tuned: job.project.tuned, definition: job.project.definition };
+    };
+    // Validation runs while the agent can still act on it: a failure resumes
+    // its own conversation to fix it, at most maxFixRounds times.
+    for (;;) {
+      if (e.editable) {
+        const after = await runtime.checkpoint(
+          id,
+          rounds ? "After validation fix" : "After changes",
+          commitMessages.get(e.id) ?? turnCommitMessage(job),
+        );
+        revision = after.revision;
+        await evidence({ checkpoint: after });
+        const summary = summaries.get(e.id);
+        if (summary)
+          await evidence({
+            artifact: {
+              kind: "summary",
+              name: "Session summary",
+              mime: "text/markdown",
+              content: summary,
+              revision,
+            },
+          });
       }
+      if (e.editable && !stopped) {
+        state = runtime.state(id) ?? state;
+        const inferred = runtime.infer(id, state.definition);
+        if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
+          await runtime.configure(id, inferred);
+          ({ state, error: environmentError } =
+            await runtime.prepareChecked(job));
+          await evidence({
+            environment: { ...pickEnvironment(state), error: environmentError },
+          });
+        }
+      }
+      // The agent may have repaired or reconfigured the environment through its tool.
+      state = runtime.state(id) ?? state;
+      const changed = revision !== checkpoint.revision;
+      if (
+        e.editable &&
+        changed &&
+        state.definition.refresh &&
+        !(await runtime.mergeHead(id)) &&
+        state.status === "ready" &&
+        !stopped
+      ) {
+        state = await runtime.refreshPreview(id);
+        await evidence({ environment: pickEnvironment(state) });
+      }
+      conflictPaths =
+        e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
+      question =
+        e.kind !== "review" &&
+        (/\?\s*$/.test(parsed.output) || !!conflictPaths?.length);
+      failures = [];
+      if (e.editable && !light && !stopped) {
+        const pending = pendingAttempt(turnAttempts());
+        if (pending)
+          failures.push({
+            step: "definition",
+            detail: `The environment definition you last applied was not saved to the project:\n${pending.proof.error ?? ""}`,
+          });
+        else if (state.status === "failed")
+          failures.push({
+            step: "environment",
+            detail:
+              environmentError ||
+              state.preview?.error ||
+              "Environment preparation failed; read operation logs.",
+          });
+        // A turn that changed code or the environment leaves its preview working.
+        if (
+          !failures.length &&
+          state.status === "ready" &&
+          state.services.length &&
+          (changed || turnAttempts().length)
+        )
+          try {
+            state = await runtime.waitForPreview(id);
+          } catch (error) {
+            state = runtime.state(id) ?? state;
+            failures.push({
+              step: "preview",
+              detail: `${(error as Error).message}\nRead operation logs (preview.log) for the start command's output.`,
+            });
+          }
+        if (
+          state.status !== "failed" &&
+          shouldRunFullTests(job, changed, state.definition) &&
+          !(job.delivery?.mode === "merge_main" && question)
+        ) {
+          const test = await runtime.validate(id);
+          await evidence({
+            artifact: {
+              kind: "test",
+              name: state.definition.test,
+              mime: "text/plain",
+              content: `Exit code: ${test.code}${test.cached ? " (reused passing result)" : ""}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
+              revision,
+            },
+          });
+          if (test.status === "failed" || test.status === "timed_out") {
+            const { tuned, definition } = tuning();
+            if (knownFailure(tuned, state.definition, definition))
+              record({
+                kind: "event",
+                title:
+                  "The test command still fails as flagged in the project's definition; not counted against this turn",
+              });
+            else
+              failures.push({
+                step: "test",
+                detail: `$ ${state.definition.test}\nExit code: ${test.code}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
+              });
+          }
+        }
+      }
+      if (
+        !failures.length ||
+        stopped ||
+        stopping ||
+        code !== 0 ||
+        parsed.failed ||
+        parsed.limited ||
+        rounds >= maxFixRounds ||
+        // After a fix round, a question means the agent could not fix it.
+        (rounds > 0 && question)
+      )
+        break;
+      rounds++;
+      writeFileSync(roundsFile, JSON.stringify({ rounds }), { mode: 0o600 });
+      progress(
+        `Validation failed (${failureLine(failures)}); fixing, round ${rounds} of ${maxFixRounds}`,
+        "error",
+        failures
+          .map((f) => f.detail)
+          .join("\n\n")
+          .slice(-20_000),
+      );
+      latestReply = "";
+      stderr = "";
+      const earlier: ProviderResult = parsed;
+      const fix = await runHarness(
+        fixPrompt(failures, rounds),
+        earlier.nativeId,
+        `provider-fix-${rounds}.log`,
+      );
+      code = fix.code;
+      parsed = {
+        ...fix.parsed,
+        nativeId: fix.parsed.nativeId || earlier.nativeId,
+        actualModel: fix.parsed.actualModel || earlier.actualModel,
+        output: [earlier.output, fix.parsed.output]
+          .filter((x) => x?.trim())
+          .join("\n\n---\n\n"),
+      };
+      usage = addUsage(usage, fix.usage);
+      saveProviderPhase(
+        runDir,
+        e.harness,
+        e.kind,
+        checkpoint.revision,
+        parsed,
+        code,
+        stopped,
+        earlier.nativeId,
+      );
     }
-    // The agent may have repaired or reconfigured the environment through its tool.
-    state = runtime.state(id) ?? state;
-    const changed = revision !== checkpoint.revision;
+    // A failing definition the agent neither fixed nor flagged is flagged for
+    // a later turn, unless the project has a passing definition to keep.
+    const unsaved = pendingAttempt(turnAttempts());
     if (
-      e.editable &&
-      changed &&
-      state.definition.refresh &&
-      !(await runtime.mergeHead(id)) &&
-      state.status === "ready" &&
-      !stopped
-    ) {
-      state = await runtime.refreshPreview(id);
-      await evidence({ environment: pickEnvironment(state) });
-    }
-    const conflictPaths =
-      e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
-    const question =
-      e.kind !== "review" &&
-      (/\?\s*$/.test(parsed.output) || !!conflictPaths?.length);
-    let validationFailed = false;
-    if (
-      e.editable &&
-      shouldRunFullTests(job, changed, state.definition) &&
-      !(job.delivery?.mode === "merge_main" && question) &&
-      !stopped
-    ) {
-      const test = await runtime.exec(id, state.definition.test);
-      validationFailed = test.code !== 0;
-      await evidence({
-        artifact: {
-          kind: "test",
-          name: state.definition.test,
-          mime: "text/plain",
-          content: `Exit code: ${test.code}\n${test.output}`,
+      unsaved &&
+      !stopped &&
+      flagsUnsaved({ ...job.project, ...tuning() }, unsaved)
+    )
+      unsaved.saved = await saveProjectDefinition(
+        e,
+        { definition: unsaved.definition, revision },
+        validationRecord(
+          unsaved.proof,
+          "agent",
           revision,
-        },
-      });
-    }
+          "The agent ended its turn without fixing or flagging this definition.",
+        ),
+      );
+    const validationFailed = failures.length > 0;
     const review =
       e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
     const reusedReviewId =
@@ -1118,7 +1415,7 @@ async function execute(job: Job) {
         : parsed.limited
           ? "Provider limit reached; resume after the limit resets"
           : validationFailed
-            ? "Configured validation command failed; inspect the test artifact"
+            ? `Validation still fails${rounds ? ` after ${rounds} fix round${rounds > 1 ? "s" : ""}` : ""}: ${failureLine(failures)}.${unsaved?.saved ? " The definition was saved flagged for a later turn to fix." : ""} The agent's reply says what it needs; inspect the test artifact and logs.`
             : code !== 0 || parsed.failed
               ? redact(
                   stderr || parsed.error || "Provider execution failed",
@@ -1129,7 +1426,9 @@ async function execute(job: Job) {
         : undefined,
       revision,
       review,
-      question,
+      // A turn whose agent could not fix validation asks the owner; other
+      // failures stay blocked.
+      question: code === 0 && !parsed.failed && (question || validationFailed),
       ...(e.kind === "integration"
         ? { mainRevision: job.delivery?.mainRevision, conflictPaths }
         : {}),
@@ -1185,6 +1484,7 @@ async function execute(job: Job) {
     capabilities.delete(cap);
     commitMessages.delete(e.id);
     summaries.delete(e.id);
+    attempts.delete(e.id);
     active.delete(e.id);
   }
 }

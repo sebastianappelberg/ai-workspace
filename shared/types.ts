@@ -54,12 +54,34 @@ export interface EnvironmentDefinition {
    */
   engine?: boolean | { preload?: string[] };
 }
+/**
+ * A definition's proof: setup and start in the session, then its test command
+ * exactly as post-turn validation runs it.
+ */
+export interface DefinitionValidation {
+  status: "running" | "passed" | "failed" | "flagged";
+  /** The step that failed. */
+  step?: "setup" | "start" | "test";
+  exitCode?: number;
+  /** The end of the failing step's output. */
+  output?: string;
+  /** Why a definition whose test fails was saved anyway. */
+  reason?: string;
+  by?: "agent" | "owner";
+  revision?: string;
+  at: string;
+}
 export interface ProjectTuning {
   by: "agent" | "owner";
   at: string;
   /** The session whose environment proved the definition, and its revision. */
   sessionId?: string;
   revision?: string;
+  /**
+   * Passed, or flagged: saved although its test command failed, to be fixed by
+   * a later turn. Absent when nothing proved it (edited in project settings).
+   */
+  validation?: DefinitionValidation;
 }
 /** A project's saved default data, copied into each new session's volumes. */
 export interface ProjectData {
@@ -181,6 +203,8 @@ export interface Environment extends Entity {
   previewRevision?: string;
   preview?: PreviewState;
   startup?: StartupTiming;
+  /** The owner's latest save of this session's definition to the project. */
+  validation?: DefinitionValidation;
 }
 export interface Execution extends Entity {
   projectId: string;

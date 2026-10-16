@@ -52,6 +52,7 @@ import type {
   GitHubConnectionState,
   GitHubRepository,
   EnvironmentDefinition,
+  DefinitionValidation,
   HarnessCatalog,
   TurnMode,
   ProviderQuota,
@@ -2054,8 +2055,23 @@ function ProjectSetup({
                   <span>
                     {!project.tuned
                       ? "Not tuned yet: the next Build turn tunes it."
-                      : `${project.tuned.by === "agent" ? "Tuned by the agent" : "Edited by you"} ${new Date(project.tuned.at).toLocaleString()}${project.tuned.revision ? ` at ${project.tuned.revision.slice(0, 7)}` : ""}.`}
+                      : `${project.tuned.by === "agent" ? "Tuned by the agent" : "Edited by you"} ${new Date(project.tuned.at).toLocaleString()}${project.tuned.revision ? ` at ${project.tuned.revision.slice(0, 7)}` : ""}. ${
+                          project.tuned.validation?.status === "passed"
+                            ? "Setup, start and the test command passed."
+                            : project.tuned.validation?.status === "flagged"
+                              ? ""
+                              : "Not validated yet."
+                        }`}
                   </span>
+                  {project.tuned?.validation?.status === "flagged" && (
+                    <span className="hint warning">
+                      Flagged
+                      {project.tuned.validation.exitCode !== undefined &&
+                        `: the test command exits with ${project.tuned.validation.exitCode}`}
+                      . {project.tuned.validation.reason} The next Build turn
+                      tries to fix it.
+                    </span>
+                  )}
                   {project.tuned && (
                     <button
                       type="button"
@@ -3751,6 +3767,7 @@ function Workbench({
                         <EnvironmentForm
                           path={path}
                           definition={e.definition}
+                          validation={e.validation}
                           disabled={
                             !!s.activeExecutionId || s.writer === "delivery"
                           }
@@ -5234,14 +5251,68 @@ function Files({
   );
 }
 
+/** What became of the owner's latest save of this definition to the project. */
+function SaveValidation({
+  validation,
+  onFlag,
+  disabled,
+}: {
+  validation?: DefinitionValidation;
+  onFlag: () => void;
+  disabled: boolean;
+}) {
+  if (!validation) return null;
+  if (validation.status === "running")
+    return (
+      <p className="hint">
+        Validating: setup, start and the test command run before the project
+        default changes.
+      </p>
+    );
+  if (validation.status === "passed")
+    return (
+      <p className="hint">
+        Saved as the project default: setup, start and the test command passed.
+      </p>
+    );
+  if (validation.status === "flagged")
+    return (
+      <p className="hint warning">
+        Saved as the project default, flagged: {validation.reason}
+      </p>
+    );
+  return (
+    <div className="save-validation">
+      <p className="hint warning">
+        Not saved to the project:{" "}
+        {validation.step ? `${validation.step} failed` : "validation failed"}
+        {validation.exitCode !== undefined &&
+          ` (exit code ${validation.exitCode})`}
+        . The agent is fixing it in this session and saves it once it passes.
+      </p>
+      {validation.output && (
+        <details>
+          <summary>Failure output</summary>
+          <pre className="code-input">{validation.output}</pre>
+        </details>
+      )}
+      <button type="button" disabled={disabled} onClick={onFlag}>
+        Save anyway (flagged)
+      </button>
+    </div>
+  );
+}
+
 function EnvironmentForm({
   path,
   definition,
+  validation,
   disabled,
   action,
 }: {
   path: string;
   definition: EnvironmentDefinition;
+  validation?: DefinitionValidation;
   disabled: boolean;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
@@ -5250,13 +5321,13 @@ function EnvironmentForm({
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        void action(async () => {
-          await api(path + "/environment", "PATCH", {
+        // The definition is proven in the session before the project saves it.
+        void action(() =>
+          api(path + "/environment", "PATCH", {
             definition: JSON.parse(value),
             saveProject: true,
-          });
-          await api(path + "/environment/prepare", "POST");
-        });
+          }),
+        );
       }}
     >
       <label>
@@ -5271,9 +5342,23 @@ function EnvironmentForm({
       </label>
       <button disabled={disabled}>Save and prepare</button>
       <p className="hint">
-        Also saves this working configuration as the project default. Code and
-        data volumes remain available.
+        Prepares the session with this definition and runs its test command. It
+        becomes the project default only when setup, start and the test pass;
+        otherwise the agent fixes it. Code and data volumes remain available.
       </p>
+      <SaveValidation
+        validation={validation}
+        disabled={disabled}
+        onFlag={() =>
+          void action(() =>
+            api(path + "/environment", "PATCH", {
+              definition: JSON.parse(value),
+              saveProject: true,
+              flag: {},
+            }),
+          )
+        }
+      />
       <p className="hint">
         Set <code>refresh</code> to a build command for applications without hot
         reload. Changes then rebuild and restart the preview while keeping

@@ -79,7 +79,27 @@ export interface RuntimeState {
    */
   releasedArchive?: boolean;
 }
+/** One run of a definition's test command. */
+export interface ValidationRun {
+  status: "passed" | "failed" | "timed_out" | "skipped";
+  code: number;
+  output: string;
+  durationMs: number;
+  /** A passing run for the same definition, code and setup was reused. */
+  cached?: boolean;
+}
 export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
+/**
+ * /tmp for the containers that run project code (runtime and agent). Toolchains
+ * build there and then run what they built (Go test binaries, native modules,
+ * build scripts), so it is executable. Docker adds noexec to a tmpfs unless
+ * exec is explicit. The same user already writes and runs programs in /repo,
+ * its home and the toolchain caches, so noexec here protected nothing.
+ * tmpfs pages count against the container's memory limit.
+ */
+export const projectTmpfs = "/tmp:rw,exec,nosuid,nodev,size=512m";
+/** Default bound on one run of a definition's test command. */
+export const validationTimeout = 20 * 60_000;
 // Compiled stacks may build for minutes on a cold cache before listening.
 const previewStartTimeout = 300_000;
 /** A preview that kept running without opening its port in time. */
@@ -706,6 +726,18 @@ export class Runtime {
           await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
           await this.run("docker", ["rm", "-fv", name]);
         }
+        // A runtime from before /tmp was executable cannot run what
+        // toolchains build there; replace it once.
+        const tmpfs = await this.run("docker", [
+          "inspect",
+          "--format",
+          "{{json .HostConfig.Tmpfs}}",
+          name,
+        ]);
+        if (!tmpfs.code && tmpfs.stdout.includes("noexec")) {
+          await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
+          await this.run("docker", ["rm", "-fv", name]);
+        }
         const check = await this.run("docker", [
           "inspect",
           "--format",
@@ -758,7 +790,7 @@ export class Runtime {
             "--memory=2048m",
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,nosuid,noexec,size=512m",
+            projectTmpfs,
             "-e",
             "HOME=/home/agent",
             "-e",
@@ -2988,6 +3020,107 @@ export class Runtime {
       const state = this.state(id)!;
       return this.save(id, { ...state, revision });
     });
+  }
+  /**
+   * Runs the definition's test command the one way the workbench ever runs it:
+   * in the session's runtime container, as its user, with its variables, in
+   * /repo. Post-turn validation and definition proofs both call this, so they
+   * cannot drift apart. A passing run is reused while the definition, the
+   * code and the installed setup are unchanged.
+   */
+  async validate(
+    id: string,
+    { timeoutMs = validationTimeout }: { timeoutMs?: number } = {},
+  ): Promise<ValidationRun> {
+    // Preparation and checkpoints wait for a running test, and it for them.
+    return this.lock(id, () => this.runValidation(id, timeoutMs));
+  }
+  private async runValidation(
+    id: string,
+    timeoutMs: number,
+  ): Promise<ValidationRun> {
+    const state = this.state(id);
+    ensure(state, "Prepare the environment before validating it");
+    const test = state.definition.test;
+    if (!test.trim())
+      return { status: "skipped", code: 0, output: "", durationMs: 0 };
+    const key = await this.validationKey(id, state.definition);
+    const file = resolve(this.directory(id), "validation.json");
+    try {
+      const last = JSON.parse(readFileSync(file, "utf8"));
+      if (key && last.key === key)
+        return {
+          status: "passed",
+          code: 0,
+          output: String(last.output ?? ""),
+          durationMs: 0,
+          cached: true,
+        };
+    } catch {}
+    const started = Date.now();
+    const seconds = String(Math.max(1, Math.ceil(timeoutMs / 1000)));
+    // The bound applies inside the container, so a hanging test stops there
+    // too. Images without timeout(1) still run the command unbounded inside.
+    const r = await this.run(
+      "docker",
+      [
+        "exec",
+        this.name(id),
+        "sh",
+        "-c",
+        'command -v timeout >/dev/null 2>&1 && exec timeout -k 10 "$1" sh -c "$2"; exec sh -c "$2"',
+        "validate",
+        seconds,
+        test,
+      ],
+      { timeout: timeoutMs + 30_000 },
+    );
+    const output = redact(r.stdout + "\n" + r.stderr).slice(-100_000);
+    const status =
+      r.timedOut || r.code === 124
+        ? "timed_out"
+        : r.code === 0
+          ? "passed"
+          : "failed";
+    mkdirSync(resolve(this.directory(id), "logs"), { recursive: true });
+    writeFileSync(
+      resolve(this.directory(id), "logs", "validation.log"),
+      `$ ${test}\n${output}\nExit code: ${r.code}${status === "timed_out" ? ` (timed out after ${seconds}s)` : ""}\n`,
+    );
+    if (status === "passed" && key)
+      writeFileSync(
+        file,
+        JSON.stringify({ key, output: output.slice(-20_000) }),
+        { mode: 0o600 },
+      );
+    else rmSync(file, { force: true });
+    return { status, code: r.code, output, durationMs: Date.now() - started };
+  }
+  /** What a test run depends on: the definition, the code and installed setup. */
+  private async validationKey(id: string, d: EnvironmentDefinition) {
+    if (await this.mergeHead(id)) return;
+    try {
+      await this.git(id, ["add", "--all"]);
+      const tree = await this.git(id, ["write-tree"]);
+      const done = resolve(this.directory(id), "setup.done");
+      return hash(
+        JSON.stringify({
+          tree,
+          setup: existsSync(done) ? readFileSync(done, "utf8") : "",
+          generation: this.state(id)?.generation,
+          image: d.image,
+          build: d.build ?? null,
+          commands: [d.setup, d.test, d.seed ?? ""],
+          variables: d.variables,
+          caches: d.caches ?? [],
+          services: d.services,
+          volumes: d.volumes ?? [],
+          engine: engineOf(d) ?? null,
+        }),
+      );
+    } catch {
+      return;
+    }
   }
   async exec(id: string, script: string) {
     const r = await this.run("docker", [

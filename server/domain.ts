@@ -1293,7 +1293,10 @@ export class Domain {
             : "idle"
           : result.status === "paused"
             ? "paused"
-            : "blocked";
+            : // Validation the agent could not fix in its turn asks the owner.
+              result.question
+              ? "question"
+              : "blocked";
       if (result.revision) {
         const env = this.store.require("environments", s.id);
         this.store.put("environments", {

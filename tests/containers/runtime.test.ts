@@ -744,6 +744,39 @@ test("refresh-only changes are validated during preparation in a running contain
   }
 });
 
+test("programs built in /tmp run in the runtime, through setup, commands and the validation that proves definitions", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-exec-tmp-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "exec-tmp-" + Date.now();
+  // What toolchains do: write a program to the temporary folder and run it.
+  const buildAndRun =
+    'd=$(mktemp -d) && printf "#!/bin/sh\\necho built-and-ran\\n" > "$d/a.test" && chmod +x "$d/a.test" && "$d/a.test" && cp "$(command -v true)" "$d/true" && "$d/true"';
+  try {
+    const definition = {
+      ...defaultDefinition(),
+      image,
+      ports: [],
+      setup: buildAndRun,
+      start: "",
+      test: `grep ' /tmp ' /proc/mounts | grep -v noexec | grep -q nosuid && ${buildAndRun}`,
+    };
+    const prepared = await r.prepareChecked({
+      session: { id } as any,
+      environment: { definition, branch: "workbench/" + id } as any,
+      project: { id: "exec-tmp-project", repositories: [] } as any,
+    });
+    assert.equal(prepared.error, undefined);
+    const run = await r.exec(id, buildAndRun);
+    assert.equal(run.code, 0, run.output);
+    assert.match(run.output, /built-and-ran/);
+    const validation = await r.validate(id);
+    assert.equal(validation.status, "passed", validation.output);
+  } finally {
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("compiled preview refresh serves edited source without recreating runtime or development data", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-compiled-")),
     r = new Runtime({ root, repositoryRoot: root, image }),

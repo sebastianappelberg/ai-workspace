@@ -109,6 +109,24 @@ const gateway: Gateway = {
         savedFrom: session.id,
       };
     if (op === "configure") return { status: "sleeping", services: [] };
+    // An owner's save proves the definition; a test command naming "fail" fails.
+    if (op === "prove") {
+      const failing = /\bfail\b/.test(e.definition.test);
+      return {
+        status: "ready",
+        services: [],
+        definition: e.definition,
+        revision: "a".repeat(40),
+        proof: failing
+          ? {
+              passed: false,
+              step: "test",
+              exitCode: 1,
+              error: `The test command failed with exit code 1: ${e.definition.test}\nFAIL garden.test`,
+            }
+          : { passed: true },
+      };
+    }
     if (op === "reset-data") {
       dataResets.push(session.id);
       return { status: "sleeping", services: [] };

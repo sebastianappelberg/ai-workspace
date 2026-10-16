@@ -26,6 +26,7 @@ import {
   previewStateSchema,
   startupTimingSchema,
   definitionSchema,
+  definitionValidationSchema,
   projectPatch,
   modelSchema,
   idSchema,
@@ -406,29 +407,29 @@ export function createApp(
       .object({
         definition: definitionSchema,
         saveProject: z.boolean().optional(),
+        // Saves to the project without a passing validation, flagged.
+        flag: z
+          .object({ reason: z.string().trim().max(1000).optional() })
+          .optional(),
       })
       .parse(await c.req.json());
+    domain.project(s.projectId, owner(c));
     const r = await call(s, "configure", { definition: b.definition });
-    return c.json(
-      store.transaction(() => {
-        const value = store.put("environments", {
-          ...env(s),
-          ...r,
-          definition: b.definition,
-        });
-        if (b.saveProject) {
-          const p = domain.project(s.projectId, owner(c));
-          store.put("projects", {
-            ...p,
-            definition: b.definition,
-            tuned: { by: "owner", at: now(), sessionId: s.id },
-          });
-        }
-        domain.invalidate(s);
-        event(s, "environment.configured", { id: s.id });
-        return value;
-      }),
-    );
+    const value = store.transaction(() => {
+      const value = store.put("environments", {
+        ...env(s),
+        ...r,
+        definition: b.definition,
+      });
+      domain.invalidate(s);
+      event(s, "environment.configured", { id: s.id });
+      return value;
+    });
+    if (!b.saveProject) return c.json(value);
+    if (b.flag) return c.json(actions.flagForProject(s, b.flag.reason));
+    // The project changes only once the definition proves itself.
+    void actions.proveForProject(s);
+    return c.json(env(s), 202);
   });
   app.get("/api/sessions/:id/environment", (c) => c.json(env(session(c))));
   app.post("/api/sessions/:id/environment/refresh", async (c) =>
@@ -1222,6 +1223,9 @@ export function createApp(
           .string()
           .regex(/^[0-9a-f]{7,64}$/)
           .optional(),
+        validation: definitionValidationSchema
+          .refine((v) => v.status === "passed" || v.status === "flagged")
+          .optional(),
       })
       .parse(await c.req.json());
     const e = domain.leased(c.req.param("id"), b.leaseToken),
@@ -1247,9 +1251,22 @@ export function createApp(
             at: now(),
             sessionId: s.id,
             ...(b.revision && { revision: b.revision }),
+            ...(b.validation && {
+              validation: {
+                ...b.validation,
+                output: b.validation.output && redact(b.validation.output),
+              },
+            }),
           },
         });
         store.event("project.updated", { id: p.id }, p.id);
+        // The session's save status follows, replacing an owner's failed save.
+        const environment = store.get("environments", s.id);
+        if (environment && value.tuned?.validation)
+          store.put("environments", {
+            ...environment,
+            validation: value.tuned.validation,
+          });
         return value.definition;
       }),
     );

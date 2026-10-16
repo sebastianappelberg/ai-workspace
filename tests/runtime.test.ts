@@ -16,7 +16,12 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Runtime, defaultEngineImage, hash } from "../server/runtime.ts";
+import {
+  Runtime,
+  defaultEngineImage,
+  hash,
+  projectTmpfs,
+} from "../server/runtime.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
@@ -2846,6 +2851,116 @@ test("archived projects' caches are released; other projects' caches stay", asyn
           a.at(-1) === "workbench-cache-project-2-npm",
       ),
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("runtimes get an executable /tmp, and a runtime from before it is replaced once", async () => {
+  // Docker adds noexec to a tmpfs unless exec is explicit.
+  assert.match(projectTmpfs, /^\/tmp:rw,exec,nosuid,nodev,size=\d+m$/);
+  assert.doesNotMatch(projectTmpfs, /noexec/);
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-tmpfs-runtime-"));
+  try {
+    const docker = fakeDocker();
+    let tmpfs = '{"/tmp":"rw,nosuid,noexec,size=512m"}';
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) =>
+        args[0] === "inspect" &&
+        args.includes("{{json .HostConfig.Tmpfs}}") &&
+        docker.containers.has(args.at(-1)!)
+          ? { code: 0, stdout: tmpfs, stderr: "" }
+          : docker.run(cmd, args, options),
+    );
+    const definition = { ...defaultDefinition(), ports: [] };
+    await r.prepareChecked(fixtureSession("one", definition));
+    const run = docker.started("workbench-one-runtime")!;
+    assert.equal(run[run.indexOf("--tmpfs") + 1], projectTmpfs);
+    await r.sleep("one");
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    const replaced = () =>
+      docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime");
+    assert.ok(replaced());
+    assert.ok(docker.started("workbench-one-runtime"));
+    tmpfs = `{"/tmp":"${projectTmpfs.slice(5)}"}`;
+    await r.sleep("one");
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.ok(!replaced());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("the test command runs bounded in the runtime container, and a passing run is reused until the code or definition changes", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-validate-"));
+  try {
+    const docker = fakeDocker();
+    const runs: string[][] = [];
+    let reply = { code: 0, stdout: "ok", stderr: "" };
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (args[0] === "exec" && args.includes("validate")) {
+          runs.push(args);
+          return reply;
+        }
+        return docker.run(cmd, args, options);
+      },
+    );
+    const definition = {
+      ...defaultDefinition(),
+      ports: [],
+      test: "go test ./...",
+    };
+    await r.prepareChecked(fixtureSession("one", definition));
+    const first = await r.validate("one", { timeoutMs: 90_000 });
+    assert.equal(first.status, "passed");
+    assert.equal(runs.length, 1);
+    // The container's own user, variables and /repo; the bound applies inside.
+    assert.deepEqual(runs[0].slice(0, 4), [
+      "exec",
+      "workbench-one-runtime",
+      "sh",
+      "-c",
+    ]);
+    assert.match(runs[0][4], /exec timeout -k 10 "\$1" sh -c "\$2"/);
+    assert.deepEqual(runs[0].slice(5), ["validate", "90", "go test ./..."]);
+    assert.match(
+      readFileSync(
+        resolve(r.directory("one"), "logs", "validation.log"),
+        "utf8",
+      ),
+      /\$ go test \.\/\.\.\.\nok/,
+    );
+    // Nothing changed: the passing run is reused.
+    const again = await r.validate("one");
+    assert.equal(again.cached, true);
+    assert.equal(runs.length, 1);
+    // Changed code runs it again.
+    writeFileSync(resolve(r.repo("one"), "main.go"), "package main\n");
+    reply = { code: 1, stdout: "", stderr: "permission denied" };
+    const failed = await r.validate("one");
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.code, 1);
+    assert.match(failed.output, /permission denied/);
+    assert.equal(runs.length, 2);
+    // A failure is never reused.
+    reply = { code: 0, stdout: "ok", stderr: "" };
+    assert.equal((await r.validate("one")).cached, undefined);
+    assert.equal(runs.length, 3);
+    assert.equal((await r.validate("one")).cached, true);
+    // A changed test command runs again.
+    await r.configure("one", { ...definition, test: "go test ./pkg/..." });
+    await r.validate("one");
+    assert.equal(runs.length, 4);
+    assert.equal(runs[3].at(-1), "go test ./pkg/...");
+    reply = { code: 124, stdout: "", stderr: "" };
+    writeFileSync(resolve(r.repo("one"), "main.go"), "package main\n\n");
+    assert.equal((await r.validate("one")).status, "timed_out");
+    await r.configure("one", { ...definition, test: "" });
+    assert.equal((await r.validate("one")).status, "skipped");
+    assert.equal(runs.length, 5);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

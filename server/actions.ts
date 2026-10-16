@@ -11,7 +11,19 @@ import {
   modelSchema,
   projectPatch,
 } from "./validation.ts";
-import type { Session, Settings } from "../shared/types.ts";
+import type {
+  DefinitionValidation,
+  EnvironmentDefinition,
+  Session,
+  Settings,
+} from "../shared/types.ts";
+/** Asks the session's agent to fix a definition the owner could not save. */
+export function ownerProofFailure(
+  definition: EnvironmentDefinition,
+  validation: DefinitionValidation,
+) {
+  return `The owner saved this session's environment definition to the project, but its validation failed${validation.step ? ` at ${validation.step}` : ""}${validation.exitCode !== undefined ? ` (exit code ${validation.exitCode})` : ""}, so the project keeps its previous definition.\n\nDefinition:\n${JSON.stringify(definition, null, 2)}\n\nFailure:\n${validation.output ?? "No output was recorded."}\n\nFix it now: repair the code, or adjust the definition and save it with operation environment, which saves it to the project only when setup, start and the test command pass. If only the test command still fails and you cannot fix it, call environment with the definition and flag:{reason}. If you cannot fix it, say what is needed and end with a concise question for the owner.`;
+}
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
@@ -79,6 +91,126 @@ export function createActions(
       });
       throw e;
     }
+  }
+  /**
+   * The owner's save of a session's definition to the project gets the same
+   * proof as an agent's: setup, start and the test command, in the background.
+   * Only a passing definition is saved; a failing one starts a Build turn in
+   * the session whose agent fixes it, or flags it if it cannot.
+   */
+  function proveForProject(s: Session) {
+    store.transaction(() => {
+      store.put("environments", {
+        ...env(s),
+        status: "preparing",
+        error: undefined,
+        validation: { status: "running", by: "owner", at: now() },
+      });
+      event(s, "environment.preparing", { id: s.id });
+    });
+    return (async () => {
+      let value: any;
+      try {
+        value = await call(s, "prove");
+      } catch (e) {
+        store.transaction(() => {
+          const error = redact(String(e));
+          store.put("environments", {
+            ...env(s),
+            status: "failed",
+            error,
+            validation: {
+              status: "failed",
+              output: error.slice(-2000),
+              by: "owner",
+              at: now(),
+            },
+          });
+          event(s, "environment.failed", { id: s.id });
+        });
+        return;
+      }
+      const { proof, ...environment } = value as {
+        proof: {
+          passed: boolean;
+          step?: DefinitionValidation["step"];
+          exitCode?: number;
+          error?: string;
+        };
+        definition?: EnvironmentDefinition;
+        revision?: string;
+        error?: string;
+      };
+      store.transaction(() => {
+        const definition = environment.definition ?? env(s).definition;
+        const validation: DefinitionValidation = {
+          status: proof.passed ? "passed" : "failed",
+          ...(proof.step && { step: proof.step }),
+          ...(proof.exitCode !== undefined && { exitCode: proof.exitCode }),
+          ...(proof.error && { output: redact(proof.error).slice(-2000) }),
+          by: "owner",
+          ...(environment.revision && { revision: environment.revision }),
+          at: now(),
+        };
+        store.put("environments", {
+          ...env(s),
+          ...environment,
+          id: s.id,
+          sessionId: s.id,
+          projectId: s.projectId,
+          lastUsedAt: now(),
+          error: environment.error ? redact(environment.error) : undefined,
+          validation,
+        });
+        event(s, "environment.updated", { id: s.id });
+        const current = store.require("sessions", s.id);
+        if (proof.passed) {
+          const p = store.require("projects", s.projectId);
+          store.put("projects", {
+            ...p,
+            definition,
+            tuned: {
+              by: "owner",
+              at: now(),
+              sessionId: s.id,
+              ...(environment.revision && { revision: environment.revision }),
+              validation,
+            },
+          });
+          store.event("project.updated", { id: p.id }, p.id);
+        } else if (!current.readOnly && !current.archivedAt)
+          domain.enqueue(
+            current,
+            domain.systemMessage(
+              current,
+              ownerProofFailure(definition, validation),
+              "edit",
+            ),
+            "turn",
+          );
+      });
+    })();
+  }
+  /** Saves the owner's definition although nothing proved it passes. */
+  function flagForProject(s: Session, reason?: string) {
+    return store.transaction(() => {
+      const validation: DefinitionValidation = {
+        status: "flagged",
+        reason: reason || "Saved by the owner without a passing validation.",
+        by: "owner",
+        at: now(),
+      };
+      const p = store.require("projects", s.projectId);
+      store.put("projects", {
+        ...p,
+        definition: env(s).definition,
+        tuned: { by: "owner", at: now(), sessionId: s.id, validation },
+      });
+      store.event("project.updated", { id: p.id }, p.id);
+      const value = store.put("environments", { ...env(s), validation });
+      event(s, "environment.updated", { id: s.id });
+      return value;
+    });
   }
   function state(owner: string) {
     // The Workspace exists from the owner's first look at the workbench.
@@ -331,6 +463,8 @@ export function createActions(
   return {
     env,
     call,
+    proveForProject,
+    flagForProject,
     event,
     updateEnvironment,
     state,

@@ -3606,3 +3606,86 @@ test("the workspace starts on plain HTTP where notifications are unavailable", a
     page.getByText("They need HTTPS or localhost", { exact: false }),
   ).toBeVisible();
 });
+
+test("an owner's environment save reaches the project only when it passes, and can be saved anyway flagged", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Validated environment" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Tune the environment",
+        requestId: "validated-environment",
+      },
+    })
+  ).json();
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await page.getByText("Session environment", { exact: true }).click();
+  const field = page.getByRole("textbox", {
+    name: "Environment definition",
+    exact: true,
+  });
+  const save = async (test: string) => {
+    const definition = JSON.parse(await field.inputValue());
+    await field.fill(JSON.stringify({ ...definition, test }, null, 2));
+    await page.getByRole("button", { name: "Save and prepare" }).click();
+  };
+  const projectState = async () =>
+    (await (await request.get("/api/state")).json()).projects.find(
+      (p: { id: string }) => p.id === project.id,
+    );
+
+  await save("go test ./... # fail");
+  await expect(
+    page.getByText(/Not saved to the project: test failed \(exit code 1\)/),
+  ).toBeVisible();
+  await page.getByText("Failure output", { exact: true }).click();
+  await expect(
+    page.locator("pre").filter({ hasText: "FAIL garden.test" }),
+  ).toBeVisible();
+  // The session's agent is asked to fix it in a Build turn.
+  await expect(
+    page.getByText(/but its validation failed at test \(exit code 1\)/),
+  ).toBeVisible();
+  expect((await projectState()).definition.test).not.toContain("fail");
+
+  await page.getByRole("button", { name: "Save anyway (flagged)" }).click();
+  await expect(
+    page.getByText(/Saved as the project default, flagged/),
+  ).toBeVisible();
+  const flagged = await projectState();
+  expect(flagged.definition.test).toBe("go test ./... # fail");
+  expect(flagged.tuned.validation.status).toBe("flagged");
+
+  await save("go test ./...");
+  await expect(
+    page.getByText(
+      "Saved as the project default: setup, start and the test command passed.",
+    ),
+  ).toBeVisible();
+  const passed = await projectState();
+  expect(passed.definition.test).toBe("go test ./...");
+  expect(passed.tuned.validation.status).toBe("passed");
+  await page.getByRole("button", { name: "Project settings" }).click();
+  await page.getByText("Environment definition", { exact: true }).click();
+  await expect(
+    page.getByText(
+      /Edited by you .*Setup, start and the test command passed\./,
+    ),
+  ).toBeVisible();
+});

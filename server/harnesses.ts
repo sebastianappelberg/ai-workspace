@@ -115,7 +115,7 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--tmpfs",
-      "/tmp:rw,nosuid,size=64m",
+      "/tmp:rw,noexec,nosuid,nodev,size=64m",
       "-e",
       "HOME=/tmp",
       image,
