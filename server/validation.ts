@@ -22,7 +22,7 @@ const path = z
   .refine((v) => !v.startsWith("/") && !v.split("/").includes(".."));
 const volumeName = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/);
 // Language toolchains the image lacks: setup installs them in the cache, and
-// the commands it links into bin/ come first on PATH.
+// the commands it links into bin/ follow the image's own on PATH.
 export const toolchainCache = "/var/cache/workbench/toolchains";
 export const toolchainBin = `${toolchainCache}/bin`;
 // Package caches shared by a project's sessions, keyed by the tool's own variable.

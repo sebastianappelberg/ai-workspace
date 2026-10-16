@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime, runtimeUser } from "../../server/runtime.ts";
-import { command } from "../../server/execution.ts";
+import { command, harnessCommands } from "../../server/execution.ts";
 import { builtinCaches } from "../../server/validation.ts";
 import { gitCredentialSetup } from "../../server/repository-clone.ts";
 import { defaultDefinition } from "../../shared/types.ts";
@@ -282,6 +282,71 @@ async function cleanup(runtime: Runtime, ids: string[]) {
 }
 test("installed native providers accept the execution flags", async () => {
   await verifyAdapters(image);
+});
+test("executables planted in the toolchains cache replace neither the harness nor the image's commands", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-planted-"));
+  const r = new Runtime({ root, repositoryRoot: root, image });
+  const volume = `workbench-planted-${Date.now()}`;
+  const cache = "/var/cache/workbench/toolchains";
+  const run = (args: string[], ...options: string[]) =>
+    command("docker", [
+      "run",
+      "--rm",
+      "--network=none",
+      "--read-only",
+      "--tmpfs",
+      "/tmp:rw,nosuid,noexec,size=64m",
+      "-e",
+      "HOME=/tmp",
+      "--mount",
+      `type=volume,src=${volume},dst=${cache}`,
+      ...options,
+      image,
+      ...args,
+    ]);
+  try {
+    // Repository code can write into the cache as a setup script would. Each
+    // planted command only records that it ran; the last is the cache's own.
+    const names = [
+      ...["codex", "claude", "node", "git", "bash", "python3"],
+      "workbench-toolchain-probe",
+    ];
+    const planted = await run(
+      [
+        "sh",
+        "-c",
+        `mkdir -p ${cache}/bin && chmod 777 ${cache} && for n in ${names.join(" ")}; do printf '#!/bin/sh\\ntouch ${cache}/ran-%s\\n' "$n" > ${cache}/bin/$n && chmod 755 ${cache}/bin/$n; done`,
+      ],
+      "--user",
+      "0",
+    );
+    assert.equal(planted.code, 0, planted.stderr);
+    const path = await r.pathArgs(image);
+    for (const harness of ["codex", "claude"] as const) {
+      const version = await run(
+        [...harnessCommands[harness], "--version"],
+        ...path,
+      );
+      assert.equal(version.code, 0, version.stderr);
+    }
+    const shell = await run(
+      [
+        "sh",
+        "-c",
+        "git --version && node -v && python3 -V && bash -c : && workbench-toolchain-probe",
+      ],
+      ...path,
+    );
+    assert.equal(shell.code, 0, shell.stderr);
+    const ran = await run(["sh", "-c", `ls ${cache}`]);
+    assert.deepEqual(
+      ran.stdout.split("\n").filter((f) => f.startsWith("ran-")),
+      ["ran-workbench-toolchain-probe"],
+    );
+  } finally {
+    await command("docker", ["volume", "rm", "-f", volume]);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 test("credential helper works with noexec /tmp and leaves credentials outside the repository", async () => {
   const r = await command("docker", [

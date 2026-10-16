@@ -688,13 +688,20 @@ export function isolationArgs(
     "/repo",
   ];
 }
+// Agent and review containers mount the project-writable toolchains cache, and
+// repository code runs in them. The harness and its interpreter therefore
+// start from the image's read-only paths and are never looked up on PATH.
+export const harnessCommands: Record<Provider, string[]> = {
+  codex: ["/usr/local/bin/node", "/usr/local/bin/codex"],
+  claude: ["/usr/local/bin/claude"],
+};
 export function harnessArgs(
   run: { harness: Provider; model: string; effort: string; sessionId?: string },
   prompt: string,
 ): string[] {
   if (run.harness === "codex")
     return [
-      "codex",
+      ...harnessCommands.codex,
       "exec",
       ...(run.sessionId ? ["resume", run.sessionId] : []),
       "--ignore-user-config",
@@ -710,7 +717,7 @@ export function harnessArgs(
       prompt,
     ];
   return [
-    "claude",
+    ...harnessCommands.claude,
     "-p",
     "--output-format",
     "stream-json",

@@ -106,6 +106,8 @@ const runtime = new Runtime(config),
   terminals = new Terminals(runtime),
   workerId = randomUUID(),
   scope = hash(config.root).slice(0, 16);
+// The agent image's PATH, read once: rebuilds keep the same definition.
+let agentPath: Promise<string[]> | undefined;
 async function api(path: string, body: unknown = {}) {
   let r: Response;
   for (let attempt = 0; ; attempt++) {
@@ -820,7 +822,7 @@ async function execute(job: Job) {
               job.project.id,
               state.definition.caches,
             )),
-            ...(await runtime.pathArgs(config.image)),
+            ...(await (agentPath ??= runtime.pathArgs(config.image))),
             ...Object.entries(state.definition.variables).flatMap(
               ([key, value]) => ["-e", `${key}=${value}`],
             ),

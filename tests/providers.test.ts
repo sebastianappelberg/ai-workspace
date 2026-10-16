@@ -24,6 +24,25 @@ const text = (value: string) => ({
   message: { content: [{ type: "text", text: value }] },
 });
 
+test("harnesses and their interpreter start from the image's own paths, never from PATH", () => {
+  // A project's setup can write executables into the toolchains cache on
+  // PATH; a planted codex, claude or node must not replace the harness.
+  const codex = harnessArgs(
+    { harness: "codex", model: "m", effort: "low" },
+    "Prompt",
+  );
+  assert.deepEqual(codex.slice(0, 3), [
+    "/usr/local/bin/node",
+    "/usr/local/bin/codex",
+    "exec",
+  ]);
+  const claude = harnessArgs(
+    { harness: "claude", model: "m", effort: "low" },
+    "Prompt",
+  );
+  assert.deepEqual(claude.slice(0, 2), ["/usr/local/bin/claude", "-p"]);
+});
+
 test("Claude can continue beyond the old cap and retains native resume arguments", () => {
   const args = harnessArgs(
     { harness: "claude", model: "opus", effort: "high", sessionId: "native" },

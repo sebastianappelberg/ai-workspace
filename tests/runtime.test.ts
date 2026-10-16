@@ -849,8 +849,9 @@ test("declared caches are shared by the project's sessions alongside built-in to
         "type=volume,src=workbench-cache-project-1-go-mod,dst=/var/cache/workbench/go-mod -e GOMODCACHE=/var/cache/workbench/go-mod",
         "type=volume,src=workbench-cache-project-1-pip,dst=/var/cache/workbench/pip -e PIP_CACHE_DIR=/var/cache/workbench/pip",
         "type=volume,src=workbench-cache-project-1-toolchains,dst=/var/cache/workbench/toolchains -e WORKBENCH_TOOLCHAINS=/var/cache/workbench/toolchains",
-        // Commands setup links into the toolchains cache come before the image's.
-        "PATH=/var/cache/workbench/toolchains/bin:/usr/local/bin:/usr/bin:/bin",
+        // Commands setup links into the toolchains cache follow the image's,
+        // so a project cannot replace the image's own commands.
+        "PATH=/usr/local/bin:/usr/bin:/bin:/var/cache/workbench/toolchains/bin",
       ])
         assert.ok(run.includes(mount), mount);
     }
@@ -1118,7 +1119,7 @@ test("a container engine needs the owner's permission and shares the runtime's n
     assert.ok(runtime.includes("DOCKER_HOST=tcp://127.0.0.1:2375"));
     assert.ok(
       runtime.includes(
-        "PATH=/opt/workbench-engine/bin:/var/cache/workbench/toolchains/bin:/usr/local/bin",
+        "PATH=/opt/workbench-engine/bin:/usr/local/bin:/usr/bin:/bin:/var/cache/workbench/toolchains/bin",
       ),
     );
     assert.ok(

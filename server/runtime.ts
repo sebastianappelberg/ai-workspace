@@ -1319,9 +1319,11 @@ export class Runtime {
     return `workbench-engine-cli-${hash(this.engineImage()).slice(0, 12)}`;
   }
   /**
-   * The image's PATH behind the toolchains cache's commands, so toolchains a
-   * project's setup installed there are found in runtime, agent and review
-   * containers alike. `first` comes before both.
+   * The image's PATH followed by the toolchains cache's commands, so
+   * toolchains a project's setup installed there are found in runtime, agent
+   * and review containers alike. They add commands the image lacks and never
+   * replace the image's own, such as the harness, node, git or the shell.
+   * `first` comes before both.
    */
   async pathArgs(image: string, first: string[] = []) {
     const env = await this.run("docker", [
@@ -1339,7 +1341,7 @@ export class Runtime {
         .find((line) => line.startsWith("PATH="))
         ?.slice(5) ||
       "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    return ["-e", `PATH=${[...first, toolchainBin, path].join(":")}`];
+    return ["-e", `PATH=${[...first, path, toolchainBin].join(":")}`];
   }
   // The runtime uses the engine's own CLI and plugins, copied once per engine
   // image into a read-only volume, and reaches the engine on its loopback.
