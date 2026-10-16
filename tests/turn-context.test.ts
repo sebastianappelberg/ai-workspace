@@ -95,6 +95,8 @@ test("small changes need no generated plan or automatic full suite; requested re
   const j = job();
   assert.match(promptFor(j), /Do not create a plan document/);
   assert.match(promptFor(j), /run a targeted check/);
+  // Toolchains the image lacks are installed by setup, not baked into it.
+  assert.match(promptFor(j), /into \$WORKBENCH_TOOLCHAINS/);
   assert.equal(shouldRunFullTests(j, true, { test: "expensive suite" }), false);
   assert.equal(
     shouldRunFullTests(j, true, { test: "suite", testOnTurn: true }),

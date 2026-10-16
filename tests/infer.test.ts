@@ -91,7 +91,10 @@ test("CLIs and libraries have no preview and record their tests every turn", () 
     defaultDefinition(),
     repo({ "go.mod": "module x" }),
   );
-  assert.equal(go.setup, "go mod download");
+  // The image has no Go; setup installs go.mod's release into the toolchains cache.
+  assert.match(go.setup, /\$WORKBENCH_TOOLCHAINS\/go\$v/);
+  assert.match(go.setup, /sha256sum -c/);
+  assert.match(go.setup, /\ngo mod download$/);
   assert.equal(go.test, "go test ./...");
   assert.deepEqual(go.ports, []);
   assert.equal(go.testOnTurn, true);

@@ -16,7 +16,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Runtime, hash } from "../server/runtime.ts";
+import { Runtime, defaultEngineImage, hash } from "../server/runtime.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
 import { defaultDefinition } from "../shared/types.ts";
@@ -825,7 +825,7 @@ test("runtimes get project caches, stable preview ports, data volumes and a one-
     rmSync(root, { recursive: true, force: true });
   }
 });
-test("declared caches are shared by the project's sessions alongside built-in toolchain caches", async () => {
+test("declared caches are shared by the project's sessions alongside built-in toolchain caches, whose commands are on PATH", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-cache-args-"));
   try {
     const docker = fakeDocker();
@@ -848,19 +848,23 @@ test("declared caches are shared by the project's sessions alongside built-in to
         "type=volume,src=workbench-cache-project-1-go-build,dst=/var/cache/workbench/go-build -e GOCACHE=/var/cache/workbench/go-build",
         "type=volume,src=workbench-cache-project-1-go-mod,dst=/var/cache/workbench/go-mod -e GOMODCACHE=/var/cache/workbench/go-mod",
         "type=volume,src=workbench-cache-project-1-pip,dst=/var/cache/workbench/pip -e PIP_CACHE_DIR=/var/cache/workbench/pip",
+        "type=volume,src=workbench-cache-project-1-toolchains,dst=/var/cache/workbench/toolchains -e WORKBENCH_TOOLCHAINS=/var/cache/workbench/toolchains",
+        // Commands setup links into the toolchains cache come before the image's.
+        "PATH=/var/cache/workbench/toolchains/bin:/usr/local/bin:/usr/bin:/bin",
       ])
         assert.ok(run.includes(mount), mount);
     }
     // Changing the caches recreates the runtime container with its new mounts.
     await r.configure("one", { ...definition, caches: [] });
     assert.ok(
-      docker.calls.some((a) => a.join(" ") === "rm -f workbench-one-runtime"),
+      docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime"),
     );
     for (const caches of [
       ["npm"],
       ["ms-playwright"],
       ["go-build"],
       ["pip"],
+      ["toolchains"],
       ["a", "a"],
       ["Go"],
     ])
@@ -1039,6 +1043,39 @@ test("a broken preview stops blocking turns: loopback listeners fail at once, re
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("a runtime from before the toolchains cache is replaced once", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-toolchain-runtime-"));
+  try {
+    const docker = fakeDocker();
+    let mounts = "/var/cache/workbench/npm\n/repo\n";
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) =>
+        args[0] === "inspect" &&
+        args.includes("{{range .Mounts}}{{println .Destination}}{{end}}") &&
+        docker.containers.has(args.at(-1)!)
+          ? { code: 0, stdout: mounts, stderr: "" }
+          : docker.run(cmd, args, options),
+    );
+    const definition = { ...defaultDefinition(), ports: [] };
+    await r.prepareChecked(fixtureSession("one", definition));
+    // Waking the session finds the old runtime.
+    await r.sleep("one");
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    const replaced = () =>
+      docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime");
+    assert.ok(replaced());
+    assert.ok(docker.started("workbench-one-runtime"));
+    mounts = "/var/cache/workbench/npm\n/var/cache/workbench/toolchains\n";
+    await r.sleep("one");
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.ok(!replaced());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("a container engine needs the owner's permission and shares the runtime's network and paths", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-args-"));
   try {
@@ -1080,7 +1117,9 @@ test("a container engine needs the owner's permission and shares the runtime's n
     const runtime = docker.started("workbench-engine-runtime")!.join(" ");
     assert.ok(runtime.includes("DOCKER_HOST=tcp://127.0.0.1:2375"));
     assert.ok(
-      runtime.includes("PATH=/opt/workbench-engine/bin:/usr/local/bin"),
+      runtime.includes(
+        "PATH=/opt/workbench-engine/bin:/var/cache/workbench/toolchains/bin:/usr/local/bin",
+      ),
     );
     assert.ok(
       runtime.includes("src=workbench-engine-engine-shared,dst=/engine"),
@@ -2443,8 +2482,8 @@ test("a runtime that published the session's address itself is replaced so the d
     rmSync(root, { recursive: true, force: true });
   }
 });
-test("archived sessions give back containers, network and built image but keep their data", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-release-containers-"));
+test("archived sessions give back containers, network, built image and data not saved as project data", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-release-archive-"));
   try {
     const docker = fakeDocker();
     const r = new Runtime(
@@ -2462,18 +2501,21 @@ test("archived sessions give back containers, network and built image but keep t
       ...defaultDefinition(),
       ports: [],
       volumes: [{ name: "home", mount: "/data" }],
-      services: [service("db", "db")],
+      services: [service("db", "db"), service("cache")],
+      engine: true,
+      seed: "node seed.js",
     };
-    assert.equal(
-      (await r.prepareChecked(fixtureSession("one", definition))).error,
-      undefined,
-    );
+    const session = (id: string) =>
+      fixtureSession(id, definition, { allowContainerEngine: true });
+    assert.equal((await r.prepareChecked(session("one"))).error, undefined);
     // Every session resource names this installation.
     const [, installation] = r.sessionLabels("one");
     assert.ok(docker.started("workbench-one-runtime")!.includes(installation));
     assert.ok(docker.started("workbench-one-db")!.includes(installation));
+    for (const volume of ["data-home", "data-db", "engine-shared"])
+      assert.ok(docker.volumes.has(`workbench-one-${volume}`), volume);
     // A running runtime is never released.
-    assert.equal(await r.releaseContainers("one"), false);
+    assert.equal(await r.releaseArchive("one"), false);
     await r.sleep("one");
     r.save("one", {
       ...r.state("one")!,
@@ -2483,34 +2525,56 @@ test("archived sessions give back containers, network and built image but keep t
       },
     });
     docker.calls.length = 0;
-    assert.equal(await r.releaseContainers("one"), true);
-    assert.ok(!docker.containers.has("workbench-one-runtime"));
-    assert.ok(!docker.containers.has("workbench-one-db"));
+    assert.equal(await r.releaseArchive("one"), true);
+    for (const container of ["runtime", "engine", "db", "cache"])
+      assert.ok(!docker.containers.has(`workbench-one-${container}`));
     const commands = docker.calls.map((a) => a.join(" "));
+    // Removing a container also removes the unnamed volumes its image declared.
+    assert.ok(commands.includes("rm -fv workbench-one-cache"));
     assert.ok(commands.includes("network rm workbench-one-network"));
     assert.ok(commands.includes("image rm workbench-one-image"));
-    assert.ok(docker.volumes.has("workbench-one-data-home"));
-    assert.ok(docker.volumes.has("workbench-one-data-db"));
-    // Released once; restoring recreates the containers.
+    for (const volume of ["data-home", "data-db", "engine-shared"])
+      assert.ok(!docker.volumes.has(`workbench-one-${volume}`), volume);
+    // Released once; restoring recreates everything, and the seed runs again.
     docker.calls.length = 0;
-    assert.equal(await r.releaseContainers("one"), false);
+    assert.equal(await r.releaseArchive("one"), false);
     assert.equal(docker.calls.length, 0);
     r.save("one", { ...r.state("one")!, definition });
-    assert.equal(
-      (await r.prepareChecked(fixtureSession("one", definition))).error,
-      undefined,
-    );
+    assert.equal((await r.prepareChecked(session("one"))).error, undefined);
     assert.ok(docker.containers.has("workbench-one-runtime"));
-    assert.equal(r.state("one")!.released, undefined);
-    // A service without a volume keeps its container, and so its network.
-    const keeps = { ...definition, services: [service("cache")] };
-    await r.prepareChecked(fixtureSession("two", keeps));
+    assert.ok(docker.volumes.has("workbench-one-data-home"));
+    assert.ok(
+      docker.calls.some((a) => a[0] === "exec" && a.at(-1) === "node seed.js"),
+    );
+    assert.equal(r.state("one")!.releasedArchive, undefined);
+    // A session released before data was released too is released again.
+    await r.sleep("one");
+    r.save("one", { ...r.state("one")!, released: true } as any);
+    assert.equal(await r.releaseArchive("one"), true);
+    assert.ok(!docker.volumes.has("workbench-one-data-home"));
+    // A volume Docker refuses to remove is tried again on the next pass.
+    const busy = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) =>
+        args.join(" ") === "volume rm workbench-one-data-home"
+          ? { code: 1, stdout: "", stderr: "volume is in use" }
+          : docker.run(cmd, args, options),
+    );
+    r.save("one", { ...r.state("one")!, releasedArchive: undefined });
+    assert.equal(await busy.releaseArchive("one"), false);
+    assert.equal(busy.state("one")!.releasedArchive, undefined);
+    // Saved project data is never part of a session's release.
+    docker.volumes.add("workbench-project-project-1-abc-data-home");
+    await r.prepareChecked(
+      fixtureSession("two", definition, {
+        allowContainerEngine: true,
+        data: { snapshot: "abc", volumes: ["home"] },
+      }),
+    );
     await r.sleep("two");
-    docker.calls.length = 0;
-    assert.equal(await r.releaseContainers("two"), true);
-    assert.ok(docker.containers.has("workbench-two-cache"));
-    assert.ok(!docker.containers.has("workbench-two-runtime"));
-    assert.ok(!docker.calls.some((a) => a[0] === "network"));
+    assert.equal(await r.releaseArchive("two"), true);
+    assert.ok(!docker.volumes.has("workbench-two-data-home"));
+    assert.ok(docker.volumes.has("workbench-project-project-1-abc-data-home"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2606,11 +2670,96 @@ test("the orphan sweep removes only this installation's resources of sessions th
     calls.length = 0;
     await r.pruneImages();
     assert.deepEqual(
-      calls.map((a) => a.join(" ")),
+      calls.slice(0, 2).map((a) => a.join(" ")),
       [
         `image prune --force --filter label=${installation}`,
         "image prune --force --filter label=workspace.agent-revision",
       ],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("unused engine images, their CLI copies and retired agent base images are removed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-prune-images-"));
+  try {
+    const calls: string[] = [];
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (cmd !== "docker") return command(cmd, args, options);
+        const call = args.join(" ");
+        calls.push(call);
+        const current = `workbench-engine-cli-${hash(defaultEngineImage).slice(0, 12)}`;
+        if (call.startsWith("volume ls"))
+          return {
+            code: 0,
+            stdout: [
+              `${current}\t${defaultEngineImage}`,
+              "workbench-engine-cli-aaaaaaaaaaaa\tdocker:27.0.0-dind",
+              "workbench-engine-cli-bbbbbbbbbbbb\tdocker:26.0.0-dind",
+              "workbench-engine-cli-cccccccccccc\t",
+              "unrelated-workbench-engine-cli-x\tdocker:25.0.0-dind",
+            ].join("\n"),
+            stderr: "",
+          };
+        // A session engine still uses the CLI copied from 26.0.0.
+        if (call === "volume rm workbench-engine-cli-bbbbbbbbbbbb")
+          return { code: 1, stdout: "", stderr: "volume is in use" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    );
+    await r.pruneImages();
+    const removals = calls.filter((c) => / rm /.test(` ${c} `));
+    assert.deepEqual(removals, [
+      "volume rm workbench-engine-cli-aaaaaaaaaaaa",
+      "image rm docker:27.0.0-dind",
+      "volume rm workbench-engine-cli-bbbbbbbbbbbb",
+      // A CLI copy from before images were recorded names no image.
+      "volume rm workbench-engine-cli-cccccccccccc",
+      "image rm golang:1.25.14-bookworm",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("archived projects' caches are released; other projects' caches stay", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-release-caches-"));
+  try {
+    const docker = fakeDocker();
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) =>
+        args[0] === "volume" && args[1] === "ls"
+          ? {
+              code: 0,
+              stdout: [...docker.volumes]
+                .map(
+                  (v) =>
+                    `${v}\t${/^workbench-cache-(project-\d)-/.exec(v)?.[1] ?? ""}`,
+                )
+                .join("\n"),
+              stderr: "",
+            }
+          : docker.run(cmd, args, options),
+    );
+    await r.cacheArgs("project-1", ["bazel"]);
+    await r.cacheArgs("project-2");
+    assert.deepEqual(await r.releaseCaches([]), []);
+    const removed = await r.releaseCaches(["project-1"]);
+    assert.ok(removed.includes("workbench-cache-project-1-bazel"));
+    assert.ok(removed.includes("workbench-cache-project-1-toolchains"));
+    assert.ok(removed.every((v) => v.startsWith("workbench-cache-project-1-")));
+    assert.ok(![...docker.volumes].some((v) => v.includes("project-1")));
+    assert.ok(docker.volumes.has("workbench-cache-project-2-npm"));
+    // The volumes carry the project they belong to.
+    assert.ok(
+      docker.calls.some(
+        (a) =>
+          a[1] === "create" &&
+          a.includes("workbench.cache=project-2") &&
+          a.at(-1) === "workbench-cache-project-2-npm",
+      ),
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

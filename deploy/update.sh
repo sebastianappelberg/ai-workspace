@@ -20,6 +20,11 @@ if [[ -L /opt/ai-workspace/current ]]; then
     readlink /opt/ai-workspace/current > /opt/ai-workspace/previous-release
 fi
 docker tag "workspace-agent:$release_id" workspace-agent:local
+# Services use only workspace-agent:local. Release tags would keep every earlier
+# image; once untagged, the worker prunes images no container uses.
+docker image ls --format '{{.Tag}}' workspace-agent | { grep -E '^[0-9]{8}T[0-9]{6}Z$' || true; } | while read -r tag; do
+    docker image rm "workspace-agent:$tag" >/dev/null || true
+done
 ln -s "$release" /opt/ai-workspace/current.next
 mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
 install -m 0644 "$release/deploy/ai-workspace.service" /etc/systemd/system/

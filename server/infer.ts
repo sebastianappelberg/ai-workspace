@@ -94,12 +94,39 @@ export function inferDefinition(
     return d;
   }
   if (read("go.mod") !== undefined) {
-    d.setup = "go mod download";
+    d.setup = `${goToolchain}\ngo mod download`;
     d.test = "go test ./...";
     noPreview(d);
   }
   return d;
 }
+
+// The image has no Go: setup installs the release go.mod names into the
+// project's toolchains cache once, verified against its published checksum.
+// Go itself switches to a newer toolchain when a branch requires one.
+const goToolchain = `set -e
+v=$(sed -n 's/^toolchain go\\([0-9.]*\\).*/\\1/p' go.mod | head -1)
+[ -n "$v" ] || v=$(sed -n 's/^go \\([0-9.]*\\).*/\\1/p' go.mod | head -1)
+# Releases from Go 1.21 on carry a patch number, even the first one.
+case $v in
+  "") v=$(curl -fsSL "https://go.dev/VERSION?m=text" | sed -n '1s/^go//p') ;;
+  *.*.* | 1.[0-9] | 1.1[0-9] | 1.20) ;;
+  *) v=$v.0 ;;
+esac
+dir=$WORKBENCH_TOOLCHAINS/go$v
+if [ ! -x "$dir/bin/go" ]; then
+  case $(uname -m) in x86_64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) echo "No Go build for $(uname -m)"; exit 1 ;; esac
+  file=go$v.linux-$arch.tar.gz
+  work=$(mktemp -d "$WORKBENCH_TOOLCHAINS/.go-XXXXXX")
+  curl -fsSL -o "$work/$file" "https://dl.google.com/go/$file"
+  echo "$(curl -fsSL "https://dl.google.com/go/$file.sha256")  $work/$file" | sha256sum -c -
+  tar -xzf "$work/$file" -C "$work"
+  rm -rf "$dir"
+  mv "$work/go" "$dir"
+  rm -rf "$work"
+fi
+mkdir -p "$WORKBENCH_TOOLCHAINS/bin"
+ln -sf "$dir/bin/go" "$dir/bin/gofmt" "$WORKBENCH_TOOLCHAINS/bin/"`;
 
 // Without a server to start there is nothing to preview: a CLI or library
 // records its tests after every turn instead.

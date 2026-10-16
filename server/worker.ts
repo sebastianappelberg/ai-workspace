@@ -820,6 +820,7 @@ async function execute(job: Job) {
               job.project.id,
               state.definition.caches,
             )),
+            ...(await runtime.pathArgs(config.image)),
             ...Object.entries(state.definition.variables).flatMap(
               ([key, value]) => ["-e", `${key}=${value}`],
             ),
@@ -1240,10 +1241,10 @@ function sampleResources() {
 }
 // Runs beside agent turns: releases sleeping engines' storage (including
 // engines that slept before sleep released them) and archived sessions'
-// installed dependencies, containers and network, keeps the shared engine
-// templates and their ready copies current, periodically removes orphaned
-// resources and dangling images and refreshes the storage figures shown in
-// diagnostics.
+// installed dependencies, containers, network and data, keeps the shared
+// engine templates and their ready copies current, periodically removes
+// orphaned resources, archived projects' caches and unused images and
+// refreshes the storage figures shown in diagnostics.
 async function maintainStorage(
   environments: {
     environment: Environment;
@@ -1253,12 +1254,12 @@ async function maintainStorage(
 ) {
   for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
-  // Archived sessions keep their source and data, but not installed
-  // dependencies or containers.
+  // Archived sessions keep their source, but not installed dependencies,
+  // containers or data other than what was saved as the project's data.
   for (const { session: s, project } of environments)
     if (s.archivedAt || project.archived) {
       await runtime.releaseDependencies(s.id);
-      await runtime.releaseContainers(s.id);
+      await runtime.releaseArchive(s.id);
     }
   await runtime.maintainEngineTemplates(
     environments
@@ -1270,9 +1271,16 @@ async function maintainStorage(
   );
   if (Date.now() - lastStorageReport > 10 * 60_000) {
     lastStorageReport = Date.now();
-    const orphans = await runtime.releaseOrphans();
+    const orphans = [
+      ...(await runtime.releaseOrphans()),
+      ...(await runtime.releaseCaches(
+        environments
+          .filter(({ project }) => project.archived)
+          .map(({ session: s }) => s.projectId),
+      )),
+    ];
     if (orphans.length)
-      console.log(`Removed orphaned Docker resources: ${orphans.join(", ")}`);
+      console.log(`Removed unused Docker resources: ${orphans.join(", ")}`);
     await runtime.pruneImages();
     storage = await runtime.storageReport();
   }

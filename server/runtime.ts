@@ -49,6 +49,8 @@ import {
   definitionSchema,
   engineOf,
   idSchema,
+  toolchainBin,
+  toolchainCache,
 } from "./validation.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
@@ -70,8 +72,12 @@ export interface RuntimeState {
   previewTimeout?: string;
   /** Engine storage taken over from a ready copy; absent means the session's own name. */
   engineVolume?: string;
-  /** An archived session's containers, network and built image were removed; preparation recreates them. */
-  released?: boolean;
+  /**
+   * An archived session's containers, network, built image and data were
+   * removed; preparation recreates them. (`released` marked the earlier
+   * release that kept data, so those sessions are released once more.)
+   */
+  releasedArchive?: boolean;
 }
 export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
 // Compiled stacks may build for minutes on a cold cache before listening.
@@ -97,6 +103,11 @@ loop=lambda a:(len(a)==8 and a.endswith('7F')) or a=='0'*24+'01000000' or (a.sta
 if hosts and all(map(loop,hosts)): sys.exit(${loopbackOnly})`;
 type PreparePhase = (title: string, detail?: string) => void;
 export const defaultEngineImage = "docker:28.5.2-dind";
+const engineImageLabel = "workbench.engine-image";
+// Base images earlier agent image definitions built from. Docker keeps a
+// pulled base image after the build; once nothing builds from it, it only
+// takes disk space.
+const retiredBaseImages = ["golang:1.25.14-bookworm"];
 const engineHost = "tcp://127.0.0.1:2375";
 /** Directories setup installs; Git ignores them in every session checkout. */
 export const dependencyDirectories = ["node_modules", ".venv", ".cache"];
@@ -661,9 +672,25 @@ export class Runtime {
             name,
           ]);
           if (!bindings.code && /"HostPort":"[1-9]/.test(bindings.stdout)) {
-            await this.run("docker", ["rm", "-f", this.name(id, "engine")]);
-            await this.run("docker", ["rm", "-f", name]);
+            await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
+            await this.run("docker", ["rm", "-fv", name]);
           }
+        }
+        // A runtime from before the toolchains cache has the other shared
+        // caches but not its mount or PATH; replace it once.
+        const mounts = await this.run("docker", [
+          "inspect",
+          "--format",
+          "{{range .Mounts}}{{println .Destination}}{{end}}",
+          name,
+        ]);
+        if (
+          !mounts.code &&
+          mounts.stdout.includes("/var/cache/workbench/") &&
+          !mounts.stdout.includes(toolchainCache)
+        ) {
+          await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
+          await this.run("docker", ["rm", "-fv", name]);
         }
         const check = await this.run("docker", [
           "inspect",
@@ -725,7 +752,11 @@ export class Runtime {
             "-e",
             "CHOKIDAR_INTERVAL=300",
             ...(await this.cacheArgs(project.id, definition.caches)),
-            ...(engine ? await this.engineClientArgs(id, image) : []),
+            ...(engine ? await this.engineClientArgs(id) : []),
+            ...(await this.pathArgs(
+              image,
+              engine ? ["/opt/workbench-engine/bin"] : [],
+            )),
             // Trusted: the reserved WORKBENCH_ prefix cannot come from a definition.
             // The owner header the preview gateway and door send carries this
             // value, so the application can recognise the owner.
@@ -1284,11 +1315,43 @@ export class Runtime {
   private engineImage() {
     return this.config.engineImage || defaultEngineImage;
   }
+  private engineCli() {
+    return `workbench-engine-cli-${hash(this.engineImage()).slice(0, 12)}`;
+  }
+  /**
+   * The image's PATH behind the toolchains cache's commands, so toolchains a
+   * project's setup installed there are found in runtime, agent and review
+   * containers alike. `first` comes before both.
+   */
+  async pathArgs(image: string, first: string[] = []) {
+    const env = await this.run("docker", [
+      "image",
+      "inspect",
+      "--format",
+      "{{range .Config.Env}}{{println .}}{{end}}",
+      image,
+    ]);
+    // Without the image's own, the usual PATH; starting the container then
+    // reports a missing image itself.
+    const path =
+      (env.code ? "" : env.stdout)
+        .split("\n")
+        .find((line) => line.startsWith("PATH="))
+        ?.slice(5) ||
+      "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    return ["-e", `PATH=${[...first, toolchainBin, path].join(":")}`];
+  }
   // The runtime uses the engine's own CLI and plugins, copied once per engine
   // image into a read-only volume, and reaches the engine on its loopback.
-  async engineClientArgs(id: string, image: string) {
-    const cli = `workbench-engine-cli-${hash(this.engineImage()).slice(0, 12)}`;
-    if (await this.volume(cli, false))
+  async engineClientArgs(id: string) {
+    const cli = this.engineCli();
+    // The label names the image, so pruneImages can remove both once a
+    // different engine image replaced it.
+    if (
+      await this.volume(cli, false, [
+        `${engineImageLabel}=${this.engineImage()}`,
+      ])
+    )
       try {
         await this.docker([
           "run",
@@ -1312,24 +1375,9 @@ export class Runtime {
       true,
       this.sessionLabels(id),
     );
-    const env = await this.docker([
-      "image",
-      "inspect",
-      "--format",
-      "{{range .Config.Env}}{{println .}}{{end}}",
-      image,
-    ]);
-    const path =
-      env
-        .split("\n")
-        .find((line) => line.startsWith("PATH="))
-        ?.slice(5) ||
-      "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     return [
       "-e",
       `DOCKER_HOST=${engineHost}`,
-      "-e",
-      `PATH=/opt/workbench-engine/bin:${path}`,
       "--mount",
       `type=volume,src=${cli},dst=/opt/workbench-engine,readonly`,
       "--mount",
@@ -1377,7 +1425,7 @@ export class Runtime {
     ]);
     // A runtime that (re)started has a new network namespace to join.
     if (restarted || check.code || check.stdout.trim() !== "true") {
-      await this.run("docker", ["rm", "-f", name]);
+      await this.run("docker", ["rm", "-fv", name]);
       await (engineData ??
         this.provisionEngineData(id, definition, phase).then((adopted) =>
           this.adopt(id, this.state(id)!, adopted),
@@ -1622,7 +1670,7 @@ export class Runtime {
   private async buildTemplate(key: string, images: string[], bytes: number) {
     const volume = `workbench-engine-template-${key}`,
       builder = `${volume}-builder`;
-    await this.run("docker", ["rm", "-f", builder]);
+    await this.run("docker", ["rm", "-fv", builder]);
     await this.run("docker", ["volume", "rm", volume]);
     await this.ensureDiskSpace(bytes);
     try {
@@ -1657,7 +1705,7 @@ export class Runtime {
       await this.docker(["stop", "--time", "60", builder]);
       await this.docker(["rm", builder]);
     } catch (error) {
-      await this.run("docker", ["rm", "-f", builder]);
+      await this.run("docker", ["rm", "-fv", builder]);
       await this.run("docker", ["volume", "rm", volume]);
       throw error;
     }
@@ -1822,7 +1870,7 @@ export class Runtime {
   }
   /** Removes a session engine and its storage; the next start uses the template. */
   private async dropEngine(id: string) {
-    await this.run("docker", ["rm", "-f", this.name(id, "engine")]);
+    await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
     for (const volume of new Set([
       this.engineVolume(id),
       this.name(id, "engine-data"),
@@ -1891,15 +1939,16 @@ export class Runtime {
     });
   }
   /**
-   * Removes a sleeping archived session's containers, network and built
-   * image; preparation recreates them when the session is restored. Data
-   * volumes stay, and so do backing services without a volume, whose data
-   * lives in the container itself (and with them the network they use).
+   * Removes a sleeping archived session's containers, network, built image
+   * and data: its data volumes, its engine's shared files and backing
+   * services' data. Only data saved as the project's data outlives the
+   * archive; restoring the session prepares it again from that data or its
+   * seed.
    */
-  async releaseContainers(id: string) {
+  async releaseArchive(id: string) {
     return this.lock(id, async () => {
       const s = this.state(id);
-      if (s?.status !== "sleeping" || s.released) return false;
+      if (s?.status !== "sleeping" || s.releasedArchive) return false;
       const running = await this.run("docker", [
         "inspect",
         "--format",
@@ -1907,18 +1956,27 @@ export class Runtime {
         this.name(id),
       ]);
       if (running.code === 0 && running.stdout.trim() === "true") return false;
-      const kept = s.definition.services
-        .filter((service) => !service.volume)
-        .map((service) => service.name);
       for (const suffix of this.containers(s.definition))
-        if (!kept.includes(suffix))
-          await this.run("docker", ["rm", "-f", this.name(id, suffix)]);
-      if (!kept.length)
-        await this.run("docker", ["network", "rm", this.name(id, "network")]);
+        await this.run("docker", ["rm", "-fv", this.name(id, suffix)]);
+      await this.run("docker", ["network", "rm", this.name(id, "network")]);
       if (s.definition.build)
         await this.run("docker", ["image", "rm", this.name(id, "image")]);
-      this.save(id, { ...s, released: true });
-      return true;
+      // A volume Docker still refuses to remove is tried again next time.
+      let complete = true;
+      for (const volume of [
+        ...dataVolumes(s.definition).map((name) => `data-${name}`),
+        "engine-shared",
+      ]) {
+        const removed = await this.run("docker", [
+          "volume",
+          "rm",
+          this.name(id, volume),
+        ]);
+        if (removed.code && !/no such volume/i.test(removed.stderr))
+          complete = false;
+      }
+      if (complete) this.save(id, { ...s, releasedArchive: true });
+      return complete;
     });
   }
   /**
@@ -1958,7 +2016,7 @@ export class Runtime {
       '{{.Names}}\t{{.Label "workbench.session"}}',
     ]))
       if (orphaned(session)) {
-        await this.run("docker", ["rm", "-f", name]);
+        await this.run("docker", ["rm", "-fv", name]);
         removed.push(name);
       }
     for (const [name, session] of await list([
@@ -2021,7 +2079,8 @@ export class Runtime {
   /**
    * Removes dangling images, such as those a rebuilt agent or session image
    * replaced, unless a container still uses them. Only images this
-   * installation built or the agent image's own builds are considered.
+   * installation built or the agent image's own builds are considered, along
+   * with engine images and agent base images the workbench no longer uses.
    */
   async pruneImages() {
     for (const label of [
@@ -2035,6 +2094,57 @@ export class Runtime {
         "--filter",
         `label=${label}`,
       ]);
+    // Docker refuses to remove a volume or image a container still uses, so
+    // sessions whose engine still runs an earlier image keep it.
+    const clis = await this.run("docker", [
+      "volume",
+      "ls",
+      "--filter",
+      "name=workbench-engine-cli-",
+      "--format",
+      `{{.Name}}\t{{.Label "${engineImageLabel}"}}`,
+    ]);
+    for (const line of clis.code ? [] : clis.stdout.split("\n")) {
+      const [name, image] = line.trim().split("\t");
+      if (
+        !name?.startsWith("workbench-engine-cli-") ||
+        name === this.engineCli() ||
+        (await this.run("docker", ["volume", "rm", name])).code
+      )
+        continue;
+      if (image && image !== this.engineImage())
+        await this.run("docker", ["image", "rm", image]);
+    }
+    for (const image of retiredBaseImages)
+      await this.run("docker", ["image", "rm", image]);
+  }
+  /**
+   * Removes archived projects' shared caches; restoring a project builds
+   * them again. A cache a container still mounts stays until a later pass.
+   */
+  async releaseCaches(archivedProjects: Iterable<string>) {
+    const archived = new Set(archivedProjects);
+    const removed: string[] = [];
+    if (!archived.size) return removed;
+    const listed = await this.run("docker", [
+      "volume",
+      "ls",
+      "--filter",
+      "label=workbench.cache",
+      "--format",
+      '{{.Name}}\t{{.Label "workbench.cache"}}',
+    ]);
+    for (const line of listed.code ? [] : listed.stdout.split("\n")) {
+      const [name, project] = line.trim().split("\t");
+      if (
+        project &&
+        archived.has(project) &&
+        name.startsWith(`workbench-cache-${project}-`) &&
+        (await this.run("docker", ["volume", "rm", name])).code === 0
+      )
+        removed.push(name);
+    }
+    return removed;
   }
   /** This installation's sessions with their runtime state. */
   private sessionStates() {
@@ -2522,7 +2632,7 @@ export class Runtime {
         });
       if (topology(state.definition) !== topology(definition)) {
         for (const suffix of this.containers(state.definition))
-          await this.run("docker", ["rm", "-f", this.name(id, suffix)]);
+          await this.run("docker", ["rm", "-fv", this.name(id, suffix)]);
         // Data volumes the new definition no longer declares go with them.
         const declared = dataVolumes(definition);
         for (const name of dataVolumes(state.definition))
@@ -2932,7 +3042,7 @@ export class Runtime {
             ? runtimeData
             : s.definition.services.some((x) => x.name === suffix && x.volume)
         )
-          await this.run("docker", ["rm", "-f", this.name(id, suffix)]);
+          await this.run("docker", ["rm", "-fv", this.name(id, suffix)]);
       for (const name of dataVolumes(s.definition))
         await this.run("docker", [
           "volume",
