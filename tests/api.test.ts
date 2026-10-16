@@ -253,6 +253,45 @@ test("the read-only lock cannot close a held terminal, but can always be lifted"
     200,
   );
 });
+test("taking manual control prepares the runtime before checkpointing and keeps setup errors visible", async () => {
+  const { request, session, calls, store, gateway } = setup();
+  try {
+    const original = gateway.call.bind(gateway);
+    gateway.call = async (op, s, e, input) => {
+      if (op === "prepare-manual") {
+        assert.equal(store.require("sessions", s.id).writer, "handoff");
+        assert.equal(
+          store.require("sessions", s.id).activeExecutionId,
+          undefined,
+        );
+        calls.push({ op });
+        return {
+          status: "failed",
+          baseRevision: "a".repeat(40),
+          error: "Setup needs a login",
+        };
+      }
+      return original(op, s, e, input);
+    };
+    const response = await request(
+      `/api/sessions/${session.id}/control`,
+      "POST",
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(
+      calls.map((c) => c.op),
+      ["interrupt", "prepare-manual", "checkpoint"],
+    );
+    assert.equal(store.require("sessions", session.id).writer, "owner");
+    assert.equal(store.require("environments", session.id).status, "failed");
+    assert.equal(
+      store.require("environments", session.id).error,
+      "Setup needs a login",
+    );
+  } finally {
+    store.close();
+  }
+});
 test("preview tokens bind a session and port, expire, and use separate hosts", async () => {
   const { request, session, store, app } = setup();
   await request(`/api/sessions/${session.id}/environment/prepare`, "POST");

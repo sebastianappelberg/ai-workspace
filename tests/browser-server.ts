@@ -89,7 +89,7 @@ let commits = 0;
 const dataResets: string[] = [];
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
-    if (op === "prepare")
+    if (op === "prepare" || op === "prepare-manual")
       return {
         status: "ready",
         services: [
@@ -108,6 +108,7 @@ const gateway: Gateway = {
         savedAt: new Date().toISOString(),
         savedFrom: session.id,
       };
+    if (op === "configure") return { status: "sleeping", services: [] };
     if (op === "reset-data") {
       dataResets.push(session.id);
       return { status: "sleeping", services: [] };

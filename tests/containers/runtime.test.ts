@@ -619,21 +619,20 @@ test("terminal shell survives reconnect and manual release terminates it", async
       panelRevision: 0,
       contextDocumentIds: [],
     };
-    await r.prepare(
-      s,
-      {
-        ...entity(id),
-        projectId: "project",
-        sessionId: id,
-        status: "new",
-        definition,
-        branch: "workbench/" + id,
-        services: [],
-        lastUsedAt: new Date().toISOString(),
-        generation: 0,
-      },
-      project,
-    );
+    const environment = {
+      ...entity(id),
+      projectId: "project",
+      sessionId: id,
+      status: "new" as const,
+      definition,
+      branch: "workbench/" + id,
+      services: [],
+      lastUsedAt: new Date().toISOString(),
+      generation: 0,
+    };
+    await r.checkout(s, environment, project);
+    assert.notEqual((await command("docker", ["inspect", r.name(id)])).code, 0);
+    await r.prepareManual({ session: s, environment, project });
     sockets.on("connection", (ws) => terminals.attach(id, ws));
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     const address = server.address() as { port: number };

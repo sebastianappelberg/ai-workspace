@@ -62,6 +62,90 @@ test("checkpoints restore code without resetting backing database state", async 
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("scratch checkout initialization resumes after interruption without losing files", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-init-retry-"));
+  try {
+    for (const step of ["init", "add", "commit", "checkout"]) {
+      let interrupted = false;
+      const r = new Runtime(
+        { root, repositoryRoot: root, image: "test" },
+        async (cmd, args, options) => {
+          if (cmd === "git" && args.includes(step) && !interrupted) {
+            interrupted = true;
+            if (step === "init") await command(cmd, args, options);
+            throw new Error("Worker stopped during initialization");
+          }
+          return command(cmd, args, options);
+        },
+      );
+      const project = { repositories: [] } as any;
+      await assert.rejects(r.initialize(step, project), /Worker stopped/);
+      writeFileSync(resolve(r.repo(step), "notes.txt"), "keep this\n");
+      const revision = await r.initialize(step, project);
+      assert.match(revision, /^[a-f0-9]{40}$/);
+      assert.equal(
+        await r.git(step, ["branch", "--show-current"]),
+        `workbench/${step}`,
+      );
+      assert.equal(
+        readFileSync(resolve(r.repo(step), "notes.txt"), "utf8"),
+        "keep this\n",
+      );
+      writeFileSync(resolve(r.repo(step), "README.md"), "owner edits\n");
+      assert.equal(await r.initialize(step, project), revision);
+      assert.equal(
+        readFileSync(resolve(r.repo(step), "README.md"), "utf8"),
+        "owner edits\n",
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("manual control prepares missing runtimes and preserves a running failed setup for repairs", async (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-manual-"));
+  try {
+    let alive = false;
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "test" },
+      async () => ({
+        code: alive ? 0 : 1,
+        stdout: alive ? "true" : "",
+        stderr: "",
+      }),
+    );
+    mkdirSync(r.directory("session"), { recursive: true });
+    const state = r.save("session", {
+      definition: defaultDefinition(),
+      baseRevision: "base",
+      revision: "base",
+      branch: "workbench/session",
+      services: [],
+      generation: 0,
+      status: "sleeping",
+    });
+    const target = {
+      session: { id: "session" },
+      environment: { error: "Setup failed; sign in from the terminal" },
+      project: {},
+    } as any;
+    const prepare = t.mock.method(r, "prepareChecked", async () => ({ state }));
+    await r.prepareManual(target);
+    assert.equal(prepare.mock.callCount(), 1);
+    assert.deepEqual(prepare.mock.calls[0].arguments[3], {
+      deferPreview: true,
+    });
+    alive = true;
+    state.status = "failed";
+    r.save("session", state);
+    const result = await r.prepareManual(target);
+    assert.equal(prepare.mock.callCount(), 1);
+    assert.equal(result.state.status, "failed");
+    assert.equal(result.error, target.environment.error);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("repository checkout runs host git without needing sh on PATH", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-clone-"));
   const path = process.env.PATH;

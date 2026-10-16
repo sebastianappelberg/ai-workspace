@@ -63,7 +63,7 @@ export function createActions(
           sessionId: s.id,
           projectId: s.projectId,
           lastUsedAt: now(),
-          error: undefined,
+          error: value.error ? redact(String(value.error)) : undefined,
         });
         event(s, "environment.updated", { id: s.id, status: value.status });
       });

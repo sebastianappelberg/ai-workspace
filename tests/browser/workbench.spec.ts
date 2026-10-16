@@ -151,6 +151,10 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
   await page
     .getByRole("button", { name: "Take manual control", exact: true })
     .click();
+  const controlled = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  expect(controlled.environment.status).toBe("ready");
   const screen = page.locator(".shell .xterm-screen");
   await expect(screen).toBeVisible();
   const visible = async () => {
@@ -1184,7 +1188,18 @@ test("background progress preserves ordering, focus and pinned result", async ({
 });
 test("manual editor creates checkpoints and retains an unsaved file draft", async ({
   page,
+  request,
+  baseURL,
 }) => {
+  const state = await (await request.get("/api/state")).json();
+  const session = state.sessions.find(
+    (s: any) => s.title === "Explore a better garden planner",
+  );
+  const prepared = await request.post(
+    `/api/sessions/${session.id}/environment/prepare`,
+    { headers: { origin: baseURL! } },
+  );
+  expect(prepared.ok()).toBe(true);
   await page.goto("/");
   await page
     .getByRole("button", {

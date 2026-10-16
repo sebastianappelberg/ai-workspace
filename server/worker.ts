@@ -207,6 +207,20 @@ async function operate(operation: string, id: string, input: any) {
         p,
         config.deliveryToken || (await api("/github/token")).token,
       );
+    case "prepare-manual": {
+      ensure(
+        !s.activeExecutionId &&
+          (s.writer === "handoff" || s.writer === "owner") &&
+          !s.readOnly,
+        "Manual handoff required",
+        409,
+      );
+      const { state, error } = await runtime.prepareManual(
+        { session: s, environment: e, project: p },
+        config.deliveryToken || (await api("/github/token")).token,
+      );
+      return { ...pickEnvironment(state), error };
+    }
     case "files":
       return runtime.files(
         id,

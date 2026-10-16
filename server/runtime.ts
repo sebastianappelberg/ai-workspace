@@ -337,8 +337,9 @@ export class Runtime {
       git = resolve(root, "git");
     mkdirSync(repo, { recursive: true, mode: 0o755 });
     mkdirSync(resolve(repo, ".git"), { recursive: true });
-    if (!existsSync(resolve(git, "HEAD"))) {
-      const source = project.repositories.find((r) => r.id === repositoryId);
+    const source = project.repositories.find((r) => r.id === repositoryId);
+    const existing = existsSync(resolve(git, "HEAD"));
+    if (!existing) {
       if (source) {
         await this.withMirror(source.remote, token, async (mirror) => {
           // A local clone hard-links the mirror's immutable objects.
@@ -363,20 +364,33 @@ export class Runtime {
           );
           if (clone.code) throw new Error(redact(clone.stderr));
         });
-        writeFileSync(
-          resolve(git, "config"),
-          '[core]\n repositoryformatversion = 0\n bare = false\n[remote "origin"]\n url = ' +
-            source.remote +
-            "\n fetch = +refs/heads/*:refs/remotes/origin/*\n",
-        );
-        await this.git(id, ["checkout", "-f", "HEAD", "--", "."]);
       } else {
-        await this.run("git", ["init", "--bare", git]);
-        writeFileSync(
-          resolve(git, "config"),
-          "[core]\n repositoryformatversion = 0\n bare = false\n",
-        );
-        writeFileSync(resolve(repo, "README.md"), "# Session workspace\n");
+        const initialized = await this.run("git", ["init", "--bare", git]);
+        if (initialized.code) throw new Error(redact(initialized.stderr));
+      }
+    }
+    // HEAD exists as soon as git init/clone starts. An interrupted checkout
+    // must finish its initial commit and population before it can be reused.
+    const branch = `workbench/${id}`;
+    const current = existing
+      ? await this.gitResult(id, ["symbolic-ref", "--quiet", "HEAD"])
+      : undefined;
+    if (current?.stdout.trim() !== `refs/heads/${branch}`) {
+      writeFileSync(
+        resolve(git, "config"),
+        "[core]\n repositoryformatversion = 0\n bare = false\n" +
+          (source
+            ? `[remote "origin"]\n url = ${source.remote}\n fetch = +refs/heads/*:refs/remotes/origin/*\n`
+            : ""),
+      );
+      if (source) {
+        await this.git(id, ["checkout", "-f", "HEAD", "--", "."]);
+      } else if (
+        !existing ||
+        (await this.gitResult(id, ["rev-parse", "--verify", "HEAD"])).code
+      ) {
+        if (!existsSync(resolve(repo, "README.md")))
+          writeFileSync(resolve(repo, "README.md"), "# Session workspace\n");
         await this.git(id, ["add", "--all"]);
         await this.git(id, [
           "commit",
@@ -385,7 +399,7 @@ export class Runtime {
           "Initial session workspace",
         ]);
       }
-      await this.git(id, ["checkout", "-b", `workbench/${id}`]);
+      await this.git(id, ["checkout", "-b", branch]);
     }
     const exclude = resolve(git, "info", "exclude");
     mkdirSync(dirname(exclude), { recursive: true });
@@ -2394,6 +2408,27 @@ export class Runtime {
       this.save(target.session.id, state);
       return { state, error: redact(String(error)).slice(-5000) };
     }
+  }
+  /** Manual control needs a runtime even after a checkout-only turn. Keep an
+   * existing shell usable when setup failed, so the owner can repair it. */
+  async prepareManual(
+    target: { session: Session; environment: Environment; project: Project },
+    token?: string,
+  ): Promise<{ state: RuntimeState; error?: string }> {
+    const state = this.state(target.session.id);
+    if (state?.baseRevision) {
+      const alive = await this.run("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Running}}",
+        this.name(target.session.id),
+      ]);
+      if (!alive.code && alive.stdout.trim() === "true")
+        return { state, error: target.environment.error };
+    }
+    return this.prepareChecked(target, token, undefined, {
+      deferPreview: true,
+    });
   }
   async startPreview(id: string, start: string) {
     const check = await this.run("docker", [

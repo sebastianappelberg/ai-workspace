@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { connect as tcp, type AddressInfo } from "node:net";
@@ -262,7 +262,6 @@ test(
   { timeout: 10_000 },
   async () => {
     const root = mkdtempSync(resolve(tmpdir(), "workbench-terminal-"));
-    mkdirSync(resolve(root, "logs"));
     const runtime = { name: (id: string) => id, directory: () => root };
     const server = createServer(),
       sockets = new WebSocketServer({ server });
@@ -287,6 +286,10 @@ test(
         [terminalClose.exited, "The shell exited (code 1)"],
       );
       assert.equal(failing.active("session"), false);
+      assert.match(
+        readFileSync(resolve(root, "logs", "terminal.log"), "utf8"),
+        /container is not running/,
+      );
 
       const lasting = new Terminals(runtime, () => [
         process.execPath,

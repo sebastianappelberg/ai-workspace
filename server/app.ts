@@ -543,6 +543,7 @@ export function createApp(
       "Agent is stopping; retry manual control once it pauses",
       409,
     );
+    await updateEnvironment(s, "prepare-manual");
     const checkpoint = await call(s, "checkpoint", {
       label: "Before manual editing",
     });

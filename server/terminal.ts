@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { WebSocket } from "ws";
 import type { Runtime } from "./runtime.ts";
@@ -86,11 +86,14 @@ export class Terminals {
         };
         for (const client of state.clients)
           client.close(closing.code, closeReason(closing.reason));
-        writeFileSync(
-          resolve(this.runtime.directory(id), "logs", "terminal.log"),
-          redact(state.output),
-        );
         this.states.delete(id);
+        try {
+          const logs = resolve(this.runtime.directory(id), "logs");
+          mkdirSync(logs, { recursive: true });
+          writeFileSync(resolve(logs, "terminal.log"), redact(state.output));
+        } catch (error) {
+          console.error(`Terminal log: ${redact(String(error))}`);
+        }
       });
     }
     ws.send(s.output);
