@@ -772,7 +772,8 @@ async function checkAndFix(
       await s.evidence({ checkpoint: after });
       if (turn.state.summary)
         await s.evidence({
-          artifact: {
+          systemArtifact: {
+            stream: "summary",
             kind: "summary",
             name: "Session summary",
             mime: "text/markdown",
@@ -873,7 +874,8 @@ async function checkAndFix(
       ) {
         const test = await runtime.validate(id);
         await s.evidence({
-          artifact: {
+          systemArtifact: {
+            stream: `test:${state.definition.test}`,
             kind: "test",
             name: state.definition.test,
             mime: "text/plain",
@@ -1011,7 +1013,8 @@ export async function saveProjectDefinition(
     "evidence",
     {
       leaseToken: e.leaseToken!,
-      artifact: {
+      systemArtifact: {
+        stream: "project-environment",
         kind: "log",
         name: "Project environment",
         content: JSON.stringify(

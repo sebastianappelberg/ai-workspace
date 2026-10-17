@@ -26,7 +26,7 @@ The application's SQLite database is the only source of truth for work. Records 
 - **Execution**: one turn, review, repair or main integration. It records the claim, the lease and the turn's saved progress (`turn`).
 - **Operation**: one long environment operation the owner requested.
 - **Delivery**: a requested draft PR or main merge, its review, repairs and publication.
-- **Artifact** and **Checkpoint**: results and immutable code revisions.
+- **Artifact** and **Checkpoint**: results and immutable code revisions. Artifacts have stable identities and immutable content versions; titles can change, and updates explicitly name the identity and expected latest version. Trusted evidence producers use explicit streams.
 
 Forward-only migrations (`server/migrations.ts`) keep an installation's data across updates. The worker keeps only what it can rebuild: logs, the context directory it mounts for an agent, and Docker resources.
 

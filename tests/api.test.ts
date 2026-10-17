@@ -1316,13 +1316,27 @@ test("workers record plans but no longer diffs, and the view lists each result o
       { Authorization: "Bearer worker-test-secret" },
     );
   const plan = (content: string) => ({
+    action: "create",
+    requestId: content,
     kind: "plan",
     name: "Plan",
     content,
     mime: "text/markdown",
   });
-  assert.equal((await evidence(plan("First"))).status, 200);
-  assert.equal((await evidence(plan("Second"))).status, 200);
+  const created = await evidence(plan("First"));
+  assert.equal(created.status, 200);
+  const { artifact } = await created.json();
+  assert.equal(
+    (
+      await evidence({
+        ...plan("Second"),
+        action: "update",
+        artifactId: artifact.artifactId,
+        expectedVersionId: artifact.id,
+      })
+    ).status,
+    200,
+  );
   const diff = await evidence({
     kind: "diff",
     name: "Current changes",
@@ -1361,6 +1375,8 @@ test("preview owner credentials are redacted from stored evidence and diagnostic
     {
       leaseToken: job.execution.leaseToken,
       artifact: {
+        action: "create",
+        requestId: "command-output",
         kind: "test",
         name: "Command output",
         content,
@@ -2485,4 +2501,227 @@ test("under manual control, an owner's proof blocks every manual change until it
   } finally {
     store.close();
   }
+});
+
+test("Plan turns explicitly revise identities, reject stale writes, and deduplicate publication retries", async () => {
+  const { request, domain, store, session, project } = setup();
+  const job = domain.claim()!;
+  assert.equal(job.execution.editable, false);
+  const headers = { Authorization: "Bearer worker-test-secret" };
+  const publish = (artifact: object) =>
+    request(
+      `/api/worker/executions/${job.execution.id}/evidence`,
+      "POST",
+      { leaseToken: job.execution.leaseToken, artifact },
+      headers,
+    );
+  const create = {
+    action: "create",
+    requestId: "create-plan",
+    kind: "plan",
+    name: "Plan",
+    content: "Original decisions",
+    mime: "text/markdown",
+  };
+  const first = (await (await publish(create)).json()).artifact;
+  const retry = (await (await publish(create)).json()).artifact;
+  assert.deepEqual(retry, first);
+  assert.equal(
+    (await publish({ ...create, content: "Different request" })).status,
+    409,
+  );
+  const separate = (
+    await (await publish({ ...create, requestId: "another-plan" })).json()
+  ).artifact;
+  assert.notEqual(first.artifactId, separate.artifactId);
+  const update = {
+    ...create,
+    action: "update",
+    requestId: "extend-plan",
+    artifactId: first.artifactId,
+    expectedVersionId: first.id,
+    name: "Extended plan",
+    content: "Original decisions\nNew scope",
+  };
+  const second = (await (await publish(update)).json()).artifact;
+  assert.equal(second.artifactId, first.artifactId);
+  assert.equal(second.version, 2);
+  assert.notEqual(second.id, first.id);
+  assert.deepEqual((await (await publish(update)).json()).artifact, second);
+  assert.equal(
+    (await publish({ ...update, requestId: "stale-plan" })).status,
+    409,
+  );
+  assert.equal(
+    (
+      await publish({
+        ...update,
+        requestId: "wrong-kind",
+        kind: "document",
+        expectedVersionId: second.id,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await publish({ ...update, requestId: "unknown", artifactId: "missing" }))
+      .status,
+    404,
+  );
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Other",
+    requestId: "other",
+  });
+  const foreign = domain.artifact(other, {
+    kind: "plan",
+    name: "Private",
+    content: "Elsewhere",
+    mime: "text/markdown",
+  });
+  assert.equal(
+    (
+      await publish({
+        ...update,
+        requestId: "foreign",
+        artifactId: foreign.artifactId,
+        expectedVersionId: foreign.id,
+      })
+    ).status,
+    404,
+  );
+  const system = domain.systemArtifact(session, "checks", {
+    kind: "test",
+    name: "Checks",
+    content: "Exit code: 0",
+    mime: "text/plain",
+  });
+  assert.equal(
+    (
+      await publish({
+        ...update,
+        requestId: "trusted",
+        kind: "test",
+        artifactId: system.artifactId,
+        expectedVersionId: system.id,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await publish({
+        kind: "plan",
+        name: "Old implicit format",
+        content: "No action",
+        mime: "text/markdown",
+      })
+    ).status,
+    400,
+  );
+  const view = domain.view(session.id, "local-owner");
+  assert.deepEqual(
+    view.artifacts
+      .filter((a) => a.kind === "plan")
+      .map((a) => [a.name, a.version]),
+    [
+      ["Plan", 1],
+      ["Extended plan", 2],
+    ],
+  );
+  assert.equal(
+    store.require("artifacts", first.id).content,
+    "Original decisions",
+  );
+  assert.equal(store.require("artifacts", first.id).name, "Plan");
+  const renameOnly = await publish({
+    ...update,
+    name: undefined,
+    requestId: "retain-title",
+    expectedVersionId: second.id,
+  });
+  assert.equal((await renameOnly.json()).artifact.name, "Extended plan");
+});
+
+test("artifact discovery pages past recent contents and reads complete exact versions within its session", async () => {
+  const { request, domain, store, session, project } = setup();
+  const old = domain.artifact(session, {
+    kind: "plan",
+    name: "Older plan",
+    content: "Start\n" + "x".repeat(30_000) + "\nEnd",
+    mime: "text/markdown",
+  });
+  for (let i = 0; i < 105; i++)
+    domain.artifact(session, {
+      kind: "plan",
+      name: `Plan ${i}`,
+      content: "Scope",
+      mime: "text/markdown",
+    });
+  const job = domain.claim()!;
+  assert.equal(
+    job.artifacts.some((a) => a.id === old.id),
+    false,
+  );
+  assert.equal(job.plans?.length, 21);
+  const read = (artifact: object) =>
+    request(
+      `/api/worker/executions/${job.execution.id}/artifacts`,
+      "POST",
+      { leaseToken: job.execution.leaseToken, artifact },
+      { Authorization: "Bearer worker-test-secret" },
+    );
+  const page = await (
+    await read({ action: "list", kind: "plan", offset: 100, limit: 5 })
+  ).json();
+  assert.equal(page.items.length, 5);
+  assert.equal(page.nextOffset, 105);
+  assert.equal("content" in page.items[0], false);
+  const last = await (
+    await read({ action: "list", kind: "plan", offset: page.nextOffset })
+  ).json();
+  assert.equal(last.items[0].id, old.id);
+  assert.equal(last.nextOffset, undefined);
+  const head = await (await read({ action: "read", id: old.id })).json();
+  const tail = await (
+    await read({ action: "read", id: old.id, offset: head.nextOffset })
+  ).json();
+  assert.equal(head.content + tail.content, old.content);
+  assert.equal(head.artifactId, old.artifactId);
+  assert.equal(tail.nextOffset, undefined);
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Other",
+    requestId: "foreign-read",
+  });
+  const foreign = domain.artifact(other, {
+    kind: "plan",
+    name: "Private",
+    content: "Other session",
+    mime: "text/markdown",
+  });
+  assert.equal((await read({ action: "read", id: foreign.id })).status, 404);
+  assert.equal(
+    (await read({ action: "read", id: old.id, limit: 100_001 })).status,
+    400,
+  );
+  const binary = domain.artifact(session, {
+    kind: "screenshot",
+    name: "Image",
+    content: "aW1hZ2U=",
+    mime: "image/png",
+  });
+  const image = await (await read({ action: "read", id: binary.id })).json();
+  assert.equal(image.binary, true);
+  assert.equal(image.content, "");
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    readOnly: true,
+  });
+  assert.equal((await read({ action: "read", id: old.id })).status, 200);
+  domain.complete(job.execution.id, job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  assert.equal((await read({ action: "read", id: old.id })).status, 409);
 });

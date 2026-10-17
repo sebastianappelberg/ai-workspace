@@ -43,12 +43,14 @@ const job = (): Job =>
     artifacts: [
       {
         id: "old-notes",
+        artifactId: "notes",
         kind: "document",
         name: "Notes",
         content: "Old notes",
       },
       {
         id: "new-notes",
+        artifactId: "notes",
         kind: "document",
         name: "Notes",
         content: "Current notes",
@@ -204,7 +206,7 @@ test("context parts size each section and name the largest items", () => {
 test("recently updated results are never crowded out", () => {
   const j = job();
   const artifact = (id: string, kind: string, name: string, content = id) =>
-    ({ id, kind, name, content }) as Job["artifacts"][number];
+    ({ id, artifactId: name, kind, name, content }) as Job["artifacts"][number];
   j.artifacts = [
     artifact("plan-1", "plan", "Plan"),
     ...Array.from({ length: 15 }, (_, i) =>
@@ -332,4 +334,93 @@ test("Build turns learn how definitions are proven, and a flagged definition is 
   j.execution.editable = false;
   assert.doesNotMatch(promptFor(j), /is flagged/);
   assert.doesNotMatch(promptFor(j), /comes back to you/);
+});
+
+test("the bounded plan index survives continuation without repeating included content", () => {
+  const j = job();
+  j.artifacts = Array.from(
+    { length: 25 },
+    (_, i) =>
+      ({
+        id: `version-${i}`,
+        artifactId: `plan-${i}`,
+        kind: "plan",
+        name: `Plan ${i}`,
+        version: 1,
+        content: "Decisions",
+      }) as Job["artifacts"][number],
+  );
+  j.plans = j.artifacts.slice().reverse();
+  const fresh = contextFor(j, {}, {});
+  assert.equal(fresh.artifacts.length, 12);
+  assert.equal(fresh.planIndex.more, true);
+  assert.equal(fresh.planIndex.items.length, 8);
+  assert.ok(
+    fresh.planIndex.items.every(
+      (a) => !fresh.artifacts.some((b) => a.artifactId === b.artifactId),
+    ),
+  );
+  const resumed = contextFor(
+    j,
+    {},
+    {},
+    { artifactIds: j.artifacts.map((a) => a.id) },
+  );
+  assert.equal(resumed.artifacts.length, 0);
+  assert.equal(resumed.planIndex.items.length, 20);
+  assert.equal("content" in resumed.planIndex.items[0], false);
+  assert.equal(resumed.planIndex.items[0].id, "version-24");
+});
+
+test("identity grouping handles renamed plans and keeps independent same-title plans", () => {
+  const j = job();
+  j.artifacts = [
+    {
+      id: "first",
+      artifactId: "one",
+      kind: "plan",
+      name: "Plan",
+      content: "Original",
+    },
+    {
+      id: "other",
+      artifactId: "two",
+      kind: "plan",
+      name: "Plan",
+      content: "Independent",
+    },
+    {
+      id: "second",
+      artifactId: "one",
+      kind: "plan",
+      name: "Renamed",
+      content: "x".repeat(30_000),
+    },
+  ] as Job["artifacts"];
+  const context = contextFor(j, {}, {});
+  assert.deepEqual(
+    context.artifacts.map((a) => a.id),
+    ["other", "second"],
+  );
+  assert.equal(context.artifacts[1].contentTruncated, true);
+  assert.equal(context.artifacts[1].contentLength, 30_000);
+  const prompt = promptFor(j);
+  assert.match(prompt, /expectedVersionId/);
+  assert.match(prompt, /complete revised contents/);
+  assert.match(
+    prompt,
+    /If you need owner decisions, end with the necessary concise questions\./,
+  );
+  assert.doesNotMatch(prompt, /If you need an owner decision|numbered list/);
+  j.project.scope = "workspace";
+  assert.match(
+    promptFor(j),
+    /If you need owner decisions, end with the necessary concise questions\./,
+  );
+  j.project.scope = undefined;
+  j.execution.kind = "integration";
+  assert.match(
+    promptFor(j),
+    /If product decisions are necessary.*necessary concise questions for the owner/,
+  );
 });

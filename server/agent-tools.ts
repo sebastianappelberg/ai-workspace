@@ -48,7 +48,9 @@ export async function runTool(
     case "artifact":
       return {
         body: await app(
-          "evidence",
+          b.artifact.action === "list" || b.artifact.action === "read"
+            ? "artifacts"
+            : "evidence",
           { leaseToken: lease, artifact: b.artifact },
           e.id,
         ),
@@ -179,7 +181,8 @@ export async function runTool(
       "evidence",
       {
         leaseToken: lease,
-        artifact: {
+        systemArtifact: {
+          stream: `environment-validation:${result.definition.test.slice(0, 200 - "Environment validation: ".length)}`,
           kind: "test",
           name: `Environment validation: ${result.definition.test}`.slice(
             0,

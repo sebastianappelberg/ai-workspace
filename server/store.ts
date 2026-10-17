@@ -135,26 +135,62 @@ export class Store {
       .get(sessionId, kind, ...(name === undefined ? [] : [name]));
     return row ? JSON.parse(String(row.data)) : undefined;
   }
-  /**
-   * The newest version of each named artifact, oldest first, so frequently
-   * updated results never fall behind a run of other artifacts. Attachments are
-   * referenced by ID and stay individual; the running summary comes separately
-   * and diffs (no longer recorded) are left out.
-   */
+  latestArtifactVersion(
+    sessionId: string,
+    artifactId: string,
+  ): Tables["artifacts"] | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.artifactId')=? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(sessionId, artifactId);
+    return row ? JSON.parse(String(row.data)) : undefined;
+  }
+  latestArtifactStream(
+    sessionId: string,
+    stream: string,
+  ): Tables["artifacts"] | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.stream')=? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(sessionId, stream);
+    return row ? JSON.parse(String(row.data)) : undefined;
+  }
+  /** Latest content snapshots, oldest first; summaries and live diffs are separate. */
   latestArtifacts(sessionId: string, limit = 100): Tables["artifacts"][] {
     return this.db
       .prepare(
-        `SELECT data FROM records WHERE rowid IN (SELECT MAX(rowid) FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary') GROUP BY CASE json_extract(data,'$.kind') WHEN 'attachment' THEN id ELSE json_extract(data,'$.kind') || char(0) || json_extract(data,'$.name') END) ORDER BY rowid DESC LIMIT ?`,
+        `SELECT data FROM records WHERE rowid IN (SELECT MAX(rowid) FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary') GROUP BY json_extract(data,'$.artifactId')) ORDER BY rowid DESC LIMIT ?`,
       )
       .all(sessionId, limit)
       .map((r) => JSON.parse(String(r.data)))
       .reverse();
   }
-  /** Every recent artifact version without its content, oldest first. */
+  /** Latest metadata only, newest first; paged independently of recent content. */
+  artifactHeads(
+    sessionId: string,
+    kind?: Tables["artifacts"]["kind"],
+    offset = 0,
+    limit = 20,
+  ): ArtifactVersion[] {
+    return this.db
+      .prepare(
+        `SELECT id, json_extract(data,'$.artifactId') artifactId, json_extract(data,'$.kind') kind, json_extract(data,'$.name') name, json_extract(data,'$.version') version, json_extract(data,'$.executionId') executionId, json_extract(data,'$.createdAt') createdAt FROM records WHERE rowid IN (SELECT MAX(rowid) FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? ${kind ? "AND json_extract(data,'$.kind')=?" : "AND json_extract(data,'$.kind') NOT IN ('diff','summary','attachment')"} GROUP BY json_extract(data,'$.artifactId')) ORDER BY rowid DESC LIMIT ? OFFSET ?`,
+      )
+      .all(sessionId, ...(kind ? [kind] : []), limit, offset)
+      .map(
+        (r) =>
+          Object.fromEntries(
+            Object.entries(r).filter(([, v]) => v !== null),
+          ) as unknown as ArtifactVersion,
+      );
+  }
+  /** Recent exact versions for pickers and historical reply links. */
   artifactIndex(sessionId: string, limit = 500): ArtifactVersion[] {
     return this.db
       .prepare(
-        `SELECT id, json_extract(data,'$.kind') kind, json_extract(data,'$.name') name, json_extract(data,'$.version') version, json_extract(data,'$.executionId') executionId, json_extract(data,'$.createdAt') createdAt FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary','attachment') ORDER BY rowid DESC LIMIT ?`,
+        `SELECT id, json_extract(data,'$.artifactId') artifactId, json_extract(data,'$.kind') kind, json_extract(data,'$.name') name, json_extract(data,'$.version') version, json_extract(data,'$.executionId') executionId, json_extract(data,'$.createdAt') createdAt FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary','attachment') ORDER BY rowid DESC LIMIT ?`,
       )
       .all(sessionId, limit)
       .map(

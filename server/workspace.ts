@@ -819,6 +819,7 @@ export function createWorkspace(
       const binary = a.kind === "attachment" || a.kind === "screenshot";
       return {
         id: a.id,
+        artifactId: a.artifactId,
         sessionId: a.sessionId,
         kind: a.kind,
         name: a.name,

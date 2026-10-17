@@ -130,3 +130,71 @@ test("projects with a customized definition count as settled by the owner", () =
   assert.equal(dataVersion(store), migrations.length);
   store.close();
 });
+
+test("artifact migration retains exact versions and groups only historical session, kind and title matches", () => {
+  const store = new Store();
+  // More than one migration batch; records model the schema before artifactId.
+  const legacy = (
+    id: string,
+    kind: string,
+    name: string,
+    version = 1,
+    sessionId = "session",
+  ) =>
+    ({
+      ...entity(id),
+      projectId: "project",
+      sessionId,
+      kind,
+      name,
+      version,
+      content: `Original ${id}`,
+      mime: "text/markdown",
+      executionId: "original-turn",
+      ...(id === "v1" && { appliedAt: "2026-01-01" }),
+    }) as any;
+  store.put("artifacts", legacy("v1", "plan", "Plan"));
+  for (let i = 0; i < 505; i++)
+    store.put("artifacts", legacy(`check-${i}`, "test", "npm test", i + 1));
+  store.put("artifacts", legacy("v2", "plan", "Plan", 2));
+  store.put("artifacts", legacy("separate", "plan", "Extended plan"));
+  store.put("artifacts", legacy("other-kind", "document", "Plan"));
+  store.put(
+    "artifacts",
+    legacy("other-session", "plan", "Plan", 1, "elsewhere"),
+  );
+  for (const id of ["attachment-1", "attachment-2"])
+    store.put("artifacts", legacy(id, "attachment", "file.png"));
+  const before = store.list("artifacts", { limit: 1000 });
+  store.db.exec(`PRAGMA user_version=${migrations.length - 1}`);
+  migrate(store);
+  for (const original of before) {
+    const { artifactId, stream, ...after } = store.require(
+      "artifacts",
+      original.id,
+    );
+    assert.ok(artifactId);
+    assert.deepEqual(after, original);
+  }
+  assert.equal(store.require("artifacts", "v2").artifactId, "v1");
+  for (const id of [
+    "separate",
+    "other-kind",
+    "other-session",
+    "attachment-1",
+    "attachment-2",
+  ])
+    assert.equal(store.require("artifacts", id).artifactId, id);
+  assert.equal(
+    store.latestArtifactStream("session", "test:npm test")?.version,
+    505,
+  );
+  assert.equal(store.latestArtifactVersion("session", "v1")?.id, "v2");
+  assert.equal(
+    store.latestArtifacts("session").filter((a) => a.kind === "plan").length,
+    2,
+  );
+  migrate(store);
+  assert.equal(store.require("artifacts", "v2").artifactId, "v1");
+  store.close();
+});

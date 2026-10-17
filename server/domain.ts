@@ -1,3 +1,10 @@
+import {
+  artifactWriteSchema,
+  type ArtifactContent,
+  type ArtifactWrite,
+} from "../shared/artifacts.ts";
+import { canonicalJson } from "./validation.ts";
+import { createHash } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import type {
   Project,
@@ -1207,6 +1214,7 @@ export class Domain {
         environment: this.store.require("environments", s.id),
         messages: this.store.transcript(s.id, e.messageId),
         artifacts: this.store.latestArtifacts(s.id, 100),
+        plans: this.store.artifactHeads(s.id, "plan", 0, 21),
         summary: this.store.latestArtifact(s.id, "summary"),
         delivery: e.deliveryId
           ? this.store.require("deliveries", e.deliveryId)
@@ -1580,7 +1588,7 @@ export class Domain {
         });
       }
       if (e.kind === "review" && result.status === "succeeded") {
-        this.artifact(s, {
+        this.systemArtifact(s, "review", {
           kind: "review",
           name: "Independent review",
           content: JSON.stringify(
@@ -1773,33 +1781,53 @@ export class Domain {
       return cp;
     });
   }
+  /** Trusted producer: omit artifactId to create, pass it explicitly to append. */
   artifact(
     s: Session,
     input: Omit<
       Artifact,
-      keyof ReturnType<typeof entity> | "projectId" | "sessionId" | "version"
-    >,
+      | keyof ReturnType<typeof entity>
+      | "artifactId"
+      | "projectId"
+      | "sessionId"
+      | "version"
+    > & { artifactId?: string },
   ) {
     return this.store.transaction(() => {
+      const previous =
+        input.artifactId &&
+        this.store.latestArtifactVersion(s.id, input.artifactId);
+      ensure(
+        !input.artifactId || previous,
+        "Artifact not found in this session",
+        404,
+      );
+      ensure(
+        !previous || previous.kind === input.kind,
+        "An artifact's kind cannot change",
+        409,
+      );
+      const identity = entity();
       const a = this.store.put("artifacts", {
-        ...entity(),
+        ...identity,
         ...input,
+        artifactId: previous ? previous.artifactId : identity.id,
         content:
           input.kind === "attachment" ? input.content : redact(input.content),
         projectId: s.projectId,
         sessionId: s.id,
-        version:
-          (this.store.latestArtifact(s.id, input.kind, input.name)?.version ??
-            0) + 1,
+        version: previous ? previous.version + 1 : 1,
       });
+      const current = this.store.require("sessions", s.id);
       this.store.put("sessions", {
-        ...this.store.require("sessions", s.id),
-        panelRevision: this.store.require("sessions", s.id).panelRevision + 1,
+        ...current,
+        panelRevision: current.panelRevision + 1,
       });
       this.store.event(
         "artifact.created",
         {
           id: a.id,
+          artifactId: a.artifactId,
           kind: a.kind,
           name: a.name,
           version: a.version,
@@ -1809,6 +1837,85 @@ export class Domain {
         s.id,
       );
       return a;
+    });
+  }
+  /** System producers own explicit streams independent of display titles. */
+  systemArtifact(
+    s: Session,
+    stream: string,
+    input: ArtifactContent & { executionId?: string },
+  ) {
+    return this.store.transaction(() =>
+      this.artifact(s, {
+        ...input,
+        stream,
+        artifactId: this.store.latestArtifactStream(s.id, stream)?.artifactId,
+      }),
+    );
+  }
+  publishArtifact(executionId: string, leaseToken: string, raw: ArtifactWrite) {
+    const input = artifactWriteSchema.parse(raw);
+    const fingerprint = createHash("sha256")
+      .update(canonicalJson(input))
+      .digest("hex");
+    return this.store.transaction(() => {
+      const e = this.leased(executionId, leaseToken);
+      const s = this.store.require("sessions", e.sessionId);
+      ensure(
+        s.activeExecutionId === e.id && s.writer === "agent",
+        "Only the active session writer can publish artifacts",
+        409,
+      );
+      const saved = this.store.dedupe(
+        `artifact:${e.id}`,
+        input.requestId,
+        () => {
+          const { action, requestId, ...body } = input;
+          const previous =
+            input.action === "update" &&
+            this.store.latestArtifactVersion(s.id, input.artifactId);
+          if (input.action === "update") {
+            ensure(previous, "Artifact not found in this session", 404);
+            ensure(
+              previous.id === input.expectedVersionId,
+              "Artifact changed; read the latest version and reconcile before updating",
+              409,
+            );
+            ensure(
+              !previous.stream &&
+                !["attachment", "review", "summary", "diff"].includes(
+                  previous.kind,
+                ),
+              "Trusted evidence cannot be revised by the agent",
+              403,
+            );
+          }
+          const a = this.artifact(s, {
+            kind: body.kind,
+            name: body.name ?? (previous ? previous.name : ""),
+            content: body.content,
+            mime: body.mime,
+            revision: body.revision,
+            ...(input.action === "update" && { artifactId: input.artifactId }),
+            executionId: e.id,
+          });
+          return {
+            fingerprint,
+            result: {
+              artifactId: a.artifactId,
+              id: a.id,
+              version: a.version,
+              name: a.name,
+            },
+          };
+        },
+      );
+      ensure(
+        saved.fingerprint === fingerprint,
+        "Publication requestId was already used for different content",
+        409,
+      );
+      return saved.result;
     });
   }
   interrupt(id: string, owner: string, handoff = false) {
@@ -2061,7 +2168,7 @@ export class Domain {
         this.store.event("delivery.updated", value, s.projectId, s.id);
         return value;
       }
-      this.artifact(s, {
+      this.systemArtifact(s, "pull-request-feedback", {
         kind: "test",
         name: "Pull request feedback",
         content: feedback.content,

@@ -2431,6 +2431,10 @@ test("artifacts group deliverables and evidence, follow new versions and link fr
     .getByRole("button")
     .click();
   await expect(panel.locator(".artifact-content")).toContainText("First plan");
+  const before = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  const firstPlan = before.artifacts.find((a: any) => a.kind === "plan");
   const sent = await request.post(`/api/sessions/${session.id}/messages`, {
     headers,
     data: { content: "Add a sort order too", mode: "plan", requestId: "more" },
@@ -2438,7 +2442,13 @@ test("artifacts group deliverables and evidence, follow new versions and link fr
   expect(sent.ok()).toBe(true);
   await step({
     output: "Updated the plan.",
-    artifacts: [plan("## Online filter\n\nSecond plan")],
+    artifacts: [
+      {
+        ...plan("## Online filter\n\nSecond plan"),
+        artifactId: firstPlan.artifactId,
+        name: "Filtering plan",
+      },
+    ],
   });
   await expect(panel.locator(".artifact-content")).toContainText("Second plan");
   const version = panel.getByRole("combobox", { name: "Version" });
@@ -2449,8 +2459,65 @@ test("artifacts group deliverables and evidence, follow new versions and link fr
   // Each reply links the version its turn published.
   const links = page.getByLabel("Published results");
   await expect(links).toHaveCount(2);
-  await links.last().getByRole("button", { name: "Plan v2" }).click();
+  await links.last().getByRole("button", { name: "Filtering plan v2" }).click();
   await expect(panel.locator(".artifact-content")).toContainText("Second plan");
+  await expect(
+    panel.getByRole("heading", { name: "Filtering plan", exact: true }),
+  ).toBeVisible();
+  await links
+    .first()
+    .getByRole("button", { name: "Plan", exact: true })
+    .click();
+  await expect(
+    panel.getByRole("heading", { name: "Plan", exact: true }),
+  ).toBeVisible();
+  await expect(panel.locator(".artifact-content")).toContainText("First plan");
+  // A pinned historical version remains selected when its artifact is revised.
+  await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: {
+      content: "Extend the existing plan",
+      mode: "plan",
+      requestId: "third",
+    },
+  });
+  await step({
+    output: "Extended again.",
+    artifacts: [
+      {
+        ...plan("Third plan"),
+        artifactId: firstPlan.artifactId,
+        name: "Filtering plan",
+      },
+    ],
+  });
+  await expect(version.locator("option")).toHaveCount(3);
+  await expect(panel.locator(".artifact-content")).toContainText("First plan");
+  await version.selectOption({ index: 0 });
+  await expect(panel.locator(".artifact-content")).toContainText("Third plan");
+  // Explicit creation may deliberately reuse the same title without grouping.
+  await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: {
+      content: "Create a separate rollout plan",
+      mode: "plan",
+      requestId: "separate",
+    },
+  });
+  await step({
+    output: "Separate plan.",
+    artifacts: [{ ...plan("Independent rollout"), name: "Filtering plan" }],
+  });
+  const sameTitle = panel
+    .getByRole("group", { name: "Deliverables" })
+    .getByRole("button", { name: /Filtering plan/ });
+  await expect(sameTitle).toHaveCount(2);
+  await sameTitle.first().click();
+  await expect(panel.locator(".artifact-content")).toContainText(
+    "Independent rollout",
+  );
+  await sameTitle.last().click();
+  await expect(panel.locator(".artifact-content")).toContainText("Third plan");
 });
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,
@@ -3404,6 +3471,8 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
     data: {
       leaseToken: execution.leaseToken,
       artifact: {
+        action: "create",
+        requestId: "allow-orchard-engine",
         kind: "document",
         name: "Allow Docker in Orchard",
         mime: "application/vnd.workbench.action+json",

@@ -79,6 +79,47 @@ export const migrations: Migration[] = [
       if (rows.length < 500) break;
     }
   },
+  // 5. Artifact identities are independent of their display titles. Keep exact
+  // version IDs and existing groupings; differently named plans stay separate.
+  (store) => {
+    const groups = new Map<string, string>();
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("artifacts", { limit: 500, offset });
+      for (const a of rows) {
+        const key = JSON.stringify([
+          a.sessionId,
+          a.kind,
+          a.kind === "attachment" ? a.id : a.name,
+        ]);
+        const artifactId = groups.get(key) ?? a.id;
+        groups.set(key, artifactId);
+        const stream =
+          a.kind === "summary"
+            ? "summary"
+            : a.kind === "review" && a.name === "Independent review"
+              ? "review"
+              : a.kind === "log" && a.name === "Project environment"
+                ? "project-environment"
+                : a.kind === "test"
+                  ? a.name === "Pull request feedback"
+                    ? "pull-request-feedback"
+                    : a.name.startsWith("Environment validation: ")
+                      ? `environment-validation:${a.name.slice("Environment validation: ".length)}`
+                      : `test:${a.name}`
+                  : undefined;
+        store.db
+          .prepare("UPDATE records SET data=? WHERE kind='artifacts' AND id=?")
+          .run(
+            JSON.stringify({ ...a, artifactId, ...(stream && { stream }) }),
+            a.id,
+          );
+      }
+      if (rows.length < 500) break;
+    }
+    store.db
+      .exec(`CREATE INDEX artifact_versions ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.artifactId'));
+      CREATE INDEX artifact_streams ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.stream'));`);
+  },
 ];
 
 export const dataVersion = (store: Store) =>

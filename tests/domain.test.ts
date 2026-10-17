@@ -1005,7 +1005,7 @@ test("checkpoint history records each code state once", () => {
 test("the latest change summary stays visible and versioned behind many newer artifacts", () => {
   const { domain, store, session } = setup();
   const summary = (content: string) =>
-    domain.artifact(session, {
+    domain.systemArtifact(session, "summary", {
       kind: "summary",
       name: "Session summary",
       content,
@@ -1014,7 +1014,7 @@ test("the latest change summary stays visible and versioned behind many newer ar
     });
   summary("First change");
   for (let i = 0; i < 120; i++)
-    domain.artifact(session, {
+    domain.systemArtifact(session, "checks", {
       kind: "test",
       name: "Checks",
       content: `Exit code: 0\nrun ${i}`,
@@ -1040,7 +1040,14 @@ test("the view and turns keep the latest version of each named result, however m
     kind: "plan" | "document" | "test" | "diff",
     name: string,
     content: string,
-  ) => domain.artifact(session, { kind, name, content, mime: "text/markdown" });
+  ) =>
+    domain.artifact(session, {
+      kind,
+      name,
+      content,
+      mime: "text/markdown",
+      artifactId: store.latestArtifact(session.id, kind, name)?.artifactId,
+    });
   const first = add("plan", "Plan", "First plan");
   for (const n of [1, 2]) add("document", "Notes", `Notes ${n}`);
   for (const name of ["photo.png", "photo.png"])
@@ -1352,4 +1359,27 @@ test("token usage adds up over attempts and appears in diagnostics with title us
   } finally {
     store.close();
   }
+});
+
+test("trusted evidence streams survive title changes without absorbing same-title agent artifacts", () => {
+  const { domain, session, store } = setup();
+  const content = {
+    kind: "test" as const,
+    name: "Initial checks",
+    content: "Exit code: 1",
+    mime: "text/plain",
+  };
+  const first = domain.systemArtifact(session, "configured-checks", content);
+  const agent = domain.artifact(session, content);
+  const second = domain.systemArtifact(session, "configured-checks", {
+    ...content,
+    name: "Renamed checks",
+    content: "Exit code: 0",
+  });
+  assert.equal(second.artifactId, first.artifactId);
+  assert.equal(second.version, 2);
+  assert.notEqual(agent.artifactId, first.artifactId);
+  assert.equal(store.latestArtifacts(session.id).length, 2);
+  assert.equal(store.require("artifacts", first.id).content, "Exit code: 1");
+  store.close();
 });

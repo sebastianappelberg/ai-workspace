@@ -1020,6 +1020,44 @@ export function createApp(
         ),
       "environment.services.target: Invalid preview target",
     );
+  worker("artifacts", (b, id) => {
+    const e = domain.leased(id, b.leaseToken);
+    const a = b.artifact;
+    ensure(
+      a.action === "list" || a.action === "read",
+      "Use evidence to publish an artifact",
+    );
+    if (a.action === "list") {
+      const items = store.artifactHeads(
+        e.sessionId,
+        a.kind,
+        a.offset,
+        a.limit + 1,
+      );
+      return {
+        items: items.slice(0, a.limit),
+        ...(items.length > a.limit && { nextOffset: a.offset + a.limit }),
+      };
+    }
+    const record = store.get("artifacts", a.id);
+    ensure(
+      record && record.sessionId === e.sessionId,
+      "Artifact not found in this session",
+      404,
+    );
+    const { content: stored, stream, ...metadata } = record;
+    const binary = record.kind === "attachment" || record.kind === "screenshot";
+    const content = binary ? "" : redact(stored);
+    return {
+      ...metadata,
+      binary,
+      contentLength: content.length,
+      content: content.slice(a.offset, a.offset + a.limit),
+      ...(a.offset + a.limit < content.length && {
+        nextOffset: a.offset + a.limit,
+      }),
+    };
+  });
   worker("evidence", (b, id) => {
     const e = domain.leased(id, b.leaseToken),
       s = store.require("sessions", e.sessionId);
@@ -1061,8 +1099,16 @@ export function createApp(
           checkpointId: cp.id,
         });
       }
-      if (b.artifact) domain.artifact(s, { ...b.artifact, executionId: e.id });
-      return { ok: true };
+      if (b.systemArtifact) {
+        const { stream, ...content } = b.systemArtifact;
+        domain.systemArtifact(s, stream, { ...content, executionId: e.id });
+      }
+      return {
+        ok: true,
+        ...(b.artifact && {
+          artifact: domain.publishArtifact(e.id, b.leaseToken, b.artifact),
+        }),
+      };
     });
   });
   // An agent's environment definition reaches the project only after the worker

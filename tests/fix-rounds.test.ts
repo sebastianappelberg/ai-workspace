@@ -202,8 +202,12 @@ if(args[0]==='inspect') console.log('true');
         (r) => r.path === "/executions/fix-execution/complete",
       )!.body,
       runs,
+      artifactCalls: requests.filter(
+        (r) =>
+          r.path === "/executions/fix-execution/artifacts" || r.body.artifact,
+      ),
       tests: requests
-        .map((r) => r.body.artifact)
+        .map((r) => r.body.systemArtifact)
         .filter((a) => a?.kind === "test"),
       activity: requests.flatMap((r) => r.body.activity ?? []),
       checkpoints: requests.map((r) => r.body.checkpoint).filter(Boolean) as {
@@ -373,5 +377,59 @@ test(
       r.tests.map((t) => t.content.split("\n")[0]),
       ["Exit code: 0"],
     );
+  },
+);
+
+test(
+  "the session artifact endpoint rejects obsolete payloads and attempts to publish trusted evidence",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const content = {
+      kind: "plan",
+      name: "Plan",
+      content: "Decisions",
+      mime: "text/markdown",
+    };
+    const r = await turn(1, [
+      { operation: "artifact", artifact: content },
+      {
+        operation: "artifact",
+        artifact: {
+          ...content,
+          action: "create",
+          requestId: "review",
+          kind: "review",
+        },
+      },
+      {
+        operation: "artifact",
+        artifact: {
+          ...content,
+          action: "create",
+          requestId: "stream",
+          stream: "summary",
+        },
+      },
+      {
+        operation: "artifact",
+        artifact: { ...content, action: "create", requestId: "plan" },
+      },
+      { operation: "artifact", artifact: { action: "list", kind: "plan" } },
+      { operation: "artifact", artifact: { action: "read", id: "version-id" } },
+    ]);
+    for (const result of r.tools.slice(0, 3)) assert.equal(result.status, 400);
+    assert.match(r.tools[0].body.error, /explicit action.*create.*update/);
+    assert.match(r.tools[1].body.error, /without a Git revision/);
+    assert.match(r.tools[2].body.error, /[Uu]nrecognized key.*stream/);
+    for (const result of r.tools.slice(3)) assert.equal(result.status, 200);
+    assert.deepEqual(
+      r.artifactCalls.map((r) => [r.path, r.body.artifact.action]),
+      [
+        ["/executions/fix-execution/evidence", "create"],
+        ["/executions/fix-execution/artifacts", "list"],
+        ["/executions/fix-execution/artifacts", "read"],
+      ],
+    );
+    assert.equal(r.completed.status, "succeeded");
   },
 );

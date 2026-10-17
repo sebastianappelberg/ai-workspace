@@ -3,6 +3,11 @@
 // type, which both sides compile against, so neither side can drift silently.
 import { z } from "zod";
 import {
+  agentArtifactSchema,
+  artifactWriteSchema,
+  systemArtifactSchema,
+} from "../shared/artifacts.ts";
+import {
   definitionSchema,
   definitionValidationSchema,
   executionContextSchema,
@@ -14,6 +19,8 @@ import {
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
 import type {
+  Artifact,
+  ArtifactVersion,
   Delivery,
   EnvironmentDefinition,
   Environment,
@@ -311,30 +318,34 @@ export const appCalls = {
       input: z.unknown().optional(),
     }),
   ),
-  evidence: call<{ ok: boolean }>()(
+  artifacts: call<
+    | { items: ArtifactVersion[]; nextOffset?: number }
+    | (Omit<Artifact, "stream"> & {
+        binary: boolean;
+        contentLength: number;
+        nextOffset?: number;
+      })
+  >()(
+    "/executions/:id/artifacts",
+    z.object({ ...leased, artifact: agentArtifactSchema }),
+  ),
+  evidence: call<{
+    ok: boolean;
+    artifact?: {
+      artifactId: string;
+      id: string;
+      version: number;
+      name: string;
+    };
+  }>()(
     "/executions/:id/evidence",
     z.object({
       ...leased,
       checkpoint: z
         .object({ revision: z.string().max(100), label: z.string().max(200) })
         .optional(),
-      artifact: z
-        .object({
-          kind: z.enum([
-            "plan",
-            "document",
-            "test",
-            "review",
-            "log",
-            "screenshot",
-            "summary",
-          ]),
-          name: z.string().max(200),
-          content: z.string().max(6_000_000),
-          mime: z.string().max(100),
-          revision: z.string().optional(),
-        })
-        .optional(),
+      artifact: artifactWriteSchema.optional(),
+      systemArtifact: systemArtifactSchema.optional(),
       environment: environmentReportSchema.optional(),
       integration: z
         .object({
@@ -544,19 +555,13 @@ export const operationInputs = {
 } satisfies Record<Operation["kind"], z.ZodType>;
 
 /** The agent's session tools: one request shape per operation. */
-const artifactInput = z.object({
-  kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
-  name: z.string().max(200),
-  content: z.string().max(6_000_000),
-  mime: z.string().max(100),
-});
 export const toolSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("diagnostics") }),
   z.object({ operation: z.literal("logs") }),
   z.object({ operation: z.literal("diff") }),
   z.object({ operation: z.literal("wait_preview") }),
   z.object({ operation: z.literal("validate") }),
-  z.object({ operation: z.literal("artifact"), artifact: artifactInput }),
+  z.object({ operation: z.literal("artifact"), artifact: agentArtifactSchema }),
   z.object({
     operation: z.literal("command"),
     command: z.string().min(1).max(20_000),

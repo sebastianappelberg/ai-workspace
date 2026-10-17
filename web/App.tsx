@@ -3006,8 +3006,13 @@ function Workbench({
     (m) => m.state === "queued" && m.role === "user",
   ).length;
   const listed = view.artifacts.filter(isResult);
+  const legacySelection = listed.filter(
+    (a) => `${a.kind}:${a.name}` === memory.artifactKey,
+  );
   const artifact =
-    listed.find((a) => artifactKey(a) === memory.artifactKey) || listed.at(-1);
+    listed.find((a) => artifactKey(a) === memory.artifactKey) ||
+    (legacySelection.length === 1 ? legacySelection[0] : undefined) ||
+    listed.at(-1);
   // Opens a result in the panel; an older version stays chosen until changed.
   function show(v: ArtifactVersion) {
     const latest = listed.find((a) => artifactKey(a) === artifactKey(v));
@@ -4828,8 +4833,7 @@ function DeliveryActions({
 // Changes, and diffs are read live there.
 const isResult = (a: Pick<Artifact, "kind">) =>
   !["attachment", "summary", "diff"].includes(a.kind);
-const artifactKey = (a: Pick<Artifact, "kind" | "name">) =>
-  `${a.kind}:${a.name}`;
+const artifactKey = (a: Pick<Artifact, "artifactId">) => a.artifactId;
 const isDeliverable = (a: Pick<Artifact, "kind">) =>
   ["plan", "document", "screenshot"].includes(a.kind);
 /** The exit code a recorded test run reports, if it reports one. */
@@ -4929,7 +4933,7 @@ function ArtifactView({
   return (
     <div className="artifact-content">
       <header className="artifact-header">
-        <h3>{latest.name}</h3>
+        <h3>{artifact?.name ?? latest.name}</h3>
         {listedVersions.length > 1 ? (
           <select
             aria-label="Version"

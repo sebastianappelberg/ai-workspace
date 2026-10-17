@@ -342,6 +342,10 @@ export interface Activity extends Entity {
   detail?: string;
 }
 export interface Artifact extends Entity {
+  /** Stable identity shared by every version. id identifies one exact version. */
+  artifactId: string;
+  /** Trusted evidence stream; never inferred from the display title. */
+  stream?: string;
   projectId: string;
   sessionId: string;
   executionId?: string;
@@ -366,7 +370,13 @@ export interface Artifact extends Entity {
 /** An artifact version without its content, for version pickers and turn links. */
 export type ArtifactVersion = Pick<
   Artifact,
-  "id" | "kind" | "name" | "version" | "executionId" | "createdAt"
+  | "id"
+  | "artifactId"
+  | "kind"
+  | "name"
+  | "version"
+  | "executionId"
+  | "createdAt"
 >;
 export interface Checkpoint extends Entity {
   projectId: string;
@@ -545,9 +555,9 @@ export interface SessionView {
   environment: Environment;
   messages: Message[];
   messageOffset: number;
-  /** The newest version of each named artifact and every attachment. */
+  /** The newest version of each artifact and every attachment. */
   artifacts: Artifact[];
-  /** Recent versions of named artifacts, without content. */
+  /** Recent artifact versions, without content. */
   artifactIndex: ArtifactVersion[];
   checkpoints: Checkpoint[];
   executions: Omit<Execution, "leaseToken">[];
@@ -565,6 +575,8 @@ export interface Job {
   environment: Environment;
   messages: Message[];
   artifacts: Artifact[];
+  /** Latest plan heads, including those outside the recent content window. */
+  plans?: ArtifactVersion[];
   summary?: Artifact;
   delivery?: Delivery;
   /** The native conversation to continue, and what it was already given. */
