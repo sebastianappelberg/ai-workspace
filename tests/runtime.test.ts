@@ -3007,9 +3007,24 @@ test("the test command runs bounded in the runtime container, and a passing run 
     reply = { code: 124, stdout: "", stderr: "" };
     writeFileSync(resolve(r.repo("one"), "main.go"), "package main\n\n");
     assert.equal((await r.validate("one")).status, "timed_out");
+    // A caller asking about a definition the session no longer has gets no
+    // result: the check and the run happen under the session lock.
+    const asked = { ...definition, test: "false" };
+    const ran = runs.length;
+    await r.configure("one", { ...definition, test: "true" });
+    const stale = await r.validate("one", { definition: asked });
+    assert.equal(stale.status, "superseded");
+    assert.equal(runs.length, ran);
+    await r.configure("one", asked);
+    reply = { code: 1, stdout: "", stderr: "" };
+    assert.equal(
+      (await r.validate("one", { definition: asked })).status,
+      "failed",
+    );
+    assert.equal(runs.at(-1)!.at(-1), "false");
     await r.configure("one", { ...definition, test: "" });
     assert.equal((await r.validate("one")).status, "skipped");
-    assert.equal(runs.length, 8);
+    assert.equal(runs.length, 9);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -234,16 +234,24 @@ async function operate(operation: string, id: string, input: any) {
         "Stop active work before validating the environment",
         409,
       );
+      // The application names the definition it saved; a session configured
+      // differently since then supersedes the proof.
+      const definition = definitionSchema.parse(input.definition);
       const { state, proof } = await proveDefinition(
         runtime,
         { session: s, environment: e, project: p },
-        undefined,
-        { token: config.deliveryToken || (await api("/github/token")).token },
+        definition,
+        {
+          apply: false,
+          token: config.deliveryToken || (await api("/github/token")).token,
+        },
       );
       return {
         ...pickEnvironment(state),
         error: state.status === "failed" ? proof.error : undefined,
         proof: {
+          definition,
+          superseded: proof.superseded,
           passed: proof.passed,
           step: proof.step,
           exitCode: proof.exitCode,

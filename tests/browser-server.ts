@@ -111,20 +111,22 @@ const gateway: Gateway = {
     if (op === "configure") return { status: "sleeping", services: [] };
     // An owner's save proves the definition; a test command naming "fail" fails.
     if (op === "prove") {
-      const failing = /\bfail\b/.test(e.definition.test);
+      const definition = input.definition;
+      const failing = /\bfail\b/.test(definition.test);
       return {
         status: "ready",
         services: [],
-        definition: e.definition,
+        definition,
         revision: "a".repeat(40),
         proof: failing
           ? {
+              definition,
               passed: false,
               step: "test",
               exitCode: 1,
-              error: `The test command failed with exit code 1: ${e.definition.test}\nFAIL garden.test`,
+              error: `The test command failed with exit code 1: ${definition.test}\nFAIL garden.test`,
             }
-          : { passed: true },
+          : { definition, passed: true },
       };
     }
     if (op === "reset-data") {

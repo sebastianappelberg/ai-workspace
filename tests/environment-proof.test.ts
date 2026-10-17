@@ -98,14 +98,52 @@ test("a proof prepares the definition and then runs its test the way post-turn v
 
   // The owner's save proves the definition already configured in the session.
   const configured = fakeRuntime();
-  await proveDefinition(configured.runtime, target, undefined);
+  await proveDefinition(configured.runtime, target, definition, {
+    apply: false,
+  });
   assert.deepEqual(configured.calls, ["prepare:true", "validate"]);
   // A definition without a test command passes once it sets up and starts.
   const untested = fakeRuntime(undefined, { status: "skipped" });
   assert.equal(
-    (await proveDefinition(untested.runtime, target, undefined)).proof.passed,
+    (
+      await proveDefinition(untested.runtime, target, definition, {
+        apply: false,
+      })
+    ).proof.passed,
     true,
   );
+});
+
+test("a proof belongs to the definition it was asked about: a session configured differently meanwhile supersedes it", async () => {
+  const asked = { ...defaultDefinition(), test: "false" };
+  // Another definition was configured before preparation ran.
+  const replaced = fakeRuntime();
+  const before = await proveDefinition(replaced.runtime, target, asked, {
+    apply: false,
+  });
+  assert.equal(before.proof.passed, false);
+  assert.equal(before.proof.superseded, true);
+  assert.equal(before.proof.step, undefined);
+  assert.ok(!replaced.calls.includes("validate"));
+  // ...or between preparation and the test: validate checks under its lock.
+  let expected: unknown;
+  const late = fakeRuntime(undefined, {
+    status: "superseded",
+    code: -1,
+    output: "changed before its test command ran",
+  });
+  const validate = late.runtime.validate;
+  late.runtime.validate = (id, options) => {
+    expected = options?.definition;
+    return validate(id, options);
+  };
+  const after = await proveDefinition(late.runtime, target, asked);
+  assert.deepEqual(expected, asked);
+  assert.equal(after.proof.passed, false);
+  assert.equal(after.proof.superseded, true);
+  assert.match(after.proof.error!, /changed before its test command ran/);
+  // A superseded proof can never be flagged into the project.
+  assert.equal(flaggable(after.proof), false);
 });
 
 test("the agent fixes before it flags, stops after repeated failures and flags only test failures", () => {

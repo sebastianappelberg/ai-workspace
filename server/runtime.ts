@@ -82,7 +82,11 @@ export interface RuntimeState {
 }
 /** One run of a definition's test command. */
 export interface ValidationRun {
-  status: "passed" | "failed" | "timed_out" | "skipped";
+  /**
+   * superseded: the session's definition was no longer the one the caller
+   * asked to validate, so nothing ran.
+   */
+  status: "passed" | "failed" | "timed_out" | "skipped" | "superseded";
   code: number;
   output: string;
   durationMs: number;
@@ -3043,17 +3047,38 @@ export class Runtime {
    */
   async validate(
     id: string,
-    { timeoutMs = validationTimeout }: { timeoutMs?: number } = {},
+    {
+      timeoutMs = validationTimeout,
+      definition,
+    }: {
+      timeoutMs?: number;
+      /** The definition the result must belong to, checked under the lock. */
+      definition?: EnvironmentDefinition;
+    } = {},
   ): Promise<ValidationRun> {
-    // Preparation and checkpoints wait for a running test, and it for them.
-    return this.lock(id, () => this.runValidation(id, timeoutMs));
+    // Preparation, configuration and checkpoints wait for a running test,
+    // and it for them.
+    return this.lock(id, () => this.runValidation(id, timeoutMs, definition));
   }
   private async runValidation(
     id: string,
     timeoutMs: number,
+    expected?: EnvironmentDefinition,
   ): Promise<ValidationRun> {
     const state = this.state(id);
     ensure(state, "Prepare the environment before validating it");
+    if (
+      expected &&
+      canonicalJson(definitionSchema.parse(expected)) !==
+        canonicalJson(state.definition)
+    )
+      return {
+        status: "superseded",
+        code: -1,
+        output:
+          "The session's environment definition changed before its test command ran; nothing was validated.",
+        durationMs: 0,
+      };
     const test = state.definition.test;
     if (!test.trim())
       return { status: "skipped", code: 0, output: "", durationMs: 0 };

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { Store, entity } from "../server/store.ts";
 import { Domain, DomainError } from "../server/domain.ts";
 import {
@@ -1971,12 +1974,13 @@ test("an owner's save reaches the project only once it proves itself; a failure 
       if (op !== "prove") return call(op, s, e, input);
       calls.push({ op });
       await proving;
+      const definition = (input as { definition: unknown }).definition;
       return {
         status: "ready",
         services: [],
-        definition: store.require("environments", s.id).definition,
+        definition,
         revision: "b".repeat(40),
-        proof,
+        proof: { definition, ...proof },
       };
     };
     const save = (start: string, extra: object = {}) =>
@@ -2131,6 +2135,160 @@ test("an agent's saved definition records its validation, and a turn whose valid
       error: "Provider execution failed",
     });
     assert.equal(store.require("sessions", session.id).status, "blocked");
+  } finally {
+    store.close();
+  }
+});
+
+test("an owner's proof holds the session: turns wait, environment changes are refused, and stale or superseded results save nothing", async () => {
+  const { request, domain, session, project, store, gateway } = setup();
+  try {
+    const first = domain.claim()!;
+    domain.complete(first.execution.id, first.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+    let proof: Record<string, unknown> = { passed: true };
+    let settle!: () => void;
+    const call = gateway.call.bind(gateway);
+    gateway.call = async (op, s, e, input) => {
+      if (op !== "prove") return call(op, s, e, input);
+      await new Promise<void>((done) => (settle = done));
+      const definition = (input as { definition: unknown }).definition;
+      return {
+        status: "ready",
+        services: [],
+        definition,
+        revision: "c".repeat(40),
+        proof: { definition, ...proof },
+      };
+    };
+    const definition = (test: string) => ({
+      ...defaultDefinition(),
+      test,
+    });
+    const save = (test: string, extra: object = {}) =>
+      request(`/api/sessions/${session.id}/environment`, "PATCH", {
+        definition: definition(test),
+        saveProject: true,
+        ...extra,
+      });
+    const settled = () => new Promise((done) => setTimeout(done, 20));
+    const environment = () => store.require("environments", session.id);
+    const projectDefinition = () =>
+      store.require("projects", project.id).definition;
+
+    assert.equal((await save("go test ./...")).status, 202);
+    // While it runs, nothing else changes the session's environment...
+    assert.equal((await save("false")).status, 409);
+    assert.equal((await save("false", { flag: {} })).status, 409);
+    assert.equal(
+      (await request(`/api/sessions/${session.id}/environment/prepare`, "POST"))
+        .status,
+      409,
+    );
+    assert.equal(
+      (await request(`/api/sessions/${session.id}/control`, "POST")).status,
+      409,
+    );
+    assert.equal(environment().definition.test, "go test ./...");
+    // ...and an editable turn waits for it.
+    domain.message(session.id, "local-owner", {
+      content: "Change the code",
+      attachments: [],
+      requestId: "during-proof",
+      mode: "build",
+    });
+    assert.ok(!domain.claim());
+    // The owner saves a newer default in project settings meanwhile.
+    const newer = { ...projectDefinition(), test: "make check" };
+    assert.equal(
+      (
+        await request(`/api/projects/${project.id}`, "PATCH", {
+          definition: newer,
+        })
+      ).status,
+      200,
+    );
+    settle();
+    await settled();
+    // The older proof does not replace the newer default.
+    assert.equal(projectDefinition().test, "make check");
+    assert.equal(environment().validation?.status, "failed");
+    assert.match(
+      environment().validation!.output!,
+      /project's definition changed while it was being validated/,
+    );
+    // Once it finished, the waiting turn starts.
+    const waiting = domain.claim()!;
+    assert.equal(waiting.execution.editable, true);
+    domain.complete(waiting.execution.id, waiting.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+
+    // A proof the worker reports for another definition, or superseded,
+    // certifies nothing and asks no agent to repair it.
+    for (const reported of [
+      { superseded: true, passed: false },
+      { definition: definition("true"), passed: true },
+    ]) {
+      proof = reported;
+      assert.equal((await save("false")).status, 202);
+      settle();
+      await settled();
+      assert.equal(projectDefinition().test, "make check");
+      assert.equal(environment().validation?.status, "failed");
+      assert.match(
+        environment().validation!.output!,
+        /session's definition changed while it was being validated/,
+      );
+      assert.ok(!domain.claim());
+    }
+
+    // A completion whose proof is no longer the session's latest is dropped.
+    proof = { passed: true };
+    assert.equal((await save("go vet ./...")).status, 202);
+    store.put("environments", {
+      ...environment(),
+      validation: {
+        status: "running",
+        id: "newer",
+        at: new Date().toISOString(),
+      },
+    });
+    settle();
+    await settled();
+    assert.equal(projectDefinition().test, "make check");
+    assert.equal(environment().validation?.id, "newer");
+
+    // A proof interrupted by a restart is not left running: a new process
+    // opens the same database with no proofs of its own.
+    const database = resolve(
+      mkdtempSync(resolve(tmpdir(), "proof-restart-")),
+      "db.sqlite",
+    );
+    const before = new Store(database);
+    const restartedSession = new Domain(before).createSession("local-owner", {
+      projectId: new Domain(before).createProject("local-owner", "Restart").id,
+      prompt: "Discuss",
+      requestId: "restart",
+    });
+    before.put("environments", {
+      ...before.require("environments", restartedSession.id),
+      validation: {
+        status: "running",
+        id: "lost",
+        at: new Date().toISOString(),
+      },
+    });
+    before.close();
+    const after = new Store(database);
+    new Domain(after).recover();
+    const recovered = after.require("environments", restartedSession.id);
+    after.close();
+    assert.equal(recovered.validation?.status, "failed");
+    assert.match(recovered.validation!.output!, /interrupted/);
   } finally {
     store.close();
   }

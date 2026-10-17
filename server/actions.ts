@@ -1,6 +1,7 @@
 // The owner's actions, shared by the owner routes and the Workspace agent's
 // tools so both pass exactly the same checks.
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
@@ -99,39 +100,66 @@ export function createActions(
    * the session whose agent fixes it, or flags it if it cannot.
    */
   function proveForProject(s: Session) {
+    domain.ensureNotProving(s);
+    const id = randomUUID();
+    const definition = env(s).definition;
+    // The default this proof may replace: a newer save to the project wins.
+    const base = canonicalJson(
+      store.require("projects", s.projectId).definition,
+    );
+    // Turns wait and environment changes are refused until it finishes.
+    domain.proving.set(s.id, id);
     store.transaction(() => {
       store.put("environments", {
         ...env(s),
         status: "preparing",
         error: undefined,
-        validation: { status: "running", by: "owner", at: now() },
+        validation: { status: "running", id, by: "owner", at: now() },
       });
       event(s, "environment.preparing", { id: s.id });
     });
+    // Only the latest proof of the session's current definition may finish.
+    const current = () =>
+      env(s).validation?.id === id &&
+      canonicalJson(env(s).definition) === canonicalJson(definition);
+    const finish = (validation: DefinitionValidation, fields: object = {}) => {
+      store.put("environments", {
+        ...env(s),
+        ...fields,
+        id: s.id,
+        sessionId: s.id,
+        projectId: s.projectId,
+        lastUsedAt: now(),
+        validation: { ...validation, id },
+      });
+      event(s, "environment.updated", { id: s.id });
+    };
     return (async () => {
       let value: any;
       try {
-        value = await call(s, "prove");
+        value = await call(s, "prove", { definition });
       } catch (e) {
         store.transaction(() => {
+          if (!current()) return;
           const error = redact(String(e));
-          store.put("environments", {
-            ...env(s),
-            status: "failed",
-            error,
-            validation: {
+          finish(
+            {
               status: "failed",
               output: error.slice(-2000),
               by: "owner",
               at: now(),
             },
-          });
-          event(s, "environment.failed", { id: s.id });
+            { status: "failed", error },
+          );
         });
         return;
+      } finally {
+        if (domain.proving.get(s.id) === id) domain.proving.delete(s.id);
       }
       const { proof, ...environment } = value as {
         proof: {
+          definition?: EnvironmentDefinition;
+          superseded?: boolean;
           passed: boolean;
           step?: DefinitionValidation["step"];
           exitCode?: number;
@@ -142,7 +170,27 @@ export function createActions(
         error?: string;
       };
       store.transaction(() => {
-        const definition = environment.definition ?? env(s).definition;
+        // A stale completion changes nothing: no default, no repair turn.
+        if (!current()) return;
+        const fields = {
+          ...environment,
+          error: environment.error ? redact(environment.error) : undefined,
+        };
+        if (
+          proof.superseded ||
+          !proof.definition ||
+          canonicalJson(proof.definition) !== canonicalJson(definition)
+        )
+          return finish(
+            {
+              status: "failed",
+              output:
+                "The session's definition changed while it was being validated, so nothing was saved. Save it again.",
+              by: "owner",
+              at: now(),
+            },
+            fields,
+          );
         const validation: DefinitionValidation = {
           status: proof.passed ? "passed" : "failed",
           ...(proof.step && { step: proof.step }),
@@ -152,20 +200,20 @@ export function createActions(
           ...(environment.revision && { revision: environment.revision }),
           at: now(),
         };
-        store.put("environments", {
-          ...env(s),
-          ...environment,
-          id: s.id,
-          sessionId: s.id,
-          projectId: s.projectId,
-          lastUsedAt: now(),
-          error: environment.error ? redact(environment.error) : undefined,
-          validation,
-        });
-        event(s, "environment.updated", { id: s.id });
-        const current = store.require("sessions", s.id);
+        const p = store.require("projects", s.projectId);
+        if (proof.passed && canonicalJson(p.definition) !== base)
+          return finish(
+            {
+              ...validation,
+              status: "failed",
+              output:
+                "It passed, but the project's definition changed while it was being validated, so it was not saved over the newer one. Save it again to replace it.",
+            },
+            fields,
+          );
+        finish(validation, fields);
+        const session = store.require("sessions", s.id);
         if (proof.passed) {
-          const p = store.require("projects", s.projectId);
           store.put("projects", {
             ...p,
             definition,
@@ -174,15 +222,15 @@ export function createActions(
               at: now(),
               sessionId: s.id,
               ...(environment.revision && { revision: environment.revision }),
-              validation,
+              validation: { ...validation, id },
             },
           });
           store.event("project.updated", { id: p.id }, p.id);
-        } else if (!current.readOnly && !current.archivedAt)
+        } else if (!session.readOnly && !session.archivedAt)
           domain.enqueue(
-            current,
+            session,
             domain.systemMessage(
-              current,
+              session,
               ownerProofFailure(definition, validation),
               "edit",
             ),
@@ -193,6 +241,7 @@ export function createActions(
   }
   /** Saves the owner's definition although nothing proved it passes. */
   function flagForProject(s: Session, reason?: string) {
+    domain.ensureNotProving(s);
     return store.transaction(() => {
       const validation: DefinitionValidation = {
         status: "flagged",
@@ -403,6 +452,7 @@ export function createActions(
     action: "prepare" | "sleep" | "reset-data",
   ) {
     const s = domain.session(id, owner);
+    domain.ensureNotProving(s);
     if (action === "prepare")
       ensure(
         !s.activeExecutionId && s.writer !== "agent" && s.writer !== "delivery",
@@ -425,6 +475,7 @@ export function createActions(
   }
   function refreshPreview(owner: string, id: string) {
     const s = domain.session(id, owner);
+    domain.ensureNotProving(s);
     ensure(
       !s.activeExecutionId && (!s.writer || s.writer === "owner"),
       "Stop active work before rebuilding preview",

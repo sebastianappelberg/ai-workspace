@@ -8,7 +8,7 @@ import type {
   Session,
 } from "../shared/types.ts";
 import type { RuntimeState, ValidationRun } from "./runtime.ts";
-import { canonicalJson } from "./validation.ts";
+import { canonicalJson, definitionSchema } from "./validation.ts";
 /** Fix rounds after the agent finishes, before the turn ends asking the owner. */
 export const maxFixRounds = 2;
 /** Failed definition proofs per turn before the agent must flag or stop. */
@@ -16,6 +16,8 @@ export const maxFailedProofs = 3;
 export type ProofStep = "setup" | "start" | "test";
 export interface Proof {
   passed: boolean;
+  /** The session was configured differently meanwhile; nothing was proven. */
+  superseded?: boolean;
   step?: ProofStep;
   exitCode?: number;
   /** What failed, with the end of its output. */
@@ -37,7 +39,10 @@ export interface ProofRuntime {
     phase?: (title: string, detail?: string) => void,
     options?: { fullPreviewWait?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }>;
-  validate(id: string): Promise<ValidationRun>;
+  validate(
+    id: string,
+    options?: { definition?: EnvironmentDefinition },
+  ): Promise<ValidationRun>;
 }
 const tail = (text: string, length = 4000) =>
   text.length > length ? `…${text.slice(-length)}` : text;
@@ -48,26 +53,46 @@ export function preparationStep(error: string): "setup" | "start" {
     : "start";
 }
 /**
- * Applies a definition to the session, prepares it (setup, services, start,
- * preview) and runs its test command through the same `validate` that
- * post-turn validation uses. Without a definition it proves the current one.
+ * Prepares a definition in the session (setup, services, start, preview) and
+ * runs its test command through the same `validate` that post-turn validation
+ * uses. The result belongs to exactly this definition: if the session was
+ * configured differently meanwhile, the proof is superseded rather than
+ * passed. With `apply`, the definition is configured first; without it, it
+ * must already be the session's.
  */
 export async function proveDefinition(
   runtime: ProofRuntime,
   target: { session: Session; environment: Environment; project: Project },
-  definition: EnvironmentDefinition | undefined,
+  definition: EnvironmentDefinition,
   options: {
+    apply?: boolean;
     token?: string;
     phase?: (title: string, detail?: string) => void;
   } = {},
 ): Promise<{ state: RuntimeState; proof: Proof }> {
-  if (definition) await runtime.configure(target.session.id, definition);
+  if (options.apply !== false)
+    await runtime.configure(target.session.id, definition);
   const { state, error } = await runtime.prepareChecked(
     target,
     options.token,
     options.phase,
     { fullPreviewWait: true },
   );
+  const superseded = (validation?: ValidationRun) => ({
+    state,
+    proof: {
+      passed: false,
+      superseded: true,
+      error:
+        validation?.output ??
+        "The session's environment definition changed while it was being prepared; nothing was validated.",
+    },
+  });
+  if (
+    canonicalJson(definitionSchema.parse(definition)) !==
+    canonicalJson(state.definition)
+  )
+    return superseded();
   if (error)
     return {
       state,
@@ -75,7 +100,8 @@ export async function proveDefinition(
     };
   const test = state.definition.test;
   if (test.trim()) options.phase?.("Running the test command", test);
-  const validation = await runtime.validate(target.session.id);
+  const validation = await runtime.validate(target.session.id, { definition });
+  if (validation.status === "superseded") return superseded(validation);
   if (validation.status === "passed" || validation.status === "skipped")
     return { state, proof: { passed: true, validation } };
   return {

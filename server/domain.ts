@@ -115,7 +115,28 @@ export function inferIntent(text: string): Message["intent"] {
 }
 const redactParts = <T extends { name: string }>(parts: T[]) =>
   parts.map((part) => ({ ...part, name: redact(part.name) }));
+// Shared by every Domain over the same store in this process.
+const provingByStore = new WeakMap<Store, Map<string, string>>(),
+  proofsRecovered = new WeakSet<Store>();
 export class Domain {
+  /**
+   * Owner proofs running in this process, by session. While one runs, the
+   * session's turns wait and its environment cannot be changed, so the proof
+   * certifies only what it tested.
+   */
+  get proving() {
+    let proving = provingByStore.get(this.store);
+    if (!proving) provingByStore.set(this.store, (proving = new Map()));
+    return proving;
+  }
+  /** Refuses a change to a session's environment while a proof runs. */
+  ensureNotProving(s: Session) {
+    ensure(
+      !this.proving.has(s.id),
+      "The environment definition is being validated; wait for it to finish",
+      409,
+    );
+  }
   constructor(public store: Store) {
     if (!store.get("settings", "settings"))
       store.put("settings", {
@@ -968,6 +989,8 @@ export class Domain {
         if (
           s.writer ||
           s.activeExecutionId ||
+          // A turn starts once the owner's proof has finished.
+          this.proving.has(s.id) ||
           s.status === "paused" ||
           s.status === "blocked" ||
           s.archivedAt ||
@@ -1069,6 +1092,25 @@ export class Domain {
     }
   }
   recover() {
+    // A proof interrupted by an application restart never completes.
+    if (!proofsRecovered.has(this.store)) {
+      proofsRecovered.add(this.store);
+      for (const env of this.store.list("environments", { limit: 10_000 }))
+        if (
+          env.validation?.status === "running" &&
+          !this.proving.has(env.sessionId)
+        )
+          this.store.put("environments", {
+            ...env,
+            validation: {
+              ...env.validation,
+              status: "failed",
+              output:
+                "Validation was interrupted before it finished. Save the definition again.",
+              at: now(),
+            },
+          });
+    }
     for (const d of this.store.list("deliveries", {
       status: "ready",
       limit: 500,

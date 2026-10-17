@@ -403,6 +403,7 @@ export function createApp(
       "Stop active work before changing environment configuration",
       409,
     );
+    domain.ensureNotProving(s);
     const b = z
       .object({
         definition: definitionSchema,
@@ -536,6 +537,7 @@ export function createApp(
       409,
     );
     if (s.writer === "owner") return c.json(s);
+    domain.ensureNotProving(s);
     domain.interrupt(s.id, owner(c), true);
     await call(s, "interrupt");
     s = store.require("sessions", s.id);

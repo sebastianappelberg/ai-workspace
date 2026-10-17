@@ -59,6 +59,8 @@ export interface EnvironmentDefinition {
  * exactly as post-turn validation runs it.
  */
 export interface DefinitionValidation {
+  /** The owner's proof this record belongs to. */
+  id?: string;
   status: "running" | "passed" | "failed" | "flagged";
   /** The step that failed. */
   step?: "setup" | "start" | "test";
