@@ -118,6 +118,29 @@ export async function proveDefinition(
     },
   };
 }
+/**
+ * A proof of code the session no longer holds proves nothing: when the
+ * checkout's content differs after the proof from before it, the result is
+ * superseded, whatever changed it.
+ */
+export async function proveUnchanged<T extends { proof: Proof }>(
+  workTree: () => Promise<string | undefined>,
+  prove: () => Promise<T>,
+): Promise<T> {
+  const before = await workTree().catch(() => undefined);
+  const result = await prove();
+  const after = await workTree().catch(() => undefined);
+  if (before === after) return result;
+  return {
+    ...result,
+    proof: {
+      passed: false,
+      superseded: true,
+      error:
+        "The session's code changed while its definition was being validated (by setup, the test command or another writer), so the result proves nothing. Make setup and tests leave tracked and unignored files unchanged, then save again.",
+    },
+  };
+}
 /** The record a project or environment keeps of a proof. */
 export function validationRecord(
   proof: Proof,

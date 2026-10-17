@@ -184,8 +184,10 @@ export function createActions(
           return finish(
             {
               status: "failed",
-              output:
-                "The session's definition changed while it was being validated, so nothing was saved. Save it again.",
+              output: redact(
+                proof.error ??
+                  "The session's definition changed while it was being validated, so nothing was saved. Save it again.",
+              ).slice(-2000),
               by: "owner",
               at: now(),
             },

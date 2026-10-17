@@ -2293,3 +2293,84 @@ test("an owner's proof holds the session: turns wait, environment changes are re
     store.close();
   }
 });
+test("under manual control, an owner's proof blocks every manual change until it finishes, and its result reports a changed checkout", async () => {
+  const { request, domain, session, project, store, gateway } = setup();
+  try {
+    const first = domain.claim()!;
+    domain.complete(first.execution.id, first.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+    assert.equal(
+      (await request(`/api/sessions/${session.id}/control`, "POST")).status,
+      200,
+    );
+    assert.equal(store.require("sessions", session.id).writer, "owner");
+    let settle!: () => void;
+    let proof: Record<string, unknown> = { passed: true };
+    const ops: string[] = [];
+    const call = gateway.call.bind(gateway);
+    gateway.call = async (op, s, e, input) => {
+      ops.push(op);
+      if (op !== "prove") return call(op, s, e, input);
+      await new Promise<void>((done) => (settle = done));
+      const definition = (input as { definition: unknown }).definition;
+      return {
+        status: "ready",
+        services: [],
+        definition,
+        proof: { definition, ...proof },
+      };
+    };
+    const save = () =>
+      request(`/api/sessions/${session.id}/environment`, "PATCH", {
+        definition: { ...defaultDefinition(), test: "go test ./..." },
+        saveProject: true,
+      });
+    assert.equal((await save()).status, 202);
+    ops.length = 0;
+    const path = `/api/sessions/${session.id}`;
+    const refused = [
+      await request(`${path}/file`, "PUT", {
+        path: "main.go",
+        content: "package main",
+        version: "v",
+      }),
+      await request(`${path}/commands`, "POST", { command: "touch main.go" }),
+      await request(`${path}/checkpoints`, "POST", { label: "Mine" }),
+      await request(`${path}/checkpoints/${"a".repeat(40)}/restore`, "POST"),
+      await request(`${path}/control`, "DELETE"),
+      await request(`${path}/data/reset`, "POST"),
+      await request(`${path}/data/save-default`, "POST"),
+    ];
+    for (const r of refused) {
+      assert.equal(r.status, 409);
+      assert.match((await r.json()).error, /being validated/);
+    }
+    // None of them reached the runtime.
+    assert.deepEqual(ops, []);
+    // The worker found the checkout changed during the proof: nothing is saved.
+    proof = {
+      passed: false,
+      superseded: true,
+      error:
+        "The session's code changed while its definition was being validated",
+    };
+    settle();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.notEqual(
+      store.require("projects", project.id).definition.test,
+      "go test ./...",
+    );
+    const validation = store.require("environments", session.id).validation!;
+    assert.equal(validation.status, "failed");
+    assert.match(validation.output!, /code changed while its definition/);
+    // Afterwards manual work continues.
+    assert.equal(
+      (await request(`${path}/commands`, "POST", { command: "true" })).status,
+      200,
+    );
+  } finally {
+    store.close();
+  }
+});

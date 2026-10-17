@@ -3134,12 +3134,20 @@ export class Runtime {
     else rmSync(file, { force: true });
     return { status, code: r.code, output, durationMs: Date.now() - started };
   }
+  /**
+   * The checkout's current content, tracked and unignored files alike, or
+   * nothing during a merge.
+   */
+  async workTree(id: string) {
+    if (await this.mergeHead(id)) return;
+    await this.git(id, ["add", "--all"]);
+    return this.git(id, ["write-tree"]);
+  }
   /** What a test run depends on: the definition, the code and installed setup. */
   private async validationKey(id: string, d: EnvironmentDefinition) {
-    if (await this.mergeHead(id)) return;
     try {
-      await this.git(id, ["add", "--all"]);
-      const tree = await this.git(id, ["write-tree"]);
+      const tree = await this.workTree(id);
+      if (!tree) return;
       const done = resolve(this.directory(id), "setup.done");
       // Everything a test may depend on, including how the application
       // starts and rebuilds; only the idle timeout and testOnTurn cannot.

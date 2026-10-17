@@ -189,6 +189,18 @@ test(
         [terminalClose.denied, "Take manual control to use the terminal"],
       );
       t.store.put("sessions", t.session);
+      // No shell runs beside a proof of the session's definition.
+      const proving = new Domain(t.store).proving;
+      proving.set(t.session.id, "proof");
+      const validating = await t.connect();
+      assert.deepEqual(
+        [validating.code, validating.reason],
+        [
+          terminalClose.denied,
+          "The environment definition is being validated; reconnect when it finishes",
+        ],
+      );
+      proving.delete(t.session.id);
       const signedOut = await t.connect({ origin: config.origin });
       assert.deepEqual(
         [signedOut.code, signedOut.reason],
@@ -201,7 +213,7 @@ test(
       assert.equal(foreign.code, terminalClose.denied);
       assert.match(foreign.reason, /workbench's own address/);
       assert.equal(t.contacted.length, 0);
-      for (const r of [locked, released, signedOut, foreign])
+      for (const r of [locked, released, validating, signedOut, foreign])
         assert.equal(terminalRetries(r.code), false);
     } finally {
       t.close();

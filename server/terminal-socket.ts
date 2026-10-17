@@ -60,6 +60,12 @@ export function terminalSockets(
     noServer: true,
     maxPayload: 64 * 1024,
   });
+  // A proof of the session's definition runs no shell beside it.
+  const blockedFor = (s: Session | undefined) =>
+    terminalBlocked(s) ||
+    (s && domain.proving.has(s.id)
+      ? "The environment definition is being validated; reconnect when it finishes"
+      : undefined);
   const refuse = (
     req: IncomingMessage,
     socket: Duplex,
@@ -97,7 +103,7 @@ export function terminalSockets(
       opened = true;
       acceptSocket(sockets, req, socket, head, (ws) => {
         const release = () => {
-          const reason = terminalBlocked(store.get("sessions", sessionId));
+          const reason = blockedFor(store.get("sessions", sessionId));
           if (reason) ws.close(terminalClose.denied, reason);
           return !!reason;
         };
@@ -145,7 +151,7 @@ export function terminalSockets(
       if (!(error instanceof DomainError)) throw error;
       return deny(error.message);
     }
-    const blocked = terminalBlocked(session);
+    const blocked = blockedFor(session);
     if (blocked) deny(blocked);
     else connect(req, socket, head, session.id);
   }

@@ -12,8 +12,10 @@ import {
   preparationStep,
   proofRefusal,
   proveDefinition,
+  proveUnchanged,
   validationRecord,
   type Attempt,
+  type Proof,
   type ProofRuntime,
 } from "../server/environment-proof.ts";
 import type { ValidationRun } from "../server/runtime.ts";
@@ -293,4 +295,40 @@ test("fix rounds tell the agent what failed and how to finish, and records keep 
     validationRecord({ passed: false, step: "test" }, "owner").status,
     "failed",
   );
+});
+
+test("a proof whose checkout changed while it ran is superseded, whatever changed it", async () => {
+  const passed: { state: object; proof: Proof } = {
+    state: {},
+    proof: { passed: true },
+  };
+  let tree = "one";
+  const unchanged = await proveUnchanged(
+    async () => tree,
+    async () => passed,
+  );
+  assert.equal(unchanged.proof.passed, true);
+  const changed = await proveUnchanged(
+    async () => tree,
+    async () => {
+      tree = "two";
+      return passed;
+    },
+  );
+  assert.equal(changed.proof.passed, false);
+  assert.equal(changed.proof.superseded, true);
+  assert.match(changed.proof.error!, /code changed while its definition/);
+  // An unreadable checkout before but not after is a change too.
+  let readable = false;
+  const unreadable = await proveUnchanged(
+    async () => {
+      if (!readable) throw new Error("merge in progress");
+      return "one";
+    },
+    async () => {
+      readable = true;
+      return passed;
+    },
+  );
+  assert.equal(unreadable.proof.superseded, true);
 });

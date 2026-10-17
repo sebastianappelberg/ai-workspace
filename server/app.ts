@@ -448,6 +448,8 @@ export function createApp(
   // Project data is the owner's: agents have no tool to save or reset it.
   app.post("/api/sessions/:id/data/save-default", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     const saved = savedData.parse(await call(s, "save-data"));
     return c.json(
       store.transaction(() => {
@@ -463,6 +465,8 @@ export function createApp(
   });
   app.post("/api/sessions/:id/data/reset", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       !s.activeExecutionId && !s.writer,
       "Pause active work and release manual control first",
@@ -503,6 +507,8 @@ export function createApp(
   );
   app.put("/api/sessions/:id/file", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
       "Take manual control before editing",
@@ -563,6 +569,8 @@ export function createApp(
   });
   app.delete("/api/sessions/:id/control", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       s.writer === "owner" || s.writer === "handoff",
       "Manual control is not held",
@@ -605,6 +613,8 @@ export function createApp(
   });
   app.post("/api/sessions/:id/commands", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
       "Take manual control before running commands",
@@ -625,6 +635,8 @@ export function createApp(
   );
   app.post("/api/sessions/:id/checkpoints", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       !s.activeExecutionId && s.writer !== "delivery",
       "Wait for the active writer to stop",
@@ -638,6 +650,8 @@ export function createApp(
   });
   app.post("/api/sessions/:id/checkpoints/:checkpoint/restore", async (c) => {
     const s = session(c);
+    // Nothing changes the session while its definition is being proven.
+    domain.ensureNotProving(s);
     ensure(
       s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
       "Take manual control before restoring code",

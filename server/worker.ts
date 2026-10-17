@@ -62,6 +62,7 @@ import {
   pendingAttempt,
   proofRefusal,
   proveDefinition,
+  proveUnchanged,
   validationRecord,
   type Attempt,
   type CheckFailure,
@@ -237,14 +238,21 @@ async function operate(operation: string, id: string, input: any) {
       // The application names the definition it saved; a session configured
       // differently since then supersedes the proof.
       const definition = definitionSchema.parse(input.definition);
-      const { state, proof } = await proveDefinition(
-        runtime,
-        { session: s, environment: e, project: p },
-        definition,
-        {
-          apply: false,
-          token: config.deliveryToken || (await api("/github/token")).token,
-        },
+      // No shell runs beside the proof, and the code it proves stays as it
+      // was asked for: a checkout that changed meanwhile proves nothing.
+      await terminals.close(id);
+      const { state, proof } = await proveUnchanged(
+        () => runtime.workTree(id),
+        async () =>
+          proveDefinition(
+            runtime,
+            { session: s, environment: e, project: p },
+            definition,
+            {
+              apply: false,
+              token: config.deliveryToken || (await api("/github/token")).token,
+            },
+          ),
       );
       return {
         ...pickEnvironment(state),
