@@ -1,0 +1,584 @@
+// The contract between the application and the worker, in both directions.
+// Each call has one input schema, which the receiver parses, and one result
+// type, which both sides compile against, so neither side can drift silently.
+import { z } from "zod";
+import {
+  definitionSchema,
+  definitionValidationSchema,
+  executionContextSchema,
+  idSchema,
+  previewStateSchema,
+  startupTimingSchema,
+  tokenUsageSchema,
+} from "./validation.ts";
+import { quotaReportSchema } from "./quotas.ts";
+import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
+import type { Runtime } from "./runtime.ts";
+import type {
+  Delivery,
+  EnvironmentDefinition,
+  Environment,
+  Job,
+  Operation,
+  Project,
+  ProjectData,
+  ProviderQuota,
+  Session,
+} from "../shared/types.ts";
+
+/** A call: its input schema and, as a type only, its result. */
+export interface Call<I extends z.ZodType, O> {
+  path: string;
+  input: I;
+  /** Never set; carries the result type. */
+  output?: O;
+}
+const call =
+  <O>() =>
+  <I extends z.ZodType>(path: string, input: I): Call<I, O> => ({
+    path,
+    input,
+  });
+export type Input<C> = C extends Call<infer I, any> ? z.input<I> : never;
+export type Parsed<C> = C extends Call<infer I, any> ? z.output<I> : never;
+export type Output<C> = C extends Call<any, infer O> ? O : never;
+
+const empty = z.object({}).strict();
+const revision = z.string().regex(/^[a-f0-9]{40,64}$/);
+const leased = { leaseToken: z.string().min(1).max(200) };
+const harness = z.enum(["codex", "claude"]);
+
+/** What the worker reports of a session's environment; nothing runtime-internal. */
+export const environmentReportSchema = z.object({
+  status: z.enum(["new", "preparing", "ready", "sleeping", "failed"]),
+  definition: definitionSchema.optional(),
+  baseRevision: z.string().optional(),
+  revision: z.string().optional(),
+  services: z.array(
+    z.object({
+      port: z.number(),
+      target: z.string().max(500),
+      url: z
+        .string()
+        .regex(/^http:\/\/s-[a-z0-9-]+\.localhost:\d+$/)
+        .optional(),
+    }),
+  ),
+  error: z.string().max(5000).optional(),
+  generation: z.number().optional(),
+  previewRevision: z.string().optional(),
+  preview: previewStateSchema.optional(),
+  startup: startupTimingSchema.optional(),
+});
+export type EnvironmentReport = z.infer<typeof environmentReportSchema>;
+/** The fields of a runtime state the application keeps. */
+export function environmentReport(state: {
+  status: Environment["status"];
+  definition?: EnvironmentDefinition;
+  baseRevision?: string;
+  revision?: string;
+  services?: Environment["services"];
+  generation?: number;
+  previewRevision?: string;
+  preview?: Environment["preview"];
+  startup?: Environment["startup"];
+}): EnvironmentReport {
+  return {
+    status: state.status,
+    definition: state.definition,
+    baseRevision: state.baseRevision,
+    revision: state.revision,
+    services: state.services ?? [],
+    generation: state.generation,
+    previewRevision: state.previewRevision,
+    preview: state.preview,
+    startup: state.startup,
+  };
+}
+
+const reviewSchema = z.object({
+  passed: z.boolean(),
+  findings: z.array(z.string().min(1).max(5000)).max(100),
+  notes: z.array(z.string().max(5000)).max(100).optional(),
+  summary: z.string().min(1).max(12000).optional(),
+  validation: z.array(z.string().max(5000)).max(30).optional(),
+});
+/** How a turn, review, repair or integration ended. */
+export const completionSchema = z.object({
+  status: z.enum(["succeeded", "failed", "paused"]),
+  output: z.string().max(200_000),
+  sessionId: z.string().max(200).optional(),
+  actualModel: z.string().max(200).optional(),
+  error: z.string().max(5000).optional(),
+  retryAt: z.string().max(100).optional(),
+  revision: revision.optional(),
+  review: reviewSchema.optional(),
+  question: z.boolean().optional(),
+  mainRevision: revision.optional(),
+  conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
+  reusedReviewId: idSchema.optional(),
+  usage: tokenUsageSchema.optional(),
+  context: executionContextSchema.optional(),
+});
+export type Completion = z.infer<typeof completionSchema>;
+
+const validationRunSchema = z.object({
+  status: z.enum(["passed", "failed", "timed_out", "skipped", "superseded"]),
+  code: z.number().int(),
+  output: z.string().max(20_000),
+  durationMs: z.number().nonnegative(),
+  cached: z.boolean().optional(),
+});
+/** A definition the agent tried to save during its turn, and how its proof went. */
+export const attemptSchema = z.object({
+  definition: definitionSchema,
+  proof: z.object({
+    passed: z.boolean(),
+    superseded: z.boolean().optional(),
+    step: z.enum(["setup", "start", "test"]).optional(),
+    exitCode: z.number().int().optional(),
+    error: z.string().max(20_000).optional(),
+    validation: validationRunSchema.optional(),
+  }),
+  saved: definitionValidationSchema.optional(),
+});
+/**
+ * What a turn has done so far, saved as it happens so that a worker restart,
+ * a resume or a retry continues it instead of redoing or forgetting it.
+ */
+export const turnStateSchema = z
+  .object({
+    /** The checkpoint the turn's agent started from. */
+    baseRevision: revision.optional(),
+    /** A successful provider run; recovery never asks the model again. */
+    provider: z
+      .object({
+        harness,
+        revision,
+        output: z.string().max(200_000),
+        nativeId: z.string().max(200).optional(),
+        actualModel: z.string().max(200).optional(),
+      })
+      .optional(),
+    /** The native conversation, saved as soon as the harness reports it. */
+    native: z.object({ harness, id: z.string().min(1).max(200) }).optional(),
+    /** A resumed conversation that failed without a response; never resume it again. */
+    abandoned: z.object({ harness, id: z.string().min(1).max(200) }).optional(),
+    /** The messages and artifacts the agent was given, for later context deltas. */
+    context: z
+      .object({
+        messageIds: z.array(z.string().max(200)).max(1000),
+        artifactIds: z.array(z.string().max(200)).max(1000),
+      })
+      .optional(),
+    fixRounds: z.number().int().min(0).max(10).optional(),
+    commitMessage: z.string().min(1).max(120).optional(),
+    summary: z.string().min(1).max(20_000).optional(),
+    attempts: z.array(attemptSchema).max(30).optional(),
+    /** The finished result, replayed if its report to the application was lost. */
+    result: completionSchema.optional(),
+  })
+  .strict();
+export type TurnState = z.infer<typeof turnStateSchema>;
+
+/** A session's delivery as the worker publishes or observes it. */
+export interface DeliveryTarget {
+  delivery: Delivery;
+  session: Session;
+  project: Project;
+  environment: Environment;
+  /** GitHub login of the connected owner, when known. */
+  ownerLogin?: string;
+  /** The single commit a main merge lands as. */
+  commit?: { subject: string; body: string };
+}
+/** A long environment operation the owner requested, claimed like a turn. */
+export interface OperationJob {
+  operation: Operation;
+  session: Session;
+  project: Project;
+  environment: Environment;
+}
+export type Work =
+  | { kind: "turn"; job: Job }
+  | { kind: "operation"; job: OperationJob };
+
+const squashSchema = z.object({
+  revision,
+  mainRevision: revision,
+  reviewedRevision: revision,
+  date: z.string().max(100),
+  message: z.string().max(25_000),
+});
+const checksSchema = z
+  .array(
+    z.object({
+      name: z.string().max(500),
+      status: z.string().max(100),
+      conclusion: z.string().max(100).optional(),
+    }),
+  )
+  .max(500);
+export const savedDataSchema = z.object({
+  snapshot: z.string().regex(/^[a-f0-9]{12,64}$/),
+  volumes: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/)).max(16),
+  savedAt: z.string().max(100),
+  savedFrom: idSchema,
+});
+
+/** Worker → application, under /api/worker. Each `:id` comes from the call. */
+export const appCalls = {
+  claim: call<Work | null>()("/claim", empty),
+  titles: call<{ sessionId: string; prompt: string }[]>()("/titles", empty),
+  title: call<{ ok: boolean }>()(
+    "/sessions/:id/title",
+    z.object({
+      title: z.string().trim().min(1).max(100).optional(),
+      usage: tokenUsageSchema.optional(),
+    }),
+  ),
+  status: call<{ ok: boolean }>()(
+    "/status",
+    z.object({
+      id: z.string().max(100),
+      // A draining worker finishes running turns and starts nothing new
+      // before the launcher replaces it with changed code.
+      status: z.enum(["ready", "draining", "stopping"]),
+      error: z.string().max(2000).optional(),
+      runtime: workerRuntimeSchema.optional(),
+      lastExit: workerExitSchema.optional(),
+      // Engine storage figures the worker measures for diagnostics.
+      storage: z
+        .unknown()
+        .refine((v) => JSON.stringify(v ?? null).length <= 20_000)
+        .optional(),
+      // Session containers' CPU and memory, and the host's.
+      resources: z
+        .unknown()
+        .refine((v) => JSON.stringify(v ?? null).length <= 100_000)
+        .optional(),
+    }),
+  ),
+  heartbeat: call<{ interrupt: boolean }>()(
+    "/executions/:id/heartbeat",
+    z.object({
+      ...leased,
+      progress: z.string().max(2000).optional(),
+      reply: z.string().max(200_000).optional(),
+      activity: z
+        .array(
+          z.object({
+            kind: z.enum([
+              "thinking",
+              "message",
+              "tool",
+              "output",
+              "error",
+              "event",
+            ]),
+            title: z.string().max(500),
+            detail: z.string().max(50_000).optional(),
+          }),
+        )
+        .max(50)
+        .optional(),
+    }),
+  ),
+  complete: call<{ ok: boolean }>()(
+    "/executions/:id/complete",
+    completionSchema.extend(leased),
+  ),
+  /** Merges into the turn's saved state; refused once the lease is lost. */
+  turn: call<{ ok: boolean }>()(
+    "/executions/:id/turn",
+    z.object({ ...leased, turn: turnStateSchema }),
+  ),
+  context: call<{
+    diagnostics: unknown;
+    session: Session;
+    environment: Environment;
+    project: Project;
+    delivery?: Delivery;
+    workspace?: unknown;
+  }>()("/executions/:id/context", z.object(leased)),
+  workspace: call<unknown>()(
+    "/executions/:id/workspace",
+    z.object({
+      ...leased,
+      action: z.string().min(1).max(100),
+      input: z.unknown().optional(),
+    }),
+  ),
+  evidence: call<{ ok: boolean }>()(
+    "/executions/:id/evidence",
+    z.object({
+      ...leased,
+      checkpoint: z
+        .object({ revision: z.string().max(100), label: z.string().max(200) })
+        .optional(),
+      artifact: z
+        .object({
+          kind: z.enum([
+            "plan",
+            "document",
+            "test",
+            "review",
+            "log",
+            "screenshot",
+            "summary",
+          ]),
+          name: z.string().max(200),
+          content: z.string().max(6_000_000),
+          mime: z.string().max(100),
+          revision: z.string().optional(),
+        })
+        .optional(),
+      environment: environmentReportSchema.optional(),
+      integration: z
+        .object({
+          mainRevision: revision,
+          conflictPaths: z.array(z.string().max(1000)).max(1000),
+        })
+        .optional(),
+    }),
+  ),
+  projectDefinition: call<EnvironmentDefinition>()(
+    "/executions/:id/project-definition",
+    z.object({
+      ...leased,
+      definition: definitionSchema,
+      revision: z
+        .string()
+        .regex(/^[0-9a-f]{7,64}$/)
+        .optional(),
+      validation: definitionValidationSchema
+        .refine((v) => v.status === "passed" || v.status === "flagged")
+        .optional(),
+    }),
+  ),
+  operationHeartbeat: call<{ ok: boolean }>()(
+    "/operations/:id/heartbeat",
+    z.object(leased),
+  ),
+  operationComplete: call<{ ok: boolean }>()(
+    "/operations/:id/complete",
+    z.object({
+      ...leased,
+      status: z.enum(["succeeded", "failed"]),
+      environment: environmentReportSchema.optional(),
+      result: z.unknown().optional(),
+      error: z.string().max(5000).optional(),
+    }),
+  ),
+  projectData: call<ProjectData | undefined>()(
+    "/projects/:id/data",
+    savedDataSchema,
+  ),
+  githubToken: call<{ token?: string }>()("/github/token", empty),
+  harnesses: call<{ ok: boolean }>()(
+    "/harnesses",
+    z.array(
+      z.object({
+        harness,
+        version: z.string().max(200),
+        checkedAt: z.string().max(100),
+        models: z.array(
+          z.object({
+            id: z.string().max(200),
+            name: z.string().max(200),
+            efforts: z.array(z.enum(["low", "medium", "high", "xhigh", "max"])),
+            description: z.string().max(2000).optional(),
+          }),
+        ),
+      }),
+    ),
+  ),
+  quotas: call<ProviderQuota>()("/quotas", quotaReportSchema),
+  session: call<{
+    session: Session;
+    environment: Environment;
+    project: Project;
+  }>()("/session/:id", empty),
+  environments: call<
+    {
+      environment: Environment;
+      session: Session;
+      project: { archived: boolean; allowContainerEngine: boolean };
+    }[]
+  >()("/environments", empty),
+  preview: call<{ updated: boolean }>()(
+    "/environments/:id/preview",
+    z.object({
+      generation: z.number().int(),
+      preview: previewStateSchema,
+      startup: startupTimingSchema.optional(),
+    }),
+  ),
+  sleep: call<{ ok: boolean }>()(
+    "/environments/:id/sleep",
+    z.object({ generation: z.number().int().optional() }),
+  ),
+  deliveries: call<DeliveryTarget[]>()("/deliveries", empty),
+  deliveryFeedback: call<unknown>()(
+    "/deliveries/:id/feedback",
+    z.object({
+      content: z.string().max(30_000),
+      at: z.string().max(100).optional(),
+      checks: checksSchema.optional(),
+    }),
+  ),
+  deliveryClaim: call<DeliveryTarget & { leaseToken: string }>()(
+    "/deliveries/:id/claim",
+    empty,
+  ),
+  deliveryHeartbeat: call<{ ok: boolean }>()(
+    "/deliveries/:id/heartbeat",
+    z.object(leased),
+  ),
+  /** Records the single commit a main merge will push, before pushing it. */
+  deliverySquash: call<{ ok: boolean }>()(
+    "/deliveries/:id/squash",
+    z.object({ ...leased, squash: squashSchema }),
+  ),
+  deliveryUpdate: call<Delivery>()(
+    "/deliveries/:id",
+    z.object({
+      leaseToken: z.string().max(200).optional(),
+      status: z
+        .enum([
+          "integrating",
+          "draft",
+          "checks",
+          "blocked",
+          "owner_review",
+          "merged",
+          "closed",
+        ])
+        .optional(),
+      revision: z.string().max(100).optional(),
+      mainRevision: revision.optional(),
+      commitUrl: z.string().url().optional(),
+      prUrl: z.string().url().optional(),
+      prNumber: z.number().optional(),
+      checks: checksSchema.optional(),
+      error: z.string().max(5000).optional(),
+      descriptionUpdateRequested: z.literal(false).optional(),
+      descriptionError: z.string().max(5000).optional(),
+    }),
+  ),
+};
+export type AppCalls = typeof appCalls;
+
+type Result<K extends keyof Runtime> = Runtime[K] extends (
+  ...args: any[]
+) => Promise<infer R>
+  ? R
+  : never;
+/** Application → worker, as POST /rpc with the session's current records. */
+export const workerCalls = {
+  configure: call<EnvironmentReport>()(
+    "configure",
+    z.object({ definition: definitionSchema }),
+  ),
+  prepareManual: call<EnvironmentReport>()("prepare-manual", empty),
+  files: call<Result<"files">>()(
+    "files",
+    z.object({ includeIgnored: z.boolean().optional() }),
+  ),
+  refresh: call<EnvironmentReport>()(
+    "refresh",
+    z.object({ force: z.boolean().optional() }),
+  ),
+  read: call<Result<"read">>()(
+    "read",
+    z.object({ path: z.string().min(1).max(1000) }),
+  ),
+  write: call<Result<"write">>()(
+    "write",
+    z.object({
+      path: z.string().min(1).max(1000),
+      content: z.string().max(1_000_000),
+      version: z.string().max(100),
+    }),
+  ),
+  diff: call<Result<"diff">>()("diff", empty),
+  logs: call<Result<"logs">>()("logs", empty),
+  checkpoint: call<Result<"checkpoint">>()(
+    "checkpoint",
+    z.object({ label: z.string().min(1).max(200) }),
+  ),
+  restore: call<Result<"restore">>()(
+    "restore",
+    z.object({ revision }),
+  ),
+  command: call<Result<"exec">>()(
+    "command",
+    z.object({ script: z.string().min(1).max(20_000) }),
+  ),
+  interrupt: call<{ ok: boolean }>()("interrupt", empty),
+  terminalClose: call<{ ok: boolean }>()("terminal-close", empty),
+  sleep: call<EnvironmentReport | Record<string, never>>()("sleep", empty),
+};
+export type WorkerCalls = typeof workerCalls;
+export type WorkerCallName = keyof WorkerCalls;
+/** The body of an /rpc request. */
+export const rpcSchema = z.object({
+  operation: z.enum(
+    Object.values(workerCalls).map((c) => c.path) as [string, ...string[]],
+  ),
+  session: z.object({ id: idSchema }).passthrough(),
+  input: z.unknown().optional(),
+});
+
+/** Long operations the owner requests; the worker claims and runs them. */
+export const operationInputs = {
+  prepare: empty,
+  prove: z.object({ definition: definitionSchema }),
+  refresh: z.object({ force: z.boolean().optional() }),
+  "reset-data": empty,
+  "save-data": empty,
+} satisfies Record<Operation["kind"], z.ZodType>;
+
+/** The agent's session tools: one request shape per operation. */
+const artifactInput = z.object({
+  kind: z.enum(["plan", "document", "test", "log", "screenshot"]),
+  name: z.string().max(200),
+  content: z.string().max(6_000_000),
+  mime: z.string().max(100),
+});
+export const toolSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("diagnostics") }),
+  z.object({ operation: z.literal("logs") }),
+  z.object({ operation: z.literal("diff") }),
+  z.object({ operation: z.literal("wait_preview") }),
+  z.object({ operation: z.literal("validate") }),
+  z.object({ operation: z.literal("artifact"), artifact: artifactInput }),
+  z.object({
+    operation: z.literal("command"),
+    command: z.string().min(1).max(20_000),
+  }),
+  z.object({
+    operation: z.literal("commit_message"),
+    message: z.string().trim().min(1).max(120),
+  }),
+  z.object({
+    operation: z.literal("summary"),
+    content: z.string().trim().min(1).max(20_000),
+  }),
+  z.object({
+    operation: z.literal("environment"),
+    definition: definitionSchema.optional(),
+    // Saves a definition whose test command still fails, for a later turn to fix.
+    flag: z.object({ reason: z.string().trim().min(1).max(1000) }).optional(),
+  }),
+  z.object({
+    operation: z.literal("resolve_conflicts"),
+    paths: z.array(z.string().min(1).max(1000)).min(1).max(1000),
+  }),
+  z.object({
+    operation: z.literal("workspace"),
+    action: z.string().min(1).max(100),
+    input: z.unknown().optional(),
+  }),
+]);
+export type ToolRequest = z.infer<typeof toolSchema>;

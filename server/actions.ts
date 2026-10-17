@@ -5,6 +5,14 @@ import { randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
+import {
+  workerCalls,
+  type EnvironmentReport,
+  type Input,
+  type Output,
+  type WorkerCallName,
+  type WorkerCalls,
+} from "./protocol.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
   canonicalJson,
@@ -18,13 +26,6 @@ import type {
   Session,
   Settings,
 } from "../shared/types.ts";
-/** Asks the session's agent to fix a definition the owner could not save. */
-export function ownerProofFailure(
-  definition: EnvironmentDefinition,
-  validation: DefinitionValidation,
-) {
-  return `The owner saved this session's environment definition to the project, but its validation failed${validation.step ? ` at ${validation.step}` : ""}${validation.exitCode !== undefined ? ` (exit code ${validation.exitCode})` : ""}, so the project keeps its previous definition.\n\nDefinition:\n${JSON.stringify(definition, null, 2)}\n\nFailure:\n${validation.output ?? "No output was recorded."}\n\nFix it now: repair the code, or adjust the definition and save it with operation environment, which saves it to the project only when setup, start and the test command pass. If only the test command still fails and you cannot fix it, call environment with the definition and flag:{reason}. If you cannot fix it, say what is needed and end with a concise question for the owner.`;
-}
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
@@ -45,42 +46,53 @@ export function createActions(
   github?: GitHubConnection,
 ) {
   const env = (s: Session) => store.require("environments", s.id);
-  async function call(s: Session, op: string, input: unknown = {}) {
-    return gateway.call(op, s, env(s), input);
+  /** A short call to the worker, with the session's current records. */
+  function call<K extends WorkerCallName>(
+    s: Session,
+    name: K,
+    ...[input]: {} extends Input<WorkerCalls[K]>
+      ? [input?: Input<WorkerCalls[K]>]
+      : [input: Input<WorkerCalls[K]>]
+  ): Promise<Output<WorkerCalls[K]>> {
+    return gateway.call(
+      workerCalls[name].path,
+      s,
+      env(s),
+      input ?? {},
+      store.require("projects", s.projectId),
+    );
   }
   function event(s: Session, type: string, data: unknown) {
     store.event(type, data, s.projectId, s.id);
   }
-  async function updateEnvironment(
-    s: Session,
-    op: string,
-    input: unknown = {},
-  ) {
-    const current = env(s);
-    if (op === "prepare")
-      store.transaction(() => {
-        store.put("environments", {
-          ...current,
-          status: "preparing",
-          error: undefined,
-        });
-        event(s, "environment.preparing", { id: s.id });
+  /** Applies what the worker reports of the session's environment. */
+  function recordEnvironment(s: Session, value: Partial<EnvironmentReport>) {
+    return store.transaction(() => {
+      const updated = store.put("environments", {
+        ...env(s),
+        ...value,
+        id: s.id,
+        sessionId: s.id,
+        projectId: s.projectId,
+        lastUsedAt: now(),
+        error: value.error ? redact(String(value.error)) : undefined,
       });
+      event(s, "environment.updated", { id: s.id, status: updated.status });
+      return updated;
+    });
+  }
+  /** Prepares the runtime for the owner's manual editing. */
+  async function prepareManual(s: Session) {
+    store.transaction(() => {
+      store.put("environments", {
+        ...env(s),
+        status: "preparing",
+        error: undefined,
+      });
+      event(s, "environment.preparing", { id: s.id });
+    });
     try {
-      const value = await call(s, op, input);
-      store.transaction(() => {
-        store.put("environments", {
-          ...env(s),
-          ...value,
-          id: s.id,
-          sessionId: s.id,
-          projectId: s.projectId,
-          lastUsedAt: now(),
-          error: value.error ? redact(String(value.error)) : undefined,
-        });
-        event(s, "environment.updated", { id: s.id, status: value.status });
-      });
-      return env(s);
+      return recordEnvironment(s, await call(s, "prepareManual"));
     } catch (e) {
       store.transaction(() => {
         store.put("environments", {
@@ -95,151 +107,16 @@ export function createActions(
   }
   /**
    * The owner's save of a session's definition to the project gets the same
-   * proof as an agent's: setup, start and the test command, in the background.
-   * Only a passing definition is saved; a failing one starts a Build turn in
-   * the session whose agent fixes it, or flags it if it cannot.
+   * proof as an agent's: setup, start and the test command, run by the worker
+   * as an operation. Only a passing definition is saved; a failing one starts
+   * a Build turn in the session whose agent fixes it (server/operations.ts).
    */
   function proveForProject(s: Session) {
-    domain.ensureNotProving(s);
-    const id = randomUUID();
-    const definition = env(s).definition;
-    // The default this proof may replace: a newer save to the project wins.
-    const base = canonicalJson(
-      store.require("projects", s.projectId).definition,
-    );
-    // Turns wait and environment changes are refused until it finishes.
-    domain.proving.set(s.id, id);
-    store.transaction(() => {
-      store.put("environments", {
-        ...env(s),
-        status: "preparing",
-        error: undefined,
-        validation: { status: "running", id, by: "owner", at: now() },
-      });
-      event(s, "environment.preparing", { id: s.id });
+    return domain.operations.request(s, "prove", {
+      definition: env(s).definition,
+      // The default this proof may replace: a newer save to the project wins.
+      base: canonicalJson(store.require("projects", s.projectId).definition),
     });
-    // Only the latest proof of the session's current definition may finish.
-    const current = () =>
-      env(s).validation?.id === id &&
-      canonicalJson(env(s).definition) === canonicalJson(definition);
-    const finish = (validation: DefinitionValidation, fields: object = {}) => {
-      store.put("environments", {
-        ...env(s),
-        ...fields,
-        id: s.id,
-        sessionId: s.id,
-        projectId: s.projectId,
-        lastUsedAt: now(),
-        validation: { ...validation, id },
-      });
-      event(s, "environment.updated", { id: s.id });
-    };
-    return (async () => {
-      let value: any;
-      try {
-        value = await call(s, "prove", { definition });
-      } catch (e) {
-        store.transaction(() => {
-          if (!current()) return;
-          const error = redact(String(e));
-          finish(
-            {
-              status: "failed",
-              output: error.slice(-2000),
-              by: "owner",
-              at: now(),
-            },
-            { status: "failed", error },
-          );
-        });
-        return;
-      } finally {
-        if (domain.proving.get(s.id) === id) domain.proving.delete(s.id);
-      }
-      const { proof, ...environment } = value as {
-        proof: {
-          definition?: EnvironmentDefinition;
-          superseded?: boolean;
-          passed: boolean;
-          step?: DefinitionValidation["step"];
-          exitCode?: number;
-          error?: string;
-        };
-        definition?: EnvironmentDefinition;
-        revision?: string;
-        error?: string;
-      };
-      store.transaction(() => {
-        // A stale completion changes nothing: no default, no repair turn.
-        if (!current()) return;
-        const fields = {
-          ...environment,
-          error: environment.error ? redact(environment.error) : undefined,
-        };
-        if (
-          proof.superseded ||
-          !proof.definition ||
-          canonicalJson(proof.definition) !== canonicalJson(definition)
-        )
-          return finish(
-            {
-              status: "failed",
-              output: redact(
-                proof.error ??
-                  "The session's definition changed while it was being validated, so nothing was saved. Save it again.",
-              ).slice(-2000),
-              by: "owner",
-              at: now(),
-            },
-            fields,
-          );
-        const validation: DefinitionValidation = {
-          status: proof.passed ? "passed" : "failed",
-          ...(proof.step && { step: proof.step }),
-          ...(proof.exitCode !== undefined && { exitCode: proof.exitCode }),
-          ...(proof.error && { output: redact(proof.error).slice(-2000) }),
-          by: "owner",
-          ...(environment.revision && { revision: environment.revision }),
-          at: now(),
-        };
-        const p = store.require("projects", s.projectId);
-        if (proof.passed && canonicalJson(p.definition) !== base)
-          return finish(
-            {
-              ...validation,
-              status: "failed",
-              output:
-                "It passed, but the project's definition changed while it was being validated, so it was not saved over the newer one. Save it again to replace it.",
-            },
-            fields,
-          );
-        finish(validation, fields);
-        const session = store.require("sessions", s.id);
-        if (proof.passed) {
-          store.put("projects", {
-            ...p,
-            definition,
-            tuned: {
-              by: "owner",
-              at: now(),
-              sessionId: s.id,
-              ...(environment.revision && { revision: environment.revision }),
-              validation: { ...validation, id },
-            },
-          });
-          store.event("project.updated", { id: p.id }, p.id);
-        } else if (!session.readOnly && !session.archivedAt)
-          domain.enqueue(
-            session,
-            domain.systemMessage(
-              session,
-              ownerProofFailure(definition, validation),
-              "edit",
-            ),
-            "turn",
-          );
-      });
-    })();
   }
   /** Saves the owner's definition although nothing proved it passes. */
   function flagForProject(s: Session, reason?: string) {
@@ -446,54 +323,37 @@ export function createActions(
       return value;
     });
   }
-  // Checks throw before any work starts, so a caller that lets the work run
-  // in the background still gets the refusal.
-  function environmentAction(
+  // Preparing and resetting run as operations the worker claims; the
+  // environment reports their progress. Sleeping is quick and runs now.
+  async function environmentAction(
     owner: string,
     id: string,
     action: "prepare" | "sleep" | "reset-data",
   ) {
     const s = domain.session(id, owner);
     domain.ensureNotProving(s);
-    if (action === "prepare")
-      ensure(
-        !s.activeExecutionId && s.writer !== "agent" && s.writer !== "delivery",
-        "Stop active work before preparing the environment",
-        409,
-      );
-    else
+    if (action === "sleep") {
       ensure(
         !s.activeExecutionId && !s.writer,
         "Pause active work and release manual control first",
         409,
       );
-    return updateEnvironment(
-      s,
-      action,
-      action === "prepare"
-        ? { project: domain.project(s.projectId, owner) }
-        : {},
-    );
+      const value = await call(s, "sleep");
+      return "status" in value ? recordEnvironment(s, value) : env(s);
+    }
+    domain.operations.request(s, action);
+    return env(s);
   }
-  function refreshPreview(owner: string, id: string) {
+  async function refreshPreview(owner: string, id: string) {
     const s = domain.session(id, owner);
-    domain.ensureNotProving(s);
-    ensure(
-      !s.activeExecutionId && (!s.writer || s.writer === "owner"),
-      "Stop active work before rebuilding preview",
-      409,
-    );
-    return call(s, "refresh", { force: true }).then((value) =>
-      store.transaction(() => {
-        const updated = store.put("environments", {
-          ...env(s),
-          ...value,
-          lastUsedAt: now(),
-        });
-        event(s, "environment.preview.updated", { id: s.id });
-        return updated;
-      }),
-    );
+    domain.operations.request(s, "refresh", { force: true });
+    return env(s);
+  }
+  async function saveData(owner: string, id: string) {
+    const s = domain.session(id, owner);
+    domain.project(s.projectId, owner);
+    domain.operations.request(s, "save-data");
+    return env(s);
   }
   // The connected GitHub account's repositories, for adding projects.
   async function githubRepositories() {
@@ -519,7 +379,9 @@ export function createActions(
     proveForProject,
     flagForProject,
     event,
-    updateEnvironment,
+    recordEnvironment,
+    prepareManual,
+    saveData,
     state,
     updateProject,
     retuneProject,

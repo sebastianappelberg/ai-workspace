@@ -1,0 +1,319 @@
+// Runs the selected native harness (Codex or Claude) once in an agent
+// container: the turn itself, or a fix round continuing the same conversation.
+// This is the only place the model is invoked.
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { projectTmpfs, type Runtime } from "./runtime.ts";
+import {
+  harnessArgs,
+  runWithCredentials,
+  stopSubscriptionContainer,
+  type WorkerConfig,
+} from "./execution.ts";
+import {
+  activityEvents,
+  claudeConversation,
+  codexConversation,
+  codexRolloutUsage,
+  parseProvider,
+  preInferenceAuthFailure,
+  progressEvent,
+  UsageMeter,
+  type ActivityEntry,
+  type ProviderResult,
+} from "./providers.ts";
+import { redact } from "./domain-error.ts";
+import { usageLine } from "../shared/usage.ts";
+import type {
+  EnvironmentDefinition,
+  ExecutionContext,
+  Job,
+  TokenUsage,
+} from "../shared/types.ts";
+
+export const agentContainer = (job: Job) =>
+  `workbench-exec-${job.execution.id}`;
+
+export interface HarnessRun {
+  code: number;
+  parsed: ProviderResult;
+  usage?: TokenUsage;
+  stderr: string;
+}
+export interface HarnessOptions {
+  config: WorkerConfig;
+  runtime: Runtime;
+  job: Job;
+  /** The agent's home: one per provider, or a fresh one per review. */
+  home: string;
+  /** Read-only context directory mounted at /context. */
+  context: string;
+  /** The checkout the agent sees, and its trusted Git directory. */
+  checkout: { repo: string; git: string };
+  definition: EnvironmentDefinition;
+  capability: string;
+  toolsUrl: string;
+  scope: string;
+  agentPath: string[];
+  /** Started immediately before the harness (milliseconds), for timings. */
+  turnStarted: number;
+  queuedMs?: number;
+  record: (entry: ActivityEntry) => void;
+  /** The streamed reply and progress, as the harness reports them. */
+  onReply: (reply: string) => void;
+  onProgress: (progress: string) => void;
+  /** The native conversation's identity, as soon as the harness reports it. */
+  onNative: (id: string) => void;
+  /** Checked before each credential attempt; throws when writes are no longer allowed. */
+  beforeAttempt: () => Promise<void>;
+  interrupted: () => boolean;
+  /** Where the redacted provider log is kept for diagnostics. */
+  log: string;
+  /** Filled with what the conversation held after the run. */
+  measured?: ExecutionContext;
+}
+
+/** A native conversation's log in an agent home. */
+function harnessLog(
+  home: string,
+  harness: "codex" | "claude",
+  id: string | undefined,
+) {
+  const root =
+    harness === "codex"
+      ? resolve(home, ".codex", "sessions")
+      : resolve(home, ".claude", "projects");
+  if (!id || !existsSync(root)) return;
+  try {
+    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(
+      (f) =>
+        harness === "codex"
+          ? f.endsWith(`-${id}.jsonl`)
+          : f === `${id}.jsonl` || f.endsWith(`/${id}.jsonl`),
+    );
+    return file ? readFileSync(resolve(root, file)) : undefined;
+  } catch (error) {
+    console.error(`Conversation log: ${redact(String(error))}`);
+  }
+}
+
+/** Runs the harness with `prompt`, continuing `native` when given. */
+export async function runHarness(
+  o: HarnessOptions,
+  prompt: string,
+  native: string | undefined,
+): Promise<HarnessRun> {
+  const e = o.job.execution;
+  const id = o.job.session.id;
+  // The conversation's log before the run separates it from earlier turns,
+  // and for Codex is the baseline of the run's usage.
+  const logBefore = native
+    ? harnessLog(o.home, e.harness, native)
+    : Buffer.alloc(0);
+  let latestReply = "",
+    nativeId: string | undefined,
+    stderr = "";
+  const providerRun = await runWithCredentials(
+    o.config,
+    e.harness,
+    o.home,
+    async (credentialAttempt) => {
+      if (credentialAttempt) {
+        latestReply = "";
+        nativeId = undefined;
+        stderr = "";
+        o.record({
+          kind: "event",
+          title: "Retrying authentication with the updated shared login",
+        });
+      }
+      await o.beforeAttempt();
+      const args = [
+        "run",
+        "--rm",
+        "--name",
+        agentContainer(o.job),
+        "--label",
+        `workbench.worker=${o.scope}`,
+        "--label",
+        "workbench.role=agent",
+        "--label",
+        `workbench.session=${id}`,
+        "--init",
+        "--user",
+        `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2048m",
+        "--read-only",
+        "--tmpfs",
+        projectTmpfs,
+        "--network",
+        o.runtime.name(id, "network"),
+        ...(process.env.WORKER_PUBLIC_URL
+          ? []
+          : ["--add-host", "host.docker.internal:host-gateway"]),
+        "-e",
+        "HOME=/home/agent",
+        "-e",
+        "CODEX_HOME=/home/agent/.codex",
+        "-e",
+        "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+        ...(await o.runtime.cacheArgs(o.job.project.id, o.definition.caches)),
+        ...o.agentPath,
+        ...Object.entries(o.definition.variables).flatMap(([key, value]) => [
+          "-e",
+          `${key}=${value}`,
+        ]),
+        "-e",
+        `WORKBENCH_CAPABILITY=${o.capability}`,
+        "-e",
+        `WORKBENCH_TOOLS_URL=${o.toolsUrl}`,
+        "--mount",
+        `type=bind,src=${o.checkout.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
+        "--mount",
+        `type=bind,src=${o.checkout.git},dst=/repo/.git,readonly`,
+        "--mount",
+        `type=bind,src=${o.home},dst=/home/agent`,
+        "--mount",
+        `type=bind,src=${o.context},dst=/context,readonly`,
+        "-w",
+        "/repo",
+        o.config.image,
+        ...harnessArgs({ ...e, sessionId: native }, prompt),
+      ];
+      const harnessStarted = Date.now();
+      let firstActivity = false;
+      let log = "",
+        lineBuffer = "";
+      const meter = new UsageMeter(e.harness);
+      o.record({
+        kind: "event",
+        title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
+        detail: JSON.stringify({
+          queuedMs: o.queuedMs,
+          launchMs: harnessStarted - o.turnStarted,
+        }),
+      });
+      const code = await new Promise<number>((done, reject) => {
+        const child = spawn("docker", args, {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.on("error", reject);
+        child.stdout.on("data", (b) => {
+          log = (log + b).slice(-2_000_000);
+          lineBuffer += b.toString();
+          const lines = lineBuffer.split("\n");
+          lineBuffer = lines.pop() || "";
+          for (const line of lines) {
+            meter.line(line);
+            for (const entry of activityEvents(e.harness, line)) {
+              if (
+                !firstActivity &&
+                ["thinking", "tool", "message"].includes(entry.kind)
+              ) {
+                firstActivity = true;
+                o.record({
+                  kind: "event",
+                  title: `First agent activity after ${Date.now() - harnessStarted} ms`,
+                  detail: JSON.stringify({
+                    launchMs: harnessStarted - o.turnStarted,
+                    firstActivityMs: Date.now() - harnessStarted,
+                  }),
+                });
+              }
+              o.record(entry);
+            }
+            const p = progressEvent(e.harness, line);
+            if (p.nativeId && p.nativeId !== nativeId) {
+              nativeId = p.nativeId;
+              o.onNative(nativeId);
+            }
+            if (p.reply !== undefined) {
+              latestReply = (
+                e.harness !== "claude"
+                  ? p.reply
+                  : latestReply
+                    ? latestReply + p.reply
+                    : p.reply.trimStart()
+              ).slice(-200_000);
+              o.onReply(latestReply);
+            }
+            if (p.progress) o.onProgress(p.progress);
+          }
+        });
+        child.stderr.on("data", (b) => {
+          stderr = (stderr + b).slice(-50_000);
+          const text = b.toString();
+          if (text.trim())
+            o.record({
+              kind: "event",
+              title: `stderr · ${text.trim().split("\n", 1)[0].slice(0, 280)}`,
+              detail: text,
+            });
+        });
+        child.on("close", (code) => {
+          meter.line(lineBuffer);
+          for (const entry of activityEvents(e.harness, lineBuffer))
+            o.record(entry);
+          o.record({ kind: "event", title: `Harness exited with code ${code}` });
+          done(code ?? 1);
+        });
+      });
+      return { code, log, meter };
+    },
+    {
+      container: agentContainer(o.job),
+      stop: () => stopSubscriptionContainer(agentContainer(o.job)),
+      report: (outcome) =>
+        o.record({
+          kind: ["writeback_failed", "termination_unconfirmed"].includes(
+            outcome,
+          )
+            ? "error"
+            : "event",
+          title: `Subscription credentials · ${outcome.replaceAll("_", " ")}`,
+          detail: JSON.stringify({ outcome, at: new Date().toISOString() }),
+        }),
+      retry: (run) => preInferenceAuthFailure(e.harness, run.log),
+      interrupted: o.interrupted,
+    },
+  );
+  const result = parseProvider(e.harness, providerRun.log);
+  result.nativeId ||= nativeId;
+  result.output ||= latestReply;
+  let usage: TokenUsage | undefined = providerRun.meter.usage();
+  const logAfter = harnessLog(o.home, e.harness, result.nativeId);
+  // A different conversation than the one resumed has no earlier part here.
+  const start = !native || result.nativeId === native ? logBefore?.length : 0;
+  // Codex reports the thread's running total; its rollout separates this run.
+  if (e.harness === "codex")
+    usage =
+      (logAfter &&
+        start !== undefined &&
+        codexRolloutUsage(
+          logAfter.subarray(0, start).toString("utf8"),
+          logAfter.subarray(start).toString("utf8"),
+        )) ||
+      (native ? undefined : usage);
+  if (logAfter && o.measured)
+    try {
+      o.measured.conversation = (
+        e.harness === "codex" ? codexConversation : claudeConversation
+      )(logAfter.toString("utf8"), start ?? 0);
+    } catch (error) {
+      console.error(`Conversation log: ${redact(String(error))}`);
+    }
+  if (usage)
+    o.record({
+      kind: "event",
+      title: `Used ${usageLine(usage)}`,
+      detail: JSON.stringify({ usage, context: o.measured }, null, 2),
+    });
+  writeFileSync(o.log, redact(providerRun.log + "\n" + stderr), {
+    mode: 0o600,
+  });
+  return { code: providerRun.code, parsed: result, usage, stderr };
+}

@@ -4,7 +4,7 @@ import { Runtime } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
 import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
 import { reviewVerdict } from "./providers.ts";
-import type { DeliveryTarget } from "./delivery.ts";
+import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
 const mainRef = "refs/remotes/workbench/main";
@@ -153,10 +153,22 @@ export async function reusableMainReview(
   }
 }
 
+/** Who the single commit a main merge lands as is authored by. */
+const squashIdentity = { name: "Workspace", email: "workspace@localhost" };
+export type Squash = NonNullable<DeliveryTarget["delivery"]["squash"]>;
+/**
+ * Pushes the independently reviewed code to GitHub's main as one commit on
+ * top of the main it was integrated with. The commit is recorded (`record`)
+ * before it is pushed, and is deterministic, so a retry after a lost response
+ * recognizes the push instead of publishing again. Afterwards the session
+ * continues from that commit; its earlier history stays reachable under
+ * refs/workbench/delivered/<delivery>.
+ */
 export async function publishMain(
   runtime: Runtime,
   target: DeliveryTarget,
   token: string,
+  record: (squash: Squash) => Promise<unknown>,
 ) {
   const { delivery: d, session: s } = target;
   ensure(
@@ -168,13 +180,15 @@ export async function publishMain(
     "Main merge has not been independently reviewed",
     409,
   );
+  const reviewedRevision = d.reviewedRevision,
+    mainRevision = d.mainRevision;
   ensure(
     s.writer === "delivery" && !s.activeExecutionId && !s.readOnly,
     "Delivery must hold the writable session",
     409,
   );
   ensure(
-    (await runtime.revision(s.id)) === d.reviewedRevision,
+    (await runtime.revision(s.id)) === reviewedRevision,
     "Files changed after independent review",
     409,
   );
@@ -193,31 +207,95 @@ export async function publishMain(
     ]);
     ensure(copy.code === 0, redact(copy.stderr));
     writeFileSync(resolve(git, "config"), trustedConfig);
+    const bare = (args: string[], options = {}) =>
+      runtime.run("git", ["--git-dir", git, ...args], options);
     const ancestry = async (ancestor: string, descendant: string) =>
-      (
-        await runtime.run("git", [
-          "--git-dir",
-          git,
-          "merge-base",
-          "--is-ancestor",
-          ancestor,
-          descendant,
-        ])
-      ).code === 0;
-    const merged = () => ({
-      status: "merged" as const,
-      revision: d.reviewedRevision,
-      // Compare against the main it replaced so the link shows every delivered commit.
-      commitUrl: `${repo.remote.replace(/\.git$/, "")}/compare/${d.mainRevision}...${d.reviewedRevision}`,
-    });
+      (await bare(["merge-base", "--is-ancestor", ancestor, descendant]))
+        .code === 0;
+    const tree = async (revision: string) =>
+      (await bare(["rev-parse", `${revision}^{tree}`])).stdout.trim();
+    const merged = async (revision: string) => {
+      await adoptMain(runtime, s.id, git, revision, d.id);
+      return {
+        status: "merged" as const,
+        revision,
+        // Compare against the main it replaced so the link shows the delivered change.
+        commitUrl: `${repo.remote.replace(/\.git$/, "")}/compare/${mainRevision}...${revision}`,
+      };
+    };
     let remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
     // Reconcile a push whose response was lost, including later commits on main.
-    if (await ancestry(d.reviewedRevision, remoteHead)) return merged();
     if (
-      remoteHead !== d.mainRevision ||
-      !(await ancestry(remoteHead, d.reviewedRevision))
+      d.squash?.reviewedRevision === reviewedRevision &&
+      (await ancestry(d.squash.revision, remoteHead))
+    )
+      return merged(d.squash.revision);
+    // Main already holds exactly this code: nothing to push.
+    if ((await tree(remoteHead)) === (await tree(reviewedRevision))) {
+      await record({
+        revision: remoteHead,
+        mainRevision,
+        reviewedRevision,
+        date: new Date().toISOString(),
+        message: "",
+      });
+      return merged(remoteHead);
+    }
+    if (
+      remoteHead !== mainRevision ||
+      !(await ancestry(remoteHead, reviewedRevision))
     )
       return { status: "integrating" as const, mainRevision: remoteHead };
+    // A retry of the same reviewed code on the same main recreates the
+    // identical commit from what was recorded.
+    const same =
+      d.squash?.mainRevision === mainRevision &&
+      d.squash.reviewedRevision === reviewedRevision
+        ? d.squash
+        : undefined;
+    const date = same?.date ?? new Date().toISOString();
+    const message =
+      same?.message ??
+      [target.commit?.subject || s.title, target.commit?.body?.trim()]
+        .filter(Boolean)
+        .join("\n\n");
+    const created = await bare(
+      [
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        `${reviewedRevision}^{tree}`,
+        "-p",
+        mainRevision,
+        "-F",
+        "-",
+      ],
+      {
+        input: message + "\n",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: squashIdentity.name,
+          GIT_AUTHOR_EMAIL: squashIdentity.email,
+          GIT_AUTHOR_DATE: date,
+          GIT_COMMITTER_NAME: squashIdentity.name,
+          GIT_COMMITTER_EMAIL: squashIdentity.email,
+          GIT_COMMITTER_DATE: date,
+        },
+      },
+    );
+    ensure(created.code === 0, redact(created.stderr || created.stdout));
+    const revision = created.stdout.trim();
+    ensure(
+      !same || same.revision === revision,
+      "The recorded merge commit could not be recreated; retry the merge",
+    );
+    await record({
+      revision,
+      mainRevision,
+      reviewedRevision,
+      date,
+      message,
+    });
     const push = await runtime.run(
       "git",
       [
@@ -230,14 +308,14 @@ export async function publishMain(
         git,
         "push",
         repo.remote,
-        `${d.reviewedRevision}:refs/heads/main`,
+        `${revision}:refs/heads/main`,
       ],
       { env: hostGitEnvironment(runtime.directory(s.id), token) },
     );
     // A normal push rejects concurrent divergent updates; never overwrite main.
     remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
-    if (await ancestry(d.reviewedRevision, remoteHead)) return merged();
-    if (remoteHead !== d.mainRevision)
+    if (await ancestry(revision, remoteHead)) return merged(revision);
+    if (remoteHead !== mainRevision)
       return { status: "integrating" as const, mainRevision: remoteHead };
     ensure(
       push.code === 0,
@@ -249,4 +327,45 @@ export async function publishMain(
   } finally {
     rmSync(git, { recursive: true, force: true });
   }
+}
+
+/**
+ * The session continues from the commit main now has. Its files are already
+ * that commit's (same tree), so only history moves; the earlier history stays
+ * reachable for its checkpoints.
+ */
+async function adoptMain(
+  runtime: Runtime,
+  id: string,
+  git: string,
+  revision: string,
+  deliveryId: string,
+) {
+  await runtime.lock(id, async () => {
+    await runtime.git(id, [
+      "fetch",
+      "--no-tags",
+      git,
+      `+${mainRef}:${mainRef}`,
+    ]);
+    const head = await runtime.git(id, ["rev-parse", "HEAD"]);
+    if (head === revision) return;
+    await runtime.git(id, [
+      "update-ref",
+      `refs/workbench/delivered/${deliveryId}`,
+      head,
+    ]);
+    const [headTree, mergedTree] = (
+      await runtime.git(id, [
+        "rev-parse",
+        `${head}^{tree}`,
+        `${revision}^{tree}`,
+      ])
+    ).split("\n");
+    // Different files would mean main moved past the session; leave them.
+    if (headTree !== mergedTree) return;
+    await runtime.git(id, ["reset", "--soft", revision]);
+    const state = runtime.state(id)!;
+    runtime.save(id, { ...state, revision, baseRevision: revision });
+  });
 }

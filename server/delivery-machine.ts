@@ -1,0 +1,316 @@
+// How a delivery moves when one of its steps (integration, independent review,
+// repair) ends, and what an owner-requested review-and-fix cycle runs next.
+// Pure functions: the domain looks up what they need and applies the result in
+// the same transaction that records the step's outcome.
+import type {
+  Delivery,
+  Execution,
+  Message,
+  ReviewVerdict,
+} from "../shared/types.ts";
+
+/** How a step ended, as the domain records it. */
+export interface StepOutcome {
+  executionId: string;
+  kind: Execution["kind"];
+  status: "succeeded" | "failed" | "paused";
+  error?: string;
+  question?: boolean;
+  revision?: string;
+  review?: ReviewVerdict;
+  mainRevision?: string;
+  conflictPaths?: string[];
+  /**
+   * A passing review of this session that the integrated code may reuse,
+   * already checked by the domain to belong to the session and to have passed.
+   */
+  reusableReview?: { executionId: string; verdict: ReviewVerdict };
+}
+/** The step to queue next, as a system message in the session. */
+export interface NextStep {
+  kind: "review" | "repair";
+  content: string;
+  intent: Message["intent"];
+}
+export interface Transition {
+  delivery: Delivery;
+  next?: NextStep;
+  /** The session waits on the owner's reply. */
+  question?: boolean;
+}
+
+const review = (content: string): NextStep => ({
+  kind: "review",
+  content,
+  intent: "review",
+});
+const repair = (content: string): NextStep => ({
+  kind: "repair",
+  content,
+  intent: "edit",
+});
+
+/** The delivery after one of its steps ended. */
+export function afterStep(
+  d: Delivery,
+  step: StepOutcome,
+  sessionTitle: string,
+): Transition {
+  if (step.status !== "succeeded") {
+    const conflicts =
+      step.kind === "integration" && d.mode === "merge_main"
+        ? step.conflictPaths || []
+        : d.conflictPaths;
+    return {
+      delivery: {
+        ...d,
+        status: "blocked",
+        conflictPaths: conflicts,
+        awaitingStep: conflicts?.length ? "integration" : d.awaitingStep,
+        error: `${step.error || "Delivery execution did not finish"}${
+          conflicts?.length
+            ? ". Merge conflicts remain; reply in Build mode to continue resolving them, or retry the merge."
+            : ""
+        }`,
+      },
+    };
+  }
+  if (step.kind === "integration" && d.mode === "merge_main")
+    return afterIntegration(d, step);
+  if (step.kind === "review") return afterReview(d, step, sessionTitle);
+  if (step.kind === "repair" && d.mode === "merge_main" && step.question)
+    return {
+      delivery: {
+        ...d,
+        status: "awaiting_input",
+        awaitingStep: "repair",
+        error:
+          "The repair needs your decision. Reply in Build mode to continue the merge.",
+      },
+      question: true,
+    };
+  if (step.kind === "repair")
+    return {
+      delivery: { ...d, status: "reviewing", reviewedRevision: undefined },
+      next: review("Independently review the revised change."),
+    };
+  return { delivery: d };
+}
+
+function afterIntegration(d: Delivery, step: StepOutcome): Transition {
+  const integrated: Delivery = {
+    ...d,
+    mainRevision: step.mainRevision,
+    conflictPaths: step.conflictPaths || [],
+    awaitingStep: undefined,
+    reviewedRevision: undefined,
+    reviewReused: false,
+  };
+  if (step.question || step.conflictPaths?.length)
+    return {
+      delivery: {
+        ...integrated,
+        status: "awaiting_input",
+        awaitingStep: "integration",
+        error:
+          "Conflict resolution needs your input. Reply in Build mode to continue the merge.",
+      },
+      question: true,
+    };
+  if (!step.mainRevision || !step.revision)
+    return {
+      delivery: {
+        ...integrated,
+        status: "blocked",
+        error:
+          "Integration did not return a main revision and a completed checkpoint",
+      },
+    };
+  const reused = step.reusableReview;
+  if (reused)
+    return {
+      delivery: {
+        ...integrated,
+        status: "ready",
+        reviewedRevision: step.revision,
+        revision: step.revision,
+        reviewExecutionId: reused.executionId,
+        reviewReused: true,
+        findings: [],
+        notes: reused.verdict.notes,
+        summary: reused.verdict.summary,
+        validation: reused.verdict.validation,
+        error: undefined,
+      },
+    };
+  return {
+    delivery: { ...integrated, status: "reviewing", error: undefined },
+    next: review(
+      "Independently review the integrated changes against the current GitHub main revision before the authorized direct main push.",
+    ),
+  };
+}
+
+function afterReview(
+  d: Delivery,
+  step: StepOutcome,
+  sessionTitle: string,
+): Transition {
+  const verdict = step.review;
+  if (verdict?.passed && verdict.findings.length === 0 && step.revision)
+    return {
+      delivery: {
+        ...d,
+        status: "ready",
+        reviewedRevision: step.revision,
+        revision: step.revision,
+        reviewExecutionId: step.executionId,
+        reviewReused: false,
+        findings: [],
+        notes: verdict.notes,
+        summary: verdict.summary ?? verdict.notes?.[0] ?? sessionTitle,
+        validation:
+          verdict.validation ??
+          verdict.notes?.filter((note) =>
+            /^(checks|validation|tests)\b/i.test(note),
+          ),
+        error: undefined,
+      },
+    };
+  // A missing or contradictory verdict stops without repairing anything.
+  if (
+    !verdict ||
+    !step.revision ||
+    verdict.passed ||
+    !verdict.findings.length
+  )
+    return {
+      delivery: {
+        ...d,
+        status: "blocked",
+        reviewedRevision: undefined,
+        error:
+          "Reviewer returned an incomplete or inconsistent verdict. Retry review; no code repair was attempted.",
+        findings: [],
+        notes: verdict?.notes,
+      },
+    };
+  if (d.repairs < d.maxRepairs) {
+    const findings = verdict.findings;
+    return {
+      delivery: {
+        ...d,
+        status: "repairing",
+        repairs: d.repairs + 1,
+        findings,
+        reviewedRevision: undefined,
+        notes: verdict.notes,
+        error: undefined,
+      },
+      next: repair(
+        `Repair these review findings within the owner's requested scope:\n${findings.join("\n")}`,
+      ),
+    };
+  }
+  return {
+    delivery: {
+      ...d,
+      status: "blocked",
+      findings: verdict.findings,
+      reviewedRevision: undefined,
+      notes: verdict.notes,
+      error:
+        "Blocking findings remain after one repair. Review and retry when ready.",
+    },
+  };
+}
+
+/**
+ * An owner's review-and-fix cycle without a delivery: blocking findings get
+ * one repair, and the repair gets one independent verification.
+ */
+export function afterReviewFixStep(step: StepOutcome): NextStep | undefined {
+  if (step.status !== "succeeded") return;
+  if (
+    step.kind === "review" &&
+    step.revision &&
+    step.review &&
+    !step.review.passed &&
+    step.review.findings.length
+  )
+    return repair(
+      `Fix only these blocking review findings within the existing scope. Leave non-blocking observations and owner decisions unchanged:\n${step.review.findings.join("\n")}`,
+    );
+  if (step.kind === "repair")
+    return review(
+      "Independently verify the revised current changes. This ends the requested review-and-fix cycle; remaining findings are for the owner.",
+    );
+}
+
+/** What a worker may report about a delivery, and with which lease. */
+export interface PublicationUpdate {
+  leaseToken?: string;
+  status?:
+    | "integrating"
+    | "draft"
+    | "checks"
+    | "blocked"
+    | "owner_review"
+    | "merged"
+    | "closed";
+  revision?: string;
+  prUrl?: string;
+  descriptionUpdateRequested?: false;
+  descriptionError?: string;
+}
+/**
+ * Why a worker's report about a delivery is refused, if it is: publishing
+ * results need the publication lease and the reviewed revision; observing a
+ * published PR and updating its description need neither.
+ */
+export function publicationRefusal(
+  d: Delivery,
+  update: PublicationUpdate,
+  holdsLease: boolean,
+): string | undefined {
+  // Once published, nobody but the lease holder may report on the publication.
+  if (d.leaseToken && !holdsLease)
+    return "Delivery publication lease is no longer valid";
+  if (!update.status) {
+    const fields = Object.keys(update).filter((k) => k !== "leaseToken");
+    if (
+      update.descriptionUpdateRequested !== false ||
+      !fields.every((k) =>
+        ["descriptionUpdateRequested", "descriptionError"].includes(k),
+      )
+    )
+      return "Delivery status is required";
+    return;
+  }
+  if (update.status === "integrating" && d.mode !== "merge_main")
+    return "Only a main delivery can reintegrate";
+  if (
+    d.mode === "merge_main" &&
+    (update.status === "merged" || update.status === "integrating")
+  ) {
+    if (d.status !== "ready" || !d.reviewedRevision || !holdsLease)
+      return "Main delivery revision is no longer approved";
+    // A main merge lands as the single commit recorded before pushing it.
+    if (
+      update.status === "merged" &&
+      (!d.squash ||
+        d.squash.reviewedRevision !== d.reviewedRevision ||
+        update.revision !== d.squash.revision)
+    )
+      return "Main delivery revision is no longer approved";
+  }
+  if (
+    update.prUrl &&
+    !d.prUrl &&
+    (d.status !== "ready" ||
+      !d.reviewedRevision ||
+      update.revision !== d.reviewedRevision ||
+      !holdsLease)
+  )
+    return "Delivery revision is no longer approved";
+}

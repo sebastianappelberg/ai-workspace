@@ -23,42 +23,30 @@ import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
 import { limitResetAt } from "../shared/quotas.ts";
-export class DomainError extends Error {
-  constructor(
-    message: string,
-    public status = 400,
-  ) {
-    super(message);
-  }
-}
-export function ensure(
-  value: unknown,
-  message: string,
-  status = 400,
-): asserts value {
-  if (!value) throw new DomainError(message, status);
-}
+import { DomainError, ensure, redact } from "./domain-error.ts";
+import { createOperations, type Operations } from "./operations.ts";
+import {
+  grantLease,
+  leaseExpired,
+  leaseHeld,
+  releasedLease,
+  renewLease,
+  requireLease,
+} from "./leases.ts";
+import {
+  afterReviewFixStep,
+  afterStep,
+  publicationRefusal,
+  type PublicationUpdate,
+} from "./delivery-machine.ts";
+import {
+  turnStateSchema,
+  type DeliveryTarget,
+  type TurnState,
+  type Work,
+} from "./protocol.ts";
+export { DomainError, ensure, redact };
 export const ACTIVITY_LIMIT = 5000;
-export function redact(value: string) {
-  return value
-    .replace(
-      /(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[^\s"']+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g,
-      "[redacted]",
-    )
-    .replace(
-      /(["']?(?:access_token|refresh_token|accessToken|refreshToken|password|secret|worker_token|delivery_token|api_key)["']?\s*[=:]\s*)["']?[^"'\s,;}]+["']?/gi,
-      "$1[redacted]",
-    )
-    .replace(
-      /(\b(?:workbench_owner_token|x-workbench-owner)\b["']?\s*[=:]\s*["']?)(?:\[redacted\]|[^"'\s,;}\]]+)/gi,
-      "$1[redacted]",
-    )
-    .replace(
-      /https?:\/\/[^\s"']+\/(?:auth\/local|__auth)\?[^\s"']+/gi,
-      "[redacted sign-in link]",
-    )
-    .replace(/https:\/\/[^\s/@]+@/g, "https://[redacted]@");
-}
 /** An ordinary turn learns of a requested delivery it doesn't carry out. */
 function pendingDelivery(d?: Delivery) {
   return (
@@ -115,29 +103,15 @@ export function inferIntent(text: string): Message["intent"] {
 }
 const redactParts = <T extends { name: string }>(parts: T[]) =>
   parts.map((part) => ({ ...part, name: redact(part.name) }));
-// Shared by every Domain over the same store in this process.
-const provingByStore = new WeakMap<Store, Map<string, string>>(),
-  proofsRecovered = new WeakSet<Store>();
 export class Domain {
-  /**
-   * Owner proofs running in this process, by session. While one runs, the
-   * session's turns wait and its environment cannot be changed, so the proof
-   * certifies only what it tested.
-   */
-  get proving() {
-    let proving = provingByStore.get(this.store);
-    if (!proving) provingByStore.set(this.store, (proving = new Map()));
-    return proving;
-  }
-  /** Refuses a change to a session's environment while a proof runs. */
+  /** Long environment operations the owner requested (server/operations.ts). */
+  readonly operations: Operations;
+  /** Refuses a change to a session's environment while an operation runs. */
   ensureNotProving(s: Session) {
-    ensure(
-      !this.proving.has(s.id),
-      "The environment definition is being validated; wait for it to finish",
-      409,
-    );
+    this.operations.ensureIdle(s);
   }
   constructor(public store: Store) {
+    this.operations = createOperations(store, this);
     if (!store.get("settings", "settings"))
       store.put("settings", {
         ...entity("settings"),
@@ -838,6 +812,175 @@ export class Domain {
     this.store.event("delivery.updated", value, s.projectId, s.id);
     return value;
   }
+  /** Deliveries the worker publishes, observes or describes. */
+  deliveryTargets(ownerLogin?: string): DeliveryTarget[] {
+    return this.store
+      .list("deliveries", { limit: 500 })
+      .filter(
+        (d) =>
+          ["ready", "draft", "checks", "owner_review"].includes(d.status) ||
+          d.descriptionUpdateRequested === true,
+      )
+      .map((d) => this.deliveryTarget(d, ownerLogin));
+  }
+  private deliveryTarget(d: Delivery, ownerLogin?: string): DeliveryTarget {
+    const s = this.store.require("sessions", d.sessionId);
+    return {
+      delivery: d,
+      session: s,
+      project: this.store.require("projects", d.projectId),
+      environment: this.store.require("environments", d.sessionId),
+      ownerLogin,
+      ...(d.mode === "merge_main" && { commit: this.squashMessage(s, d) }),
+    };
+  }
+  /**
+   * A main merge lands as one commit: its subject is the latest commit
+   * subject the session's agent chose for its own work, and its body the
+   * running summary of everything the session changed.
+   */
+  private squashMessage(s: Session, d: Delivery) {
+    const subject =
+      this.store
+        .list("executions", { sessionId: s.id, newest: true, limit: 500 })
+        .filter((e) => e.kind === "turn" && e.status === "succeeded")
+        .map((e) => this.turnOf(e).commitMessage)
+        .find(Boolean) ?? s.title;
+    const summary = this.store.latestArtifact(s.id, "summary")?.content;
+    return {
+      subject: subject.replace(/\s+/g, " ").trim().slice(0, 100),
+      body: redact(summary || d.summary || "").slice(0, 20_000),
+    };
+  }
+  /** The worker takes the session's writer to publish a reviewed delivery. */
+  claimDelivery(id: string, ownerLogin?: string) {
+    return this.store.transaction(() => {
+      this.recover();
+      const d = this.store.require("deliveries", id),
+        s = this.store.require("sessions", d.sessionId);
+      ensure(
+        d.status === "ready" &&
+          d.reviewedRevision &&
+          d.requestedBy === s.ownerId &&
+          !s.readOnly &&
+          !d.leaseToken &&
+          (d.mode !== "merge_main" || d.mainRevision) &&
+          (d.mode !== "merge_main" ||
+            !this.store.list("executions", {
+              sessionId: s.id,
+              status: "queued",
+              limit: 1,
+            }).length) &&
+          !s.writer &&
+          !s.activeExecutionId &&
+          !this.operations.open(s.id),
+        "Delivery is not ready",
+        409,
+      );
+      const lease = grantLease();
+      const claimed = this.store.put("deliveries", { ...d, ...lease });
+      this.store.put("sessions", { ...s, writer: "delivery" });
+      this.store.event("delivery.publishing", { id: d.id }, s.projectId, s.id);
+      return { ...this.deliveryTarget(claimed, ownerLogin), ...lease };
+    });
+  }
+  /** Publication renews its lease while it pushes and calls GitHub. */
+  renewDelivery(id: string, token: string) {
+    return this.store.transaction(() => {
+      const d = this.store.require("deliveries", id),
+        s = this.store.require("sessions", d.sessionId);
+      requireLease(d, token, "Delivery");
+      ensure(
+        d.status === "ready" && s.writer === "delivery",
+        "Delivery no longer holds the session writer",
+        409,
+      );
+      this.store.put("deliveries", { ...d, ...renewLease() });
+      return { ok: true as const };
+    });
+  }
+  /** The squash commit, recorded before the push so a lost response is recognized. */
+  recordSquash(
+    id: string,
+    token: string,
+    squash: NonNullable<Delivery["squash"]>,
+  ) {
+    return this.store.transaction(() => {
+      const d = this.store.require("deliveries", id);
+      requireLease(d, token, "Delivery");
+      ensure(
+        d.mode === "merge_main" &&
+          d.status === "ready" &&
+          squash.reviewedRevision === d.reviewedRevision &&
+          squash.mainRevision === d.mainRevision,
+        "Main delivery revision is no longer approved",
+        409,
+      );
+      this.store.put("deliveries", { ...d, squash });
+      return { ok: true as const };
+    });
+  }
+  /** What the worker reports from publishing or observing a delivery. */
+  updateDelivery(
+    id: string,
+    b: PublicationUpdate & Partial<Delivery>,
+  ): Delivery {
+    return this.store.transaction(() => {
+      const d = this.store.require("deliveries", id),
+        s = this.store.require("sessions", d.sessionId);
+      const holds = leaseHeld(d, b.leaseToken);
+      const refusal = publicationRefusal(d, b, holds);
+      ensure(!refusal, refusal!, 409);
+      // Publication results also need the session as the claim left it.
+      if (
+        (d.mode === "merge_main" &&
+          (b.status === "merged" || b.status === "integrating")) ||
+        (b.prUrl && !d.prUrl)
+      )
+        ensure(
+          d.requestedBy === s.ownerId &&
+            s.writer === "delivery" &&
+            !s.activeExecutionId &&
+            !s.readOnly,
+          "Delivery revision is no longer approved",
+          409,
+        );
+      const { leaseToken: _, ...fields } = b;
+      if (b.status === "integrating") {
+        this.store.put("deliveries", { ...d, ...releasedLease });
+        return this.reintegrateMain(d.id, b.mainRevision);
+      }
+      const value = this.store.put(
+        "deliveries",
+        b.status
+          ? { ...d, ...fields, ...releasedLease }
+          : {
+              ...d,
+              descriptionUpdateRequested: false,
+              descriptionError: b.descriptionError,
+            },
+      );
+      if (b.status) {
+        if (s.writer === "delivery")
+          this.store.put("sessions", {
+            ...s,
+            writer: null,
+            ...(d.mode === "merge_main" && b.status === "merged"
+              ? { status: "idle" as const }
+              : {}),
+          });
+        // The session continues from the merged commit: its changes are on main.
+        if (d.mode === "merge_main" && b.status === "merged" && d.squash)
+          this.store.put("environments", {
+            ...this.store.require("environments", s.id),
+            revision: d.squash.revision,
+            baseRevision: d.squash.revision,
+          });
+      }
+      this.store.event("delivery.updated", value, s.projectId, s.id);
+      return value;
+    });
+  }
   /** Workspace sessions deliver other sessions' work, never their own scratch checkout. */
   private ensureDeliverable(s: Session) {
     ensure(
@@ -956,100 +1099,168 @@ export class Domain {
       this.store.event("session.updated", { id }, s.projectId, id);
     });
   }
+  /**
+   * The next work for the worker: an owner's environment operation first, then
+   * the next turn within capacity, spread across projects.
+   */
+  claimWork(): Work | null {
+    return this.store.transaction(() => {
+      this.recover();
+      const operation = this.operations.claim();
+      if (operation) return { kind: "operation" as const, job: operation };
+      const job = this.claim();
+      return job ? { kind: "turn" as const, job } : null;
+    });
+  }
+  /** The next turn within capacity, spread across projects. */
   claim(): Job | null {
     return this.store.transaction(() => {
       this.recover();
       this.resumeLimited();
-      const running = this.store.list("executions", {
-        status: "running",
-        limit: 500,
-      });
-      if (running.length >= this.store.require("settings", "settings").capacity)
-        return null;
-      const load = new Map<string, number>();
-      for (const e of running)
-        load.set(e.projectId, (load.get(e.projectId) || 0) + 1);
-      const queue = this.store
-        .list("executions", { status: "queued", limit: 500 })
-        .sort(
-          (a, b) =>
-            (load.get(a.projectId) || 0) - (load.get(b.projectId) || 0) ||
-            a.createdAt.localeCompare(b.createdAt),
-        );
-      // Sessions whose next turn has no model yet keep their order until
-      // the worker's catalog or Settings supplies one.
-      const awaitingModel = new Set<string>();
-      for (let e of queue) {
-        let s = this.store.require("sessions", e.sessionId);
-        const resolved = this.resolveModel(e, e.kind);
-        if (awaitingModel.has(s.id) || !resolved.model.trim()) {
-          awaitingModel.add(s.id);
-          continue;
-        }
-        if (
-          s.writer ||
-          s.activeExecutionId ||
-          // A turn starts once the owner's proof has finished.
-          this.proving.has(s.id) ||
-          s.status === "paused" ||
-          s.status === "blocked" ||
-          s.archivedAt ||
-          this.store.require("projects", s.projectId).archivedAt
-        )
-          continue;
-        if (s.readOnly && e.editable) {
-          this.store.put("executions", {
-            ...e,
-            status: "paused",
-            error: "Read-only lock prevents this queued edit",
-          });
-          this.store.put("sessions", { ...s, status: "paused" });
-          this.store.event("execution.paused", { id: e.id }, s.projectId, s.id);
-          continue;
-        }
-        if (e.editable) this.invalidate(s);
-        const { harness, model, effort } = resolved;
-        e = {
-          ...e,
-          harness,
-          model,
-          effort,
-          status: "running",
-          attempt: e.attempt + 1,
-          leaseToken: randomBytes(32).toString("hex"),
-          leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
-          progress: "Preparing session",
-        };
-        this.store.put("executions", e);
-        // The job carries the claimed session so delivery checks see the agent writer.
-        s = this.store.put("sessions", {
-          ...s,
-          status: "working",
-          writer: "agent",
-          activeExecutionId: e.id,
-        });
-        this.store.event(
-          "execution.started",
-          this.publicExecution(e),
-          s.projectId,
-          s.id,
-        );
-        const p = this.store.require("projects", s.projectId);
-        return {
-          execution: e,
-          session: s,
-          project: p,
-          environment: this.store.require("environments", s.id),
-          messages: this.store.transcript(s.id, e.messageId),
-          artifacts: this.store.latestArtifacts(s.id, 100),
-          summary: this.store.latestArtifact(s.id, "summary"),
-          delivery: e.deliveryId
-            ? this.store.require("deliveries", e.deliveryId)
-            : undefined,
-          ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
-        };
-      }
+      return this.claimTurn();
+    });
+  }
+  private claimTurn(): Job | null {
+    const running = this.store.list("executions", {
+      status: "running",
+      limit: 500,
+    });
+    if (running.length >= this.store.require("settings", "settings").capacity)
       return null;
+    const load = new Map<string, number>();
+    for (const e of running)
+      load.set(e.projectId, (load.get(e.projectId) || 0) + 1);
+    const queue = this.store
+      .list("executions", { status: "queued", limit: 500 })
+      .sort(
+        (a, b) =>
+          (load.get(a.projectId) || 0) - (load.get(b.projectId) || 0) ||
+          a.createdAt.localeCompare(b.createdAt),
+      );
+    // Sessions whose next turn has no model yet keep their order until
+    // the worker's catalog or Settings supplies one.
+    const awaitingModel = new Set<string>();
+    for (let e of queue) {
+      let s = this.store.require("sessions", e.sessionId);
+      const resolved = this.resolveModel(e, e.kind);
+      if (awaitingModel.has(s.id) || !resolved.model.trim()) {
+        awaitingModel.add(s.id);
+        continue;
+      }
+      if (
+        s.writer ||
+        s.activeExecutionId ||
+        // A turn starts once the owner's environment operation has finished.
+        this.operations.open(s.id) ||
+        s.status === "paused" ||
+        s.status === "blocked" ||
+        s.archivedAt ||
+        this.store.require("projects", s.projectId).archivedAt
+      )
+        continue;
+      if (s.readOnly && e.editable) {
+        this.store.put("executions", {
+          ...e,
+          status: "paused",
+          error: "Read-only lock prevents this queued edit",
+        });
+        this.store.put("sessions", { ...s, status: "paused" });
+        this.store.event("execution.paused", { id: e.id }, s.projectId, s.id);
+        continue;
+      }
+      if (e.editable) this.invalidate(s);
+      const { harness, model, effort } = resolved;
+      e = {
+        ...e,
+        harness,
+        model,
+        effort,
+        status: "running",
+        attempt: e.attempt + 1,
+        ...grantLease(),
+        progress: "Preparing session",
+      };
+      this.store.put("executions", e);
+      // The job carries the claimed session so delivery checks see the agent writer.
+      s = this.store.put("sessions", {
+        ...s,
+        status: "working",
+        writer: "agent",
+        activeExecutionId: e.id,
+      });
+      this.store.event(
+        "execution.started",
+        this.publicExecution(e),
+        s.projectId,
+        s.id,
+      );
+      const p = this.store.require("projects", s.projectId);
+      return {
+        execution: e,
+        session: s,
+        project: p,
+        environment: this.store.require("environments", s.id),
+        messages: this.store.transcript(s.id, e.messageId),
+        artifacts: this.store.latestArtifacts(s.id, 100),
+        summary: this.store.latestArtifact(s.id, "summary"),
+        delivery: e.deliveryId
+          ? this.store.require("deliveries", e.deliveryId)
+          : undefined,
+        ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
+        continuation: this.continuation(e),
+      };
+    }
+    return null;
+  }
+  /**
+   * The native conversation a turn continues: a retry resumes its own; a new
+   * turn resumes the session's latest conversation on the same provider,
+   * with the messages and artifacts that conversation was already given.
+   * Reviews always start fresh, and a conversation once abandoned is never
+   * resumed again.
+   */
+  private continuation(e: Execution): Job["continuation"] {
+    if (e.kind === "review") return;
+    // Most recently active first: a resumed older turn continued its conversation.
+    const history = this.store
+      .list("executions", { sessionId: e.sessionId, newest: true, limit: 500 })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((x) => ({ execution: x, turn: this.turnOf(x) }));
+    const abandoned = new Set(
+      history
+        .filter(({ turn }) => turn.abandoned?.harness === e.harness)
+        .map(({ turn }) => turn.abandoned!.id),
+    );
+    const retry = e.attempt > 1;
+    for (const { execution, turn } of history) {
+      if (retry !== (execution.id === e.id)) continue;
+      if (
+        execution.kind === "review" ||
+        turn.native?.harness !== e.harness
+      )
+        continue;
+      if (abandoned.has(turn.native.id)) return;
+      return {
+        nativeId: turn.native.id,
+        // A retry rebuilds the full context; a new turn adds only what is new.
+        ...(!retry && turn.context && { history: turn.context }),
+      };
+    }
+  }
+  /** A turn's saved progress; an unreadable record counts as none. */
+  turnOf(e: Execution): TurnState {
+    const parsed = turnStateSchema.safeParse(e.turn ?? {});
+    return parsed.success ? parsed.data : {};
+  }
+  /** Saves what a running turn has done so far, merged into what it saved before. */
+  saveTurn(id: string, token: string, turn: TurnState) {
+    return this.store.transaction(() => {
+      const e = this.leased(id, token);
+      this.store.put("executions", {
+        ...e,
+        turn: turnStateSchema.parse({ ...this.turnOf(e), ...turn }),
+      });
+      return { ok: true as const };
     });
   }
   /**
@@ -1091,32 +1302,18 @@ export class Domain {
       );
     }
   }
+  /**
+   * Work whose worker stopped renewing its lease: operations fail, a
+   * publication blocks its delivery for the owner to check GitHub, and a turn
+   * pauses, or, when its model already finished, resumes once by itself.
+   */
   recover() {
-    // A proof interrupted by an application restart never completes.
-    if (!proofsRecovered.has(this.store)) {
-      proofsRecovered.add(this.store);
-      for (const env of this.store.list("environments", { limit: 10_000 }))
-        if (
-          env.validation?.status === "running" &&
-          !this.proving.has(env.sessionId)
-        )
-          this.store.put("environments", {
-            ...env,
-            validation: {
-              ...env.validation,
-              status: "failed",
-              output:
-                "Validation was interrupted before it finished. Save the definition again.",
-              at: now(),
-            },
-          });
-    }
+    this.operations.recover();
     for (const d of this.store.list("deliveries", {
       status: "ready",
       limit: 500,
-    })) {
-      const lease = this.store.get("meta", `delivery-lease:${d.id}`);
-      if (lease && JSON.parse(lease.value).expires < Date.now()) {
+    }))
+      if (leaseExpired(d)) {
         const s = this.store.require("sessions", d.sessionId);
         this.store.put("sessions", {
           ...s,
@@ -1124,25 +1321,46 @@ export class Domain {
         });
         this.store.put("deliveries", {
           ...d,
+          ...releasedLease,
           status: "blocked",
           error:
             "Delivery was interrupted; review remote state before retrying",
         });
-        this.store.remove("meta", lease.id);
         this.store.event("delivery.blocked", { id: d.id }, s.projectId, s.id);
       }
-    }
     for (const e of this.store.list("executions", {
       status: "running",
       limit: 500,
     }))
-      if (Date.parse(e.leaseExpiresAt || "") < Date.now()) {
+      if (leaseExpired(e)) {
         const s = this.store.require("sessions", e.sessionId);
+        if (this.autoResumable(e, s)) {
+          this.store.put("executions", {
+            ...e,
+            ...releasedLease,
+            status: "queued",
+            autoResumes: (e.autoResumes ?? 0) + 1,
+            progress: "Resuming automatically after the worker stopped",
+          });
+          this.store.put("sessions", {
+            ...s,
+            status: "queued",
+            writer: null,
+            activeExecutionId: undefined,
+          });
+          this.store.event(
+            "session.resumed",
+            { id: s.id, automatic: true, execution: e.id },
+            s.projectId,
+            s.id,
+          );
+          continue;
+        }
         this.store.put("executions", {
           ...e,
+          ...releasedLease,
           status: "paused",
           error: "Worker lease expired; resume to reconcile saved results",
-          leaseToken: undefined,
         });
         this.store.put("sessions", {
           ...s,
@@ -1168,12 +1386,26 @@ export class Domain {
     // left waiting on a step that is no longer queued or running.
     this.reconcileDeliveries();
   }
+  /**
+   * A turn whose model already finished loses nothing by running again: the
+   * worker continues with its saved result, without asking the model. It
+   * resumes once; a stop the owner asked for, or one that repeats, waits.
+   */
+  private autoResumable(e: Execution, s: Session) {
+    return (
+      !!this.turnOf(e).provider &&
+      !e.interruptRequested &&
+      (e.autoResumes ?? 0) < 1 &&
+      s.writer !== "handoff" &&
+      !(s.readOnly && e.editable) &&
+      !s.archivedAt &&
+      !this.store.require("projects", s.projectId).archivedAt
+    );
+  }
   leased(id: string, token: string) {
     const e = this.store.require("executions", id);
     ensure(
-      e.status === "running" &&
-        e.leaseToken === token &&
-        Date.parse(e.leaseExpiresAt || "") > Date.now(),
+      e.status === "running" && leaseHeld(e, token),
       "Execution lease is no longer valid",
       409,
     );
@@ -1187,8 +1419,7 @@ export class Domain {
     activity: { kind: ActivityKind; title: string; detail?: string }[] = [],
   ) {
     return this.store.transaction(() => {
-      const e = this.leased(id, token);
-      e.leaseExpiresAt = new Date(Date.now() + 90_000).toISOString();
+      const e = { ...this.leased(id, token), ...renewLease() };
       if (progress) e.progress = redact(progress).slice(-2000);
       // Entries are numbered from zero so readers can page with the count they hold.
       for (const a of activity) {
@@ -1292,6 +1523,7 @@ export class Domain {
             }
           : e.context,
         error: redact(result.error || "").slice(-5000) || undefined,
+        ...releasedLease,
         // A provider limit retries when its exhausted quota window resets;
         // the worker's backoff applies only when no reset time is known.
         retryAt:
@@ -1299,8 +1531,6 @@ export class Domain {
             ? (limitResetAt(this.store.get("quotas", e.harness), e) ??
               result.retryAt)
             : undefined,
-        leaseToken: undefined,
-        leaseExpiresAt: undefined,
       });
       const prior = this.store.get("messages", `reply-${id}`);
       const m = this.store.put("messages", {
@@ -1364,228 +1594,47 @@ export class Domain {
         s.status = "review";
       }
       this.store.put("sessions", s);
+      const step = {
+        executionId: id,
+        kind: e.kind,
+        status: result.status,
+        error: result.error,
+        question: result.question,
+        revision: result.revision,
+        review: result.review,
+        mainRevision: result.mainRevision,
+        conflictPaths: result.conflictPaths,
+        reusableReview: this.reusableReview(s, result.reusedReviewId),
+      };
       if (e.deliveryId) {
-        let d = this.store.require("deliveries", e.deliveryId);
-        if (result.status !== "succeeded") {
-          const conflicts =
-            e.kind === "integration" && d.mode === "merge_main"
-              ? result.conflictPaths || []
-              : d.conflictPaths;
-          d = {
-            ...d,
-            status: "blocked",
-            conflictPaths: conflicts,
-            awaitingStep: conflicts?.length ? "integration" : d.awaitingStep,
-            error: `${result.error || "Delivery execution did not finish"}${
-              conflicts?.length
-                ? ". Merge conflicts remain; reply in Build mode to continue resolving them, or retry the merge."
-                : ""
-            }`,
-          };
-        } else if (e.kind === "integration" && d.mode === "merge_main") {
-          d = {
-            ...d,
-            mainRevision: result.mainRevision,
-            conflictPaths: result.conflictPaths || [],
-            awaitingStep: undefined,
-            reviewedRevision: undefined,
-            reviewReused: false,
-          };
-          if (result.question || result.conflictPaths?.length) {
-            d = {
-              ...d,
-              status: "awaiting_input",
-              awaitingStep: "integration",
-              error:
-                "Conflict resolution needs your input. Reply in Build mode to continue the merge.",
-            };
-            this.store.put("sessions", { ...s, status: "question" });
-          } else if (result.mainRevision && result.revision) {
-            const artifact =
-              result.reusedReviewId &&
-              this.store.get("artifacts", result.reusedReviewId);
-            const source =
-              artifact &&
-              artifact.executionId &&
-              this.store.get("executions", artifact.executionId);
-            const review = artifact
-              ? reviewVerdict(artifact.content)
-              : undefined;
-            // An unusable claim falls back to a fresh review instead of blocking delivery.
-            const reusable =
-              artifact &&
-              artifact.sessionId === s.id &&
-              artifact.kind === "review" &&
-              artifact.revision &&
-              source &&
-              source.sessionId === s.id &&
-              source.kind === "review" &&
-              source.status === "succeeded" &&
-              review?.passed;
-            if (reusable) {
-              d = {
-                ...d,
-                status: "ready",
-                reviewedRevision: result.revision,
-                revision: result.revision,
-                reviewExecutionId: source.id,
-                reviewReused: true,
-                findings: [],
-                notes: review.notes,
-                summary: review.summary,
-                validation: review.validation,
-                error: undefined,
-              };
-            } else {
-              d = { ...d, status: "reviewing", error: undefined };
-              this.enqueue(
-                s,
-                this.systemMessage(
-                  s,
-                  "Independently review the integrated changes against the current GitHub main revision before the authorized direct main push.",
-                  "review",
-                ),
-                "review",
-                d,
-                e,
-              );
-            }
-          } else
-            d = {
-              ...d,
-              status: "blocked",
-              error:
-                "Integration did not return a main revision and a completed checkpoint",
-            };
-        } else if (e.kind === "review") {
-          if (
-            result.review?.passed &&
-            result.review.findings.length === 0 &&
-            result.revision
-          ) {
-            d = {
-              ...d,
-              status: "ready",
-              reviewedRevision: result.revision,
-              revision: result.revision,
-              reviewExecutionId: e.id,
-              reviewReused: false,
-              findings: [],
-              notes: result.review.notes,
-              summary:
-                result.review.summary ?? result.review.notes?.[0] ?? s.title,
-              validation:
-                result.review.validation ??
-                result.review.notes?.filter((note) =>
-                  /^(checks|validation|tests)\b/i.test(note),
-                ),
-              error: undefined,
-            };
-          } else if (
-            !result.review ||
-            !result.revision ||
-            result.review.passed ||
-            !result.review.findings.length
-          ) {
-            d = {
-              ...d,
-              status: "blocked",
-              reviewedRevision: undefined,
-              error:
-                "Reviewer returned an incomplete or inconsistent verdict. Retry review; no code repair was attempted.",
-              findings: [],
-              notes: result.review?.notes,
-            };
-          } else if (d.repairs < d.maxRepairs) {
-            d = {
-              ...d,
-              status: "repairing",
-              repairs: d.repairs + 1,
-              findings: result.review?.findings ?? [
-                "Independent review did not return a verdict",
-              ],
-              reviewedRevision: undefined,
-              notes: result.review.notes,
-              error: undefined,
-            };
-            const repair = this.systemMessage(
-              s,
-              `Repair these review findings within the owner's requested scope:\n${d.findings.join("\n")}`,
-              "edit",
-            );
-            this.enqueue(s, repair, "repair", d, e);
-          } else
-            d = {
-              ...d,
-              status: "blocked",
-              findings: result.review?.findings ?? ["Review failed"],
-              reviewedRevision: undefined,
-              notes: result.review?.notes,
-              error:
-                "Blocking findings remain after one repair. Review and retry when ready.",
-            };
-        } else if (
-          e.kind === "repair" &&
-          d.mode === "merge_main" &&
-          result.question
-        ) {
-          d = {
-            ...d,
-            status: "awaiting_input",
-            awaitingStep: "repair",
-            error:
-              "The repair needs your decision. Reply in Build mode to continue the merge.",
-          };
+        const t = afterStep(
+          this.store.require("deliveries", e.deliveryId),
+          step,
+          s.title,
+        );
+        if (t.question)
           this.store.put("sessions", { ...s, status: "question" });
-        } else if (e.kind === "repair") {
-          d = { ...d, status: "reviewing", reviewedRevision: undefined };
+        if (t.next)
           this.enqueue(
             s,
-            this.systemMessage(
-              s,
-              "Independently review the revised change.",
-              "review",
-            ),
-            "review",
-            d,
+            this.systemMessage(s, t.next.content, t.next.intent),
+            t.next.kind,
+            t.delivery,
             e,
           );
-        }
-        this.store.put("deliveries", d);
-        this.store.event("delivery.updated", d, s.projectId, s.id);
-      } else if (result.status === "succeeded" && e.reviewAndFix) {
-        if (
-          e.kind === "review" &&
-          result.revision &&
-          result.review &&
-          !result.review.passed &&
-          result.review.findings.length
-        ) {
+        this.store.put("deliveries", t.delivery);
+        this.store.event("delivery.updated", t.delivery, s.projectId, s.id);
+      } else if (e.reviewAndFix) {
+        const next = afterReviewFixStep(step);
+        if (next)
           this.enqueue(
             s,
-            this.systemMessage(
-              s,
-              `Fix only these blocking review findings within the existing scope. Leave non-blocking observations and owner decisions unchanged:\n${result.review.findings.join("\n")}`,
-              "edit",
-            ),
-            "repair",
+            this.systemMessage(s, next.content, next.intent),
+            next.kind,
             undefined,
             e,
-            true,
+            next.kind === "repair",
           );
-        } else if (e.kind === "repair") {
-          this.enqueue(
-            s,
-            this.systemMessage(
-              s,
-              "Independently verify the revised current changes. This ends the requested review-and-fix cycle; remaining findings are for the owner.",
-              "review",
-            ),
-            "review",
-            undefined,
-            e,
-          );
-        }
       }
       if (result.status !== "paused")
         this.reportBack(e, s, m.content, result.status, !!result.question);
@@ -1598,6 +1647,30 @@ export class Domain {
       );
       return { ok: true };
     });
+  }
+  /**
+   * The passing review the worker found reusable for integrated code, if it
+   * really is one: this session's own, from a successful review step.
+   */
+  private reusableReview(s: Session, artifactId?: string) {
+    const artifact = artifactId && this.store.get("artifacts", artifactId);
+    const source =
+      artifact &&
+      artifact.executionId &&
+      this.store.get("executions", artifact.executionId);
+    const verdict = artifact ? reviewVerdict(artifact.content) : undefined;
+    if (
+      artifact &&
+      artifact.sessionId === s.id &&
+      artifact.kind === "review" &&
+      artifact.revision &&
+      source &&
+      source.sessionId === s.id &&
+      source.kind === "review" &&
+      source.status === "succeeded" &&
+      verdict?.passed
+    )
+      return { executionId: source.id, verdict };
   }
   /**
    * A turn a Workspace session asked to hear about has ended: its outcome joins

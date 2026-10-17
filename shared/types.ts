@@ -207,6 +207,13 @@ export interface Environment extends Entity {
   startup?: StartupTiming;
   /** The owner's latest save of this session's definition to the project. */
   validation?: DefinitionValidation;
+  /** The latest environment operation the owner requested, and how it went. */
+  operation?: {
+    id: string;
+    kind: Operation["kind"];
+    status: Operation["status"];
+    error?: string;
+  };
 }
 export interface Execution extends Entity {
   projectId: string;
@@ -239,6 +246,28 @@ export interface Execution extends Entity {
   usage?: TokenUsage;
   /** What the workbench supplied to the latest attempt that ran the harness. */
   context?: ExecutionContext;
+  /**
+   * The turn's progress, saved as it happens (server/protocol.ts TurnState):
+   * the provider's result, fix rounds, the agent's commit subject, summary
+   * and definition attempts. A retry or resume continues from it.
+   */
+  turn?: Record<string, unknown>;
+  /** Times recovery requeued it after its worker stopped; at most once. */
+  autoResumes?: number;
+}
+/**
+ * A long environment operation the owner requested. The worker claims it under
+ * a lease, like a turn; the session takes no other work until it finishes.
+ */
+export interface Operation extends Entity {
+  projectId: string;
+  sessionId: string;
+  kind: "prepare" | "prove" | "refresh" | "reset-data" | "save-data";
+  input: Record<string, unknown>;
+  status: "queued" | "running" | "succeeded" | "failed";
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+  error?: string;
 }
 /** Tokens a harness reported, in one shape for both providers. */
 export interface TokenUsage {
@@ -392,6 +421,20 @@ export interface Delivery extends Entity {
   checks?: { name: string; status: string; conclusion?: string }[];
   error?: string;
   lastFeedbackAt?: string;
+  /** The worker publishing it holds this lease while it pushes. */
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+  /**
+   * The single commit a main merge lands as, recorded before it is pushed so
+   * a push whose response was lost is still recognized.
+   */
+  squash?: {
+    revision: string;
+    mainRevision: string;
+    reviewedRevision: string;
+    date: string;
+    message: string;
+  };
 }
 export interface Settings extends Entity {
   providers: Record<Provider, Model>;
@@ -486,6 +529,7 @@ export interface Tables {
   quotas: ProviderQuota;
   activity: Activity;
   actions: WorkspaceAction;
+  operations: Operation;
   meta: Entity & { value: string };
 }
 export interface Event {
@@ -523,6 +567,11 @@ export interface Job {
   artifacts: Artifact[];
   summary?: Artifact;
   delivery?: Delivery;
+  /** The native conversation to continue, and what it was already given. */
+  continuation?: {
+    nativeId: string;
+    history?: { messageIds: string[]; artifactIds: string[] };
+  };
   /** The session's open delivery, for a turn that isn't one of its steps. */
   pendingDelivery?: {
     mode: NonNullable<Delivery["mode"]>;

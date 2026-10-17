@@ -1,0 +1,1003 @@
+// One claimed turn, review, repair or main integration, from preparing the
+// session to reporting how it ended. Each step saves what it did in the
+// execution's turn state (server/protocol.ts TurnState) before the next
+// starts, so a retry, resume or worker restart continues where it stopped:
+// a finished model run is never repeated, and the agent's commit subject,
+// summary and definition attempts survive.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { command, type WorkerConfig } from "./execution.ts";
+import type { Runtime, RuntimeState } from "./runtime.ts";
+import type { AppCall } from "./app-client.ts";
+import { DomainError, ensure, redact } from "./domain-error.ts";
+import {
+  contextFor,
+  contextParts,
+  promptFor,
+  shouldRunFullTests,
+  turnCommitMessage,
+  withoutRuntime,
+} from "./turn-context.ts";
+import { reviewVerdict, type ActivityEntry, type ProviderResult } from "./providers.ts";
+import {
+  failureLine,
+  fixPrompt,
+  flagsUnsaved,
+  knownFailure,
+  maxFixRounds,
+  pendingAttempt,
+  validationRecord,
+  type Attempt,
+  type CheckFailure,
+} from "./environment-proof.ts";
+import { integrateMain, reusableMainReview } from "./main-delivery.ts";
+import { agentContainer, runHarness, type HarnessOptions } from "./turn-harness.ts";
+import {
+  environmentReport,
+  turnStateSchema,
+  type AppCalls,
+  type Completion,
+  type Input,
+  type TurnState,
+} from "./protocol.ts";
+import { addUsage } from "../shared/usage.ts";
+import type {
+  DefinitionValidation,
+  ExecutionContext,
+  Job,
+  Project,
+  TokenUsage,
+} from "../shared/types.ts";
+
+export interface TurnDeps {
+  config: WorkerConfig;
+  runtime: Runtime;
+  app: AppCall;
+  toolsUrl: string;
+  /** Labels this worker's containers. */
+  scope: string;
+  agentPath: () => Promise<string[]>;
+  githubToken: () => Promise<string | undefined>;
+  /** The worker is shutting down. */
+  stopping: () => boolean;
+  refreshQuota: () => Promise<unknown> | undefined;
+  publishPreview: (id: string, state: RuntimeState) => Promise<unknown>;
+}
+
+/**
+ * The turn's saved state. Each save merges into the execution record under
+ * the turn's lease, one at a time, and the local copy follows it.
+ */
+export class TurnRecorder {
+  state: TurnState;
+  private saving: Promise<unknown> = Promise.resolve();
+  constructor(
+    private app: AppCall,
+    private job: Job,
+  ) {
+    const parsed = turnStateSchema.safeParse(job.execution.turn ?? {});
+    this.state = parsed.success ? parsed.data : {};
+  }
+  save(patch: TurnState): Promise<void> {
+    this.state = { ...this.state, ...patch };
+    const e = this.job.execution;
+    const saved = this.saving.then(() =>
+      this.app("turn", { leaseToken: e.leaseToken!, turn: patch }, e.id),
+    );
+    this.saving = saved.catch(() => {});
+    return saved.then(() => {});
+  }
+  get attempts(): Attempt[] {
+    return (this.state.attempts ?? []) as Attempt[];
+  }
+  /** Saves the turn's definition attempts after one changed. */
+  saveAttempts(attempts: Attempt[]) {
+    return this.save({
+      attempts: attempts.map((a) => ({
+        ...a,
+        proof: {
+          ...a.proof,
+          error: a.proof.error?.slice(-20_000),
+          ...(a.proof.validation && {
+            validation: {
+              ...a.proof.validation,
+              output: a.proof.validation.output.slice(-20_000),
+            },
+          }),
+        },
+      })),
+    });
+  }
+}
+
+/** A running turn, as the worker's tools and interruption see it. */
+export interface ActiveTurn {
+  job: Job;
+  turn: TurnRecorder;
+  record: (entry: ActivityEntry) => void;
+  /** The owner stopped it (or its lease was lost): it ends paused. */
+  interrupt: () => Promise<void>;
+  /**
+   * The worker is shutting down: the agent stops, and a turn whose model
+   * already finished is left to resume by itself once its lease expires.
+   */
+  halt: () => Promise<void>;
+  promise: Promise<void>;
+}
+
+const firstLine = (text: string) => text.trim().split("\n", 1)[0].slice(0, 300);
+
+export function startTurn(
+  deps: TurnDeps,
+  job: Job,
+  capabilities: Map<string, { job: Job; turn: ActiveTurn; expires: number }>,
+): ActiveTurn {
+  const capability = randomBytes(32).toString("hex");
+  let stopped = false;
+  const activity: ActivityEntry[] = [];
+  const active: ActiveTurn = {
+    job,
+    turn: new TurnRecorder(deps.app, job),
+    record: (entry) =>
+      activity.push({
+        kind: entry.kind,
+        // The agent's tool capability is valid only for this run; keep it out of the record.
+        title: entry.title.replaceAll(capability, "[redacted]").slice(0, 500),
+        detail: entry.detail
+          ?.replaceAll(capability, "[redacted]")
+          .slice(0, 50_000),
+      }),
+    interrupt: async () => {
+      stopped = true;
+      await command("docker", ["stop", "--time", "10", agentContainer(job)]);
+    },
+    halt: async () => {
+      await command("docker", ["stop", "--time", "10", agentContainer(job)]);
+    },
+    promise: Promise.resolve(),
+  };
+  active.promise = runTurn(deps, active, {
+    capability,
+    activity,
+    stopped: () => stopped,
+    authorize: () =>
+      capabilities.set(capability, {
+        job,
+        turn: active,
+        expires: Date.now() + 2 * 3600_000,
+      }),
+  }).finally(() => capabilities.delete(capability));
+  return active;
+}
+
+async function runTurn(
+  deps: TurnDeps,
+  active: ActiveTurn,
+  run: {
+    capability: string;
+    activity: ActivityEntry[];
+    stopped: () => boolean;
+    authorize: () => void;
+  },
+) {
+  const { runtime, app } = deps;
+  const { job, turn, record } = active;
+  const e = job.execution,
+    id = job.session.id,
+    runDir = resolve(runtime.directory(id), "executions", e.id);
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const turnStarted = Date.now();
+  const queuedMs =
+    e.attempt === 1
+      ? Math.max(0, turnStarted - Date.parse(e.createdAt))
+      : undefined;
+  const lease = e.leaseToken!;
+  let latestReply = "",
+    nativeId: string | undefined,
+    latestProgress = "Preparing environment",
+    dirty = false,
+    reporting: Promise<void> | undefined;
+  let parsed: ProviderResult | undefined;
+  // Measured only when this attempt runs the harness, so a recovered result is not counted twice.
+  let usage: TokenUsage | undefined, context: ExecutionContext | undefined;
+  const { activity } = run;
+  const stopped = () => run.stopped();
+  const send = async () => {
+    const batch = activity.splice(0, 50);
+    try {
+      const r = await app(
+        "heartbeat",
+        {
+          leaseToken: lease,
+          ...(dirty ? { progress: latestProgress, reply: latestReply } : {}),
+          ...(batch.length ? { activity: batch } : {}),
+        },
+        e.id,
+      );
+      dirty = false;
+      if (r.interrupt) await active.interrupt();
+    } catch (error) {
+      if (error instanceof DomainError && error.status === 409)
+        await active.interrupt();
+      else activity.unshift(...batch);
+    }
+  };
+  const heartbeat = () =>
+    (reporting ??= send().finally(() => {
+      reporting = undefined;
+    }));
+  // Sends recorded activity that has not been delivered yet before the run completes.
+  const flush = async () => {
+    for (let failures = 0; activity.length && failures < 5; ) {
+      const before = activity.length;
+      await reporting;
+      await heartbeat();
+      if (activity.length >= before) {
+        failures++;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  };
+  const timer = setInterval(() => void heartbeat(), 3000);
+  const evidence = (body: Omit<Input<AppCalls["evidence"]>, "leaseToken">) =>
+    app("evidence", { leaseToken: lease, ...body }, e.id);
+  // After the model finished, a shutdown leaves the turn to resume by itself.
+  const resumesLater = () =>
+    deps.stopping() && !stopped() && !!turn.state.provider;
+  const complete = (result: Completion) =>
+    app("complete", { ...result, leaseToken: lease }, e.id);
+  const report = (state?: RuntimeState, error?: string) =>
+    state ? { ...environmentReport(state), error } : undefined;
+  try {
+    // A result whose report was lost is reported again, unchanged.
+    const saved = turn.state.result;
+    if (
+      saved &&
+      ((e.kind !== "review" && e.kind !== "integration") ||
+        saved.revision === (await runtime.revision(id)))
+    ) {
+      await complete(saved);
+      return;
+    }
+    ensure(
+      e.model.trim(),
+      "Choose an explicit model in Settings before running this provider",
+    );
+    if (runtime.state(id)?.status !== "ready")
+      await evidence({
+        environment: {
+          ...environmentReport(
+            runtime.state(id) ?? { status: "preparing" },
+          ),
+          status: "preparing",
+          services: [],
+        },
+      });
+    // Preparation runs before the harness starts, so its steps are the turn's first activity.
+    let prepared = false;
+    const progress = (
+      title: string,
+      kind: ActivityEntry["kind"] = "event",
+      detail?: string,
+    ) => {
+      record({ kind, title, detail });
+      latestProgress = title;
+      dirty = true;
+      void heartbeat();
+    };
+    const preparationStarted = Date.now();
+    const phase = (title: string, detail?: string) => {
+      prepared = true;
+      progress(title, "event", detail);
+    };
+    const token = await deps.githubToken();
+    // Turns that only read code need the checkout, not a running application.
+    const light = withoutRuntime(job);
+    let { state, error: environmentError } = light
+      ? {
+          state: await runtime.checkout(
+            job.session,
+            job.environment,
+            job.project,
+            token,
+            phase,
+          ),
+          // An earlier failure stays visible for the agent to explain.
+          error:
+            job.environment.status === "failed"
+              ? job.environment.error
+              : undefined,
+        }
+      : await runtime.prepareChecked(job, token, phase, {
+          deferPreview: true,
+        });
+    if (environmentError && !light)
+      progress("Environment preparation failed", "error", environmentError);
+    else if (prepared) progress("Workspace ready; starting the agent");
+    await evidence({ environment: report(state, environmentError) });
+    const latestPreview = runtime.state(id);
+    if (latestPreview?.preview?.attempt && latestPreview.status === "ready")
+      await deps.publishPreview(id, latestPreview);
+    if (state.startup)
+      record({
+        kind: "event",
+        title: `Workspace prepared in ${Date.now() - preparationStarted} ms`,
+        detail: JSON.stringify({
+          queuedMs,
+          reused: !prepared,
+          ...(prepared ? state.startup : {}),
+        }),
+      });
+    ensure(!stopped(), "Agent was interrupted during environment preparation");
+    if (e.kind === "integration") {
+      ensure(job.delivery?.mode === "merge_main", "No requested main delivery");
+      await evidence({
+        checkpoint: await runtime.checkpoint(id, "Before main integration"),
+      });
+      const integration = await integrateMain(
+        runtime,
+        {
+          delivery: job.delivery,
+          session: job.session,
+          project: job.project,
+          environment: job.environment,
+        },
+        (await deps.githubToken()) ?? "",
+      );
+      job.delivery = {
+        ...job.delivery,
+        mainRevision: integration.mainRevision,
+        conflictPaths: integration.conflicts,
+      };
+      await evidence({
+        integration: {
+          mainRevision: integration.mainRevision,
+          conflictPaths: integration.conflicts,
+        },
+      });
+      ensure(!stopped(), "Main integration was interrupted");
+      if (!integration.conflicts.length && !e.integrationReply) {
+        const checkpoint = await runtime.checkpoint(
+          id,
+          "Integrate main",
+          `Merge main into ${job.session.title}`.slice(0, 100),
+        );
+        await evidence({
+          checkpoint,
+          environment: report(runtime.state(id)),
+        });
+        const reusedReviewId = await reusableMainReview(
+          runtime,
+          id,
+          job.artifacts,
+          checkpoint.revision,
+          integration.mainRevision,
+        );
+        await complete({
+          status: "succeeded",
+          output: reusedReviewId
+            ? "Integrated main. The code matches the passing independent review; reusing it and proceeding to push."
+            : "Integrated the latest main. Proceeding to independent review before pushing.",
+          revision: checkpoint.revision,
+          mainRevision: integration.mainRevision,
+          conflictPaths: [],
+          reusedReviewId,
+        });
+        return;
+      }
+    }
+    const checkpoint = await runtime.checkpoint(
+      id,
+      (await runtime.revision(id)) === runtime.state(id)?.baseRevision
+        ? "Session start"
+        : `Before ${e.kind}`,
+    );
+    await evidence({ checkpoint });
+    // A model run that already finished in an earlier attempt is not repeated.
+    const provider = turn.state.provider;
+    if (
+      provider &&
+      provider.harness === e.harness &&
+      ((e.kind !== "review" && e.kind !== "integration") ||
+        provider.revision === checkpoint.revision)
+    )
+      parsed = {
+        output: provider.output,
+        nativeId: provider.nativeId,
+        actualModel: provider.actualModel,
+        failed: false,
+        limited: false,
+      };
+    if (!turn.state.baseRevision)
+      await turn.save({ baseRevision: checkpoint.revision });
+    const continuation = job.continuation;
+    const ctx = resolve(runDir, "context");
+    mkdirSync(ctx, { recursive: true, mode: 0o755 });
+    const diagnostics = await app("context", { leaseToken: lease }, e.id);
+    const supplied = contextFor(
+      job,
+      diagnostics.diagnostics,
+      {
+        ...runtime.state(id),
+        ...(e.kind === "review" && job.delivery?.mode === "merge_main"
+          ? { baseRevision: job.delivery.mainRevision }
+          : {}),
+        error: environmentError,
+      },
+      continuation?.history,
+      diagnostics.workspace,
+    );
+    const contextJson = JSON.stringify(supplied, null, 2);
+    writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
+    const attachmentDir = resolve(ctx, "attachments");
+    mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
+    for (const a of job.artifacts.filter(
+      (a) => a.kind === "attachment" || a.kind === "screenshot",
+    ))
+      writeFileSync(
+        resolve(attachmentDir, a.id),
+        Buffer.from(a.content, "base64"),
+        { mode: 0o644 },
+      );
+    const home = resolve(
+      runtime.directory(id),
+      "agent-homes",
+      e.kind === "review" ? e.id : e.harness,
+    );
+    mkdirSync(home, { recursive: true, mode: 0o755 });
+    const harness: HarnessOptions = {
+      config: deps.config,
+      runtime,
+      job,
+      home,
+      context: ctx,
+      checkout:
+        e.kind === "review"
+          ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
+          : {
+              repo: runtime.repo(id),
+              git: resolve(runtime.directory(id), "git"),
+            },
+      definition: state.definition,
+      capability: run.capability,
+      toolsUrl: deps.toolsUrl,
+      scope: deps.scope,
+      agentPath: await deps.agentPath(),
+      turnStarted,
+      queuedMs,
+      record,
+      onReply: (reply) => {
+        latestReply = reply;
+        dirty = true;
+      },
+      onProgress: (p) => {
+        latestProgress = p;
+        dirty = true;
+      },
+      // The conversation's identity is saved as soon as it is known, so
+      // even an interrupted or failed run can be continued.
+      onNative: (native) => {
+        nativeId = native;
+        void turn
+          .save({ native: { harness: e.harness, id: native } })
+          .catch((error) =>
+            console.error(`Saving the conversation: ${redact(String(error))}`),
+          );
+      },
+      beforeAttempt: async () => {
+        const before = await app("context", { leaseToken: lease }, e.id);
+        if (before.session.readOnly || before.session.writer !== "agent")
+          ensure(!e.editable, "Session no longer authorizes writes", 409);
+        run.authorize();
+      },
+      interrupted: () => stopped() || deps.stopping(),
+      log: resolve(runDir, "provider.log"),
+    };
+    let code = 0,
+      stderr = "";
+    /** Runs the harness and saves what the conversation needs later. */
+    const harnessRun = async (
+      prompt: string,
+      native: string | undefined,
+      log: string,
+    ) => {
+      latestReply = "";
+      const result = await runHarness({ ...harness, log }, prompt, native);
+      stderr = result.stderr;
+      // Conversation identity survives an unsuccessful run; its result does not.
+      if (result.parsed.nativeId && result.parsed.nativeId !== turn.state.native?.id)
+        await turn.save({
+          native: { harness: e.harness, id: result.parsed.nativeId },
+        });
+      // A resumed conversation that fails without any response (for example,
+      // a prompt that no longer fits) would fail every later resume, so later
+      // turns start fresh. Docker's own launch failures (exit 125-127) say
+      // nothing about the conversation.
+      if (
+        native &&
+        result.parsed.failed &&
+        !result.parsed.limited &&
+        !result.parsed.output &&
+        !stopped() &&
+        result.code < 125
+      )
+        await turn.save({ abandoned: { harness: e.harness, id: native } });
+      return result;
+    };
+    if (!parsed) {
+      await turn.save({
+        context: {
+          messageIds: job.messages.map((m) => m.id),
+          artifactIds: job.artifacts.map((a) => a.id),
+        },
+      });
+      const native = continuation?.nativeId;
+      const prompt =
+        promptFor(job) +
+        (native && e.attempt > 1
+          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+          : "");
+      context = {
+        bytes: Buffer.byteLength(contextJson),
+        promptBytes: Buffer.byteLength(prompt),
+        resumed: !!native,
+        messages: supplied.messages.length,
+        artifacts: supplied.artifacts.length,
+        ...contextParts(supplied),
+      };
+      const first = await harnessRun(
+        prompt,
+        native,
+        resolve(runDir, "provider.log"),
+      );
+      ({ code, parsed } = first);
+      usage = first.usage;
+      if (first.code === 0 && !stopped() && !parsed.failed && !parsed.limited)
+        await saveProvider(turn, e.harness, checkpoint.revision, parsed);
+    }
+    let result = await checkAndFix(deps, active, {
+      parsed,
+      code,
+      checkpointRevision: checkpoint.revision,
+      light,
+      state,
+      environmentError,
+      evidence,
+      progress,
+      stopped,
+      fix: async (prompt, round) => {
+        const earlier = parsed!;
+        const fix = await harnessRun(
+          prompt,
+          earlier.nativeId,
+          resolve(runDir, `provider-fix-${round}.log`),
+        );
+        code = fix.code;
+        parsed = {
+          ...fix.parsed,
+          nativeId: fix.parsed.nativeId || earlier.nativeId,
+          actualModel: fix.parsed.actualModel || earlier.actualModel,
+          output: [earlier.output, fix.parsed.output]
+            .filter((x) => x?.trim())
+            .join("\n\n---\n\n"),
+        };
+        usage = addUsage(usage, fix.usage);
+        if (fix.code === 0 && !stopped() && !parsed.failed && !parsed.limited)
+          await saveProvider(turn, e.harness, checkpoint.revision, parsed);
+        return { code, parsed };
+      },
+    });
+    ({ code, parsed } = result);
+    // The worker is shutting down after the model finished: the saved turn
+    // resumes by itself once this lease expires, without the model.
+    if (resumesLater()) {
+      await flush().catch(() => {});
+      return;
+    }
+    const completion: Completion = {
+      ...result.completion,
+      output: redact(parsed.output).slice(-200_000),
+      sessionId: parsed.nativeId,
+      actualModel: parsed.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
+      error:
+        result.completion.error ??
+        (code !== 0 || parsed.failed
+          ? redact(stderr || parsed.error || "Provider execution failed").slice(
+              -5000,
+            )
+          : undefined),
+    };
+    if (completion.status === "succeeded") await turn.save({ result: completion });
+    // The application takes retryAt from the limited provider's reported reset.
+    if (parsed.limited && !stopped()) await deps.refreshQuota();
+    await flush();
+    await complete(completion);
+  } catch (error) {
+    if (runtime.state(id)?.status === "failed")
+      await evidence({
+        environment: report(
+          runtime.state(id),
+          redact(String(error)).slice(-5000),
+        ),
+      }).catch(() => {});
+    await command("docker", ["stop", "--time", "10", agentContainer(job)]).catch(
+      () => {},
+    );
+    record({ kind: "error", title: firstLine(redact(String(error))) });
+    await flush().catch(() => {});
+    if (resumesLater()) return;
+    // Unresolved conflicts keep the delivery continuable from a later Build reply.
+    const conflictPaths =
+      e.kind === "integration"
+        ? await runtime.mergeConflicts(id).catch(() => undefined)
+        : undefined;
+    await complete({
+      status: stopped() || deps.stopping() ? "paused" : "failed",
+      output: redact(parsed?.output || latestReply).slice(-200_000),
+      sessionId: parsed?.nativeId || nativeId,
+      actualModel: parsed?.actualModel,
+      ...(usage ? { usage } : {}),
+      ...(context ? { context } : {}),
+      error: redact(String(error)).slice(-5000),
+      ...(conflictPaths?.length
+        ? { conflictPaths: conflictPaths.slice(0, 1000) }
+        : {}),
+    }).catch((failure) =>
+      console.error(
+        `Could not record execution ${e.id} failure: ${redact(String(failure))}`,
+      ),
+    );
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/** A completed provider run is durable before checks; recovery never repeats it. */
+function saveProvider(
+  turn: TurnRecorder,
+  harness: "codex" | "claude",
+  revision: string,
+  parsed: ProviderResult,
+) {
+  return turn.save({
+    ...(parsed.nativeId && { native: { harness, id: parsed.nativeId } }),
+    provider: {
+      harness,
+      revision,
+      output: redact(parsed.output).slice(-200_000),
+      ...(parsed.nativeId && { nativeId: parsed.nativeId }),
+      ...(parsed.actualModel && { actualModel: parsed.actualModel }),
+    },
+  });
+}
+
+/**
+ * After the agent finishes: checkpoint its work and summary, then check the
+ * environment, preview and test command. A failure resumes the agent's own
+ * conversation to fix it, at most `maxFixRounds` times, counted across
+ * restarts.
+ */
+async function checkAndFix(
+  deps: TurnDeps,
+  active: ActiveTurn,
+  s: {
+    parsed: ProviderResult;
+    code: number;
+    checkpointRevision: string;
+    light: boolean;
+    state: RuntimeState;
+    environmentError?: string;
+    evidence: (body: any) => Promise<unknown>;
+    progress: (
+      title: string,
+      kind?: ActivityEntry["kind"],
+      detail?: string,
+    ) => void;
+    stopped: () => boolean;
+    fix: (
+      prompt: string,
+      round: number,
+    ) => Promise<{ code: number; parsed: ProviderResult }>;
+  },
+): Promise<{
+  code: number;
+  parsed: ProviderResult;
+  completion: Omit<Completion, "output">;
+}> {
+  const { runtime } = deps;
+  const { job, turn, record } = active;
+  const e = job.execution,
+    id = job.session.id;
+  let { parsed, code, state, environmentError } = s;
+  const stopped = () => s.stopped() || deps.stopping();
+  const report = (error?: string) => ({
+    environment: { ...environmentReport(state), error },
+  });
+  let revision = s.checkpointRevision;
+  let conflictPaths: string[] | undefined,
+    question = false,
+    failures: CheckFailure[] = [];
+  let rounds = turn.state.fixRounds ?? 0;
+  // What this turn's agent saved replaces what the job started with.
+  const tuning = () => {
+    const saved = turn.attempts.findLast((a) => a.saved);
+    return saved
+      ? {
+          tuned: {
+            ...job.project.tuned,
+            validation: saved.saved,
+          } as Project["tuned"],
+          definition: saved.definition,
+        }
+      : { tuned: job.project.tuned, definition: job.project.definition };
+  };
+  for (;;) {
+    if (e.editable) {
+      const after = await runtime.checkpoint(
+        id,
+        rounds ? "After validation fix" : "After changes",
+        turn.state.commitMessage ?? turnCommitMessage(job),
+      );
+      revision = after.revision;
+      await s.evidence({ checkpoint: after });
+      if (turn.state.summary)
+        await s.evidence({
+          artifact: {
+            kind: "summary",
+            name: "Session summary",
+            mime: "text/markdown",
+            content: turn.state.summary,
+            revision,
+          },
+        });
+    }
+    if (e.editable && !stopped()) {
+      state = runtime.state(id) ?? state;
+      const inferred = runtime.infer(id, state.definition);
+      if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
+        await runtime.configure(id, inferred);
+        ({ state, error: environmentError } = await runtime.prepareChecked(job));
+        await s.evidence(report(environmentError));
+      }
+    }
+    // The agent may have repaired or reconfigured the environment through its tool.
+    state = runtime.state(id) ?? state;
+    // A fix round may have repaired what left the environment failed, such
+    // as a broken rebuild: prepare it again before checking.
+    if (
+      e.editable &&
+      !s.light &&
+      rounds > 0 &&
+      state.status === "failed" &&
+      !stopped()
+    ) {
+      ({ state, error: environmentError } = await runtime.prepareChecked(job));
+      await s.evidence(report(environmentError));
+    }
+    const changed = revision !== s.checkpointRevision;
+    // A failed rebuild is a check failure the agent gets to fix.
+    let refreshError: string | undefined;
+    if (
+      e.editable &&
+      changed &&
+      state.definition.refresh &&
+      !(await runtime.mergeHead(id)) &&
+      state.status === "ready" &&
+      !stopped()
+    ) {
+      try {
+        state = await runtime.refreshPreview(id);
+      } catch (error) {
+        refreshError = redact((error as Error).message).slice(-20_000);
+        state = runtime.state(id) ?? state;
+      }
+      await s.evidence(report(refreshError));
+    }
+    conflictPaths =
+      e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
+    question =
+      e.kind !== "review" &&
+      (/\?\s*$/.test(parsed.output) || !!conflictPaths?.length);
+    failures = [];
+    if (e.editable && !s.light && !stopped()) {
+      const pending = pendingAttempt(turn.attempts);
+      if (pending)
+        failures.push({
+          step: "definition",
+          detail: `The environment definition you last applied was not saved to the project:\n${pending.proof.error ?? ""}`,
+        });
+      else if (refreshError)
+        failures.push({
+          step: "preview",
+          detail: `Rebuilding the preview after your changes failed (${state.definition.refresh}):\n${refreshError}`,
+        });
+      else if (state.status === "failed")
+        failures.push({
+          step: "environment",
+          detail:
+            environmentError ||
+            state.preview?.error ||
+            "Environment preparation failed; read operation logs.",
+        });
+      // A turn that changed code or the environment leaves its preview working.
+      if (
+        !failures.length &&
+        state.status === "ready" &&
+        state.services.length &&
+        (changed || turn.attempts.length)
+      )
+        try {
+          state = await runtime.waitForPreview(id);
+        } catch (error) {
+          state = runtime.state(id) ?? state;
+          failures.push({
+            step: "preview",
+            detail: `${(error as Error).message}\nRead operation logs (preview.log) for the start command's output.`,
+          });
+        }
+      if (
+        state.status !== "failed" &&
+        shouldRunFullTests(job, changed, state.definition) &&
+        !(job.delivery?.mode === "merge_main" && question)
+      ) {
+        const test = await runtime.validate(id);
+        await s.evidence({
+          artifact: {
+            kind: "test",
+            name: state.definition.test,
+            mime: "text/plain",
+            content: `Exit code: ${test.code}${test.cached ? " (reused passing result)" : ""}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
+            revision,
+          },
+        });
+        if (test.status === "failed" || test.status === "timed_out") {
+          const { tuned, definition } = tuning();
+          if (knownFailure(tuned, state.definition, definition))
+            record({
+              kind: "event",
+              title:
+                "The test command still fails as flagged in the project's definition; not counted against this turn",
+            });
+          else
+            failures.push({
+              step: "test",
+              detail: `$ ${state.definition.test}\nExit code: ${test.code}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
+            });
+        }
+      }
+    }
+    if (
+      !failures.length ||
+      stopped() ||
+      code !== 0 ||
+      parsed.failed ||
+      parsed.limited ||
+      rounds >= maxFixRounds ||
+      // After a fix round, a question means the agent could not fix it.
+      (rounds > 0 && question)
+    )
+      break;
+    rounds++;
+    // Counted before it runs, so recovery never runs more rounds than allowed.
+    await turn.save({ fixRounds: rounds });
+    s.progress(
+      `Validation failed (${failureLine(failures)}); fixing, round ${rounds} of ${maxFixRounds}`,
+      "error",
+      failures
+        .map((f) => f.detail)
+        .join("\n\n")
+        .slice(-20_000),
+    );
+    ({ code, parsed } = await s.fix(fixPrompt(failures, rounds), rounds));
+  }
+  // A failing definition the agent neither fixed nor flagged is flagged for
+  // a later turn, unless the project has a passing definition to keep.
+  const unsaved = pendingAttempt(turn.attempts);
+  if (
+    unsaved &&
+    !stopped() &&
+    flagsUnsaved({ ...job.project, ...tuning() }, unsaved)
+  ) {
+    unsaved.saved = await saveProjectDefinition(
+      deps.app,
+      job,
+      { definition: unsaved.definition, revision },
+      validationRecord(
+        unsaved.proof,
+        "agent",
+        revision,
+        "The agent ended its turn without fixing or flagging this definition.",
+      ),
+    );
+    await turn.saveAttempts(turn.attempts);
+  }
+  const validationFailed = failures.length > 0;
+  const review = e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
+  const reusedReviewId =
+    e.kind === "integration" &&
+    !question &&
+    !parsed.failed &&
+    !validationFailed
+      ? await reusableMainReview(
+          runtime,
+          id,
+          job.artifacts,
+          revision,
+          job.delivery?.mainRevision,
+        )
+      : undefined;
+  const isStopped = s.stopped() || deps.stopping();
+  return {
+    code,
+    parsed,
+    completion: {
+      status: isStopped
+        ? "paused"
+        : parsed.limited
+          ? "paused"
+          : code === 0 && !parsed.failed && !validationFailed
+            ? "succeeded"
+            : "failed",
+      error: isStopped
+        ? "Interrupted by owner or worker shutdown"
+        : parsed.limited
+          ? "Provider limit reached; resume after the limit resets"
+          : validationFailed
+            ? `Validation still fails${rounds ? ` after ${rounds} fix round${rounds > 1 ? "s" : ""}` : ""}: ${failureLine(failures)}.${unsaved?.saved ? " The definition was saved flagged for a later turn to fix." : ""} The agent's reply says what it needs; inspect the test artifact and logs.`
+            : undefined,
+      retryAt: parsed.limited
+        ? new Date(Date.now() + 60 * 60_000).toISOString()
+        : undefined,
+      revision,
+      review,
+      // A turn whose agent could not fix validation asks the owner; other
+      // failures stay blocked.
+      question: code === 0 && !parsed.failed && (question || validationFailed),
+      ...(e.kind === "integration"
+        ? { mainRevision: job.delivery?.mainRevision, conflictPaths }
+        : {}),
+      ...(reusedReviewId ? { reusedReviewId } : {}),
+    },
+  };
+}
+
+/** Saves a session's proven or flagged definition as its project's default. */
+export async function saveProjectDefinition(
+  app: AppCall,
+  job: Job,
+  state: { definition: any; revision?: string },
+  validation: DefinitionValidation,
+) {
+  const e = job.execution;
+  await app(
+    "projectDefinition",
+    {
+      leaseToken: e.leaseToken!,
+      definition: state.definition,
+      revision: state.revision,
+      validation,
+    },
+    e.id,
+  );
+  await app(
+    "evidence",
+    {
+      leaseToken: e.leaseToken!,
+      artifact: {
+        kind: "log",
+        name: "Project environment",
+        content: JSON.stringify(
+          { definition: state.definition, validation },
+          null,
+          2,
+        ),
+        mime: "application/json",
+      },
+    },
+    e.id,
+  );
+  return validation;
+}

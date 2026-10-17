@@ -60,12 +60,19 @@ export function terminalSockets(
     noServer: true,
     maxPayload: 64 * 1024,
   });
-  // A proof of the session's definition runs no shell beside it.
-  const blockedFor = (s: Session | undefined) =>
-    terminalBlocked(s) ||
-    (s && domain.proving.has(s.id)
-      ? "The environment definition is being validated; reconnect when it finishes"
-      : undefined);
+  // An environment operation, such as a proof of the session's definition,
+  // runs no shell beside it.
+  const blockedFor = (s: Session | undefined) => {
+    const op = s && domain.operations.open(s.id);
+    return (
+      terminalBlocked(s) ||
+      (op
+        ? op.kind === "prove"
+          ? "The environment definition is being validated; reconnect when it finishes"
+          : "An environment operation is running; reconnect when it finishes"
+        : undefined)
+    );
+  };
   const refuse = (
     req: IncomingMessage,
     socket: Duplex,

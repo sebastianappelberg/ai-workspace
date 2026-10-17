@@ -1,11 +1,17 @@
-import type { Session, Environment } from "../shared/types.ts";
-import { DomainError } from "./domain.ts";
+import type { Session, Environment, Project } from "../shared/types.ts";
+import { DomainError } from "./domain-error.ts";
+/**
+ * Short environment calls to the worker (server/protocol.ts workerCalls). The
+ * worker acts on the records sent with each call; the application has already
+ * checked who may make it. Long work runs as claimed operations instead.
+ */
 export interface Gateway {
   call(
     operation: string,
     session: Session,
     environment: Environment,
     input?: unknown,
+    project?: Project,
   ): Promise<any>;
 }
 export class WorkerGateway implements Gateway {
@@ -18,6 +24,7 @@ export class WorkerGateway implements Gateway {
     session: Session,
     environment: Environment,
     input: unknown = {},
+    project?: Project,
   ) {
     let r: Response;
     try {
@@ -27,15 +34,19 @@ export class WorkerGateway implements Gateway {
           Authorization: `Bearer ${this.token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ operation, session, environment, input }),
+        body: JSON.stringify({
+          operation,
+          session,
+          environment,
+          project,
+          input,
+        }),
         signal: AbortSignal.timeout(
-          // Preparation and refresh may run setup or build commands; a
-          // proof also runs the test command.
-          operation === "prove"
-            ? 1_800_000
-            : ["prepare", "prepare-manual", "refresh"].includes(operation)
-              ? 600_000
-              : 120_000,
+          // Starting the runtime for manual editing, and rebuilding the
+          // preview after a manual change, can run setup or build commands.
+          ["prepare-manual", "refresh"].includes(operation)
+            ? 600_000
+            : 120_000,
         ),
       });
     } catch {

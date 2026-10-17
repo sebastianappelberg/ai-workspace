@@ -20,6 +20,13 @@ import {
   type Config,
 } from "./auth.ts";
 import type { Gateway } from "./gateway.ts";
+import {
+  appCalls,
+  savedDataSchema,
+  type AppCalls,
+  type Output,
+  type Parsed,
+} from "./protocol.ts";
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
@@ -125,13 +132,6 @@ export function previewTarget(target: string, config: Config) {
       (!!config.publishHost && match[1] === config.publishHost))
   );
 }
-const savedData = z.object({
-  snapshot: z.string().regex(/^[a-z0-9]{1,40}$/),
-  volumes: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/)).max(16),
-  savedAt: z.string().max(100),
-  savedFrom: idSchema,
-});
-const deliveryLease = 120_000;
 export function createApp(
   store: Store,
   config: Config,
@@ -234,7 +234,7 @@ export function createApp(
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
   const actions = createActions(store, domain, gateway, github);
   const workspace = createWorkspace(store, domain, actions);
-  const { env, call, event, updateEnvironment } = actions;
+  const { env, call, event } = actions;
   app.get("/api/state", (c) => c.json(actions.state(owner(c))));
   app.get("/api/projects", (c) =>
     c.json(
@@ -429,56 +429,34 @@ export function createApp(
     if (!b.saveProject) return c.json(value);
     if (b.flag) return c.json(actions.flagForProject(s, b.flag.reason));
     // The project changes only once the definition proves itself.
-    void actions.proveForProject(s);
+    actions.proveForProject(s);
     return c.json(env(s), 202);
   });
   app.get("/api/sessions/:id/environment", (c) => c.json(env(session(c))));
+  // Rebuilding, preparing and resetting run in the background as operations;
+  // the environment reports their progress and outcome.
   app.post("/api/sessions/:id/environment/refresh", async (c) =>
-    c.json(await actions.refreshPreview(owner(c), c.req.param("id"))),
+    c.json(await actions.refreshPreview(owner(c), c.req.param("id")), 202),
   );
-  app.post("/api/sessions/:id/environment/:action", async (c) =>
+  app.post("/api/sessions/:id/environment/:action", async (c) => {
+    const action = z
+      .enum(["prepare", "sleep", "reset-data"])
+      .parse(c.req.param("action"));
+    return c.json(
+      await actions.environmentAction(owner(c), c.req.param("id"), action),
+      action === "sleep" ? 200 : 202,
+    );
+  });
+  // Project data is the owner's: agents have no tool to save or reset it.
+  app.post("/api/sessions/:id/data/save-default", async (c) =>
+    c.json(await actions.saveData(owner(c), c.req.param("id")), 202),
+  );
+  app.post("/api/sessions/:id/data/reset", async (c) =>
     c.json(
-      await actions.environmentAction(
-        owner(c),
-        c.req.param("id"),
-        z.enum(["prepare", "sleep", "reset-data"]).parse(c.req.param("action")),
-      ),
+      await actions.environmentAction(owner(c), c.req.param("id"), "reset-data"),
+      202,
     ),
   );
-  // Project data is the owner's: agents have no tool to save or reset it.
-  app.post("/api/sessions/:id/data/save-default", async (c) => {
-    const s = session(c);
-    // Nothing changes the session while its definition is being proven.
-    domain.ensureNotProving(s);
-    const saved = savedData.parse(await call(s, "save-data"));
-    return c.json(
-      store.transaction(() => {
-        const p = domain.project(s.projectId, owner(c));
-        const value = store.put("projects", {
-          ...p,
-          data: { ...p.data, ...saved },
-        });
-        store.event("project.updated", { id: p.id }, p.id);
-        return value;
-      }),
-    );
-  });
-  app.post("/api/sessions/:id/data/reset", async (c) => {
-    const s = session(c);
-    // Nothing changes the session while its definition is being proven.
-    domain.ensureNotProving(s);
-    ensure(
-      !s.activeExecutionId && !s.writer,
-      "Pause active work and release manual control first",
-      409,
-    );
-    await updateEnvironment(s, "reset-data");
-    return c.json(
-      await updateEnvironment(s, "prepare", {
-        project: domain.project(s.projectId, owner(c)),
-      }),
-    );
-  });
   // A session's checkout exists only once its environment was first prepared.
   const prepared = (s: Session) => {
     const e = env(s);
@@ -552,7 +530,7 @@ export function createApp(
       "Agent is stopping; retry manual control once it pauses",
       409,
     );
-    await updateEnvironment(s, "prepare-manual");
+    await actions.prepareManual(s);
     const checkpoint = await call(s, "checkpoint", {
       label: "Before manual editing",
     });
@@ -576,7 +554,7 @@ export function createApp(
       "Manual control is not held",
       409,
     );
-    await call(s, "terminal-close");
+    await call(s, "terminalClose");
     const priorRevision = env(s).revision;
     const checkpoint = await call(s, "checkpoint", {
       label: "After manual editing",
@@ -980,41 +958,29 @@ export function createApp(
       }
     });
   });
-  // Trusted worker operations. Lease and session boundaries remain enforced here.
-  app.post("/api/worker/claim", (c) => c.json(domain.claim()));
-  app.post("/api/worker/titles", (c) => c.json(domain.pendingTitles()));
-  app.post("/api/worker/sessions/:id/title", async (c) => {
-    const b = z
-      .object({
-        title: z.string().trim().min(1).max(100).optional(),
-        usage: tokenUsageSchema.optional(),
-      })
-      .parse(await c.req.json());
-    domain.generatedTitle(c.req.param("id"), b.title, b.usage);
-    return c.json({ ok: true });
+  // Trusted worker calls (server/protocol.ts appCalls). Each input is parsed
+  // with its schema; lease and session boundaries remain enforced here.
+  const worker = <K extends keyof AppCalls>(
+    name: K,
+    handler: (
+      input: Parsed<AppCalls[K]>,
+      id: string,
+    ) => Output<AppCalls[K]> | Promise<Output<AppCalls[K]>>,
+  ) =>
+    app.post(`/api/worker${appCalls[name].path}`, async (c) => {
+      const text = await c.req.text();
+      const input = appCalls[name].input.parse(
+        text.trim() ? JSON.parse(text) : {},
+      ) as Parsed<AppCalls[K]>;
+      return c.json((await handler(input, c.req.param("id") ?? "")) ?? null);
+    });
+  worker("claim", () => domain.claimWork());
+  worker("titles", () => domain.pendingTitles());
+  worker("title", (b, id) => {
+    domain.generatedTitle(id, b.title, b.usage);
+    return { ok: true };
   });
-  app.post("/api/worker/status", async (c) => {
-    const b = z
-      .object({
-        id: z.string().max(100),
-        // A draining worker finishes running turns and starts nothing new
-        // before the launcher replaces it with changed code.
-        status: z.enum(["ready", "draining", "stopping"]),
-        error: z.string().max(2000).optional(),
-        runtime: workerRuntimeSchema.optional(),
-        lastExit: workerExitSchema.optional(),
-        // Engine storage figures the worker measures for diagnostics.
-        storage: z
-          .unknown()
-          .refine((v) => JSON.stringify(v ?? null).length <= 20_000)
-          .optional(),
-        // Session containers' CPU and memory, and the host's.
-        resources: z
-          .unknown()
-          .refine((v) => JSON.stringify(v ?? null).length <= 100_000)
-          .optional(),
-      })
-      .parse(await c.req.json());
+  worker("status", (b) => {
     store.put("meta", {
       ...entity("worker:status"),
       value: JSON.stringify({ ...b, seenAt: now() }),
@@ -1023,228 +989,88 @@ export function createApp(
       domain.recover();
       store.event("worker.status", { status: b.status });
     });
-    return c.json({ ok: true });
+    return { ok: true };
   });
-  app.post("/api/worker/executions/:id/heartbeat", async (c) => {
-    const b = z
-      .object({
-        leaseToken: z.string(),
-        progress: z.string().max(2000).optional(),
-        reply: z.string().max(200_000).optional(),
-        activity: z
-          .array(
-            z.object({
-              kind: z.enum([
-                "thinking",
-                "message",
-                "tool",
-                "output",
-                "error",
-                "event",
-              ]),
-              title: z.string().max(500),
-              detail: z.string().max(50_000).optional(),
-            }),
-          )
-          .max(50)
-          .optional(),
-      })
-      .parse(await c.req.json());
-    return c.json(
-      domain.heartbeat(
-        c.req.param("id"),
-        b.leaseToken,
-        b.progress,
-        b.reply,
-        b.activity,
-      ),
-    );
-  });
-  app.post("/api/worker/executions/:id/complete", async (c) => {
-    const b = z
-      .object({
-        leaseToken: z.string(),
-        status: z.enum(["succeeded", "failed", "paused"]),
-        output: z.string().max(200_000),
-        sessionId: z.string().optional(),
-        actualModel: z.string().max(200).optional(),
-        error: z.string().max(5000).optional(),
-        retryAt: z.string().optional(),
-        revision: z
-          .string()
-          .regex(/^[a-f0-9]{40,64}$/)
-          .optional(),
-        review: z
-          .object({
-            passed: z.boolean(),
-            findings: z.array(z.string().min(1).max(5000)).max(100),
-            notes: z.array(z.string().max(5000)).max(100).optional(),
-            summary: z.string().min(1).max(12000).optional(),
-            validation: z.array(z.string().max(5000)).max(30).optional(),
-          })
-          .optional(),
-        question: z.boolean().optional(),
-        mainRevision: z
-          .string()
-          .regex(/^[a-f0-9]{40,64}$/)
-          .optional(),
-        conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
-        reusedReviewId: idSchema.optional(),
-        usage: tokenUsageSchema.optional(),
-        context: executionContextSchema.optional(),
-      })
-      .parse(await c.req.json());
-    return c.json(domain.complete(c.req.param("id"), b.leaseToken, b));
-  });
-  app.post("/api/worker/executions/:id/context", async (c) => {
-    const b = z.object({ leaseToken: z.string() }).parse(await c.req.json());
-    const e = domain.leased(c.req.param("id"), b.leaseToken);
+  worker("heartbeat", (b, id) =>
+    domain.heartbeat(id, b.leaseToken, b.progress, b.reply, b.activity),
+  );
+  worker("complete", (b, id) => domain.complete(id, b.leaseToken, b));
+  worker("turn", (b, id) => domain.saveTurn(id, b.leaseToken, b.turn));
+  worker("context", (b, id) => {
+    const e = domain.leased(id, b.leaseToken);
     const s = store.require("sessions", e.sessionId);
-    return c.json({
+    return {
       diagnostics: domain.sessionDiagnostics(s.id, s.ownerId),
       session: s,
       environment: env(s),
+      project: store.require("projects", s.projectId),
       delivery: e.deliveryId
         ? store.require("deliveries", e.deliveryId)
         : undefined,
       ...(domain.inWorkspace(s) && { workspace: workspace.context(e, s) }),
-    });
+    };
   });
   // A Workspace turn's tools: reads in any turn, owner actions in Build turns.
-  app.post("/api/worker/executions/:id/workspace", async (c) => {
-    const b = z
-      .object({
-        leaseToken: z.string(),
-        action: z.string().min(1).max(100),
-        input: z.unknown().optional(),
-      })
-      .parse(await c.req.json());
-    return c.json(
-      (await workspace.run(
-        c.req.param("id"),
-        b.leaseToken,
-        b.action,
-        b.input,
-      )) ?? null,
+  worker("workspace", async (b, id) =>
+    workspace.run(id, b.leaseToken, b.action, b.input),
+  );
+  const previewTargets = (report?: { services: { target: string }[] }) =>
+    ensure(
+      !report ||
+        report.services.every((service) =>
+          previewTarget(service.target, config),
+        ),
+      "environment.services.target: Invalid preview target",
     );
-  });
-  app.post("/api/worker/executions/:id/evidence", async (c) => {
-    const b = z
-      .object({
-        leaseToken: z.string(),
-        checkpoint: z
-          .object({ revision: z.string(), label: z.string() })
-          .optional(),
-        artifact: z
-          .object({
-            kind: z.enum([
-              "plan",
-              "document",
-              "test",
-              "review",
-              "log",
-              "screenshot",
-              "summary",
-            ]),
-            name: z.string().max(200),
-            content: z.string().max(6_000_000),
-            mime: z.string().max(100),
-            revision: z.string().optional(),
-          })
-          .optional(),
-        environment: z
-          .object({
-            status: z.enum(["new", "preparing", "ready", "sleeping", "failed"]),
-            definition: definitionSchema.optional(),
-            baseRevision: z.string().optional(),
-            revision: z.string().optional(),
-            services: z.array(
-              z.object({
-                port: z.number(),
-                target: z
-                  .string()
-                  .refine((target) => previewTarget(target, config)),
-                url: z
-                  .string()
-                  .regex(/^http:\/\/s-[a-z0-9-]+\.localhost:\d+$/)
-                  .optional(),
-              }),
-            ),
-            error: z.string().max(5000).optional(),
-            generation: z.number().optional(),
-            previewRevision: z.string().optional(),
-            preview: previewStateSchema.optional(),
-            startup: startupTimingSchema.optional(),
-          })
-          .optional(),
-        integration: z
-          .object({
-            mainRevision: z.string().regex(/^[a-f0-9]{40,64}$/),
-            conflictPaths: z.array(z.string().max(1000)).max(1000),
-          })
-          .optional(),
-      })
-      .parse(await c.req.json());
-    const e = domain.leased(c.req.param("id"), b.leaseToken),
+  worker("evidence", (b, id) => {
+    const e = domain.leased(id, b.leaseToken),
       s = store.require("sessions", e.sessionId);
-    return c.json(
-      store.transaction(() => {
-        if (b.integration) {
-          const d = e.deliveryId && store.get("deliveries", e.deliveryId);
-          ensure(
-            e.kind === "integration" && d && d.mode === "merge_main",
-            "Execution does not integrate main",
-            409,
-          );
-          const value = store.put("deliveries", { ...d, ...b.integration });
-          event(s, "delivery.updated", value);
-        }
-        if (b.environment) {
-          store.put("environments", {
-            ...env(s),
-            ...b.environment,
-            // A recovered environment must not keep reporting its last failure.
-            error:
-              b.environment.status === "failed"
-                ? (b.environment.error ?? env(s).error)
-                : undefined,
-            lastUsedAt: now(),
-          });
-          event(s, "environment.updated", {
-            id: s.id,
-            status: b.environment.status,
-          });
-        }
-        if (b.checkpoint) {
-          const cp = domain.checkpoint(s, {
-            ...b.checkpoint,
-            executionId: e.id,
-          });
-          store.put("executions", { ...e, checkpointId: cp.id });
-        }
-        if (b.artifact)
-          domain.artifact(s, { ...b.artifact, executionId: e.id });
-        return { ok: true };
-      }),
-    );
+    previewTargets(b.environment);
+    return store.transaction(() => {
+      if (b.integration) {
+        const d = e.deliveryId && store.get("deliveries", e.deliveryId);
+        ensure(
+          e.kind === "integration" && d && d.mode === "merge_main",
+          "Execution does not integrate main",
+          409,
+        );
+        const value = store.put("deliveries", { ...d, ...b.integration });
+        event(s, "delivery.updated", value);
+      }
+      if (b.environment) {
+        store.put("environments", {
+          ...env(s),
+          ...b.environment,
+          // A recovered environment must not keep reporting its last failure.
+          error:
+            b.environment.status === "failed"
+              ? (b.environment.error ?? env(s).error)
+              : undefined,
+          lastUsedAt: now(),
+        });
+        event(s, "environment.updated", {
+          id: s.id,
+          status: b.environment.status,
+        });
+      }
+      if (b.checkpoint) {
+        const cp = domain.checkpoint(s, {
+          ...b.checkpoint,
+          executionId: e.id,
+        });
+        store.put("executions", {
+          ...store.require("executions", e.id),
+          checkpointId: cp.id,
+        });
+      }
+      if (b.artifact) domain.artifact(s, { ...b.artifact, executionId: e.id });
+      return { ok: true };
+    });
   });
   // An agent's environment definition reaches the project only after the worker
   // has prepared it successfully in the session, and only from a writable turn.
-  app.post("/api/worker/executions/:id/project-definition", async (c) => {
-    const b = z
-      .object({
-        leaseToken: z.string(),
-        definition: definitionSchema,
-        revision: z
-          .string()
-          .regex(/^[0-9a-f]{7,64}$/)
-          .optional(),
-        validation: definitionValidationSchema
-          .refine((v) => v.status === "passed" || v.status === "flagged")
-          .optional(),
-      })
-      .parse(await c.req.json());
-    const e = domain.leased(c.req.param("id"), b.leaseToken),
+  worker("projectDefinition", (b, id) => {
+    const e = domain.leased(id, b.leaseToken),
       s = store.require("sessions", e.sessionId);
     ensure(
       e.editable && !s.readOnly && s.writer === "agent",
@@ -1256,84 +1082,72 @@ export function createApp(
       "Workspace sessions have no environment to change",
       409,
     );
-    return c.json(
-      store.transaction(() => {
-        const p = store.require("projects", s.projectId);
-        const value = store.put("projects", {
-          ...p,
-          definition: b.definition,
-          tuned: {
-            by: "agent",
-            at: now(),
-            sessionId: s.id,
-            ...(b.revision && { revision: b.revision }),
-            ...(b.validation && {
-              validation: {
-                ...b.validation,
-                output: b.validation.output && redact(b.validation.output),
-              },
-            }),
-          },
+    return store.transaction(() => {
+      const p = store.require("projects", s.projectId);
+      const value = store.put("projects", {
+        ...p,
+        definition: b.definition,
+        tuned: {
+          by: "agent",
+          at: now(),
+          sessionId: s.id,
+          ...(b.revision && { revision: b.revision }),
+          ...(b.validation && {
+            validation: {
+              ...b.validation,
+              output: b.validation.output && redact(b.validation.output),
+            },
+          }),
+        },
+      });
+      store.event("project.updated", { id: p.id }, p.id);
+      // The session's save status follows, replacing an owner's failed save.
+      const environment = store.get("environments", s.id);
+      if (environment && value.tuned?.validation)
+        store.put("environments", {
+          ...environment,
+          validation: value.tuned.validation,
         });
-        store.event("project.updated", { id: p.id }, p.id);
-        // The session's save status follows, replacing an owner's failed save.
-        const environment = store.get("environments", s.id);
-        if (environment && value.tuned?.validation)
-          store.put("environments", {
-            ...environment,
-            validation: value.tuned.validation,
-          });
-        return value.definition;
-      }),
-    );
+      return value.definition;
+    });
+  });
+  worker("operationHeartbeat", (b, id) =>
+    domain.operations.heartbeat(id, b.leaseToken),
+  );
+  worker("operationComplete", (b, id) => {
+    previewTargets(b.environment);
+    const { leaseToken, ...outcome } = b;
+    if (
+      outcome.status === "succeeded" &&
+      store.get("operations", id)?.kind === "save-data"
+    )
+      outcome.result = savedDataSchema.parse(outcome.result);
+    return domain.operations.complete(id, leaseToken, outcome);
   });
   // A merged session's data replaces the default only while the owner opts in.
-  app.post("/api/worker/projects/:id/data", async (c) => {
-    const saved = savedData.parse(await c.req.json());
-    return c.json(
-      store.transaction(() => {
-        const p = store.require("projects", c.req.param("id"));
-        ensure(
-          p.data?.promoteOnMerge,
-          "Project data does not follow merges",
-          409,
-        );
-        ensure(
-          store.get("sessions", saved.savedFrom)?.projectId === p.id,
-          "Session does not belong to this project",
-          409,
-        );
-        const value = store.put("projects", {
-          ...p,
-          data: { ...p.data, ...saved },
-        });
-        store.event("project.updated", { id: p.id }, p.id);
-        return value.data;
-      }),
-    );
-  });
-  app.post("/api/worker/github/token", async (c) =>
-    c.json({ token: await github?.token() }),
+  worker("projectData", (saved, id) =>
+    store.transaction(() => {
+      const p = store.require("projects", id);
+      ensure(
+        p.data?.promoteOnMerge,
+        "Project data does not follow merges",
+        409,
+      );
+      ensure(
+        store.get("sessions", saved.savedFrom)?.projectId === p.id,
+        "Session does not belong to this project",
+        409,
+      );
+      const value = store.put("projects", {
+        ...p,
+        data: { ...p.data, ...saved },
+      });
+      store.event("project.updated", { id: p.id }, p.id);
+      return value.data;
+    }),
   );
-  app.post("/api/worker/harnesses", async (c) => {
-    const rows = z
-      .array(
-        z.object({
-          harness: z.enum(["codex", "claude"]),
-          version: z.string(),
-          checkedAt: z.string(),
-          models: z.array(
-            z.object({
-              id: z.string(),
-              name: z.string(),
-              efforts: z.array(
-                z.enum(["low", "medium", "high", "xhigh", "max"]),
-              ),
-            }),
-          ),
-        }),
-      )
-      .parse(await c.req.json());
+  worker("githubToken", async () => ({ token: await github?.token() }));
+  worker("harnesses", (rows) => {
     store.transaction(() => {
       for (const row of rows)
         store.put("harnesses", { ...entity(row.harness), ...row });
@@ -1341,85 +1155,75 @@ export function createApp(
       domain.applyCatalogDefaults();
       store.event("settings.updated", { id: "settings" });
     });
-    return c.json({ ok: true });
+    return { ok: true };
   });
-  app.post("/api/worker/quotas", async (c) => {
-    const report = quotaReportSchema.parse(await c.req.json());
-    return c.json(
-      store.transaction(() => {
-        const previous = store.get("quotas", report.provider);
-        const value = store.put("quotas", {
-          ...(previous || entity(report.provider)),
-          ...report,
-          buckets: report.error && previous ? previous.buckets : report.buckets,
-          checkedAt: report.error ? previous?.checkedAt : report.checkedAt,
-          error: report.error ? publicQuotaFailure(report.error) : undefined,
-        });
-        store.event("quota.updated", { provider: report.provider });
-        return value;
-      }),
-    );
-  });
-  app.post("/api/worker/session/:id", (c) => {
-    const s = store.require("sessions", c.req.param("id"));
-    return c.json({
+  worker("quotas", (report) =>
+    store.transaction(() => {
+      const previous = store.get("quotas", report.provider);
+      const value = store.put("quotas", {
+        ...(previous || entity(report.provider)),
+        ...report,
+        buckets: report.error && previous ? previous.buckets : report.buckets,
+        checkedAt: report.error ? previous?.checkedAt : report.checkedAt,
+        error: report.error ? publicQuotaFailure(report.error) : undefined,
+      });
+      store.event("quota.updated", { provider: report.provider });
+      return value;
+    }),
+  );
+  // Terminal connections check the session's writer at the worker.
+  worker("session", (_, id) => {
+    const s = store.require("sessions", id);
+    return {
       session: s,
       environment: env(s),
       project: store.require("projects", s.projectId),
-    });
+    };
   });
-  app.post("/api/worker/environments", (c) =>
-    c.json(
-      store.list("environments", { limit: 500 }).map((e) => {
-        const p = store.require("projects", e.projectId);
-        return {
-          environment: e,
-          session: store.require("sessions", e.sessionId),
-          project: {
-            archived: !!p.archivedAt,
-            allowContainerEngine: !!p.allowContainerEngine,
-          },
-        };
-      }),
-    ),
+  worker("environments", () =>
+    store.list("environments", { limit: 500 }).map((e) => {
+      const p = store.require("projects", e.projectId);
+      return {
+        environment: e,
+        session: store.require("sessions", e.sessionId),
+        project: {
+          archived: !!p.archivedAt,
+          allowContainerEngine: !!p.allowContainerEngine,
+        },
+      };
+    }),
   );
   // Background readiness may outlive a turn; it can update only its own current start.
-  app.post("/api/worker/environments/:id/preview", async (c) => {
-    const s = store.require("sessions", c.req.param("id"));
-    const b = z
-      .object({
-        generation: z.number().int(),
-        preview: previewStateSchema,
-        startup: startupTimingSchema.optional(),
-      })
-      .parse(await c.req.json());
-    return c.json(
-      store.transaction(() => {
-        const environment = env(s);
-        if (
-          environment.status !== "ready" ||
-          environment.generation !== b.generation ||
-          !b.preview.attempt ||
-          environment.preview?.attempt !== b.preview.attempt
-        )
-          return { updated: false };
-        store.put("environments", {
-          ...environment,
-          preview: {
-            ...b.preview,
-            error: b.preview.error && redact(b.preview.error),
-          },
-          startup: b.startup ?? environment.startup,
-        });
-        event(s, "environment.preview.updated", { id: s.id });
-        return { updated: true };
-      }),
-    );
+  worker("preview", (b, id) => {
+    const s = store.require("sessions", id);
+    return store.transaction(() => {
+      const environment = env(s);
+      if (
+        environment.status !== "ready" ||
+        environment.generation !== b.generation ||
+        !b.preview.attempt ||
+        environment.preview?.attempt !== b.preview.attempt
+      )
+        return { updated: false };
+      store.put("environments", {
+        ...environment,
+        preview: {
+          ...b.preview,
+          error: b.preview.error && redact(b.preview.error),
+        },
+        startup: b.startup ?? environment.startup,
+      });
+      event(s, "environment.preview.updated", { id: s.id });
+      return { updated: true };
+    });
   });
-  app.post("/api/worker/environments/:id/sleep", async (c) => {
-    const s = store.require("sessions", c.req.param("id"));
-    ensure(!s.writer && !s.activeExecutionId, "Environment is busy", 409);
-    const b = await c.req.json();
+  worker("sleep", (b, id) => {
+    const s = store.require("sessions", id);
+    ensure(
+      !s.writer && !s.activeExecutionId && !domain.operations.open(s.id),
+      "Environment is busy",
+      409,
+    );
     store.transaction(() => {
       store.put("environments", {
         ...env(s),
@@ -1430,214 +1234,22 @@ export function createApp(
       });
       event(s, "environment.sleeping", { id: s.id });
     });
-    return c.json({ ok: true });
+    return { ok: true };
   });
-  app.post("/api/worker/deliveries", (c) => {
+  const ownerLogin = () => {
     const connection = github?.status();
-    return c.json(
-      store
-        .list("deliveries", { limit: 500 })
-        .filter(
-          (d) =>
-            ["ready", "draft", "checks", "owner_review"].includes(d.status) ||
-            d.descriptionUpdateRequested === true,
-        )
-        .map((d) => ({
-          delivery: d,
-          session: store.require("sessions", d.sessionId),
-          project: store.require("projects", d.projectId),
-          environment: store.require("environments", d.sessionId),
-          ownerLogin:
-            connection?.status === "connected" ? connection.login : undefined,
-        })),
-    );
-  });
-  app.post("/api/worker/deliveries/:id/feedback", async (c) => {
-    const b = z
-      .object({
-        content: z.string().max(30_000),
-        at: z.string().optional(),
-        checks: z
-          .array(
-            z.object({
-              name: z.string(),
-              status: z.string(),
-              conclusion: z.string().optional(),
-            }),
-          )
-          .optional(),
-      })
-      .parse(await c.req.json());
-    return c.json(domain.deliveryFeedback(c.req.param("id"), b));
-  });
-  app.post("/api/worker/deliveries/:id/claim", (c) => {
-    const d = store.require("deliveries", c.req.param("id")),
-      s = store.require("sessions", d.sessionId);
-    ensure(
-      d.status === "ready" &&
-        d.reviewedRevision &&
-        d.requestedBy === s.ownerId &&
-        !s.readOnly &&
-        (d.mode !== "merge_main" || d.mainRevision) &&
-        (d.mode !== "merge_main" ||
-          !store.list("executions", {
-            sessionId: s.id,
-            status: "queued",
-            limit: 1,
-          }).length) &&
-        !s.writer &&
-        !s.activeExecutionId,
-      "Delivery is not ready",
-      409,
-    );
-    return c.json(
-      store.transaction(() => {
-        store.put("sessions", { ...s, writer: "delivery" });
-        store.put("meta", {
-          ...entity(`delivery-lease:${d.id}`),
-          value: JSON.stringify({ expires: Date.now() + deliveryLease }),
-        });
-        event(s, "delivery.publishing", { id: d.id });
-        return {
-          delivery: d,
-          session: { ...s, writer: "delivery" },
-          project: store.require("projects", d.projectId),
-          environment: env(s),
-        };
-      }),
-    );
-  });
-  // Publication renews its lease while it pushes and calls GitHub, so recovery only reclaims a stopped worker.
-  app.post("/api/worker/deliveries/:id/heartbeat", (c) =>
-    c.json(
-      store.transaction(() => {
-        const d = store.require("deliveries", c.req.param("id")),
-          s = store.require("sessions", d.sessionId),
-          lease = store.get("meta", `delivery-lease:${d.id}`);
-        ensure(
-          lease && d.status === "ready" && s.writer === "delivery",
-          "Delivery no longer holds the session writer",
-          409,
-        );
-        store.put("meta", {
-          ...lease,
-          value: JSON.stringify({ expires: Date.now() + deliveryLease }),
-        });
-        return { ok: true };
-      }),
-    ),
+    return connection?.status === "connected" ? connection.login : undefined;
+  };
+  worker("deliveries", () => domain.deliveryTargets(ownerLogin()));
+  worker("deliveryFeedback", (b, id) => domain.deliveryFeedback(id, b));
+  worker("deliveryClaim", (_, id) => domain.claimDelivery(id, ownerLogin()));
+  worker("deliveryHeartbeat", (b, id) =>
+    domain.renewDelivery(id, b.leaseToken),
   );
-  app.post("/api/worker/deliveries/:id", async (c) => {
-    const d = store.require("deliveries", c.req.param("id")),
-      s = store.require("sessions", d.sessionId),
-      b = z
-        .object({
-          status: z
-            .enum([
-              "integrating",
-              "draft",
-              "checks",
-              "blocked",
-              "owner_review",
-              "merged",
-              "closed",
-            ])
-            .optional(),
-          revision: z.string().optional(),
-          mainRevision: z
-            .string()
-            .regex(/^[a-f0-9]{40,64}$/)
-            .optional(),
-          commitUrl: z.string().url().optional(),
-          prUrl: z.string().url().optional(),
-          prNumber: z.number().optional(),
-          checks: z
-            .array(
-              z.object({
-                name: z.string(),
-                status: z.string(),
-                conclusion: z.string().optional(),
-              }),
-            )
-            .optional(),
-          error: z.string().max(5000).optional(),
-          descriptionUpdateRequested: z.literal(false).optional(),
-          descriptionError: z.string().max(5000).optional(),
-        })
-        .parse(await c.req.json());
-    if (
-      d.mode === "merge_main" &&
-      (b.status === "merged" || b.status === "integrating")
-    ) {
-      ensure(
-        d.status === "ready" &&
-          d.requestedBy === s.ownerId &&
-          d.reviewedRevision &&
-          s.writer === "delivery" &&
-          !s.activeExecutionId &&
-          !s.readOnly &&
-          (b.status !== "merged" || b.revision === d.reviewedRevision),
-        "Main delivery revision is no longer approved",
-        409,
-      );
-    }
-    ensure(
-      b.status !== "integrating" || d.mode === "merge_main",
-      "Only a main delivery can reintegrate",
-      409,
-    );
-    if (b.prUrl && !d.prUrl) {
-      ensure(
-        d.status === "ready" &&
-          !!d.reviewedRevision &&
-          b.revision === d.reviewedRevision &&
-          s.writer === "delivery" &&
-          !s.activeExecutionId,
-        "Delivery revision is no longer approved",
-        409,
-      );
-    }
-    if (!b.status)
-      // A PR summary update reports only its own outcome and never changes delivery status or the writer.
-      ensure(
-        b.descriptionUpdateRequested === false &&
-          Object.keys(b).every((k) =>
-            ["descriptionUpdateRequested", "descriptionError"].includes(k),
-          ),
-        "Delivery status is required",
-      );
-    return c.json(
-      store.transaction(() => {
-        if (b.status === "integrating") {
-          store.remove("meta", `delivery-lease:${d.id}`);
-          return domain.reintegrateMain(d.id, b.mainRevision);
-        }
-        const value = store.put(
-          "deliveries",
-          b.status
-            ? { ...d, ...b }
-            : {
-                ...d,
-                descriptionUpdateRequested: false,
-                descriptionError: b.descriptionError,
-              },
-        );
-        if (b.status) {
-          if (s.writer === "delivery")
-            store.put("sessions", {
-              ...s,
-              writer: null,
-              ...(d.mode === "merge_main" && b.status === "merged"
-                ? { status: "idle" as const }
-                : {}),
-            });
-          store.remove("meta", `delivery-lease:${d.id}`);
-        }
-        event(s, "delivery.updated", value);
-        return value;
-      }),
-    );
-  });
+  worker("deliverySquash", (b, id) =>
+    domain.recordSquash(id, b.leaseToken, b.squash),
+  );
+  worker("deliveryUpdate", (b, id) => domain.updateDelivery(id, b));
   return app;
 }
 function page(c: any) {
