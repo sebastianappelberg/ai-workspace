@@ -1232,7 +1232,24 @@ async function execute(job: Job) {
       }
       // The agent may have repaired or reconfigured the environment through its tool.
       state = runtime.state(id) ?? state;
+      // A fix round may have repaired what left the environment failed, such
+      // as a broken rebuild: prepare it again before checking.
+      if (
+        e.editable &&
+        !light &&
+        rounds > 0 &&
+        state.status === "failed" &&
+        !stopped
+      ) {
+        ({ state, error: environmentError } =
+          await runtime.prepareChecked(job));
+        await evidence({
+          environment: { ...pickEnvironment(state), error: environmentError },
+        });
+      }
       const changed = revision !== checkpoint.revision;
+      // A failed rebuild is a check failure the agent gets to fix.
+      let refreshError: string | undefined;
       if (
         e.editable &&
         changed &&
@@ -1241,8 +1258,15 @@ async function execute(job: Job) {
         state.status === "ready" &&
         !stopped
       ) {
-        state = await runtime.refreshPreview(id);
-        await evidence({ environment: pickEnvironment(state) });
+        try {
+          state = await runtime.refreshPreview(id);
+        } catch (error) {
+          refreshError = redact((error as Error).message).slice(-20_000);
+          state = runtime.state(id) ?? state;
+        }
+        await evidence({
+          environment: { ...pickEnvironment(state), error: refreshError },
+        });
       }
       conflictPaths =
         e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
@@ -1256,6 +1280,11 @@ async function execute(job: Job) {
           failures.push({
             step: "definition",
             detail: `The environment definition you last applied was not saved to the project:\n${pending.proof.error ?? ""}`,
+          });
+        else if (refreshError)
+          failures.push({
+            step: "preview",
+            detail: `Rebuilding the preview after your changes failed (${state.definition.refresh}):\n${refreshError}`,
           });
         else if (state.status === "failed")
           failures.push({

@@ -29,7 +29,12 @@ async function until(check: () => boolean, timeoutMs = 30_000) {
  * Runs one Build turn whose agent fixes the test after `fixesOn` resumes. With
  * `tools`, its first run calls the environment tool with these bodies first.
  */
-async function turn(fixesOn: number, tools: object[] = [], tuned = true) {
+async function turn(
+  fixesOn: number,
+  tools: object[] = [],
+  tuned = true,
+  overrides: object = {},
+) {
   // The fixture executable lives in the ignored checkout-local directory,
   // since /tmp may be noexec where tests run.
   const local = resolve(".local");
@@ -37,7 +42,8 @@ async function turn(fixesOn: number, tools: object[] = [], tuned = true) {
   const root = mkdtempSync(resolve(local, "fix-rounds-test-"));
   const repo = resolve(root, "runtime", "sessions", "fix-session", "repo");
   // Each agent run records its arguments; a resumed run is a fix round. The
-  // test command passes once the agent has written fixed.txt.
+  // test command passes, and a preview rebuild after the first run's edit
+  // succeeds, once the agent has written fixed.txt.
   const script = `#!${process.execPath}
 import fs from 'node:fs'; import path from 'node:path';
 const root=process.env.FIX_FIXTURE_ROOT, repo=${JSON.stringify(repo)}, args=process.argv.slice(2);
@@ -55,6 +61,10 @@ if(args.includes('workbench.role=agent')) {
  if(round>0 && round>=${fixesOn}) fs.writeFileSync(path.join(repo,'fixed.txt'),'fixed\\n');
  console.log(JSON.stringify({type:'thread.started',thread_id:'native-fixture'}));
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:round?'Fix attempt '+round+'.':'Saved edit.'}}));
+ process.exit(0);
+}
+if(args[0]==='exec' && args.includes('build-preview')) {
+ if(fs.existsSync(path.join(repo,'round-0.txt')) && !fs.existsSync(path.join(repo,'fixed.txt'))) { console.log('compile error in main.go'); process.exit(2); }
  process.exit(0);
 }
 if(args[0]==='exec' && args.includes('validate')) {
@@ -78,6 +88,7 @@ if(args[0]==='inspect') console.log('true');
     test: "go test ./...",
     testOnTurn: true,
     ports: [],
+    ...overrides,
   };
   const job = {
     execution: {
@@ -333,5 +344,28 @@ test(
         assert.match(r.completed.error, /saved flagged for a later turn/);
       }
     }
+  },
+);
+
+test(
+  "a preview rebuild that fails after the turn goes back to the agent, and its fix is rebuilt and checked",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const r = await turn(1, [], true, { refresh: "build-preview" });
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    assert.equal(r.runs.length, 2);
+    const fix = r.runs[1].join(" ");
+    assert.match(fix, /## Preview/);
+    assert.match(fix, /compile error in main\.go/);
+    assert.ok(
+      r.activity.some((a) =>
+        /Validation failed \(Preview\); fixing, round 1 of 2/.test(a.title),
+      ),
+    );
+    // The test ran only once the rebuild worked.
+    assert.deepEqual(
+      r.tests.map((t) => t.content.split("\n")[0]),
+      ["Exit code: 0"],
+    );
   },
 );

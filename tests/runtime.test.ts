@@ -2883,11 +2883,30 @@ test("runtimes get an executable /tmp, and a runtime from before it is replaced 
       docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime");
     assert.ok(replaced());
     assert.ok(docker.started("workbench-one-runtime"));
-    tmpfs = `{"/tmp":"${projectTmpfs.slice(5)}"}`;
+    const current = `{"/tmp":"${projectTmpfs.slice(5)}"}`;
+    tmpfs = current;
     await r.sleep("one");
     docker.calls.length = 0;
     await r.prepareChecked(fixtureSession("one", definition));
     assert.ok(!replaced());
+    // A ready, running runtime from before is replaced rather than reused,
+    // by a turn's preparation and by manual control alike.
+    tmpfs = '{"/tmp":"rw,nosuid,noexec,size=512m"}';
+    assert.equal(r.state("one")!.status, "ready");
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    assert.ok(replaced());
+    assert.ok(docker.started("workbench-one-runtime"));
+    docker.calls.length = 0;
+    await r.prepareManual(fixtureSession("one", definition));
+    assert.ok(replaced());
+    // A current running runtime is reused as before.
+    tmpfs = current;
+    docker.calls.length = 0;
+    await r.prepareChecked(fixtureSession("one", definition));
+    await r.prepareManual(fixtureSession("one", definition));
+    assert.ok(!replaced());
+    assert.equal(docker.started("workbench-one-runtime"), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2955,12 +2974,42 @@ test("the test command runs bounded in the runtime container, and a passing run 
     await r.validate("one");
     assert.equal(runs.length, 4);
     assert.equal(runs[3].at(-1), "go test ./pkg/...");
+    // So does a changed start, rebuild or initial-rebuild setting, which
+    // the test may exercise; the idle timeout does not.
+    await r.validate("one");
+    assert.equal(runs.length, 4);
+    const changes = [
+      { start: "go run ./cmd/server" },
+      { start: "go run ./cmd/server", refresh: "go build ./..." },
+      {
+        start: "go run ./cmd/server",
+        refresh: "go build ./...",
+        refreshOnPrepare: false,
+      },
+    ];
+    for (const [i, change] of changes.entries()) {
+      await r.configure("one", {
+        ...definition,
+        test: "go test ./pkg/...",
+        ...change,
+      });
+      await r.validate("one");
+      assert.equal(runs.length, 5 + i);
+    }
+    await r.configure("one", {
+      ...definition,
+      test: "go test ./pkg/...",
+      ...changes[2],
+      idleMinutes: 5,
+    });
+    assert.equal((await r.validate("one")).cached, true);
+    assert.equal(runs.length, 7);
     reply = { code: 124, stdout: "", stderr: "" };
     writeFileSync(resolve(r.repo("one"), "main.go"), "package main\n\n");
     assert.equal((await r.validate("one")).status, "timed_out");
     await r.configure("one", { ...definition, test: "" });
     assert.equal((await r.validate("one")).status, "skipped");
-    assert.equal(runs.length, 5);
+    assert.equal(runs.length, 8);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

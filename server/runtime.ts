@@ -45,6 +45,7 @@ import { previewOwnerToken } from "./auth.ts";
 import { revisionLabel as agentRevisionLabel } from "./harnesses.ts";
 import {
   builtinCaches,
+  canonicalJson,
   dataVolumes,
   definitionSchema,
   engineOf,
@@ -511,7 +512,10 @@ export class Runtime {
         if (
           alive.code === 0 &&
           alive.stdout.trim() === "true" &&
-          (deferPreview || state.preview?.status !== "failed")
+          (deferPreview || state.preview?.status !== "failed") &&
+          // A running runtime from before /tmp was executable is replaced
+          // below rather than reused.
+          !(await this.legacyTmpfs(id))
         ) {
           const cache = await this.setupCache(id, project.id, state.definition);
           const done = resolve(this.directory(id), "setup.done");
@@ -726,15 +730,7 @@ export class Runtime {
           await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
           await this.run("docker", ["rm", "-fv", name]);
         }
-        // A runtime from before /tmp was executable cannot run what
-        // toolchains build there; replace it once.
-        const tmpfs = await this.run("docker", [
-          "inspect",
-          "--format",
-          "{{json .HostConfig.Tmpfs}}",
-          name,
-        ]);
-        if (!tmpfs.code && tmpfs.stdout.includes("noexec")) {
+        if (await this.legacyTmpfs(id)) {
           await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
           await this.run("docker", ["rm", "-fv", name]);
         }
@@ -1067,6 +1063,19 @@ export class Runtime {
     this.previewChecks.set(id, { controller, promise });
   }
   /** Used only when a caller actually needs a ready preview. */
+  /**
+   * A runtime from before /tmp was executable cannot run what toolchains
+   * build there; preparation replaces it once, even while it runs.
+   */
+  private async legacyTmpfs(id: string) {
+    const tmpfs = await this.run("docker", [
+      "inspect",
+      "--format",
+      "{{json .HostConfig.Tmpfs}}",
+      this.name(id),
+    ]);
+    return !tmpfs.code && tmpfs.stdout.includes("noexec");
+  }
   async waitForPreview(id: string) {
     this.resumePreviewCheck(id);
     await this.previewChecks.get(id)?.promise;
@@ -2455,7 +2464,11 @@ export class Runtime {
         "{{.State.Running}}",
         this.name(target.session.id),
       ]);
-      if (!alive.code && alive.stdout.trim() === "true")
+      if (
+        !alive.code &&
+        alive.stdout.trim() === "true" &&
+        !(await this.legacyTmpfs(target.session.id))
+      )
         return { state, error: target.environment.error };
     }
     return this.prepareChecked(target, token, undefined, {
@@ -3103,19 +3116,15 @@ export class Runtime {
       await this.git(id, ["add", "--all"]);
       const tree = await this.git(id, ["write-tree"]);
       const done = resolve(this.directory(id), "setup.done");
+      // Everything a test may depend on, including how the application
+      // starts and rebuilds; only the idle timeout and testOnTurn cannot.
+      const { idleMinutes: _, testOnTurn: __, ...definition } = d;
       return hash(
         JSON.stringify({
           tree,
           setup: existsSync(done) ? readFileSync(done, "utf8") : "",
           generation: this.state(id)?.generation,
-          image: d.image,
-          build: d.build ?? null,
-          commands: [d.setup, d.test, d.seed ?? ""],
-          variables: d.variables,
-          caches: d.caches ?? [],
-          services: d.services,
-          volumes: d.volumes ?? [],
-          engine: engineOf(d) ?? null,
+          definition: canonicalJson(definition),
         }),
       );
     } catch {
