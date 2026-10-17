@@ -5,7 +5,13 @@
 import { Store, entity, now } from "./store.ts";
 import { ensure, redact } from "./domain-error.ts";
 import { canonicalJson } from "./validation.ts";
-import { grantLease, leaseExpired, releasedLease, requireLease, renewLease } from "./leases.ts";
+import {
+  grantLease,
+  leaseExpired,
+  releasedLease,
+  requireLease,
+  renewLease,
+} from "./leases.ts";
 import type { Domain } from "./domain.ts";
 import type { EnvironmentReport } from "./protocol.ts";
 import type {
@@ -41,8 +47,7 @@ export interface OperationOutcome {
 }
 
 const busy: Record<Operation["kind"], string> = {
-  prove:
-    "The environment definition is being validated; wait for it to finish",
+  prove: "The environment definition is being validated; wait for it to finish",
   prepare: "The environment is being prepared; wait for it to finish",
   refresh: "The preview is being rebuilt; wait for it to finish",
   "reset-data": "The session's data is being reset; wait for it to finish",
@@ -50,15 +55,17 @@ const busy: Record<Operation["kind"], string> = {
 };
 /** Whether the session's writer allows the operation to run now. */
 function allowed(kind: Operation["kind"], s: Session) {
-  if (s.activeExecutionId) return false;
   switch (kind) {
     case "prepare":
     case "prove":
-      return s.writer !== "agent" && s.writer !== "delivery";
+      return (
+        !s.activeExecutionId && s.writer !== "agent" && s.writer !== "delivery"
+      );
     case "refresh":
-      return !s.writer || s.writer === "owner";
+      return !s.activeExecutionId && (!s.writer || s.writer === "owner");
     case "reset-data":
-      return !s.writer;
+      return !s.activeExecutionId && !s.writer;
+    // Data is copied during a brief pause, beside a running turn too.
     case "save-data":
       return s.writer !== "delivery";
   }
@@ -109,28 +116,53 @@ export function createOperations(store: Store, domain: Domain) {
       store.put("environments", {
         ...e,
         // Preparing and proving restart the runtime; the others keep it.
-        ...((kind === "prepare" || kind === "prove" || kind === "reset-data") && {
+        ...((kind === "prepare" ||
+          kind === "prove" ||
+          kind === "reset-data") && {
           status: "preparing" as const,
           error: undefined,
         }),
         ...(kind === "prove" && {
-          validation: { status: "running" as const, id: op.id, by: "owner" as const, at: now() },
+          validation: {
+            status: "running" as const,
+            id: op.id,
+            by: "owner" as const,
+            at: now(),
+          },
         }),
         operation: { id: op.id, kind, status: "queued" },
       });
-      store.event("environment.preparing", { id: s.id, operation: op.id }, s.projectId, s.id);
+      store.event(
+        "operation.requested",
+        { id: s.id, operation: op.id, kind },
+        s.projectId,
+        s.id,
+      );
       return op;
     });
   }
   /** The oldest queued operation whose session is free to run it. */
   function claim() {
-    for (const op of store.list("operations", { status: "queued", limit: 500 })) {
+    for (const op of store.list("operations", {
+      status: "queued",
+      limit: 500,
+    })) {
       const s = store.require("sessions", op.sessionId);
       if (!allowed(op.kind, s)) {
         // The session changed hands since the request: tell the owner.
-        if (s.writer === "agent" || s.writer === "delivery" || s.activeExecutionId)
+        if (
+          s.writer === "agent" ||
+          s.writer === "delivery" ||
+          s.activeExecutionId
+        )
           continue;
-        finish(op, { status: "failed", error: busy[op.kind].replace(/;.*/, " was refused: the session is busy") });
+        finish(op, {
+          status: "failed",
+          error: busy[op.kind].replace(
+            /;.*/,
+            " was refused: the session is busy",
+          ),
+        });
         continue;
       }
       const claimed = store.put("operations", {
@@ -142,7 +174,12 @@ export function createOperations(store: Store, domain: Domain) {
         ...env(op.sessionId),
         operation: { id: op.id, kind: op.kind, status: "running" },
       });
-      store.event("operation.started", { id: op.id }, op.projectId, op.sessionId);
+      store.event(
+        "operation.started",
+        { id: op.id },
+        op.projectId,
+        op.sessionId,
+      );
       return {
         operation: claimed,
         session: s,
@@ -162,7 +199,11 @@ export function createOperations(store: Store, domain: Domain) {
   function complete(id: string, token: string, outcome: OperationOutcome) {
     return store.transaction(() => {
       const op = store.require("operations", id);
-      ensure(op.status === "running", "Operation lease is no longer valid", 409);
+      ensure(
+        op.status === "running",
+        "Operation lease is no longer valid",
+        409,
+      );
       requireLease(op, token, "Operation");
       finish(op, outcome);
       return { ok: true as const };
@@ -170,7 +211,10 @@ export function createOperations(store: Store, domain: Domain) {
   }
   /** Operations whose worker stopped renewing them fail; nothing retries them. */
   function recover() {
-    for (const op of store.list("operations", { status: "running", limit: 500 }))
+    for (const op of store.list("operations", {
+      status: "running",
+      limit: 500,
+    }))
       if (leaseExpired(op))
         finish(op, {
           status: "failed",
@@ -219,16 +263,24 @@ export function createOperations(store: Store, domain: Domain) {
     });
     if (op.kind === "prove") finishProof(op, s, outcome);
     if (op.kind === "save-data" && outcome.status === "succeeded")
-      saveData(s, outcome.result as Required<Omit<ProjectData, "promoteOnMerge">>);
+      saveData(
+        s,
+        outcome.result as Required<Omit<ProjectData, "promoteOnMerge">>,
+      );
     store.event(
-      outcome.status === "failed" ? "environment.failed" : "environment.updated",
+      outcome.status === "failed"
+        ? "environment.failed"
+        : "environment.updated",
       { id: s.id, operation: op.id, status: outcome.status },
       s.projectId,
       s.id,
     );
   }
 
-  function saveData(s: Session, saved: Required<Omit<ProjectData, "promoteOnMerge">>) {
+  function saveData(
+    s: Session,
+    saved: Required<Omit<ProjectData, "promoteOnMerge">>,
+  ) {
     const p = store.require("projects", s.projectId);
     store.put("projects", { ...p, data: { ...p.data, ...saved } });
     store.event("project.updated", { id: p.id }, p.id);
@@ -315,7 +367,11 @@ export function createOperations(store: Store, domain: Domain) {
     if (!session.readOnly && !session.archivedAt)
       domain.enqueue(
         session,
-        domain.systemMessage(session, ownerProofFailure(definition, validation), "edit"),
+        domain.systemMessage(
+          session,
+          ownerProofFailure(definition, validation),
+          "edit",
+        ),
         "turn",
       );
   }

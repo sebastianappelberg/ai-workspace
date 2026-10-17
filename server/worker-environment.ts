@@ -11,7 +11,10 @@ import {
   operationInputs,
   workerCalls,
   type OperationJob,
+  type Output,
+  type Parsed,
   type WorkerCallName,
+  type WorkerCalls,
 } from "./protocol.ts";
 import type { Runtime } from "./runtime.ts";
 import type { Terminals } from "./terminal.ts";
@@ -33,10 +36,58 @@ export interface Snapshot {
   project: Project;
 }
 
+type Handlers = {
+  [K in WorkerCallName]: (
+    deps: EnvironmentDeps,
+    target: Snapshot,
+    input: Parsed<WorkerCalls[K]>,
+  ) => Promise<Output<WorkerCalls[K]>>;
+};
+/** Each short call, compiled against the result the application expects. */
+const handlers: Handlers = {
+  async configure({ runtime, terminals }, { session }, { definition }) {
+    await terminals.close(session.id);
+    return environmentReport(await runtime.configure(session.id, definition));
+  },
+  async prepareManual({ runtime, githubToken }, target) {
+    const { state, error } = await runtime.prepareManual(
+      target,
+      await githubToken(),
+    );
+    return { ...environmentReport(state), error };
+  },
+  files: ({ runtime }, { session }, { includeIgnored }) =>
+    runtime.files(session.id, includeIgnored ?? false),
+  refresh: async ({ runtime }, { session }, { force }) =>
+    environmentReport(await runtime.refreshPreview(session.id, force === true)),
+  read: ({ runtime }, { session }, { path }) => runtime.read(session.id, path),
+  write: ({ runtime }, { session }, { path, content, version }) =>
+    runtime.write(session.id, path, content, version),
+  diff: ({ runtime }, { session }) => runtime.diff(session.id),
+  logs: ({ runtime }, { session }) => runtime.logs(session.id),
+  checkpoint: ({ runtime }, { session }, { label }) =>
+    runtime.checkpoint(session.id, label),
+  restore: async ({ runtime }, { session }, { revision }) =>
+    environmentReport(await runtime.restore(session.id, revision)),
+  command: ({ runtime }, { session }, { script }) =>
+    runtime.exec(session.id, script),
+  async interrupt({ interruptSession }, { session }) {
+    await interruptSession(session.id);
+    return { ok: true };
+  },
+  async terminalClose({ terminals }, { session }) {
+    await terminals.close(session.id);
+    return { ok: true };
+  },
+  async sleep({ runtime }, { session }) {
+    const state = await runtime.sleep(session.id);
+    return state ? environmentReport(state) : {};
+  },
+};
 const byPath = new Map(
-  Object.entries(workerCalls).map(([name, c]) => [
-    c.path,
-    name as WorkerCallName,
+  (Object.keys(workerCalls) as WorkerCallName[]).map((name) => [
+    workerCalls[name].path as string,
+    name,
   ]),
 );
 
@@ -49,61 +100,12 @@ export async function operate(
 ): Promise<unknown> {
   const name = byPath.get(path);
   if (!name) throw new DomainError("Unsupported environment operation");
-  const { runtime, terminals } = deps;
-  const id = target.session.id;
-  switch (name) {
-    case "configure": {
-      const input = workerCalls.configure.input.parse(raw);
-      await terminals.close(id);
-      return environmentReport(await runtime.configure(id, input.definition));
-    }
-    case "prepareManual": {
-      const { state, error } = await runtime.prepareManual(
-        target,
-        await deps.githubToken(),
-      );
-      return { ...environmentReport(state), error };
-    }
-    case "files": {
-      const input = workerCalls.files.input.parse(raw);
-      return runtime.files(id, input.includeIgnored ?? false);
-    }
-    case "refresh": {
-      const input = workerCalls.refresh.input.parse(raw);
-      return environmentReport(
-        await runtime.refreshPreview(id, input.force === true),
-      );
-    }
-    case "read":
-      return runtime.read(id, workerCalls.read.input.parse(raw).path);
-    case "write": {
-      const input = workerCalls.write.input.parse(raw);
-      return runtime.write(id, input.path, input.content, input.version);
-    }
-    case "diff":
-      return runtime.diff(id);
-    case "logs":
-      return runtime.logs(id);
-    case "checkpoint":
-      return runtime.checkpoint(
-        id,
-        workerCalls.checkpoint.input.parse(raw).label,
-      );
-    case "restore":
-      return runtime.restore(id, workerCalls.restore.input.parse(raw).revision);
-    case "command":
-      return runtime.exec(id, workerCalls.command.input.parse(raw).script);
-    case "interrupt":
-      await deps.interruptSession(id);
-      return { ok: true };
-    case "terminalClose":
-      await terminals.close(id);
-      return { ok: true };
-    case "sleep": {
-      const state = await runtime.sleep(id);
-      return state ? environmentReport(state) : {};
-    }
-  }
+  const handler = handlers[name] as (
+    deps: EnvironmentDeps,
+    target: Snapshot,
+    input: unknown,
+  ) => Promise<unknown>;
+  return handler(deps, target, workerCalls[name].input.parse(raw));
 }
 
 /**
@@ -135,11 +137,14 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
   } finally {
     clearInterval(renew);
   }
-  await app("operationComplete", { leaseToken: lease, ...outcome }, op.id).catch(
-    (error) =>
-      console.error(
-        `Could not record operation ${op.id}: ${redact(String(error))}`,
-      ),
+  await app(
+    "operationComplete",
+    { leaseToken: lease, ...outcome },
+    op.id,
+  ).catch((error) =>
+    console.error(
+      `Could not record operation ${op.id}: ${redact(String(error))}`,
+    ),
   );
 
   async function perform(): Promise<OperationOutcome> {

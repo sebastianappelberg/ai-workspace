@@ -51,6 +51,7 @@ import type {
   ArtifactVersion,
   GitHubConnectionState,
   GitHubRepository,
+  Environment,
   EnvironmentDefinition,
   DefinitionValidation,
   HarnessCatalog,
@@ -282,6 +283,24 @@ function ModeToggle({
       <kbd>⇧ Tab</kbd>
     </button>
   );
+}
+const operationNames: Record<
+  NonNullable<Environment["operation"]>["kind"],
+  [running: string, failed: string]
+> = {
+  prepare: ["Starting the environment…", "Starting the environment failed"],
+  prove: ["Validating the definition…", "Validating the definition failed"],
+  refresh: ["Rebuilding the preview…", "Rebuilding the preview failed"],
+  "reset-data": ["Resetting the session's data…", "Resetting data failed"],
+  "save-data": ["Saving the session's data…", "Saving data failed"],
+};
+/** An environment operation the owner requested is still to finish. */
+const operationOpen = (e: Environment) =>
+  e.operation?.status === "queued" || e.operation?.status === "running";
+function operationLine(op: NonNullable<Environment["operation"]>) {
+  const [running, failed] = operationNames[op.kind];
+  if (op.status !== "failed") return running;
+  return op.error ? `${failed}: ${op.error.split("\n", 1)[0]}` : failed;
 }
 export async function api<T = any>(
   path: string,
@@ -3485,6 +3504,7 @@ function Workbench({
                                 <button
                                   disabled={
                                     !!s.activeExecutionId ||
+                                    operationOpen(e) ||
                                     (s.writer !== null && s.writer !== "owner")
                                   }
                                   onClick={(event) => {
@@ -3605,11 +3625,23 @@ function Workbench({
                     </div>
                   )}
                   <footer className="preview-footer">
-                    <span>
-                      {e.definition.services.length
-                        ? `${e.definition.services.length} backing services`
-                        : "Session environment"}
-                    </span>
+                    {operationOpen(e) || e.operation?.status === "failed" ? (
+                      <span
+                        role="status"
+                        className={
+                          e.operation?.status === "failed" ? "error-text" : ""
+                        }
+                        title={e.operation?.error}
+                      >
+                        {operationLine(e.operation!)}
+                      </span>
+                    ) : (
+                      <span>
+                        {e.definition.services.length
+                          ? `${e.definition.services.length} backing services`
+                          : "Session environment"}
+                      </span>
+                    )}
                     <button
                       disabled={!!s.writer || !!s.activeExecutionId}
                       onClick={() =>

@@ -131,11 +131,17 @@ if(args[0]==='inspect') console.log('true');
       body = JSON.parse(data || "{}");
     requests.push({ path, body });
     let value: unknown = {};
-    if (path === "/claim") value = claimed ? null : ((claimed = true), job);
+    if (path === "/claim")
+      value = claimed ? null : ((claimed = true), { kind: "turn", job });
     else if (["/environments", "/deliveries", "/titles"].includes(path))
       value = [];
     else if (path.endsWith("/context"))
-      value = { diagnostics: {}, session: job.session };
+      value = {
+        diagnostics: {},
+        session: job.session,
+        environment: job.environment,
+        project: job.project,
+      };
     else if (path === "/session/fix-session")
       value = {
         session: job.session,

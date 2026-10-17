@@ -190,8 +190,11 @@ test(
       );
       t.store.put("sessions", t.session);
       // No shell runs beside a proof of the session's definition.
-      const proving = new Domain(t.store).proving;
-      proving.set(t.session.id, "proof");
+      const domain = new Domain(t.store);
+      const proof = domain.operations.request(t.session, "prove", {
+        definition: t.store.require("environments", t.session.id).definition,
+        base: "",
+      });
       const validating = await t.connect();
       assert.deepEqual(
         [validating.code, validating.reason],
@@ -200,7 +203,7 @@ test(
           "The environment definition is being validated; reconnect when it finishes",
         ],
       );
-      proving.delete(t.session.id);
+      t.store.put("operations", { ...proof, status: "failed" });
       const signedOut = await t.connect({ origin: config.origin });
       assert.deepEqual(
         [signedOut.code, signedOut.reason],

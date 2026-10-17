@@ -196,6 +196,11 @@ export class Store {
       return this.transaction(() =>
         this.event(type, data, projectId, sessionId),
       );
+    // Lease tokens belong to the worker holding the work, never to the event stream.
+    const published =
+      data && typeof data === "object" && "leaseToken" in data
+        ? { ...data, leaseToken: undefined }
+        : data;
     this.db
       .prepare(
         "INSERT INTO events(project_id,session_id,type,data,created_at) VALUES(?,?,?,?,?)",
@@ -204,7 +209,7 @@ export class Store {
         projectId ?? null,
         sessionId ?? null,
         type,
-        JSON.stringify(data),
+        JSON.stringify(published),
         now(),
       );
     this.changed = true;

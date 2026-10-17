@@ -21,7 +21,8 @@ import { Domain, inferIntent } from "../server/domain.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import { Store, entity } from "../server/store.ts";
 import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
-import type { DeliveryTarget } from "../server/delivery.ts";
+import type { DeliveryTarget } from "../server/protocol.ts";
+import type { Squash } from "../server/main-delivery.ts";
 
 async function fixture() {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
@@ -347,7 +348,7 @@ test("review reuse recognizes equivalent main code but rechecks resolutions that
   }
 });
 
-test("trusted direct publication pushes only the reviewed commit and reconciles lost responses without another push", async () => {
+test("trusted direct publication pushes one reviewed squash commit and reconciles lost responses without another push", async () => {
   const f = await fixture();
   try {
     writeFileSync(
@@ -357,7 +358,7 @@ test("trusted direct publication pushes only the reviewed commit and reconciles 
     await f.runtime.checkpoint("session", "Feature");
     const integration = await integrateMain(f.runtime, f.target, "fixture");
     const candidate = await f.runtime.checkpoint("session", "Integration");
-    const ready = {
+    const ready: DeliveryTarget = {
       ...f.target,
       session: { ...f.target.session, writer: "delivery" as const },
       delivery: {
@@ -366,37 +367,91 @@ test("trusted direct publication pushes only the reviewed commit and reconciles 
         mainRevision: integration.mainRevision,
         reviewedRevision: candidate.revision,
       },
+      commit: { subject: "Add the feature", body: "Adds feature.txt." },
     };
+    const recorded: Squash[] = [];
+    const record = async (squash: Squash) => recorded.push(squash);
     let pushes = 0;
     const runner = f.runtime.run;
     f.runtime.run = async (executable, args, options) => {
       if (args.includes("push")) {
         pushes++;
         assert.ok(!args.some((a) => a.startsWith("--force")));
-        assert.ok(args.includes(`${candidate.revision}:refs/heads/main`));
+        // The commit is recorded before it is pushed.
+        assert.equal(recorded.length, 1);
+        assert.ok(args.includes(`${recorded[0].revision}:refs/heads/main`));
         assert.equal(options?.env?.DELIVERY_TOKEN, "fixture");
       }
       return runner(executable, args, options);
     };
     await assert.rejects(
-      publishMain(f.runtime, f.target, "fixture"),
+      publishMain(f.runtime, f.target, "fixture", record),
       /reviewed/,
     );
-    const result = await publishMain(f.runtime, ready, "fixture");
+    const result = await publishMain(f.runtime, ready, "fixture", record);
     assert.equal(result.status, "merged");
+    const squash = recorded[0];
+    assert.equal(
+      result.status === "merged" && result.revision,
+      squash.revision,
+    );
     assert.ok(
       result.status === "merged" &&
         result.commitUrl.endsWith(
-          `/compare/${integration.mainRevision}...${candidate.revision}`,
+          `/compare/${integration.mainRevision}...${squash.revision}`,
         ),
     );
+    // Main gains exactly one commit: the reviewed files on the integrated main.
     assert.equal(
       await f.git(["--git-dir", f.remote, "rev-parse", "main"]),
-      candidate.revision,
+      squash.revision,
     );
     assert.equal(
-      (await publishMain(f.runtime, ready, "fixture")).status,
-      "merged",
+      await f.git(["--git-dir", f.remote, "rev-parse", "main^"]),
+      integration.mainRevision,
+    );
+    assert.equal(
+      await f.git(["--git-dir", f.remote, "rev-parse", "main^{tree}"]),
+      await f.runtime.git("session", [
+        "rev-parse",
+        `${candidate.revision}^{tree}`,
+      ]),
+    );
+    assert.equal(
+      await f.git([
+        "--git-dir",
+        f.remote,
+        "log",
+        "-1",
+        "--format=%s%n%n%b",
+        "main",
+      ]),
+      "Add the feature\n\nAdds feature.txt.",
+    );
+    // The session continues from the merged commit and keeps its history.
+    assert.equal(
+      await f.runtime.git("session", ["rev-parse", "HEAD"]),
+      squash.revision,
+    );
+    assert.equal(f.runtime.state("session")!.baseRevision, squash.revision);
+    assert.equal(
+      await f.runtime.git("session", [
+        "rev-parse",
+        `refs/workbench/delivered/${ready.delivery.id}`,
+      ]),
+      candidate.revision,
+    );
+    // A retry after a lost response recognizes the push.
+    const retried = await publishMain(
+      f.runtime,
+      { ...ready, delivery: { ...ready.delivery, squash } },
+      "fixture",
+      record,
+    );
+    assert.equal(retried.status, "merged");
+    assert.equal(
+      retried.status === "merged" && retried.revision,
+      squash.revision,
     );
     assert.equal(pushes, 1);
     assert.ok(
@@ -410,8 +465,69 @@ test("trusted direct publication pushes only the reviewed commit and reconciles 
       "late edit\n",
     );
     await assert.rejects(
-      publishMain(f.runtime, ready, "fixture"),
+      publishMain(
+        f.runtime,
+        { ...ready, delivery: { ...ready.delivery, squash } },
+        "fixture",
+        record,
+      ),
       /changed after independent review/,
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a merge retried after its commit was recorded but not pushed recreates the identical commit", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "feature\n",
+    );
+    await f.runtime.checkpoint("session", "Feature");
+    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const candidate = await f.runtime.checkpoint("session", "Integration");
+    const ready: DeliveryTarget = {
+      ...f.target,
+      session: { ...f.target.session, writer: "delivery" as const },
+      delivery: {
+        ...f.target.delivery,
+        status: "ready" as const,
+        mainRevision: integration.mainRevision,
+        reviewedRevision: candidate.revision,
+      },
+      commit: { subject: "Add the feature", body: "" },
+    };
+    const recorded: Squash[] = [];
+    const runner = f.runtime.run;
+    let failPush = true;
+    f.runtime.run = async (executable, args, options) => {
+      if (args.includes("push") && failPush)
+        return { code: 1, stdout: "", stderr: "network unreachable" };
+      return runner(executable, args, options);
+    };
+    await assert.rejects(
+      publishMain(f.runtime, ready, "fixture", async (s) => recorded.push(s)),
+      /network unreachable/,
+    );
+    failPush = false;
+    // Even if the session's summary changed meanwhile, the recorded commit is reused.
+    const result = await publishMain(
+      f.runtime,
+      {
+        ...ready,
+        delivery: { ...ready.delivery, squash: recorded[0] },
+        commit: { subject: "Something else", body: "Changed" },
+      },
+      "fixture",
+      async (s) => recorded.push(s),
+    );
+    assert.equal(result.status, "merged");
+    assert.equal(recorded[1].revision, recorded[0].revision);
+    assert.equal(
+      await f.git(["--git-dir", f.remote, "rev-parse", "main"]),
+      recorded[0].revision,
     );
   } finally {
     rmSync(f.root, { recursive: true, force: true });
@@ -448,7 +564,12 @@ test("main advancing before or during a push returns to integration and never ov
           return runner(exe, args, opts);
         };
       else latest = await f.upstream("upstream.txt", "concurrent change\n");
-      const result = await publishMain(f.runtime, ready, "fixture");
+      const result = await publishMain(
+        f.runtime,
+        ready,
+        "fixture",
+        async () => {},
+      );
       assert.equal(result.status, "integrating");
       assert.equal(
         await f.git(["--git-dir", f.remote, "rev-parse", "main"]),

@@ -19,7 +19,11 @@ import {
   turnCommitMessage,
   withoutRuntime,
 } from "./turn-context.ts";
-import { reviewVerdict, type ActivityEntry, type ProviderResult } from "./providers.ts";
+import {
+  reviewVerdict,
+  type ActivityEntry,
+  type ProviderResult,
+} from "./providers.ts";
 import {
   failureLine,
   fixPrompt,
@@ -32,7 +36,11 @@ import {
   type CheckFailure,
 } from "./environment-proof.ts";
 import { integrateMain, reusableMainReview } from "./main-delivery.ts";
-import { agentContainer, runHarness, type HarnessOptions } from "./turn-harness.ts";
+import {
+  agentContainer,
+  runHarness,
+  type HarnessOptions,
+} from "./turn-harness.ts";
 import {
   environmentReport,
   turnStateSchema,
@@ -203,6 +211,8 @@ async function runTurn(
   let usage: TokenUsage | undefined, context: ExecutionContext | undefined;
   const { activity } = run;
   const stopped = () => run.stopped();
+  // A run the owner or a shutdown cut short is not a finished model run.
+  const halted = () => stopped() || deps.stopping();
   const send = async () => {
     const batch = activity.splice(0, 50);
     try {
@@ -267,9 +277,7 @@ async function runTurn(
     if (runtime.state(id)?.status !== "ready")
       await evidence({
         environment: {
-          ...environmentReport(
-            runtime.state(id) ?? { status: "preparing" },
-          ),
+          ...environmentReport(runtime.state(id) ?? { status: "preparing" }),
           status: "preparing",
           services: [],
         },
@@ -395,22 +403,7 @@ async function runTurn(
     );
     await evidence({ checkpoint });
     // A model run that already finished in an earlier attempt is not repeated.
-    const provider = turn.state.provider;
-    if (
-      provider &&
-      provider.harness === e.harness &&
-      ((e.kind !== "review" && e.kind !== "integration") ||
-        provider.revision === checkpoint.revision)
-    )
-      parsed = {
-        output: provider.output,
-        nativeId: provider.nativeId,
-        actualModel: provider.actualModel,
-        failed: false,
-        limited: false,
-      };
-    if (!turn.state.baseRevision)
-      await turn.save({ baseRevision: checkpoint.revision });
+    parsed = savedProviderRun(turn.state, e, checkpoint.revision);
     const continuation = job.continuation;
     const ctx = resolve(runDir, "context");
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
@@ -506,7 +499,10 @@ async function runTurn(
       const result = await runHarness({ ...harness, log }, prompt, native);
       stderr = result.stderr;
       // Conversation identity survives an unsuccessful run; its result does not.
-      if (result.parsed.nativeId && result.parsed.nativeId !== turn.state.native?.id)
+      if (
+        result.parsed.nativeId &&
+        result.parsed.nativeId !== turn.state.native?.id
+      )
         await turn.save({
           native: { harness: e.harness, id: result.parsed.nativeId },
         });
@@ -553,7 +549,7 @@ async function runTurn(
       );
       ({ code, parsed } = first);
       usage = first.usage;
-      if (first.code === 0 && !stopped() && !parsed.failed && !parsed.limited)
+      if (first.code === 0 && !halted() && !parsed.failed && !parsed.limited)
         await saveProvider(turn, e.harness, checkpoint.revision, parsed);
     }
     let result = await checkAndFix(deps, active, {
@@ -583,7 +579,7 @@ async function runTurn(
             .join("\n\n---\n\n"),
         };
         usage = addUsage(usage, fix.usage);
-        if (fix.code === 0 && !stopped() && !parsed.failed && !parsed.limited)
+        if (fix.code === 0 && !halted() && !parsed.failed && !parsed.limited)
           await saveProvider(turn, e.harness, checkpoint.revision, parsed);
         return { code, parsed };
       },
@@ -610,7 +606,8 @@ async function runTurn(
             )
           : undefined),
     };
-    if (completion.status === "succeeded") await turn.save({ result: completion });
+    if (completion.status === "succeeded")
+      await turn.save({ result: completion });
     // The application takes retryAt from the limited provider's reported reset.
     if (parsed.limited && !stopped()) await deps.refreshQuota();
     await flush();
@@ -623,9 +620,12 @@ async function runTurn(
           redact(String(error)).slice(-5000),
         ),
       }).catch(() => {});
-    await command("docker", ["stop", "--time", "10", agentContainer(job)]).catch(
-      () => {},
-    );
+    await command("docker", [
+      "stop",
+      "--time",
+      "10",
+      agentContainer(job),
+    ]).catch(() => {});
     record({ kind: "error", title: firstLine(redact(String(error))) });
     await flush().catch(() => {});
     if (resumesLater()) return;
@@ -653,6 +653,33 @@ async function runTurn(
   } finally {
     clearInterval(timer);
   }
+}
+
+/**
+ * The model run an earlier attempt of this turn finished, if this attempt may
+ * reuse it: the same provider, and for a review or integration the exact
+ * revision it was run against.
+ */
+export function savedProviderRun(
+  state: TurnState,
+  e: { harness: "codex" | "claude"; kind: Job["execution"]["kind"] },
+  revision: string,
+): ProviderResult | undefined {
+  const provider = state.provider;
+  if (
+    !provider ||
+    provider.harness !== e.harness ||
+    ((e.kind === "review" || e.kind === "integration") &&
+      provider.revision !== revision)
+  )
+    return;
+  return {
+    output: provider.output,
+    nativeId: provider.nativeId,
+    actualModel: provider.actualModel,
+    failed: false,
+    limited: false,
+  };
 }
 
 /** A completed provider run is durable before checks; recovery never repeats it. */
@@ -759,7 +786,8 @@ async function checkAndFix(
       const inferred = runtime.infer(id, state.definition);
       if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
         await runtime.configure(id, inferred);
-        ({ state, error: environmentError } = await runtime.prepareChecked(job));
+        ({ state, error: environmentError } =
+          await runtime.prepareChecked(job));
         await s.evidence(report(environmentError));
       }
     }
@@ -917,10 +945,7 @@ async function checkAndFix(
   const validationFailed = failures.length > 0;
   const review = e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
   const reusedReviewId =
-    e.kind === "integration" &&
-    !question &&
-    !parsed.failed &&
-    !validationFailed
+    e.kind === "integration" && !question && !parsed.failed && !validationFailed
       ? await reusableMainReview(
           runtime,
           id,

@@ -258,7 +258,10 @@ export async function runHarness(
           meter.line(lineBuffer);
           for (const entry of activityEvents(e.harness, lineBuffer))
             o.record(entry);
-          o.record({ kind: "event", title: `Harness exited with code ${code}` });
+          o.record({
+            kind: "event",
+            title: `Harness exited with code ${code}`,
+          });
           done(code ?? 1);
         });
       });

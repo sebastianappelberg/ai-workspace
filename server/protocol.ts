@@ -13,7 +13,6 @@ import {
 } from "./validation.ts";
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
-import type { Runtime } from "./runtime.ts";
 import type {
   Delivery,
   EnvironmentDefinition,
@@ -27,23 +26,28 @@ import type {
 } from "../shared/types.ts";
 
 /** A call: its input schema and, as a type only, its result. */
-export interface Call<I extends z.ZodType, O> {
-  path: string;
+export interface Call<I extends z.ZodType, O, P extends string = string> {
+  path: P;
   input: I;
   /** Never set; carries the result type. */
   output?: O;
 }
 const call =
   <O>() =>
-  <I extends z.ZodType>(path: string, input: I): Call<I, O> => ({
+  <P extends string, I extends z.ZodType>(
+    path: P,
+    input: I,
+  ): Call<I, O, P> => ({
     path,
     input,
   });
-export type Input<C> = C extends Call<infer I, any> ? z.input<I> : never;
-export type Parsed<C> = C extends Call<infer I, any> ? z.output<I> : never;
-export type Output<C> = C extends Call<any, infer O> ? O : never;
+export type Input<C> = C extends Call<infer I, any, any> ? z.input<I> : never;
+export type Parsed<C> = C extends Call<infer I, any, any> ? z.output<I> : never;
+export type Output<C> = C extends Call<any, infer O, any> ? O : never;
 
-const empty = z.object({}).strict();
+// Unknown fields are dropped rather than refused, so an older peer's extra
+// field never fails a call; the types keep both sides in step.
+const empty = z.object({});
 const revision = z.string().regex(/^[a-f0-9]{40,64}$/);
 const leased = { leaseToken: z.string().min(1).max(200) };
 const harness = z.enum(["codex", "claude"]);
@@ -148,8 +152,6 @@ export const attemptSchema = z.object({
  */
 export const turnStateSchema = z
   .object({
-    /** The checkpoint the turn's agent started from. */
-    baseRevision: revision.optional(),
     /** A successful provider run; recovery never asks the model again. */
     provider: z
       .object({
@@ -220,7 +222,7 @@ const checksSchema = z
   )
   .max(500);
 export const savedDataSchema = z.object({
-  snapshot: z.string().regex(/^[a-f0-9]{12,64}$/),
+  snapshot: z.string().regex(/^[a-z0-9]{1,40}$/),
   volumes: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/)).max(16),
   savedAt: z.string().max(100),
   savedFrom: idSchema,
@@ -469,11 +471,12 @@ export const appCalls = {
 };
 export type AppCalls = typeof appCalls;
 
-type Result<K extends keyof Runtime> = Runtime[K] extends (
-  ...args: any[]
-) => Promise<infer R>
-  ? R
-  : never;
+/** A session file as the editor reads and writes it. */
+export interface SessionFile {
+  path: string;
+  content: string;
+  version: string;
+}
 /** Application → worker, as POST /rpc with the session's current records. */
 export const workerCalls = {
   configure: call<EnvironmentReport>()(
@@ -481,7 +484,7 @@ export const workerCalls = {
     z.object({ definition: definitionSchema }),
   ),
   prepareManual: call<EnvironmentReport>()("prepare-manual", empty),
-  files: call<Result<"files">>()(
+  files: call<string[]>()(
     "files",
     z.object({ includeIgnored: z.boolean().optional() }),
   ),
@@ -489,11 +492,11 @@ export const workerCalls = {
     "refresh",
     z.object({ force: z.boolean().optional() }),
   ),
-  read: call<Result<"read">>()(
+  read: call<SessionFile>()(
     "read",
     z.object({ path: z.string().min(1).max(1000) }),
   ),
-  write: call<Result<"write">>()(
+  write: call<SessionFile>()(
     "write",
     z.object({
       path: z.string().min(1).max(1000),
@@ -501,17 +504,14 @@ export const workerCalls = {
       version: z.string().max(100),
     }),
   ),
-  diff: call<Result<"diff">>()("diff", empty),
-  logs: call<Result<"logs">>()("logs", empty),
-  checkpoint: call<Result<"checkpoint">>()(
+  diff: call<{ content: string; revision?: string }>()("diff", empty),
+  logs: call<{ name: string; content: string }[]>()("logs", empty),
+  checkpoint: call<{ revision: string; label: string }>()(
     "checkpoint",
     z.object({ label: z.string().min(1).max(200) }),
   ),
-  restore: call<Result<"restore">>()(
-    "restore",
-    z.object({ revision }),
-  ),
-  command: call<Result<"exec">>()(
+  restore: call<EnvironmentReport>()("restore", z.object({ revision })),
+  command: call<{ code: number; output: string }>()(
     "command",
     z.object({ script: z.string().min(1).max(20_000) }),
   ),
@@ -521,12 +521,16 @@ export const workerCalls = {
 };
 export type WorkerCalls = typeof workerCalls;
 export type WorkerCallName = keyof WorkerCalls;
-/** The body of an /rpc request. */
+/** The body of an /rpc request: the call and the session's current records. */
 export const rpcSchema = z.object({
   operation: z.enum(
     Object.values(workerCalls).map((c) => c.path) as [string, ...string[]],
   ),
-  session: z.object({ id: idSchema }).passthrough(),
+  session: z.custom<Session>(
+    (v) => !!v && idSchema.safeParse((v as Session).id).success,
+  ),
+  environment: z.custom<Environment>((v) => !!v && typeof v === "object"),
+  project: z.custom<Project>((v) => !!v && typeof v === "object"),
   input: z.unknown().optional(),
 });
 

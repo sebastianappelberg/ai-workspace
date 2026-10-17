@@ -139,21 +139,71 @@ test("main merge APIs require an explicit owner request and an exact reviewed re
       f.store.require("deliveries", delivery.id).reviewReused,
       false,
     );
+    const squash = {
+      revision: "f".repeat(40),
+      mainRevision: "c".repeat(40),
+      reviewedRevision: "a".repeat(40),
+      date: "2026-10-17T00:00:00.000Z",
+      message: "Add the feature",
+    };
     const merged = {
       status: "merged",
-      revision: "a".repeat(40),
-      commitUrl: `https://github.com/owner/test/commit/${"a".repeat(40)}`,
+      revision: squash.revision,
+      commitUrl: `https://github.com/owner/test/commit/${squash.revision}`,
     };
     assert.equal((await f.request(callback, merged, true)).status, 409);
-    assert.equal((await f.request(callback + "/claim", {}, true)).status, 200);
+    const claim = await f.request(callback + "/claim", {}, true);
+    assert.equal(claim.status, 200);
+    const { leaseToken, commit } = await claim.json();
+    // The single merge commit is named after the session's work.
     assert.equal(
-      (await f.request(callback, { ...merged, revision: "b".repeat(40) }, true))
-        .status,
+      commit.subject,
+      f.store.require("sessions", f.session.id).title,
+    );
+    // Only the lease holder reports, and only the commit it recorded first.
+    assert.equal(
+      (await f.request(callback, { ...merged, leaseToken }, true)).status,
       409,
     );
-    assert.equal((await f.request(callback, merged, true)).status, 200);
+    assert.equal(
+      (
+        await f.request(
+          callback + "/squash",
+          {
+            leaseToken,
+            squash: { ...squash, reviewedRevision: "b".repeat(40) },
+          },
+          true,
+        )
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await f.request(callback + "/squash", { leaseToken, squash }, true))
+        .status,
+      200,
+    );
+    assert.equal((await f.request(callback, merged, true)).status, 409);
+    assert.equal(
+      (
+        await f.request(
+          callback,
+          { ...merged, leaseToken, revision: "a".repeat(40) },
+          true,
+        )
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await f.request(callback, { ...merged, leaseToken }, true)).status,
+      200,
+    );
     assert.equal(f.store.require("deliveries", delivery.id).status, "merged");
     assert.equal(f.store.require("sessions", f.session.id).writer, null);
+    // The session continues from the merged commit.
+    const environment = f.store.require("environments", f.session.id);
+    assert.equal(environment.revision, squash.revision);
+    assert.equal(environment.baseRevision, squash.revision);
   } finally {
     f.store.close();
   }
@@ -201,12 +251,14 @@ test("a trusted main movement report releases publication and queues fresh integ
     });
     f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
     const path = `/api/worker/deliveries/${d.id}`;
-    await f.request(path + "/claim", {}, true);
+    const { leaseToken } = await (
+      await f.request(path + "/claim", {}, true)
+    ).json();
     assert.equal(
       (
         await f.request(
           path,
-          { status: "integrating", mainRevision: "d".repeat(40) },
+          { leaseToken, status: "integrating", mainRevision: "d".repeat(40) },
           true,
         )
       ).status,
@@ -217,7 +269,7 @@ test("a trusted main movement report releases publication and queues fresh integ
       f.store.require("deliveries", d.id).reviewedRevision,
       undefined,
     );
-    assert.equal(f.store.get("meta", `delivery-lease:${d.id}`), undefined);
+    assert.equal(f.store.require("deliveries", d.id).leaseToken, undefined);
     assert.equal(f.domain.claim()!.execution.kind, "integration");
   } finally {
     f.store.close();

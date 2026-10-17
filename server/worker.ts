@@ -10,7 +10,6 @@ import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
 import { Runtime, hash, type RuntimeState } from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
 import { saveProjectData } from "./data-snapshots.ts";
@@ -43,12 +42,7 @@ import {
   runOperation,
   type EnvironmentDeps,
 } from "./worker-environment.ts";
-import type {
-  Environment,
-  HarnessModel,
-  Job,
-  Session,
-} from "../shared/types.ts";
+import type { HarnessModel, Job } from "../shared/types.ts";
 
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -142,17 +136,9 @@ http.post("/rpc", async (c) => {
     "Worker authorization required",
     401,
   );
-  const b = rpcSchema.parse(await c.req.json());
-  const target = z
-    .object({
-      session: z.custom<Session>(),
-      environment: z.custom<Environment>(),
-      project: z.custom<NonNullable<Parameters<typeof operate>[2]["project"]>>(),
-    })
-    .parse(await c.req.json().catch(() => b));
+  const { operation, input, ...target } = rpcSchema.parse(await c.req.json());
   return c.json(
-    (await operate(environmentDeps, b.operation, target, b.input ?? {})) ??
-      null,
+    (await operate(environmentDeps, operation, target, input ?? {})) ?? null,
   );
 });
 // Short-lived capabilities bind agent tools to exactly one active execution; no infrastructure credential is exposed.

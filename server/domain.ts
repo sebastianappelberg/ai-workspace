@@ -1,11 +1,9 @@
-import { randomBytes } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import type {
   Project,
   Session,
   Message,
   Execution,
-  Environment,
   Artifact,
   Delivery,
   Model,
@@ -17,7 +15,6 @@ import type {
   Origin,
   TokenUsage,
   ExecutionContext,
-  ContextPart,
 } from "../shared/types.ts";
 import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
@@ -36,6 +33,7 @@ import {
 import {
   afterReviewFixStep,
   afterStep,
+  descriptionOnly,
   publicationRefusal,
   type PublicationUpdate,
 } from "./delivery-machine.ts";
@@ -684,6 +682,12 @@ export class Domain {
     const { leaseToken, ...publicValue } = e;
     return publicValue;
   }
+  /** A delivery as the owner sees it: its publication lease stays with the worker. */
+  publicDelivery<T extends Delivery | undefined>(d: T): T {
+    if (!d) return d;
+    const { leaseToken, ...publicValue } = d;
+    return publicValue as T;
+  }
   requestDelivery(
     id: string,
     owner: string,
@@ -928,6 +932,7 @@ export class Domain {
     return this.store.transaction(() => {
       const d = this.store.require("deliveries", id),
         s = this.store.require("sessions", d.sessionId);
+      ensure(b.status || descriptionOnly(b), "Delivery status is required");
       const holds = leaseHeld(d, b.leaseToken);
       const refusal = publicationRefusal(d, b, holds);
       ensure(!refusal, refusal!, 409);
@@ -1234,10 +1239,7 @@ export class Domain {
     const retry = e.attempt > 1;
     for (const { execution, turn } of history) {
       if (retry !== (execution.id === e.id)) continue;
-      if (
-        execution.kind === "review" ||
-        turn.native?.harness !== e.harness
-      )
+      if (execution.kind === "review" || turn.native?.harness !== e.harness)
         continue;
       if (abandoned.has(turn.native.id)) return;
       return {
@@ -2003,9 +2005,9 @@ export class Domain {
         .list("executions", { sessionId: id, newest: true, limit: 500 })
         .reverse()
         .map((e) => this.publicExecution(e)),
-      delivery: this.store
-        .list("deliveries", { sessionId: id, limit: 500 })
-        .at(-1),
+      delivery: this.publicDelivery(
+        this.store.list("deliveries", { sessionId: id, limit: 500 }).at(-1),
+      ),
       summary: this.store.latestArtifact(id, "summary"),
       ...(this.inWorkspace(s) && {
         actions: this.store.list("actions", { sessionId: id, limit: 500 }),

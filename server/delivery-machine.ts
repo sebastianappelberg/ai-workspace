@@ -178,12 +178,7 @@ function afterReview(
       },
     };
   // A missing or contradictory verdict stops without repairing anything.
-  if (
-    !verdict ||
-    !step.revision ||
-    verdict.passed ||
-    !verdict.findings.length
-  )
+  if (!verdict || !step.revision || verdict.passed || !verdict.findings.length)
     return {
       delivery: {
         ...d,
@@ -263,6 +258,14 @@ export interface PublicationUpdate {
   descriptionUpdateRequested?: false;
   descriptionError?: string;
 }
+/** A report that only records the outcome of a PR description update. */
+export const descriptionOnly = (update: PublicationUpdate) =>
+  update.descriptionUpdateRequested === false &&
+  Object.keys(update).every((k) =>
+    ["leaseToken", "descriptionUpdateRequested", "descriptionError"].includes(
+      k,
+    ),
+  );
 /**
  * Why a worker's report about a delivery is refused, if it is: publishing
  * results need the publication lease and the reviewed revision; observing a
@@ -273,20 +276,12 @@ export function publicationRefusal(
   update: PublicationUpdate,
   holdsLease: boolean,
 ): string | undefined {
-  // Once published, nobody but the lease holder may report on the publication.
+  // A PR description update reports only its own outcome and never changes
+  // the delivery's status or writer (its shape is checked by the caller).
+  if (!update.status) return;
+  // While a worker publishes, nobody else may report on the delivery.
   if (d.leaseToken && !holdsLease)
     return "Delivery publication lease is no longer valid";
-  if (!update.status) {
-    const fields = Object.keys(update).filter((k) => k !== "leaseToken");
-    if (
-      update.descriptionUpdateRequested !== false ||
-      !fields.every((k) =>
-        ["descriptionUpdateRequested", "descriptionError"].includes(k),
-      )
-    )
-      return "Delivery status is required";
-    return;
-  }
   if (update.status === "integrating" && d.mode !== "merge_main")
     return "Only a main delivery can reintegrate";
   if (

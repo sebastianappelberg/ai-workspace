@@ -27,8 +27,13 @@ export const leaseHeld = (record: Leased, token?: string) =>
   record.leaseToken === token &&
   Date.parse(record.leaseExpiresAt || "") > Date.now();
 export const leaseExpired = (record: Leased) =>
-  !!record.leaseToken && !(Date.parse(record.leaseExpiresAt || "") > Date.now());
+  !!record.leaseToken &&
+  !(Date.parse(record.leaseExpiresAt || "") > Date.now());
 /** Refuses a write from a worker that no longer holds the lease. */
-export function requireLease(record: Leased, token: string | undefined, what: string) {
+export function requireLease(
+  record: Leased,
+  token: string | undefined,
+  what: string,
+) {
   ensure(leaseHeld(record, token), `${what} lease is no longer valid`, 409);
 }

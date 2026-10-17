@@ -28,10 +28,11 @@ test("authentication failures offer diagnostics before requiring a new login", a
   ).json();
   let selected: any;
   for (let i = 0; i < 10; i++) {
-    const job = await (
+    const work = await (
       await request.post("/api/worker/claim", { headers: worker, data: {} })
     ).json();
-    expect(job).toBeTruthy();
+    expect(work?.kind).toBe("turn");
+    const job = work.job;
     if (job.session.id === session.id) {
       selected = job;
       break;
@@ -75,9 +76,11 @@ test("authentication failures offer diagnostics before requiring a new login", a
       model: { harness: "claude", model: "fixture-claude", effort: "high" },
     },
   });
-  const recovered = await (
-    await request.post("/api/worker/claim", { headers: worker, data: {} })
-  ).json();
+  const recovered = (
+    await (
+      await request.post("/api/worker/claim", { headers: worker, data: {} })
+    ).json()
+  ).job;
   expect(recovered.execution.harness).toBe("claude");
   await request.post(
     `/api/worker/executions/${recovered.execution.id}/complete`,
@@ -1149,7 +1152,7 @@ test("background progress preserves ordering, focus and pinned result", async ({
     headers: { Authorization: "Bearer browser-worker" },
     data: {},
   });
-  const job = await claim.json();
+  const { job } = await claim.json();
   await request.post(`/api/worker/executions/${job.execution.id}/heartbeat`, {
     headers: { Authorization: "Bearer browser-worker" },
     data: {
@@ -2113,12 +2116,15 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
     },
   });
   const worker = { Authorization: "Bearer browser-worker" };
-  await request.post(`/api/worker/deliveries/${delivery.id}/claim`, {
-    headers: worker,
-  });
+  const { leaseToken } = await (
+    await request.post(`/api/worker/deliveries/${delivery.id}/claim`, {
+      headers: worker,
+    })
+  ).json();
   await request.post(`/api/worker/deliveries/${delivery.id}`, {
     headers: worker,
     data: {
+      leaseToken,
       status: "draft",
       revision: "a".repeat(40),
       prNumber: 3,
@@ -3137,6 +3143,14 @@ test("a starting or failed preview keeps the session usable and opens when readi
   await request.post(`/api/sessions/${session.id}/environment/prepare`, {
     headers,
   });
+  // Preparing runs in the background; the view is taken once it is ready.
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/sessions/${session.id}`)).json())
+          .environment.status,
+    )
+    .toBe("ready");
   const view = await (await request.get(`/api/sessions/${session.id}`)).json();
   let preview = {
     status: "starting",

@@ -20,7 +20,12 @@ import {
 } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
-import { defaultDefinition } from "../shared/types.ts";
+import {
+  defaultDefinition,
+  type EnvironmentDefinition,
+  type Operation,
+} from "../shared/types.ts";
+import type { OperationOutcome } from "../server/operations.ts";
 const config: Config = {
   origin: "http://localhost:3080",
   previewOrigin: "http://preview.localhost:3080",
@@ -80,6 +85,43 @@ function setup() {
     },
   };
   const app = createApp(store, config, gateway);
+  // Plays the worker's part for claimed environment operations: each one
+  // reaches `calls` and completes with what `operate` returns for it.
+  const worker = {
+    operate: async (op: Operation): Promise<OperationOutcome> => {
+      if (op.kind === "save-data")
+        return {
+          status: "succeeded",
+          result: {
+            snapshot: "snap1",
+            volumes: ["home"],
+            savedAt: "2026-10-01T00:00:00.000Z",
+            savedFrom: op.sessionId,
+          },
+        };
+      return {
+        status: "succeeded",
+        environment: {
+          status: "ready",
+          services: [{ port: 5173, target: "http://127.0.0.1:12345" }],
+        },
+      };
+    },
+  };
+  /** Runs every operation the worker could claim now. */
+  const runOperations = async () => {
+    for (;;) {
+      const job = store.transaction(() => domain.operations.claim());
+      if (!job) return;
+      const op = job.operation;
+      calls.push({ op: op.kind, id: op.sessionId, input: op.input });
+      domain.operations.complete(
+        op.id,
+        op.leaseToken!,
+        await worker.operate(op),
+      );
+    }
+  };
   const request = (
     path: string,
     method = "GET",
@@ -96,7 +138,18 @@ function setup() {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-  return { store, domain, project, session, calls, app, request, gateway };
+  return {
+    store,
+    domain,
+    project,
+    session,
+    calls,
+    app,
+    request,
+    gateway,
+    worker,
+    runOperations,
+  };
 }
 test("Resume recovers an expired turn without a worker and diagnostics agree that its worker is offline", async () => {
   const { store, domain, session, project, request } = setup();
@@ -296,8 +349,9 @@ test("taking manual control prepares the runtime before checkpointing and keeps 
   }
 });
 test("preview tokens bind a session and port, expire, and use separate hosts", async () => {
-  const { request, session, store, app } = setup();
+  const { request, session, store, app, runOperations } = setup();
   await request(`/api/sessions/${session.id}/environment/prepare`, "POST");
+  await runOperations();
   const r = await request(`/api/sessions/${session.id}/preview`, "POST", {
       port: 5173,
     }),
@@ -526,43 +580,46 @@ test("only an explicitly requested delivery can claim publication and stale revi
     review: { passed: true, findings: [] },
   });
   const worker = { Authorization: "Bearer worker-test-secret" };
+  const claim = await request(
+    `/api/worker/deliveries/${d.id}/claim`,
+    "POST",
+    {},
+    worker,
+  );
+  assert.equal(claim.status, 200);
+  const { leaseToken } = await claim.json();
+  assert.equal(store.require("sessions", session.id).writer, "delivery");
+  // A second claim, or a report without the publication's lease, is refused.
   assert.equal(
     (await request(`/api/worker/deliveries/${d.id}/claim`, "POST", {}, worker))
       .status,
-    200,
+    409,
   );
-  assert.equal(store.require("sessions", session.id).writer, "delivery");
+  const publish = (body: object) =>
+    request(
+      `/api/worker/deliveries/${d.id}`,
+      "POST",
+      {
+        status: "draft",
+        prUrl: "https://github.com/example/app/pull/1",
+        ...body,
+      },
+      worker,
+    );
+  assert.equal((await publish({ revision: "a".repeat(40) })).status, 409);
   assert.equal(
-    (
-      await request(
-        `/api/worker/deliveries/${d.id}`,
-        "POST",
-        {
-          status: "draft",
-          prUrl: "https://github.com/example/app/pull/1",
-          revision: "b".repeat(40),
-        },
-        worker,
-      )
-    ).status,
+    (await publish({ leaseToken, revision: "b".repeat(40) })).status,
     409,
   );
   assert.equal(
-    (
-      await request(
-        `/api/worker/deliveries/${d.id}`,
-        "POST",
-        {
-          status: "draft",
-          prUrl: "https://github.com/example/app/pull/1",
-          revision: "a".repeat(40),
-        },
-        worker,
-      )
-    ).status,
+    (await publish({ leaseToken, revision: "a".repeat(40) })).status,
     200,
   );
   assert.equal(store.require("sessions", session.id).writer, null);
+  assert.equal(store.require("deliveries", d.id).leaseToken, undefined);
+  // The owner's view never carries a lease.
+  const view = await (await request(`/api/sessions/${session.id}`)).json();
+  assert.equal(view.delivery.leaseToken, undefined);
 });
 test("project documents keep immutable revisions and reject duplicate identities", async () => {
   const { request, project, store } = setup();
@@ -966,7 +1023,7 @@ test("a failed preview rebuild never traps a session in manual control, but a co
   }
 });
 test("explicit preview refresh reaches the worker and rejects active execution", async () => {
-  const { request, domain, session, calls } = setup();
+  const { request, domain, session, calls, runOperations } = setup();
   const job = domain.claim()!;
   assert.equal(
     (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
@@ -980,8 +1037,15 @@ test("explicit preview refresh reaches the worker and rejects active execution",
   assert.equal(
     (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
       .status,
-    200,
+    202,
   );
+  // It runs once, in the background, as an operation the worker claims.
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
+      .status,
+    409,
+  );
+  await runOperations();
   assert.equal(calls.at(-1)!.op, "refresh");
   assert.equal(calls.at(-1)!.input.force, true);
 });
@@ -1002,7 +1066,8 @@ test("prepare waits for agent and delivery writers but stays available under man
     writer: "owner",
     activeExecutionId: undefined,
   });
-  assert.equal((await request(path, "POST")).status, 200);
+  assert.equal((await request(path, "POST")).status, 202);
+  assert.equal(store.require("environments", session.id).status, "preparing");
 });
 
 test("publication renews its lease, and PR summary updates never change delivery status or writer", async () => {
@@ -1022,16 +1087,27 @@ test("publication renews its lease, and PR summary updates never change delivery
     review: { passed: true, findings: [] },
   });
   const heartbeat = `/api/worker/deliveries/${d.id}/heartbeat`;
-  assert.equal((await request(heartbeat, "POST", {}, worker)).status, 409);
-  await request(`/api/worker/deliveries/${d.id}/claim`, "POST", {}, worker);
-  const lease = store.require("meta", `delivery-lease:${d.id}`);
-  store.put("meta", {
-    ...lease,
-    value: JSON.stringify({ expires: Date.now() + 1000 }),
+  assert.equal(
+    (await request(heartbeat, "POST", { leaseToken: "none" }, worker)).status,
+    409,
+  );
+  const { leaseToken } = await (
+    await request(`/api/worker/deliveries/${d.id}/claim`, "POST", {}, worker)
+  ).json();
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    leaseExpiresAt: new Date(Date.now() + 1000).toISOString(),
   });
-  assert.equal((await request(heartbeat, "POST", {}, worker)).status, 200);
+  assert.equal(
+    (await request(heartbeat, "POST", { leaseToken: "other" }, worker)).status,
+    409,
+  );
+  assert.equal(
+    (await request(heartbeat, "POST", { leaseToken }, worker)).status,
+    200,
+  );
   assert.ok(
-    JSON.parse(store.require("meta", `delivery-lease:${d.id}`).value).expires >
+    Date.parse(store.require("deliveries", d.id).leaseExpiresAt!) >
       Date.now() + 60_000,
   );
   const update = (body: unknown) =>
@@ -1054,7 +1130,7 @@ test("publication renews its lease, and PR summary updates never change delivery
   assert.equal(after.descriptionUpdateRequested, false);
   assert.equal(after.descriptionError, undefined);
   assert.equal(store.require("sessions", session.id).writer, "delivery");
-  assert.ok(store.get("meta", `delivery-lease:${d.id}`));
+  assert.equal(store.require("deliveries", d.id).leaseToken, leaseToken);
   store.put("deliveries", {
     ...store.require("deliveries", d.id),
     status: "reviewing",
@@ -1588,7 +1664,8 @@ test("open in tab sends the owner through the workbench to the session's own add
   );
 });
 test("project data and the container engine are owner settings agents cannot change", async () => {
-  const { request, domain, session, project, store, calls } = setup();
+  const { request, domain, session, project, store, calls, runOperations } =
+    setup();
   const worker = { Authorization: "Bearer worker-test-secret" };
   assert.equal(
     (
@@ -1644,7 +1721,8 @@ test("project data and the container engine are owner settings agents cannot cha
     `/api/sessions/${session.id}/data/save-default`,
     "POST",
   );
-  assert.equal(saved.status, 200);
+  assert.equal(saved.status, 202);
+  await runOperations();
   assert.deepEqual(store.require("projects", project.id).data, {
     promoteOnMerge: false,
     snapshot: "snap1",
@@ -1683,12 +1761,15 @@ test("project data and the container engine are owner settings agents cannot cha
   calls.length = 0;
   assert.equal(
     (await request(`/api/sessions/${session.id}/data/reset`, "POST")).status,
-    200,
+    202,
   );
+  // One operation resets the data and prepares the environment again.
+  await runOperations();
   assert.deepEqual(
     calls.map((c) => c.op),
-    ["reset-data", "prepare"],
+    ["reset-data"],
   );
+  assert.equal(store.require("environments", session.id).status, "ready");
 });
 test("the overview reports the launcher's latest update of its checkout", async () => {
   const { request, store } = setup();
@@ -1958,7 +2039,16 @@ test("owner edits settle a project's definition and re-tuning hands it back to t
   );
 });
 test("an owner's save reaches the project only once it proves itself; a failure starts a fix turn and a flagged save is recorded", async () => {
-  const { request, domain, session, project, store, gateway, calls } = setup();
+  const {
+    request,
+    domain,
+    session,
+    project,
+    store,
+    worker,
+    calls,
+    runOperations,
+  } = setup();
   try {
     const job = domain.claim()!;
     domain.complete(job.execution.id, job.execution.leaseToken!, {
@@ -1969,18 +2059,20 @@ test("an owner's save reaches the project only once it proves itself; a failure 
     let proof: Record<string, unknown> = { passed: true };
     let settle!: () => void;
     let proving = Promise.resolve();
-    const call = gateway.call.bind(gateway);
-    gateway.call = async (op, s, e, input) => {
-      if (op !== "prove") return call(op, s, e, input);
-      calls.push({ op });
+    const operate = worker.operate;
+    worker.operate = async (op) => {
+      if (op.kind !== "prove") return operate(op);
       await proving;
-      const definition = (input as { definition: unknown }).definition;
+      const definition = op.input.definition as EnvironmentDefinition;
       return {
-        status: "ready",
-        services: [],
-        definition,
-        revision: "b".repeat(40),
-        proof: { definition, ...proof },
+        status: "succeeded",
+        environment: {
+          status: "ready",
+          services: [],
+          definition,
+          revision: "b".repeat(40),
+        },
+        result: { definition, ...proof },
       };
     };
     const save = (start: string, extra: object = {}) =>
@@ -1989,8 +2081,6 @@ test("an owner's save reaches the project only once it proves itself; a failure 
         saveProject: true,
         ...extra,
       });
-    const settled = () => new Promise((done) => setTimeout(done, 20));
-
     // The project waits while the proof runs.
     proving = new Promise((done) => (settle = done));
     const pending = await save("go run . --port 3000");
@@ -2000,8 +2090,9 @@ test("an owner's save reaches the project only once it proves itself; a failure 
       store.require("projects", project.id).definition,
       original,
     );
+    const run = runOperations();
     settle();
-    await settled();
+    await run;
     const passed = store.require("projects", project.id);
     assert.equal(passed.definition.start, "go run . --port 3000");
     assert.equal(passed.tuned?.by, "owner");
@@ -2021,7 +2112,7 @@ test("an owner's save reaches the project only once it proves itself; a failure 
         "The test command failed with exit code 1: go test ./...\nfork/exec /tmp/go-build1/a.test: permission denied",
     };
     assert.equal((await save("go run . --port 4000")).status, 202);
-    await settled();
+    await runOperations();
     assert.equal(
       store.require("projects", project.id).definition.start,
       "go run . --port 3000",
@@ -2141,7 +2232,8 @@ test("an agent's saved definition records its validation, and a turn whose valid
 });
 
 test("an owner's proof holds the session: turns wait, environment changes are refused, and stale or superseded results save nothing", async () => {
-  const { request, domain, session, project, store, gateway } = setup();
+  const { request, domain, session, project, store, worker, runOperations } =
+    setup();
   try {
     const first = domain.claim()!;
     domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -2150,18 +2242,27 @@ test("an owner's proof holds the session: turns wait, environment changes are re
     });
     let proof: Record<string, unknown> = { passed: true };
     let settle!: () => void;
-    const call = gateway.call.bind(gateway);
-    gateway.call = async (op, s, e, input) => {
-      if (op !== "prove") return call(op, s, e, input);
+    const operate = worker.operate;
+    worker.operate = async (op) => {
+      if (op.kind !== "prove") return operate(op);
       await new Promise<void>((done) => (settle = done));
-      const definition = (input as { definition: unknown }).definition;
+      const definition = op.input.definition as EnvironmentDefinition;
       return {
-        status: "ready",
-        services: [],
-        definition,
-        revision: "c".repeat(40),
-        proof: { definition, ...proof },
+        status: "succeeded",
+        environment: {
+          status: "ready",
+          services: [],
+          definition,
+          revision: "c".repeat(40),
+        },
+        result: { definition, ...proof },
       };
+    };
+    // The worker claims the proof, which finishes once settled.
+    const settled = async () => {
+      const run = runOperations();
+      settle();
+      await run;
     };
     const definition = (test: string) => ({
       ...defaultDefinition(),
@@ -2173,7 +2274,6 @@ test("an owner's proof holds the session: turns wait, environment changes are re
         saveProject: true,
         ...extra,
       });
-    const settled = () => new Promise((done) => setTimeout(done, 20));
     const environment = () => store.require("environments", session.id);
     const projectDefinition = () =>
       store.require("projects", project.id).definition;
@@ -2210,7 +2310,6 @@ test("an owner's proof holds the session: turns wait, environment changes are re
       ).status,
       200,
     );
-    settle();
     await settled();
     // The older proof does not replace the newer default.
     assert.equal(projectDefinition().test, "make check");
@@ -2235,7 +2334,6 @@ test("an owner's proof holds the session: turns wait, environment changes are re
     ]) {
       proof = reported;
       assert.equal((await save("false")).status, 202);
-      settle();
       await settled();
       assert.equal(projectDefinition().test, "make check");
       assert.equal(environment().validation?.status, "failed");
@@ -2257,30 +2355,31 @@ test("an owner's proof holds the session: turns wait, environment changes are re
         at: new Date().toISOString(),
       },
     });
-    settle();
     await settled();
     assert.equal(projectDefinition().test, "make check");
     assert.equal(environment().validation?.id, "newer");
 
-    // A proof interrupted by a restart is not left running: a new process
-    // opens the same database with no proofs of its own.
+    // A proof whose worker stopped is not left running: once its lease
+    // expires, a new process over the same database reports it interrupted.
     const database = resolve(
       mkdtempSync(resolve(tmpdir(), "proof-restart-")),
       "db.sqlite",
     );
     const before = new Store(database);
-    const restartedSession = new Domain(before).createSession("local-owner", {
-      projectId: new Domain(before).createProject("local-owner", "Restart").id,
+    const restarted = new Domain(before);
+    const restartedSession = restarted.createSession("local-owner", {
+      projectId: restarted.createProject("local-owner", "Restart").id,
       prompt: "Discuss",
       requestId: "restart",
     });
-    before.put("environments", {
-      ...before.require("environments", restartedSession.id),
-      validation: {
-        status: "running",
-        id: "lost",
-        at: new Date().toISOString(),
-      },
+    restarted.operations.request(restartedSession, "prove", {
+      definition: defaultDefinition(),
+      base: "",
+    });
+    const claimed = before.transaction(() => restarted.operations.claim())!;
+    before.put("operations", {
+      ...claimed.operation,
+      leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
     });
     before.close();
     const after = new Store(database);
@@ -2294,7 +2393,16 @@ test("an owner's proof holds the session: turns wait, environment changes are re
   }
 });
 test("under manual control, an owner's proof blocks every manual change until it finishes, and its result reports a changed checkout", async () => {
-  const { request, domain, session, project, store, gateway } = setup();
+  const {
+    request,
+    domain,
+    session,
+    project,
+    store,
+    gateway,
+    worker,
+    runOperations,
+  } = setup();
   try {
     const first = domain.claim()!;
     domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -2312,14 +2420,17 @@ test("under manual control, an owner's proof blocks every manual change until it
     const call = gateway.call.bind(gateway);
     gateway.call = async (op, s, e, input) => {
       ops.push(op);
-      if (op !== "prove") return call(op, s, e, input);
+      return call(op, s, e, input);
+    };
+    const operate = worker.operate;
+    worker.operate = async (op) => {
+      if (op.kind !== "prove") return operate(op);
       await new Promise<void>((done) => (settle = done));
-      const definition = (input as { definition: unknown }).definition;
+      const definition = op.input.definition as EnvironmentDefinition;
       return {
-        status: "ready",
-        services: [],
-        definition,
-        proof: { definition, ...proof },
+        status: "succeeded",
+        environment: { status: "ready", services: [], definition },
+        result: { definition, ...proof },
       };
     };
     const save = () =>
@@ -2356,8 +2467,9 @@ test("under manual control, an owner's proof blocks every manual change until it
       error:
         "The session's code changed while its definition was being validated",
     };
+    const run = runOperations();
     settle();
-    await new Promise((done) => setTimeout(done, 20));
+    await run;
     assert.notEqual(
       store.require("projects", project.id).definition.test,
       "go test ./...",

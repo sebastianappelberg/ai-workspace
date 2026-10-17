@@ -1,11 +1,10 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
-import { getCookie, setCookie } from "hono/cookie";
+import { setCookie } from "hono/cookie";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { quotaReportSchema, publicQuotaFailure } from "./quotas.ts";
-import { workerRuntimeSchema, workerExitSchema } from "./worker-health.ts";
+import { publicQuotaFailure } from "./quotas.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import { createActions, sessionPatch, settingsPatch } from "./actions.ts";
@@ -30,17 +29,12 @@ import {
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
-  previewStateSchema,
-  startupTimingSchema,
   definitionSchema,
-  definitionValidationSchema,
   projectPatch,
   modelSchema,
   idSchema,
-  tokenUsageSchema,
-  executionContextSchema,
 } from "./validation.ts";
-import type { Session, Environment, Artifact } from "../shared/types.ts";
+import type { Session } from "../shared/types.ts";
 export function previewHost(config: Config, sessionId: string, port: number) {
   const base = new URL(config.previewOrigin!);
   base.hostname = `s-${sessionId}-p-${port}.${base.hostname}`;
@@ -453,7 +447,11 @@ export function createApp(
   );
   app.post("/api/sessions/:id/data/reset", async (c) =>
     c.json(
-      await actions.environmentAction(owner(c), c.req.param("id"), "reset-data"),
+      await actions.environmentAction(
+        owner(c),
+        c.req.param("id"),
+        "reset-data",
+      ),
       202,
     ),
   );

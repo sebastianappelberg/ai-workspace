@@ -187,8 +187,14 @@ export async function publishMain(
     "Delivery must hold the writable session",
     409,
   );
+  // After a push whose report was lost, the session already moved to the
+  // recorded merge commit, which holds exactly the reviewed files.
+  const current = await runtime.revision(s.id);
   ensure(
-    (await runtime.revision(s.id)) === reviewedRevision,
+    current === reviewedRevision ||
+      (!!current &&
+        d.squash?.reviewedRevision === reviewedRevision &&
+        current === d.squash.revision),
     "Files changed after independent review",
     409,
   );
@@ -229,7 +235,7 @@ export async function publishMain(
       d.squash?.reviewedRevision === reviewedRevision &&
       (await ancestry(d.squash.revision, remoteHead))
     )
-      return merged(d.squash.revision);
+      return await merged(d.squash.revision);
     // Main already holds exactly this code: nothing to push.
     if ((await tree(remoteHead)) === (await tree(reviewedRevision))) {
       await record({
@@ -239,7 +245,7 @@ export async function publishMain(
         date: new Date().toISOString(),
         message: "",
       });
-      return merged(remoteHead);
+      return await merged(remoteHead);
     }
     if (
       remoteHead !== mainRevision ||
@@ -314,7 +320,7 @@ export async function publishMain(
     );
     // A normal push rejects concurrent divergent updates; never overwrite main.
     remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
-    if (await ancestry(revision, remoteHead)) return merged(revision);
+    if (await ancestry(revision, remoteHead)) return await merged(revision);
     if (remoteHead !== mainRevision)
       return { status: "integrating" as const, mainRevision: remoteHead };
     ensure(

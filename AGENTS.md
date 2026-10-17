@@ -2,6 +2,8 @@
 
 Use projects and persistent sessions as the domain. A session can discuss, experiment, implement, review, and deliver requested work without converting into another object. This is a clean rebuild: storage from before the rebuild is never imported. An installation keeps its data across updates, so changes to stored data go through forward-only migrations in `server/migrations.ts` (one transaction per step, a `.pre-vN` copy before migrating, and refusal of data newer than the code).
 
+The application's SQLite database is the only source of truth for work state; the worker claims turns, environment operations and publications under one token-fenced lease (`server/leases.ts`) and keeps nothing it cannot rebuild. Every application ↔ worker call and agent tool has one schema in `server/protocol.ts`; change both sides through it. Long work is a claimed operation, never a long HTTP request. Each turn step saves its progress in the execution's turn state before the next starts (`server/turn.ts`), and delivery transitions live in the pure `server/delivery-machine.ts`. See [architecture](docs/architecture.md).
+
 Every project gets equal treatment. Something this repository needs is either a generic capability any project can declare in its environment definition (data volumes, a seed, project data, a container engine, opening a preview in its own tab), or ordinary product code here. Never special-case this repository in the worker or runtime.
 
 When investigating a running installation, inspect its own diagnostics before asking the owner to copy errors:

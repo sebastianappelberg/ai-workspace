@@ -11,6 +11,7 @@ import { Domain } from "../server/domain.ts";
 import { startLeaseRecovery } from "../server/recovery.ts";
 import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
+import type { OperationOutcome } from "../server/operations.ts";
 import { previewDoors, previewGateway } from "../server/preview.ts";
 import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
 import { WebSocketServer } from "ws";
@@ -238,6 +239,49 @@ const github = createGitHubConnection(
 );
 const doors = previewDoors(store, config);
 const doorTimer = setInterval(() => doors.reconcile(), 200);
+// Plays the worker's part for the owner's environment operations, through the
+// same fixture calls: claim each, run it, and report how it went.
+let operating = false;
+const operationTimer = setInterval(async () => {
+  if (operating) return;
+  operating = true;
+  try {
+    for (;;) {
+      const job = store.transaction(() => domain.operations.claim());
+      if (!job) return;
+      const { operation: op, session } = job;
+      const run = (name: string, input: unknown = op.input) =>
+        gateway.call(
+          name,
+          session,
+          store.require("environments", session.id),
+          input,
+        );
+      let outcome: OperationOutcome;
+      try {
+        if (op.kind === "prove") {
+          const { proof, ...environment } = await run("prove");
+          outcome = { status: "succeeded", environment, result: proof };
+        } else if (op.kind === "save-data")
+          outcome = { status: "succeeded", result: await run("save-data") };
+        else {
+          if (op.kind === "reset-data") await run("reset-data");
+          outcome = {
+            status: "succeeded",
+            environment: await run(
+              op.kind === "refresh" ? "refresh" : "prepare",
+            ),
+          };
+        }
+      } catch (error) {
+        outcome = { status: "failed", error: String((error as Error).message) };
+      }
+      domain.operations.complete(op.id, op.leaseToken!, outcome);
+    }
+  } finally {
+    operating = false;
+  }
+}, 50);
 const app = createApp(store, config, gateway, github, doors.listening);
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
@@ -383,13 +427,29 @@ app.post("/api/test/main-push", async (c) => {
     headers,
   });
   if (!claim.ok) return claim;
+  const { leaseToken } = await claim.json();
+  // Like the worker: record the single merge commit, then report it pushed.
+  const squash = {
+    revision: "e".repeat(40),
+    mainRevision: view.delivery.mainRevision,
+    reviewedRevision: view.delivery.reviewedRevision,
+    date: new Date().toISOString(),
+    message: view.session.title,
+  };
+  const recorded = await app.request(config.origin + path + "/squash", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ leaseToken, squash }),
+  });
+  if (!recorded.ok) return recorded;
   return app.request(config.origin + path, {
     method: "POST",
     headers,
     body: JSON.stringify({
+      leaseToken,
       status: "merged",
-      revision: view.delivery.reviewedRevision,
-      commitUrl: `https://github.com/fixture/app/compare/${view.delivery.mainRevision}...${view.delivery.reviewedRevision}`,
+      revision: squash.revision,
+      commitUrl: `https://github.com/fixture/app/compare/${squash.mainRevision}...${squash.revision}`,
     }),
   });
 });
@@ -511,6 +571,7 @@ const stop = async () => {
   application.close();
   preview.close();
   clearInterval(doorTimer);
+  clearInterval(operationTimer);
   doors.close();
   server.closeAllConnections();
   server.close();

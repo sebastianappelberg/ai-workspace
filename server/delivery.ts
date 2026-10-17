@@ -1,23 +1,11 @@
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { writeFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { command } from "./execution.ts";
 import { ensure, redact } from "./domain.ts";
 import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
-import type {
-  Delivery,
-  Session,
-  Project,
-  Environment,
-} from "../shared/types.ts";
-export interface DeliveryTarget {
-  delivery: Delivery;
-  session: Session;
-  project: Project;
-  environment: Environment;
-  /** GitHub login of the connected owner, when known. */
-  ownerLogin?: string;
-}
+import type { Delivery, Session } from "../shared/types.ts";
+import type { DeliveryTarget } from "./protocol.ts";
 export function description(d: Delivery, s: Session) {
   const checks = d.validation?.length
     ? d.validation.map((value) => `- ${value}`).join("\n")
@@ -131,7 +119,7 @@ export async function publish(
       "PATCH",
     );
     return {
-      status: "draft",
+      status: "draft" as const,
       revision: d.reviewedRevision,
       prUrl: d.prUrl,
       prNumber: d.prNumber,
@@ -152,7 +140,7 @@ export async function publish(
       "PATCH",
     );
     return {
-      status: "draft",
+      status: "draft" as const,
       revision: d.reviewedRevision,
       prUrl: existing[0].html_url,
       prNumber: existing[0].number,
@@ -171,7 +159,7 @@ export async function publish(
     fetcher,
   );
   return {
-    status: "draft",
+    status: "draft" as const,
     revision: d.reviewedRevision,
     prUrl: pr.html_url,
     prNumber: pr.number,

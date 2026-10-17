@@ -1,7 +1,6 @@
 // The owner's actions, shared by the owner routes and the Workspace agent's
 // tools so both pass exactly the same checks.
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
@@ -22,7 +21,7 @@ import {
 } from "./validation.ts";
 import type {
   DefinitionValidation,
-  EnvironmentDefinition,
+  Environment,
   Session,
   Settings,
 } from "../shared/types.ts";
@@ -323,37 +322,40 @@ export function createActions(
       return value;
     });
   }
-  // Preparing and resetting run as operations the worker claims; the
-  // environment reports their progress. Sleeping is quick and runs now.
-  async function environmentAction(
+  // Preparing, resetting and rebuilding run as operations the worker claims;
+  // the environment reports their progress. Sleeping is quick and runs now.
+  // Checks throw before any work starts, so a caller that lets the work run
+  // in the background still gets the refusal.
+  function environmentAction(
     owner: string,
     id: string,
     action: "prepare" | "sleep" | "reset-data",
-  ) {
+  ): Promise<Environment> {
     const s = domain.session(id, owner);
     domain.ensureNotProving(s);
-    if (action === "sleep") {
-      ensure(
-        !s.activeExecutionId && !s.writer,
-        "Pause active work and release manual control first",
-        409,
-      );
-      const value = await call(s, "sleep");
-      return "status" in value ? recordEnvironment(s, value) : env(s);
+    if (action !== "sleep") {
+      domain.operations.request(s, action);
+      return Promise.resolve(env(s));
     }
-    domain.operations.request(s, action);
-    return env(s);
+    ensure(
+      !s.activeExecutionId && !s.writer,
+      "Pause active work and release manual control first",
+      409,
+    );
+    return call(s, "sleep").then((value) =>
+      "status" in value ? recordEnvironment(s, value) : env(s),
+    );
   }
-  async function refreshPreview(owner: string, id: string) {
+  function refreshPreview(owner: string, id: string): Promise<Environment> {
     const s = domain.session(id, owner);
     domain.operations.request(s, "refresh", { force: true });
-    return env(s);
+    return Promise.resolve(env(s));
   }
-  async function saveData(owner: string, id: string) {
+  function saveData(owner: string, id: string): Promise<Environment> {
     const s = domain.session(id, owner);
     domain.project(s.projectId, owner);
     domain.operations.request(s, "save-data");
-    return env(s);
+    return Promise.resolve(env(s));
   }
   // The connected GitHub account's repositories, for adding projects.
   async function githubRepositories() {

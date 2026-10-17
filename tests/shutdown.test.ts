@@ -273,7 +273,10 @@ test(
       await until(() => w.requests.some((r) => r.path === "/claim"));
       const stopped = stopChild(w.c, { graceMs: 3000 });
       await until(() => w.requests.some((r) => r.body.status === "stopping"));
-      release({ execution: { id: "late-claim", leaseToken: "fixture-lease" } });
+      release({
+        kind: "turn",
+        job: { execution: { id: "late-claim", leaseToken: "fixture-lease" } },
+      });
       assert.equal(await within(stopped), false);
       assert.equal(w.c.exitCode, 0, w.output());
       const completed = w.requests.find(
@@ -357,10 +360,15 @@ test(
     const w = await worker((path, body) => {
       if (path === "/claim" && !claimed) {
         claimed = true;
-        return job;
+        return { kind: "turn", job };
       }
       if (path.endsWith("/context"))
-        return { diagnostics: {}, session: job.session };
+        return {
+          diagnostics: {},
+          session: job.session,
+          environment: job.environment,
+          project: job.project,
+        };
       // The status endpoint cannot delay interruption of the active harness.
       if (path === "/status" && body.status === "stopping")
         return until(() => existsSync(resolve(w.root, "interrupted"))).then(

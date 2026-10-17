@@ -1,51 +1,159 @@
 # Architecture
 
-The application is TypeScript, React/Vite, Hono/Node, and SQLite on one private Docker host. Sessions are the user-facing unit. The domain does not depend on provider conversation storage or fixed planning/implementation roles.
+TypeScript throughout: a React/Vite UI, a Hono/Node application, a trusted worker, and SQLite, on one private Docker host. Sessions are the user-facing unit; the domain does not depend on provider conversation storage or fixed planning/implementation roles.
 
-## Domain and persistence
+## Processes and trust
 
-`Project` contains repositories, instructions, versioned documents, and environment defaults. `Session` owns conversation, selected context, permissions, provider/model selection, current work, and writer state. `Environment` owns a persistent checkout/branch, versioned runtime definition, services, volumes, revision, and lifecycle. `Execution` records invocation, provider, optional native continuation, recovery attempt, parent execution, progress, interruption, and a renewable lease. `Artifact`, `Checkpoint`, and `Delivery` retain results, immutable code revisions, independent reviews, publication, checks, and feedback. Writable turns maintain one agent-written running change summary per session as a versioned artifact bound to the checkpoint revision it describes. Plans may be published as ordinary artifacts; diffs are read live rather than stored. Delivery chooses a draft PR or a direct GitHub main push. Main integration is a writer-authorized execution: trusted Git fetches and merges upstream, and the agent may resolve conflicts through a path-scoped staging operation. Checkpoints never auto-stage unresolved merges. Owner decisions, and integrations that stop with conflicts outstanding, suspend the same delivery until a Build reply. Upstream main is fetched into a fresh repository with trusted config that borrows the session's objects; credentials never meet the session's Git config. A passing independent review is reused only for an identical Git tree; otherwise integration is reviewed, repaired once if needed, and independently verified. Publication uses a sanitized trusted bare copy, a normal fast-forward-only push, and verifies the remote result. Concurrent main updates return to integration; completed pushes are recognized during retry without duplicate publication.
+| Process     | Owns                                                                                                                         | Never has                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Application | SQLite, owner authentication, every permission check, the domain and its state machines, previews                            | Docker, provider credentials                                                                       |
+| Worker      | Docker, checkouts and trusted Git, provider credentials, GitHub pushes                                                       | Authority: it acts only on work it claimed, or calls the application has checked                   |
+| Containers  | A session's runtime, backing services and agent runs (agents get their provider's credentials and an expiring tool capability) | Application, worker or delivery credentials, the host Docker socket, other sessions' data          |
 
-SQLite uses WAL and FULL synchronization. Indexed project/session/owner/status queries and paginated reads bound API responses. State transitions and durable events commit in one transaction; listeners are notified only after commit. SSE events have a monotonically increasing cursor and reconnect through `Last-Event-ID`. Creating a session and sending messages use durable request keys so retrying a lost response cannot duplicate a turn. Messages retain insertion order, including multiple messages received in one millisecond.
+The two trusted processes talk only through the contract in [`server/protocol.ts`](../server/protocol.ts). Each call has one zod input schema, which the receiver parses, and one result type, which both sides compile against.
 
-Conversation history, selected documents, recent artifacts, and fresh redacted session diagnostics provide durable context if a provider changes or native continuation is unavailable. Reviews always have a fresh invocation and home; implementation continuation never resumes a review. Provider authentication uses the existing subscription logins with no paid API fallback.
+- **Worker → application** (`appCalls`, under `/api/worker`, bearer `WORKER_TOKEN`): claim work, renew leases, report progress and results, read what a call needs.
+- **Application → worker** (`workerCalls`, `POST /rpc`): short environment calls for the owner (files, editor reads and writes, diff, logs, checkpoints, restore, commands, interrupt, sleep, configure, manual start). Each call carries the session's current records; the application has already checked who may make it, and the worker does not ask again.
+- **Agent → worker** (`toolSchema`, `POST /tools`, bearer capability): the session tools of one running turn ([session tools](agent-interface.md)).
+
+## State
+
+The application's SQLite database is the only source of truth for work. Records are JSON documents in one `records` table (`server/store.ts`), with indexed project, session, owner and status queries. State transitions and their durable events commit in one transaction; listeners are notified only after commit. Server-sent events carry a monotonically increasing cursor and resume from `Last-Event-ID`. Creating sessions and sending messages use durable request keys, so a retried request never duplicates a turn. Lease tokens never enter events or owner views.
+
+- **Project**: repositories, instructions, versioned documents, the environment definition and who settled it, owner-only settings.
+- **Session**: conversation, selected context, permissions, model, and the writer (`agent`, `owner`, `handoff`, `delivery`, or none).
+- **Environment**: checkout and branch, base revision and revision, the runtime definition, preview state, and the latest owner operation.
+- **Execution**: one turn, review, repair or main integration. It records the claim, the lease and the turn's saved progress (`turn`).
+- **Operation**: one long environment operation the owner requested.
+- **Delivery**: a requested draft PR or main merge, its review, repairs and publication.
+- **Artifact** and **Checkpoint**: results and immutable code revisions.
+
+Forward-only migrations (`server/migrations.ts`) keep an installation's data across updates. The worker keeps only what it can rebuild: logs, the context directory it mounts for an agent, and Docker resources.
+
+## Work the worker claims
+
+There are three kinds of work. All of them share one lease mechanism (`server/leases.ts`):
+
+- A claim grants a random token and an expiry 90 seconds ahead.
+- The worker renews the lease while it works, and presents the token with every write.
+- A write without a valid token is refused with 409, so a stopped or replaced worker can neither keep work forever nor change it after someone else took over.
+- One recovery sweep (`Domain.recover`) runs at every claim, at worker status reports and every five seconds in the application. It handles each kind of work whose lease expired.
+
+| Work                     | Claimed by                         | Lease expiry                                                                                                                                      |
+| ------------------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Turn (execution)         | `claim`, within capacity, fairly across projects | Pauses for the owner to resume. If its model run had already finished, it requeues once by itself and continues without the model. |
+| Environment operation    | `claim`, ahead of turns            | Fails, and is reported on the environment (a proof as "interrupted"); the owner retries.                                                          |
+| Delivery publication     | `deliveries/:id/claim`             | Blocks the delivery, which asks the owner to check GitHub before retrying.                                                                        |
+
+The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs.
+
+### Turns
+
+[`server/turn.ts`](../server/turn.ts) runs a claimed execution in steps:
+
+1. Prepare the session: a checkout only for turns that only read, the runtime for the others. For a main integration, fetch and merge GitHub's main.
+2. Checkpoint, then run the native harness ([`server/turn-harness.ts`](../server/turn-harness.ts)). This is the only place the model runs.
+3. Checkpoint the agent's work under the commit subject it chose, and record its running summary.
+4. Check the environment, preview and test command. A failure resumes the agent's own conversation to fix it, at most twice.
+5. Report the outcome.
+
+Each step saves what it did in the execution's turn state before the next step starts, through a lease-fenced call:
+
+- the native conversation, as soon as the harness reports it, and whether it was abandoned
+- the finished model result
+- the messages and artifacts the agent was given
+- the fix rounds used
+- the agent's commit subject and summary
+- the environment definitions it tried
+- the final result
+
+A retry, Resume or automatic resume continues from that state:
+
+- a finished model run is never repeated
+- fix rounds are not reset
+- nothing the agent told the workbench is lost
+
+A review or integration result is reused only for the exact revision it judged. The next turn continues the session's most recently active conversation on the same provider, chosen from these records. Reviews always start fresh.
+
+A worker shutdown stops running agents. A turn whose model had finished is left to resume by itself when its lease expires; any other turn is reported paused. An owner's interrupt always pauses.
+
+### Environment operations
+
+Preparing an environment, proving a definition the owner saves, rebuilding a preview, resetting session data and saving it as project data can take minutes. The application records the request and answers 202 at once ([`server/operations.ts`](../server/operations.ts)). The environment reports the operation's progress and outcome, and the UI follows its events.
+
+- **One at a time:** a session has at most one open operation, and takes no turn, manual change or terminal while it runs.
+- **Writers:**
+  - Preparing and proving wait for no agent or delivery writer.
+  - Rebuilding needs no writer or the owner.
+  - Resetting needs none.
+  - Saving data runs beside a turn.
+- **Proofs:** a proof replaces the project's definition only if:
+  - it passed;
+  - it proved the session's current definition, in an unchanged checkout;
+  - nobody saved a newer default meanwhile.
+
+  A failing proof starts a Build turn whose agent fixes it.
+
+Short owner actions remain direct calls: manual control, editor saves, commands, checkpoints and restore. Under manual control, starting the runtime and rebuilding after a manual change are also direct calls, because the owner already holds the writer.
+
+### Deliveries
+
+[`server/delivery-machine.ts`](../server/delivery-machine.ts) holds the delivery state machine as pure functions. The domain applies them in the same transaction that records a step's outcome:
+
+| After                                    | The delivery                                                                                    |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| A step that failed or paused             | blocks (keeping merge conflicts, so a Build reply continues)                                    |
+| Clean main integration                   | is ready if a passing review of identical code can be reused, otherwise queues a fresh review   |
+| Integration with conflicts or a question | waits for the owner's Build reply                                                               |
+| A passing review                         | is ready for exactly the reviewed revision                                                      |
+| Blocking findings                        | queues one repair, then a fresh review; findings after that repair block                        |
+| A missing or contradictory verdict       | blocks without repairing anything                                                               |
+
+Review-and-fix cycles without a delivery follow the same rules: one repair, then an independent verification.
+
+Publication needs the lease, the reviewed revision and an unchanged checkout:
+
+- **Draft PR:** pushes that revision from a sanitized trusted bare copy and opens or reuses a draft PR. The owner merges.
+- **Main merge:** lands as one commit, with the reviewed files on top of the integrated main. Its subject is the session agent's latest commit subject and its body is the running summary. The commit is deterministic and recorded on the delivery before the push, so a retry after a lost response recognizes it. The push is a normal fast-forward that never overwrites main. If main moved, the delivery returns to integration. Afterwards the session continues from that commit, and its earlier history stays reachable under `refs/workbench/delivered/<delivery>`.
+
+GitHub checks and the owner's change requests feed bounded repair turns. External PR head changes block the delivery.
+
+## Sessions, writers and checkpoints
+
+One writer at a time: the agent, the owner (manual control), or a trusted publication. Taking manual control first records the interrupted execution and pauses queued work. It then waits for the worker to stop the agent before granting the owner the writer. Releasing control continues the interrupted turn and queued follow-ups.
+
+Checkpoints bracket agent turns and manual editing. Commits are created only for changed trees. Editor saves compare content hashes and reject stale versions. The terminal is a Python PTY inside the runtime container behind authenticated WebSocket gateways; disconnecting keeps the shell, and releasing control closes it. Restoring a checkpoint never resets data volumes; resetting development data is a separate owner action.
+
+## Isolation
+
+Each session has its own checkout, external trusted Git directory (mounted read-only at `/repo/.git`), runtime home, agent homes, logs, network and named service volumes. New sessions clone a trusted per-remote mirror, which is never mounted. Cloning and pushing use a trusted process whose Git credential helper needs no temporary executable.
+
+- **Runtime containers:**
+  - unprivileged, with a read-only root, dropped capabilities and resource limits;
+  - `/tmp` is an executable 512 MB tmpfs, because toolchains build there.
+- **Credential-only containers:** subscription login and probes keep a noexec `/tmp`.
+- **Caches:** each project has npm, Playwright, Go and pip caches, plus the `caches` its definition declares.
+- **Container engine:** a project may declare a session-private one only after the owner allows it. It is a privileged `docker:dind` container in the runtime's network namespace; the host socket never enters any container.
+- **Project data:** saving a session's data copies its volumes into an immutable project volume set that new sessions start from.
 
 ## Workspace
 
-Each owner has one built-in Workspace project (`Project.scope: "workspace"`), created the first time their state is read. It can't be archived and holds no repositories, preview ports, services, container engine or project data; its sessions run in an empty scratch checkout, and their agent can't change their environment definition. A Workspace turn receives a bounded `workspace` block in its context (projects, the 60 most recent sessions, worker status and the session the owner was viewing) and its own prompt.
+Each owner has one built-in Workspace project (`scope: "workspace"`). Its sessions have no repository or preview, and its agent reads every project but acts on them only through the shared owner action layer (`server/actions.ts`), with the same checks as the UI.
 
-The Workspace agent calls the `workspace` tool operation, which the worker forwards with the execution lease to the application. Reads cover every project of the owner and are bounded and redacted: every read result and the context block pass through redaction that also withholds values under credential-named keys such as `DB_PASSWORD`. Writes run only in an editable Build turn without the read-only lock, go through the same functions as the owner routes (`server/actions.ts` and the domain), never target the Workspace, and are limited to 10 per turn including at most 5 new sessions. Each write is stored as a `WorkspaceAction` with its inverse and the values it set; the owner's Undo refuses when one of those values changed since. Messages and sessions the agent creates carry an `origin`, always with an explicit intent, so their wording never requests delivery. On the owner's request in that turn the agent can request draft-PR, main-merge, review-and-fix or review-retry deliveries for other sessions; these run through the normal trusted delivery flow and can't be undone. Wording in a Workspace session itself never delivers or reviews it.
-
-`followUp: true` on a started session or sent message reports that turn's outcome back once into a single, batched, queued Workspace turn. Report turns can't request further reports, deliver, continue a merge waiting for the owner, or resume or wake a paused session whose delivery is stopped or still queued. Reports are redacted as a whole before they are stored. Interrupting or archiving the Workspace session cancels reports still pending. Ask Workspace (⌘K) starts a new Workspace session for each question, with `focus` set to the session the owner is viewing. Owner-only settings arrive as `application/vnd.workbench.action+json` proposal artifacts that the owner applies through the normal owner routes.
-
-## Environment and execution boundary
-
-The application has no Docker client or socket. It calls the trusted worker's authenticated gateway for narrow, validated environment operations. Worker callbacks use an infrastructure credential; neither that credential, application authentication, GitHub delivery access, nor the Docker socket enters development containers. A project may declare a session-private container engine only after the owner allows it: a separate privileged `docker:dind` container that joins the runtime's network namespace, so the runtime reaches it on its own loopback and ports its containers publish appear on the runtime's `localhost`. The host's Docker socket never enters any container.
-
-Each session has its own `repo`, external trusted Git directory, runtime home, agent homes, context snapshots, logs, execution results, network, and named backing-service volumes. The trusted Git directory is mounted read-only at `/repo/.git`; agents cannot rewrite Git hooks/config used by host operations. Dependencies live with the persistent checkout. Runtime containers receive development variables, while agent containers receive only their provider credentials and an expiring capability for their active session tools. Other providers' homes are not mounted. New sessions clone a trusted per-remote bare mirror locally after fetching upstream changes into it; the mirror is never mounted. Each project has npm, Playwright, Go and pip cache volumes, plus any `caches` its definition declares, shared by its runtime, agent and review containers. Runtime data volumes (`volumes`) and service volumes are the session's data; `seed` initializes empty data once.
-
-Runtime containers are unprivileged with a read-only root, dropped capabilities and resource limits. Their `/tmp` is a 512 MB `nosuid,nodev` tmpfs that allows execution, because toolchains build there and then run what they built; the same user can already write and run programs in `/repo`, its home and the toolchain caches. Credential-only containers (subscription login and probes) keep a noexec `/tmp`. Declared services may select an image user; the PostgreSQL example runs as `postgres` with capabilities dropped. Service mount paths and named volumes are validated; arbitrary host mounts and infrastructure environment variables are rejected. Repository cloning and pushing use a trusted process with a shell Git credential helper that requires no temporary executable. Delivery pushes from a fresh trusted bare copy.
-
-Environment preparation, agent execution, and the development application's availability have independent failure states. An interrupted agent leaves runtime services running. Sleeping stops session runtime/service containers while keeping dependencies and volumes. Turns that only read code (Plan turns, read-only sessions and Workspace sessions) get the checkout and session network without starting the runtime; an environment that never ran stays stopped until a Build turn or the owner starts it. The worker samples session containers with `docker stats` about once a minute; diagnostics show host figures with only the project's or session's own rows. Restart reconciles orphan agent containers before accepting new writers. Expired execution leases pause work; resuming retries with durable context or adopts a saved successful result without invoking the model again. Completed provider responses are saved before setup and validation; recovery retries those operations without repeating code edits. Cached reviews are reused only when their exact revision still matches.
-
-## Single writer and restoration
-
-A session writer is held by the agent, owner, or trusted publication operation. Manual handoff records the exact interrupted execution and first records a pause and blocks queued execution, then waits for the worker to stop the active agent before granting owner access. Releasing manual control continues the interrupted turn and queued follow-ups; an idle handoff never restarts an unrelated old failure. Code checkpoint records bracket agent turns and manual editing periods. Git commits are created only for changed trees, with subjects from the request or changed files. Editor saves compare content hashes and reject stale versions. The Python PTY runs inside the runtime container and reconnects through authenticated WebSocket gateways; disconnecting the browser preserves the shell, and releasing control closes it. Terminal and command results are available as diagnostics/evidence on the next turn.
-
-Restoring Git code never resets database/cache volumes. Resetting development data is a separate owner action. Saving a session's data as project data copies its volumes, during a brief pause, into a new immutable project volume set; new sessions copy it instead of seeding, and resetting a session's data recreates its volumes from it. Only the owner saves or resets project data or opts into replacing it when a session merges to main; these settings live outside the agent-editable definition.
+- **Reads:** bounded and redacted.
+- **Writes:**
+  - need a Build turn;
+  - are limited per turn and never target the Workspace;
+  - are stored with their inverse so the owner can undo them.
+- **Deliveries:** on the owner's request the agent can ask for them; report-back turns never deliver.
+- **Owner-only settings:** they arrive as proposal artifacts the owner applies.
 
 ## Previews
 
-Each session and port has a separate hostname: `s-SESSION-p-PORT.preview.example.com`. Preview links exchange a session/port-bound, expiring capability for a host-only HTTP-only, Secure, SameSite=None, partitioned cookie for cross-origin embedding. HTTP and WebSocket gateways resolve only registered loopback services, or the configured publish host of a remote engine. Each preview port also has a stable per-session address `http://s-SESSION.localhost:PORT` that receives neither workbench nor other sessions' cookies. The workbench listens there itself (the door), forwarding to Docker's temporary loopback port. It admits owners through a one-time grant and visitors through seven-day share links. Door cookies belong to the session's hostnames and have separate names for each port, so simultaneous tabs retain access. Unadmitted page visits return through the workbench; other requests and foreign hostnames are refused.
+Each session and port has a separate hostname, `s-SESSION-p-PORT.preview.example.com`.
 
-Requests forwarded for the owner carry `X-Workbench-Owner` with the runtime's per-session `WORKBENCH_OWNER_TOKEN`, an HMAC of the worker token; browser-supplied owner headers are removed. Both proxies replace forwarding headers with the browser's public `X-Forwarded-Host` and `X-Forwarded-Proto`. A workbench in development authentication accepts that origin for API mutations and terminal sockets only after verifying its owner header. The gateway strips workspace cookies and authorization headers and removes response cookie domains. The door strips all door cookies and preserves the application's cookies and authorization. Preview origins cannot reach owner or worker APIs. WebSocket upgrades validate origins and authentication. Vite HMR can connect through the same preview origin.
-
-## Delivery
-
-Plain reviews create findings only. Explicit **Review and fix** requests allow one repair for blocking findings, followed by a fresh verification review, without creating a delivery. Each cycle can be requested again from current files; it never silently starts a second repair. Review results separate blocking findings from validation evidence and non-blocking notes. Incomplete or contradictory verdicts stop without editing code. Requested PR delivery creates independent review of an exact immutable revision, allows at most one repair per requested review cycle, requires a structured passing verdict, and acquires the session writer before checking that current files still match that revision. New edits invalidate review. Publication pushes that revision, opens or reuses a draft PR, and retains owner merge control. The existing independent review supplies a self-contained summary and validation for the PR body, without another model invocation. Owner metadata updates verify the published PR head and cannot publish newer unreviewed code. GitHub checks and owner change-request reviews feed bounded repair turns, followed by a new independent review. External PR head changes are blocked; no code path merges or bypasses protections.
-
-Scheduling enforces global capacity, one execution per session, and distribution across projects. Execution parent relationships are stored for future delegation. Multi-host scheduling and teams are outside this release.
-
-Quota telemetry is separate from model token/cache counters. A trusted worker runs a bounded, isolated Codex app-server probe in a dedicated provider-only home and calls `account/rateLimits/read`; no inference starts. Only normalized quota windows are posted to the worker-authenticated endpoint and persisted as public quota records with an atomic event. The owner state API exposes these snapshots. No credentials, account identities, or raw provider errors enter the quota DTO. Polling runs in the background outside interactive execution capacity. Shutdown waits for the bounded probe before the application stops.
-
-Compiled previews can declare `refresh`, a rebuild command followed by a supervised application restart. Source-tree fingerprints avoid duplicate rebuilds, including after manual release. Services, containers and development data are preserved; rebuild failure retains the previous running application. The preview version event reloads the embedded browser only after a successful refresh. Watcher-based previews retain their hot reload. Source listings respect Git ignores by default, include untracked source and intentionally tracked ignored files, and offer explicit ignored-file access and search.
+- **Preview links:** they exchange a session- and port-bound, expiring capability for an HTTP-only, Secure, SameSite=None, partitioned cookie.
+- **Stable addresses:** each port also has `http://s-SESSION.localhost:PORT` (the door), which admits owners through a one-time grant and visitors through seven-day share links.
+- **Owner header:** requests forwarded for the owner carry `X-Workbench-Owner`, an HMAC that browser-supplied headers cannot forge.
+- **What gateways forward:** they resolve only registered loopback services or a remote engine's publish host. They strip workspace cookies and authorization, and validate WebSocket origins.
+- **No API access:** preview origins never reach owner or worker APIs.

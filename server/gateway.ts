@@ -44,9 +44,7 @@ export class WorkerGateway implements Gateway {
         signal: AbortSignal.timeout(
           // Starting the runtime for manual editing, and rebuilding the
           // preview after a manual change, can run setup or build commands.
-          ["prepare-manual", "refresh"].includes(operation)
-            ? 600_000
-            : 120_000,
+          ["prepare-manual", "refresh"].includes(operation) ? 600_000 : 120_000,
         ),
       });
     } catch {
