@@ -312,6 +312,14 @@ function operationLine(op: NonNullable<Environment["operation"]>) {
   if (op.status !== "failed") return running;
   return op.error ? `${failed}: ${op.error.split("\n", 1)[0]}` : failed;
 }
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
 export async function api<T = any>(
   path: string,
   method = "GET",
@@ -323,7 +331,8 @@ export async function api<T = any>(
     body: body ? JSON.stringify(body) : undefined,
   });
   const value = await r.json();
-  if (!r.ok) throw new Error(value.error || `Request failed (${r.status})`);
+  if (!r.ok)
+    throw new ApiError(value.error || `Request failed (${r.status})`, r.status);
   return value;
 }
 const Markdown = memo(function Markdown({ content }: { content: string }) {
@@ -494,6 +503,22 @@ export default function App() {
     }
     return request;
   }
+  function sessionLoadFailed(id: string, error: Error) {
+    // An older request must never undo navigation to another session.
+    if (selectedRef.current !== id) return;
+    if (error instanceof ApiError && error.status === 404) {
+      views.current.delete(id);
+      localStorage.setItem(
+        recentKey,
+        JSON.stringify(readRecent().filter((recent) => recent !== id)),
+      );
+      selectedRef.current = undefined;
+      setSelected(undefined);
+      setView(undefined);
+      return;
+    }
+    setError(error.message);
+  }
   // Pausing on a session that isn't cached loads it before the click.
   const prefetch = (id: string) => ({
     onPointerEnter: () => {
@@ -521,7 +546,8 @@ export default function App() {
       setState(next);
       watchTurns.current(next.sessions);
       cursor.current = Math.max(cursor.current, next.cursor);
-      if (viewing) remember(await viewing);
+      if (id && viewing)
+        await viewing.then(remember, (error) => sessionLoadFailed(id, error));
     } catch (e) {
       setError(String((e as Error).message));
     } finally {
@@ -574,7 +600,8 @@ export default function App() {
           ? views.current.get(selected)
           : undefined,
     );
-    if (selected) void load(selected).catch((e) => setError(String(e.message)));
+    if (selected)
+      void load(selected).catch((error) => sessionLoadFailed(selected, error));
   }, [selected]);
   // Viewing a session's project makes it the one new work starts in.
   useEffect(() => {
@@ -920,9 +947,8 @@ export default function App() {
                 <div className="notice">
                   <strong>Environments are offline</strong>
                   <p>
-                    Start the local worker with{" "}
-                    <code>npm run local:agents</code> to run agents and
-                    applications.
+                    Restart the local launcher with <code>npm run local</code>{" "}
+                    to run agents and applications.
                   </p>
                 </div>
               )

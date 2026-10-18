@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import {
   browserCommand,
   loadLocal,
+  localChecks,
   localEnvironments,
   loginArgs,
 } from "../server/local.ts";
@@ -24,6 +25,52 @@ import {
 } from "../server/supervisor.ts";
 import { credentials, returnCredentials } from "../server/execution.ts";
 import { ignoredByUi, uiHost } from "../server/dev-ui.ts";
+test("local startup requires Docker and the image, while subscription setup can happen in the UI", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-checks-"));
+  try {
+    const config = loadLocal(root);
+    let dockerAvailable = true;
+    let imageAvailable = true;
+    const run: Parameters<typeof localChecks>[1] = async (_command, args) => ({
+      code:
+        args[0] === "info" ? (dockerAvailable ? 0 : 1) : imageAvailable ? 0 : 1,
+      stdout: args[0] === "info" ? "fixture-version" : "",
+      stderr: "",
+    });
+    const requiredFailures = async () =>
+      (await localChecks(config, run)).filter(
+        (check) => check.required && !check.ok,
+      );
+    assert.deepEqual(await requiredFailures(), []);
+    const subscriptions = (await localChecks(config, run)).filter((check) =>
+      check.name.endsWith("subscription"),
+    );
+    assert.equal(subscriptions.length, 2);
+    for (const check of subscriptions) {
+      assert.equal(check.ok, false);
+      assert.match(check.detail, /Settings → Subscriptions/);
+    }
+    // Using just one provider must work too.
+    writeFileSync(
+      config.codexAuthFile,
+      JSON.stringify({ tokens: { access_token: "fixture-token" } }),
+    );
+    assert.deepEqual(await requiredFailures(), []);
+    imageAvailable = false;
+    assert.deepEqual(
+      (await requiredFailures()).map((check) => check.name),
+      ["Agent image"],
+    );
+    dockerAvailable = false;
+    assert.deepEqual(
+      (await requiredFailures()).map((check) => check.name),
+      ["Docker", "Agent image"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
   try {

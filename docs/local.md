@@ -1,6 +1,6 @@
 # Local operation
 
-Use Node.js 24+, Docker, and the repository's launcher. Python 3.10+ is also required for the operations checks and native POSIX file-helper checks; Windows operations checks find `py -3` or `python` as well as `python3`. `npm run local` runs the application on loopback without a worker. `npm run local:agents` checks Docker/image, and both subscription credential formats before starting the application and worker. Ctrl+C stops the worker first and saves execution state before closing SQLite. Do not start another app or worker against the same data/runtime directories.
+Use Node.js 24+, Docker, and the repository's launcher. Python 3.10+ is also required for the operations checks and native POSIX file-helper checks; Windows operations checks find `py -3` or `python` as well as `python3`. `npm run local` checks Docker and the agent image, then starts the application on loopback and its worker. `npm run local:agents` is a compatibility alias for the same command. `npm run local:dev` starts both with hot reload for development. Missing subscription credentials do not block any of these commands: sign in from Settings → Subscriptions once the worker is online, without restarting. Ctrl+C stops the worker first and saves execution state before closing SQLite. Do not start another app or worker against the same data/runtime directories.
 
 Shutdown allows the worker 55 seconds to stop active agents, checkpoint edits, record paused completion and close background work. Turns whose model had already finished are left to continue by themselves after the next start; running environment operations are abandoned and reported interrupted. The launcher enforces a 60-second limit per service, kills remaining processes in that service's own process group and then closes the application. A timeout is reported and exits with a failure status: existing durable state and session services are retained, but the latest checkpoint or pause report may be incomplete. The next worker reconciles orphan agent containers before claiming work. Repeated Ctrl+C signals keep the same shutdown sequence; they do not skip saving state.
 
@@ -21,20 +21,17 @@ The rebuilt installation started from fresh application/runtime directories; sto
 npm ci
 npm run build
 npm run local:image
-npm run local:login -- codex
-npm run local:login -- claude
 npm run local
 ```
 
-Instead of the login commands, **Settings → Subscriptions** signs in while the worker runs: the worker starts the same login container, shows the page to open (and Codex's one-time code), and takes the code Claude's page shows you. Use the model dropdowns in Settings to choose models for each provider and independent review. Choices come from the agent worker’s reported catalog, and effort options follow the selected model. `CODEX_MODEL` and `CLAUDE_MODEL` initialize new data only. Any model still unset when the worker reports its catalog defaults to Claude `opus` and Codex's first listed model; explicit choices are never replaced. Provider/model changes in a session apply to subsequent turns; interrupt the active turn first. Login commands mount only the dedicated login home. Refreshed native credentials are saved for future turns; raw credentials are never shown in diagnostics.
+Open **Settings → Subscriptions** to sign in to Claude and/or Codex: the worker starts a login container, shows the page to open (and Codex's one-time code), and takes the code Claude's page shows you. Command-line alternatives are `npm run local:login -- codex` and `npm run local:login -- claude`. Use the model dropdowns in Settings to choose models for each provider and independent review. Choices come from the agent worker’s reported catalog, and effort options follow the selected model. `CODEX_MODEL` and `CLAUDE_MODEL` initialize new data only. Any model still unset when the worker reports its catalog defaults to Claude `opus` and Codex's first listed model; explicit choices are never replaced. Provider/model changes in a session apply to subsequent turns; interrupt the active turn first. Login commands mount only the dedicated login home. Refreshed native credentials are saved for future turns; raw credentials are never shown in diagnostics.
 
 Claude choices are the family aliases reported by the installed harness, named by the version they currently resolve to; they follow harness updates. Completed responses display the actual model when the provider reports it. Model discovery uses the CLI's initialization handshake without sending a prompt.
 
-After setup, stop the launcher and use:
+Check Docker/image readiness and subscription setup at any time with:
 
 ```sh
 npm run local:doctor
-npm run local:agents
 ```
 
 The launcher opens the workspace in your default browser, already signed in (`OPEN_BROWSER=false` in `.env.local` turns this off); `npm run local:open` signs in another browser the same way. It asks the running workspace for a one-time code that expires within two minutes and opens it, so the owner key never appears in a link, the terminal or a process list; only where no browser can be opened is that one-time address printed. The code sets an HTTP-only cookie for `http://localhost:3080` named after the port; later visits need nothing. Local owner authentication never trusts the request hostname, because containers can reach the local listener with any `Host` header. Host tools read owner APIs with `npm run -s local:api -- /api/state`, which signs the request without printing the key. Session preview hostnames under `.preview.localhost` use the same port and a separate browser origin. The authenticated worker gateway uses the next port. Its agent tools require an expiring capability scoped to one active execution. For remote access, use a hosted installation ([deployment.md](deployment.md)).
@@ -96,7 +93,7 @@ The workbench is an ordinary project here. Its code honours `HOST` (listen addre
 }
 ```
 
-runs a complete nested workbench with its own worker and agents. On first use, take manual control and run `npm run local:login -- codex` (and/or `claude`) in the session terminal, since the nested launcher waits for a login, then prepare the environment again. **Open in tab** arrives signed in, because the nested workbench accepts its enclosing workbench's owner header (and opens no browser of its own); connect GitHub (or set `DELIVERY_TOKEN` in `/data/.env.local`), create a project, and **Save as project data**. Every later session of the project starts with those logins and that data. A relocated installation does not follow `origin/main`.
+runs a complete nested workbench with its own worker and agents. **Open in tab** arrives signed in, because the nested workbench accepts its enclosing workbench's owner header (and opens no browser of its own); sign in to Claude and/or Codex in Settings → Subscriptions, connect GitHub (or set `DELIVERY_TOKEN` in `/data/.env.local`), create a project, and **Save as project data**. Every later session of the project starts with those logins and that data. A relocated installation does not follow `origin/main`.
 
 ## Workbench controls
 

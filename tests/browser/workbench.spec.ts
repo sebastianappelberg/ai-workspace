@@ -1122,6 +1122,119 @@ test("returning to a session shows it while its view reloads", async ({
   await writing.click();
   await expect(heading).toHaveText("Think through a writing tool");
 });
+test("a missing remembered session returns to the overview and clears the stale selection", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.evaluate(() => {
+    localStorage.setItem("selected-session", "missing-session");
+    localStorage.setItem(
+      "recent-sessions",
+      JSON.stringify(["missing-session", "another-session"]),
+    );
+    localStorage.setItem(
+      "session:missing-session",
+      JSON.stringify({ draft: "Keep this draft" }),
+    );
+  });
+  const missingRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/sessions/missing-session"))
+      missingRequests.push(request.url());
+  });
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "A place to work things out." }),
+  ).toBeVisible();
+  await expect(page.getByText("Opening session…")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => localStorage.getItem("selected-session")),
+  ).toBeNull();
+  expect(
+    await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("recent-sessions")!),
+    ),
+  ).toEqual(["another-session"]);
+  expect(
+    await page.evaluate(
+      () => JSON.parse(localStorage.getItem("session:missing-session")!).draft,
+    ),
+  ).toBe("Keep this draft");
+  const previousRequests = missingRequests.length;
+  expect(previousRequests).toBeGreaterThan(0);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "A place to work things out." }),
+  ).toBeVisible();
+  expect(missingRequests).toHaveLength(previousRequests);
+});
+
+test("a late missing-session response does not close a newly selected session", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem("selected-session", "missing-session"),
+  );
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/sessions/missing-session", async (route) => {
+    await held;
+    await route.fulfill({ status: 404, json: { error: "Session not found" } });
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const heading = page.locator(".session-header h1");
+  await expect(heading).toHaveText("Explore a better garden planner");
+  const missing = page.waitForResponse((response) =>
+    response.url().endsWith("/api/sessions/missing-session"),
+  );
+  release();
+  await missing;
+  await expect(heading).toHaveText("Explore a better garden planner");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a temporary restored-session failure preserves its selection and draft", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const garden = state.sessions.find(
+    (session: { title: string }) =>
+      session.title === "Explore a better garden planner",
+  );
+  await page.addInitScript((id) => {
+    localStorage.setItem("selected-session", id);
+    localStorage.setItem(
+      `session:${id}`,
+      JSON.stringify({ draft: "Continue after reconnecting" }),
+    );
+  }, garden.id);
+  await page.route(`**/api/sessions/${garden.id}`, (route) =>
+    route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } }),
+  );
+  await page.goto("/");
+  await expect(page.getByRole("alert")).toHaveText("Temporarily unavailable");
+  expect(
+    await page.evaluate(() => localStorage.getItem("selected-session")),
+  ).toBe(garden.id);
+  await page.unroute(`**/api/sessions/${garden.id}`);
+  await page.reload();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Explore a better garden planner",
+  );
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue(
+    "Continue after reconnecting",
+  );
+});
+
 test("a restored session waits for the workspace state before opening", async ({
   page,
   request,

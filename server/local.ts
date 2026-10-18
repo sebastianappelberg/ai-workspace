@@ -298,7 +298,10 @@ export async function localChecks(
     checks.push({
       name,
       ok,
-      required: true,
+      // Signing in from Settings needs the worker, so a missing subscription
+      // must never prevent the launcher from starting it. Either provider can
+      // be used independently.
+      required: false,
       detail: ok
         ? "Subscription credential format found (online validity not checked)."
         : `Sign in from Settings → Subscriptions, run npm run local:login -- ${provider}, or set its credential file in .env.local.`,

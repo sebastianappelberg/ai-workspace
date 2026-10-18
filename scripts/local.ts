@@ -87,8 +87,8 @@ function foreground(
 }
 const npmRun = (...args: string[]) =>
   foreground(npm.executable, [...npm.args, ...args], env.app);
-async function freePort(withAgents: boolean) {
-  for (const port of [config.port, ...(withAgents ? [config.port + 1] : [])])
+async function freePort() {
+  for (const port of [config.port, config.port + 1])
     await new Promise<void>((done, reject) => {
       const probe = createServer();
       probe.once("error", (error) =>
@@ -203,20 +203,18 @@ async function openWorkspace() {
 const short = (revision: string) => revision.slice(0, 7);
 const describe = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
-async function start(withAgents: boolean, develop = false) {
+async function start(develop = false) {
   // Check before touching the database or launching a worker belonging to another instance.
-  await freePort(withAgents);
-  if (withAgents) {
-    const checks = await localChecks(config);
-    for (const check of checks)
-      console.log(
-        `${check.ok ? "OK" : check.required ? "NEEDS SETUP" : "OPTIONAL"}  ${check.name}: ${check.detail}`,
-      );
-    if (checks.some((check) => check.required && !check.ok))
-      throw new Error(
-        "Agent setup is incomplete. Run npm run local for the workspace, finish setup, then retry npm run local:agents.",
-      );
-  }
+  await freePort();
+  const checks = await localChecks(config);
+  for (const check of checks)
+    console.log(
+      `${check.ok ? "OK" : check.required ? "NEEDS SETUP" : "OPTIONAL"}  ${check.name}: ${check.detail}`,
+    );
+  if (checks.some((check) => check.required && !check.ok))
+    throw new Error(
+      "Local startup needs Docker and the agent image. Fix the checks above, then retry. Subscription sign-in is available in Settings → Subscriptions after startup.",
+    );
   // Development serves the UI through Vite with hot module replacement instead
   // of the built bundle.
   const appEnvironment = develop
@@ -388,7 +386,7 @@ async function start(withAgents: boolean, develop = false) {
     if (stopping) return;
     if (!ready) throw new Error("The local application did not become ready.");
     if (notice) app!.send({ type: "host-update", notice });
-    if (withAgents) startWorker();
+    startWorker();
   };
   const stopServices = async () => {
     workerSupervisor.cancel();
@@ -607,7 +605,7 @@ async function start(withAgents: boolean, develop = false) {
         return files.some((file) => graph.has(file));
       };
       const appChanged = touches("server/index.ts"),
-        workerChanged = withAgents && touches("server/worker.ts");
+        workerChanged = touches("server/worker.ts");
       if (appChanged || workerChanged)
         console.log(
           `Changed: ${files.map((file) => relative(root, file)).join(", ")}`,
@@ -647,7 +645,7 @@ async function start(withAgents: boolean, develop = false) {
         return false;
       }));
     console.log(
-      `\nWorkspace: ${config.origin}${opened ? " (opened in your browser, signed in)" : ""}\nOpen it signed in from another browser with npm run local:open.\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\n${withAgents ? "Agent worker is running locally." : "Workspace only. For agents, finish npm run local:doctor and run npm run local:agents."}\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
+      `\nWorkspace: ${config.origin}${opened ? " (opened in your browser, signed in)" : ""}\nOpen it signed in from another browser with npm run local:open.\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\nAgent worker is running locally. Sign in from Settings → Subscriptions.\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
     );
     await done;
   } catch (error) {
@@ -720,9 +718,8 @@ try {
     });
     console.log(await response.text());
     process.exitCode = response.ok ? 0 : 1;
-  } else if (action === "start") await start(false);
-  else if (action === "agents") await start(true);
-  else if (action === "dev") await start(true, true);
+  } else if (action === "start" || action === "agents") await start();
+  else if (action === "dev") await start(true);
   else throw new Error(`Unknown local command: ${action}`);
 } catch (error) {
   console.error(
