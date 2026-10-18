@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the AI Workspace to its repository's main
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Always the running release's own updater; it waits for agent turns to finish.
+ExecStart=/bin/bash /opt/ai-workspace/current/deploy/update.sh
+TimeoutStartSec=infinity
+Nice=10

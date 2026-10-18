@@ -4,8 +4,18 @@ import {
   createHmac,
   timingSafeEqual,
 } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { resolve } from "node:path";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Context, Hono } from "hono";
+import { z } from "zod";
 import { Store, entity } from "./store.ts";
 export const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
@@ -37,6 +47,11 @@ export interface Config {
   origin: string;
   previewOrigin?: string;
   devAuth: boolean;
+  /**
+   * No owner yet: the workbench serves only the browser setup that creates
+   * the owner's GitHub sign-in app and signs them in (server/setup.ts).
+   */
+  setup?: boolean;
   githubClientId?: string;
   githubClientSecret?: string;
   allowedLogin?: string;
@@ -50,27 +65,96 @@ export interface Config {
   /** Host where a remote engine publishes preview ports. */
   publishHost?: string;
 }
-export function readConfig(): Config {
-  const origin = process.env.APP_ORIGIN || "http://localhost:5173";
+// The owner's GitHub sign-in app and login, once set up in the browser.
+// Environment variables, when all set, take precedence. Deleting the file
+// returns the installation to setup with a new setup code.
+const ownerSchema = z.object({
+  version: z.literal(1),
+  githubClientId: z.string().min(1).max(200),
+  githubClientSecret: z.string().min(1).max(500),
+  allowedLogin: z
+    .string()
+    .regex(/^[a-z\d](?:[a-z\d-]{0,38})$/i)
+    .optional(),
+  githubApp: z
+    .object({
+      id: z.number().int(),
+      slug: z.string().max(100),
+      url: z.string().url().max(300),
+    })
+    .optional(),
+});
+export type OwnerConfig = z.infer<typeof ownerSchema>;
+export const ownerFile = (dataDir: string) => resolve(dataDir, "owner.json");
+export function readOwner(dataDir: string): OwnerConfig | undefined {
+  const file = ownerFile(dataDir);
+  if (!existsSync(file)) return;
+  try {
+    return ownerSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+  } catch {
+    throw new Error(
+      `${file} is unreadable. Restore it from a backup, or delete it to set up the owner again.`,
+    );
+  }
+}
+export function writeOwner(dataDir: string, value: OwnerConfig) {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const file = ownerFile(dataDir),
+    temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(ownerSchema.parse(value)), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const origin = env.APP_ORIGIN || "http://localhost:5173";
   if (!["http:", "https:"].includes(new URL(origin).protocol))
     throw new Error("Application origin must use HTTP or HTTPS");
-  const devAuth = process.env.DEV_AUTH === "true";
+  const devAuth = env.DEV_AUTH === "true";
   if (
     devAuth &&
-    (process.env.NODE_ENV === "production" ||
-      !localHostname(new URL(origin).hostname))
+    (env.NODE_ENV === "production" || !localHostname(new URL(origin).hostname))
   )
     throw new Error("Development authentication is only available locally");
+  const dataDir = env.DATA_DIR || "./data";
+  const fromEnv = [
+    env.GITHUB_CLIENT_ID,
+    env.GITHUB_CLIENT_SECRET,
+    env.GITHUB_ALLOWED_LOGIN,
+  ];
+  if (!devAuth && fromEnv.some(Boolean) && !fromEnv.every(Boolean))
+    throw new Error(
+      "Set GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_ALLOWED_LOGIN together, or none of them to set up the owner in the browser",
+    );
+  const owner =
+    devAuth || fromEnv.every(Boolean) ? undefined : readOwner(dataDir);
+  const github = fromEnv.every(Boolean)
+    ? {
+        clientId: env.GITHUB_CLIENT_ID,
+        clientSecret: env.GITHUB_CLIENT_SECRET,
+        login: env.GITHUB_ALLOWED_LOGIN,
+      }
+    : {
+        clientId: owner?.githubClientId,
+        clientSecret: owner?.githubClientSecret,
+        login: owner?.allowedLogin,
+      };
+  const setup = !devAuth && !github.login;
+  // The setup code and the sign-in app's secret must not cross the network in the clear.
   if (
-    !devAuth &&
-    (!process.env.GITHUB_CLIENT_ID ||
-      !process.env.GITHUB_CLIENT_SECRET ||
-      !process.env.GITHUB_ALLOWED_LOGIN)
+    setup &&
+    new URL(origin).protocol !== "https:" &&
+    !localHostname(new URL(origin).hostname)
   )
     throw new Error(
-      "Configure GitHub authentication or explicitly set DEV_AUTH=true for local development",
+      "Set up the owner over HTTPS: APP_ORIGIN must use https:// outside localhost",
     );
-  const previewOrigin = process.env.PREVIEW_ORIGIN;
+  const previewOrigin = env.PREVIEW_ORIGIN;
   if (
     previewOrigin &&
     (!["http:", "https:"].includes(new URL(previewOrigin).protocol) ||
@@ -81,13 +165,14 @@ export function readConfig(): Config {
     origin: new URL(origin).origin,
     previewOrigin,
     devAuth,
-    githubClientId: process.env.GITHUB_CLIENT_ID,
-    githubClientSecret: process.env.GITHUB_CLIENT_SECRET,
-    allowedLogin: process.env.GITHUB_ALLOWED_LOGIN,
-    workerToken: process.env.WORKER_TOKEN,
-    dataDir: process.env.DATA_DIR || "./data",
-    previewOwner: process.env.WORKBENCH_OWNER_TOKEN || undefined,
-    publishHost: process.env.PUBLISH_HOST || undefined,
+    setup,
+    githubClientId: github.clientId,
+    githubClientSecret: github.clientSecret,
+    allowedLogin: github.login,
+    workerToken: env.WORKER_TOKEN,
+    dataDir,
+    previewOwner: env.WORKBENCH_OWNER_TOKEN || undefined,
+    publishHost: env.PUBLISH_HOST || undefined,
   };
 }
 export function authenticated(
@@ -154,6 +239,11 @@ export function installAuth(
   store: Store,
   config: Config,
   fetcher = fetch,
+  /**
+   * During setup, whether this browser holds a valid setup session; if so,
+   * the GitHub login it signs in with becomes the owner.
+   */
+  claim?: (c: Context, login: string) => boolean,
 ) {
   const cookie = {
     httpOnly: true,
@@ -198,6 +288,7 @@ export function installAuth(
   });
   app.get("/auth/github", (c) => {
     if (config.devAuth) return c.text(localHint, 401);
+    if (!config.githubClientId) return c.redirect("/setup");
     const state = randomBytes(32).toString("hex");
     const verifier = randomBytes(32).toString("base64url");
     store.put("meta", {
@@ -260,7 +351,8 @@ export function installAuth(
     if (
       !profile.ok ||
       !user.login ||
-      user.login.toLowerCase() !== config.allowedLogin?.toLowerCase()
+      (user.login.toLowerCase() !== config.allowedLogin?.toLowerCase() &&
+        !(!config.allowedLogin && claim?.(c, user.login)))
     )
       return c.json({ error: "This workspace is private" }, 403);
     const session = randomBytes(32).toString("hex");

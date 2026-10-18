@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
-import { command } from "./execution.ts";
+import { command, loginContainerArgs } from "./execution.ts";
 
 export interface LocalConfig {
   root: string;
@@ -37,6 +37,8 @@ export interface LocalConfig {
   workerPublicUrl: string;
   /** Loopback port range for stable preview ports, "first-last". */
   previewPorts: string;
+  /** Hours between the worker's agent image update checks; 0 turns them off. */
+  agentImageUpdateHours: string;
 }
 
 export function setupLocal(home: string, autoUpdate = true): string {
@@ -45,7 +47,7 @@ export function setupLocal(home: string, autoUpdate = true): string {
     const token = randomBytes(32).toString("hex");
     writeFileSync(
       path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n`,
+      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n# Hours between the worker's checks for new Codex and Claude Code releases (0 turns them off).\nAGENT_IMAGE_UPDATE_HOURS=\n`,
       { flag: "wx", mode: 0o600 },
     );
   }
@@ -63,6 +65,7 @@ const relocatable = [
   "PUBLISH_HOST",
   "WORKER_PUBLIC_URL",
   "PREVIEW_PORTS",
+  "AGENT_IMAGE_UPDATE_HOURS",
   "AUTO_UPDATE",
   "OPEN_BROWSER",
 ];
@@ -96,6 +99,13 @@ export function loadLocal(
     );
   if (env.HOST && !isIP(env.HOST))
     throw new Error("HOST in .env.local must be an IP address");
+  if (
+    env.AGENT_IMAGE_UPDATE_HOURS &&
+    !/^\d{1,4}$/.test(env.AGENT_IMAGE_UPDATE_HOURS)
+  )
+    throw new Error(
+      "AGENT_IMAGE_UPDATE_HOURS must be a whole number of hours (0 turns updates off)",
+    );
   if (env.PREVIEW_PORTS && !/^\d{4,5}-\d{4,5}$/.test(env.PREVIEW_PORTS))
     throw new Error("PREVIEW_PORTS must be a range such as 41000-41999");
   const origin = new URL(env.APP_ORIGIN || `http://localhost:${port}`).origin;
@@ -134,6 +144,7 @@ export function loadLocal(
     publishHost: env.PUBLISH_HOST || "",
     workerPublicUrl: env.WORKER_PUBLIC_URL || "",
     previewPorts: env.PREVIEW_PORTS || "",
+    agentImageUpdateHours: env.AGENT_IMAGE_UPDATE_HOURS || "",
   };
   for (const dir of [
     resolve(home, ".local"),
@@ -199,6 +210,9 @@ export function localEnvironments(
     PUBLISH_HOST: config.publishHost,
     WORKER_PUBLIC_URL: config.workerPublicUrl,
     PREVIEW_PORTS: config.previewPorts,
+    ...(config.agentImageUpdateHours
+      ? { AGENT_IMAGE_UPDATE_HOURS: config.agentImageUpdateHours }
+      : {}),
   };
   // Docker Desktop/Colima may select a non-default local context. This is not passed to containers.
   for (const name of [
@@ -287,7 +301,7 @@ export async function localChecks(
       required: true,
       detail: ok
         ? "Subscription credential format found (online validity not checked)."
-        : `Run npm run local:login -- ${provider}, or set its credential file in .env.local.`,
+        : `Sign in from Settings → Subscriptions, run npm run local:login -- ${provider}, or set its credential file in .env.local.`,
     });
   }
   let models = !!config.codexModel && !!config.claudeModel;
@@ -327,46 +341,8 @@ export async function localChecks(
   return checks;
 }
 
-export function loginArgs(
+export const loginArgs = (
   config: LocalConfig,
   provider: "codex" | "claude",
   tty: boolean,
-): string[] {
-  const args = [
-    "run",
-    "--rm",
-    "-i",
-    ...(tty ? ["-t"] : []),
-    "--init",
-    "--user",
-    `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
-    "--cap-drop=ALL",
-    "--security-opt=no-new-privileges",
-    "--read-only",
-    "--tmpfs",
-    "/tmp:rw,noexec,nosuid,nodev,size=256m",
-    "-e",
-    "HOME=/home/agent",
-    "-e",
-    "CODEX_HOME=/home/agent/.codex",
-    "-e",
-    "CLAUDE_CONFIG_DIR=/home/agent/.claude",
-    "--mount",
-    `type=bind,src=${config.loginHome},dst=/home/agent`,
-    "-w",
-    "/home/agent",
-    config.image,
-  ];
-  return [
-    ...args,
-    ...(provider === "codex"
-      ? [
-          "codex",
-          "login",
-          "--device-auth",
-          "-c",
-          'cli_auth_credentials_store="file"',
-        ]
-      : ["claude", "auth", "login", "--claudeai"]),
-  ];
-}
+) => loginContainerArgs(config.image, config.loginHome, provider, tty);

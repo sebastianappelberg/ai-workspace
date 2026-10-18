@@ -266,6 +266,41 @@ export const appCalls = {
         .unknown()
         .refine((v) => JSON.stringify(v ?? null).length <= 100_000)
         .optional(),
+      // Whether each subscription has a login of the right format.
+      subscriptions: z
+        .object({ codex: z.boolean(), claude: z.boolean() })
+        .optional(),
+      // The worker's last check of the agent image's harness releases.
+      agentImage: z
+        .object({
+          versions: z.record(z.string(), z.string().max(100)).optional(),
+          checkedAt: z.string().max(100),
+          updatedAt: z.string().max(100).optional(),
+          error: z.string().max(2000).optional(),
+        })
+        .optional(),
+      // Subscription sign-ins the worker is running (server/logins.ts).
+      activeLogins: z.array(harness).optional(),
+    }),
+  ),
+  /** A subscription sign-in's progress; its prompt is never stored. */
+  logins: call<{ ok: boolean }>()(
+    "/logins",
+    z.object({
+      harness,
+      status: z.enum([
+        "starting",
+        "awaiting_user",
+        "verifying",
+        "succeeded",
+        "failed",
+        "cancelled",
+      ]),
+      url: z.string().url().max(2000).optional(),
+      userCode: z.string().max(100).optional(),
+      needsCode: z.boolean().optional(),
+      message: z.string().max(1000).optional(),
+      at: z.string().max(100),
     }),
   ),
   heartbeat: call<{ interrupt: boolean }>()(

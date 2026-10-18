@@ -478,6 +478,25 @@ export interface ProviderQuota extends Entity {
   checkedAt?: string;
   error?: string;
 }
+/** A subscription sign-in the worker runs for the owner (server/logins.ts). */
+export interface HarnessLoginState {
+  harness: Provider;
+  status:
+    | "starting"
+    | "awaiting_user"
+    | "verifying"
+    | "succeeded"
+    | "failed"
+    | "cancelled";
+  /** The provider's page to open, once the harness has printed it. */
+  url?: string;
+  /** Codex shows a one-time code to enter on that page. */
+  userCode?: string;
+  /** Claude shows a code on its page for the owner to paste back. */
+  needsCode?: boolean;
+  message?: string;
+  at: string;
+}
 export interface GitHubConnectionState {
   status:
     | "disconnected"

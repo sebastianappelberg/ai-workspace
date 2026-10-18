@@ -571,6 +571,69 @@ export async function runWithCredentials<T>(
   }
 }
 
+/**
+ * Replaces the shared subscription login with the one a login container just
+ * wrote into its private home. Runs still holding the previous login see that
+ * it changed and never write their copies back over this one.
+ */
+export function installLogin(
+  config: WorkerConfig,
+  harness: Provider,
+  home: string,
+) {
+  const subscription = subscriptions[harness];
+  const path = subscription.source(config);
+  if (!path) throw new Error(subscription.missing);
+  const login = readAuth(credentialPath(home, subscription.file), false);
+  if (!login) throw new Error("Sign-in finished without saving a login");
+  if (!subscription.valid(login)) throw new Error(subscription.invalid);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeAtomic(path, login);
+}
+/** A harness's own sign-in in a container that sees only its login home. */
+export function loginContainerArgs(
+  image: string,
+  home: string,
+  provider: Provider,
+  tty: boolean,
+  extra: string[] = [],
+): string[] {
+  return [
+    "run",
+    "--rm",
+    "-i",
+    ...(tty ? ["-t"] : []),
+    ...extra,
+    "--init",
+    "--user",
+    `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,nodev,size=256m",
+    "-e",
+    "HOME=/home/agent",
+    "-e",
+    "CODEX_HOME=/home/agent/.codex",
+    "-e",
+    "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+    "--mount",
+    `type=bind,src=${home},dst=/home/agent`,
+    "-w",
+    "/home/agent",
+    image,
+    ...(provider === "codex"
+      ? [
+          "codex",
+          "login",
+          "--device-auth",
+          "-c",
+          'cli_auth_credentials_store="file"',
+        ]
+      : ["claude", "auth", "login", "--claudeai"]),
+  ];
+}
 export function discardHomeCredentials(harness: Provider, home: string) {
   rmSync(credentialPath(home, subscriptions[harness].file), { force: true });
 }

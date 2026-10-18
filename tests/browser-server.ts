@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
@@ -16,6 +16,7 @@ import { previewDoors, previewGateway } from "../server/preview.ts";
 import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
 import { WebSocketServer } from "ws";
 import { createGitHubConnection } from "../server/github.ts";
+import { ensureSetupCode } from "../server/setup.ts";
 // Each Playwright worker runs its own server on its own ports and data.
 const port = Number(process.env.BROWSER_PORT || 4173),
   previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2),
@@ -179,6 +180,46 @@ const gateway: Gateway = {
       return { path: input.path, ...f };
     }
     if (op === "diff") return { content: "+ A garden change" };
+    return { ok: true };
+  },
+  // Plays the worker's part in a subscription sign-in: it reports the page
+  // to open, then the outcome once the owner pastes a code.
+  async login({ action, harness }) {
+    const at = () => new Date().toISOString();
+    const report = (state: object) =>
+      setTimeout(
+        () =>
+          void app.request("/api/worker/logins", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer browser-worker",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ harness, at: at(), ...state }),
+          }),
+        50,
+      );
+    if (action === "start") {
+      report(
+        harness === "claude"
+          ? {
+              status: "awaiting_user",
+              url: "https://claude.com/cai/oauth/authorize?fixture=1",
+              needsCode: true,
+            }
+          : {
+              status: "awaiting_user",
+              url: "https://auth.openai.com/codex/device",
+              userCode: "WXYZ-12345",
+            },
+      );
+      return { harness, status: "starting", at: at() };
+    }
+    if (action === "input") {
+      report({ status: "succeeded", message: "Signed in." });
+      return { harness, status: "verifying", at: at() };
+    }
+    report({ status: "cancelled" });
     return { ok: true };
   },
 };
@@ -490,11 +531,55 @@ app.post("/api/test/github", async (c) => {
     verifyGithub?.(Response.json({ login: "fixture-owner" }));
   return c.json({ ok: true });
 });
+app.get("/api/test/setup-code", (c) =>
+  c.json({ code: readFileSync(setupCodeFile, "utf8").trim() }),
+);
 app.use("/*", serveStatic({ root: "./dist" }));
 app.get("*", serveStatic({ path: "./dist/index.html" }));
+// A second installation, at setup.localhost, that has no owner yet. GitHub's
+// side of the manifest flow and sign-in is played by its fetcher.
+const setupDir = resolve(root, "setup");
+const setupStore = new Store(resolve(setupDir, "workbench.sqlite"));
+migrate(setupStore, resolve(setupDir, "workbench.sqlite"));
+const setupConfig = {
+  origin: `http://setup.localhost:${port}`,
+  devAuth: false,
+  setup: true,
+  dataDir: setupDir,
+  workerToken: "browser-setup-worker",
+};
+const setupCodeFile = ensureSetupCode(setupDir);
+const setupApp = createApp(
+  setupStore,
+  setupConfig,
+  gateway,
+  undefined,
+  undefined,
+  async (url) => {
+    const href = String(url);
+    if (href.endsWith("/app-manifests/fixture-manifest-code/conversions"))
+      return Response.json({
+        id: 7,
+        slug: "workspace-setup-localhost",
+        html_url: "https://github.com/apps/workspace-setup-localhost",
+        client_id: "Iv23browser",
+        client_secret: "browser-app-secret",
+      });
+    if (href === "https://github.com/login/oauth/access_token")
+      return Response.json({ access_token: "browser-user-token" });
+    if (href === "https://api.github.com/user")
+      return Response.json({ login: "Setup-Owner" });
+    return Response.json({}, { status: 404 });
+  },
+);
+setupApp.use("/*", serveStatic({ root: "./dist" }));
+setupApp.get("*", serveStatic({ path: "./dist/index.html" }));
 const preview = previewGateway(store, config),
-  listener = getRequestListener(app.fetch);
+  listener = getRequestListener(app.fetch),
+  setupListener = getRequestListener(setupApp.fetch);
 const server = createServer((req, res) => {
+  if (req.headers.host === `setup.localhost:${port}`)
+    return void setupListener(req, res);
   if (!preview.http(req, res)) void listener(req, res);
 });
 server.on("upgrade", (req, socket, head) => {
@@ -576,6 +661,7 @@ const stop = async () => {
   server.closeAllConnections();
   server.close();
   store.close();
+  setupStore.close();
   rmSync(root, { recursive: true, force: true });
   process.exit(0);
 };

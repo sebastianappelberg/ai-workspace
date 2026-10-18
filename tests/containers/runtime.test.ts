@@ -750,7 +750,7 @@ test("programs built in /tmp run in the runtime, through setup, commands and the
     id = "exec-tmp-" + Date.now();
   // What toolchains do: write a program to the temporary folder and run it.
   const buildAndRun =
-    'd=$(mktemp -d) && printf "#!/bin/sh\\necho built-and-ran\\n" > "$d/a.test" && chmod +x "$d/a.test" && "$d/a.test" && cp "$(command -v true)" "$d/true" && "$d/true"';
+    'd=$(mktemp -d) && printf "#!/bin/sh\\necho built-and-ran\\n" > "$d/a.test" && chmod +x "$d/a.test" && "$d/a.test" && cp /bin/true "$d/true" && "$d/true"';
   try {
     const definition = {
       ...defaultDefinition(),

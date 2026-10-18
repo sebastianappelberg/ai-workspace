@@ -13,6 +13,12 @@ export interface Gateway {
     input?: unknown,
     project?: Project,
   ): Promise<any>;
+  /** Starts, answers or cancels a subscription sign-in on the worker. */
+  login?(input: {
+    action: "start" | "input" | "cancel";
+    harness: "codex" | "claude";
+    code?: string;
+  }): Promise<any>;
 }
 export class WorkerGateway implements Gateway {
   constructor(
@@ -59,6 +65,30 @@ export class WorkerGateway implements Gateway {
         value.error || "Environment operation failed",
         r.status,
       );
+    return value;
+  }
+  async login(
+    input: NonNullable<Parameters<NonNullable<Gateway["login"]>>[0]>,
+  ) {
+    let r: Response;
+    try {
+      r = await fetch(`${this.url}/logins`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(input),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      throw new DomainError(
+        "The agent worker is unavailable. Start it, then sign in again.",
+        503,
+      );
+    }
+    const value = await r.json();
+    if (!r.ok) throw new DomainError(value.error || "Sign-in failed", r.status);
     return value;
   }
 }

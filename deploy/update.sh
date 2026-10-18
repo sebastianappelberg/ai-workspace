@@ -1,47 +1,183 @@
 #!/usr/bin/env bash
+# Keeps a hosted installation on its repository's main. The timer runs this
+# every half hour: when main moved, it builds and tests the new revision as
+# the application user, updates the pinned host tools, lets running agent
+# turns finish, switches releases and checks health. Anything that fails
+# before the switch leaves the running release alone; a release that does
+# not become healthy is rolled back with its data. The worker keeps the agent
+# image and harness CLIs current itself.
+#
+#   bash update.sh                 follow main (what the timer runs)
+#   bash update.sh --now           also retry a revision that failed before
+#   bash update.sh --source DIR    deploy a reviewed checkout instead
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
-[[ $# == 1 ]] || { echo 'Usage: update.sh /path/to/reviewed/checkout' >&2; exit 1; }
-source_dir=$(cd "$1" && pwd)
-[[ -f $source_dir/package-lock.json ]] || { echo 'A reviewed package-lock.json is required.' >&2; exit 1; }
-if grep -q '=REPLACE' /etc/ai-workspace/app.env; then echo 'Configure GitHub credentials first.' >&2; exit 1; fi
-release_id=$(date -u +%Y%m%dT%H%M%SZ)
-release="/opt/ai-workspace/releases/$release_id"
-mkdir "$release"
-tar -C "$source_dir" --exclude=.git --exclude=node_modules --exclude=.env --exclude='.env.*' --exclude=.local --exclude=data --exclude=executions --exclude=repositories --exclude=dist -cf - . | tar -C "$release" -xf -
-chown -R workspace:workspace "$release"
-runuser -u workspace -- sh -c 'cd "$1" && npm ci && npm run build && npm test' sh "$release"
-chown -R root:root "$release"
-codex_version=$(npm view @openai/codex version)
-claude_version=$(npm view @anthropic-ai/claude-code version)
-docker build --pull -f "$release/deploy/agent.Dockerfile" --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" --build-arg "AGENT_REVISION=$(sha256sum "$release/deploy/agent.Dockerfile" | cut -c1-12)" -t "workspace-agent:$release_id" "$release/deploy"
-if [[ -L /opt/ai-workspace/current ]]; then
-    "$source_dir/deploy/backup.sh" "/var/backups/ai-workspace/pre-update-$release_id.tar.gz"
-    readlink /opt/ai-workspace/current > /opt/ai-workspace/previous-release
+source_repo=/opt/ai-workspace/source
+releases=/opt/ai-workspace/releases
+state=/var/lib/ai-workspace-update
+data=/var/lib/ai-workspace/workbench
+notice_file=/var/lib/ai-workspace/host-update.json
+database=$data/workbench.sqlite
+manual='' now=false
+while (( $# )); do
+    case $1 in
+        --source) manual=$(cd "$2" && pwd); shift 2 ;;
+        --now) now=true; shift ;;
+        *) echo 'Usage: update.sh [--now] [--source /path/to/reviewed/checkout]' >&2; exit 1 ;;
+    esac
+done
+install -d -m 0700 "$state"
+exec 9> "$state/lock"
+flock -n 9 || { echo 'Another update is running.'; exit 0; }
+# The owner can pause updates; a reviewed checkout is still deployed on request.
+if [[ -z $manual && -e $data/updates-paused ]]; then echo 'Updates are paused.'; exit 0; fi
+
+log() { echo "[update] $*"; }
+notice() { # status revision message
+    python3 - "$notice_file" "$1" "$2" "$3" <<'PY'
+import json, os, sys, datetime
+path, status, revision, message = sys.argv[1:]
+temporary = path + ".tmp"
+with open(temporary, "w") as out:
+    json.dump({"status": status, "revision": revision, "message": message[:1000],
+               "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}, out)
+os.chmod(temporary, 0o644)
+os.replace(temporary, path)
+PY
+}
+data_version() { if [[ -f $database ]]; then sqlite3 -readonly "$database" 'PRAGMA user_version;'; else echo 0; fi; }
+healthy() {
+    for _ in $(seq 1 60); do
+        curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+git_source() {
+    local key=/etc/ai-workspace/deploy-key
+    if [[ -f $key ]]; then
+        GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git -C "$source_repo" "$@"
+    else
+        git -C "$source_repo" "$@"
+    fi
+}
+
+current=$(readlink -f /opt/ai-workspace/current 2>/dev/null || true)
+running_revision=$(cat "$current/.revision" 2>/dev/null || true)
+if [[ -n $manual ]]; then
+    revision=$(git -C "$manual" rev-parse HEAD 2>/dev/null || echo 0000000)
+else
+    git_source fetch --quiet origin main
+    revision=$(git_source rev-parse FETCH_HEAD)
+    if [[ $revision == "$running_revision" ]]; then exit 0; fi
+    if [[ $now != true && $revision == "$(cat "$state/failed-revision" 2>/dev/null)" ]]; then
+        log "Main is still at ${revision:0:7}, which failed before; waiting for a newer revision."
+        exit 0
+    fi
 fi
-docker tag "workspace-agent:$release_id" workspace-agent:local
-# Services use only workspace-agent:local. Release tags would keep every earlier
-# image; once untagged, the worker prunes images no container uses.
-docker image ls --format '{{.Tag}}' workspace-agent | { grep -E '^[0-9]{8}T[0-9]{6}Z$' || true; } | while read -r tag; do
-    docker image rm "workspace-agent:$tag" >/dev/null || true
-done
-ln -s "$release" /opt/ai-workspace/current.next
-mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
-install -m 0644 "$release/deploy/ai-workspace.service" /etc/systemd/system/
-install -m 0644 "$release/deploy/ai-workspace-worker.service" /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable ai-workspace ai-workspace-worker caddy
-systemctl stop ai-workspace-worker
-systemctl restart ai-workspace
-healthy=false
-for attempt in $(seq 1 30); do
-    if curl --fail --silent http://127.0.0.1:3000/api/health >/dev/null; then healthy=true; break; fi
-    sleep 1
-done
-if [[ $healthy != true ]]; then
+short=${revision:0:7}
+release_id=$(date -u +%Y%m%dT%H%M%S%NZ)-$short
+release="$releases/$release_id"
+log "Preparing $short as $release_id."
+install -d -m 0755 "$releases"
+mkdir "$release"
+if [[ -n $manual ]]; then
+    tar -C "$manual" --exclude=.git --exclude=node_modules --exclude=.env --exclude='.env.*' --exclude=.local \
+        --exclude=data --exclude=executions --exclude=repositories --exclude=dist -cf - . | tar -C "$release" -xf -
+else
+    git_source archive "$revision" | tar -C "$release" -xf -
+fi
+echo "$revision" > "$release/.revision"
+failed() { # message: nothing switched yet, so the running release stays
+    log "$1"
+    rm -rf "$release"
+    [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
+    notice failed "$revision" "Update to $short did not start: $1 The workbench keeps running ${running_revision:0:7}."
+    exit 1
+}
+
+# Host tools the new revision pins. Node is installed beside the running one.
+# shellcheck source=deploy/versions.env
+source "$release/deploy/versions.env"
+# shellcheck source=deploy/lib.sh
+source "$release/deploy/lib.sh"
+previous_node=$(readlink /opt/node 2>/dev/null || true)
+install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed."
+chown -R workspace:workspace "$release"
+# shellcheck disable=SC2016 # $1 expands in the inner shell.
+if ! runuser -u workspace -- sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
+    tail -40 "$state/build.log" >&2
+    [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
+    failed "Its build or tests failed (see $state/build.log)."
+fi
+chown -R root:root "$release"
+install_gh "$GH_VERSION" || log "gh $GH_VERSION could not be installed; keeping the current gh."
+caddy_before=$(cat /usr/local/lib/caddy-build 2>/dev/null || true)
+build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_IMAGE" \
+    || log "Caddy $CADDY_VERSION could not be built; keeping the current Caddy."
+
+# Agent turns finish first: the worker claims nothing new and exits when idle.
+if systemctl is-active --quiet ai-workspace-worker; then
+    log 'Waiting for running agent turns to finish…'
+    systemctl kill --kill-whom=main --signal=SIGUSR2 ai-workspace-worker
+    while systemctl is-active --quiet ai-workspace-worker; do sleep 5; done
+fi
+# A worker that crashed while draining may be restarting; its turns resume later.
+systemctl stop ai-workspace-worker ai-workspace 2>/dev/null || true
+version_before=$(data_version)
+previous=$current
+switch() {
+    ln -sfn "$1" /opt/ai-workspace/current.next
+    mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
+    install -m 0644 "$1/deploy/ai-workspace.service" "$1/deploy/ai-workspace-worker.service" \
+        "$1/deploy/caddy.service" "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer" \
+        /etc/systemd/system/
+    install -m 0644 "$1/deploy/Caddyfile" /etc/caddy/Caddyfile
+    systemctl daemon-reload
+}
+switch "$release"
+# The application shows the latest notice from the moment it starts.
+notice updated "$revision" "Workbench updated to $short."
+systemctl start ai-workspace
+if ! healthy; then
+    log "Release $release_id did not become healthy; rolling back."
     systemctl stop ai-workspace
-    echo 'Health check failed. Worker remains stopped. Restore the pre-update backup and previous release using rollback.sh.' >&2
+    journalctl -u ai-workspace -n 40 --no-pager >&2 || true
+    if [[ -n $previous ]]; then
+        switch "$previous"
+        [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
+        # The new code never became ready, so nothing wrote to the migrated data since its copy.
+        if (( $(data_version) > version_before )) && [[ -f $database.pre-v$version_before ]]; then
+            rm -f "$database-wal" "$database-shm"
+            cp "$database.pre-v$version_before" "$database"
+            chown workspace:workspace "$database"
+        fi
+        [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
+        notice failed "$revision" "Update to $short did not start and was rolled back to ${running_revision:0:7}."
+        systemctl start ai-workspace
+        healthy && systemctl start ai-workspace-worker
+    fi
     exit 1
 fi
-systemctl restart caddy ai-workspace-worker
-echo "Running release $release_id. Review journalctl -u ai-workspace -u ai-workspace-worker."
+rm -f "$state/failed-revision"
+systemctl enable --quiet ai-workspace ai-workspace-worker caddy ai-workspace-update.timer
+systemctl start ai-workspace-worker
+if [[ $(cat /usr/local/lib/caddy-build 2>/dev/null || true) != "$caddy_before" ]]; then
+    systemctl restart caddy
+else
+    systemctl reload-or-restart caddy
+fi
+# The running and previous releases and Node.js versions stay; older ones go.
+mapfile -t old < <(find "$releases" -mindepth 1 -maxdepth 1 -type d | sort | head -n -3)
+for dir in "${old[@]}"; do
+    [[ $dir == "$release" || $dir == "$previous" ]] || rm -rf "$dir"
+done
+# Earlier installers tagged an agent image per release; services use only
+# workspace-agent:local, and the worker prunes images no container uses.
+{ docker image ls --format '{{.Tag}}' workspace-agent 2>/dev/null || true; } | { grep -E '^[0-9]{8}T[0-9]{6}Z$' || true; } | while read -r tag; do
+    docker image rm "workspace-agent:$tag" >/dev/null || true
+done
+for dir in /opt/node-v*; do
+    [[ $dir == "$(readlink /opt/node)" || $dir == "$previous_node" ]] || rm -rf "$dir"
+done
+log "Running $short ($release_id)."

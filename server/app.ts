@@ -18,6 +18,7 @@ import {
   digest,
   type Config,
 } from "./auth.ts";
+import { installSetup } from "./setup.ts";
 import type { Gateway } from "./gateway.ts";
 import {
   appCalls,
@@ -34,7 +35,7 @@ import {
   modelSchema,
   idSchema,
 } from "./validation.ts";
-import type { Session } from "../shared/types.ts";
+import type { HarnessLoginState, Session } from "../shared/types.ts";
 export function previewHost(config: Config, sessionId: string, port: number) {
   const base = new URL(config.previewOrigin!);
   base.hostname = `s-${sessionId}-p-${port}.${base.hostname}`;
@@ -136,6 +137,7 @@ export function createApp(
   github?: GitHubConnection,
   /** Whether the door listens on a session address (server/preview.ts). */
   doorOpen: (port: number) => boolean = () => true,
+  fetcher: typeof fetch = fetch,
 ) {
   const app = new Hono<{ Variables: { owner: string } }>();
   const domain = new Domain(store);
@@ -199,7 +201,13 @@ export function createApp(
       return c.text("Preview access denied", 403);
     await next();
   });
-  installAuth(app, store, config);
+  installAuth(
+    app,
+    store,
+    config,
+    fetcher,
+    installSetup(app, store, config, fetcher),
+  );
   app.use("/api/worker/*", async (c, next) => {
     const bearer = c.req.header("Authorization");
     if (
@@ -213,6 +221,10 @@ export function createApp(
   app.use("/api/*", async (c, next) => {
     if (c.req.path === "/api/health" || c.req.path.startsWith("/api/worker/"))
       return next();
+    if (config.setup)
+      return c.req.path === "/api/setup" || c.req.path.startsWith("/api/setup/")
+        ? next()
+        : c.json({ error: "Set up this workspace first: open /setup" }, 503);
     const owner = authenticated(c, store, config);
     if (!owner)
       return c.json({ error: "Sign in to this private workspace" }, 401);
@@ -229,7 +241,19 @@ export function createApp(
   const actions = createActions(store, domain, gateway, github);
   const workspace = createWorkspace(store, domain, actions);
   const { env, call, event } = actions;
-  app.get("/api/state", (c) => c.json(actions.state(owner(c))));
+  // Subscription sign-ins the worker runs, as it last reported them. Prompts
+  // hold one-time codes, so they stay in memory and out of events.
+  const logins = new Map<string, HarnessLoginState>();
+  const loginChanged = (state: HarnessLoginState) => {
+    logins.set(state.harness, state);
+    store.event("subscription.login.updated", {
+      harness: state.harness,
+      status: state.status,
+    });
+  };
+  app.get("/api/state", (c) =>
+    c.json({ ...actions.state(owner(c)), logins: [...logins.values()] }),
+  );
   app.get("/api/projects", (c) =>
     c.json(
       store.list("projects", {
@@ -886,6 +910,38 @@ export function createApp(
       .parse(await c.req.json());
     return c.json(workspace.ask(owner(c), b), 201);
   });
+  const harnessParam = (c: any) =>
+    z.enum(["codex", "claude"]).parse(c.req.param("harness"));
+  const login = (input: Parameters<NonNullable<Gateway["login"]>>[0]) => {
+    ensure(gateway.login, "Sign-in needs the agent worker", 503);
+    return gateway.login!(input);
+  };
+  app.post("/api/subscriptions/:harness/login", async (c) => {
+    const state = await login({ action: "start", harness: harnessParam(c) });
+    loginChanged(state);
+    return c.json(state);
+  });
+  app.post("/api/subscriptions/:harness/login/code", async (c) => {
+    const { code } = z
+      .object({ code: z.string().trim().min(1).max(2000) })
+      .parse(await c.req.json());
+    ensure(
+      /^[\x21-\x7e]+$/.test(code),
+      "Paste the code exactly as the sign-in page shows it",
+      400,
+    );
+    const state = await login({
+      action: "input",
+      harness: harnessParam(c),
+      code,
+    });
+    loginChanged(state);
+    return c.json(state);
+  });
+  app.delete("/api/subscriptions/:harness/login", async (c) => {
+    await login({ action: "cancel", harness: harnessParam(c) });
+    return c.json({ ok: true });
+  });
   app.post("/api/github/connect", (c) => {
     ensure(github, "GitHub connection is unavailable", 503);
     return c.json(github.connect());
@@ -978,7 +1034,25 @@ export function createApp(
     domain.generatedTitle(id, b.title, b.usage);
     return { ok: true };
   });
+  worker("logins", (b) => {
+    loginChanged(b);
+    return { ok: true };
+  });
   worker("status", (b) => {
+    // A sign-in the worker no longer runs (it restarted) cannot finish.
+    for (const state of logins.values())
+      if (
+        ["starting", "awaiting_user", "verifying"].includes(state.status) &&
+        b.activeLogins &&
+        !b.activeLogins.includes(state.harness) &&
+        Date.now() - Date.parse(state.at) > 10_000
+      )
+        loginChanged({
+          harness: state.harness,
+          status: "failed",
+          message: "Sign-in was interrupted. Start it again.",
+          at: now(),
+        });
     store.put("meta", {
       ...entity("worker:status"),
       value: JSON.stringify({ ...b, seenAt: now() }),

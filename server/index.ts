@@ -1,6 +1,7 @@
 import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { previewDoors, previewGateway } from "./preview.ts";
 import { Store, entity } from "./store.ts";
@@ -14,7 +15,12 @@ import { Domain } from "./domain.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
 import { startLeaseRecovery } from "./recovery.ts";
+import { ensureSetupCode } from "./setup.ts";
 export const config = readConfig();
+// The installer shows this code to whoever set up the host.
+const setupCodePath = config.setup
+  ? ensureSetupCode(config.dataDir)
+  : undefined;
 const database = resolve(config.dataDir, "workbench.sqlite");
 export const store = new Store(database);
 const migrated = migrate(store, database);
@@ -57,7 +63,13 @@ server.on("upgrade", (req, socket, head) => {
 server.listen(
   Number(process.env.PORT || 3080),
   process.env.HOST || "127.0.0.1",
-  () => console.log(`Workbench listening on ${config.origin}`),
+  () => {
+    console.log(`Workbench listening on ${config.origin}`);
+    if (setupCodePath)
+      console.log(
+        `No owner is set up yet. Open ${config.origin}/setup and enter the setup code from ${setupCodePath}.`,
+      );
+  },
 );
 let stopping = false;
 async function stop() {
@@ -81,15 +93,35 @@ process.on("SIGINT", () => void stop());
 // The local launcher stops children over IPC because signals cannot request a
 // graceful exit on Windows. The channel must not keep the process alive.
 process.channel?.unref();
+function hostNotice(notice: unknown) {
+  store.transaction(() => {
+    store.put("meta", {
+      ...entity("host:update"),
+      value: JSON.stringify(hostNoticeSchema.parse(notice)),
+    });
+    store.event("host.updated", {});
+  });
+}
 process.on("message", (message: any) => {
   if (message === "stop") void stop();
   // The launcher reports updates of its own checkout for the header notice.
-  else if (message?.type === "host-update")
-    store.transaction(() => {
-      store.put("meta", {
-        ...entity("host:update"),
-        value: JSON.stringify(hostNoticeSchema.parse(message.notice)),
-      });
-      store.event("host.updated", {});
-    });
+  else if (message?.type === "host-update") hostNotice(message.notice);
 });
+// A hosted installation's updater (deploy/update.sh) leaves its latest notice
+// here: before it starts the application, or while the running release stays
+// because an update failed.
+function readHostNotice(file: string) {
+  try {
+    const notice = JSON.parse(readFileSync(file, "utf8"));
+    const known = store.get("meta", "host:update")?.value;
+    if (!known || JSON.parse(known).at !== notice.at) hostNotice(notice);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+      console.error(`Ignoring the update notice: ${(error as Error).message}`);
+  }
+}
+const noticeFile = process.env.HOST_NOTICE_FILE;
+if (noticeFile) {
+  readHostNotice(noticeFile);
+  setInterval(() => readHostNotice(noticeFile), 60_000).unref();
+}

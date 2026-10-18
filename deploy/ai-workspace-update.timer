@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the AI Workspace's main for updates every half hour
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,13 +1,18 @@
+# Caddy only terminates TLS; the application routes every request itself,
+# including each preview's own hostname. Both certificates come from Let's
+# Encrypt through Cloudflare DNS, so the wildcard needs no files.
+{
+	acme_dns cloudflare {$CLOUDFLARE_API_TOKEN}
+}
+
 {$APP_HOST} {
-    encode zstd gzip
-    reverse_proxy 127.0.0.1:3000
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:3000
 }
 
 # Each session/port gets a distinct origin beneath PREVIEW_HOST.
-# Supply a wildcard certificate obtained through your DNS provider.
 *.{$PREVIEW_HOST} {
-    tls {$PREVIEW_CERT_FILE} {$PREVIEW_KEY_FILE}
-    header X-Content-Type-Options nosniff
-    header Referrer-Policy no-referrer
-    reverse_proxy 127.0.0.1:3000
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	reverse_proxy 127.0.0.1:3000
 }

@@ -12,7 +12,7 @@ SupplementaryGroups=docker
 WorkingDirectory=/opt/ai-workspace/current
 EnvironmentFile=/etc/ai-workspace/worker.env
 Environment=HOME=/var/lib/workspace-worker
-ExecStart=/usr/bin/npm run worker
+ExecStart=/usr/bin/node --import tsx server/worker.ts
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=90

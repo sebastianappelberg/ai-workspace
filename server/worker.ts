@@ -15,10 +15,12 @@ import { workerHealth } from "./worker-health.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
+  credentialGeneration,
   recoverCredentials,
   stopSubscriptionContainer,
   type WorkerConfig,
 } from "./execution.ts";
+import { harnessLogins, loginCodeSchemaPattern } from "./logins.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
 import { engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
@@ -26,7 +28,7 @@ import { Terminals } from "./terminal.ts";
 import { workerTerminalUpgrade } from "./terminal-socket.ts";
 import { publish, observe, updateDescription } from "./delivery.ts";
 import { publishMain } from "./main-delivery.ts";
-import { harnessCatalogs } from "./harnesses.ts";
+import { harnessCatalogs, updateAgentImage } from "./harnesses.ts";
 import { generateTitle } from "./titles.ts";
 import {
   readClaudeQuota,
@@ -42,6 +44,7 @@ import {
   runOperation,
   type EnvironmentDeps,
 } from "./worker-environment.ts";
+import { z } from "zod";
 import type { HarnessModel, Job } from "../shared/types.ts";
 
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
@@ -72,6 +75,20 @@ const githubToken = async () =>
   config.deliveryToken || (await app("githubToken")).token;
 // The agent image's PATH, read once: rebuilds keep the same definition.
 let agentPath: Promise<string[]> | undefined;
+// Subscription sign-ins the owner starts in the workspace (server/logins.ts).
+const logins = harnessLogins(
+  { ...config, scope },
+  (state) =>
+    void app("logins", state).catch((e) =>
+      console.error(`Sign-in report: ${redact(String(e))}`),
+    ),
+  {
+    signedIn: () => {
+      void reportCatalogs();
+      nextQuotaRefresh = 0;
+    },
+  },
+);
 
 let stopping = false;
 let shutdown: Promise<void> | undefined;
@@ -140,6 +157,30 @@ http.post("/rpc", async (c) => {
   return c.json(
     (await operate(environmentDeps, operation, target, input ?? {})) ?? null,
   );
+});
+// The owner signs in to a subscription from the workspace; the application
+// relays the request and the code the owner pastes, never a credential.
+http.post("/logins", async (c) => {
+  ensure(
+    secureEqual(c.req.header("authorization") || "", `Bearer ${token}`),
+    "Worker authorization required",
+    401,
+  );
+  const b = z
+    .object({
+      action: z.enum(["start", "input", "cancel"]),
+      harness: z.enum(["codex", "claude"]),
+      code: z.string().trim().regex(loginCodeSchemaPattern).optional(),
+    })
+    .parse(await c.req.json());
+  ensure(!stopping, "The worker is stopping", 503);
+  if (b.action === "start") return c.json(logins.start(b.harness));
+  if (b.action === "input") {
+    ensure(b.code, "Paste the code from the sign-in page", 400);
+    return c.json(logins.input(b.harness, b.code!));
+  }
+  await logins.cancel(b.harness);
+  return c.json({ ok: true });
 });
 // Short-lived capabilities bind agent tools to exactly one active execution; no infrastructure credential is exposed.
 http.post("/tools", async (c) => {
@@ -295,11 +336,87 @@ function nameSessions() {
     .catch((error) => console.error(`Session titles: ${redact(String(error))}`))
     .finally(() => (titling = undefined));
 }
+/** Reports what the harnesses in the agent image offer the signed-in subscriptions. */
+function reportCatalogs() {
+  return harnessCatalogs(config)
+    .then((v) => {
+      codexModels = v.find((c) => c.harness === "codex")?.models || [];
+      return app("harnesses", v);
+    })
+    .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
+}
+// The worker keeps the agent image on the newest harness releases: it checks
+// the registry every few hours and replaces the image only after a candidate
+// built and still accepts every flag the worker passes (server/harnesses.ts).
+// AGENT_IMAGE_UPDATE_HOURS=0 turns this off.
+const imageUpdateHours = Number(process.env.AGENT_IMAGE_UPDATE_HOURS ?? 6);
+let nextImageUpdate = Date.now() + 2 * 60_000,
+  imageUpdate: Promise<unknown> | undefined,
+  agentImage:
+    | {
+        versions?: Record<string, string>;
+        checkedAt: string;
+        updatedAt?: string;
+        error?: string;
+      }
+    | undefined;
+function maintainAgentImage() {
+  if (
+    imageUpdate ||
+    stopping ||
+    draining ||
+    !(imageUpdateHours > 0) ||
+    Date.now() < nextImageUpdate
+  )
+    return;
+  nextImageUpdate = Date.now() + imageUpdateHours * 3600_000;
+  imageUpdate = updateAgentImage({
+    image: config.image,
+    dockerfile: resolve(
+      process.env.AGENT_DOCKERFILE || "deploy/agent.Dockerfile",
+    ),
+  })
+    .then(async ({ updated, versions }) => {
+      agentImage = {
+        versions,
+        checkedAt: new Date().toISOString(),
+        updatedAt: updated ? new Date().toISOString() : agentImage?.updatedAt,
+      };
+      if (updated) {
+        console.log(
+          `Agent image updated to Codex ${versions.codex} and Claude Code ${versions.claude}.`,
+        );
+        agentPath = undefined;
+        await reportCatalogs();
+      }
+    })
+    .catch((e) => {
+      agentImage = {
+        ...agentImage,
+        checkedAt: new Date().toISOString(),
+        error: redact(String(e)).slice(-1000),
+      };
+      console.error(`Agent image update: ${agentImage.error}`);
+      // A failed build is retried sooner than the regular check.
+      nextImageUpdate = Math.min(nextImageUpdate, Date.now() + 3600_000);
+    })
+    .finally(() => (imageUpdate = undefined));
+}
 const status = (value: "ready" | "draining" | "stopping") =>
   app("status", {
     id: workerId,
     status: value,
-    ...(value !== "stopping" && { storage, resources }),
+    ...(value !== "stopping" && {
+      storage,
+      resources,
+      // Whether each subscription has a login of the right format; never its contents.
+      subscriptions: {
+        codex: !!credentialGeneration(config, "codex"),
+        claude: !!credentialGeneration(config, "claude"),
+      },
+      agentImage,
+      activeLogins: logins.states().map((s) => s.harness),
+    }),
     ...workerHealth(config.root),
   });
 /** Environments that idled or were archived go to sleep. */
@@ -342,6 +459,7 @@ async function sleepIdle(environments: Environments) {
 async function maintenance() {
   if (Date.now() >= nextQuotaRefresh) refreshQuota();
   sampleResources();
+  maintainAgentImage();
   await status("ready");
   const environments = await app("environments");
   await sleepIdle(environments);
@@ -495,6 +613,7 @@ function stop() {
       quotaRefresh,
       titling,
       engineMaintenance,
+      logins.stop(),
     ]);
     phase = "closing preview checks and terminals";
     await runtime.stopPreviewChecks();
@@ -527,6 +646,8 @@ process.on("message", (message) => {
   if (message === "stop") void stop();
   else if (message === "drain") draining = true;
 });
+// A hosted update (deploy/update.sh) asks the same with SIGUSR2.
+process.on("SIGUSR2", () => (draining = true));
 
 let background: Promise<unknown> = Promise.resolve();
 // Reconcile orphan agent processes before granting any new session writer. Runtime services remain running.
@@ -553,12 +674,22 @@ const claiming = (async () => {
     },
     { legacyStopped: true },
   );
-  void harnessCatalogs(config)
-    .then((v) => {
-      codexModels = v.find((c) => c.harness === "codex")?.models || [];
-      return app("harnesses", v);
+  void reportCatalogs();
+  // A sign-in a previous worker left running can no longer be completed. It
+  // holds no shared login, so it is stopped beside claiming.
+  void command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=login",
+  ])
+    .then(async (found) => {
+      for (const name of found.stdout.trim().split("\n").filter(Boolean))
+        await stopSubscriptionContainer(name).catch(() => {});
     })
-    .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));
+    .catch(() => {});
   // Maintenance and deliveries run beside claiming: a slow push or Docker
   // call never delays the next turn.
   background = Promise.all([

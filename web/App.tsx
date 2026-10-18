@@ -51,6 +51,7 @@ import type {
   ArtifactVersion,
   GitHubConnectionState,
   GitHubRepository,
+  HarnessLoginState,
   Environment,
   EnvironmentDefinition,
   DefinitionValidation,
@@ -107,7 +108,16 @@ type State = {
   github: GitHubConnectionState;
   harnesses: HarnessCatalog[];
   quotas?: ProviderQuota[];
-  worker: { status: string; seenAt?: string };
+  worker: {
+    status: string;
+    seenAt?: string;
+    /** Whether each subscription has a login (never its contents). */
+    subscriptions?: Record<Model["harness"], boolean>;
+    /** The worker's last check for newer harness releases. */
+    agentImage?: { checkedAt: string; updatedAt?: string; error?: string };
+  };
+  /** Subscription sign-ins started in Settings, as the worker reports them. */
+  logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
   /** The local launcher's latest update of its own checkout. */
   hostUpdate?: {
@@ -2326,6 +2336,7 @@ function SettingsDialog({
           });
         }}
       >
+        <SubscriptionSettings state={state} action={action} />
         <div className="settings-section">
           <h3>Models</h3>
           <p className="hint">
@@ -2453,6 +2464,7 @@ function SettingsDialog({
             </p>
           )}
         </section>
+        <SystemSettings state={state} />
         <NotificationSettings />
         <AppearanceSettings />
         <div className="dialog-actions">
@@ -2463,6 +2475,228 @@ function SettingsDialog({
         </div>
       </form>
     </Modal>
+  );
+}
+/**
+ * Signs in to the Claude and Codex subscriptions agents run on. The worker
+ * runs each harness's own sign-in and keeps the login; this shows only the
+ * page to open and the code to enter or paste back.
+ */
+function SubscriptionSettings({
+  state,
+  action,
+}: {
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  return (
+    <section className="settings-section subscription-settings">
+      <h3>Subscriptions</h3>
+      <p>
+        Agents run on your Claude and Codex subscriptions. The login stays with
+        the agent worker.
+      </p>
+      {(["claude", "codex"] as const).map((harness) => (
+        <SubscriptionLogin
+          key={harness}
+          harness={harness}
+          state={state}
+          action={action}
+        />
+      ))}
+    </section>
+  );
+}
+function SubscriptionLogin({
+  harness,
+  state,
+  action,
+}: {
+  harness: Model["harness"];
+  state: State;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const [code, setCode] = useState(""),
+    [pending, setPending] = useState(false);
+  const login = state.logins?.find((l) => l.harness === harness);
+  const name = harness === "codex" ? "Codex" : "Claude";
+  const active =
+    !!login &&
+    ["starting", "awaiting_user", "verifying"].includes(login.status);
+  const offline = state.worker.status === "offline";
+  const signedIn =
+    login?.status === "succeeded" || !!state.worker.subscriptions?.[harness];
+  const status =
+    login?.status === "starting"
+      ? "Starting sign-in…"
+      : login?.status === "awaiting_user"
+        ? login.needsCode
+          ? `Sign in on ${name}'s page, then paste the code it shows you.`
+          : "Open the sign-in page and enter this one-time code."
+        : login?.status === "verifying"
+          ? "Checking the code…"
+          : offline
+            ? "The agent worker is offline."
+            : login?.status === "failed"
+              ? login.message || "Sign-in failed."
+              : signedIn
+                ? "Signed in."
+                : "Not signed in.";
+  const run = (fn: () => Promise<unknown>) => {
+    setPending(true);
+    void action(fn).finally(() => setPending(false));
+  };
+  const submit = () =>
+    run(async () => {
+      await api(`/subscriptions/${harness}/login/code`, "POST", {
+        code: code.trim(),
+      });
+      setCode("");
+    });
+  return (
+    <div className="subscription-login">
+      <div className="subscription-row">
+        <strong>{name}</strong>
+        <span
+          aria-live="polite"
+          className={
+            login?.status === "failed" && !offline
+              ? "error-text"
+              : signedIn && !active
+                ? "signed-in"
+                : ""
+          }
+        >
+          {status}
+        </span>
+        <button
+          type="button"
+          disabled={pending || (offline && !active)}
+          onClick={() =>
+            run(() =>
+              api(
+                `/subscriptions/${harness}/login`,
+                active ? "DELETE" : "POST",
+              ),
+            )
+          }
+        >
+          {active
+            ? "Cancel"
+            : signedIn
+              ? "Sign in again"
+              : `Sign in to ${name}`}
+        </button>
+      </div>
+      {login?.status === "awaiting_user" && login.url && (
+        <div className="github-authorization">
+          {login.userCode && (
+            <label>
+              One-time code
+              <input
+                className="github-code"
+                aria-label={`${name} one-time code`}
+                value={login.userCode}
+                readOnly
+                spellCheck={false}
+                autoComplete="off"
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.currentTarget.select()}
+              />
+            </label>
+          )}
+          <a href={login.url} target="_blank" rel="noreferrer">
+            Open {name} sign-in <Icon icon={ArrowUpRight} />
+          </a>
+        </div>
+      )}
+      {login?.status === "awaiting_user" && login.needsCode && (
+        <div className="subscription-code">
+          <label>
+            Code from the sign-in page
+            <input
+              aria-label={`${name} sign-in code`}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              onKeyDown={(e) => {
+                // Enter here submits the code, not the settings form.
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (code.trim()) submit();
+                }
+              }}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+          <button
+            type="button"
+            className="primary"
+            disabled={pending || !code.trim()}
+            onClick={submit}
+          >
+            Submit code
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+/** What keeps this installation running and current, at a glance. */
+function SystemSettings({ state }: { state: State }) {
+  const versions = (["claude", "codex"] as const)
+    .map((h) => {
+      const catalog = state.harnesses.find((c) => c.harness === h);
+      return (
+        catalog &&
+        `${h === "codex" ? "Codex" : "Claude Code"} ${catalog.version}`
+      );
+    })
+    .filter(Boolean)
+    .join(", ");
+  const image = state.worker.agentImage;
+  const when = (at: string) => new Date(at).toLocaleString();
+  return (
+    <section className="settings-section system-settings">
+      <h3>System</h3>
+      <dl>
+        <dt>Agent worker</dt>
+        <dd>
+          {state.worker.status === "offline"
+            ? "Offline"
+            : state.worker.status === "ready"
+              ? "Online"
+              : state.worker.status[0].toUpperCase() +
+                state.worker.status.slice(1)}
+        </dd>
+        <dt>Agent harnesses</dt>
+        <dd>
+          {versions || "Not reported yet"}
+          {image?.error ? (
+            <span className="error-text">
+              {" "}
+              Update check failed {when(image.checkedAt)}: {image.error}
+            </span>
+          ) : (
+            image && (
+              <span className="hint">
+                {" "}
+                Checked for updates {when(image.checkedAt)}.
+              </span>
+            )
+          )}
+        </dd>
+        {state.hostUpdate && (
+          <>
+            <dt>Workbench</dt>
+            <dd>
+              {state.hostUpdate.message}{" "}
+              <span className="hint">{when(state.hostUpdate.at)}</span>
+            </dd>
+          </>
+        )}
+      </dl>
+    </section>
   );
 }
 /** Saved in this browser immediately, like Appearance. */

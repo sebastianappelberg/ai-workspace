@@ -14,19 +14,22 @@ npm run build
 npm run local
 ```
 
-The launcher opens **http://localhost:3080** in your browser, already signed in; `npm run local:open` does the same for another browser. Local sign-in is a cookie, never the hostname. For agent execution and hosted development environments, start Docker, and prepare subscription logins, then run:
+The launcher opens **http://localhost:3080** in your browser, already signed in; `npm run local:open` does the same for another browser. Local sign-in is a cookie, never the hostname. For agent execution and hosted development environments, start Docker, then run:
 
 ```sh
 npm run local:image
-npm run local:login -- codex
-npm run local:login -- claude
-npm run local:doctor
 npm run local:agents
 ```
+
+Sign in to Claude and Codex in **Settings → Subscriptions** (or with `npm run local:login -- codex` and `-- claude`), and check readiness with `npm run local:doctor`. The worker keeps the agent image on the newest Codex and Claude Code releases.
 
 Until you choose models in Settings, Claude uses `opus` and Codex (including independent review) uses the first model its catalog lists. The launcher rebuilds the UI whenever frontend sources are newer than `dist`. Stop the launcher with Ctrl+C; it stops the worker before the application. Never run two launchers against one database.
 
 When working on the workbench itself, run `npm run local:dev` instead of `npm run local:agents`. The UI hot-reloads through Vite, the application restarts when its server code changes, and the worker restarts after its code changes once no agent turn is running, so a reload never interrupts an agent. Each service restarts only for changes in files it imports, and a replacement starts only after its predecessor has exited. New profiles use `.local/workbench-data/workbench.sqlite` and `.local/workbench-runtime`. Data is kept across updates through forward-only migrations (`server/migrations.ts`); storage from before the rebuild is never imported. The launcher follows `origin/main` of its checkout: when main moves, a clean `main` checkout fast-forwards and restarts after running agent turns finish (`AUTO_UPDATE=false` in `.env.local` turns this off). See [docs/local.md](docs/local.md) for environment capabilities (Open in tab, data volumes and project data, a session container engine) and for running the workbench in its own preview.
+
+## Run hosted
+
+`python3 scripts/launch.py up --domain example.com` creates a Hetzner Cloud server with Cloudflare DNS and installs the workspace; `deploy/install.sh` does the same on any Debian or Ubuntu host, including a Raspberry Pi. The first owner, the GitHub sign-in app and the subscription logins are then set up in the browser, and the host keeps its code, tools, agent image and certificates current by itself. See [docs/deployment.md](docs/deployment.md).
 
 ## Work in a session
 
