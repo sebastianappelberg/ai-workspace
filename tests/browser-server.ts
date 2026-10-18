@@ -16,6 +16,9 @@ import { previewDoors, previewGateway } from "../server/preview.ts";
 import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
 import { WebSocketServer } from "ws";
 import { createGitHubConnection } from "../server/github.ts";
+import { provisionRepository } from "../server/repository-provisioning.ts";
+import { appCalls } from "../server/protocol.ts";
+import type { AppCall } from "../server/app-client.ts";
 import { ensureSetupCode } from "../server/setup.ts";
 // Each Playwright worker runs its own server on its own ports and data.
 const port = Number(process.env.BROWSER_PORT || 4173),
@@ -233,6 +236,39 @@ const config = {
 let githubOutput: ((chunk: string) => void) | undefined,
   authorizeGithub: (() => void) | undefined,
   verifyGithub: ((response: Response) => void) | undefined;
+const createdRepositories = new Map<
+  string,
+  { id: number; full_name: string; private: boolean; default_branch: string }
+>();
+const repositoryFetcher: typeof fetch = async (url, init) => {
+  const path = new URL(String(url)).pathname;
+  if (path === "/user/repos" && init?.method === "POST") {
+    const input = JSON.parse(String(init.body));
+    if (input.name === "denied-repository")
+      return Response.json({}, { status: 403 });
+    const remote = {
+      id: 1000 + createdRepositories.size,
+      full_name: `fixture-owner/${input.name}`,
+      private: input.private,
+      default_branch: "master",
+    };
+    createdRepositories.set(remote.full_name, remote);
+    if (input.name === "lost-response")
+      throw new Error("Connection lost after creation");
+    return Response.json(remote, { status: 201 });
+  }
+  const match = /^\/repos\/([^/]+\/[^/]+)(.*)$/.exec(path);
+  const remote = match && createdRepositories.get(match[1]);
+  if (!remote) return Response.json({}, { status: 404 });
+  if (!match![2]) return Response.json(remote);
+  if (match![2] === "/branches/master/rename" && init?.method === "POST") {
+    remote.default_branch = "main";
+    return Response.json({ name: "main" });
+  }
+  if (match![2] === "/git/ref/heads/main")
+    return Response.json({ object: { sha: "a".repeat(40) } });
+  throw new Error(`Unexpected fixture GitHub call: ${path}`);
+};
 const github = createGitHubConnection(
   store,
   root,
@@ -252,6 +288,10 @@ const github = createGitHubConnection(
   async (url, init) =>
     String(url).includes("/user/repos")
       ? Response.json([
+          ...[...createdRepositories.values()].map((r) => ({
+            ...r,
+            html_url: `https://github.com/${r.full_name}`,
+          })),
           {
             full_name: "fixture-owner/orchard",
             html_url: "https://github.com/fixture-owner/orchard",
@@ -288,6 +328,11 @@ const operationTimer = setInterval(async () => {
   operating = true;
   try {
     for (;;) {
+      const repository = domain.repositoryCreations.claim();
+      if (repository) {
+        await provisionRepository(repositoryApp, repository, repositoryFetcher);
+        continue;
+      }
       const job = store.transaction(() => domain.operations.claim());
       if (!job) return;
       const { operation: op, session } = job;
@@ -324,6 +369,26 @@ const operationTimer = setInterval(async () => {
   }
 }, 50);
 const app = createApp(store, config, gateway, github, doors.listening);
+const repositoryApp: AppCall = (async (
+  name: keyof typeof appCalls,
+  input: unknown = {},
+  id?: string,
+) => {
+  const response = await app.request(
+    `${config.origin}/api/worker${appCalls[name].path.replace(":id", id ?? "")}`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    },
+  );
+  const result = (await response.json()) as any;
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}) as AppCall;
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
 app.post("/api/test/review-step", async (c) => {

@@ -36,6 +36,7 @@ import {
   quotaFailureMessage,
 } from "./quotas.ts";
 import { createAppClient } from "./app-client.ts";
+import { provisionRepository } from "./repository-provisioning.ts";
 import { rpcSchema, toolSchema, type DeliveryTarget } from "./protocol.ts";
 import { startTurn, type ActiveTurn, type TurnDeps } from "./turn.ts";
 import { runTool } from "./agent-tools.ts";
@@ -736,6 +737,14 @@ const claiming = (async () => {
         const turn = startTurn(turnDeps, work.job, capabilities);
         active.set(work.job.execution.id, turn);
         void turn.promise.finally(() => active.delete(work.job.execution.id));
+      } else if (work?.kind === "repository") {
+        const id = work.job.id;
+        operations.set(
+          id,
+          provisionRepository(app, work.job).finally(() =>
+            operations.delete(id),
+          ),
+        );
       } else if (work?.kind === "operation") {
         const id = work.job.operation.id;
         operations.set(

@@ -4,11 +4,11 @@ TypeScript throughout: a React/Vite UI, a Hono/Node application, a trusted worke
 
 ## Processes and trust
 
-| Process     | Owns                                                                                                                         | Never has                                                                                          |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Application | SQLite, owner authentication, every permission check, the domain and its state machines, previews                            | Docker, provider credentials                                                                       |
-| Worker      | Docker, checkouts and trusted Git, provider credentials, GitHub pushes                                                       | Authority: it acts only on work it claimed, or calls the application has checked                   |
-| Containers  | A session's runtime, backing services and agent runs (agents get their provider's credentials and an expiring tool capability) | Application, worker or delivery credentials, the host Docker socket, other sessions' data          |
+| Process     | Owns                                                                                                                           | Never has                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Application | SQLite, owner authentication, every permission check, the domain and its state machines, previews                              | Docker, provider credentials                                                              |
+| Worker      | Docker, checkouts and trusted Git, provider credentials, GitHub pushes                                                         | Authority: it acts only on work it claimed, or calls the application has checked          |
+| Containers  | A session's runtime, backing services and agent runs (agents get their provider's credentials and an expiring tool capability) | Application, worker or delivery credentials, the host Docker socket, other sessions' data |
 
 The two trusted processes talk only through the contract in [`server/protocol.ts`](../server/protocol.ts). Each call has one zod input schema, which the receiver parses, and one result type, which both sides compile against.
 
@@ -25,6 +25,7 @@ The application's SQLite database is the only source of truth for work. Records 
 - **Environment**: checkout and branch, base revision and revision, the runtime definition, preview state, and the latest owner operation.
 - **Execution**: one turn, review, repair or main integration. It records the claim, the lease and the turn's saved progress (`turn`).
 - **Operation**: one long environment operation the owner requested.
+- **Repository creation**: project-scoped GitHub provisioning, its saved steps and remote identity; it needs no session or runtime.
 - **Delivery**: a requested draft PR or main merge, its review, repairs and publication.
 - **Artifact** and **Checkpoint**: results and immutable code revisions. Artifacts have stable identities and immutable content versions; titles can change, and updates explicitly name the identity and expected latest version. Trusted evidence producers use explicit streams.
 
@@ -32,18 +33,19 @@ Forward-only migrations (`server/migrations.ts`) keep an installation's data acr
 
 ## Work the worker claims
 
-There are three kinds of work. All of them share one lease mechanism (`server/leases.ts`):
+There are four kinds of work. All of them share one lease mechanism (`server/leases.ts`):
 
 - A claim grants a random token and an expiry 90 seconds ahead.
 - The worker renews the lease while it works, and presents the token with every write.
 - A write without a valid token is refused with 409, so a stopped or replaced worker can neither keep work forever nor change it after someone else took over.
 - One recovery sweep (`Domain.recover`) runs at every claim, at worker status reports and every five seconds in the application. It handles each kind of work whose lease expired.
 
-| Work                     | Claimed by                         | Lease expiry                                                                                                                                      |
-| ------------------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Turn (execution)         | `claim`, within capacity, fairly across projects | Pauses for the owner to resume. If its model run had already finished, it requeues once by itself and continues without the model. |
-| Environment operation    | `claim`, ahead of turns            | Fails, and is reported on the environment (a proof as "interrupted"); the owner retries.                                                          |
-| Delivery publication     | `deliveries/:id/claim`             | Blocks the delivery, which asks the owner to check GitHub before retrying.                                                                        |
+| Work                  | Claimed by                                       | Lease expiry                                                                                                                       |
+| --------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Turn (execution)      | `claim`, within capacity, fairly across projects | Pauses for the owner to resume. If its model run had already finished, it requeues once by itself and continues without the model. |
+| Environment operation | `claim`, ahead of turns                          | Fails, and is reported on the environment (a proof as "interrupted"); the owner retries.                                           |
+| Repository creation   | `claim`, ahead of turns                          | Fails with saved progress on the project; the owner retries or explicitly attaches an uncertain remote.                            |
+| Delivery publication  | `deliveries/:id/claim`                           | Blocks the delivery, which asks the owner to check GitHub before retrying.                                                         |
 
 The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs.
 
@@ -96,18 +98,24 @@ Preparing an environment, proving a definition the owner saves, rebuilding a pre
 
 Short owner actions remain direct calls: manual control, editor saves, commands, checkpoints and restore. Under manual control, starting the runtime and rebuilding after a manual change are also direct calls, because the owner already holds the writer.
 
+### Repository creation
+
+Creating a project can also request a new repository under the connected personal GitHub account. The shared owner action validates and saves the complete project form and an idempotent provisioning request in one transaction, then returns 202. The trusted worker runs the request under a lease ([`server/repository-provisioning.ts`](../server/repository-provisioning.ts)); the owner sees progress in project setup. No development session starts until provisioning finishes.
+
+Before creating the remote, the worker saves its intent. It saves the returned repository identity before preparing the initialized README's `main` branch. A retry resumes these steps and rejects a remote whose identity changed. A lost creation response requires the owner's explicit attachment of the named repository; an unrelated same-name repository is never silently adopted. Choosing another repository cancels failed provisioning and preserves any GitHub remote already created. Repository creation is an explicit owner UI action; existing Workspace tools do not gain this external side effect.
+
 ### Deliveries
 
 [`server/delivery-machine.ts`](../server/delivery-machine.ts) holds the delivery state machine as pure functions. The domain applies them in the same transaction that records a step's outcome:
 
-| After                                    | The delivery                                                                                    |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| A step that failed or paused             | blocks (keeping merge conflicts, so a Build reply continues)                                    |
-| Clean main integration                   | is ready if a passing review of identical code can be reused, otherwise queues a fresh review   |
-| Integration with conflicts or a question | waits for the owner's Build reply                                                               |
-| A passing review                         | is ready for exactly the reviewed revision                                                      |
-| Blocking findings                        | queues one repair, then a fresh review; findings after that repair block                        |
-| A missing or contradictory verdict       | blocks without repairing anything                                                               |
+| After                                    | The delivery                                                                                  |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| A step that failed or paused             | blocks (keeping merge conflicts, so a Build reply continues)                                  |
+| Clean main integration                   | is ready if a passing review of identical code can be reused, otherwise queues a fresh review |
+| Integration with conflicts or a question | waits for the owner's Build reply                                                             |
+| A passing review                         | is ready for exactly the reviewed revision                                                    |
+| Blocking findings                        | queues one repair, then a fresh review; findings after that repair block                      |
+| A missing or contradictory verdict       | blocks without repairing anything                                                             |
 
 Review-and-fix cycles without a delivery follow the same rules: one repair, then an independent verification.
 

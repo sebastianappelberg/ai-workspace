@@ -120,6 +120,9 @@ export const migrations: Migration[] = [
       .exec(`CREATE INDEX artifact_versions ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.artifactId'));
       CREATE INDEX artifact_streams ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.stream'));`);
   },
+  // 6. Project-scoped GitHub repository creation is durable work. Older code
+  // must refuse this version rather than leave new operations unprocessed.
+  () => {},
 ];
 
 export const dataVersion = (store: Store) =>

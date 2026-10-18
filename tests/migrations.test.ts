@@ -166,7 +166,7 @@ test("artifact migration retains exact versions and groups only historical sessi
   for (const id of ["attachment-1", "attachment-2"])
     store.put("artifacts", legacy(id, "attachment", "file.png"));
   const before = store.list("artifacts", { limit: 1000 });
-  store.db.exec(`PRAGMA user_version=${migrations.length - 1}`);
+  store.db.exec("PRAGMA user_version=4");
   migrate(store);
   for (const original of before) {
     const { artifactId, stream, ...after } = store.require(

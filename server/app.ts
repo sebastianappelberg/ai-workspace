@@ -7,7 +7,12 @@ import { z } from "zod";
 import { publicQuotaFailure } from "./quotas.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
-import { createActions, sessionPatch, settingsPatch } from "./actions.ts";
+import {
+  createActions,
+  projectCreateSchema,
+  sessionPatch,
+  settingsPatch,
+} from "./actions.ts";
 import { createWorkspace } from "./workspace.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
@@ -26,6 +31,7 @@ import {
   type AppCalls,
   type Output,
   type Parsed,
+  repositoryRetrySchema,
 } from "./protocol.ts";
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
@@ -275,11 +281,26 @@ export function createApp(
     c.json(domain.archiveProject(c.req.param("id"), owner(c), false)),
   );
   app.post("/api/projects", async (c) => {
-    const b = z
-      .object({ name: z.string().trim().min(1).max(100) })
-      .parse(await c.req.json());
-    return c.json(domain.createProject(owner(c), b.name), 201);
+    const b = projectCreateSchema.parse(await c.req.json());
+    const p = actions.createProject(owner(c), b);
+    return c.json(p, p.repositoryCreation ? 202 : 201);
   });
+  app.get("/api/projects/:id/repository-creation", (c) =>
+    c.json(domain.project(c.req.param("id"), owner(c))),
+  );
+  app.post("/api/projects/:id/repository-creation/retry", async (c) =>
+    c.json(
+      actions.retryRepository(
+        owner(c),
+        c.req.param("id"),
+        repositoryRetrySchema.parse(await c.req.json()),
+      ),
+      202,
+    ),
+  );
+  app.post("/api/projects/:id/repository-creation/cancel", (c) =>
+    c.json(actions.cancelRepository(owner(c), c.req.param("id"))),
+  );
   app.patch("/api/projects/:id", async (c) =>
     c.json(
       actions.updateProject(
@@ -1265,6 +1286,41 @@ export function createApp(
     }),
   );
   worker("githubToken", async () => ({ token: await github?.token() }));
+  worker("repositoryCredentials", async (b, id) => {
+    const op = domain.repositoryCreations.leased(id, b.leaseToken);
+    ensure(
+      github?.status().status === "connected" &&
+        github.status().login === op.owner,
+      `Connect GitHub as ${op.owner} before retrying repository setup`,
+      409,
+    );
+    const token = await github!.token();
+    domain.repositoryCreations.leased(id, b.leaseToken);
+    ensure(
+      token &&
+        github?.status().status === "connected" &&
+        github.status().login === op.owner,
+      "The GitHub connection changed during repository setup. Retry with the original account.",
+      409,
+    );
+    return { token };
+  });
+  worker("repositoryHeartbeat", (b, id) =>
+    domain.repositoryCreations.heartbeat(id, b.leaseToken),
+  );
+  worker("repositoryProgress", (b, id) =>
+    domain.repositoryCreations.progress(id, b.leaseToken, b.step, b.repository),
+  );
+  worker("repositoryComplete", (b, id) => {
+    const result = domain.repositoryCreations.complete(
+      id,
+      b.leaseToken,
+      b.status,
+      b.error,
+    );
+    if (b.status === "succeeded") github?.refreshRepositories();
+    return result;
+  });
   worker("harnesses", (rows) => {
     store.transaction(() => {
       for (const row of rows)

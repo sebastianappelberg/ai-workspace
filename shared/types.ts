@@ -105,6 +105,8 @@ export interface Project extends Entity {
   instructions: string;
   documents: { id: string; name: string; content: string; version: number }[];
   repositories: { id: string; remote: string; name: string }[];
+  /** Owner-requested GitHub provisioning, independent of development sessions. */
+  repositoryCreation?: RepositoryCreationState;
   definition: EnvironmentDefinition;
   /**
    * Who last settled the definition. Absent while it is the default or
@@ -268,6 +270,25 @@ export interface Operation extends Entity {
   leaseToken?: string;
   leaseExpiresAt?: string;
   error?: string;
+}
+export interface RepositoryCreationState {
+  id: string;
+  owner: string;
+  name: string;
+  description: string;
+  private: boolean;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  step: "pending" | "creating" | "initializing";
+  repository?: { id: string; name: string; remote: string };
+  error?: string;
+}
+/** A project-scoped operation; it needs no session or development runtime. */
+export interface RepositoryCreation extends Entity, RepositoryCreationState {
+  projectId: string;
+  ownerId: string;
+  useExisting?: boolean;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
 }
 /** Tokens a harness reported, in one shape for both providers. */
 export interface TokenUsage {
@@ -559,6 +580,7 @@ export interface Tables {
   activity: Activity;
   actions: WorkspaceAction;
   operations: Operation;
+  repositoryCreations: RepositoryCreation;
   meta: Entity & { value: string };
 }
 export interface Event {

@@ -11,6 +11,8 @@ import {
   type Output,
   type WorkerCallName,
   type WorkerCalls,
+  newRepositorySchema,
+  repositoryRetrySchema,
 } from "./protocol.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
@@ -38,6 +40,16 @@ export const settingsPatch = z.object({
   capacity: z.number().int().min(1).max(16),
 });
 export type Actions = ReturnType<typeof createActions>;
+export const projectCreateSchema = projectPatch
+  .extend({
+    name: z.string().trim().min(1).max(100),
+    requestId: idSchema.optional(),
+    newRepository: newRepositorySchema.optional(),
+  })
+  .refine(
+    (b) => !b.newRepository || (!!b.requestId && !b.repositories?.length),
+    "Creating a repository needs a requestId and cannot also select existing repositories",
+  );
 export function createActions(
   store: Store,
   domain: Domain,
@@ -192,12 +204,77 @@ export function createActions(
         : undefined,
     };
   }
+  function createProject(
+    owner: string,
+    input: z.input<typeof projectCreateSchema>,
+  ) {
+    const b = projectCreateSchema.parse(input);
+    // Resolve a retried request before checking today's connection. A lost
+    // response must still find the project after the owner disconnects.
+    const fingerprint = canonicalJson(b);
+    const create = () => {
+      const connection = github?.status();
+      if (b.newRepository)
+        ensure(
+          connection?.status === "connected" && connection.login,
+          "Connect GitHub in Settings before creating a repository",
+          409,
+        );
+      const p = domain.createProject(owner, b.name);
+      const { requestId: _, newRepository, ...patch } = b;
+      updateProject(owner, p.id, patch);
+      if (newRepository)
+        domain.repositoryCreations.request(
+          store.require("projects", p.id),
+          connection!.login!,
+          newRepository,
+        );
+      return { fingerprint, projectId: p.id };
+    };
+    return store.transaction(() => {
+      const saved = b.requestId
+        ? store.dedupe(`new-project:${owner}`, b.requestId, create)
+        : create();
+      ensure(
+        saved.fingerprint === fingerprint,
+        "This project request was already used for different settings",
+        409,
+      );
+      return domain.project(saved.projectId, owner);
+    });
+  }
+  function retryRepository(
+    owner: string,
+    id: string,
+    input: z.input<typeof repositoryRetrySchema>,
+  ) {
+    const p = domain.project(id, owner);
+    const b = repositoryRetrySchema.parse(input);
+    const connection = github?.status();
+    ensure(
+      connection?.status === "connected" &&
+        connection.login === p.repositoryCreation?.owner,
+      `Connect GitHub as ${p.repositoryCreation?.owner ?? "the original account"} before retrying`,
+      409,
+    );
+    return domain.repositoryCreations.retry(p, b);
+  }
+  function cancelRepository(owner: string, id: string) {
+    return domain.repositoryCreations.cancel(domain.project(id, owner));
+  }
   function updateProject(
     owner: string,
     id: string,
     patch: z.infer<typeof projectPatch>,
   ) {
     const p = domain.project(id, owner);
+    ensure(
+      !patch.repositories ||
+        !p.repositoryCreation ||
+        p.repositoryCreation.status === "succeeded",
+      "Finish repository setup before changing this project's repositories",
+      409,
+    );
     // An absent field leaves the project's value; it never erases it.
     const b = Object.fromEntries(
       Object.entries(patch).filter(([, v]) => v !== undefined),
@@ -385,6 +462,9 @@ export function createActions(
     prepareManual,
     saveData,
     state,
+    createProject,
+    retryRepository,
+    cancelRepository,
     updateProject,
     retuneProject,
     updateSession,

@@ -1,6 +1,26 @@
 import { test, expect } from "./fixtures.ts";
+import type { APIRequestContext } from "@playwright/test";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
+
+async function connectRepositoryAccount(
+  request: APIRequestContext,
+  origin: string,
+) {
+  const headers = { origin };
+  await request.post("/api/github/connect", { headers });
+  for (const step of ["code", "authorized"])
+    await request.post("/api/test/github", { headers, data: { step } });
+  await expect
+    .poll(async () => {
+      await request.post("/api/test/github", {
+        headers,
+        data: { step: "verified" },
+      });
+      return (await (await request.get("/api/state")).json()).github.status;
+    })
+    .toBe("connected");
+}
 
 test("authentication failures offer diagnostics before requiring a new login", async ({
   page,
@@ -3771,4 +3791,213 @@ test("an owner's environment save reaches the project only when it passes, and c
       /Edited by you .*Setup, start and the test command passed\./,
     ),
   ).toBeVisible();
+});
+
+test("new repository project creation supports private and public repositories", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  await connectRepositoryAccount(request, baseURL!);
+  try {
+    for (const visibility of ["private", "public"]) {
+      await page.goto("/");
+      await page
+        .getByRole("button", { name: /^(Add|Create) project$/ })
+        .first()
+        .click();
+      const dialog = page.getByRole("dialog");
+      await dialog
+        .getByLabel("Name", { exact: true })
+        .fill(`New ${visibility} app`);
+      await dialog.getByLabel("Repository source").selectOption("new");
+      await expect(
+        dialog.getByLabel("Repository name", { exact: true }),
+      ).toHaveValue(`New-${visibility}-app`);
+      await expect(
+        dialog.getByLabel("Visibility", { exact: true }),
+      ).toHaveValue("private");
+      await dialog
+        .getByLabel("Visibility", { exact: true })
+        .selectOption(visibility);
+      await dialog
+        .getByLabel("Repository description (optional)", { exact: true })
+        .fill("Created together with my project");
+      await expect(dialog).toContainText(`fixture-owner/New-${visibility}-app`);
+      await dialog
+        .getByRole("button", {
+          name: "Create project and repository",
+          exact: true,
+        })
+        .click();
+      await expect(dialog).toHaveCount(0);
+      const card = page.locator(".project-card", {
+        hasText: `fixture-owner/New-${visibility}-app`,
+      });
+      await expect(card).toBeVisible();
+      await expect(
+        card.getByRole("button", { name: "Start a session" }),
+      ).toBeEnabled();
+      const state = await (await request.get("/api/state")).json();
+      const project = state.projects.find(
+        (p: any) => p.name === `New ${visibility} app`,
+      );
+      expect(project.repositoryCreation.status).toBe("succeeded");
+      expect(project.repositoryCreation.private).toBe(visibility === "private");
+      expect(project.repositoryCreation.description).toBe(
+        "Created together with my project",
+      );
+      expect(
+        state.sessions.filter((s: any) => s.projectId === project.id),
+      ).toHaveLength(0);
+    }
+  } finally {
+    await request.delete("/api/github/connect", { headers });
+  }
+});
+
+test("new repository errors retain fields and retry the same project after reopening", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  await connectRepositoryAccount(request, baseURL!);
+  try {
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: /^(Add|Create) project$/ })
+      .first()
+      .click();
+    let dialog = page.getByRole("dialog");
+    await dialog
+      .getByLabel("Name", { exact: true })
+      .fill("Permission recovery");
+    await dialog.getByLabel("Repository source").selectOption("new");
+    await dialog
+      .getByLabel("Repository name", { exact: true })
+      .fill("denied-repository");
+    await dialog
+      .getByLabel("Repository description (optional)", { exact: true })
+      .fill("Retain this description");
+    await dialog
+      .getByRole("button", {
+        name: "Create project and repository",
+        exact: true,
+      })
+      .click();
+    await expect(dialog.getByRole("alert")).toContainText("HTTP 403");
+    await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue(
+      "Permission recovery",
+    );
+    await expect(
+      dialog.getByLabel("Repository description (optional)", { exact: true }),
+    ).toHaveValue("Retain this description");
+    const before = (
+      await (await request.get("/api/state")).json()
+    ).projects.find((p: any) => p.name === "Permission recovery");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.reload();
+    await page
+      .getByRole("button", { name: "Set up Permission recovery", exact: true })
+      .click();
+    dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("alert")).toContainText("HTTP 403");
+    await dialog
+      .getByLabel("Repository name", { exact: true })
+      .fill("recovered-repository");
+    await dialog
+      .getByRole("button", { name: "Retry repository setup", exact: true })
+      .click();
+    await expect(dialog).toHaveCount(0);
+    const state = await (await request.get("/api/state")).json();
+    const matching = state.projects.filter(
+      (p: any) => p.name === "Permission recovery",
+    );
+    expect(matching).toHaveLength(1);
+    expect(matching[0].id).toBe(before.id);
+    expect(matching[0].repositories[0].name).toBe(
+      "fixture-owner/recovered-repository",
+    );
+  } finally {
+    await request.delete("/api/github/connect", { headers });
+  }
+});
+
+test("new repository lost responses require explicit attachment", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  await connectRepositoryAccount(request, baseURL!);
+  try {
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: /^(Add|Create) project$/ })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByLabel("Name", { exact: true })
+      .fill("Lost response recovery");
+    await dialog.getByLabel("Repository source").selectOption("new");
+    await dialog
+      .getByLabel("Repository name", { exact: true })
+      .fill("lost-response");
+    await dialog
+      .getByRole("button", {
+        name: "Create project and repository",
+        exact: true,
+      })
+      .click();
+    await expect(
+      dialog.getByRole("button", { name: "Use this repository", exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByLabel("Repository name", { exact: true }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("link", { name: "Open repository on GitHub" }),
+    ).toHaveAttribute("href", "https://github.com/fixture-owner/lost-response");
+    await dialog
+      .getByRole("button", { name: "Use this repository", exact: true })
+      .click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.locator(".project-card", { hasText: "Lost response recovery" }),
+    ).toContainText("fixture-owner/lost-response");
+  } finally {
+    await request.delete("/api/github/connect", { headers });
+  }
+});
+
+test("new repository choice explains disconnection and supports continuing without a repository", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: /^(Add|Create) project$/ })
+    .first()
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Name", { exact: true })
+    .fill("Repository free project");
+  await dialog.getByLabel("Repository source").selectOption("new");
+  await expect(dialog).toContainText(
+    "Connect GitHub in Settings before creating a repository.",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Create project and repository" }),
+  ).toBeDisabled();
+  await dialog.getByLabel("Repository source").selectOption("none");
+  await dialog
+    .getByRole("button", { name: "Save project", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.locator(".project-card", { hasText: "Repository free project" }),
+  ).toContainText("No repository connected");
 });

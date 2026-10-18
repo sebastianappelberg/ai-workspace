@@ -29,6 +29,7 @@ import { reviewVerdict } from "./providers.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
 import { createOperations, type Operations } from "./operations.ts";
+import { createRepositoryOperations } from "./repository-operations.ts";
 import {
   grantLease,
   leaseExpired,
@@ -111,12 +112,14 @@ const redactParts = <T extends { name: string }>(parts: T[]) =>
 export class Domain {
   /** Long environment operations the owner requested (server/operations.ts). */
   readonly operations: Operations;
+  readonly repositoryCreations: ReturnType<typeof createRepositoryOperations>;
   /** Refuses a change to a session's environment while an operation runs. */
   ensureNotProving(s: Session) {
     this.operations.ensureIdle(s);
   }
   constructor(public store: Store) {
     this.operations = createOperations(store, this);
+    this.repositoryCreations = createRepositoryOperations(store);
     if (!store.get("settings", "settings"))
       store.put("settings", {
         ...entity("settings"),
@@ -326,6 +329,11 @@ export class Domain {
   ): Session {
     const p = this.project(input.projectId, owner);
     ensure(!p.archivedAt, "Restore this project to start sessions in it", 409);
+    ensure(
+      !p.repositoryCreation || p.repositoryCreation.status === "succeeded",
+      "Finish repository setup in Project setup before starting a session",
+      409,
+    );
     const repositoryId =
       input.repositoryId ??
       (p.repositories.length === 1 ? p.repositories[0].id : undefined);
@@ -1118,6 +1126,8 @@ export class Domain {
   claimWork(): Work | null {
     return this.store.transaction(() => {
       this.recover();
+      const repository = this.repositoryCreations.claim();
+      if (repository) return { kind: "repository" as const, job: repository };
       const operation = this.operations.claim();
       if (operation) return { kind: "operation" as const, job: operation };
       const job = this.claim();
@@ -1319,6 +1329,7 @@ export class Domain {
    */
   recover() {
     this.operations.recover();
+    this.repositoryCreations.recover();
     for (const d of this.store.list("deliveries", {
       status: "ready",
       limit: 500,
@@ -2258,7 +2269,21 @@ export class Domain {
         ),
       };
     return {
-      project: { id: p.id, name: p.name, tuned: p.tuned },
+      project: {
+        id: p.id,
+        name: p.name,
+        tuned: p.tuned,
+        ...(p.repositoryCreation && {
+          repositoryCreation: {
+            id: p.repositoryCreation.id,
+            status: p.repositoryCreation.status,
+            step: p.repositoryCreation.step,
+            repository: p.repositoryCreation.repository,
+            error:
+              p.repositoryCreation.error && redact(p.repositoryCreation.error),
+          },
+        }),
+      },
       worker,
       sessions: sessions.map((s) => ({
         id: s.id,

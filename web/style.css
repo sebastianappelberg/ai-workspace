@@ -2653,6 +2653,12 @@ dialog .inline + details {
   align-items: center;
   margin-top: 12px;
 }
+.project-setup-fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
 /* First-run setup of a hosted installation (web/Setup.tsx). */
 .setup {
   min-height: 100dvh;

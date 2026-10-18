@@ -78,6 +78,8 @@ export interface GitHubConnection {
   repositories(): Promise<GitHubRepository[]>;
   /** Loads the repository list ahead of the owner opening a picker. */
   warm(): void;
+  /** Invalidate after trusted repository creation so pickers see the new repo. */
+  refreshRepositories(): void;
   stop(): Promise<void>;
 }
 
@@ -249,6 +251,10 @@ export function createGitHubConnection(
     token,
     repositories,
     warm,
+    refreshRepositories() {
+      listing = undefined;
+      warm();
+    },
     connect() {
       if (active || status().status === "connected") return status();
       const task = {

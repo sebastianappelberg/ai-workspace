@@ -28,6 +28,8 @@ import type {
   Operation,
   Project,
   ProjectData,
+  RepositoryCreation,
+  RepositoryCreationState,
   ProviderQuota,
   Session,
 } from "../shared/types.ts";
@@ -210,7 +212,32 @@ export interface OperationJob {
 }
 export type Work =
   | { kind: "turn"; job: Job }
+  | { kind: "repository"; job: RepositoryCreation }
   | { kind: "operation"; job: OperationJob };
+
+export const newRepositorySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .regex(
+      /^[A-Za-z0-9_.-]+$/,
+      "Use letters, numbers, dots, hyphens or underscores for the repository name",
+    )
+    .refine((name) => ![".", ".."].includes(name), "Choose a repository name"),
+  description: z.string().trim().max(350).default(""),
+  private: z.boolean().default(true),
+});
+export const createdRepositorySchema = z.object({
+  id: idSchema,
+  name: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  remote: z.string().regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/),
+});
+export const repositoryRetrySchema = z.object({
+  repository: newRepositorySchema.optional(),
+  useExisting: z.boolean().optional(),
+});
 
 const squashSchema = z.object({
   revision,
@@ -423,6 +450,30 @@ export const appCalls = {
     savedDataSchema,
   ),
   githubToken: call<{ token?: string }>()("/github/token", empty),
+  repositoryCredentials: call<{ token: string }>()(
+    "/repository-creations/:id/credentials",
+    z.object(leased),
+  ),
+  repositoryHeartbeat: call<{ ok: boolean }>()(
+    "/repository-creations/:id/heartbeat",
+    z.object(leased),
+  ),
+  repositoryProgress: call<RepositoryCreationState>()(
+    "/repository-creations/:id/progress",
+    z.object({
+      ...leased,
+      step: z.enum(["pending", "creating", "initializing"]),
+      repository: createdRepositorySchema.optional(),
+    }),
+  ),
+  repositoryComplete: call<{ ok: boolean }>()(
+    "/repository-creations/:id/complete",
+    z.object({
+      ...leased,
+      status: z.enum(["succeeded", "failed"]),
+      error: z.string().max(5000).optional(),
+    }),
+  ),
   harnesses: call<{ ok: boolean }>()(
     "/harnesses",
     z.array(
