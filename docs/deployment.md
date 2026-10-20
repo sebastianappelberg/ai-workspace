@@ -83,7 +83,7 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 
 ## Authentication and networking
 
-Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Caddy routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
+Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Open in tab and share links use this gateway on hosted installations, even when the local container engine also reports a `.localhost` address. Those local addresses are used only when Workbench itself is opened locally. Caddy routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
 
 The application uses `WORKER_URL=http://127.0.0.1:3081`. The worker uses `WORKSPACE_URL=http://127.0.0.1:3000`, `WORKER_PORT=3081`, and the same randomly generated `WORKER_TOKEN`. Session containers reach the worker's capability-authenticated tools at `host.docker.internal:3081`: Docker gives session networks addresses from `172.20.0.0/14` and the firewall admits port 3081 only from `172.16.0.0/12`. Never expose the Docker daemon.
 

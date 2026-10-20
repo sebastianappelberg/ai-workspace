@@ -2025,6 +2025,14 @@ dialog .inline + details {
   overflow: auto;
   font-size: 13px;
 }
+/* Keep focused fields readable without Safari zooming the viewport. Include
+   tablets and touch laptops regardless of their current viewport width, and
+   override compact toolbar and dialog field styles as well. */
+@media (any-pointer: coarse) {
+  :root :is(input, select, textarea) {
+    font-size: 16px !important;
+  }
+}
 .launcher-options {
   display: flex;
   flex-wrap: wrap;

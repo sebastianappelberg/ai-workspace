@@ -214,6 +214,8 @@ const readRecent = (): string[] => {
   }
 };
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+// Touch keyboards need Return for multiline prompts; submission has a button.
+const touchKeyboard = () => matchMedia("(any-pointer: coarse)").matches;
 /** ⌘E on Mac and Ctrl+E elsewhere: Mac text fields keep Ctrl+E for the line end. */
 const launchKey = mac ? "⌘ E" : "Ctrl E";
 const isLaunchKey = (e: KeyboardEvent) =>
@@ -1494,6 +1496,7 @@ function Launcher({
                 rows.length,
             );
           } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+            if (touchKeyboard() && !e.metaKey && !e.ctrlKey) return;
             e.preventDefault();
             // ⌘/Ctrl+Enter starts new work even when sessions match.
             if (e.metaKey || e.ctrlKey) {
@@ -3174,6 +3177,7 @@ function Composer({
                 input.value.slice(0, start) + "\n" + input.value.slice(end),
             });
           } else if (!ev.shiftKey && !ev.altKey) {
+            if (touchKeyboard() && !ev.metaKey) return;
             ev.preventDefault();
             ev.currentTarget.form?.requestSubmit();
           }

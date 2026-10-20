@@ -18,6 +18,7 @@ import { proposalMime } from "../shared/workspace.ts";
 import {
   authenticated,
   validOwnerOrigin,
+  localHostname,
   installAuth,
   secureEqual,
   digest,
@@ -46,6 +47,14 @@ export function previewHost(config: Config, sessionId: string, port: number) {
   const base = new URL(config.previewOrigin!);
   base.hostname = `s-${sessionId}-p-${port}.${base.hostname}`;
   return base;
+}
+// A local Docker engine also runs on hosted installations. Its loopback
+// address is useful only when the browser reaches the workbench locally.
+function localPreviewUrl(config: Config, requestUrl: string, url?: string) {
+  return localHostname(new URL(config.origin).hostname) &&
+    localHostname(new URL(requestUrl).hostname)
+    ? url
+    : undefined;
 }
 export function previewSession(host: string, config: Config) {
   if (!config.previewOrigin) return;
@@ -862,14 +871,17 @@ export function createApp(
     );
     store.put("environments", { ...e, lastUsedAt: now() });
     const token = () => previewGrant(store, s.id, port, "owner", 120_000, true);
-    // Without a local address (a remote engine), the tab uses the gateway.
-    if (!service.url) {
+    const localUrl = localPreviewUrl(config, c.req.url, service.url);
+    // Hosted and remotely accessed installations use their HTTPS gateway,
+    // even when the engine also reports a local address.
+    if (!localUrl) {
+      ensure(config.previewOrigin, "Configure a separate preview origin");
       const gateway = previewHost(config, s.id, port);
       gateway.pathname = "/__auth";
       gateway.searchParams.set("token", token());
       return c.redirect(gateway.href);
     }
-    const home = new URL(service.url);
+    const home = new URL(localUrl);
     const to = new URL(c.req.query("to") || home.href);
     ensure(
       to.protocol === home.protocol &&
@@ -901,9 +913,12 @@ export function createApp(
       409,
     );
     const token = previewGrant(store, s.id, port, "visitor", shareLifetime);
-    const url = service.url
-      ? new URL(service.url)
-      : previewHost(config, s.id, port);
+    const localUrl = localPreviewUrl(config, c.req.url, service.url);
+    ensure(
+      localUrl || config.previewOrigin,
+      "Configure a separate preview origin",
+    );
+    const url = localUrl ? new URL(localUrl) : previewHost(config, s.id, port);
     url.pathname = "/__auth";
     url.searchParams.set("token", token);
     return c.json({

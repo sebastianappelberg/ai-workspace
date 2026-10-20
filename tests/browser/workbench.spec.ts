@@ -1576,6 +1576,61 @@ test("Enter sends chat while Shift+Enter and Ctrl+Enter insert newlines and comp
   );
 });
 
+test.describe("touch input", () => {
+  test.use({ hasTouch: true });
+
+  for (const width of [390, 1024]) {
+    test(`Return inserts newlines and buttons submit at ${width}px`, async ({
+      page,
+      request,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto("/");
+      await page.keyboard.press("Control+e");
+      const dialog = page.getByRole("dialog");
+      const prompt = dialog.getByRole("combobox", { name: LAUNCHER });
+      await expect(prompt).toHaveCSS("font-size", "16px");
+      await expect(dialog.getByLabel("Project", { exact: true })).toHaveCSS(
+        "font-size",
+        "16px",
+      );
+      await prompt.fill(`Touch prompt ${width}`);
+      await prompt.press("Enter");
+      await page.keyboard.type("Second line");
+      await expect(prompt).toHaveValue(`Touch prompt ${width}\nSecond line`);
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("option", { name: /Start in Workspace:/ }).click();
+      await expect(dialog).not.toBeVisible();
+      const state = await (await request.get("/api/state")).json();
+      const session = state.sessions.find((s: { title: string }) =>
+        s.title.includes(`Touch prompt ${width}`),
+      );
+      expect(session).toBeTruthy();
+      const details = () =>
+        request.get(`/api/sessions/${session.id}`).then((r) => r.json());
+      const before = await details();
+      expect(before.messages.at(-1).content).toBe(
+        `Touch prompt ${width}\nSecond line`,
+      );
+      const message = page.getByLabel("Message", { exact: true });
+      await expect(message).toHaveCSS("font-size", "16px");
+      await message.fill("First line");
+      await message.press("Enter");
+      await page.keyboard.type("Second line");
+      await expect(message).toHaveValue("First line\nSecond line");
+      expect((await details()).messages.length).toBe(before.messages.length);
+      await page
+        .locator(".composer")
+        .getByRole("button", { name: /^(Send|Queue)$/ })
+        .click();
+      await expect(message).toHaveValue("");
+      const after = await details();
+      expect(after.messages.length).toBe(before.messages.length + 1);
+      expect(after.messages.at(-1).content).toBe("First line\nSecond line");
+    });
+  }
+});
+
 test("the launcher shortcut focuses its box, keeps drafts, goes back to the previous session, toggles closed, and leaves the shell its keys", async ({
   page,
 }) => {

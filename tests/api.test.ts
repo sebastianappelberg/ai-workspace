@@ -1679,6 +1679,82 @@ test("open in tab sends the owner through the workbench to the session's own add
     "visitor",
   );
 });
+test("hosted preview tabs and shares use the HTTPS gateway even with local engine addresses", async () => {
+  const { store, session, gateway } = setup();
+  const hosted: Config = {
+    ...config,
+    origin: "https://work.example.com",
+    previewOrigin: "https://preview.example.com",
+    devAuth: false,
+    allowedLogin: "local-owner",
+  };
+  store.put("meta", {
+    ...entity(`session:${digest("hosted-owner")}`),
+    value: JSON.stringify({
+      login: "local-owner",
+      expires: Date.now() + 60_000,
+    }),
+  });
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    services: [
+      {
+        port: 5173,
+        target: "http://127.0.0.1:12345",
+        url: `http://s-${session.id}.localhost:41000`,
+      },
+    ],
+  });
+  const app = createApp(store, hosted, gateway);
+  const headers = {
+    cookie: "workspace_session=hosted-owner",
+    origin: hosted.origin,
+  };
+  const open = `${hosted.origin}/api/sessions/${session.id}/preview/open?port=5173`;
+  assert.equal((await app.request(open)).status, 401);
+  const response = await app.request(open, { headers });
+  assert.equal(response.status, 302);
+  const entry = new URL(response.headers.get("location")!);
+  assert.equal(entry.origin, previewHost(hosted, session.id, 5173).origin);
+  assert.equal(entry.protocol, "https:");
+  assert.equal(entry.pathname, "/__auth");
+  const token = entry.searchParams.get("token")!;
+  assert.equal(previewAccess(store, session.id, 5173, token), "owner");
+  assert.equal(previewAccess(store, "other-session", 5173, token), false);
+  assert.equal(previewAccess(store, session.id, 3000, token), false);
+  const admitted = await app.request(entry);
+  assert.equal(admitted.status, 302);
+  assert.match(admitted.headers.get("set-cookie")!, /HttpOnly/);
+  assert.match(admitted.headers.get("set-cookie")!, /Secure/);
+  assert.equal((await app.request(entry)).status, 403);
+  const share = await app.request(
+    `${hosted.origin}/api/sessions/${session.id}/preview/share`,
+    {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ port: 5173 }),
+    },
+  );
+  assert.equal(share.status, 200);
+  const link = new URL((await share.json()).url);
+  assert.equal(link.origin, entry.origin);
+  const visitor = link.searchParams.get("token")!;
+  assert.equal(previewAccess(store, session.id, 5173, visitor), "visitor");
+  assert.equal((await app.request(link)).status, 302);
+  assert.equal((await app.request(link)).status, 302);
+  // A local launcher opened through a remote hostname must also avoid
+  // redirecting that browser to its own localhost.
+  const local = createApp(store, config, gateway);
+  const forwarded = await local.request(open, {
+    headers: { cookie: ownerCookie },
+  });
+  assert.equal(
+    new URL(forwarded.headers.get("location")!).origin,
+    previewHost(config, session.id, 5173).origin,
+  );
+});
+
 test("project data and the container engine are owner settings agents cannot change", async () => {
   const { request, domain, session, project, store, calls, runOperations } =
     setup();

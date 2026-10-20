@@ -97,7 +97,7 @@ runs a complete nested workbench with its own worker and agents. **Open in tab**
 
 ## Workbench controls
 
-Enter sends a chat message; Shift+Enter or Ctrl+Enter inserts a newline. Text composition does not submit unfinished input. From outside text fields, ⌘/Ctrl+Enter opens a new session. ⌘/Ctrl+K toggles the session switcher; Escape closes it, arrow keys move the highlighted result, and Enter opens it. Opening the switcher focuses its search field.
+Enter sends a chat message; Shift+Enter or Ctrl+Enter inserts a newline. On touch devices, Return inserts a newline in messages and the Search or start prompt; use Send/Queue or tap a launcher result to submit. Text composition does not submit unfinished input. From outside text fields, ⌘/Ctrl+Enter opens a new session. ⌘/Ctrl+K toggles the session switcher; Escape closes it, arrow keys move the highlighted result, and Enter opens it. Opening the switcher focuses its search field.
 
 Session model selections apply immediately to subsequent turns; Settings and new-session forms retain their Save/Start actions. The read-only lock is a separate persistent permission, available only under **Context → Advanced settings**. It blocks code changes, manual editing, and delivery across clients until unlocked. Drag the vertical divider left or right to resize the workbench; its arrow keys also adjust the split. The sidebar panel icon switches between full navigation and a compact rail. Sidebar mode and each session’s panel split persist across reloads.
 
