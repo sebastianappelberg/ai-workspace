@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import shlex
 import sys
 import tempfile
 import unittest
+import urllib.error
 from types import SimpleNamespace
 import unittest.mock
 from unittest.mock import patch
@@ -71,10 +74,11 @@ class FakeCloudflare(launch.Cloudflare):
 
     def __init__(self, records=None):
         self.zone = "zone"
+        self.installation = None
         self.records_by_id = dict(records or {})
         self.calls = []
 
-    def api(self, method, path, data=None):
+    def api(self, method, path, data=None, missing_ok=False):
         self.calls.append((method, path))
         record_id = path.rsplit("/", 1)[-1]
         if method == "GET" and "?type=" in path:
@@ -84,7 +88,9 @@ class FakeCloudflare(launch.Cloudflare):
                                if r["type"] == kind and r["name"] == name]}
         if method == "GET":
             if record_id not in self.records_by_id:
-                raise RuntimeError("HTTP 404")
+                if missing_ok:
+                    return None
+                raise launch.ApiError(method, path, 404)
             return {"result": dict(self.records_by_id[record_id], id=record_id)}
         if method == "POST":
             new_id = f"r{len(self.records_by_id) + 1}"
@@ -113,11 +119,11 @@ class LaunchTests(unittest.TestCase):
             cloudflare.upsert("work.example.com", "A", "203.0.113.5", set())
         self.assertFalse(any(method != "GET" for method, _ in cloudflare.calls))
         # A record from an earlier run of this installation follows the new address.
-        self.assertEqual(cloudflare.upsert("work.example.com", "A", "203.0.113.5", {"other"}), "other")
+        self.assertEqual(cloudflare.upsert("work.example.com", "A", "203.0.113.5", {"other"}), ("other", True))
         self.assertEqual(cloudflare.records_by_id["other"]["content"], "203.0.113.5")
         self.assertFalse(cloudflare.records_by_id["other"]["proxied"])
         created = cloudflare.upsert("*.preview.example.com", "A", "203.0.113.5", set())
-        self.assertEqual(cloudflare.upsert("*.preview.example.com", "A", "203.0.113.5", set()), created)
+        self.assertEqual(cloudflare.upsert("*.preview.example.com", "A", "203.0.113.5", set()), (created[0], False))
 
     def test_only_records_still_pointing_here_are_removed(self):
         cloudflare = FakeCloudflare({
@@ -130,7 +136,7 @@ class LaunchTests(unittest.TestCase):
     def test_down_needs_the_server_id_before_any_cloud_request(self):
         with tempfile.TemporaryDirectory() as temp:
             receipt = Path(temp) / "receipt.json"
-            receipt.write_text(json.dumps({"server_id": 12, "domain": "example.com"}))
+            receipt.write_text(json.dumps({"server_id": 12, "domain": "example.com", "app_host": "work.example.com"}))
             with patch.object(launch, "request") as request, patch.object(launch, "secret") as secret:
                 with self.assertRaisesRegex(RuntimeError, "--confirm 12"):
                     launch.down(SimpleNamespace(receipt=str(receipt), confirm="yes"))
@@ -141,12 +147,14 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             key = Path(temp) / "id_ed25519.pub"
             key.write_text("ssh-ed25519 AAAAfixture owner@laptop")
+            key.with_suffix("").write_text("private fixture")
             receipt_path = Path(temp) / "receipt.json"
             hetzner = unittest.mock.MagicMock()
             hetzner.ssh_key.return_value = (7, True)
             hetzner.firewall.return_value = 8
             hetzner.create_server.return_value = 9
-            hetzner.server.return_value = {"id": 9, "public_net": {
+            hetzner.find.return_value = None
+            hetzner.wait_running.return_value = {"id": 9, "public_net": {
                 "ipv4": {"ip": "203.0.113.5"}, "ipv6": {"ip": "2001:db8::/64"}}}
             cloudflare = FakeCloudflare()
             commands = []
@@ -192,6 +200,456 @@ class LaunchTests(unittest.TestCase):
                            "dns-fixture\n"), commands)
             self.assertNotIn("hcloud-fixture", json.dumps(receipt))
             self.assertIn("https://work.example.com/setup#code=ABCD-EFGH", output.getvalue())
+
+class ResilientLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "work.example.com.json"
+        self.key = self.root / "id_rsa.pub"
+        self.key.write_text("ssh-rsa AAAAfixture owner")
+        self.key.with_suffix("").write_text("fixture private key")
+        self.args = SimpleNamespace(domain="example.com", app="work", preview="preview", name="workspace",
+                                    type="cx33", location="fsn1", ssh_key=str(self.key),
+                                    repo="https://github.com/owner/repo", receipt=str(self.path), no_browser=True)
+        self.server = {"id": 9, "status": "running", "backup_window": "daily", "public_net": {
+            "ipv4": {"ip": "203.0.113.5", "id": 101}, "ipv6": {"ip": "2001:db8::/64", "id": 102}}}
+        self.cloud = unittest.mock.MagicMock()
+        self.cloud.find.return_value = None
+        self.cloud.ssh_key.return_value = (7, False)
+        self.cloud.firewall.return_value = 8
+        self.cloud.create_server.return_value = 9
+        self.cloud.wait_running.return_value = self.server
+        self.cloud.server.return_value = self.server
+        self.dns = FakeCloudflare()
+        self.host = unittest.mock.MagicMock()
+        self.host.run.return_value = SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    def patch_launch(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(launch, "Hetzner", return_value=self.cloud))
+        stack.enter_context(patch.object(launch, "Cloudflare", return_value=self.dns))
+        stack.enter_context(patch.object(launch, "Host", return_value=self.host))
+        stack.enter_context(patch.object(launch, "public_repository", return_value=True))
+        stack.enter_context(patch.object(launch, "secret", return_value="fixture-secret"))
+        stack.enter_context(patch.object(launch.time, "sleep"))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        return stack
+
+    def legacy(self, **extra):
+        receipt = {"app_host": "work.example.com", "preview_host": "preview.example.com", "domain": "example.com",
+                   "repository": "https://github.com/owner/repo", "zone_id": "zone", "server_id": 9,
+                   "firewall_id": 8, "ssh_key_id": 7, "ssh_key_created": False,
+                   "dns_record_ids": ["mine"], "addresses": ["203.0.113.5", "2001:db8::1"]}
+        receipt.update(extra)
+        launch.save(self.path, receipt)
+        self.dns.records_by_id["mine"] = {"type": "A", "name": "work.example.com", "content": "203.0.113.5"}
+        return receipt
+
+    def down_args(self, **extra):
+        args = dict(receipt=str(self.path), confirm=None, yes=True, deploy_key_removed=False)
+        args.update(extra)
+        return SimpleNamespace(**args)
+
+    def test_binary_ssh_input_and_explicit_output_decoding(self):
+        host = launch.Host("203.0.113.5", self.root / "known_hosts", None)
+        for source, expected in [("set -euo pipefail\r\n", b"set -euo pipefail\n"),
+                                 ("token\n", b"token\n"), (b"binary\r\n", b"binary\r\n")]:
+            result = subprocess.CompletedProcess([], 0, "héllo".encode(), b"bad\xff")
+            with patch.object(launch.subprocess, "run", return_value=result) as run:
+                output = host.run("command", stdin=source, capture=True)
+            self.assertEqual(run.call_args.kwargs["input"], expected)
+            self.assertNotIn("text", run.call_args.kwargs)
+            self.assertEqual(output.stdout, "héllo")
+            self.assertEqual(output.stderr, "bad\ufffd")
+            self.assertNotIn("token", " ".join(run.call_args.args[0]))
+        with patch.object(launch.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            host.run("install", stdin="script\n")
+        self.assertFalse(run.call_args.kwargs["capture_output"])
+
+    def test_real_child_receives_lf_only_without_platform_text_translation(self):
+        # Runs on Windows too: a real binary pipe, rather than a mock that hides conversion.
+        real_run = subprocess.run
+        host = launch.Host("unused", self.root / "known_hosts", None)
+        def child(_args, **kwargs):
+            return real_run([sys.executable, "-c", "import sys; data=sys.stdin.buffer.read(); "
+                             "assert b'\\r' not in data; sys.stdout.buffer.write(data)"], **kwargs)
+        with patch.object(launch.subprocess, "run", side_effect=child):
+            result = host.run("ignored", stdin="set -euo pipefail\r\ntoken\n", capture=True)
+        self.assertEqual(result.stdout, "set -euo pipefail\ntoken\n")
+
+    def test_failed_install_then_same_up_reuses_resources(self):
+        failed = False
+        def run(command, **kwargs):
+            nonlocal failed
+            if command.startswith("read -r") and not failed:
+                failed = True
+                raise subprocess.CalledProcessError(2, ["ssh", "install"])
+            return SimpleNamespace(stdout="", returncode=0)
+        self.host.run.side_effect = run
+        with self.patch_launch():
+            with self.assertRaises(subprocess.CalledProcessError):
+                launch.up(self.args)
+            receipt = launch.load_receipt(self.path)
+            self.assertEqual(receipt["server_id"], 9)
+            self.assertFalse(receipt.get("installed", False))
+            self.assertEqual(receipt["step"], "Installing workspace")
+            launch.up(self.args)
+        self.assertTrue(launch.load_receipt(self.path)["installed"])
+        self.cloud.create_server.assert_called_once()
+        self.cloud.firewall.assert_called_once()
+        self.assertEqual(len(self.dns.records_by_id), 4)
+        uploads = [call for call in self.host.run.call_args_list if call.args[0].startswith("cat >")]
+        self.assertEqual(len(uploads), 2)
+        self.assertNotIn("fixture-secret", self.path.read_text())
+
+    def test_health_failure_is_not_installed(self):
+        def run(command, **kwargs):
+            if "systemctl is-active" in command:
+                raise subprocess.CalledProcessError(3, ["ssh", "health"])
+            return SimpleNamespace(stdout="", returncode=0)
+        self.host.run.side_effect = run
+        with self.patch_launch(), self.assertRaises(subprocess.CalledProcessError):
+            launch.up(self.args)
+        receipt = launch.load_receipt(self.path)
+        self.assertFalse(receipt.get("installed", False))
+        self.assertEqual(receipt["step"], "Checking installed services")
+
+    def test_legacy_receipt_is_upgraded_and_reused(self):
+        self.legacy()
+        with self.patch_launch():
+            launch.up(self.args)
+        self.cloud.create_server.assert_not_called()
+        self.cloud.firewall.assert_not_called()
+        receipt = launch.load_receipt(self.path)
+        self.assertEqual(receipt["version"], 2)
+        self.assertEqual(receipt["primary_ip_ids"], [101, 102])
+
+    def test_changed_repository_rejected_before_cloud_calls(self):
+        self.legacy(repository="git@github.com:another/repo.git")
+        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "different GitHub"):
+            launch.up(self.args)
+        self.cloud.create_server.assert_not_called()
+        self.cloud.server.assert_not_called()
+
+    def test_invalid_domain_rejected_before_remote_execution(self):
+        self.args.domain = "example.com;echo injected"
+        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "DNS hostname"):
+            launch.up(self.args)
+        self.host.run.assert_not_called()
+
+    def test_pending_create_recovers_and_does_not_repeat_post(self):
+        receipt = {"pending": ["server_id"]}
+        create = unittest.mock.Mock()
+        launch.ensure_resource(self.path, receipt, "server_id", lambda: 9, create)
+        self.assertEqual(receipt["server_id"], 9)
+        self.assertEqual(receipt["pending"], [])
+        create.assert_not_called()
+
+    def test_unknown_create_never_blindly_retries(self):
+        receipt = {"pending": []}
+        create = unittest.mock.Mock(side_effect=RuntimeError("network response lost"))
+        with self.assertRaises(RuntimeError):
+            launch.ensure_resource(self.path, receipt, "server_id", lambda: None, create)
+        with patch.object(launch.time, "sleep"), self.assertRaisesRegex(RuntimeError, "uncertain"):
+            launch.ensure_resource(self.path, receipt, "server_id", lambda: None, create)
+        create.assert_called_once()
+        self.assertEqual(launch.load_receipt(self.path)["pending"], ["server_id"])
+
+    def test_receipt_lock_releases_after_failure(self):
+        source = ("import importlib.util, sys; "
+                  "spec=importlib.util.spec_from_file_location('launch',sys.argv[1]); "
+                  "launch=importlib.util.module_from_spec(spec); spec.loader.exec_module(launch); "
+                  "\ntry:\n with launch.receipt_lock(launch.Path(sys.argv[2])): pass\n"
+                  "except RuntimeError: sys.exit(23)\n")
+        with launch.receipt_lock(self.path):
+            result = subprocess.run([sys.executable, "-c", source, str(Path(launch.__file__).resolve()), str(self.path)],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 23, result.stderr.decode(errors="replace"))
+        with launch.receipt_lock(self.path):
+            pass
+
+    def test_domain_selection_and_old_explicit_receipt(self):
+        with patch.object(launch.Path, "home", return_value=self.root):
+            path = launch.receipt_path(SimpleNamespace(domain="example.com", app="work", receipt=None))
+        self.assertEqual(path, self.root / ".config/ai-workspace/work.example.com.json")
+        self.assertEqual(launch.receipt_path(self.args), self.path)
+
+    def test_cancel_precedes_any_cloud_or_secret_call(self):
+        self.legacy()
+        with patch.object(launch, "secret") as secret, patch("builtins.input", return_value="no"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            launch.down(self.down_args(yes=False))
+        secret.assert_not_called()
+        self.assertNotIn("teardown", launch.load_receipt(self.path))
+
+    def test_partial_down_removes_compute_then_retries_dns_only(self):
+        self.legacy()
+        with self.patch_launch():
+            with patch.object(self.dns, "delete", side_effect=RuntimeError("HTTP 503")):
+                with self.assertRaisesRegex(RuntimeError, "Cleanup incomplete"):
+                    launch.down(self.down_args())
+            self.assertTrue(self.path.exists())
+            self.assertFalse(self.path.with_suffix(".removed.json").exists())
+            self.assertIn("server", launch.load_receipt(self.path)["teardown"]["done"])
+            self.cloud.remove.reset_mock()
+            launch.down(self.down_args())
+            self.cloud.remove.assert_not_called()
+            with patch.object(launch, "secret") as secret:
+                launch.down(self.down_args())
+                secret.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertTrue(launch.load_receipt(self.path.with_suffix(".removed.json"))["removed"])
+
+    def test_teardown_failure_never_reports_success(self):
+        self.legacy()
+        def remove(kind, resource_id, server_id=None):
+            if kind == "firewalls":
+                raise RuntimeError("firewall deletion exhausted")
+        self.cloud.remove.side_effect = remove
+        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "firewall"):
+            launch.down(self.down_args())
+        self.assertIn("firewall", launch.load_receipt(self.path)["teardown"]["errors"])
+        self.assertTrue(self.path.exists())
+
+    def test_down_after_failure_before_server_creation(self):
+        self.legacy(server_id=None, firewall_id=8)
+        with self.patch_launch():
+            launch.down(self.down_args())
+        self.assertNotIn(unittest.mock.call("servers", None), self.cloud.remove.call_args_list)
+        self.cloud.remove.assert_any_call("firewalls", 8, None)
+
+    def test_down_preserves_reused_cloud_ssh_key_and_records_moved_dns(self):
+        self.legacy(ssh_key_created=False)
+        self.dns.records_by_id["mine"]["content"] = "198.51.100.8"
+        with self.patch_launch():
+            launch.down(self.down_args())
+        self.assertFalse(any(call.args[0] == "ssh_keys" for call in self.cloud.remove.call_args_list))
+        receipt = launch.load_receipt(self.path.with_suffix(".removed.json"))
+        self.assertEqual(receipt["teardown"]["preserved"], ["dns:mine"])
+        self.assertIn("mine", self.dns.records_by_id)
+
+    def test_cloudflare_auth_error_is_not_missing_record(self):
+        with patch.object(self.dns, "api", side_effect=launch.ApiError("GET", "dns", 403)):
+            with self.assertRaises(launch.ApiError):
+                self.dns.delete(["mine"], {"203.0.113.5"})
+
+    def test_firewall_still_attached_exhausts_with_error(self):
+        cloud = launch.Hetzner("fixture")
+        with patch.object(cloud, "api", return_value={"firewall": {"applied_to": [{"server": 9}]}}) as api, \
+                patch.object(launch.time, "sleep"), self.assertRaisesRegex(RuntimeError, "still attached"):
+            cloud.remove("firewalls", 8)
+        self.assertFalse(any(call.args[0] == "DELETE" for call in api.call_args_list))
+
+    def test_assigned_primary_ip_is_never_deleted(self):
+        cloud = launch.Hetzner("fixture")
+        with patch.object(cloud, "api", return_value={"primary_ip": {"assignee_id": 100}}) as api:
+            with self.assertRaisesRegex(RuntimeError, "assigned"):
+                cloud.remove("primary_ips", 101)
+        self.assertEqual(api.call_count, 1)
+
+    def test_confirmed_404_needs_no_delete(self):
+        cloud = launch.Hetzner("fixture")
+        with patch.object(cloud, "api", return_value=None) as api:
+            cloud.remove("servers", 9)
+        self.assertEqual(api.call_count, 1)
+
+    def test_github_key_matched_by_public_key_not_title(self):
+        receipt = self.legacy(repository="git@github.com:owner/repo.git", deploy_public_key="ssh-ed25519 AAAAmine owner")
+        keys = [{"id": 1, "title": "AI Workspace work.example.com", "key": "ssh-ed25519 AAAAother"},
+                {"id": 2, "title": "anything", "key": "ssh-ed25519 AAAAmine changed-comment"}]
+        with patch.object(launch, "github_keys", return_value=keys), \
+                patch.object(launch, "matching_deploy_key", return_value=None), \
+                patch.object(launch.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            launch.remove_deploy_key(receipt)
+        self.assertTrue(run.call_args.args[0][-1].endswith("/keys/2"))
+
+    def test_provider_errors_do_not_echo_secrets_and_get_retries(self):
+        error = urllib.error.HTTPError("https://provider/resource", 503, "unavailable", {},
+                                       io.BytesIO(b'{"message":"fixture-secret"}'))
+        with patch.object(launch.urllib.request, "urlopen", side_effect=error) as urlopen, \
+                patch.object(launch.time, "sleep"):
+            with self.assertRaises(launch.ApiError) as raised:
+                launch.request("GET", "https://provider/resource", "fixture-secret")
+        self.assertEqual(urlopen.call_count, 4)
+        self.assertNotIn("fixture-secret", str(raised.exception))
+        with patch.object(launch.urllib.request, "urlopen", side_effect=error) as urlopen:
+            with self.assertRaises(launch.ApiError):
+                launch.request("POST", "https://provider/resource", "fixture-secret")
+        self.assertEqual(urlopen.call_count, 1)
+
+
+    def test_reassigned_ip_and_shared_firewall_are_preserved(self):
+        cloud = launch.Hetzner("fixture")
+        for kind, data in [("primary_ips", {"primary_ip": {"assignee_id": 99}}),
+                           ("firewalls", {"firewall": {"applied_to": [{"type": "server", "server": {"id": 99}}]}})]:
+            with patch.object(cloud, "api", return_value=data) as api, contextlib.redirect_stdout(io.StringIO()):
+                cloud.remove(kind, 101, server_id=9)
+            self.assertEqual(api.call_count, 1)
+
+    def test_later_network_changes_do_not_adopt_primary_ips(self):
+        receipt = {"primary_ip_ids": [11, 12]}
+        launch.record_network(receipt, self.server)
+        self.assertEqual(receipt["primary_ip_ids"], [11, 12])
+
+    def test_dns_create_response_lost_is_recovered_by_exact_marker(self):
+        self.dns.installation = "unique"
+        self.dns.records_by_id["recover"] = {"type": "A", "name": "work.example.com", "content": "203.0.113.5",
+                                             "comment": "AI Workspace unique"}
+        self.assertEqual(self.dns.upsert("work.example.com", "A", "203.0.113.5", set()), ("recover", True))
+        self.assertFalse(any(method == "POST" for method, _ in self.dns.calls))
+
+    def test_uncertain_create_keeps_teardown_receipt(self):
+        self.legacy(server_id=None, installation="unique", pending=["server_id"])
+        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "resource-discovery"):
+            launch.down(self.down_args())
+        self.assertTrue(self.path.exists())
+        self.assertFalse(self.path.with_suffix(".removed.json").exists())
+
+    def test_github_failure_does_not_leave_compute_running(self):
+        self.legacy(deploy_key_added=True, deploy_public_key="ssh-ed25519 AAAAmine")
+        with self.patch_launch(), patch.object(launch, "github_keys", side_effect=RuntimeError("gh unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "github-key"):
+                launch.down(self.down_args())
+            receipt = launch.load_receipt(self.path)
+            self.assertIn("server", receipt["teardown"]["done"])
+            self.assertNotIn("github-key", receipt["teardown"]["done"])
+            with patch.object(launch, "github_keys") as keys:
+                launch.down(self.down_args(deploy_key_removed=True))
+                keys.assert_not_called()
+
+    def test_definite_provider_rejection_can_be_retried(self):
+        receipt = {}
+        create = unittest.mock.Mock(side_effect=[launch.ApiError("POST", "resource", 400), 9])
+        with self.assertRaises(launch.ApiError):
+            launch.ensure_resource(self.path, receipt, "server_id", lambda: None, create)
+        self.assertEqual(receipt["pending"], [])
+        launch.ensure_resource(self.path, receipt, "server_id", lambda: None, create)
+        self.assertEqual(receipt["server_id"], 9)
+
+    def test_missing_ok_does_not_swallow_permission_error(self):
+        for status in (403, 404):
+            error = urllib.error.HTTPError("https://provider/resource", status, "failure", {}, io.BytesIO(b"{}"))
+            with patch.object(launch.urllib.request, "urlopen", side_effect=error) as urlopen:
+                if status == 404:
+                    self.assertIsNone(launch.request("GET", "https://provider/resource", "fixture", missing_ok=True))
+                else:
+                    with self.assertRaises(launch.ApiError):
+                        launch.request("GET", "https://provider/resource", "fixture", missing_ok=True)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_legacy_private_receipt_recovers_exact_key_before_server_deletion(self):
+        self.legacy(deploy_key_added=True, repository="git@github.com:owner/repo.git")
+        events = []
+        def run(command, **kwargs):
+            events.append("key-read")
+            return SimpleNamespace(stdout="ssh-ed25519 AAAAmine old-comment\n")
+        self.host.run.side_effect = run
+        self.cloud.remove.side_effect = lambda *args: events.append("remove:" + args[0])
+        with self.patch_launch(), patch.object(launch, "remove_deploy_key") as remove:
+            launch.down(self.down_args())
+        receipt = launch.load_receipt(self.path.with_suffix(".removed.json"))
+        self.assertEqual(receipt["deploy_public_key"], "ssh-ed25519 AAAAmine old-comment")
+        self.assertLess(events.index("key-read"), events.index("remove:servers"))
+        remove.assert_called_once()
+
+    def test_manual_deploy_key_with_unusable_gh_completes_install_and_retry(self):
+        key = "ssh-ed25519 AAAAserver-public-key server"
+        def host_run(command, **kwargs):
+            return SimpleNamespace(stdout=key if command.endswith("cat /etc/ai-workspace/deploy-key.pub") else "", returncode=0)
+        self.host.run.side_effect = host_run
+        with self.patch_launch(), patch.object(launch, "public_repository", return_value=False), \
+                patch.object(launch.shutil, "which", return_value="gh"), \
+                patch.object(launch.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="not signed in")), \
+                patch("builtins.input", return_value="") as prompt:
+            launch.up(self.args)
+            launch.up(self.args)
+        receipt = launch.load_receipt(self.path)
+        self.assertTrue(receipt["installed"])
+        self.assertTrue(receipt["deploy_key_added"])
+        self.assertEqual(receipt["deploy_public_key"], key)
+        self.assertNotIn("deploy_key_id", receipt)
+        self.assertEqual(prompt.call_count, 1)
+        self.assertEqual(sum(call.args[0].startswith("read -r") for call in self.host.run.call_args_list), 2)
+        self.cloud.create_server.assert_called_once()
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Installer runs on a Linux host")
+    def test_uploaded_bootstrap_repairs_config_with_an_older_server_checkout(self):
+        original = (Path(__file__).resolve().parent.parent / "deploy/install.sh").read_text()
+        # Execute the real bootstrap through configuration creation, isolated
+        # from root privileges, package managers, services and host storage.
+        script = original[:original.index("umask 022")]
+        script = script.replace("[[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }", ":")
+        for prefix in ("/etc/ai-workspace", "/etc/docker", "/etc/caddy", "/etc/os-release",
+                       "/opt/ai-workspace", "/run/systemd/system", "/var/lib/ai-workspace",
+                       "/var/lib/workspace-worker", "/var/lib/workspace-executions",
+                       "/var/lib/workspace-repositories", "/var/lib/caddy"):
+            script = script.replace(prefix, str(self.root) + prefix)
+        script = script.replace("python3 -", shlex.quote(sys.executable) + " -")
+        source = self.root / "opt/ai-workspace/source"
+        (source / ".git").mkdir(parents=True)
+        deploy = source / "deploy"
+        deploy.mkdir()
+        marker = self.root / "older-installer-ran"
+        (deploy / "install.sh").write_text(f"#!/bin/bash\ntouch {shlex.quote(str(marker))}\nexit 0\n")
+        (deploy / "versions.env").write_text("NODE_VERSION=24.0.0\nGH_VERSION=2.0.0\n")
+        (deploy / "lib.sh").write_text("host_arch() { echo amd64; }\ninstall_node() { :; }\ninstall_gh() { :; }\n")
+        config = self.root / "etc/ai-workspace"
+        config.mkdir(parents=True)
+        token = "a" * 64
+        app = "WORKER_TOKEN=" + token + "\nCUSTOM_SETTING=preserved\n"
+        (config / "app.env").write_text(app)
+        (self.root / "etc/os-release").write_text("ID=ubuntu\n")
+        (self.root / "run/systemd/system").mkdir(parents=True)
+        bootstrap = self.root / "uploaded-install.sh"
+        bootstrap.write_text(script)
+        stubs = self.root / "host-stubs.sh"
+        stubs.write_text('''apt-get() { :; }
+cloud-init() { :; }
+id() { return 0; }
+usermod() { :; }
+systemctl() { :; }
+git() { return 1; }
+install() {
+    for arg in "$@"; do
+        case "$arg" in "$FIXTURE_ROOT"/*) mkdir -p "$arg" ;; esac
+    done
+}
+''')
+        result = subprocess.run(["bash", str(bootstrap), "--app", "work.example.com", "--preview", "preview.example.com",
+                                 "--repo", "https://github.com/owner/repo"],
+                                env=dict(os.environ, BASH_ENV=str(stubs), FIXTURE_ROOT=str(self.root),
+                                         CLOUDFLARE_API_TOKEN="fixture-dns-token"), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists(), "The upload delegated to the older server installer")
+        self.assertEqual((config / "app.env").read_text(), app)
+        self.assertIn("WORKER_TOKEN=" + token, (config / "worker.env").read_text())
+        self.assertNotIn(token, result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Installer runs on a Linux host")
+    def test_installer_recovers_either_missing_config_without_rotating_token(self):
+        install = (Path(__file__).resolve().parent.parent / "deploy/install.sh").read_text()
+        block = install[install.index("umask 077"):install.index("umask 022")]
+        for survivor in ("app", "worker"):
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                token = "a" * 64
+                original = f"WORKER_TOKEN={token}\nCUSTOM_SETTING=preserved\n"
+                (folder / (survivor + ".env")).write_text(original)
+                script = "set -euo pipefail\napp_host=work.example.com\npreview_host=preview.example.com\n" + block
+                script = script.replace("/etc/ai-workspace", directory).replace("python3 -", shlex.quote(sys.executable) + " -")
+                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CLOUDFLARE_API_TOKEN="dns-fixture"),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((folder / (survivor + ".env")).read_text(), original)
+                other = "worker" if survivor == "app" else "app"
+                self.assertIn("WORKER_TOKEN=" + token, (folder / (other + ".env")).read_text())
+                self.assertNotIn(token, result.stdout + result.stderr)
+                again = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+                self.assertEqual(again.returncode, 0, again.stderr)
+
 
 
 if __name__ == "__main__":

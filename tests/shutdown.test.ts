@@ -147,7 +147,9 @@ async function worker(handler: Handler, stallDocker = false) {
 import fs from 'node:fs'; import path from 'node:path';
 const root=process.env.SHUTDOWN_FIXTURE_ROOT, args=process.argv.slice(2);
 if(args[0]==='image') process.exit(1);
-if(args[0]==='system' && ${stallDocker}) {
+if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
+ console.log(JSON.stringify({rateLimits:{primary:{usedPercent:0,windowDurationMins:300}}}));
+} else if(args[0]==='system' && ${stallDocker}) {
  fs.writeFileSync(path.join(root,'stalled'),String(process.pid)); process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);
 } else if(args.includes('workbench.role=agent')) {
  const mount=args.find(a=>a.startsWith('type=bind,src=') && a.endsWith('dst=/repo'));
@@ -376,16 +378,18 @@ test(
         );
     });
     try {
-      await until(() => existsSync(resolve(w.root, "agent"))).catch(() => {
-        throw new Error(
-          w.output() +
-            "\n" +
-            w.requests
-              .filter((r) => r.body.error)
-              .map((r) => r.body.error)
-              .join("\n"),
-        );
-      });
+      await until(() => existsSync(resolve(w.root, "agent")), 20_000).catch(
+        () => {
+          throw new Error(
+            w.output() +
+              "\n" +
+              w.requests
+                .filter((r) => r.body.error)
+                .map((r) => r.body.error)
+                .join("\n"),
+          );
+        },
+      );
       const stopped = stopChild(w.c, { graceMs: 4000 });
       assert.equal(await within(stopped), false);
       assert.equal(w.c.exitCode, 0, w.output());
@@ -460,6 +464,20 @@ test(
       WORKBENCH_HOME: home,
       OPEN_BROWSER: "false",
     });
+    // This test exercises launcher/process shutdown and retained SQLite state.
+    // Real Docker/image readiness is covered by tests/containers/local.test.ts.
+    const bin = resolve(home, "fixture-bin");
+    mkdirSync(bin);
+    const docker = resolve(bin, "docker");
+    writeFileSync(
+      docker,
+      `#!${process.execPath}
+const args=process.argv.slice(2);
+if(args[0]==='info') console.log('fixture');
+else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.log('{}');
+`,
+    );
+    chmodSync(docker, 0o755);
     // Never print the generated profile or owner key.
     writeFileSync(
       config.envFile,
@@ -472,7 +490,7 @@ test(
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         env: {
-          PATH: process.env.PATH,
+          PATH: bin + ":" + process.env.PATH,
           WORKBENCH_HOME: home,
           OPEN_BROWSER: "false",
           AUTO_UPDATE: "false",

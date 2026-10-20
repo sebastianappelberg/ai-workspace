@@ -18,7 +18,35 @@ It asks for a Hetzner Cloud token (read & write) and a Cloudflare API token with
 4. when the repository is private, gives the server its own read-only deploy key (through `gh` when it is signed in, otherwise it shows the key to add);
 5. runs `deploy/install.sh` over SSH, handing it the DNS token on its input rather than a command line, and opens `https://work.example.com/setup` with the setup code.
 
-The receipt (`~/.config/ai-workspace/<app host>.json`, mode 0600) records every resource; running `up` again finishes an interrupted launch without creating anything twice. `launch.py status --receipt …` shows the server and health; `launch.py down --receipt … --confirm SERVER_ID` deletes exactly the receipt's server (with its disk and provider backups), firewall, SSH key and the DNS records still pointing at it. The cloud token never reaches the server, and nothing secret goes into cloud-init: session containers might read the provider's metadata service.
+The receipt (`~/.config/ai-workspace/<app host>.json`) records resource ownership and progress, without API tokens. Keep it. If a launch stops, rerun the **same `up` command** on the same computer: it reuses the server and other recorded resources, replaces the uploaded installer, and finishes installation. Existing receipts remain supported. It preserves installed settings and data. A per-receipt OS lock prevents simultaneous launch/teardown commands on that computer. New resources carry an installation-specific marker so a lost create response can be recovered without creating another server. An unresolved create is reported rather than blindly retried.
+
+On Windows, use your Python 3 command (`python` or `py -3`) and an existing SSH public key with its matching private key. For example, from PowerShell:
+
+```powershell
+python scripts/launch.py up --domain example.com --repo https://github.com/OWNER/REPO --ssh-key "$env:USERPROFILE\.ssh\id_rsa.pub"
+```
+
+If the key has a passphrase, load it into `ssh-agent` first. SSH uploads use UTF-8 bytes with Linux line endings on every platform, for both the shell script and the DNS token. Tokens are entered privately; the cloud token never reaches the server and nothing secret goes into cloud-init, which session containers might read through the provider's metadata service.
+
+Installation success means the application, worker and Caddy are active and local application health responds. DNS propagation and the first public HTTPS certificate may take longer. Check the server, application health and any unfinished step with:
+
+```sh
+python3 scripts/launch.py status --domain example.com
+```
+
+### Tear down
+
+```sh
+python3 scripts/launch.py down --domain example.com
+```
+
+It selects the same receipt, describes the permanent deletion of the server, its disk and provider backups, and asks once. Use `--app LABEL` for a nondefault app label. `--receipt PATH` is still available for status and teardown; the existing `--confirm SERVER_ID` remains supported, and `--yes` confirms noninteractively.
+
+Teardown removes the installation's server, owned firewall, cloud SSH key, primary IPs and DNS records, and its exact GitHub deploy key. Reused keys and DNS records, DNS records pointing elsewhere, resources reassigned to other servers and unrelated snapshots are preserved. GitHub key cleanup uses the authenticated `gh` CLI and the exact public key/ID, never a title alone. Legacy receipts recover that public key from the live server where possible. If automatic GitHub cleanup cannot run, remove that host's key under the repository's Settings → Deploy keys, then acknowledge it with `down --domain example.com --deploy-key-removed`.
+
+Cleanup progress is saved after each resource. A provider failure does not stop independent cleanup, including server removal, but the command exits unsuccessfully and retains the active receipt with the remaining work. Rerun the **same `down` command** to continue. Only confirmed missing resources count as already deleted; permission errors and exhausted retries are reported. Once cleanup finishes, the receipt is archived as `<app host>.removed.json`; running `down` again reports that it is already removed. A subsequent fresh `up` creates a new installation and a new SSH host-key pin while preserving the earlier audit files.
+
+Teardown covers launcher-owned resources. Your domain, provider accounts/API tokens, separately created snapshots, and the GitHub sign-in app created during browser setup remain under your control.
 
 ### Any other host
 

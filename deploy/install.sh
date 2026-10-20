@@ -45,8 +45,9 @@ apt=(apt-get -q -o DPkg::Lock::Timeout=900)
 "${apt[@]}" update
 "${apt[@]}" install -y ca-certificates curl git openssh-client python3 sqlite3 ufw xz-utils docker.io unattended-upgrades
 
-# Run from a checkout, or fetched alone (curl … | sudo bash -s -- …): then
-# clone the repository and continue with its own installer.
+# Run from a checkout, or fetched alone (curl … | sudo bash -s -- …).
+# Obtain the repository for its pinned tools and application release, but keep
+# executing this installer: an interrupted host may have an older checkout.
 source_repo=/opt/ai-workspace/source
 here=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || true)
 if [[ -z $repo && -n $here && -d $here/../.git ]]; then repo=$(git -C "$here/.." remote get-url origin); fi
@@ -65,9 +66,6 @@ if [[ ! -d $source_repo/.git ]]; then
         [[ ${#git_ssh[@]} == 0 ]] || { echo "Add this read-only deploy key to $repo, then run the installer again:" >&2; cat "$deploy_key.pub" >&2; }
         exit 1
     fi
-fi
-if [[ $here != "$source_repo/deploy" ]]; then
-    exec bash "$source_repo/deploy/install.sh" --app "$app_host" --preview "$preview_host" --repo "$repo"
 fi
 # shellcheck source=deploy/versions.env
 source "$source_repo/deploy/versions.env"
@@ -106,10 +104,27 @@ fi
 systemctl enable --now docker
 
 umask 077
+# Recover an interrupted first install from either side of the credential pair.
+# Never rotate an existing token or overwrite owner-customized configuration.
+worker_token=$(python3 - <<'PYTOKEN'
+from pathlib import Path
+import re, secrets
+values = set()
+for name in ("app", "worker"):
+    path = Path("/etc/ai-workspace") / (name + ".env")
+    if path.exists():
+        match = re.search(r"^WORKER_TOKEN=([a-f0-9]{64})$", path.read_text(), re.M)
+        if not match:
+            raise SystemExit(f"{path} is incomplete: restore its WORKER_TOKEN before retrying")
+        values.add(match[1])
+if len(values) > 1:
+    raise SystemExit("Application and worker credentials disagree; restore the matching configuration before retrying")
+print(next(iter(values)) if values else secrets.token_hex(32))
+PYTOKEN
+)
 if [[ ! -e /etc/ai-workspace/app.env ]]; then
-    worker_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
     # No GitHub settings: the owner creates the sign-in app in the browser.
-    cat > /etc/ai-workspace/app.env <<EOF
+    cat > /etc/ai-workspace/app.env.next <<EOF
 NODE_ENV=production
 PORT=3000
 APP_ORIGIN=https://$app_host
@@ -121,7 +136,10 @@ HOST_NOTICE_FILE=/var/lib/ai-workspace/host-update.json
 CODEX_MODEL=
 CLAUDE_MODEL=
 EOF
-    cat > /etc/ai-workspace/worker.env <<EOF
+    mv -f /etc/ai-workspace/app.env.next /etc/ai-workspace/app.env
+fi
+if [[ ! -e /etc/ai-workspace/worker.env ]]; then
+    cat > /etc/ai-workspace/worker.env.next <<EOF
 NODE_ENV=production
 WORKSPACE_URL=http://127.0.0.1:3000
 WORKER_TOKEN=$worker_token
@@ -132,6 +150,7 @@ CODEX_AUTH_FILE=/var/lib/workspace-worker/login/codex-auth.json
 CLAUDE_CREDENTIALS_FILE=/var/lib/workspace-worker/login/claude-credentials.json
 AGENT_IMAGE=workspace-agent:local
 EOF
+    mv -f /etc/ai-workspace/worker.env.next /etc/ai-workspace/worker.env
 fi
 if [[ ! -e /etc/ai-workspace/caddy.env ]]; then
     token=${CLOUDFLARE_API_TOKEN:-}
@@ -139,7 +158,8 @@ if [[ ! -e /etc/ai-workspace/caddy.env ]]; then
         read -r -s -p 'Cloudflare API token (Zone → Zone → Read and Zone → DNS → Edit, for this zone only): ' token < /dev/tty; echo
     done
     printf 'APP_HOST=%s\nPREVIEW_HOST=%s\nCLOUDFLARE_API_TOKEN=%s\n' \
-        "$app_host" "$preview_host" "$token" > /etc/ai-workspace/caddy.env
+        "$app_host" "$preview_host" "$token" > /etc/ai-workspace/caddy.env.next
+    mv -f /etc/ai-workspace/caddy.env.next /etc/ai-workspace/caddy.env
 fi
 chmod 0600 /etc/ai-workspace/*.env
 umask 022
@@ -180,7 +200,16 @@ PY
 fi
 
 bash "$source_repo/deploy/update.sh" --now
-systemctl enable --now ai-workspace-update.timer
+# update.sh can return early for an already selected revision. Finish a launch
+# interrupted between switching that revision and starting its services.
+# Starting an active systemd service leaves its existing process alone.
+systemctl enable --now ai-workspace
+for _ in $(seq 1 60); do
+    curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break
+    sleep 1
+done
+curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null
+systemctl enable --now ai-workspace-worker caddy ai-workspace-update.timer
 
 code_file=/var/lib/ai-workspace/workbench/setup-code
 for _ in $(seq 1 30); do [[ -f $code_file ]] && break; sleep 1; done
