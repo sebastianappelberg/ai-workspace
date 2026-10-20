@@ -73,6 +73,8 @@ export interface RuntimeState {
   previewTimeout?: string;
   /** Engine storage taken over from a ready copy; absent means the session's own name. */
   engineVolume?: string;
+  /** The repository's default branch the checkout was cloned from. */
+  defaultBranch?: string;
   /**
    * An archived session's containers, network, built image and data were
    * removed; preparation recreates them. (`released` marked the earlier
@@ -164,6 +166,8 @@ export class Runtime {
     this.transferStop.abort();
   }
   private locks = new Map<string, Promise<unknown>>();
+  /** The default branch a checkout was cloned from, until its state is saved. */
+  private clonedBranches = new Map<string, string>();
   private previewChecks = new Map<
     string,
     { controller: AbortController; promise: Promise<void> }
@@ -351,6 +355,12 @@ export class Runtime {
       return fn(mirror);
     });
   }
+  /** Takes the default branch `initialize` cloned, for the state it saves. */
+  private clonedBranch(id: string): { defaultBranch?: string } {
+    const defaultBranch = this.clonedBranches.get(id);
+    this.clonedBranches.delete(id);
+    return defaultBranch ? { defaultBranch } : {};
+  }
   async initialize(
     id: string,
     project: Project,
@@ -409,6 +419,15 @@ export class Runtime {
             : ""),
       );
       if (source) {
+        // Until the session branch exists, HEAD is the remote's default branch.
+        const cloned = await this.gitResult(id, [
+          "symbolic-ref",
+          "--quiet",
+          "--short",
+          "HEAD",
+        ]);
+        if (!cloned.code && cloned.stdout.trim())
+          this.clonedBranches.set(id, cloned.stdout.trim());
         await this.git(id, ["checkout", "-f", "HEAD", "--", "."]);
       } else if (
         !existing ||
@@ -480,6 +499,7 @@ export class Runtime {
           baseRevision: base,
           revision: base,
           branch: environment.branch,
+          ...this.clonedBranch(id),
           services: [],
           generation: 0,
           // Nothing runs yet; starting it later finds the checkout in place.
@@ -572,6 +592,9 @@ export class Runtime {
         publicPorts: state?.publicPorts,
         previewTimeout: state?.previewTimeout,
         engineVolume: state?.engineVolume,
+        ...(state?.defaultBranch
+          ? { defaultBranch: state.defaultBranch }
+          : this.clonedBranch(id)),
         preview: { status: "none" },
         startup,
       };

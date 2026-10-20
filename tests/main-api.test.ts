@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
+import { promptFor } from "../server/turn-context.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Job } from "../shared/types.ts";
 
@@ -53,6 +54,11 @@ function fixture() {
     },
     { call: async () => ({}) },
   );
+  const headers = {
+    origin: "http://localhost:3080",
+    "content-type": "application/json",
+    cookie: `${localOwnerCookie("http://localhost:3080")}=${localOwnerKey("worker-test")}`,
+  };
   const request = (
     path: string,
     body: unknown,
@@ -62,14 +68,13 @@ function fixture() {
     app.request("http://localhost:3080" + path, {
       method: "POST",
       headers: {
+        ...headers,
         origin,
-        "content-type": "application/json",
-        cookie: `${localOwnerCookie("http://localhost:3080")}=${localOwnerKey("worker-test")}`,
         ...(worker ? { authorization: "Bearer worker-test" } : {}),
       },
       body: JSON.stringify(body),
     });
-  return { store, domain, project, session, finish, request };
+  return { store, domain, project, session, finish, request, app, headers };
 }
 
 test("main merge APIs require an explicit owner request and an exact reviewed revision under the delivery writer", async () => {
@@ -352,6 +357,171 @@ test("merging code already on main replies without queuing integration until it 
       d.id,
     );
     assert.equal(f.domain.claim()!.execution.kind, "integration");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a failed integration on a master repository leaves turns runnable, and the retry learns and shows master", async () => {
+  const f = fixture();
+  try {
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      repositoryId: "repo",
+    });
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const failed = f.domain.claim()!;
+    assert.equal(failed.execution.kind, "integration");
+    f.domain.complete(failed.execution.id, failed.execution.leaseToken!, {
+      status: "failed",
+      output: "",
+      error: "fatal: couldn't find remote ref refs/heads/main",
+    });
+    assert.equal(f.store.require("deliveries", d.id).status, "blocked");
+    // The blocked merge does not stop ordinary work in the session.
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Fix the README",
+      attachments: [],
+      requestId: "edit",
+      mode: "build",
+    });
+    const turn = f.domain.claim()!;
+    assert.equal(turn.execution.kind, "turn");
+    assert.equal(turn.execution.deliveryId, undefined);
+    f.finish(turn);
+    f.domain.retryDeliveryReview(f.session.id, "local-owner", "retry");
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    const evidence = await f.request(
+      `/api/worker/executions/${integration.execution.id}/evidence`,
+      {
+        leaseToken: integration.execution.leaseToken,
+        integration: {
+          baseBranch: "master",
+          mainRevision: "c".repeat(40),
+          conflictPaths: [],
+        },
+      },
+      true,
+    );
+    assert.equal(evidence.status, 200);
+    assert.equal(f.store.require("deliveries", d.id).baseBranch, "master");
+    assert.match(
+      promptFor({
+        ...integration,
+        delivery: f.store.require("deliveries", d.id),
+      }),
+      /integrating and pushing to GitHub master\./,
+    );
+    assert.equal(
+      f.store.require("projects", f.project.id).repositories[0].defaultBranch,
+      "master",
+    );
+    // Editing the project's repositories keeps the learned branch.
+    const patched = await f.app.request(
+      `http://localhost:3080/api/projects/${f.project.id}`,
+      {
+        method: "PATCH",
+        headers: f.headers,
+        body: JSON.stringify({
+          repositories: [
+            {
+              id: "repo",
+              name: "owner/test",
+              remote: "https://github.com/owner/test",
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(patched.status, 200);
+    assert.equal(
+      f.store.require("projects", f.project.id).repositories[0].defaultBranch,
+      "master",
+    );
+    f.finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
+    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      status: "merged",
+    });
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Merge this into main",
+      attachments: [],
+      requestId: "chat",
+      mode: "build",
+    });
+    assert.match(
+      f.store.list("messages", { sessionId: f.session.id }).at(-1)!.content,
+      /Already on master at `aaaaaaa`/,
+    );
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Keep going",
+      attachments: [],
+      requestId: "more",
+      mode: "build",
+    });
+    f.finish(f.domain.claim()!, { revision: "e".repeat(40) });
+    f.domain.requestMerge(f.session.id, "local-owner", "changed");
+    const next = f.domain.claim()!;
+    assert.equal(next.execution.kind, "integration");
+    assert.match(
+      f.store.require("messages", next.execution.messageId).content,
+      /Integrate the latest GitHub master.*push directly to master/,
+    );
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a cloned default branch fills in an unknown repository branch, and only a merge's lookup replaces it", async () => {
+  const f = fixture();
+  try {
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      repositoryId: "repo",
+    });
+    const branch = () =>
+      f.store.require("projects", f.project.id).repositories[0].defaultBranch;
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Look around",
+      attachments: [],
+      requestId: "look",
+      mode: "build",
+    });
+    const turn = f.domain.claim()!;
+    const evidence = (body: object) =>
+      f.request(
+        `/api/worker/executions/${turn.execution.id}/evidence`,
+        { leaseToken: turn.execution.leaseToken, ...body },
+        true,
+      );
+    assert.equal((await evidence({ defaultBranch: "master" })).status, 200);
+    assert.equal(branch(), "master");
+    // A later clone of a stale copy never overrides what is known.
+    assert.equal((await evidence({ defaultBranch: "trunk" })).status, 200);
+    assert.equal(branch(), "master");
+    assert.equal((await evidence({ defaultBranch: "-x" })).status, 400);
+    f.finish(turn);
+    f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const integration = f.domain.claim()!;
+    assert.match(
+      f.store.require("messages", integration.execution.messageId).content,
+      /Integrate the latest GitHub master/,
+    );
+    await f.request(
+      `/api/worker/executions/${integration.execution.id}/evidence`,
+      {
+        leaseToken: integration.execution.leaseToken,
+        integration: {
+          baseBranch: "trunk",
+          mainRevision: "c".repeat(40),
+          conflictPaths: [],
+        },
+      },
+      true,
+    );
+    assert.equal(branch(), "trunk");
   } finally {
     f.store.close();
   }

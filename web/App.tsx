@@ -69,7 +69,7 @@ import {
   proposalMime,
   type ProposalAction,
 } from "../shared/workspace.ts";
-import { defaultDefinition } from "../shared/types.ts";
+import { baseBranch, defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
@@ -3613,7 +3613,12 @@ function Workbench({
             {s.status === "working" ? "Working" : s.status}
           </span>
           {!isWorkspace && (
-            <DeliveryActions path={path} view={view} action={action} />
+            <DeliveryActions
+              path={path}
+              view={view}
+              project={project}
+              action={action}
+            />
           )}
           <button
             onClick={() => setModelOpen(!modelOpen)}
@@ -4561,7 +4566,7 @@ function Workbench({
               <div>
                 <strong>
                   {view.delivery.mode === "merge_main"
-                    ? "Merge to main"
+                    ? `Merge to ${baseBranch(project, s, view.delivery)}`
                     : "Requested delivery"}
                 </strong>
                 <span>{view.delivery.status.replaceAll("_", " ")}</span>
@@ -4616,7 +4621,7 @@ function Workbench({
                   }
                 >
                   {view.delivery.mode === "merge_main"
-                    ? "Retry merge to main"
+                    ? `Retry merge to ${baseBranch(project, s, view.delivery)}`
                     : "Review and retry PR"}
                 </button>
               )}
@@ -5276,13 +5281,16 @@ function mergedToMain(view: SessionView) {
 function DeliveryActions({
   path,
   view,
+  project,
   action,
 }: {
   path: string;
   view: SessionView;
+  project: Project;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const s = view.session;
+  const branch = baseBranch(project, s);
   const busy =
     !!s.writer ||
     !!s.activeExecutionId ||
@@ -5350,28 +5358,28 @@ function DeliveryActions({
           </button>
           <p>
             Review and fix allows one repair and verifies the result. It does
-            not publish a PR. Merge to main integrates GitHub main, resolves
-            conflicts, reviews changed code, and pushes directly to main. A
-            passing review is reused for unchanged code.
+            not publish a PR. Merge to {branch} integrates GitHub {branch},
+            resolves conflicts, reviews changed code, and pushes directly to{" "}
+            {branch}. A passing review is reused for unchanged code.
           </p>
         </div>
       </details>
       <button
         className="merge-main"
-        aria-label="Merge to main"
+        aria-label={`Merge to ${branch}`}
         title={
           onMain
-            ? "Already on main; make new changes to merge again"
+            ? `Already on ${branch}; make new changes to merge again`
             : delivering
               ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
-              : "Integrate GitHub main, review changed code, and push to main"
+              : `Integrate GitHub ${branch}, review changed code, and push to ${branch}`
         }
         disabled={s.readOnly || !s.repositoryId || busy || delivering || onMain}
         onClick={() =>
           void action(() => api(path + "/merge", "POST", { requestId: uuid() }))
         }
       >
-        Merge<span className="merge-target"> to main</span>
+        Merge<span className="merge-target"> to {branch}</span>
       </button>
     </div>
   );

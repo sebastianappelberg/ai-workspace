@@ -1168,6 +1168,24 @@ export function createApp(
       }),
     };
   });
+  // The repository remembers its default branch for labels and later merges.
+  function learnDefaultBranch(s: Session, branch: string, current: boolean) {
+    const p = store.require("projects", s.projectId);
+    const repository = p.repositories.find((r) => r.id === s.repositoryId);
+    if (
+      !repository ||
+      repository.defaultBranch === branch ||
+      (repository.defaultBranch && !current)
+    )
+      return;
+    store.put("projects", {
+      ...p,
+      repositories: p.repositories.map((r) =>
+        r === repository ? { ...r, defaultBranch: branch } : r,
+      ),
+    });
+    store.event("project.updated", { id: p.id }, p.id);
+  }
   worker("evidence", (b, id) => {
     const e = domain.leased(id, b.leaseToken),
       s = store.require("sessions", e.sessionId);
@@ -1182,7 +1200,11 @@ export function createApp(
         );
         const value = store.put("deliveries", { ...d, ...b.integration });
         event(s, "delivery.updated", value);
+        if (b.integration.baseBranch)
+          learnDefaultBranch(s, b.integration.baseBranch, true);
       }
+      // A clone's branch only fills in an unknown one; a merge asks the remote.
+      if (b.defaultBranch) learnDefaultBranch(s, b.defaultBranch, false);
       if (b.environment) {
         store.put("environments", {
           ...env(s),

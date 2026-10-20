@@ -8,6 +8,7 @@ import {
   systemArtifactSchema,
 } from "../shared/artifacts.ts";
 import {
+  branchNameSchema,
   definitionSchema,
   definitionValidationSchema,
   executionContextSchema,
@@ -413,8 +414,11 @@ export const appCalls = {
         .object({
           mainRevision: revision,
           conflictPaths: z.array(z.string().max(1000)).max(1000),
+          baseBranch: branchNameSchema.optional(),
         })
         .optional(),
+      /** The default branch the session's checkout was cloned from. */
+      defaultBranch: branchNameSchema.optional(),
     }),
   ),
   projectDefinition: call<EnvironmentDefinition>()(

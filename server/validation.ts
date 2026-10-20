@@ -5,6 +5,11 @@ export const modelSchema = z.object({
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
 });
 export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
+/** A Git branch name as a repository's default branch (checked again by Git). */
+export const branchNameSchema = z
+  .string()
+  .max(255)
+  .regex(/^(?!-)[^\s:~^?*[\\]+$/);
 const variables = z
   .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(4000))
   .refine(

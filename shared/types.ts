@@ -104,7 +104,16 @@ export interface Project extends Entity {
   scope?: "workspace";
   instructions: string;
   documents: { id: string; name: string; content: string; version: number }[];
-  repositories: { id: string; remote: string; name: string }[];
+  repositories: {
+    id: string;
+    remote: string;
+    name: string;
+    /**
+     * The remote's default branch, which main merges integrate and push to.
+     * Learned when a merge resolves it; absent until then ("main" is shown).
+     */
+    defaultBranch?: string;
+  }[];
   /** Owner-requested GitHub provisioning, independent of development sessions. */
   repositoryCreation?: RepositoryCreationState;
   definition: EnvironmentDefinition;
@@ -419,6 +428,8 @@ export interface Delivery extends Entity {
   sessionId: string;
   requestedBy: string;
   mode?: "draft_pr" | "merge_main";
+  /** The repository's default branch a main merge integrated and pushes to. */
+  baseBranch?: string;
   mainRevision?: string;
   conflictPaths?: string[];
   awaitingStep?: "integration" | "repair";
@@ -648,3 +659,16 @@ export const workspaceDefinition = (): EnvironmentDefinition => ({
   ...defaultDefinition(),
   ports: [],
 });
+/**
+ * The branch a session's main merge targets: the delivery's integrated
+ * branch, else the repository's learned default branch, else "main".
+ */
+export const baseBranch = (
+  project: Pick<Project, "repositories">,
+  session: Pick<Session, "repositoryId">,
+  delivery?: Pick<Delivery, "baseBranch">,
+) =>
+  delivery?.baseBranch ??
+  project.repositories?.find((r) => r.id === session.repositoryId)
+    ?.defaultBranch ??
+  "main";

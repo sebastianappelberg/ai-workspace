@@ -323,7 +323,10 @@ async function runTurn(
     if (environmentError && !light)
       progress("Environment preparation failed", "error", environmentError);
     else if (prepared) progress("Workspace ready; starting the agent");
-    await evidence({ environment: report(state, environmentError) });
+    await evidence({
+      environment: report(state, environmentError),
+      ...(state.defaultBranch && { defaultBranch: state.defaultBranch }),
+    });
     const latestPreview = runtime.state(id);
     if (latestPreview?.preview?.attempt && latestPreview.status === "ready")
       await deps.publishPreview(id, latestPreview);
@@ -355,11 +358,13 @@ async function runTurn(
       );
       job.delivery = {
         ...job.delivery,
+        baseBranch: integration.baseBranch,
         mainRevision: integration.mainRevision,
         conflictPaths: integration.conflicts,
       };
       await evidence({
         integration: {
+          baseBranch: integration.baseBranch,
           mainRevision: integration.mainRevision,
           conflictPaths: integration.conflicts,
         },
@@ -368,8 +373,11 @@ async function runTurn(
       if (!integration.conflicts.length && !e.integrationReply) {
         const checkpoint = await runtime.checkpoint(
           id,
-          "Integrate main",
-          `Merge main into ${job.session.title}`.slice(0, 100),
+          `Integrate ${integration.baseBranch}`,
+          `Merge ${integration.baseBranch} into ${job.session.title}`.slice(
+            0,
+            100,
+          ),
         );
         await evidence({
           checkpoint,
@@ -385,8 +393,8 @@ async function runTurn(
         await complete({
           status: "succeeded",
           output: reusedReviewId
-            ? "Integrated main. The code matches the passing independent review; reusing it and proceeding to push."
-            : "Integrated the latest main. Proceeding to independent review before pushing.",
+            ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
+            : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
           revision: checkpoint.revision,
           mainRevision: integration.mainRevision,
           conflictPaths: [],

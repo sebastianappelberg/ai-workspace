@@ -19,6 +19,7 @@ import type {
   TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
+import { baseBranch } from "../shared/types.ts";
 const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
@@ -311,7 +312,7 @@ export function createWorkspace(
         action === "open_draft_pr"
           ? "Requested a draft PR for"
           : action === "merge_main"
-            ? "Requested a merge to main of"
+            ? `Requested a merge to ${baseBranch(store.require("projects", s.projectId), s)} of`
             : action === "review_fix"
               ? "Requested review and fix of"
               : "Retried the delivery review of"

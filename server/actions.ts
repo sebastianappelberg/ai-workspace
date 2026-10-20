@@ -321,6 +321,14 @@ export function createActions(
           return { ...d, version };
         });
       }
+      // A repository keeps the default branch a merge learned for its remote.
+      if (b.repositories)
+        b.repositories = b.repositories.map((r) => {
+          const known = p.repositories.find(
+            (x) => x.remote === r.remote,
+          )?.defaultBranch;
+          return known ? { ...r, defaultBranch: known } : r;
+        });
       // A definition the owner edits is theirs; turns no longer re-tune it.
       const edited =
         !!b.definition &&

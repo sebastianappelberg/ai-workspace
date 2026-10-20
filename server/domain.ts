@@ -23,7 +23,11 @@ import type {
   TokenUsage,
   ExecutionContext,
 } from "../shared/types.ts";
-import { defaultDefinition, workspaceDefinition } from "../shared/types.ts";
+import {
+  baseBranch,
+  defaultDefinition,
+  workspaceDefinition,
+} from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
 import { limitResetAt } from "../shared/quotas.ts";
@@ -78,7 +82,7 @@ function stoppedDeliveryError(d: Delivery, step?: Execution) {
 }
 export function inferIntent(text: string): Message["intent"] {
   if (
-    /^(?:(?:please|can you|could you)\s+)?merge\b[\s\S]*\b(?:into|to)\s+(?:the\s+)?main\b/i.test(
+    /^(?:(?:please|can you|could you)\s+)?merge\b[\s\S]*\b(?:into|to)\s+(?:the\s+)?(?:main|master|default\s+branch)\b/i.test(
       text.trim(),
     )
   )
@@ -750,7 +754,7 @@ export class Domain {
             projectId: s.projectId,
             sessionId: id,
             role: "assistant",
-            content: `Already on main at \`${last.revision.slice(0, 7)}\`; there are no new changes to merge.`,
+            content: `Already on ${baseBranch(this.store.require("projects", s.projectId), s, last)} at \`${last.revision.slice(0, 7)}\`; there are no new changes to merge.`,
             attachments: [],
             state: "complete",
             intent: "discuss",
@@ -759,6 +763,7 @@ export class Domain {
         }
         return last;
       }
+      const branch = baseBranch(this.store.require("projects", s.projectId), s);
       const m = messageId
         ? this.store.require("messages", messageId)
         : this.store.put("messages", {
@@ -768,7 +773,7 @@ export class Domain {
             role: "user",
             content:
               mode === "merge_main"
-                ? "Integrate the latest GitHub main, resolve conflicts, reuse a passing review for unchanged code or independently review and fix changes, then merge and push directly to main. Ask me if a decision is necessary."
+                ? `Integrate the latest GitHub ${branch}, resolve conflicts, reuse a passing review for unchanged code or independently review and fix changes, then merge and push directly to ${branch}. Ask me if a decision is necessary.`
                 : "Open a draft PR for the current session changes.",
             attachments: [],
             state: "queued",
@@ -818,11 +823,16 @@ export class Domain {
       error: undefined,
     });
     this.store.put("sessions", { ...s, writer: null, status: "idle" });
+    const branch = baseBranch(
+      this.store.require("projects", s.projectId),
+      s,
+      d,
+    );
     this.enqueue(
       { ...s, writer: null, status: "idle" },
       this.systemMessage(
         s,
-        "Main advanced. Integrate its latest changes, resolve conflicts, reuse the review only if code is unchanged, and continue the authorized main push.",
+        `GitHub ${branch} advanced. Integrate its latest changes, resolve conflicts, reuse the review only if code is unchanged, and continue the authorized ${branch} push.`,
         "merge",
       ),
       "integration",
@@ -1070,7 +1080,7 @@ export class Domain {
         role: "user",
         content:
           d.mode === "merge_main"
-            ? "Retry the requested main merge. Integrate current main, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result."
+            ? `Retry the requested merge to ${baseBranch(this.store.require("projects", s.projectId), s, d)}. Integrate its current state, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result.`
             : "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
         attachments: [],
         state: "queued",

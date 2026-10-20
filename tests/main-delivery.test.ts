@@ -15,7 +15,9 @@ import { command } from "../server/execution.ts";
 import {
   integrateMain,
   publishMain,
+  resolveBaseBranch,
   reusableMainReview,
+  symrefBranch,
 } from "../server/main-delivery.ts";
 import { Domain, inferIntent } from "../server/domain.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
@@ -24,7 +26,7 @@ import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
 import type { DeliveryTarget } from "../server/protocol.ts";
 import type { Squash } from "../server/main-delivery.ts";
 
-async function fixture() {
+async function fixture(branch = "main") {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
   const source = resolve(root, "source"),
     remote = resolve(root, "remote.git");
@@ -46,7 +48,7 @@ async function fixture() {
     assert.equal(result.code, 0, result.stderr);
     return result.stdout.trim();
   };
-  await git(["init", "-b", "main"]);
+  await git(["init", "-b", branch]);
   writeFileSync(resolve(source, "code.txt"), "base\n");
   await git(["add", "."]);
   await git(["commit", "-m", "Initial"]);
@@ -113,11 +115,146 @@ async function fixture() {
     writeFileSync(resolve(source, file), content);
     await git(["add", "."]);
     await git(["commit", "-m", "Upstream"]);
-    await git(["push", remote, "main"]);
+    await git(["push", remote, branch]);
     return git(["rev-parse", "HEAD"]);
   };
   return { root, source, remote, runtime, target, git, upstream };
 }
+
+test("a master-default repository prepares, integrates and publishes on master, never main", async () => {
+  const f = await fixture("master");
+  try {
+    // Session preparation checks the default branch out on the session branch.
+    const master = await f.git(["--git-dir", f.remote, "rev-parse", "master"]);
+    assert.equal(f.runtime.state("session")!.baseRevision, master);
+    assert.equal(
+      await f.runtime.git("session", ["symbolic-ref", "HEAD"]),
+      "refs/heads/workbench/session",
+    );
+    assert.equal(
+      readFileSync(resolve(f.runtime.repo("session"), "code.txt"), "utf8"),
+      "base\n",
+    );
+    // A stale recorded branch gives way to the remote's actual default.
+    f.target.project.repositories[0].defaultBranch = "main";
+    writeFileSync(resolve(f.runtime.repo("session"), "feature.txt"), "new\n");
+    await f.runtime.checkpoint("session", "Feature");
+    const theirs = await f.upstream("other.txt", "upstream\n");
+    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    assert.equal(integration.baseBranch, "master");
+    assert.equal(integration.mainRevision, theirs);
+    assert.deepEqual(integration.conflicts, []);
+    const candidate = await f.runtime.checkpoint("session", "Integration");
+    const ready: DeliveryTarget = {
+      ...f.target,
+      session: { ...f.target.session, writer: "delivery" as const },
+      delivery: {
+        ...f.target.delivery,
+        status: "ready" as const,
+        baseBranch: integration.baseBranch,
+        mainRevision: integration.mainRevision,
+        reviewedRevision: candidate.revision,
+      },
+    };
+    const refspecs: string[] = [];
+    const runner = f.runtime.run;
+    f.runtime.run = async (executable, args, options) => {
+      if (args.includes("push") || args.includes("fetch"))
+        refspecs.push(args.at(-1)!);
+      return runner(executable, args, options);
+    };
+    const result = await publishMain(
+      f.runtime,
+      ready,
+      "fixture",
+      async () => {},
+    );
+    assert.equal(result.status, "merged");
+    const revision = result.status === "merged" ? result.revision : "";
+    assert.ok(refspecs.includes(`${revision}:refs/heads/master`));
+    assert.ok(!refspecs.some((r) => r.includes("refs/heads/main")));
+    assert.equal(
+      await f.git(["--git-dir", f.remote, "rev-parse", "master"]),
+      revision,
+    );
+    assert.equal(
+      await f.git(["--git-dir", f.remote, "for-each-ref", "refs/heads/main"]),
+      "",
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a new session's checkout records the default branch it was cloned from", async () => {
+  const f = await fixture("master");
+  try {
+    const runner = f.runtime.run;
+    // Only the checkout's network needs Docker.
+    f.runtime.run = async (executable, args, options) =>
+      executable === "docker"
+        ? { code: 0, stdout: "", stderr: "" }
+        : runner(executable, args, options);
+    const session = { ...f.target.session, id: "fresh" };
+    const state = await f.runtime.checkout(
+      session,
+      {
+        ...f.target.environment,
+        sessionId: "fresh",
+        branch: "workbench/fresh",
+      },
+      f.target.project,
+      "fixture",
+    );
+    assert.equal(state.defaultBranch, "master");
+    assert.equal(f.runtime.state("fresh")!.defaultBranch, "master");
+    assert.equal(
+      await f.runtime.git("fresh", ["symbolic-ref", "HEAD"]),
+      "refs/heads/workbench/fresh",
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("the base branch comes from the remote's HEAD, then the recorded branch, then main, and must be a valid name", async () => {
+  assert.equal(
+    symrefBranch(`ref: refs/heads/master\tHEAD\n${"a".repeat(40)}\tHEAD\n`),
+    "master",
+  );
+  assert.equal(symrefBranch(`${"a".repeat(40)}\tHEAD\n`), undefined);
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-branch-"));
+  try {
+    const runtime = new Runtime({
+      root,
+      repositoryRoot: root,
+      image: "unused",
+    });
+    let advertised = "";
+    const runner = runtime.run;
+    runtime.run = async (executable, args, options) =>
+      args.includes("ls-remote")
+        ? { code: 0, stdout: advertised, stderr: "" }
+        : runner(executable, args, options);
+    const resolveWith = (known?: string) =>
+      resolveBaseBranch(runtime, "session", "remote", "token", known);
+    advertised = `${"a".repeat(40)}\tHEAD\n`;
+    assert.equal(await resolveWith("trunk"), "trunk");
+    assert.equal(await resolveWith(), "main");
+    advertised = `ref: refs/heads/release/1.x\tHEAD\n`;
+    assert.equal(await resolveWith("trunk"), "release/1.x");
+    advertised = `ref: refs/heads/bad..name\tHEAD\n`;
+    await assert.rejects(resolveWith(), /invalid default branch/);
+    runtime.run = async () => ({
+      code: 128,
+      stdout: "",
+      stderr: "fatal: could not read token from remote",
+    });
+    await assert.rejects(resolveWith(), /could not read \[redacted\]/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("main integration preserves unresolved conflicts until an explicit scoped resolution and records both parents", async () => {
   const f = await fixture();
@@ -634,6 +771,9 @@ test("merge requests are explicit, scoped, idempotent and respect writer and rea
       "merge",
     );
     assert.equal(inferIntent("How should we merge into main?"), "discuss");
+    assert.equal(inferIntent("Merge this into master"), "merge");
+    assert.equal(inferIntent("please merge to the default branch"), "merge");
+    assert.equal(inferIntent("How should we merge into master?"), "discuss");
     assert.throws(
       () => f.domain.requestMerge(f.session.id, "other-owner", "merge"),
       /not found/i,

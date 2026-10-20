@@ -16,12 +16,59 @@ const repository = (target: DeliveryTarget) => {
   return repo;
 };
 const trustedConfig = "[core]\n repositoryformatversion = 0\n bare = true\n";
+/** Used when the remote does not advertise its default branch. */
+export const fallbackBranch = "main";
+/** The branch `git ls-remote --symref <remote> HEAD` reports as the default. */
+export function symrefBranch(output: string) {
+  return /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(output)?.[1];
+}
+/**
+ * The remote's current default branch (e.g. `master`), which a main merge
+ * integrates and pushes to. A remote that does not advertise it falls back
+ * to the branch recorded on the repository, then to `main`.
+ */
+export async function resolveBaseBranch(
+  runtime: Runtime,
+  id: string,
+  remote: string,
+  token: string,
+  known?: string,
+) {
+  const result = await runtime.run(
+    "git",
+    [
+      ...gitCredentialArgs,
+      "-c",
+      "http.followRedirects=false",
+      "ls-remote",
+      "--symref",
+      remote,
+      "HEAD",
+    ],
+    { env: hostGitEnvironment(runtime.directory(id), token) },
+  );
+  ensure(
+    result.code === 0,
+    redact(
+      (result.stderr || result.stdout).split(token || "\0").join("[redacted]"),
+    ),
+  );
+  const branch = symrefBranch(result.stdout) ?? known ?? fallbackBranch;
+  // The name becomes part of a refspec; refuse anything Git would not accept.
+  const valid =
+    !branch.startsWith("-") &&
+    (await runtime.run("git", ["check-ref-format", `refs/heads/${branch}`]))
+      .code === 0;
+  ensure(valid, `GitHub reported an invalid default branch name`);
+  return branch;
+}
 async function fetchMain(
   runtime: Runtime,
   id: string,
   git: string,
   remote: string,
   token: string,
+  branch: string,
 ) {
   const result = await runtime.run(
     "git",
@@ -36,7 +83,7 @@ async function fetchMain(
       "fetch",
       "--no-tags",
       remote,
-      `+refs/heads/main:${mainRef}`,
+      `+refs/heads/${branch}:${mainRef}`,
     ],
     { env: hostGitEnvironment(runtime.directory(id), token) },
   );
@@ -53,7 +100,7 @@ async function fetchMain(
     "--verify",
     mainRef,
   ]);
-  ensure(head.code === 0, "GitHub main branch is unavailable");
+  ensure(head.code === 0, `GitHub branch ${branch} is unavailable`);
   return head.stdout.trim();
 }
 
@@ -69,12 +116,24 @@ export async function integrateMain(
     "No writer-authorized merge request",
     409,
   );
-  const remote = repository(target).remote;
+  const repo = repository(target);
   const id = target.session.id;
   const pending = await runtime.mergeHead(id);
+  // A merge awaiting resolution continues with the branch it started from.
+  const baseBranch =
+    pending && target.delivery.baseBranch
+      ? target.delivery.baseBranch
+      : await resolveBaseBranch(
+          runtime,
+          id,
+          repo.remote,
+          token,
+          target.delivery.baseBranch ?? repo.defaultBranch,
+        );
   const mainRevision =
-    pending || (await fetchSessionMain(runtime, id, remote, token));
-  return runtime.mergeMain(id, mainRevision);
+    pending ||
+    (await fetchSessionMain(runtime, id, repo.remote, token, baseBranch));
+  return { ...(await runtime.mergeMain(id, mainRevision)), baseBranch };
 }
 
 // Credentials only reach a fresh repository with trusted config, never the session's
@@ -85,6 +144,7 @@ async function fetchSessionMain(
   id: string,
   remote: string,
   token: string,
+  branch: string,
 ) {
   const git = resolve(runtime.directory(id), "main-fetch.git");
   rmSync(git, { recursive: true, force: true });
@@ -97,7 +157,14 @@ async function fetchSessionMain(
       resolve(git, "objects/info/alternates"),
       resolve(runtime.directory(id), "git", "objects") + "\n",
     );
-    const mainRevision = await fetchMain(runtime, id, git, remote, token);
+    const mainRevision = await fetchMain(
+      runtime,
+      id,
+      git,
+      remote,
+      token,
+      branch,
+    );
     await runtime.git(id, [
       "fetch",
       "--no-tags",
@@ -199,6 +266,16 @@ export async function publishMain(
     409,
   );
   const repo = repository(target);
+  // Push to the branch the reviewed code was integrated with.
+  const branch =
+    d.baseBranch ??
+    (await resolveBaseBranch(
+      runtime,
+      s.id,
+      repo.remote,
+      token,
+      repo.defaultBranch,
+    ));
   const git = resolve(runtime.directory(s.id), "main-delivery.git");
   rmSync(git, { recursive: true, force: true });
   try {
@@ -229,7 +306,14 @@ export async function publishMain(
         commitUrl: `${repo.remote.replace(/\.git$/, "")}/compare/${mainRevision}...${revision}`,
       };
     };
-    let remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
+    let remoteHead = await fetchMain(
+      runtime,
+      s.id,
+      git,
+      repo.remote,
+      token,
+      branch,
+    );
     // Reconcile a push whose response was lost, including later commits on main.
     if (
       d.squash?.reviewedRevision === reviewedRevision &&
@@ -314,12 +398,19 @@ export async function publishMain(
         git,
         "push",
         repo.remote,
-        `${revision}:refs/heads/main`,
+        `${revision}:refs/heads/${branch}`,
       ],
       { env: hostGitEnvironment(runtime.directory(s.id), token) },
     );
-    // A normal push rejects concurrent divergent updates; never overwrite main.
-    remoteHead = await fetchMain(runtime, s.id, git, repo.remote, token);
+    // A normal push rejects concurrent divergent updates; never overwrite the branch.
+    remoteHead = await fetchMain(
+      runtime,
+      s.id,
+      git,
+      repo.remote,
+      token,
+      branch,
+    );
     if (await ancestry(revision, remoteHead)) return await merged(revision);
     if (remoteHead !== mainRevision)
       return { status: "integrating" as const, mainRevision: remoteHead };
