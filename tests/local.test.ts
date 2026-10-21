@@ -316,3 +316,51 @@ test("the launcher opens the workspace with each platform's own browser opener",
       ["url.dll,FileProtocolHandler", url],
     ]);
 });
+
+test("the local launcher validates and forwards profile and shell container pids limits", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-pids-"));
+  try {
+    const defaults = loadLocal(root, {});
+    const profile = readFileSync(defaults.envFile, "utf8");
+    const environments = (parent: NodeJS.ProcessEnv = {}) =>
+      localEnvironments(loadLocal(root, parent), parent);
+    assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "1024");
+    assert.equal(environments().app.CONTAINER_PIDS_LIMIT, undefined);
+    writeFileSync(defaults.envFile, profile + "\nCONTAINER_PIDS_LIMIT=2048\n");
+    assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "2048");
+    assert.equal(
+      environments({ CONTAINER_PIDS_LIMIT: "4096" }).worker
+        .CONTAINER_PIDS_LIMIT,
+      "4096",
+    );
+    for (const value of [
+      "0",
+      "-1",
+      "1.5",
+      "NaN",
+      "Infinity",
+      "9007199254740992",
+      "bad",
+    ]) {
+      assert.throws(
+        () => environments({ CONTAINER_PIDS_LIMIT: value }),
+        /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
+      );
+      writeFileSync(
+        defaults.envFile,
+        profile + `\nCONTAINER_PIDS_LIMIT=${value}\n`,
+      );
+      assert.throws(
+        () => environments(),
+        /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
+      );
+      assert.equal(
+        environments({ CONTAINER_PIDS_LIMIT: "4096" }).worker
+          .CONTAINER_PIDS_LIMIT,
+        "4096",
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

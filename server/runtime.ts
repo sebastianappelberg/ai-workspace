@@ -30,7 +30,12 @@ import {
   sessionResources,
   type ResourceReport,
 } from "./resources.ts";
-import { command, pipeCommands, type WorkerConfig } from "./execution.ts";
+import {
+  command,
+  containerPidsArg,
+  pipeCommands,
+  type WorkerConfig,
+} from "./execution.ts";
 import type {
   Session,
   Environment,
@@ -649,7 +654,7 @@ export class Runtime {
               "--cap-drop=ALL",
               "--security-opt=no-new-privileges",
               "--memory=1024m",
-              "--pids-limit=256",
+              containerPidsArg(this.config),
               ...(volume
                 ? [
                     "--mount",
@@ -809,7 +814,7 @@ export class Runtime {
             runtimeUser,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            "--pids-limit=512",
+            containerPidsArg(this.config),
             "--memory=2048m",
             "--read-only",
             "--tmpfs",

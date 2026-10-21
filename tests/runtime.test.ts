@@ -3029,3 +3029,39 @@ test("the test command runs bounded in the runtime container, and a passing run 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("new runtimes and backing services share the worker pids limit", async () => {
+  for (const limit of [undefined, 2048]) {
+    const root = mkdtempSync(resolve(tmpdir(), "workbench-pids-"));
+    const docker = fakeDocker();
+    try {
+      const runtime = new Runtime(
+        {
+          root,
+          repositoryRoot: root,
+          image: "fixture",
+          containerPidsLimit: limit,
+        },
+        docker.run,
+      );
+      const definition = {
+        ...defaultDefinition(),
+        ports: [],
+        services: [{ name: "db", image: "postgres", environment: {} }],
+      };
+      const result = await runtime.prepareChecked(
+        fixtureSession("s", definition),
+      );
+      assert.equal(result.error, undefined);
+      for (const role of ["runtime", "db"]) {
+        const args = docker.started(`workbench-s-${role}`)!;
+        assert.deepEqual(
+          args.filter((arg) => arg.startsWith("--pids-limit=")),
+          [`--pids-limit=${limit ?? 1024}`],
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

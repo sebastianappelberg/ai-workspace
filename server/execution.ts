@@ -18,6 +18,8 @@ export interface WorkerConfig {
   root: string;
   repositoryRoot: string;
   image: string;
+  /** Finite process/thread limit for project containers; defaults to 1024. */
+  containerPidsLimit?: number;
   codexAuthFile?: string;
   claudeCredentialsFile?: string;
   deliveryToken?: string;
@@ -29,6 +31,15 @@ export interface WorkerConfig {
   engineImage?: string;
   /** Derives each runtime's WORKBENCH_OWNER_TOKEN (see server/auth.ts). */
   workerToken?: string;
+}
+/** Linux counts threads as well as processes against this container limit. */
+export function containerPidsLimit(value = 1024): number {
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new Error("CONTAINER_PIDS_LIMIT must be a positive safe integer");
+  return value;
+}
+export function containerPidsArg(config: WorkerConfig): string {
+  return `--pids-limit=${containerPidsLimit(config.containerPidsLimit)}`;
 }
 export function command(
   command: string,

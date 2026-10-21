@@ -6,6 +6,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { projectTmpfs, type Runtime } from "./runtime.ts";
 import {
+  containerPidsArg,
   harnessArgs,
   runWithCredentials,
   stopSubscriptionContainer,
@@ -145,7 +146,7 @@ export async function runHarness(
         `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        "--pids-limit=256",
+        containerPidsArg(o.config),
         "--memory=2048m",
         "--read-only",
         "--tmpfs",

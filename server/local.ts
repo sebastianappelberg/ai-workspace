@@ -4,7 +4,11 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
-import { command, loginContainerArgs } from "./execution.ts";
+import {
+  command,
+  containerPidsLimit,
+  loginContainerArgs,
+} from "./execution.ts";
 
 export interface LocalConfig {
   root: string;
@@ -17,6 +21,8 @@ export interface LocalConfig {
   repositoryRoot: string;
   loginHome: string;
   image: string;
+  /** Finite process/thread limit passed to the worker. */
+  containerPidsLimit: number;
   workerToken: string;
   codexAuthFile: string;
   claudeCredentialsFile: string;
@@ -54,7 +60,7 @@ export function setupLocal(home: string, autoUpdate = true): string {
   return path;
 }
 
-// Locations and addresses may also come from the launching environment, for
+// Locations, addresses and worker resource settings may also come from the launching environment, for
 // example a workbench started inside a session preview. Credentials never do.
 const relocatable = [
   "DATA_DIR",
@@ -66,6 +72,7 @@ const relocatable = [
   "WORKER_PUBLIC_URL",
   "PREVIEW_PORTS",
   "AGENT_IMAGE_UPDATE_HOURS",
+  "CONTAINER_PIDS_LIMIT",
   "AUTO_UPDATE",
   "OPEN_BROWSER",
 ];
@@ -123,6 +130,11 @@ export function loadLocal(
     repositoryRoot: resolve(home, env.REPOSITORY_ROOT || ".local/repositories"),
     loginHome: resolve(home, ".local/login"),
     image: env.AGENT_IMAGE || "workspace-agent:local",
+    containerPidsLimit: containerPidsLimit(
+      env.CONTAINER_PIDS_LIMIT === undefined
+        ? undefined
+        : Number(env.CONTAINER_PIDS_LIMIT),
+    ),
     workerToken: env.WORKER_TOKEN!,
     codexAuthFile: resolve(
       home,
@@ -204,6 +216,7 @@ export function localEnvironments(
     EXECUTION_DIR: config.executionDir,
     REPOSITORY_ROOT: config.repositoryRoot,
     AGENT_IMAGE: config.image,
+    CONTAINER_PIDS_LIMIT: String(config.containerPidsLimit),
     CODEX_AUTH_FILE: config.codexAuthFile,
     CLAUDE_CREDENTIALS_FILE: config.claudeCredentialsFile,
     DELIVERY_TOKEN: config.deliveryToken,

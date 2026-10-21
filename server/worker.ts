@@ -15,6 +15,7 @@ import { workerHealth } from "./worker-health.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
+  containerPidsLimit,
   credentialGeneration,
   recoverCredentials,
   stopSubscriptionContainer,
@@ -55,6 +56,11 @@ const config: WorkerConfig = {
   root: resolve(process.env.EXECUTION_DIR || "./data/workbench-runtime"),
   repositoryRoot: resolve(process.env.REPOSITORY_ROOT || "./repositories"),
   image: process.env.AGENT_IMAGE || "workspace-agent:local",
+  containerPidsLimit: containerPidsLimit(
+    process.env.CONTAINER_PIDS_LIMIT === undefined
+      ? undefined
+      : Number(process.env.CONTAINER_PIDS_LIMIT),
+  ),
   codexAuthFile: process.env.CODEX_AUTH_FILE,
   claudeCredentialsFile: process.env.CLAUDE_CREDENTIALS_FILE,
   deliveryToken: process.env.DELIVERY_TOKEN,

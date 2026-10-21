@@ -98,3 +98,27 @@ Code checkpoints restore Git code only. Development databases and caches live in
 Hetzner's daily backups cover the whole disk. For a consistent backup of your own, `deploy/backup.sh` stops the worker, session containers, application and Caddy, and backs up the application/runtime/login storage, configuration, releases, TLS material and the `workbench-*` Docker volumes; a filesystem backup of only SQLite does not include backing-service data. Restore trusted backups with `deploy/restore.sh` on an isolated host, verify SQLite integrity and volume contents, and rehearse owner authentication and preview isolation before starting the worker. `scripts/hetzner-lifecycle.py` snapshots, restores and retires a Hetzner server around such a rehearsal.
 
 Hosted acceptance requires the actual host, valid provider logins, and an explicitly selected disposable GitHub repository. It must include both providers, an interactive preview, warm reload, a backing database, terminal reconnect, and a reviewed draft PR. Do not claim hosted acceptance from local fixture tests.
+
+### Session process and thread limits
+
+The worker's `CONTAINER_PIDS_LIMIT` setting defaults to **1024** per agent,
+runtime (including setup, preview, commands and validation), and backing-service
+container. It must be a positive safe integer; zero, negative and fractional
+values are rejected. Linux counts each thread against this finite limit. This
+is a worker setting, not a project environment field. The local launcher reads
+it from `.env.local` or the launching shell (the shell takes precedence),
+validates it and forwards it only to the worker.
+
+Previously the Docker creation flags explicitly set 256 for Codex/Claude agent
+containers and backing services, and 512 for the runtime. Credential-only
+harness probes retain 256, file helpers retain 16, and the session-private
+Docker engine retains 8192. Trusted maintenance, login and engine-template
+builder containers have no explicit pids flag and follow the Docker daemon's
+default; there is no separate preview container.
+
+Restart the worker after changing the setting. It applies when containers are
+created: each new agent invocation picks it up, but existing runtime and service
+containers must be recreated while preserving their data volumes. Sleeping and
+waking only stops and starts these containers, so it does not update their
+limits. Images, dependency snapshots and engine data templates do not cache
+these Docker host options and need no rebuild.

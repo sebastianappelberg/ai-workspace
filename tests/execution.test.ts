@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
   command,
+  containerPidsArg,
+  containerPidsLimit,
   pipeCommands,
   stopSubscriptionContainer,
 } from "../server/execution.ts";
@@ -121,4 +123,15 @@ test("a timed-out Docker stop permits recovery only after termination is indepen
         /Cannot confirm/,
       );
   }
+});
+
+test("project container pids limits default to 1024 and always remain finite", () => {
+  const config = { root: "/unused", repositoryRoot: "/unused", image: "test" };
+  assert.equal(containerPidsArg(config), "--pids-limit=1024");
+  assert.equal(
+    containerPidsArg({ ...config, containerPidsLimit: 2048 }),
+    "--pids-limit=2048",
+  );
+  for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(() => containerPidsLimit(value), /positive safe integer/);
 });
