@@ -409,7 +409,12 @@ export function claudeConversation(
     );
   return tally.log();
 }
-export function parseProvider(harness: Provider, log: string): ProviderResult {
+/** `stderr` identifies a Codex sign-in that could not be refreshed. */
+export function parseProvider(
+  harness: Provider,
+  log: string,
+  stderr = "",
+): ProviderResult {
   let output = "",
     nativeId: string | undefined,
     failed = false,
@@ -485,6 +490,9 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
     failed = true;
     error ||= "Provider returned no response";
   }
+  // The worker already waited for any concurrent refresh before returning this.
+  if (failed && preInferenceAuthFailure(harness, log, stderr))
+    error = `${authRenewal(harness)}\n${error}`;
   const usage = meter.usage();
   // Placeholder errors carry no provider text, so limits are also read from raw output.
   const evidence = failed
@@ -503,9 +511,15 @@ export function parseProvider(harness: Provider, log: string): ProviderResult {
     ...(usage ? { usage } : {}),
   };
 }
-/** A retry must not replay inference or a tool. Require explicit zero API time
- * and usage, rather than interpreting missing metrics as zero. */
-export function preInferenceAuthFailure(harness: string, log: string): boolean {
+/** A retry must not replay inference or a tool. Claude must report explicit
+ * zero API time and usage, rather than missing metrics. Codex reports a spent
+ * refresh token only on stderr; its JSON may then show only errors. */
+export function preInferenceAuthFailure(
+  harness: string,
+  log: string,
+  stderr = "",
+): boolean {
+  if (harness === "codex") return codexRefreshFailure(log, stderr);
   if (harness !== "claude") return false;
   let failed = false;
   for (const line of log.split("\n")) {
@@ -550,6 +564,37 @@ export function preInferenceAuthFailure(harness: string, log: string): boolean {
   }
   return failed;
 }
+
+function codexRefreshFailure(log: string, stderr: string): boolean {
+  if (
+    !/Failed to refresh token: Your access token could not be refreshed/i.test(
+      stderr,
+    )
+  )
+    return false;
+  let failed = false;
+  for (const line of log.split("\n")) {
+    if (!line.trim()) continue;
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!event || typeof event !== "object" || Array.isArray(event))
+      return false;
+    if (event.type === "turn.failed") failed = true;
+    else if (event.type?.startsWith?.("item.")) {
+      if (event.item?.type !== "error") return false;
+    } else if (
+      !["thread.started", "turn.started", "error"].includes(event.type)
+    )
+      return false;
+  }
+  return failed;
+}
+const authRenewal = (harness: Provider) =>
+  `The ${harness === "codex" ? "Codex" : "Claude"} sign-in could not be refreshed. Sign in again in Settings → Subscriptions.`;
 
 export function progressEvent(
   harness: Provider,

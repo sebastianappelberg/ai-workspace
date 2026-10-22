@@ -491,6 +491,8 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           PATH: bin + ":" + process.env.PATH,
+          // npm needs a home; a runtime user without a passwd entry has none.
+          HOME: home,
           WORKBENCH_HOME: home,
           OPEN_BROWSER: "false",
           AUTO_UPDATE: "false",

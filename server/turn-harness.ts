@@ -281,11 +281,11 @@ export async function runHarness(
           title: `Subscription credentials · ${outcome.replaceAll("_", " ")}`,
           detail: JSON.stringify({ outcome, at: new Date().toISOString() }),
         }),
-      retry: (run) => preInferenceAuthFailure(e.harness, run.log),
+      retry: (run) => preInferenceAuthFailure(e.harness, run.log, stderr),
       interrupted: o.interrupted,
     },
   );
-  const result = parseProvider(e.harness, providerRun.log);
+  const result = parseProvider(e.harness, providerRun.log, stderr);
   result.nativeId ||= nativeId;
   result.output ||= latestReply;
   let usage: TokenUsage | undefined = providerRun.meter.usage();

@@ -174,10 +174,11 @@ async function titleFrom(
       stop: () => stopSubscriptionContainer(container.name, runner),
       report: (outcome) =>
         console.log(`Subscription title · ${run.harness} · ${outcome}`),
-      retry: (result) => preInferenceAuthFailure(run.harness, result.stdout),
+      retry: (result) =>
+        preInferenceAuthFailure(run.harness, result.stdout, result.stderr),
     },
   );
-  const reply = parseProvider(run.harness, result.stdout);
+  const reply = parseProvider(run.harness, result.stdout, result.stderr);
   if (result.code || reply.failed)
     throw new Error(reply.error || "Session title run failed");
   return { title: cleanTitle(reply.output), usage: reply.usage };

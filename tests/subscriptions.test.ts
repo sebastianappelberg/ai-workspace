@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  renameSync,
   symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +21,7 @@ import {
   runWithCredentials,
   type CredentialOutcome,
 } from "../server/execution.ts";
-import { preInferenceAuthFailure } from "../server/providers.ts";
+import { parseProvider, preInferenceAuthFailure } from "../server/providers.ts";
 
 function fixture(t: any) {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-subscriptions-"));
@@ -486,7 +487,9 @@ test("credential cleanup runs without a diagnostics callback", async (t) => {
   );
 });
 
-test("pre-inference authentication retries once only when the shared generation changes", async (t) => {
+const fast = { pollMs: 10, waitMs: 150 };
+
+test("pre-inference authentication retries at most twice after the shared generation changes", async (t) => {
   const f = fixture(t);
   let calls = 0;
   const outcomes: string[] = [];
@@ -497,7 +500,7 @@ test("pre-inference authentication retries once only when the shared generation 
     async (attempt) => {
       assert.equal(
         f.read(f.target).claudeAiOauth.accessToken,
-        attempt ? "fixture-access-owner-1" : "fixture-access-initial",
+        attempt ? `fixture-access-owner-${attempt}` : "fixture-access-initial",
       );
       f.write(f.source, f.auth(`owner-${++calls}`));
       return failedAuth();
@@ -505,11 +508,19 @@ test("pre-inference authentication retries once only when the shared generation 
     {
       retry: (log) => preInferenceAuthFailure("claude", log),
       report: (o) => outcomes.push(o),
+      timing: fast,
     },
   );
-  assert.equal(calls, 2);
-  assert.equal(outcomes.filter((o) => o === "supplied").length, 2);
-  calls = 0;
+  assert.equal(calls, 3);
+  assert.equal(outcomes.filter((o) => o === "supplied").length, 3);
+  assert.ok(!outcomes.includes("awaiting_refresh"));
+});
+
+test("a spent refresh token waits a bounded time for another run's refresh", async (t) => {
+  const f = fixture(t);
+  let calls = 0;
+  const outcomes: string[] = [];
+  const started = Date.now();
   await runWithCredentials(
     f.config,
     "claude",
@@ -518,9 +529,457 @@ test("pre-inference authentication retries once only when the shared generation 
       calls++;
       return failedAuth();
     },
-    { retry: (log) => preInferenceAuthFailure("claude", log) },
+    {
+      retry: (log) => preInferenceAuthFailure("claude", log),
+      report: (o) => outcomes.push(o),
+      timing: fast,
+    },
   );
   assert.equal(calls, 1);
+  assert.ok(Date.now() - started >= fast.waitMs);
+  assert.ok(outcomes.includes("awaiting_refresh"));
+  calls = 0;
+  await runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async (attempt) => {
+      calls++;
+      if (attempt) {
+        assert.equal(
+          f.read(f.target).claudeAiOauth.accessToken,
+          "fixture-access-concurrent",
+        );
+        return "recovered";
+      }
+      setTimeout(() => f.write(f.source, f.auth("concurrent")), 40);
+      return failedAuth();
+    },
+    {
+      retry: (log) => preInferenceAuthFailure("claude", log),
+      timing: { pollMs: 10, waitMs: 5000 },
+    },
+  );
+  assert.equal(calls, 2);
+});
+
+const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
+
+test("a running invocation's refresh is adopted before it exits", async (t) => {
+  const f = fixture(t);
+  const outcomes: CredentialOutcome[] = [];
+  const initial = f.read(f.source);
+  await runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async () => {
+      // Partly written or implausible copies are skipped, not rejected.
+      writeFileSync(f.target, '{"claudeAiOauth":');
+      await settle();
+      assert.deepEqual(f.read(f.source), initial);
+      const older = f.auth("older", initial.claudeAiOauth.expiresAt - 60_000);
+      f.write(f.target, older);
+      await settle();
+      assert.deepEqual(f.read(f.source), initial);
+      f.write(f.target, f.auth("running", Date.now() + 8 * 3600_000));
+      await settle();
+      assert.equal(
+        f.read(f.source).claudeAiOauth.accessToken,
+        "fixture-access-running",
+      );
+      assert.equal(f.read(f.source).ownerField, "preserve");
+      // A second refresh by the same run is followed as well.
+      f.write(f.target, f.auth("again", Date.now() + 9 * 3600_000));
+      await settle();
+      assert.equal(
+        f.read(f.source).claudeAiOauth.accessToken,
+        "fixture-access-again",
+      );
+    },
+    { report: (o) => outcomes.push(o), timing: fast },
+  );
+  assert.equal(outcomes.filter((o) => o === "adopted_running").length, 2);
+  assert.equal(outcomes.at(-1), "unchanged");
+});
+
+test("a running invocation never overwrites a new sign-in or another account", async (t) => {
+  const f = fixture(t);
+  await runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async () => {
+      const other = f.auth("other-account", Date.now() + 8 * 3600_000);
+      (other.claudeAiOauth as any).accountUuid = "other";
+      f.write(f.source, {
+        ...f.read(f.source),
+        claudeAiOauth: {
+          ...f.read(f.source).claudeAiOauth,
+          accountUuid: "owner",
+        },
+      });
+      f.write(f.target, other);
+      await settle();
+      assert.equal(
+        f.read(f.source).claudeAiOauth.accessToken,
+        "fixture-access-initial",
+      );
+      const owner = f.auth("signed-in");
+      f.write(f.source, owner);
+      f.write(f.target, f.auth("running", Date.now() + 8 * 3600_000));
+      await settle();
+      assert.deepEqual(f.read(f.source), owner);
+    },
+    { timing: fast },
+  );
+  assert.equal(
+    f.read(f.source).claudeAiOauth.accessToken,
+    "fixture-access-signed-in",
+  );
+});
+
+test(
+  "live adoption never follows a symbolic link in the run home",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const f = fixture(t);
+    const outside = resolve(f.root, "outside");
+    f.write(
+      resolve(outside, ".credentials.json"),
+      f.auth("outside", Date.now() + 8 * 3600_000),
+    );
+    const directory = resolve(f.home, ".claude");
+    await runWithCredentials(
+      f.config,
+      "claude",
+      f.home,
+      async () => {
+        // A linked credential directory, then a linked credential file.
+        renameSync(directory, `${directory}-real`);
+        symlinkSync(outside, directory);
+        await settle();
+        rmSync(directory);
+        renameSync(`${directory}-real`, directory);
+        rmSync(f.target);
+        symlinkSync(resolve(outside, ".credentials.json"), f.target);
+        await settle();
+        assert.equal(
+          f.read(f.source).claudeAiOauth.accessToken,
+          "fixture-access-initial",
+        );
+        rmSync(f.target);
+        f.write(f.target, { claudeAiOauth: f.read(f.source).claudeAiOauth });
+      },
+      { timing: fast },
+    );
+    assert.equal(
+      f.read(f.source).claudeAiOauth.accessToken,
+      "fixture-access-initial",
+    );
+  },
+);
+
+test(
+  "a directory swapped during a live read cannot redirect it",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const f = fixture(t);
+    const outside = resolve(f.root, "outside");
+    f.write(
+      resolve(outside, ".credentials.json"),
+      f.auth("outside", Date.now() + 9 * 3600_000),
+    );
+    const directory = resolve(f.home, ".claude");
+    let armed = false,
+      swapped = false;
+    // Swap the credential directory right after the worker checks or opens it.
+    const after = (path: unknown) => {
+      if (!armed || swapped || !String(path).endsWith("/.claude")) return;
+      swapped = true;
+      renameSync(directory, `${directory}-real`);
+      symlinkSync(outside, directory);
+    };
+    const open = fs.openSync,
+      lstat = fs.lstatSync;
+    const mocks = [
+      t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+        const fd = open(...args);
+        after(args[0]);
+        return fd;
+      }),
+      t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+        const info = lstat(...args);
+        after(args[0]);
+        return info;
+      }),
+    ];
+    syncBuiltinESMExports();
+    try {
+      await runWithCredentials(
+        f.config,
+        "claude",
+        f.home,
+        async () => {
+          f.write(f.target, f.auth("inside", Date.now() + 8 * 3600_000));
+          armed = true;
+          await settle();
+          assert.ok(swapped);
+          // Termination writeback would hide a redirected live read.
+          assert.equal(
+            f.read(f.source).claudeAiOauth.accessToken,
+            "fixture-access-inside",
+          );
+          rmSync(directory);
+          renameSync(`${directory}-real`, directory);
+        },
+        { timing: fast },
+      );
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(
+      f.read(f.source).claudeAiOauth.accessToken,
+      "fixture-access-inside",
+    );
+  },
+);
+
+test("an invocation interrupted while waiting for a refresh never starts", async (t) => {
+  const f = fixture(t);
+  f.write(f.source, f.auth("due", Date.now() + 60_000));
+  let release!: () => void;
+  const hold = new Promise<void>((done) => {
+    release = done;
+  });
+  const first = runWithCredentials(f.config, "claude", f.home, () => hold, {
+    timing: fast,
+  });
+  const waitingHome = resolve(f.root, "waiting");
+  let cancelled = false;
+  setTimeout(() => {
+    cancelled = true;
+  }, 30);
+  let calls = 0;
+  await assert.rejects(
+    runWithCredentials(
+      f.config,
+      "claude",
+      waitingHome,
+      async () => {
+        calls++;
+      },
+      { timing: { pollMs: 10, waitMs: 5000 }, interrupted: () => cancelled },
+    ),
+    /interrupted/,
+  );
+  assert.equal(calls, 0);
+  assert.equal(
+    fs.existsSync(resolve(waitingHome, ".claude", ".credentials.json")),
+    false,
+  );
+  release();
+  await first;
+});
+
+test("one invocation refreshes a due login while others wait for its refresh", async (t) => {
+  const f = fixture(t);
+  f.write(f.source, f.auth("due", Date.now() + 60_000));
+  let refreshed!: () => void;
+  const refresh = new Promise<void>((done) => {
+    refreshed = done;
+  });
+  const order: string[] = [];
+  const outcomes: CredentialOutcome[] = [];
+  const first = runWithCredentials(
+    f.config,
+    "claude",
+    f.home,
+    async () => {
+      order.push("first");
+      await refresh;
+      f.write(f.target, f.auth("refreshed", Date.now() + 8 * 3600_000));
+      await settle();
+      order.push("first-done");
+    },
+    { timing: { pollMs: 10, waitMs: 5000 } },
+  );
+  const titleHome = resolve(f.root, "title");
+  const second = runWithCredentials(
+    f.config,
+    "claude",
+    titleHome,
+    async () => {
+      order.push("second");
+      assert.equal(
+        f.read(resolve(titleHome, ".claude", ".credentials.json")).claudeAiOauth
+          .accessToken,
+        "fixture-access-refreshed",
+      );
+    },
+    {
+      report: (o) => outcomes.push(o),
+      timing: { pollMs: 10, waitMs: 5000 },
+    },
+  );
+  await settle(30);
+  assert.deepEqual(order, ["first"]);
+  refreshed();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ["first", "second", "first-done"]);
+  assert.equal(outcomes[0], "awaiting_refresh");
+});
+
+test("waiting for another invocation's refresh is bounded", async (t) => {
+  const f = fixture(t);
+  f.write(f.source, f.auth("due", Date.now() + 60_000));
+  let release!: () => void;
+  const hold = new Promise<void>((done) => {
+    release = done;
+  });
+  const first = runWithCredentials(f.config, "claude", f.home, () => hold, {
+    timing: fast,
+  });
+  const started = Date.now();
+  await runWithCredentials(
+    f.config,
+    "claude",
+    resolve(f.root, "second"),
+    async () => {
+      assert.ok(Date.now() - started >= fast.waitMs);
+    },
+    { timing: fast },
+  );
+  release();
+  await first;
+});
+
+test("a pre-inference authentication failure asks for a new sign-in", () => {
+  const result = parseProvider("claude", failedAuth());
+  assert.ok(result.failed);
+  assert.match(
+    result.error!,
+    /^The Claude sign-in could not be refreshed\. Sign in again in Settings → Subscriptions\.\nFailed to authenticate: OAuth session expired/,
+  );
+});
+
+// Captured from Codex 0.163 refreshing against a fixture token endpoint that
+// reports a reused refresh token; the refusal appears only on stderr.
+const codexLog = [
+  { type: "thread.started", thread_id: "fixture-thread" },
+  {
+    type: "item.completed",
+    item: { id: "item_0", type: "error", message: "Model metadata not found" },
+  },
+  { type: "turn.started" },
+  { type: "error", message: "Reconnecting... 1/5 (unauthorized (401))" },
+  { type: "turn.failed", error: { message: "unauthorized (401)" } },
+]
+  .map((e) => JSON.stringify(e))
+  .join("\n");
+const codexStderr =
+  "2026-10-22T11:43:34.632254Z ERROR codex_login::auth::manager: Failed to refresh token: Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.\n";
+
+test("Codex pre-inference refresh failures are recognized only without work", () => {
+  assert.ok(preInferenceAuthFailure("codex", codexLog, codexStderr));
+  assert.equal(preInferenceAuthFailure("codex", codexLog, ""), false);
+  assert.equal(preInferenceAuthFailure("codex", codexLog), false);
+  for (const extra of [
+    { type: "item.completed", item: { type: "agent_message", text: "hi" } },
+    { type: "item.started", item: { type: "command_execution" } },
+    { type: "turn.completed", usage: { input_tokens: 1 } },
+  ])
+    assert.equal(
+      preInferenceAuthFailure(
+        "codex",
+        `${codexLog}\n${JSON.stringify(extra)}`,
+        codexStderr,
+      ),
+      false,
+    );
+  assert.equal(
+    preInferenceAuthFailure("codex", `not json\n${codexLog}`, codexStderr),
+    false,
+  );
+  assert.match(
+    parseProvider("codex", codexLog, codexStderr).error!,
+    /^The Codex sign-in could not be refreshed\./,
+  );
+});
+
+function codexFixture(t: any) {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-codex-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = resolve(root, "login", "auth.json");
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture",
+    codexAuthFile: source,
+  };
+  const home = resolve(root, "home");
+  const target = resolve(home, ".codex", "auth.json");
+  const jwt = (exp: number) =>
+    `e30.${Buffer.from(JSON.stringify({ exp: Math.floor(exp / 1000) })).toString("base64url")}.sig`;
+  const auth = (name: string, exp: number, refreshed = Date.now()) => ({
+    auth_mode: "chatgpt",
+    tokens: {
+      access_token: jwt(exp),
+      refresh_token: `fixture-refresh-${name}`,
+      account_id: "fixture-account",
+    },
+    last_refresh: new Date(refreshed).toISOString(),
+  });
+  const write = (path: string, value: unknown) => {
+    mkdirSync(resolve(path, ".."), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  };
+  const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+  return { root, source, config, home, target, auth, write, read };
+}
+
+test("Codex refreshes are adopted mid-run and a due login is refreshed once", async (t) => {
+  const f = codexFixture(t);
+  f.write(
+    f.source,
+    f.auth("due", Date.now() + 60_000, Date.now() - 8 * 86_400_000),
+  );
+  const order: string[] = [];
+  const timing = { pollMs: 10, waitMs: 5000 };
+  const first = runWithCredentials(
+    f.config,
+    "codex",
+    f.home,
+    async () => {
+      order.push("first");
+      await settle(30);
+      f.write(f.target, f.auth("refreshed", Date.now() + 3600_000));
+      await settle();
+      order.push("first-done");
+    },
+    { timing },
+  );
+  const quotaHome = resolve(f.root, "quota");
+  const second = runWithCredentials(
+    f.config,
+    "codex",
+    quotaHome,
+    async () => {
+      order.push("second");
+      assert.equal(
+        f.read(resolve(quotaHome, ".codex", "auth.json")).tokens.refresh_token,
+        "fixture-refresh-refreshed",
+      );
+    },
+    { timing },
+  );
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ["first", "second", "first-done"]);
+  assert.equal(
+    f.read(f.source).tokens.refresh_token,
+    "fixture-refresh-refreshed",
+  );
 });
 
 test("authentication retry refuses missing metrics, inference, tool activity, and cancellation", async (t) => {

@@ -10,6 +10,10 @@ import {
   lstatSync,
   readdirSync,
   existsSync,
+  openSync,
+  fstatSync,
+  closeSync,
+  constants,
 } from "node:fs";
 import { dirname, resolve, relative, sep } from "node:path";
 import { pipeline } from "node:stream";
@@ -193,6 +197,48 @@ const readAuth = (path: string, owned = true): Auth | undefined => {
     return undefined;
   }
 };
+/**
+ * Reads a credential file from a home its agent can still change. Each step
+ * opens one name relative to the previous directory descriptor, refusing
+ * symbolic links, so a directory swapped during traversal cannot redirect the
+ * read. Linux reaches a descriptor's directory through /proc; elsewhere there
+ * is no live read and the refresh is adopted once the run stops.
+ */
+function readRunningAuth(home: string, file: string): Auth | undefined {
+  if (process.platform !== "linux") return undefined;
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } = constants;
+  const opened: number[] = [];
+  const open = (path: string, flags: number) => {
+    const fd = openSync(path, flags | O_RDONLY | O_NOFOLLOW);
+    opened.push(fd);
+    return fd;
+  };
+  try {
+    const parts = file.split("/");
+    let directory = open(resolve(home), O_DIRECTORY);
+    for (const part of parts.slice(0, -1))
+      directory = open(`/proc/self/fd/${directory}/${part}`, O_DIRECTORY);
+    const fd = open(`/proc/self/fd/${directory}/${parts.at(-1)}`, O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.nlink !== 1 || info.size > 1_000_000) return;
+    return JSON.parse(readFileSync(fd, "utf8"));
+  } catch {
+    return undefined;
+  } finally {
+    for (const fd of opened.reverse()) closeSync(fd);
+  }
+}
+// The unverified `exp` claim of a JWT access token, used only to time refreshes.
+function tokenExpiry(token: unknown): number {
+  try {
+    const exp = JSON.parse(
+      Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"),
+    ).exp;
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
 // Expiry is a plausibility check, not an ordering of logins. Refresh writeback
 // must belong to the exact shared login supplied to that invocation.
 const subscriptions = {
@@ -212,6 +258,7 @@ const subscriptions = {
       last_refresh: auth.last_refresh,
     }),
     refreshedAt: (auth: Auth) => Date.parse(auth.last_refresh) || 0,
+    expiresAt: (auth: Auth) => tokenExpiry(auth.tokens?.access_token),
     sameAccount: (a: Auth, b: Auth) =>
       a.tokens?.account_id === b.tokens?.account_id,
     horizon: 5 * 60_000,
@@ -227,12 +274,29 @@ const subscriptions = {
       "Only Claude subscription authentication is supported; no paid API fallback",
     forHome: (auth: Auth) => ({ claudeAiOauth: auth.claudeAiOauth }),
     refreshedAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
+    expiresAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
     sameAccount: (a: Auth, b: Auth) =>
       !a.claudeAiOauth?.accountUuid ||
       a.claudeAiOauth.accountUuid === b.claudeAiOauth?.accountUuid,
     horizon: 2 * 24 * 60 * 60_000,
   },
 };
+function plausibleRefresh(harness: Provider, login: Auth, refreshed: Auth) {
+  const subscription = subscriptions[harness];
+  const at = subscription.refreshedAt(refreshed);
+  return (
+    Number.isFinite(at) &&
+    at > 0 &&
+    !(harness === "claude" && at <= Date.now()) &&
+    at <= Date.now() + subscription.horizon &&
+    !(
+      harness === "claude" &&
+      (typeof refreshed.claudeAiOauth?.refreshToken !== "string" ||
+        !refreshed.claudeAiOauth.refreshToken)
+    ) &&
+    subscription.sameAccount(login, refreshed)
+  );
+}
 type Receipt = {
   version: 1 | 2;
   harness: Provider;
@@ -252,7 +316,11 @@ export type CredentialOutcome =
   | "shared_login_changed"
   | "invalid_refresh"
   | "termination_unconfirmed"
-  | "writeback_failed";
+  | "writeback_failed"
+  // A running invocation's refresh became the shared login.
+  | "adopted_running"
+  // Another invocation is refreshing the shared login; this one waits for it.
+  | "awaiting_refresh";
 export type CredentialReport = (outcome: CredentialOutcome) => void;
 // These fingerprints stay in trusted runtime storage; never send them to
 // diagnostics, agent homes, provider arguments, or logs.
@@ -359,17 +427,7 @@ export function returnCredentials(
       rmSync(file, { force: true });
       return "unchanged";
     }
-    const at = subscription.refreshedAt(refreshed);
-    if (
-      !Number.isFinite(at) ||
-      at <= 0 ||
-      (harness === "claude" && at <= Date.now()) ||
-      at > Date.now() + subscription.horizon ||
-      (harness === "claude" &&
-        (typeof refreshed.claudeAiOauth?.refreshToken !== "string" ||
-          !refreshed.claudeAiOauth.refreshToken)) ||
-      !subscription.sameAccount(login, refreshed)
-    ) {
+    if (!plausibleRefresh(harness, login, refreshed)) {
       rmSync(file, { force: true });
       return "invalid_refresh";
     }
@@ -385,6 +443,55 @@ export function returnCredentials(
   } catch {
     // Keep the receipt so startup can retry a failed persistence operation.
     return "writeback_failed";
+  }
+}
+/**
+ * Adopts a refresh while its invocation still runs. Refresh tokens rotate, so
+ * every other run would otherwise start from a revoked token until this one
+ * exits. The same fences as returnCredentials apply, and the refresh must be
+ * newer than the shared login; a copy that is unreadable or implausible may be
+ * partly written and is checked again later. Returns the adopted generation.
+ */
+export function adoptRunningCredentials(
+  config: WorkerConfig,
+  harness: Provider,
+  home: string,
+): string | undefined {
+  const subscription = subscriptions[harness];
+  const path = subscription.source(config);
+  try {
+    const file = receiptFile(config, harness, home);
+    const receipt = readReceipt(file);
+    const login = path && readAuth(path);
+    if (
+      !receipt ||
+      receipt.terminated !== false ||
+      !login ||
+      !path ||
+      resolve(path) !== receipt.source ||
+      receipt.harness !== harness ||
+      resolve(home) !== receipt.home ||
+      fingerprint(subscription.forHome(login)) !== receipt.generation
+    )
+      return;
+    const refreshed = readRunningAuth(home, subscription.file);
+    if (!refreshed || !subscription.valid(refreshed)) return;
+    const generation = fingerprint(subscription.forHome(refreshed));
+    if (
+      generation === receipt.generation ||
+      !plausibleRefresh(harness, login, refreshed) ||
+      subscription.refreshedAt(refreshed) <= subscription.refreshedAt(login) ||
+      credentialGeneration(config, harness) !== receipt.generation
+    )
+      return;
+    // Shared login first: if the receipt update is lost, recovery sees a
+    // changed shared login and keeps it rather than reverting it.
+    writeAtomic(path, { ...login, ...subscription.forHome(refreshed) });
+    writeAtomic(file, { ...receipt, version: 2, generation });
+    return generation;
+  } catch {
+    // The receipt stays; termination writeback and recovery retry adoption.
+    return;
   }
 }
 export function credentials(
@@ -488,8 +595,86 @@ export async function recoverHomeCredentials(
   }
 }
 
+export interface CredentialTiming {
+  /** How often a running invocation's home is checked for a refresh. */
+  pollMs: number;
+  /** Longest wait for another invocation's refresh before going ahead. */
+  waitMs: number;
+  /** A shared access token this close to expiry is refreshed by one run at a time. */
+  dueMs: number;
+}
+export const credentialTiming: CredentialTiming = {
+  pollMs: 2000,
+  waitMs: 60_000,
+  dueMs: 5 * 60_000,
+};
+// The invocation per provider expected to refresh a due shared login. Others
+// wait for its refresh instead of spending the same rotating refresh token.
+const refreshing = new Map<Provider, { key: string; generation: string }>();
+function refreshDue(config: WorkerConfig, harness: Provider, dueMs: number) {
+  const subscription = subscriptions[harness];
+  const path = subscription.source(config);
+  const login = path && readAuth(path);
+  const at = login ? subscription.expiresAt(login) : 0;
+  return at > 0 && at - Date.now() < dueMs;
+}
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** Waits until the shared login no longer has `generation`; false on timeout. */
+async function sharedLoginChanges(
+  config: WorkerConfig,
+  harness: Provider,
+  generation: string,
+  timing: CredentialTiming,
+  interrupted?: () => boolean,
+) {
+  for (const deadline = Date.now() + timing.waitMs; ; ) {
+    if (credentialGeneration(config, harness) !== generation) return true;
+    if (Date.now() >= deadline || interrupted?.()) return false;
+    await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+/** Takes the provider's refresh turn when its shared login is due. False while
+ * another invocation holds the turn for the current shared login. */
+function takeRefreshTurn(
+  config: WorkerConfig,
+  harness: Provider,
+  key: string,
+  dueMs: number,
+) {
+  const generation = credentialGeneration(config, harness);
+  if (!generation || !refreshDue(config, harness, dueMs)) return true;
+  const holder = refreshing.get(harness);
+  if (holder && holder.key !== key && holder.generation === generation)
+    return false;
+  refreshing.set(harness, { key, generation });
+  return true;
+}
+/** Waits a bounded time for the refresh turn; then goes ahead without it. */
+async function awaitRefreshTurn(
+  config: WorkerConfig,
+  harness: Provider,
+  key: string,
+  timing: CredentialTiming,
+  interrupted?: () => boolean,
+) {
+  for (const deadline = Date.now() + timing.waitMs; ; ) {
+    await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
+    if (
+      takeRefreshTurn(config, harness, key, timing.dueMs) ||
+      Date.now() >= deadline ||
+      interrupted?.()
+    )
+      return;
+  }
+}
+function releaseRefreshTurn(harness: Provider | "system", key?: string) {
+  if (harness !== "system" && key && refreshing.get(harness)?.key === key)
+    refreshing.delete(harness);
+}
+
 /** Normal returns must mean the provider container has terminated. On exceptions
- * stop it first; never adopt credentials from a process that can still refresh. */
+ * stop it first. While it runs, only a plausible newer refresh is adopted (see
+ * adoptRunningCredentials); everything else waits for termination. */
 export async function runWithCredentials<T>(
   config: WorkerConfig,
   harness: Provider | "system",
@@ -502,8 +687,10 @@ export async function runWithCredentials<T>(
     report?: CredentialReport;
     retry?: (value: T) => boolean;
     interrupted?: () => boolean;
+    timing?: Partial<CredentialTiming>;
   } = {},
 ): Promise<T> {
+  const timing = { ...credentialTiming, ...options.timing };
   const report: CredentialReport = (outcome) => {
     try {
       options.report?.(outcome);
@@ -536,16 +723,44 @@ export async function runWithCredentials<T>(
     for (let attempt = 0; ; attempt++) {
       if (options.interrupted?.())
         throw new Error("Provider invocation interrupted");
-      const generation = credentials(config, harness, home, report, {
+      // Synchronous unless it must wait, so the run starts in this tick.
+      if (
+        harness !== "system" &&
+        key &&
+        !takeRefreshTurn(config, harness, key, timing.dueMs)
+      ) {
+        report("awaiting_refresh");
+        await awaitRefreshTurn(
+          config,
+          harness,
+          key,
+          timing,
+          options.interrupted,
+        );
+        // A stop during the wait found no container; never start one after it.
+        if (options.interrupted?.())
+          throw new Error("Provider invocation interrupted");
+      }
+      let generation = credentials(config, harness, home, report, {
         container: options.container,
         terminated: false,
       });
+      let watch: ReturnType<typeof setInterval> | undefined;
       let terminated = false;
       let result: T;
       try {
+        if (harness !== "system")
+          watch = setInterval(() => {
+            const adopted = adoptRunningCredentials(config, harness, home);
+            if (!adopted) return;
+            generation = adopted;
+            releaseRefreshTurn(harness, key);
+            report("adopted_running");
+          }, timing.pollMs);
         result = await run(attempt);
         terminated = true;
       } catch (error) {
+        clearInterval(watch);
         try {
           if (options.stop) {
             await options.stop();
@@ -557,6 +772,8 @@ export async function runWithCredentials<T>(
         if (!terminated) report("termination_unconfirmed");
         throw error;
       } finally {
+        clearInterval(watch);
+        releaseRefreshTurn(harness, key);
         if (terminated) {
           try {
             if (harness !== "system")
@@ -567,17 +784,34 @@ export async function runWithCredentials<T>(
           }
         }
       }
+      // A run that failed before inference because its refresh token was
+      // spent waits for the run that refreshed it, then starts again.
       if (
-        attempt ||
-        options.interrupted?.() ||
-        !options.retry?.(result) ||
+        attempt >= 2 ||
+        harness === "system" ||
         !generation ||
-        !credentialGeneration(config, harness) ||
-        credentialGeneration(config, harness) === generation
+        options.interrupted?.() ||
+        !options.retry?.(result)
       )
+        return result;
+      if (credentialGeneration(config, harness) === generation) {
+        report("awaiting_refresh");
+        if (
+          !(await sharedLoginChanges(
+            config,
+            harness,
+            generation,
+            timing,
+            options.interrupted,
+          ))
+        )
+          return result;
+      }
+      if (!credentialGeneration(config, harness) || options.interrupted?.())
         return result;
     }
   } finally {
+    releaseRefreshTurn(harness, key);
     if (key) activeCredentialHomes.delete(key);
   }
 }
