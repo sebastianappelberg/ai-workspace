@@ -35,7 +35,8 @@ test("workspace UI colors come only from the theme", () => {
   const css = readFileSync("web/style.css", "utf8");
   for (const [, name] of css.matchAll(/var\(--([a-z-]+)/g))
     assert.ok(
-      name === "mono" || themeColors.some((c) => c.name === name),
+      ["mono", "display"].includes(name) ||
+        themeColors.some((c) => c.name === name),
       `style.css uses unknown color --${name}`,
     );
 });

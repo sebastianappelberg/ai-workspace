@@ -1,10 +1,15 @@
-@import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap");
+/* DM Sans and Manrope are self-hosted from @fontsource-variable (web/main.tsx). */
 :root {
-  font-family: "DM Sans", system-ui, sans-serif;
+  font-family: "DM Sans Variable", "DM Sans", system-ui, sans-serif;
   color: var(--ink);
   background: var(--bg);
   font-synthesis: none;
-  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  /* iOS keeps our type sizes in landscape instead of inflating them. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --display: "Manrope Variable", Manrope, system-ui, sans-serif;
 }
 * {
   box-sizing: border-box;
@@ -47,12 +52,27 @@ button {
   padding: 8px 12px;
   transition: background 0.12s;
 }
-button:hover {
-  background: var(--surface-hover);
+/* Touch screens keep :hover after a tap, so hover styles need a real pointer. */
+@media (hover: hover) {
+  button:hover {
+    background: var(--surface-hover);
+  }
 }
 button:disabled {
   cursor: default;
   opacity: 0.45;
+}
+/* A tap still shows feedback while the finger is down. */
+@media (hover: none) {
+  button:active:not(:disabled),
+  .menu > summary:active,
+  .preview-actions > summary:active {
+    background: var(--surface-hover);
+  }
+  .primary:active:not(:disabled),
+  .delivery-actions > button.merge-main:active:not(:disabled) {
+    background: var(--accent-hover);
+  }
 }
 .ui-icon {
   width: 20px;
@@ -75,6 +95,17 @@ a:has(> .ui-icon) {
   align-items: center;
   justify-content: center;
   gap: 7px;
+}
+/* List rows read from the left even when their trailing hint or label is
+   hidden, which would otherwise leave the icon rule above centering them.
+   Each selector outranks button:has(> .ui-icon). */
+.attention > button,
+button.new-button,
+button.project-start,
+.switch-results > button,
+button.session-link,
+.project-sessions button {
+  justify-content: flex-start;
 }
 .sidebar-toggle .ui-icon {
   width: 22px;
@@ -166,7 +197,7 @@ p {
 h1,
 h2,
 h3 {
-  font-family: Manrope, system-ui, sans-serif;
+  font-family: var(--display);
 }
 h2 {
   font-size: 17px;
@@ -211,8 +242,10 @@ details[open] > summary {
   border-color: var(--accent);
   font-weight: 500;
 }
-.primary:hover {
-  background: var(--accent-hover);
+@media (hover: hover) {
+  .primary:hover {
+    background: var(--accent-hover);
+  }
 }
 .workspace {
   display: flex;
@@ -237,9 +270,7 @@ details[open] > summary {
   display: flex;
   align-items: center;
   gap: 10px;
-  font:
-    700 18px Manrope,
-    sans-serif;
+  font: 700 18px var(--display);
   letter-spacing: -0.5px;
   background: none;
   border: 0;
@@ -633,6 +664,13 @@ button.nav-toggle {
   color: var(--muted);
   font-size: 11px;
 }
+.attention .status-label {
+  flex-shrink: 0;
+}
+/* Phones show the status under the title instead of beside it. */
+.attention small > span {
+  display: none;
+}
 .status-label {
   margin-left: auto;
   color: var(--faint);
@@ -742,9 +780,11 @@ button.nav-toggle {
   line-height: 1;
   white-space: nowrap;
 }
-.session-tools > button:hover:not(:disabled),
-.delivery-actions .menu > summary:hover {
-  background: var(--surface-hover);
+@media (hover: hover) {
+  .session-tools > button:hover:not(:disabled),
+  .delivery-actions .menu > summary:hover {
+    background: var(--surface-hover);
+  }
 }
 .session-tools .ui-icon {
   width: 14px;
@@ -784,8 +824,10 @@ button.nav-toggle {
   background: var(--accent);
   color: var(--on-accent);
 }
-.delivery-actions > button.merge-main:hover:not(:disabled) {
-  background: var(--accent-hover);
+@media (hover: hover) {
+  .delivery-actions > button.merge-main:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
 }
 .model-name {
   color: var(--faint);
@@ -865,6 +907,14 @@ button.nav-toggle {
 }
 .message.user .message-label {
   color: var(--ink);
+}
+/* The owner's own messages sit in a soft block; Workspace and report-back
+   messages arrive as user turns but are agent output. */
+.message.own {
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 16px;
 }
 .message.system {
   font-size: 12px;
@@ -1178,9 +1228,11 @@ button.nav-toggle {
 .menu[open] > summary {
   margin-bottom: 0;
 }
-.preview-actions > summary:hover,
-.menu > summary:hover {
-  background: var(--surface-hover);
+@media (hover: hover) {
+  .preview-actions > summary:hover,
+  .menu > summary:hover {
+    background: var(--surface-hover);
+  }
 }
 /* Preview toolbar controls share the session header's chip: one height, type
    size, border and icon size. */
@@ -1205,9 +1257,11 @@ button.nav-toggle {
   white-space: nowrap;
   cursor: pointer;
 }
-.preview-panel .panel-toolbar > a:hover {
-  background: var(--surface-hover);
-  text-decoration: none;
+@media (hover: hover) {
+  .preview-panel .panel-toolbar > a:hover {
+    background: var(--surface-hover);
+    text-decoration: none;
+  }
 }
 .preview-panel .panel-toolbar > .select > select {
   padding-right: 26px;
@@ -1463,7 +1517,7 @@ button.nav-toggle {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   color: var(--ink);
 }
 .activity-entry time {
@@ -1817,10 +1871,41 @@ dialog textarea {
   font-size: 12px;
   font-weight: 400;
 }
+/* Drawn here rather than with accent-color: iOS always draws a light check on
+   the accent fill, which disappears on the light accent of dark themes. */
 .checkbox input {
-  width: auto;
+  appearance: none;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
   margin: 0;
-  accent-color: var(--accent);
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.checkbox input::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: var(--on-accent);
+  clip-path: polygon(14% 44%, 0 59%, 38% 96%, 100% 22%, 85% 8%, 37% 66%);
+  transform: scale(0);
+  transition: transform 0.1s;
+}
+.checkbox input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.checkbox input:checked::before {
+  transform: scale(1);
+}
+.checkbox input:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 .inline {
   display: flex;
@@ -1976,7 +2061,7 @@ dialog .inline + details {
 }
 .github-code {
   width: 12ch;
-  font-family: monospace;
+  font-family: var(--mono);
   font-size: 18px;
   letter-spacing: 0.05em;
   text-align: center;
@@ -2036,6 +2121,15 @@ dialog .inline + details {
 @media (any-pointer: coarse) {
   :root :is(input, select, textarea) {
     font-size: 16px !important;
+  }
+}
+/* Devices without a mouse or trackpad usually have no keyboard either. */
+@media not all and (any-pointer: fine) {
+  .sidebar kbd,
+  .mode-toggle kbd,
+  .switch-results kbd:not(.busy),
+  .keyboard-hint {
+    display: none;
   }
 }
 .launcher-options {
@@ -2312,8 +2406,63 @@ dialog .inline + details {
   .conversation-scroll {
     padding: 25px 20px;
   }
+  /* Phones read the conversation larger than the dense desktop layout. */
   .message-content {
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  .message-content h1 {
+    font-size: 17px;
+  }
+  .message-content h2 {
+    font-size: 16px;
+  }
+  .message-content h3 {
+    font-size: 15px;
+  }
+  .message-content code {
+    font-size: 13px;
+  }
+  .message-content pre,
+  .message-content pre code,
+  .message-content td,
+  .message-content th {
+    font-size: 12.5px;
+  }
+  .message-label {
+    font-size: 11px;
+  }
+  .message.system {
+    font-size: 13px;
+  }
+  .message-attachments,
+  .message-artifacts button,
+  .message-label .origin-link {
+    font-size: 11px;
+  }
+  .agent-progress,
+  .agent-progress .text-button {
     font-size: 12px;
+  }
+  /* Nothing on a phone is smaller than 10px. */
+  .message-label small,
+  .composer-footer span,
+  .artifact-list small,
+  .artifact-group-name,
+  .activity-kind,
+  .activity-entry time,
+  .checkpoints small,
+  .panel-tabs > div button {
+    font-size: 10px;
+  }
+  /* Wide tables scroll sideways instead of breaking words mid-letter. */
+  .message-content table {
+    display: block;
+    overflow-x: auto;
+  }
+  .message-content td,
+  .message-content th {
+    overflow-wrap: break-word;
   }
   .composer-footer > div:first-child > span {
     display: none;
@@ -2344,8 +2493,44 @@ dialog .inline + details {
   .attention > button {
     padding: 12px;
   }
+  .attention small > span {
+    display: inline;
+  }
+  .attention > button > .ui-icon {
+    margin-left: auto;
+  }
   .brand:hover {
     background: none;
+  }
+}
+/* Phone controls are sized for a fingertip rather than a pointer. */
+@media (max-width: 600px) and (pointer: coarse) {
+  .session-tools > button,
+  .delivery-actions > button,
+  .delivery-actions .menu > summary,
+  .status-pill {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+  .session-tools > button.icon-only {
+    width: 32px;
+  }
+  .mobile-tabs button,
+  .panel-tabs > div button {
+    min-height: 34px;
+    padding: 6px 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse,
+  .streaming-dot {
+    animation: none;
+  }
+  .sidebar,
+  .sidebar.open,
+  .checkbox input::before {
+    transition: none;
   }
 }
 
@@ -2692,10 +2877,7 @@ dialog .inline + details {
 }
 .setup-card h1 {
   margin: 0 0 14px;
-  font:
-    700 22px Manrope,
-    system-ui,
-    sans-serif;
+  font: 700 22px var(--display);
 }
 .setup-card p {
   font-size: 14px;
@@ -2749,6 +2931,15 @@ dialog .inline + details {
   border-radius: 7px;
   padding: 8px 12px;
   text-decoration: none;
+  transition: background 0.12s;
+}
+@media (hover: hover) {
+  .setup-actions a.button:hover {
+    background: var(--surface-hover);
+  }
+}
+.setup-actions a.button:active {
+  background: var(--surface-hover);
 }
 .subscription-login {
   margin-top: 14px;

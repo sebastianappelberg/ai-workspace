@@ -247,6 +247,13 @@ function StatusDot({ session: s, state }: { session: Session; state: State }) {
     />
   );
 }
+/** Why a session in the overview's attention list is waiting for the owner. */
+const attentionLabel = (status: Session["status"]) =>
+  status === "question"
+    ? "A question for you"
+    : status === "review"
+      ? "Ready to review"
+      : "Work is blocked";
 function Icon({
   icon: Component,
   className = "",
@@ -1055,7 +1062,7 @@ export default function App() {
               <button className="primary" onClick={() => launch()}>
                 <Icon icon={Plus} /> Start a session
               </button>
-              <p className="hint">
+              <p className="hint keyboard-hint">
                 Press <kbd>{launchKey}</kbd> anywhere to find a session, start
                 one, or ask Workspace.
               </p>
@@ -1100,14 +1107,11 @@ export default function App() {
                           state?.projects.find((p) => p.id === s.projectId)
                             ?.name
                         }
+                        <span> · {attentionLabel(s.status)}</span>
                       </small>
                     </div>
                     <span className="status-label">
-                      {s.status === "question"
-                        ? "A question for you"
-                        : s.status === "review"
-                          ? "Ready to review"
-                          : "Work is blocked"}
+                      {attentionLabel(s.status)}
                     </span>
                     <Icon icon={ArrowRight} />
                   </button>
@@ -1747,7 +1751,11 @@ function Launcher({
                   </small>
                 </span>
               )}
-              <kbd>{row.kind === "start" && busy ? "Starting…" : "↵"}</kbd>
+              {row.kind === "start" && busy ? (
+                <kbd className="busy">Starting…</kbd>
+              ) : (
+                <kbd>↵</kbd>
+              )}
             </button>
           );
         })}
@@ -4007,7 +4015,10 @@ function Workbench({
                 (execution) => execution.id === m.executionId,
               );
               return (
-                <article className={`message ${m.role}`} key={m.id}>
+                <article
+                  className={`message ${m.role}${m.role === "user" && !m.origin && !m.followUp ? " own" : ""}`}
+                  key={m.id}
+                >
                   <div className="message-label">
                     <span>
                       {m.origin
