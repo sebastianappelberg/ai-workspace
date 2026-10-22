@@ -2801,3 +2801,84 @@ test("artifact discovery pages past recent contents and reads complete exact ver
   });
   assert.equal((await read({ action: "read", id: old.id })).status, 409);
 });
+test("a running turn streams through the live route, and the event stream starts from now", async () => {
+  const { store, domain, session, project, request } = setup();
+  const job = domain.claim()!,
+    id = job.execution.id;
+  domain.heartbeat(id, job.execution.leaseToken!, "Writing", "Hello, world");
+  const live = await (
+    await request(
+      `/api/sessions/${session.id}/live?execution=${id}&from=5&generation=${store.require("messages", `reply-${id}`).replyGeneration}`,
+    )
+  ).json();
+  assert.equal(live.reply.message.content, ", world");
+  assert.equal(live.reply.reset, false);
+  // Without the generation it holds, a reader can't be sent only a tail.
+  assert.equal(
+    (
+      await (
+        await request(`/api/sessions/${session.id}/live?execution=${id}&from=5`)
+      ).json()
+    ).reply.reset,
+    true,
+  );
+  assert.equal(live.execution.progress, "Writing");
+  assert.equal(live.execution.leaseToken, undefined);
+  assert.equal(live.execution.turn, undefined);
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Elsewhere",
+    requestId: "elsewhere",
+  });
+  assert.equal(
+    (await request(`/api/sessions/${other.id}/live?execution=${id}`)).status,
+    404,
+  );
+  assert.equal(
+    (await request(`/api/sessions/${session.id}/live?execution=${id}&from=-1`))
+      .status,
+    400,
+  );
+  // Without a position the stream sends only what happens after it opened.
+  const response = await request("/api/events", "GET", undefined, {
+    accept: "text/event-stream",
+  });
+  const reader = response.body!.getReader();
+  store.event("test.after", { id: "after" }, project.id, session.id);
+  let text = "";
+  while (!text.includes("test.after"))
+    text += new TextDecoder().decode((await reader.read()).value);
+  assert.doesNotMatch(text, /session\.created|message\.created/);
+  await reader.cancel();
+});
+test("an authentication failure shows a notice until a later success, however many runs came before", async () => {
+  const { store, project, session, request } = setup();
+  const run = (status: "succeeded" | "failed", error?: string) =>
+    store.put("executions", {
+      ...entity(),
+      projectId: project.id,
+      sessionId: session.id,
+      kind: "turn",
+      harness: "claude",
+      status,
+      error,
+    } as any);
+  const pause = () => new Promise((done) => setTimeout(done, 5));
+  store.transaction(() => {
+    for (let i = 0; i < 600; i++) run("succeeded");
+  });
+  await pause();
+  run("failed", "Authentication failed: refresh token expired");
+  // Later unrelated failures don't hide it.
+  store.transaction(() => {
+    for (let i = 0; i < 300; i++) run("failed", "Tests failed");
+  });
+  const notices = async () =>
+    (await (await request("/api/state")).json()).authNotices.map(
+      (n: { provider: string }) => n.provider,
+    );
+  assert.deepEqual(await notices(), ["claude"]);
+  await pause();
+  run("succeeded");
+  assert.deepEqual(await notices(), []);
+});

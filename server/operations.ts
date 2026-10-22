@@ -143,10 +143,7 @@ export function createOperations(store: Store, domain: Domain) {
   }
   /** The oldest queued operation whose session is free to run it. */
   function claim() {
-    for (const op of store.list("operations", {
-      status: "queued",
-      limit: 500,
-    })) {
+    for (const op of store.all("operations", { status: "queued" })) {
       const s = store.require("sessions", op.sessionId);
       if (!allowed(op.kind, s)) {
         // The session changed hands since the request: tell the owner.
@@ -211,10 +208,7 @@ export function createOperations(store: Store, domain: Domain) {
   }
   /** Operations whose worker stopped renewing them fail; nothing retries them. */
   function recover() {
-    for (const op of store.list("operations", {
-      status: "running",
-      limit: 500,
-    }))
+    for (const op of store.all("operations", { status: "running" }))
       if (leaseExpired(op))
         finish(op, {
           status: "failed",

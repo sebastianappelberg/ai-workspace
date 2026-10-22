@@ -576,6 +576,14 @@ app.post("/api/test/worker-status", async (c) => {
     body: JSON.stringify({ id: "fixture-worker", status }),
   });
 });
+// Announces a session change the way the application does, for journeys whose
+// records come from a routed fixture rather than the store.
+app.post("/api/test/session-event", async (c) => {
+  const { sessionId, type } = await c.req.json();
+  const s = store.require("sessions", sessionId);
+  store.event(type, { id: s.id }, s.projectId, s.id);
+  return c.json({ ok: true });
+});
 // What the launcher reports over IPC when it updates its own checkout.
 app.post("/api/test/host-update", async (c) => {
   const notice = hostNoticeSchema.parse(await c.req.json());

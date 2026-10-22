@@ -106,7 +106,7 @@ export function createWorkspace(
   const workspaceIds = (owner: string) =>
     new Set(
       store
-        .list("projects", { ownerId: owner, limit: 500 })
+        .all("projects", { ownerId: owner })
         .filter((p) => p.scope)
         .map((p) => p.id),
     );
@@ -299,9 +299,11 @@ export function createWorkspace(
     else if (action === "review_fix")
       domain.requestReviewFix(s.id, owner, requestId);
     else domain.retryDeliveryReview(s.id, owner, requestId);
-    const delivery = store
-      .list("deliveries", { sessionId: s.id, limit: 500 })
-      .at(-1);
+    const [delivery] = store.list("deliveries", {
+      sessionId: s.id,
+      newest: true,
+      limit: 1,
+    });
     return {
       result: {
         sessionId: s.id,

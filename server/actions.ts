@@ -155,31 +155,18 @@ export function createActions(
     // The Workspace exists from the owner's first look at the workbench.
     domain.workspace(owner);
     const worker = domain.workerStatus();
-    const failed = store
-      .list("executions", { status: "failed", limit: 500 })
-      .filter((e) => store.get("projects", e.projectId)?.ownerId === owner);
-    const succeeded = store.list("executions", {
-      status: "succeeded",
-      limit: 500,
-    });
-    const authNotices = [
-      ...new Set(
-        failed
-          .filter(
-            (e) =>
-              /authenticat|unauthoriz|expired.*token|refresh.*token/i.test(
-                e.error || "",
-              ) &&
-              !succeeded.some(
-                (ok) => ok.harness === e.harness && ok.updatedAt > e.updatedAt,
-              ),
-          )
-          .map((e) => e.harness),
-      ),
-    ].map((provider) => ({
-      provider,
-      message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
-    }));
+    // A later success on the same provider shows its login works again.
+    const authNotices = store
+      .providersFailingSince(owner, [
+        "%authenticat%",
+        "%unauthoriz%",
+        "%expired%token%",
+        "%refresh%token%",
+      ])
+      .map((provider) => ({
+        provider,
+        message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
+      }));
     return {
       projects: store.list("projects", {
         ownerId: owner,

@@ -44,6 +44,7 @@ import {
 import type {
   Project,
   Session,
+  SessionLive,
   SessionView,
   Settings,
   Model,
@@ -471,7 +472,11 @@ export default function App() {
   const sidebar = useRef<HTMLElement>(null),
     selectedRef = useRef(selected),
     refreshing = useRef(false),
-    pending = useRef(false),
+    // What the next refresh reloads; requests made while one runs accumulate.
+    due = useRef({ state: false, view: false }),
+    following = useRef<{ busy: boolean; next?: [string, string] }>({
+      busy: false,
+    }),
     cursor = useRef(0),
     watchTurns = useRef(turnWatcher(setSelected)),
     // Recently opened sessions, oldest first, shown at once when the owner
@@ -526,55 +531,166 @@ export default function App() {
     onPointerEnter: () => {
       clearTimeout(prefetchTimer.current);
       if (!views.current.has(id))
-        prefetchTimer.current = setTimeout(
-          () => void load(id).catch(() => {}),
-          120,
-        );
+        prefetchTimer.current = setTimeout(() => {
+          // A click meanwhile may already have loaded it.
+          if (!views.current.has(id)) void load(id).catch(() => {});
+        }, 120);
     },
     onPointerLeave: () => clearTimeout(prefetchTimer.current),
   });
-  async function refresh() {
-    if (refreshing.current) {
-      pending.current = true;
-      return;
-    }
+  /** Reloads the workbench state and the open session's view, or one of them. */
+  async function refresh(parts = { state: true, view: true }) {
+    due.current = {
+      state: due.current.state || parts.state,
+      view: due.current.view || parts.view,
+    };
+    if (refreshing.current) return;
     refreshing.current = true;
     try {
-      // The open session's view loads alongside the state, not after it.
-      const id = selectedRef.current,
-        viewing = id ? api<SessionView>(`/sessions/${id}`) : undefined;
-      viewing?.catch(() => {});
-      const next = await api<State>("/state");
-      setState(next);
-      watchTurns.current(next.sessions);
-      cursor.current = Math.max(cursor.current, next.cursor);
-      if (id && viewing)
-        await viewing.then(remember, (error) => sessionLoadFailed(id, error));
+      while (due.current.state || due.current.view) {
+        const want = due.current;
+        due.current = { state: false, view: false };
+        // The open session's view loads alongside the state, not after it.
+        const id = selectedRef.current,
+          viewing =
+            id && want.view ? api<SessionView>(`/sessions/${id}`) : undefined;
+        viewing?.catch(() => {});
+        if (want.state) {
+          const next = await api<State>("/state");
+          setState(next);
+          watchTurns.current(next.sessions);
+          cursor.current = Math.max(cursor.current, next.cursor);
+        }
+        if (id && viewing)
+          await viewing.then(remember, (error) => sessionLoadFailed(id, error));
+      }
     } catch (e) {
       setError(String((e as Error).message));
     } finally {
       refreshing.current = false;
-      if (pending.current) {
-        pending.current = false;
-        void refresh();
-      }
+      if (due.current.state || due.current.view)
+        void refresh({ state: false, view: false });
+    }
+  }
+  /**
+   * Follows a running turn of the open session: its progress and the part of
+   * its streaming reply this view lacks, without reloading the whole view.
+   */
+  async function follow(sessionId: string, executionId: string) {
+    if (following.current.busy) {
+      following.current.next = [sessionId, executionId];
+      return;
+    }
+    following.current.busy = true;
+    try {
+      const replyId = `reply-${executionId}`,
+        known = views.current.get(sessionId);
+      if (!known) return;
+      // What this view holds of the reply: its length locates the new part
+      // only within the same generation of its text.
+      const sent = known.messages.find((m) => m.id === replyId),
+        from = sent?.content.length ?? 0,
+        generation = sent?.replyGeneration ?? 0;
+      const live = await api<SessionLive>(
+        `/sessions/${sessionId}/live?execution=${encodeURIComponent(executionId)}&from=${from}${sent ? `&generation=${generation}` : ""}`,
+      );
+      const current = views.current.get(sessionId);
+      // A view loaded after this answer was taken, such as the completed
+      // turn's, already knows more than it.
+      if (!current || live.cursor < current.cursor) return;
+      const held = current.messages.find((m) => m.id === replyId);
+      // The view changed meanwhile, so the reply's new part no longer fits it.
+      if (
+        live.reply &&
+        !live.reply.reset &&
+        ((held?.content.length ?? 0) !== from ||
+          (held?.replyGeneration ?? 0) !== generation)
+      )
+        return void refresh({ state: false, view: true });
+      const replace = <T extends { id: string }>(list: T[], item: T) =>
+        list.some((x) => x.id === item.id)
+          ? list.map((x) => (x.id === item.id ? item : x))
+          : [...list, item];
+      remember({
+        ...current,
+        executions: replace(current.executions, live.execution),
+        messages: live.reply
+          ? replace(current.messages, {
+              ...live.reply.message,
+              content: live.reply.reset
+                ? live.reply.message.content
+                : (held?.content ?? "") + live.reply.message.content,
+            })
+          : current.messages,
+      });
+    } catch {
+      // The next event or refresh catches up.
+    } finally {
+      following.current.busy = false;
+      const next = following.current.next;
+      following.current.next = undefined;
+      if (next && next[0] === selectedRef.current) void follow(...next);
     }
   }
   useEffect(() => {
-    void refresh();
-    const stream = new EventSource(`/api/events?after=${cursor.current}`);
-    stream.onopen = () => setConnected(true);
-    stream.onerror = () => setConnected(false);
-    let timer: ReturnType<typeof setTimeout>;
-    stream.addEventListener("update", (e) => {
-      const event = JSON.parse((e as MessageEvent).data);
+    let stream: EventSource | undefined,
+      closed = false,
+      timer: ReturnType<typeof setTimeout>,
+      lastEvent = 0;
+    const parts = { state: false, view: false };
+    // Events say what changed: progress of the open session's turn streams
+    // into its view; other session events reload the state, and the view only
+    // when they concern the open session.
+    const update = (e: Event) => {
+      const event = JSON.parse((e as MessageEvent).data) as {
+        cursor: number;
+        type: string;
+        sessionId?: string;
+        data: { id?: string };
+      };
       cursor.current = Math.max(cursor.current, event.cursor);
+      lastEvent = Date.now();
+      if (event.type === "execution.progress") {
+        if (
+          event.sessionId &&
+          event.sessionId === selectedRef.current &&
+          event.data.id
+        )
+          void follow(event.sessionId, event.data.id);
+        return;
+      }
+      parts.state = true;
+      if (event.sessionId && event.sessionId === selectedRef.current)
+        parts.view = true;
       clearTimeout(timer);
-      timer = setTimeout(() => void refresh(), 70);
+      timer = setTimeout(() => {
+        const next = { ...parts };
+        parts.state = parts.view = false;
+        void refresh(next);
+      }, 70);
+    };
+    // The stream starts where the first state left off, so it never replays
+    // history the state already shows.
+    void refresh().then(() => {
+      if (closed) return;
+      stream = new EventSource(
+        cursor.current ? `/api/events?after=${cursor.current}` : "/api/events",
+      );
+      stream.onopen = () => setConnected(true);
+      stream.onerror = () => setConnected(false);
+      stream.addEventListener("update", update);
     });
-    const heartbeat = setInterval(() => void refresh(), 20_000);
+    // A safety net while the stream is quiet or disconnected.
+    const heartbeat = setInterval(() => {
+      if (
+        stream?.readyState !== EventSource.OPEN ||
+        Date.now() - lastEvent > 20_000
+      )
+        void refresh();
+    }, 20_000);
     return () => {
-      stream.close();
+      closed = true;
+      stream?.close();
       clearTimeout(timer);
       clearInterval(heartbeat);
     };
@@ -668,6 +784,8 @@ export default function App() {
     }
   }
   function choose(id: string) {
+    // Opening the session loads it; a pending hover prefetch would repeat that.
+    clearTimeout(prefetchTimer.current);
     const cached = views.current.get(id);
     if (cached) setView(cached);
     setSelected(id);
@@ -3463,7 +3581,9 @@ function Workbench({
     isInitial = useRef(true),
     // Whether the reader is at the bottom of the conversation. Set from their
     // own scrolling, so refreshes only follow new content when they were there.
-    following = useRef(true);
+    following = useRef(true),
+    // Where the conversation was after the last update, while it had a layout.
+    measured = useRef<{ top: number; height: number }>(undefined);
   const dividerDrag = useRef<{
     x: number;
     width: number;
@@ -3510,12 +3630,24 @@ function Workbench({
     const node = conversation.current;
     // A hidden conversation (another tab on narrow screens) has no layout to
     // measure; keep the reader's position and follow state for their return.
-    if (!node?.clientHeight) return;
+    if (!node?.clientHeight) {
+      measured.current = undefined;
+      return;
+    }
     if (isInitial.current) {
       node.scrollTop = savedScroll.current || node.scrollHeight;
       isInitial.current = false;
-    } else if (following.current) node.scrollTop = node.scrollHeight;
+    } else {
+      // A scroll whose event has not arrived yet still counts: the reader's
+      // new position is judged against the content before this update.
+      const before = measured.current;
+      if (before && node.scrollTop !== before.top)
+        following.current =
+          before.height - node.scrollTop - node.clientHeight < 40;
+      if (following.current) node.scrollTop = node.scrollHeight;
+    }
     following.current = atBottom(node);
+    measured.current = { top: node.scrollTop, height: node.scrollHeight };
   }, [view]);
   // Each preview address is good for one visit, so showing the panel again
   // asks for a new one.

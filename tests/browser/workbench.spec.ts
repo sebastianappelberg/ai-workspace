@@ -3462,9 +3462,10 @@ test("a starting or failed preview keeps the session usable and opens when readi
     status: "failed",
     error: "Preview process exited before port 5173 opened.",
   };
-  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
-    headers: { Authorization: "Bearer browser-worker" },
-    data: { leaseToken: execution.leaseToken, progress: "Code work continues" },
+  // The worker's preview report announces the change for the session.
+  await request.post("/api/test/session-event", {
+    headers,
+    data: { sessionId: session.id, type: "environment.preview.updated" },
   });
   await expect(page.getByText(preview.error!, { exact: true })).toBeVisible();
   await expect(
@@ -4168,4 +4169,154 @@ test("new repository choice explains disconnection and supports continuing witho
   await expect(
     page.locator(".project-card", { hasText: "Repository free project" }),
   ).toContainText("No repository connected");
+});
+test("a running turn streams into its open session without reloading views, and other sessions' progress reloads nothing", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const start = async (prompt: string) => {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: { projectId: state.projects[0].id, prompt, requestId: prompt },
+      })
+    ).json();
+    const execution = await (
+      await request.post("/api/test/lease", {
+        headers,
+        data: { sessionId: session.id },
+      })
+    ).json();
+    const reply = (text: string) =>
+      request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+        headers: { Authorization: "Bearer browser-worker" },
+        data: {
+          leaseToken: execution.leaseToken,
+          progress: "Writing",
+          reply: text,
+        },
+      });
+    return { session, reply };
+  };
+  const open = await start("Live streaming journey"),
+    other = await start("Live streaming elsewhere");
+  await open.reply("First words");
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Live streaming journey", exact: true })
+    .click();
+  const conversation = page.locator(".conversation-scroll");
+  await expect(conversation.getByText("First words")).toBeVisible();
+  const loads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (/^\/api\/(state|sessions\/[^/]+(\/live)?)$/.test(path))
+      loads.push(path);
+  });
+  await open.reply("First words, then more");
+  await expect(conversation.getByText("First words, then more")).toBeVisible();
+  await open.reply("First words, then more, and the end");
+  await expect(
+    conversation.getByText("First words, then more, and the end"),
+  ).toBeVisible();
+  // A replaced reply shows the new text, never the earlier one plus a tail.
+  await open.reply("Checking files.");
+  await expect(
+    conversation.getByText("Checking files.", { exact: true }),
+  ).toBeVisible();
+  await open.reply("Inspecting files and the results.");
+  await expect(
+    conversation.getByText("Inspecting files and the results.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(conversation.getByText(/Checking files/)).toHaveCount(0);
+  await other.reply("Progress the open session does not show");
+  await page.waitForTimeout(300);
+  expect(loads.length).toBeGreaterThan(0);
+  expect(loads).toEqual(
+    loads.map(() => `/api/sessions/${open.session.id}/live`),
+  );
+});
+test("a late live answer never undoes the completed turn the view already shows", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! },
+    worker = { Authorization: "Bearer browser-worker" };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Late live answer",
+        requestId: "late-live-answer",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const reply = (text: string) =>
+    request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+      headers: worker,
+      data: {
+        leaseToken: execution.leaseToken,
+        progress: "Writing",
+        reply: text,
+      },
+    });
+  await reply("Still streaming");
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Late live answer", exact: true })
+    .click();
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Still streaming", { exact: true }),
+  ).toBeVisible();
+  await expect(conversation.locator(".streaming-dot")).toHaveCount(1);
+  // The next live answer is taken now but arrives only after the turn ends.
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  let held!: () => void;
+  const holding = new Promise<void>((done) => (held = done));
+  await page.route(
+    (url) => url.pathname === `/api/sessions/${session.id}/live`,
+    async (route) => {
+      const response = await route.fetch();
+      held();
+      await released;
+      await route.fulfill({ response });
+    },
+  );
+  // Progress without new text: the finished reply will equal what streamed,
+  // so only the answer's age can tell it is out of date.
+  await reply("Still streaming");
+  await holding;
+  await request.post(`/api/worker/executions/${execution.id}/complete`, {
+    headers: worker,
+    data: {
+      leaseToken: execution.leaseToken,
+      status: "succeeded",
+      output: "Still streaming",
+    },
+  });
+  await expect(conversation.locator(".streaming-dot")).toHaveCount(0);
+  await expect(page.locator(".agent-progress")).toHaveCount(0);
+  release();
+  await page.waitForTimeout(500);
+  await expect(
+    conversation.getByText("Still streaming", { exact: true }),
+  ).toBeVisible();
+  await expect(conversation.locator(".streaming-dot")).toHaveCount(0);
+  await expect(page.locator(".agent-progress")).toHaveCount(0);
 });

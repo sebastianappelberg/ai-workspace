@@ -2,7 +2,7 @@
 // updates. Storage from before the rebuild is never imported. Each step runs in
 // its own transaction and records its number in SQLite's user_version.
 import { existsSync, rmSync } from "node:fs";
-import type { Store } from "./store.ts";
+import { eventData, eventRetentionMs, type Store } from "./store.ts";
 import { canonicalJson } from "./validation.ts";
 
 export type Migration = (store: Store) => void;
@@ -123,6 +123,26 @@ export const migrations: Migration[] = [
   // 6. Project-scoped GitHub repository creation is durable work. Older code
   // must refuse this version rather than leave new operations unprocessed.
   () => {},
+  // 7. Events are notifications kept for a retention period, not copies of
+  // records: expired ones go, and the rest keep only identifying fields.
+  (store) => {
+    store.pruneEvents(new Date(Date.now() - eventRetentionMs).toISOString());
+    const update = store.db.prepare("UPDATE events SET data=? WHERE cursor=?");
+    for (let after = 0; ; ) {
+      const rows = store.db
+        .prepare(
+          "SELECT cursor, data FROM events WHERE cursor>? ORDER BY cursor LIMIT 500",
+        )
+        .all(after);
+      for (const row of rows)
+        update.run(
+          JSON.stringify(eventData(JSON.parse(String(row.data)))),
+          Number(row.cursor),
+        );
+      if (rows.length < 500) break;
+      after = Number(rows.at(-1)!.cursor);
+    }
+  },
 ];
 
 export const dataVersion = (store: Store) =>

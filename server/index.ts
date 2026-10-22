@@ -14,7 +14,7 @@ import { createGitHubConnection } from "./github.ts";
 import { Domain } from "./domain.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
-import { startLeaseRecovery } from "./recovery.ts";
+import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
 import { ensureSetupCode } from "./setup.ts";
 export const config = readConfig();
 // The installer shows this code to whoever set up the host.
@@ -37,7 +37,8 @@ const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
 const app = createApp(store, config, gateway, github, doors.listening),
   domain = new Domain(store);
-const stopLeaseRecovery = startLeaseRecovery(domain);
+const stopLeaseRecovery = startLeaseRecovery(domain),
+  stopEventRetention = startEventRetention(store);
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) {
   app.use("/*", serveStatic({ root: "./dist" }));
@@ -76,6 +77,7 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   stopLeaseRecovery();
+  stopEventRetention();
   for (const ws of terminals.sockets.clients) ws.close();
   clearInterval(doorTimer);
   doors.close();

@@ -8,6 +8,56 @@ import type {
   Tables,
   Event,
 } from "../shared/types.ts";
+type ListFilter = {
+  projectId?: string;
+  sessionId?: string;
+  executionId?: string;
+  ownerId?: string;
+  documentId?: string;
+  deliveryId?: string;
+  /** One status, or any of several. */
+  status?: string | string[];
+  /** Records whose named boolean field is true. */
+  flag?: string;
+  archived?: boolean;
+  /** Sessions whose project is (not) archived. */
+  projectArchived?: boolean;
+  /** Most recently created first, for records ordered by creation. */
+  newest?: boolean;
+};
+/** Events are change notifications, kept this long for readers that reconnect. */
+export const eventRetentionMs = 14 * 24 * 60 * 60_000;
+/**
+ * Events notify readers that records changed; readers fetch the records
+ * themselves. Only these identifying fields are kept, so no event copies a
+ * prompt, reply, document, definition or one-time code.
+ */
+export const eventFields = [
+  "id",
+  "status",
+  "kind",
+  "provider",
+  "harness",
+  "operation",
+  "execution",
+  "artifactId",
+  "version",
+  "revision",
+  "progress",
+  "replyLength",
+  "count",
+  "automatic",
+  "handoff",
+] as const;
+export function eventData(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  const source = data as Record<string, unknown>;
+  return Object.fromEntries(
+    eventFields
+      .filter((k) => source[k] !== undefined)
+      .map((k) => [k, source[k]]),
+  );
+}
 export const now = () => new Date().toISOString();
 export const entity = (id: string = randomUUID()): Entity => ({
   id,
@@ -33,6 +83,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT,session_id TEXT,type TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS session_events ON events(session_id,cursor);
       CREATE INDEX IF NOT EXISTS project_events ON events(project_id,cursor);
+      CREATE INDEX IF NOT EXISTS event_times ON events(created_at);
       CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));`);
   }
   get<K extends keyof Tables>(kind: K, id: string): Tables[K] | undefined {
@@ -48,23 +99,29 @@ export class Store {
   }
   list<K extends keyof Tables>(
     kind: K,
-    filter: {
-      projectId?: string;
-      sessionId?: string;
-      executionId?: string;
-      ownerId?: string;
-      documentId?: string;
-      deliveryId?: string;
-      status?: string;
-      archived?: boolean;
-      /** Sessions whose project is (not) archived. */
-      projectArchived?: boolean;
+    filter: ListFilter & {
       limit?: number;
       offset?: number;
-      /** Most recently created first, for records ordered by creation. */
-      newest?: boolean;
     } = {},
   ): Tables[K][] {
+    const { sql, values } = this.query(kind, filter);
+    return this.db
+      .prepare(`${sql} LIMIT ? OFFSET ?`)
+      .all(...values, Math.min(filter.limit ?? 100, 500), filter.offset ?? 0)
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  /**
+   * Every matching record, for trusted internal sweeps that must see the whole
+   * installation. Owner-facing reads page with `list`.
+   */
+  all<K extends keyof Tables>(kind: K, filter: ListFilter = {}): Tables[K][] {
+    const { sql, values } = this.query(kind, filter);
+    return this.db
+      .prepare(sql)
+      .all(...values)
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  private query(kind: keyof Tables, filter: ListFilter) {
     const clauses = ["kind=?"];
     const values: (string | number)[] = [kind];
     for (const k of [
@@ -74,12 +131,22 @@ export class Store {
       "ownerId",
       "documentId",
       "deliveryId",
-      "status",
     ] as const)
       if (filter[k] !== undefined) {
         clauses.push(`json_extract(data,'$.${k}')=?`);
         values.push(filter[k]!);
       }
+    if (filter.status !== undefined) {
+      const statuses = [filter.status].flat();
+      clauses.push(
+        `json_extract(data,'$.status') IN (${statuses.map(() => "?").join(",")})`,
+      );
+      values.push(...statuses);
+    }
+    if (filter.flag !== undefined) {
+      if (!/^[A-Za-z]+$/.test(filter.flag)) throw new Error("Invalid flag");
+      clauses.push(`json_extract(data,'$.${filter.flag}')=1`);
+    }
     if (filter.archived !== undefined)
       clauses.push(
         `json_extract(data,'$.archivedAt') IS ${filter.archived ? "NOT " : ""}NULL`,
@@ -94,12 +161,31 @@ export class Store {
         : filter.newest
           ? "rowid DESC"
           : "rowid";
+    return {
+      sql: `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order}`,
+      values,
+    };
+  }
+  /**
+   * Providers with one of the owner's executions failing with an error that
+   * matches any of the `LIKE` patterns (case-insensitive) since the provider's
+   * latest successful execution: the failures no later success superseded.
+   * Matching happens before anything is counted, so unrelated failures never
+   * hide one.
+   */
+  providersFailingSince(ownerId: string, errorPatterns: string[]): string[] {
+    if (!errorPatterns.length) return [];
     return this.db
       .prepare(
-        `SELECT data FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
+        `WITH latest AS (SELECT json_extract(data,'$.harness') harness, MAX(json_extract(data,'$.updatedAt')) at FROM records WHERE kind='executions' AND json_extract(data,'$.status')='succeeded' GROUP BY harness)
+        SELECT DISTINCT json_extract(r.data,'$.harness') harness FROM records r LEFT JOIN latest ON latest.harness=json_extract(r.data,'$.harness')
+        WHERE r.kind='executions' AND json_extract(r.data,'$.status')='failed' AND json_extract(r.data,'$.updatedAt')>COALESCE(latest.at,'')
+        AND (${errorPatterns.map(() => "json_extract(r.data,'$.error') LIKE ?").join(" OR ")})
+        AND json_extract(r.data,'$.projectId') IN (SELECT id FROM records WHERE kind='projects' AND json_extract(data,'$.ownerId')=?)
+        ORDER BY harness`,
       )
-      .all(...values, Math.min(filter.limit ?? 100, 500), filter.offset ?? 0)
-      .map((r) => JSON.parse(String(r.data)));
+      .all(...errorPatterns, ownerId)
+      .map((r) => String(r.harness));
   }
   count(kind: keyof Tables, sessionId: string): number {
     return Number(
@@ -232,11 +318,7 @@ export class Store {
       return this.transaction(() =>
         this.event(type, data, projectId, sessionId),
       );
-    // Lease tokens belong to the worker holding the work, never to the event stream.
-    const published =
-      data && typeof data === "object" && "leaseToken" in data
-        ? { ...data, leaseToken: undefined }
-        : data;
+    const published = eventData(data);
     this.db
       .prepare(
         "INSERT INTO events(project_id,session_id,type,data,created_at) VALUES(?,?,?,?,?)",
@@ -250,10 +332,33 @@ export class Store {
       );
     this.changed = true;
   }
+  /** The latest cursor issued, even when retention removed its event. */
   cursor(): number {
     return Number(
-      this.db.prepare("SELECT COALESCE(MAX(cursor),0) n FROM events").get()!.n,
+      this.db
+        .prepare(
+          "SELECT MAX(COALESCE((SELECT MAX(cursor) FROM events),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0)) n",
+        )
+        .get()!.n,
     );
+  }
+  /**
+   * Deletes events created before `before` in short transactions, so worker
+   * calls never wait long. The newest event always stays.
+   */
+  pruneEvents(before: string, batch = 5000): number {
+    let removed = 0;
+    for (;;) {
+      const { changes } = this.transaction(() =>
+        this.db
+          .prepare(
+            "DELETE FROM events WHERE cursor IN (SELECT cursor FROM events WHERE created_at<? AND cursor<(SELECT MAX(cursor) FROM events) ORDER BY cursor LIMIT ?)",
+          )
+          .run(before, batch),
+      );
+      removed += Number(changes);
+      if (Number(changes) < batch) return removed;
+    }
   }
   events(after: number, limit = 100, sessionId?: string): Event[] {
     return this.db
@@ -311,6 +416,25 @@ export class Store {
       return;
     }
     for (const l of this.listeners) l();
+  }
+  /** The database's size and the part SQLite keeps free after deletions, in bytes. */
+  space(): { total: number; free: number } {
+    const pragma = (name: string) =>
+      Number(Object.values(this.db.prepare(`PRAGMA ${name}`).get()!)[0]);
+    const page = pragma("page_size");
+    return {
+      total: pragma("page_count") * page,
+      free: pragma("freelist_count") * page,
+    };
+  }
+  /**
+   * Rewrites the database without its free pages and shrinks the write-ahead
+   * log again. The connection is busy until it finishes.
+   */
+  vacuum() {
+    if (this.depth) throw new Error("Vacuum runs outside a transaction");
+    this.db.exec("VACUUM");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   }
   close() {
     this.db.close();

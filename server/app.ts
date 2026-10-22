@@ -372,6 +372,18 @@ export function createApp(
   app.get("/api/sessions/:id", (c) =>
     c.json(domain.view(c.req.param("id"), owner(c))),
   );
+  app.get("/api/sessions/:id/live", (c) => {
+    const { execution, from, generation } = z
+      .object({
+        execution: z.string().min(1).max(100),
+        from: z.coerce.number().int().min(0).default(0),
+        generation: z.coerce.number().int().min(0).optional(),
+      })
+      .parse(c.req.query());
+    return c.json(
+      domain.live(c.req.param("id"), owner(c), execution, from, generation),
+    );
+  });
   // Entries arrive in order; `after` is the number of entries the reader already holds.
   app.get("/api/sessions/:id/executions/:execution/activity", (c) => {
     const s = domain.session(c.req.param("id"), owner(c));
@@ -768,9 +780,11 @@ export function createApp(
       .parse(await c.req.json());
     return c.json(
       store.dedupe(`delivery-description:${s.id}`, b.requestId, () => {
-        const d = store
-          .list("deliveries", { sessionId: s.id, limit: 500 })
-          .at(-1);
+        const [d] = store.list("deliveries", {
+          sessionId: s.id,
+          newest: true,
+          limit: 1,
+        });
         ensure(
           d?.prNumber &&
             d.requestedBy === s.ownerId &&
@@ -991,9 +1005,9 @@ export function createApp(
     c.json((await actions.githubRepositories()).repositories),
   );
   app.get("/api/events", (c) => {
-    const after = Number(
-      c.req.header("Last-Event-ID") || c.req.query("after") || 0,
-    );
+    // A reader without a position starts from now; it loads the state itself.
+    const position = c.req.header("Last-Event-ID") ?? c.req.query("after");
+    const after = position === undefined ? store.cursor() : Number(position);
     ensure(Number.isSafeInteger(after) && after >= 0, "Invalid event cursor");
     const sid = c.req.query("sessionId");
     if (sid) domain.session(sid, owner(c));
@@ -1392,7 +1406,7 @@ export function createApp(
     };
   });
   worker("environments", () =>
-    store.list("environments", { limit: 500 }).map((e) => {
+    store.all("environments").map((e) => {
       const p = store.require("projects", e.projectId);
       return {
         environment: e,

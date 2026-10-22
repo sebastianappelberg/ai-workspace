@@ -68,8 +68,8 @@ test("GitHub progress commits durable events immediately, including verification
     const saved = JSON.parse(f.store.get("meta", "github:status")!.value);
     assert.deepEqual(
       event.data,
-      saved,
-      "state and event are visible together after commit",
+      { status: saved.status },
+      "state and event are visible together after commit; the event names only the status",
     );
     observed.push(saved.status);
   });
@@ -106,6 +106,8 @@ test("GitHub progress commits durable events immediately, including verification
         "synthetic-private-credential",
       ),
     );
+    // The one-time device code stays out of the durable event stream.
+    assert.ok(!JSON.stringify(f.store.events(0)).includes("ABCD-1234"));
   } finally {
     await f.cleanup();
   }

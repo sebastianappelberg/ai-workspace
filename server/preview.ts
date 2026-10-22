@@ -335,7 +335,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
   /** Listens on every session address in use and closes the rest. */
   function reconcile() {
     const wanted = new Set<number>();
-    for (const env of store.list("environments"))
+    for (const env of store.all("environments"))
       for (const service of env.services ?? [])
         if (service.url) wanted.add(Number(new URL(service.url).port));
     for (const [port, server] of servers)

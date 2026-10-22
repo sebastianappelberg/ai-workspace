@@ -207,9 +207,8 @@ export function createRepositoryOperations(store: Store) {
   }
   function recover() {
     store.transaction(() => {
-      for (const op of store.list("repositoryCreations", {
+      for (const op of store.all("repositoryCreations", {
         status: "running",
-        limit: 500,
       }))
         if (leaseExpired(op))
           save({

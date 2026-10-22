@@ -186,6 +186,12 @@ export interface Message extends Entity {
   focus?: { sessionId: string };
   /** A report of other sessions' outcomes; its turn cannot request more. */
   followUp?: boolean;
+  /**
+   * An agent reply's text generation: it changes whenever the text was
+   * replaced rather than extended, so readers holding an earlier text know a
+   * length no longer locates what they lack.
+   */
+  replyGeneration?: number;
 }
 export interface PreviewState {
   status: "none" | "starting" | "ready" | "failed";
@@ -612,12 +618,25 @@ export interface SessionView {
   /** Recent artifact versions, without content. */
   artifactIndex: ArtifactVersion[];
   checkpoints: Checkpoint[];
-  executions: Omit<Execution, "leaseToken">[];
+  executions: Omit<Execution, "leaseToken" | "turn">[];
   delivery?: Delivery;
   /** Latest agent-maintained summary of the session's changes. */
   summary?: Artifact;
   /** Workspace sessions: the actions their agent took. */
   actions?: WorkspaceAction[];
+  cursor: number;
+}
+/** A running execution's progress and the part of its reply a reader lacks. */
+export interface SessionLive {
+  execution: SessionView["executions"][number];
+  reply?: {
+    message: Message;
+    /**
+     * Whether `message.content` is the whole reply, replacing what the reader
+     * holds, rather than the text after its `from` offset.
+     */
+    reset: boolean;
+  };
   cursor: number;
 }
 export interface Job {

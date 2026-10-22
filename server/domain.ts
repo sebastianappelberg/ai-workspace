@@ -15,6 +15,7 @@ import type {
   Delivery,
   Model,
   Job,
+  SessionLive,
   SessionView,
   TurnMode,
   ReviewVerdict,
@@ -57,6 +58,13 @@ import {
 } from "./protocol.ts";
 export { DomainError, ensure, redact };
 export const ACTIVITY_LIMIT = 5000;
+/** A streaming reply keeps its latest characters up to this length. */
+export const replyLimit = 200_000;
+/** A reply's generation once its text becomes `content`: kept while it only grows. */
+function replyGeneration(old: Message | undefined, content: string) {
+  const generation = old?.replyGeneration ?? 0;
+  return old && content.startsWith(old.content) ? generation : generation + 1;
+}
 /** An ordinary turn learns of a requested delivery it doesn't carry out. */
 function pendingDelivery(d?: Delivery) {
   return (
@@ -515,7 +523,7 @@ export class Domain {
   /** A main merge stopped for the owner's reply; a Build reply continues it. */
   pendingMerge(sessionId: string) {
     return this.store
-      .list("deliveries", { sessionId, limit: 500 })
+      .all("deliveries", { sessionId })
       .find(
         (d) =>
           d.mode === "merge_main" &&
@@ -585,9 +593,8 @@ export class Domain {
    */
   reconcileDeliveries(sessionId?: string) {
     for (const status of ["integrating", "reviewing", "repairing"] as const)
-      for (const d of this.store.list("deliveries", {
+      for (const d of this.store.all("deliveries", {
         status,
-        limit: 500,
         ...(sessionId && { sessionId }),
       })) {
         if (this.stepPending(d)) continue;
@@ -647,7 +654,7 @@ export class Domain {
     return (
       (s?.status === "paused" || s?.status === "blocked") &&
       this.store
-        .list("executions", { sessionId, status: "queued", limit: 500 })
+        .all("executions", { sessionId, status: "queued" })
         .some((e) => !!e.deliveryId)
     );
   }
@@ -697,8 +704,12 @@ export class Domain {
     );
     return execution;
   }
+  /**
+   * An execution as the owner sees it: no lease, and no saved turn state,
+   * which only the worker resumes from.
+   */
   publicExecution(e: Execution) {
-    const { leaseToken, ...publicValue } = e;
+    const { leaseToken, turn, ...publicValue } = e;
     return publicValue;
   }
   /** A delivery as the owner sees it: its publication lease stays with the worker. */
@@ -730,13 +741,15 @@ export class Domain {
     }
     return this.store.transaction(() => {
       const existing = this.store
-        .list("deliveries", { sessionId: id, limit: 500 })
+        .all("deliveries", { sessionId: id })
         .find((d) => !["merged", "closed"].includes(d.status));
       ensure(!existing, "A delivery already exists for this session", 409);
       // Code already pushed to main has nothing to integrate; skip the agent turn.
-      const last = this.store
-        .list("deliveries", { sessionId: id, limit: 500 })
-        .at(-1);
+      const [last] = this.store.list("deliveries", {
+        sessionId: id,
+        newest: true,
+        limit: 1,
+      });
       if (
         mode === "merge_main" &&
         last?.mode === "merge_main" &&
@@ -843,14 +856,15 @@ export class Domain {
   }
   /** Deliveries the worker publishes, observes or describes. */
   deliveryTargets(ownerLogin?: string): DeliveryTarget[] {
-    return this.store
-      .list("deliveries", { limit: 500 })
-      .filter(
-        (d) =>
-          ["ready", "draft", "checks", "owner_review"].includes(d.status) ||
-          d.descriptionUpdateRequested === true,
-      )
-      .map((d) => this.deliveryTarget(d, ownerLogin));
+    const targets = new Map<string, Delivery>();
+    for (const d of [
+      ...this.store.all("deliveries", {
+        status: ["ready", "draft", "checks", "owner_review"],
+      }),
+      ...this.store.all("deliveries", { flag: "descriptionUpdateRequested" }),
+    ])
+      targets.set(d.id, d);
+    return [...targets.values()].map((d) => this.deliveryTarget(d, ownerLogin));
   }
   private deliveryTarget(d: Delivery, ownerLogin?: string): DeliveryTarget {
     const s = this.store.require("sessions", d.sessionId);
@@ -1051,9 +1065,11 @@ export class Domain {
     const s = this.session(id, owner);
     return this.store.dedupe(`delivery-review:${id}`, requestId, () => {
       this.ensureReviewAvailable(s);
-      const d = this.store
-        .list("deliveries", { sessionId: id, limit: 500 })
-        .at(-1);
+      const [d] = this.store.list("deliveries", {
+        sessionId: id,
+        newest: true,
+        limit: 1,
+      });
       ensure(
         d && !["merged", "closed"].includes(d.status),
         "No pending delivery",
@@ -1163,7 +1179,7 @@ export class Domain {
     for (const e of running)
       load.set(e.projectId, (load.get(e.projectId) || 0) + 1);
     const queue = this.store
-      .list("executions", { status: "queued", limit: 500 })
+      .all("executions", { status: "queued" })
       .sort(
         (a, b) =>
           (load.get(a.projectId) || 0) - (load.get(b.projectId) || 0) ||
@@ -1340,10 +1356,7 @@ export class Domain {
   recover() {
     this.operations.recover();
     this.repositoryCreations.recover();
-    for (const d of this.store.list("deliveries", {
-      status: "ready",
-      limit: 500,
-    }))
+    for (const d of this.store.all("deliveries", { status: "ready" }))
       if (leaseExpired(d)) {
         const s = this.store.require("sessions", d.sessionId);
         this.store.put("sessions", {
@@ -1359,10 +1372,7 @@ export class Domain {
         });
         this.store.event("delivery.blocked", { id: d.id }, s.projectId, s.id);
       }
-    for (const e of this.store.list("executions", {
-      status: "running",
-      limit: 500,
-    }))
+    for (const e of this.store.all("executions", { status: "running" }))
       if (leaseExpired(e)) {
         const s = this.store.require("sessions", e.sessionId);
         if (this.autoResumable(e, s)) {
@@ -1478,15 +1488,19 @@ export class Domain {
           value: JSON.stringify({ ...value, seenAt: now() }),
         });
       }
+      let replyLength: number | undefined;
       if (reply !== undefined) {
         const mid = `reply-${e.id}`;
         const old = this.store.get("messages", mid);
+        const content = redact(reply).slice(-replyLimit);
+        replyLength = content.length;
         this.store.put("messages", {
           ...(old ?? entity(mid)),
           projectId: e.projectId,
           sessionId: e.sessionId,
           role: "assistant",
-          content: redact(reply).slice(-200_000),
+          content,
+          replyGeneration: replyGeneration(old, content),
           attachments: [],
           executionId: e.id,
           state: "streaming",
@@ -1496,7 +1510,7 @@ export class Domain {
       if (progress || reply !== undefined || activity.length)
         this.store.event(
           "execution.progress",
-          { id: e.id, progress: e.progress },
+          { id: e.id, progress: e.progress, replyLength },
           e.projectId,
           e.sessionId,
         );
@@ -1564,20 +1578,22 @@ export class Domain {
             : undefined,
       });
       const prior = this.store.get("messages", `reply-${id}`);
+      const content = redact(
+        result.status !== "succeeded" &&
+          (!result.output.trim() || result.output === result.error)
+          ? prior?.content ||
+              result.output ||
+              result.error ||
+              "Agent stopped before completing its response"
+          : result.output,
+      ).slice(-replyLimit);
       const m = this.store.put("messages", {
         ...(prior ?? entity(`reply-${id}`)),
         projectId: s.projectId,
         sessionId: s.id,
         role: "assistant",
-        content: redact(
-          result.status !== "succeeded" &&
-            (!result.output.trim() || result.output === result.error)
-            ? prior?.content ||
-                result.output ||
-                result.error ||
-                "Agent stopped before completing its response"
-            : result.output,
-        ).slice(-200_000),
+        content,
+        replyGeneration: replyGeneration(prior, content),
         attachments: [],
         state: "complete",
         executionId: id,
@@ -2097,7 +2113,7 @@ export class Domain {
     return true;
   }
   invalidate(s: Session) {
-    const ds = this.store.list("deliveries", { sessionId: s.id, limit: 500 });
+    const ds = this.store.all("deliveries", { sessionId: s.id });
     for (const d of ds)
       if (d.reviewedRevision && !["merged", "closed"].includes(d.status)) {
         this.store.put("deliveries", {
@@ -2124,23 +2140,59 @@ export class Domain {
       messageOffset: Math.max(0, this.store.count("messages", id) - 100),
       artifacts: this.store.latestArtifacts(id, 100),
       artifactIndex: this.store.artifactIndex(id),
-      checkpoints: this.store.list("checkpoints", {
-        sessionId: id,
-        limit: 500,
-      }),
+      // The latest 500, oldest first, so the newest is always last.
+      checkpoints: this.store
+        .list("checkpoints", { sessionId: id, newest: true, limit: 500 })
+        .reverse(),
       // The latest 500, oldest first, so recovery controls see current steps.
       executions: this.store
         .list("executions", { sessionId: id, newest: true, limit: 500 })
         .reverse()
         .map((e) => this.publicExecution(e)),
       delivery: this.publicDelivery(
-        this.store.list("deliveries", { sessionId: id, limit: 500 }).at(-1),
+        this.store.list("deliveries", {
+          sessionId: id,
+          newest: true,
+          limit: 1,
+        })[0],
       ),
       summary: this.store.latestArtifact(id, "summary"),
       ...(this.inWorkspace(s) && {
         actions: this.store.list("actions", { sessionId: id, limit: 500 }),
       }),
       cursor: this.store.cursor(),
+    };
+  }
+  /**
+   * A running execution's progress and its streaming reply after `from`, so
+   * readers follow a turn without reloading the whole view. A reader holding
+   * another generation of the reply, whose text was since replaced (including
+   * by the length limit dropping its start), gets the whole reply.
+   */
+  live(
+    id: string,
+    owner: string,
+    executionId: string,
+    from: number,
+    generation?: number,
+  ): SessionLive {
+    const s = this.session(id, owner),
+      cursor = this.store.cursor(),
+      e = this.store.get("executions", executionId);
+    ensure(e && e.sessionId === s.id, "Execution not found", 404);
+    const m = this.store.get("messages", `reply-${e.id}`);
+    if (!m) return { execution: this.publicExecution(e), cursor };
+    const reset =
+      from === 0 ||
+      from > m.content.length ||
+      generation !== (m.replyGeneration ?? 0);
+    return {
+      execution: this.publicExecution(e),
+      reply: {
+        message: reset ? m : { ...m, content: m.content.slice(from) },
+        reset,
+      },
+      cursor,
     };
   }
   sessionDiagnostics(id: string, owner: string) {
