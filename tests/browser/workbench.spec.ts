@@ -3891,6 +3891,11 @@ test("the workspace installs as an app, subscribes this device to push and opens
   const manifest = await (await request.get("/manifest.webmanifest")).json();
   expect(manifest).toMatchObject({ display: "standalone", start_url: "/" });
   expect((await request.get(manifest.icons[0].src)).ok()).toBe(true);
+  // Installed on iOS, the page reaches the home indicator; only a covering
+  // viewport exposes the safe-area insets the layout keeps clear of.
+  expect(await (await request.get("/")).text()).toMatch(
+    /<meta\s+name="viewport"\s+content="[^"]*viewport-fit=cover/,
+  );
 
   // A notification's address opens its session.
   const state = await (await request.get("/api/state")).json();

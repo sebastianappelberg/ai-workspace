@@ -218,13 +218,18 @@ details[open] > summary {
   display: flex;
   height: 100dvh;
   overflow: hidden;
+  /* The viewport covers the whole screen (viewport-fit=cover), so keep
+     content clear of the notch in landscape. Elements at the bottom edge keep
+     clear of the home indicator with env(safe-area-inset-bottom) themselves,
+     so their backgrounds still reach the edge. */
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 .sidebar {
   width: 250px;
   flex-shrink: 0;
   background: var(--surface-muted);
   border-right: 1px solid var(--line);
-  padding: 27px 16px 10px;
+  padding: 27px 16px max(10px, env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
 }
@@ -283,7 +288,7 @@ button.nav-toggle {
 }
 .sidebar.collapsed {
   width: 70px;
-  padding: 20px 10px;
+  padding: 20px 10px max(20px, env(safe-area-inset-bottom));
 }
 .sidebar.collapsed .sidebar-heading {
   flex-direction: column;
@@ -950,7 +955,7 @@ button.nav-toggle {
   border: 1px solid var(--line-strong);
   border-radius: 11px;
   background: var(--surface);
-  margin: 0 24px 24px;
+  margin: 0 24px max(24px, env(safe-area-inset-bottom));
   padding: 15px;
   box-shadow: 0 2px 5px color-mix(in srgb, var(--shadow) 30%, transparent);
 }
@@ -959,7 +964,7 @@ button.nav-toggle {
   align-items: center;
   justify-content: space-between;
   gap: 15px;
-  margin: 0 24px 24px;
+  margin: 0 24px max(24px, env(safe-area-inset-bottom));
   padding: 12px 15px;
   border: 1px dashed var(--line-strong);
   border-radius: 11px;
@@ -1059,7 +1064,7 @@ button.nav-toggle {
   min-height: 0;
   min-width: 0;
   background: var(--surface-muted);
-  padding: 0 20px 20px 10px;
+  padding: 0 20px max(20px, env(safe-area-inset-bottom)) 10px;
 }
 .panel-tabs {
   display: flex;
@@ -2114,8 +2119,9 @@ dialog .inline + details {
   .conversation-scroll {
     padding: 40px 60px;
   }
-  .composer {
-    margin: 0 48px 32px;
+  .composer,
+  .archived-bar {
+    margin: 0 48px max(32px, env(safe-area-inset-bottom));
   }
   .support {
     padding-right: 32px;
@@ -2137,11 +2143,12 @@ dialog .inline + details {
   .conversation-scroll {
     padding: 25px 22px;
   }
-  .composer {
-    margin: 0 16px 16px;
+  .composer,
+  .archived-bar {
+    margin: 0 16px max(16px, env(safe-area-inset-bottom));
   }
   .support {
-    padding: 0 12px 12px 3px;
+    padding: 0 12px max(12px, env(safe-area-inset-bottom)) 3px;
   }
   .panel-tabs button {
     font-size: 9px;
@@ -2190,7 +2197,7 @@ dialog .inline + details {
     color: var(--ink);
   }
   .support {
-    padding: 0 16px 16px;
+    padding: 0 16px max(16px, env(safe-area-inset-bottom));
   }
   .session-heading h1 {
     max-width: 37vw;
@@ -2212,7 +2219,7 @@ dialog .inline + details {
     inset: 0 auto 0 0;
     z-index: 20;
     width: min(300px, 85vw);
-    padding: 20px 16px 16px;
+    padding: 20px 16px max(16px, env(safe-area-inset-bottom));
     overflow-y: auto;
     transform: translateX(-100%);
     visibility: hidden;
@@ -2672,7 +2679,8 @@ dialog .inline + details {
   min-height: 100dvh;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: 24px max(24px, env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
 }
 .setup-card {
   width: min(520px, 100%);
