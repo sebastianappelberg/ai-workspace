@@ -581,6 +581,37 @@ export interface WorkspaceAction extends Entity {
   applied?: Record<string, unknown>;
   undoneAt?: string;
 }
+/** A browser or installed app the owner receives push notifications on. */
+export interface PushSubscription extends Entity {
+  ownerId: string;
+  /** The push service's address for this browser (server/push.ts checks it). */
+  endpoint: string;
+  /** The browser's message encryption keys, base64url. */
+  p256dh: string;
+  auth: string;
+  /** Which device it is, from its user agent. */
+  label: string;
+  lastSentAt?: string;
+  lastError?: string;
+}
+/** A notification waiting to reach the owner's push subscriptions. */
+export interface PushNotice extends Entity {
+  ownerId: string;
+  sessionId: string;
+  title: string;
+  body: string;
+  tag: string;
+  url: string;
+  /** Subscriptions that already received it. */
+  delivered: string[];
+  attempts: number;
+  nextAttemptAt: string;
+}
+/** A push subscription as the owner's settings list it. */
+export type PushDevice = Pick<
+  PushSubscription,
+  "id" | "label" | "createdAt" | "lastSentAt" | "lastError"
+>;
 export interface Tables {
   documentRevisions: DocumentRevision;
   projects: Project;
@@ -598,6 +629,8 @@ export interface Tables {
   actions: WorkspaceAction;
   operations: Operation;
   repositoryCreations: RepositoryCreation;
+  pushSubscriptions: PushSubscription;
+  pushes: PushNotice;
   meta: Entity & { value: string };
 }
 export interface Event {

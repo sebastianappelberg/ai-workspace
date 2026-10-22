@@ -63,6 +63,7 @@ import type {
   WorkspaceAction,
   Execution,
   TokenUsage,
+  PushDevice,
 } from "../shared/types.ts";
 import {
   proposalActions,
@@ -94,9 +95,14 @@ import {
   isThemeArtifact,
 } from "./Appearance.tsx";
 import {
+  forgetPushDevice,
+  linkedSession,
+  pushDevice,
   setFocusedSession,
+  setPush,
   setTurnNotifications,
   turnWatcher,
+  usePush,
   useTurnNotifications,
 } from "./notifications.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
@@ -452,7 +458,9 @@ function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
 export default function App() {
   const [state, setState] = useState<State>(),
     [selected, setSelected] = useState<string | undefined>(
-      () => localStorage.getItem("selected-session") || undefined,
+      // A tapped notification opens its session.
+      () =>
+        linkedSession || localStorage.getItem("selected-session") || undefined,
     ),
     [view, setView] = useState<SessionView>(),
     [error, setError] = useState(""),
@@ -3160,7 +3168,129 @@ function NotificationSettings() {
           localhost.
         </p>
       )}
+      <PushSettings />
     </section>
+  );
+}
+/** Push notifications for the same turns, even with no workspace tab open. */
+function PushSettings() {
+  const status = usePush(),
+    [push, setPushState] = useState<{
+      publicKey: string;
+      devices: PushDevice[];
+    }>(),
+    [pending, setPending] = useState(false),
+    [error, setError] = useState(""),
+    [tested, setTested] = useState<Record<string, string>>({});
+  const reload = () =>
+    api<{ publicKey: string; devices: PushDevice[] }>("/push").then((next) => {
+      const own = pushDevice();
+      if (own && !next.devices.some((d) => d.id === own)) forgetPushDevice();
+      setPushState(next);
+    });
+  useEffect(() => {
+    void reload().catch((e: Error) => setError(e.message));
+  }, [status]);
+  const run = (fn: () => Promise<unknown>) => {
+    setPending(true);
+    setError("");
+    void fn()
+      .then(reload)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setPending(false));
+  };
+  const own = pushDevice();
+  return (
+    <div className="push-settings">
+      <label className="checkbox">
+        <input
+          type="checkbox"
+          checked={status === "on"}
+          disabled={
+            pending ||
+            !push ||
+            status === "unsupported" ||
+            status === "install" ||
+            status === "blocked"
+          }
+          onChange={(e) =>
+            run(() => setPush(e.target.checked, push!.publicKey, api))
+          }
+        />
+        Push to this device, even when the workspace is closed
+      </label>
+      {status === "on" && (
+        <p className="hint">
+          Push replaces the notifications above in this browser.
+        </p>
+      )}
+      {status === "install" && (
+        <p className="hint">
+          On iPhone and iPad, push needs the installed app: tap Share, then Add
+          to Home Screen, open Workbench from the Home Screen and turn this on
+          there.
+        </p>
+      )}
+      {status === "unsupported" && (
+        <p className="hint">This browser cannot receive push notifications.</p>
+      )}
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      {!!push?.devices.length && (
+        <ul className="push-devices" aria-label="Push devices">
+          {push.devices.map((d) => (
+            <li key={d.id} className="subscription-row">
+              <strong>{d.label}</strong>
+              <span className={d.lastError ? "error-text" : ""}>
+                {d.id === own ? "This device · " : ""}
+                {tested[d.id] ??
+                  d.lastError ??
+                  (d.lastSentAt
+                    ? `Last sent ${new Date(d.lastSentAt).toLocaleString()}`
+                    : `Added ${new Date(d.createdAt).toLocaleDateString()}`)}
+              </span>
+              <button
+                type="button"
+                disabled={pending}
+                onClick={() =>
+                  run(async () => {
+                    const result = await api<{
+                      status: string;
+                      error?: string;
+                    }>(`/push/subscriptions/${d.id}/test`, "POST");
+                    setTested((t) => ({
+                      ...t,
+                      [d.id]:
+                        result.status === "sent"
+                          ? "Test sent"
+                          : (result.error ?? "Test failed"),
+                    }));
+                  })
+                }
+              >
+                Send test
+              </button>
+              <button
+                type="button"
+                disabled={pending}
+                onClick={() =>
+                  run(() =>
+                    d.id === own
+                      ? setPush(false, push.publicKey, api)
+                      : api(`/push/subscriptions/${d.id}`, "DELETE"),
+                  )
+                }
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 // Keep draft updates local: typing must not render the history or supporting panels.

@@ -3860,6 +3860,84 @@ test("turn notifications fire only for sessions the owner is not looking at", as
     .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
     .toBe(background.id);
 });
+test("the workspace installs as an app, subscribes this device to push and opens linked sessions", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  // Headless browsers have no push service: this one hands out a fixed address.
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.Notification = class {
+      static permission = "granted";
+      static requestPermission = async () => "granted";
+      close() {}
+    };
+    let subscription: any = null;
+    (PushManager.prototype as any).subscribe = async (options: any) => {
+      return (subscription = {
+        endpoint: "https://fcm.googleapis.com/fcm/send/browser-test",
+        options,
+        toJSON: () => ({
+          endpoint: "https://fcm.googleapis.com/fcm/send/browser-test",
+          keys: { p256dh: "B" + "A".repeat(86), auth: "A".repeat(22) },
+        }),
+        unsubscribe: async () => !(subscription = null),
+      });
+    };
+    (PushManager.prototype as any).getSubscription = async () => subscription;
+  });
+  const manifest = await (await request.get("/manifest.webmanifest")).json();
+  expect(manifest).toMatchObject({ display: "standalone", start_url: "/" });
+  expect((await request.get(manifest.icons[0].src)).ok()).toBe(true);
+
+  // A notification's address opens its session.
+  const state = await (await request.get("/api/state")).json();
+  const linked = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Linked from a notification",
+        requestId: "push-linked",
+      },
+    })
+  ).json();
+  await page.goto(`/?session=${linked.id}`);
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
+    .toBe(linked.id);
+  expect(new URL(page.url()).search).toBe("");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        async () =>
+          (await navigator.serviceWorker.getRegistration())?.active?.scriptURL,
+      ),
+    )
+    .toMatch(/\/sw\.js$/);
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const toggle = page.getByRole("checkbox", {
+    name: "Push to this device, even when the workspace is closed",
+  });
+  await expect(toggle).toBeEnabled();
+  // It turns on once this device subscribed.
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  const devices = page.getByRole("list", { name: "Push devices" });
+  await expect(
+    devices.getByText("This device", { exact: false }),
+  ).toBeVisible();
+  expect((await (await request.get("/api/push")).json()).devices).toHaveLength(
+    1,
+  );
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(devices).toBeHidden();
+  expect((await (await request.get("/api/push")).json()).devices).toEqual([]);
+});
 test("the workspace starts on plain HTTP where notifications are unavailable", async ({
   page,
 }) => {

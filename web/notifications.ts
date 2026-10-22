@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { Session, SessionStatus } from "../shared/types.ts";
+import { turnNotification, turnTag } from "../shared/notifications.ts";
 
 // Turn notifications are per browser, like the theme: the owner enables them
 // here and the browser grants permission.
@@ -61,35 +62,26 @@ export function setFocusedSession(id: string | undefined) {
 const focusedSession = () =>
   windowFocused() ? selected : localStorage.getItem(focusKey)?.split(" ")[1];
 
-// Statuses a turn ends in where the owner is needed to move the work forward.
-const ended: Partial<Record<SessionStatus, string>> = {
-  idle: "Turn finished",
-  question: "Agent has a question",
-  review: "Review ready",
-  blocked: "Turn failed",
-  paused: "Paused: resume when ready",
-};
-const busy = new Set<SessionStatus>(["queued", "working"]);
-
 /**
  * Notifies when a session moves from busy to a status that needs the owner,
  * unless the owner is looking at it. The first call only records statuses, so
  * history replayed on load never notifies.
  */
 export function turnWatcher(open: (id: string) => void) {
+  opener = open;
   let previous: Map<string, SessionStatus> | undefined;
   return (sessions: Session[]) => {
     const before = previous;
     previous = new Map(sessions.map((s) => [s.id, s.status]));
-    if (!before || current !== "on") return;
+    // Push notifications replace these in a browser that receives them.
+    if (!before || current !== "on" || push === "on") return;
     for (const s of sessions) {
-      const was = before.get(s.id),
-        body = ended[s.status];
-      if (!body || !was || !busy.has(was) || s.archivedAt) continue;
+      const body = turnNotification(before.get(s.id), s);
+      if (!body) continue;
       if (focusedSession() === s.id) continue;
       try {
         // One notification per session: other tabs and later turns replace it.
-        const n = new Notification(s.title, { body, tag: `turn:${s.id}` });
+        const n = new Notification(s.title, { body, tag: turnTag(s.id) });
         n.onclick = () => {
           window.focus();
           open(s.id);
@@ -118,3 +110,124 @@ if (supported)
     ?.query({ name: "notifications" })
     .then((status) => status.addEventListener("change", changed))
     .catch(() => {});
+
+// Push notifications reach a browser or installed app even when no workspace
+// tab is open (server/push.ts sends them, public/sw.js shows them). iPhones
+// and iPads receive them only in the app added to the Home Screen.
+const deviceKey = "push-device",
+  pushSupported =
+    supported && "serviceWorker" in navigator && "PushManager" in window,
+  appleMobile =
+    /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1),
+  installed =
+    matchMedia("(display-mode: standalone)").matches ||
+    (navigator as { standalone?: boolean }).standalone === true,
+  pushListeners = new Set<() => void>();
+const worker = pushSupported
+  ? navigator.serviceWorker.register("/sw.js").catch(() => undefined)
+  : undefined;
+
+export type PushStatus = "unsupported" | "install" | "blocked" | "off" | "on";
+let push: PushStatus = !pushSupported
+  ? appleMobile && !installed
+    ? "install"
+    : "unsupported"
+  : "off";
+const setPushStatus = (next: PushStatus) => {
+  push = next;
+  for (const listener of pushListeners) listener();
+};
+async function readPush() {
+  if (!pushSupported) return;
+  if (Notification.permission === "denied") return setPushStatus("blocked");
+  const subscription = await (await worker)?.pushManager.getSubscription();
+  setPushStatus(
+    subscription &&
+      Notification.permission === "granted" &&
+      localStorage.getItem(deviceKey)
+      ? "on"
+      : "off",
+  );
+}
+void readPush().catch(() => {});
+export const usePush = () =>
+  useSyncExternalStore(
+    (listener) => {
+      pushListeners.add(listener);
+      return () => void pushListeners.delete(listener);
+    },
+    () => push,
+  );
+/** This browser's device id in the owner's push settings, while it has one. */
+export const pushDevice = () => localStorage.getItem(deviceKey) || undefined;
+/** The workspace no longer lists this browser, for example after a removal elsewhere. */
+export function forgetPushDevice() {
+  localStorage.removeItem(deviceKey);
+  void readPush().catch(() => {});
+}
+
+type Call = (path: string, method?: string, body?: unknown) => Promise<any>;
+/**
+ * Subscribes this browser and registers it with the workspace, or the reverse.
+ * Call it straight from a tap: browsers ask for permission only then.
+ */
+export async function setPush(on: boolean, publicKey: string, call: Call) {
+  // Asked first, while the tap still counts: iOS prompts only then.
+  if (on && Notification.permission === "default")
+    await Notification.requestPermission();
+  if (on && Notification.permission !== "granted") return readPush();
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!on) {
+    await subscription?.unsubscribe();
+    const id = pushDevice();
+    localStorage.removeItem(deviceKey);
+    if (id) await call(`/push/subscriptions/${id}`, "DELETE").catch(() => {});
+    return readPush();
+  }
+  const key = Uint8Array.from(
+    atob(publicKey.replace(/-/g, "+").replace(/_/g, "/")),
+    (c) => c.charCodeAt(0),
+  );
+  const options = { userVisibleOnly: true, applicationServerKey: key };
+  try {
+    subscription ??= await registration.pushManager.subscribe(options);
+  } catch (error) {
+    await readPush();
+    throw error;
+  }
+  // A subscription made for another key, before the workspace's key changed,
+  // can no longer receive its messages.
+  const current = subscription.options.applicationServerKey;
+  if (current && new Uint8Array(current).join() !== key.join()) {
+    await subscription.unsubscribe();
+    subscription = await registration.pushManager.subscribe(options);
+  }
+  const { id } = await call(
+    "/push/subscriptions",
+    "POST",
+    subscription.toJSON(),
+  );
+  localStorage.setItem(deviceKey, id);
+  await readPush();
+}
+
+// A notification opens its session: in a new window through the address,
+// and in an open one through a message from the service worker.
+let opener: ((id: string) => void) | undefined;
+const linked = new URLSearchParams(location.search).get("session");
+if (linked) {
+  const url = new URL(location.href);
+  url.searchParams.delete("session");
+  history.replaceState(history.state, "", url);
+}
+/** The session the address asked to open, read once at load. */
+export const linkedSession = linked || undefined;
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  const message = event.data;
+  if (message?.type === "focused-session")
+    event.ports[0]?.postMessage(windowFocused() ? selected : undefined);
+  else if (message?.type === "open-session" && message.sessionId)
+    opener?.(message.sessionId);
+});

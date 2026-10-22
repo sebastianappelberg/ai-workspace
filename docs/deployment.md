@@ -71,6 +71,8 @@ A new installation has no owner, so it serves only `/setup`. Opening it needs th
 4. **Settings → Subscriptions.** Sign in to Claude and Codex. The worker runs each harness's own sign-in in a container that sees only a fresh login home, shows the page to open and Codex's one-time code, takes the code Claude's page shows you, and installs the resulting login for the worker. Credential files never pass through the application.
 5. **Settings → GitHub.** Connect GitHub for private repositories and pull requests, then choose models.
 
+To get notifications on a phone, open the workspace there and add it to the home screen (on iPhone and iPad: Share → Add to Home Screen; iOS 16.4 or later). Open the installed app, sign in, and turn on **Settings → Notifications → Push to this device**. iPhones and iPads receive push only in the installed app. The application needs outbound HTTPS to the browsers' push services.
+
 To set the owner up again, delete `owner.json` and restart the application: it writes a new setup code. `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and `GITHUB_ALLOWED_LOGIN` in `app.env`, when all set, still take precedence. Setup refuses an `APP_ORIGIN` that is not HTTPS outside localhost.
 
 ## Keeping itself current

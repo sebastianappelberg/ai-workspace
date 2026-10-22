@@ -2794,3 +2794,17 @@ dialog .inline + details {
 .system-settings dd {
   margin: 0;
 }
+.push-settings {
+  margin-top: 14px;
+}
+.push-devices {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+.push-devices li + li {
+  margin-top: 8px;
+}
+.push-devices button {
+  font-size: 11px;
+}

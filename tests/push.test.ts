@@ -1,0 +1,459 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  createDecipheriv,
+  createECDH,
+  createPublicKey,
+  hkdfSync,
+  verify,
+} from "node:crypto";
+import { mkdtempSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Store } from "../server/store.ts";
+import { Domain } from "../server/domain.ts";
+import { createApp } from "../server/app.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import type { Config } from "../server/auth.ts";
+import type { Gateway } from "../server/gateway.ts";
+import {
+  deviceLabel,
+  encryptPush,
+  vapidAuthorization,
+  vapidKeys,
+} from "../server/push.ts";
+import { turnNotification } from "../shared/notifications.ts";
+
+const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
+const unb64 = (text: string) => Buffer.from(text, "base64url");
+
+// RFC 8291, Appendix A.
+const rfc = {
+  plaintext: "When I grow up, I want to be a watermelon",
+  senderPrivate: "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw",
+  receiverPrivate: "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94",
+  receiverPublic:
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+  auth: "BTBZMqHH6r4Tts7J_aSIgg",
+  salt: "DGv6ra1nlYgDCS1FRnbzlw",
+  message:
+    "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN",
+};
+
+/** What a browser does with a push message (RFC 8291, section 3). */
+function decrypt(
+  body: Buffer,
+  receiver: { privateKey: string; publicKey: string; auth: string },
+) {
+  const salt = body.subarray(0, 16),
+    keyLength = body[20],
+    senderKey = body.subarray(21, 21 + keyLength);
+  const ecdh = createECDH("prime256v1");
+  ecdh.setPrivateKey(unb64(receiver.privateKey));
+  const hkdf = (
+    ikm: Uint8Array,
+    salt: Uint8Array,
+    info: Uint8Array,
+    n: number,
+  ) => Buffer.from(hkdfSync("sha256", ikm, salt, info, n));
+  const ikm = hkdf(
+    ecdh.computeSecret(senderKey),
+    unb64(receiver.auth),
+    Buffer.concat([
+      Buffer.from("WebPush: info\0"),
+      unb64(receiver.publicKey),
+      senderKey,
+    ]),
+    32,
+  );
+  const key = hkdf(ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16),
+    nonce = hkdf(ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12);
+  const record = body.subarray(21 + keyLength);
+  const decipher = createDecipheriv("aes-128-gcm", key, nonce);
+  decipher.setAuthTag(record.subarray(-16));
+  const padded = Buffer.concat([
+    decipher.update(record.subarray(0, -16)),
+    decipher.final(),
+  ]);
+  assert.equal(padded.at(-1), 2, "the only record is the last");
+  return padded.subarray(0, -1).toString();
+}
+
+test("push messages are encrypted exactly as RFC 8291 specifies", () => {
+  const body = encryptPush(
+    Buffer.from(rfc.plaintext),
+    { p256dh: rfc.receiverPublic, auth: rfc.auth },
+    { privateKey: rfc.senderPrivate },
+    unb64(rfc.salt),
+  );
+  assert.equal(b64(body), rfc.message);
+});
+
+test("each push message has a fresh key and salt and decrypts for its browser", () => {
+  const browser = createECDH("prime256v1");
+  browser.generateKeys();
+  const receiver = {
+    privateKey: b64(browser.getPrivateKey()),
+    publicKey: b64(browser.getPublicKey()),
+    auth: b64(Buffer.alloc(16, 7)),
+  };
+  const subscription = { p256dh: receiver.publicKey, auth: receiver.auth };
+  const first = encryptPush(Buffer.from("hello"), subscription),
+    second = encryptPush(Buffer.from("hello"), subscription);
+  assert.notDeepEqual(first.subarray(0, 86), second.subarray(0, 86));
+  assert.equal(decrypt(first, receiver), "hello");
+  assert.equal(decrypt(second, receiver), "hello");
+});
+
+test("the VAPID key is created once, privately, and signs for the push service's origin", () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-keys-"));
+  const keys = vapidKeys(dir);
+  assert.equal(vapidKeys(dir).publicKey, keys.publicKey);
+  assert.equal(statSync(join(dir, "push.json")).mode & 0o777, 0o600);
+  assert.equal(unb64(keys.publicKey).length, 65);
+  const header = vapidAuthorization(
+    "https://web.push.apple.com/QGuQyavXutnMH/abc",
+    keys,
+    "https://work.example.com",
+    1_900_000_000,
+  );
+  const [, token, k] = /^vapid t=([^,]+), k=(.+)$/.exec(header)!;
+  assert.equal(k, keys.publicKey);
+  const [h, claims, signature] = token.split(".");
+  assert.deepEqual(JSON.parse(unb64(h).toString()), {
+    typ: "JWT",
+    alg: "ES256",
+  });
+  assert.deepEqual(JSON.parse(unb64(claims).toString()), {
+    aud: "https://web.push.apple.com",
+    exp: 1_900_000_000,
+    sub: "https://work.example.com",
+  });
+  const raw = unb64(keys.publicKey);
+  const publicKey = createPublicKey({
+    key: {
+      kty: "EC",
+      crv: "P-256",
+      x: b64(raw.subarray(1, 33)),
+      y: b64(raw.subarray(33)),
+    },
+    format: "jwk",
+  });
+  assert.ok(
+    verify(
+      "sha256",
+      Buffer.from(`${h}.${claims}`),
+      { key: publicKey, dsaEncoding: "ieee-p1363" },
+      unb64(signature),
+    ),
+  );
+});
+
+test("turn notifications follow busy sessions that stop where the owner is needed", () => {
+  assert.equal(
+    turnNotification("working", { status: "idle" }),
+    "Turn finished",
+  );
+  assert.equal(
+    turnNotification("queued", { status: "question" }),
+    "Agent has a question",
+  );
+  assert.equal(
+    turnNotification("working", { status: "review" }),
+    "Review ready",
+  );
+  assert.equal(
+    turnNotification("working", { status: "blocked" }),
+    "Turn failed",
+  );
+  assert.equal(
+    turnNotification("working", { status: "paused" }),
+    "Paused: resume when ready",
+  );
+  assert.equal(turnNotification("idle", { status: "idle" }), undefined);
+  assert.equal(turnNotification(undefined, { status: "idle" }), undefined);
+  assert.equal(turnNotification("working", { status: "queued" }), undefined);
+  assert.equal(
+    turnNotification("working", { status: "idle", archivedAt: "now" }),
+    undefined,
+  );
+});
+
+test("store observers see each committed change once, from before to after", () => {
+  const store = new Store();
+  const seen: [string | undefined, string][] = [];
+  store.observe("meta", (before, after) =>
+    seen.push([before?.value, after.value]),
+  );
+  const record = { id: "m", createdAt: "", updatedAt: "", value: "a" };
+  store.put("meta", record);
+  store.transaction(() => {
+    store.put("meta", { ...record, value: "b" });
+    store.put("meta", { ...record, value: "c" });
+  });
+  assert.throws(() =>
+    store.transaction(() => {
+      store.put("meta", { ...record, value: "d" });
+      throw new Error("undone");
+    }),
+  );
+  store.put("meta", { ...record, value: "e" });
+  assert.deepEqual(seen, [
+    [undefined, "a"],
+    ["a", "c"],
+    ["c", "e"],
+  ]);
+});
+
+const config: Config = {
+  origin: "http://localhost:3080",
+  previewOrigin: "http://preview.localhost:3080",
+  devAuth: true,
+  workerToken: "worker-test-secret",
+  dataDir: "",
+};
+const endpoint = "https://fcm.googleapis.com/fcm/send/device-1";
+function setup(answer: (url: string) => number = () => 201) {
+  const domain = new Domain(new Store()),
+    store = domain.store;
+  const model = (harness: "codex" | "claude") => ({
+    harness,
+    model: "test-model",
+    effort: "high" as const,
+  });
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: { codex: model("codex"), claude: model("claude") },
+    review: model("codex"),
+  });
+  const project = domain.createProject("local-owner", "Test"),
+    session = domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "Discuss",
+      requestId: "initial",
+    });
+  const browser = createECDH("prime256v1");
+  browser.generateKeys();
+  const receiver = {
+    privateKey: b64(browser.getPrivateKey()),
+    publicKey: b64(browser.getPublicKey()),
+    auth: b64(Buffer.alloc(16, 3)),
+  };
+  const sent: { url: string; headers: Headers; message: any }[] = [];
+  const fetcher = (async (url: string, init: RequestInit) => {
+    sent.push({
+      url,
+      headers: new Headers(init.headers),
+      message: JSON.parse(decrypt(init.body as Buffer, receiver)),
+    });
+    return new Response(null, { status: answer(url) });
+  }) as typeof fetch;
+  const gateway: Gateway = { call: async () => ({ ok: true }) };
+  const app = createApp(
+    store,
+    { ...config, dataDir: mkdtempSync(join(tmpdir(), "push-app-")) },
+    gateway,
+    undefined,
+    undefined,
+    fetcher,
+  );
+  const request = (
+    path: string,
+    method = "GET",
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    app.request(config.origin + path, {
+      method,
+      headers: {
+        origin: config.origin,
+        "content-type": "application/json",
+        cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`,
+        "user-agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const subscription = {
+    endpoint,
+    keys: { p256dh: receiver.publicKey, auth: receiver.auth },
+  };
+  return { domain, store, session, request, sent, subscription };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test("a turn that stops pushes to the owner's devices, and nothing else does", async () => {
+  const { domain, store, session, request, sent, subscription } = setup();
+  // Without a device, nothing is queued.
+  const first = domain.claim()!;
+  domain.complete(first.execution.id, first.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  assert.equal(store.all("pushes").length, 0);
+
+  const added = await request("/api/push/subscriptions", "POST", subscription);
+  assert.equal(added.status, 200);
+  const { id } = await added.json();
+  // Subscribing again keeps one device.
+  assert.equal(
+    (
+      await (
+        await request("/api/push/subscriptions", "POST", subscription)
+      ).json()
+    ).id,
+    id,
+  );
+  const listed = await (await request("/api/push")).json();
+  assert.equal(unb64(listed.publicKey).length, 65);
+  assert.deepEqual(
+    listed.devices.map((d: any) => [d.id, d.label]),
+    [[id, "iPhone · Safari"]],
+  );
+
+  domain.message(session.id, "local-owner", {
+    content: "Continue",
+    attachments: [],
+    requestId: "second",
+  });
+  const second = domain.claim()!;
+  await settle();
+  assert.equal(sent.length, 0, "starting a turn does not notify");
+  domain.complete(second.execution.id, second.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, endpoint);
+  assert.match(sent[0].headers.get("authorization")!, /^vapid t=.+, k=.+$/);
+  assert.equal(sent[0].headers.get("content-encoding"), "aes128gcm");
+  assert.deepEqual(sent[0].message, {
+    title: store.require("sessions", session.id).title,
+    body: "Turn finished",
+    tag: `turn:${session.id}`,
+    url: `/?session=${session.id}`,
+    sessionId: session.id,
+  });
+  assert.equal(store.all("pushes").length, 0, "a delivered notice is removed");
+  assert.ok(store.require("pushSubscriptions", id).lastSentAt);
+
+  // A step that queues the next one in the same transaction is not a stop.
+  const s = store.require("sessions", session.id);
+  store.transaction(() => {
+    store.put("sessions", { ...s, status: "working" });
+  });
+  store.transaction(() => {
+    store.put("sessions", { ...s, status: "review" });
+    store.put("sessions", { ...s, status: "queued" });
+  });
+  await settle();
+  assert.equal(sent.length, 1);
+});
+
+test("push subscriptions only reach known push services and unsubscribe when gone", async () => {
+  let status = 201;
+  const { store, session, request, sent, subscription } = setup(() => status);
+  for (const bad of [
+    "http://fcm.googleapis.com/fcm/send/x",
+    "https://127.0.0.1/rpc",
+    "https://fcm.googleapis.com.evil.example/x",
+    "https://fcm.googleapis.com:8443/x",
+  ])
+    assert.equal(
+      (
+        await request("/api/push/subscriptions", "POST", {
+          ...subscription,
+          endpoint: bad,
+        })
+      ).status,
+      400,
+      bad,
+    );
+  const { id } = await (
+    await request("/api/push/subscriptions", "POST", subscription)
+  ).json();
+  assert.deepEqual(
+    await (await request(`/api/push/subscriptions/${id}/test`, "POST")).json(),
+    { status: "sent" },
+  );
+  assert.equal(
+    sent.at(-1)!.message.body,
+    "Push notifications reach this device.",
+  );
+
+  status = 500;
+  const s = store.require("sessions", session.id);
+  store.put("sessions", { ...s, status: "working" });
+  store.put("sessions", { ...s, status: "idle" });
+  await settle();
+  const [retried] = store.all("pushes");
+  assert.equal(retried.attempts, 1, "a failing push service is retried");
+  assert.ok(retried.nextAttemptAt > new Date().toISOString());
+  assert.equal(
+    store.require("pushSubscriptions", id).lastError,
+    "Push service answered 500",
+  );
+
+  status = 410;
+  assert.equal(
+    (await (await request(`/api/push/subscriptions/${id}/test`, "POST")).json())
+      .status,
+    "gone",
+  );
+  assert.equal(store.get("pushSubscriptions", id), undefined);
+  assert.equal(
+    (await request(`/api/push/subscriptions/${id}`, "DELETE")).status,
+    404,
+  );
+});
+
+test("devices are removed only by their owner, from the workspace's own origin", async () => {
+  const { store, request, subscription } = setup();
+  const { id } = await (
+    await request("/api/push/subscriptions", "POST", subscription)
+  ).json();
+  store.put("pushSubscriptions", {
+    ...store.require("pushSubscriptions", id),
+    id: "someone-else",
+    ownerId: "other",
+  });
+  assert.equal(
+    (await request("/api/push/subscriptions/someone-else", "DELETE")).status,
+    404,
+  );
+  assert.equal(
+    (await request("/api/push/subscriptions/someone-else/test", "POST")).status,
+    404,
+  );
+  assert.equal(
+    (
+      await request(`/api/push/subscriptions/${id}`, "DELETE", undefined, {
+        origin: "https://attacker.example",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await request(`/api/push/subscriptions/${id}`, "DELETE")).status,
+    200,
+  );
+  assert.deepEqual((await (await request("/api/push")).json()).devices, []);
+});
+
+test("device labels name the phone or computer and its browser", () => {
+  assert.equal(
+    deviceLabel(
+      "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0 Mobile Safari/537.36",
+    ),
+    "Android · Chrome",
+  );
+  assert.equal(
+    deviceLabel(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:131.0) Gecko/20100101 Firefox/131.0",
+    ),
+    "Mac · Firefox",
+  );
+  assert.equal(deviceLabel(undefined), "Browser");
+});

@@ -25,6 +25,7 @@ import {
   type Config,
 } from "./auth.ts";
 import { installSetup } from "./setup.ts";
+import { createPush, pushSubscriptionSchema } from "./push.ts";
 import type { Gateway } from "./gateway.ts";
 import {
   appCalls,
@@ -256,6 +257,7 @@ export function createApp(
   const actions = createActions(store, domain, gateway, github);
   const workspace = createWorkspace(store, domain, actions);
   const { env, call, event } = actions;
+  const push = createPush(store, config, fetcher);
   // Subscription sign-ins the worker runs, as it last reported them. Prompts
   // hold one-time codes, so they stay in memory and out of events.
   const logins = new Map<string, HarnessLoginState>();
@@ -1000,6 +1002,35 @@ export function createApp(
     ensure(github, "GitHub connection is unavailable", 503);
     await github.disconnect();
     return c.json({ ok: true });
+  });
+  // Push notifications to the owner's browsers and installed apps.
+  app.get("/api/push", (c) =>
+    c.json({
+      publicKey: push.publicKey(),
+      devices: push.devices(owner(c)),
+    }),
+  );
+  app.post("/api/push/subscriptions", async (c) =>
+    c.json({
+      id: push.subscribe(
+        owner(c),
+        pushSubscriptionSchema.parse(await c.req.json()),
+        c.req.header("user-agent"),
+      ),
+    }),
+  );
+  app.delete("/api/push/subscriptions/:id", (c) => {
+    ensure(
+      push.unsubscribe(owner(c), c.req.param("id")),
+      "Device not found",
+      404,
+    );
+    return c.json({ ok: true });
+  });
+  app.post("/api/push/subscriptions/:id/test", async (c) => {
+    const result = await push.test(owner(c), c.req.param("id"));
+    ensure(result, "Device not found", 404);
+    return c.json(result);
   });
   app.get("/api/github/repositories", async (c) =>
     c.json((await actions.githubRepositories()).repositories),

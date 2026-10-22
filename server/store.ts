@@ -69,6 +69,15 @@ export class Store {
   listeners = new Set<() => void>();
   private depth = 0;
   private changed = false;
+  private observers = new Map<
+    keyof Tables,
+    ((before: any, after: any) => void)[]
+  >();
+  /** Observed records the open transaction changed, as they were before it. */
+  private touched = new Map<
+    string,
+    { kind: keyof Tables; id: string; before: unknown }
+  >();
   constructor(path = ":memory:") {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -296,7 +305,29 @@ export class Store {
       .map((r) => JSON.parse(String(r.data)))
       .reverse();
   }
+  /**
+   * Calls `fn` with a record's state before and after each transaction that
+   * changed it, just before the transaction commits, so what `fn` writes
+   * commits with the change. Intermediate states within one transaction are
+   * never observed. A failing observer is reported and never undoes the change.
+   */
+  observe<K extends keyof Tables>(
+    kind: K,
+    fn: (before: Tables[K] | undefined, after: Tables[K]) => void,
+  ) {
+    this.observers.set(kind, [...(this.observers.get(kind) ?? []), fn]);
+  }
   put<K extends keyof Tables>(kind: K, value: Tables[K]): Tables[K] {
+    if (this.observers.has(kind)) {
+      if (!this.depth) return this.transaction(() => this.put(kind, value));
+      const key = `${kind}\0${value.id}`;
+      if (!this.touched.has(key))
+        this.touched.set(key, {
+          kind,
+          id: value.id,
+          before: this.get(kind, value.id),
+        });
+    }
     value = { ...value, updatedAt: now() };
     this.db
       .prepare(
@@ -399,6 +430,7 @@ export class Store {
     this.changed = false;
     try {
       const result = fn();
+      this.settle();
       this.db.exec("COMMIT");
       this.depth--;
       if (this.changed) this.notify();
@@ -407,7 +439,22 @@ export class Store {
       this.db.exec("ROLLBACK");
       this.depth--;
       this.changed = false;
+      this.touched.clear();
       throw e;
+    }
+  }
+  private settle() {
+    const touched = [...this.touched.values()];
+    this.touched.clear();
+    for (const { kind, id, before } of touched) {
+      const after = this.get(kind, id);
+      if (after)
+        for (const fn of this.observers.get(kind) ?? [])
+          try {
+            fn(before, after);
+          } catch (e) {
+            console.error(`Observing ${kind} failed: ${(e as Error).message}`);
+          }
     }
   }
   notify() {

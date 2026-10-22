@@ -144,6 +144,14 @@ Each session has its own checkout, external trusted Git directory (mounted read-
 - **Container engine:** a project may declare a session-private one only after the owner allows it. It is a privileged `docker:dind` container in the runtime's network namespace; the host socket never enters any container.
 - **Project data:** saving a session's data copies its volumes into an immutable project volume set that new sessions start from.
 
+## Push notifications
+
+The workspace is an installable web app (`manifest.webmanifest`, `public/sw.js`), so a phone can add it to its home screen and receive Web Push. The rule for which session changes notify the owner lives in `shared/notifications.ts`, and browser tabs and push both follow it: a busy session that stops where the owner is needed (finished, a question, a review, a failure, paused).
+
+- **Queueing:** a store observer (`Store.observe`) sees each session's state before and after every committed transaction. When the rule matches and the owner has a device, it writes a `pushes` notice in that same transaction, so a crash neither loses nor duplicates one. A step whose transaction already queued the next step is not a stop.
+- **Sending:** the application encrypts each notice for each device (RFC 8291) and signs it with the installation's VAPID key (RFC 8292) in [`server/push.ts`](../server/push.ts). It posts only to known browser push services and retries failures for a day. A device the push service reports gone is forgotten. The key lives in `push.json` in the data directory, never in the database.
+- **Showing:** the service worker shows every push, as browsers require, and closes it at once when a focused window already shows that session. Tapping it opens the session (`/?session=<id>`). It has no fetch handler and caches nothing.
+
 ## Workspace
 
 Each owner has one built-in Workspace project (`scope: "workspace"`). Its sessions have no repository or preview, and its agent reads every project but acts on them only through the shared owner action layer (`server/actions.ts`), with the same checks as the UI.
