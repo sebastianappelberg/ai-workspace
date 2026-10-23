@@ -3306,10 +3306,13 @@ function Composer({
   session: s,
   action,
   workspace = false,
+  onSent,
 }: {
   session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
   workspace?: boolean;
+  /** Takes focus on a phone once a message from the open composer is sent. */
+  onSent?: () => void;
 }) {
   const [memory, setMemory] = useState<ComposerMemory>(() => {
     const { draft, mode } = readMemory(s.id);
@@ -3404,6 +3407,7 @@ function Composer({
     const requestId =
       saved?.draft === draft && saved.mode === mode ? saved.requestId : uuid();
     localStorage.setItem(key, JSON.stringify({ draft, mode, requestId }));
+    let sent = false;
     await action(async () => {
       await api(path + "/messages", "POST", {
         content: draft,
@@ -3414,8 +3418,13 @@ function Composer({
       localStorage.removeItem(key);
       update({ draft: "" });
       setAttachments([]);
+      sent = true;
     });
     setSending(false);
+    // A phone then collapses the composer and closes its keyboard so the reply
+    // has the screen; a failed send keeps the draft in hand to retry.
+    if (sent && phone && form.current?.contains(document.activeElement))
+      onSent?.();
   }
   async function attach(files: FileList | null) {
     if (!files) return;
@@ -3798,6 +3807,7 @@ function Workbench({
     ? chosenPort
     : e.definition.ports[0];
   const conversation = useRef<HTMLDivElement>(null),
+    mobileTabs = useRef<HTMLDivElement>(null),
     lastArtifact = useRef(view.artifacts.filter(notable).at(-1)?.id),
     savedScroll = useRef(memory.scroll),
     isInitial = useRef(true),
@@ -3966,18 +3976,51 @@ function Workbench({
   function archive(archived: boolean) {
     return action(() => api(path + "/archive", archived ? "POST" : "DELETE"));
   }
+  const modelName =
+    state.harnesses
+      .find((catalog) => catalog.harness === s.model.harness)
+      ?.models.find((model) => model.id === s.model.model)?.name ||
+    modelDisplayName(s.model.model) ||
+    "Choose model";
+  const status = s.status === "working" ? "Working" : s.status;
+  useEffect(() => {
+    // The narrow-screen tab row scrolls; keep the chosen panel's tab in it.
+    const strip = mobileTabs.current;
+    const tab = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!strip?.clientWidth || !tab) return;
+    const end = tab.offsetLeft + tab.offsetWidth;
+    if (tab.offsetLeft < strip.scrollLeft) strip.scrollLeft = tab.offsetLeft;
+    else if (end > strip.scrollLeft + strip.clientWidth)
+      strip.scrollLeft = end - strip.clientWidth;
+  }, [panel, memory.mobile]);
+  const pin = (
+    <button
+      className={memory.pinned ? "pinned" : ""}
+      aria-label={
+        memory.pinned ? "Unpin supporting panel" : "Pin supporting panel"
+      }
+      onClick={() => update({ pinned: !memory.pinned })}
+    >
+      <Icon icon={memory.pinned ? PinOff : Pin} />
+    </button>
+  );
   return (
     <div className="workbench">
       <header className="session-header">
         {nav}
         <div className="session-heading">
           <span className="breadcrumb">{project?.name}</span>
-          <h1>{s.title}</h1>
+          <div className="session-title">
+            <span className="heading-status">
+              <StatusDot session={s} state={state} />
+            </span>
+            <h1>{s.title}</h1>
+          </div>
         </div>
         <div className="session-tools">
           <span className={`status-pill ${s.status}`}>
             <StatusDot session={s} state={state} />
-            {s.status === "working" ? "Working" : s.status}
+            {status}
           </span>
           {!isWorkspace && (
             <DeliveryActions
@@ -3988,17 +4031,11 @@ function Workbench({
             />
           )}
           <button
+            className="model-button"
             onClick={() => setModelOpen(!modelOpen)}
             disabled={!!s.activeExecutionId}
           >
-            {s.model.harness}{" "}
-            <span className="model-name">
-              {state.harnesses
-                .find((catalog) => catalog.harness === s.model.harness)
-                ?.models.find((model) => model.id === s.model.model)?.name ||
-                modelDisplayName(s.model.model) ||
-                "Choose model"}
-            </span>
+            {s.model.harness} <span className="model-name">{modelName}</span>
             <Icon icon={ChevronDown} />
           </button>
           <button
@@ -4019,12 +4056,49 @@ function Workbench({
             <Icon icon={s.archivedAt ? ArchiveRestore : Archive} />
           </button>
           <button
-            className="icon-only"
+            className="icon-only settings-button"
             aria-label="Project settings"
             onClick={setup}
           >
             <Icon icon={MoreHorizontal} />
           </button>
+          {/* Compact screens keep Merge and Archive in the header and move
+              the rest here. */}
+          <PopoverMenu
+            className="menu session-menu"
+            label="Session actions"
+            summary={<Icon icon={MoreHorizontal} />}
+          >
+            <p className="session-menu-status">
+              <StatusDot session={s} state={state} />
+              {status}
+            </p>
+            <button
+              disabled={!!s.activeExecutionId}
+              onClick={(event) => {
+                closeMenu(event);
+                setModelOpen(!modelOpen);
+              }}
+            >
+              Model: {s.model.harness} {modelName}
+            </button>
+            <button
+              onClick={(event) => {
+                closeMenu(event);
+                setup();
+              }}
+            >
+              Project settings
+            </button>
+            {!isWorkspace && (
+              <ReviewActions
+                path={path}
+                view={view}
+                project={project}
+                action={action}
+              />
+            )}
+          </PopoverMenu>
         </div>
       </header>
       {modelOpen && (
@@ -4057,19 +4131,31 @@ function Workbench({
           )}
         </div>
       )}
+      {/* Narrow screens show one view at a time: the conversation, fixed at
+          the start, or a supporting panel from the tabs scrolling beside it. */}
       <div className="mobile-tabs">
-        <button
-          className={memory.mobile === "conversation" ? "active" : ""}
-          onClick={() => update({ mobile: "conversation" })}
-        >
-          Conversation
-        </button>
-        <button
-          className={memory.mobile === "panel" ? "active" : ""}
-          onClick={() => update({ mobile: "panel" })}
-        >
-          {tabs.find((t) => t.id === panel)?.name}
-        </button>
+        <div role="tablist" aria-label="Session views">
+          <button
+            role="tab"
+            aria-selected={memory.mobile === "conversation"}
+            onClick={() => update({ mobile: "conversation" })}
+          >
+            Conversation
+          </button>
+          <div className="mobile-panel-tabs" ref={mobileTabs}>
+            {tabs.map((t) => (
+              <button
+                role="tab"
+                aria-selected={memory.mobile === "panel" && panel === t.id}
+                key={t.id}
+                onClick={() => select(t.id)}
+              >
+                {t.name}
+              </button>
+            ))}
+          </div>
+        </div>
+        {pin}
       </div>
       <div
         className="workbench-body"
@@ -4084,6 +4170,7 @@ function Workbench({
           <div
             className="conversation-scroll"
             ref={conversation}
+            tabIndex={-1}
             onScroll={(ev) => {
               following.current = atBottom(ev.currentTarget);
               update({ scroll: ev.currentTarget.scrollTop });
@@ -4247,7 +4334,14 @@ function Workbench({
               </button>
             </div>
           ) : (
-            <Composer session={s} action={action} workspace={isWorkspace} />
+            <Composer
+              session={s}
+              action={action}
+              workspace={isWorkspace}
+              onSent={() =>
+                conversation.current?.focus({ preventScroll: true })
+              }
+            />
           )}
         </section>
         <div
@@ -4333,17 +4427,7 @@ function Workbench({
                 </button>
               ))}
             </div>
-            <button
-              className={memory.pinned ? "pinned" : ""}
-              aria-label={
-                memory.pinned
-                  ? "Unpin supporting panel"
-                  : "Pin supporting panel"
-              }
-              onClick={() => update({ pinned: !memory.pinned })}
-            >
-              <Icon icon={memory.pinned ? PinOff : Pin} />
-            </button>
+            {pin}
           </header>
           <div className="panel-content">
             <Suspense fallback={<div className="loading">Opening tool…</div>}>
@@ -4402,92 +4486,68 @@ function Workbench({
                               Open in tab <Icon icon={ArrowUpRight} />
                             </a>
                           )}
-                        <details
+                        <PopoverMenu
                           className="preview-actions"
-                          onBlur={(event) => {
-                            if (
-                              !event.currentTarget.contains(event.relatedTarget)
-                            )
-                              event.currentTarget.open = false;
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Escape") {
-                              event.currentTarget.open = false;
-                              event.currentTarget
-                                .querySelector("summary")
-                                ?.focus();
-                            }
-                          }}
+                          popover="preview-actions-popover"
+                          label="Preview actions"
+                          summary={<Icon icon={MoreHorizontal} />}
                         >
-                          <summary
-                            aria-label="Preview actions"
-                            title="Preview actions"
-                          >
-                            <Icon icon={MoreHorizontal} />
-                          </summary>
-                          <div className="preview-actions-popover">
-                            {e.definition.refresh && (
-                              <>
-                                <button
-                                  disabled={
-                                    !!s.activeExecutionId ||
-                                    operationOpen(e) ||
-                                    (s.writer !== null && s.writer !== "owner")
-                                  }
-                                  onClick={(event) => {
-                                    event.currentTarget.closest(
-                                      "details",
-                                    )!.open = false;
-                                    void action(() =>
-                                      api(
-                                        path + "/environment/refresh",
-                                        "POST",
-                                      ),
-                                    );
-                                  }}
-                                >
-                                  Rebuild preview
-                                </button>
-                                <p>
-                                  Build and restart the preview server. Changes
-                                  rebuild automatically.
-                                </p>
-                              </>
-                            )}
-                            <button
-                              disabled={
-                                !!e.preview && e.preview.status !== "ready"
-                              }
-                              onClick={() =>
-                                void action(async () => {
-                                  const v = await api<{ url: string }>(
-                                    path + "/preview/share",
-                                    "POST",
-                                    { port },
+                          {e.definition.refresh && (
+                            <>
+                              <button
+                                disabled={
+                                  !!s.activeExecutionId ||
+                                  operationOpen(e) ||
+                                  (s.writer !== null && s.writer !== "owner")
+                                }
+                                onClick={(event) => {
+                                  closeMenu(event);
+                                  void action(() =>
+                                    api(path + "/environment/refresh", "POST"),
                                   );
-                                  setShared(v.url);
-                                  await navigator.clipboard
-                                    ?.writeText(v.url)
-                                    .catch(() => undefined);
-                                })
-                              }
-                            >
-                              Copy share link
-                            </button>
-                            {shared ? (
-                              <input
-                                aria-label="Share link"
-                                readOnly
-                                value={shared}
-                                onFocus={(event) => event.target.select()}
-                              />
-                            ) : null}
-                            <p>
-                              Anyone with the link can view this preview for 7
-                              days, without your identity.
-                            </p>
-                          </div>
-                        </details>
+                                }}
+                              >
+                                Rebuild preview
+                              </button>
+                              <p>
+                                Build and restart the preview server. Changes
+                                rebuild automatically.
+                              </p>
+                            </>
+                          )}
+                          <button
+                            disabled={
+                              !!e.preview && e.preview.status !== "ready"
+                            }
+                            onClick={() =>
+                              void action(async () => {
+                                const v = await api<{ url: string }>(
+                                  path + "/preview/share",
+                                  "POST",
+                                  { port },
+                                );
+                                setShared(v.url);
+                                await navigator.clipboard
+                                  ?.writeText(v.url)
+                                  .catch(() => undefined);
+                              })
+                            }
+                          >
+                            Copy share link
+                          </button>
+                          {shared ? (
+                            <input
+                              aria-label="Share link"
+                              readOnly
+                              value={shared}
+                              onFocus={(event) => event.target.select()}
+                            />
+                          ) : null}
+                          <p>
+                            Anyone with the link can view this preview for 7
+                            days, without your identity.
+                          </p>
+                        </PopoverMenu>
                       </>
                     ) : (
                       <button
@@ -5648,6 +5708,143 @@ function mergedToMain(view: SessionView) {
   if (d?.mode !== "merge_main" || d.status !== "merged" || !d.revision) return;
   return view.environment.revision === d.revision ? "current" : "changed";
 }
+/** A menu that closes on Escape, a press or focus outside it, or a choice. */
+function PopoverMenu({
+  label,
+  summary,
+  className,
+  popover = "menu-popover",
+  children,
+}: {
+  label: string;
+  summary: ReactNode;
+  className: string;
+  popover?: string;
+  children: ReactNode;
+}) {
+  const menu = useRef<HTMLDetailsElement>(null),
+    [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const close = () => {
+      if (menu.current) menu.current.open = false;
+    };
+    const press = (event: PointerEvent) => {
+      if (!menu.current?.contains(event.target as Node)) close();
+    };
+    // A press in the preview frame reaches only the window, as a blur.
+    document.addEventListener("pointerdown", press);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("pointerdown", press);
+      window.removeEventListener("blur", close);
+    };
+  }, [open]);
+  return (
+    <details
+      ref={menu}
+      className={className}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onBlur={(event) => {
+        // Safari does not focus a pressed button, so a press on a choice blurs
+        // the menu towards nothing; only focus moving elsewhere closes it.
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget)
+        )
+          event.currentTarget.open = false;
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }
+      }}
+    >
+      <summary aria-label={label} title={label}>
+        {summary}
+      </summary>
+      <div className={popover}>{children}</div>
+    </details>
+  );
+}
+const closeMenu = (event: { currentTarget: HTMLElement }) => {
+  event.currentTarget.closest("details")!.open = false;
+};
+/** Whether the session can be reviewed, delivered or merged right now. */
+function deliveryState(view: SessionView, project: Project) {
+  const s = view.session;
+  return {
+    branch: baseBranch(project, s),
+    busy:
+      !!s.writer ||
+      !!s.activeExecutionId ||
+      view.executions.some((e) => e.status === "queued"),
+    delivering:
+      !!view.delivery && !["merged", "closed"].includes(view.delivery.status),
+  };
+}
+/** The review menu's choices, shared by the desktop menu and the phone one. */
+function ReviewActions({
+  path,
+  view,
+  project,
+  action,
+}: {
+  path: string;
+  view: SessionView;
+  project: Project;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const s = view.session;
+  const { branch, busy, delivering } = deliveryState(view, project);
+  const run = (
+    event: { currentTarget: HTMLElement },
+    fn: () => Promise<unknown>,
+  ) => {
+    closeMenu(event);
+    void action(fn);
+  };
+  return (
+    <>
+      <button
+        onClick={(event) =>
+          run(event, () =>
+            api(path + "/messages", "POST", {
+              content: "Review this change independently.",
+              intent: "review",
+              requestId: uuid(),
+            }),
+          )
+        }
+      >
+        Review this
+      </button>
+      <button
+        disabled={s.readOnly || busy}
+        onClick={(event) =>
+          run(event, () =>
+            api(path + "/review-fix", "POST", { requestId: uuid() }),
+          )
+        }
+      >
+        Review and fix
+      </button>
+      <button
+        disabled={delivering || s.readOnly}
+        onClick={(event) => run(event, () => api(path + "/delivery", "POST"))}
+      >
+        Open a draft PR
+      </button>
+      <p>
+        Review and fix allows one repair and verifies the result. It does not
+        publish a PR. Merge to {branch} integrates GitHub {branch}, resolves
+        conflicts, reviews changed code, and pushes directly to {branch}. A
+        passing review is reused for unchanged code.
+      </p>
+    </>
+  );
+}
 function DeliveryActions({
   path,
   view,
@@ -5660,80 +5857,27 @@ function DeliveryActions({
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const s = view.session;
-  const branch = baseBranch(project, s);
-  const busy =
-    !!s.writer ||
-    !!s.activeExecutionId ||
-    view.executions.some((e) => e.status === "queued");
-  const delivering =
-    !!view.delivery && !["merged", "closed"].includes(view.delivery.status);
+  const { branch, busy, delivering } = deliveryState(view, project);
   const onMain = mergedToMain(view) === "current";
   const recovery = deliveryRecovery(view);
-  const run = (
-    event: { currentTarget: HTMLElement },
-    fn: () => Promise<unknown>,
-  ) => {
-    event.currentTarget.closest("details")!.open = false;
-    void action(fn);
-  };
   return (
     <div className="delivery-actions">
-      <details
-        className="menu"
-        onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget))
-            event.currentTarget.open = false;
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.currentTarget.open = false;
-            event.currentTarget.querySelector("summary")?.focus();
-          }
-        }}
+      <PopoverMenu
+        className="menu review-menu"
+        label="Review actions"
+        summary={
+          <>
+            Review <Icon icon={ChevronDown} />
+          </>
+        }
       >
-        <summary aria-label="Review actions" title="Review actions">
-          Review <Icon icon={ChevronDown} />
-        </summary>
-        <div className="menu-popover">
-          <button
-            onClick={(event) =>
-              run(event, () =>
-                api(path + "/messages", "POST", {
-                  content: "Review this change independently.",
-                  intent: "review",
-                  requestId: uuid(),
-                }),
-              )
-            }
-          >
-            Review this
-          </button>
-          <button
-            disabled={s.readOnly || busy}
-            onClick={(event) =>
-              run(event, () =>
-                api(path + "/review-fix", "POST", { requestId: uuid() }),
-              )
-            }
-          >
-            Review and fix
-          </button>
-          <button
-            disabled={delivering || s.readOnly}
-            onClick={(event) =>
-              run(event, () => api(path + "/delivery", "POST"))
-            }
-          >
-            Open a draft PR
-          </button>
-          <p>
-            Review and fix allows one repair and verifies the result. It does
-            not publish a PR. Merge to {branch} integrates GitHub {branch},
-            resolves conflicts, reviews changed code, and pushes directly to{" "}
-            {branch}. A passing review is reused for unchanged code.
-          </p>
-        </div>
-      </details>
+        <ReviewActions
+          path={path}
+          view={view}
+          project={project}
+          action={action}
+        />
+      </PopoverMenu>
       <button
         className="merge-main"
         aria-label={`Merge to ${branch}`}

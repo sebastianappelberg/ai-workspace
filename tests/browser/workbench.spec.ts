@@ -202,7 +202,10 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
   await page.setViewportSize({ width: 1100, height: 420 });
   await visible();
   await page.setViewportSize({ width: 390, height: 600 });
-  await page.locator(".mobile-tabs").getByRole("button").nth(1).click();
+  await page
+    .locator(".mobile-tabs")
+    .getByRole("tab", { name: "Terminal", exact: true })
+    .click();
   await visible();
   await screen.click();
   const paste = "echo terminal-paste-check";
@@ -1085,7 +1088,9 @@ test("session switching and reconnect preserve drafts and pinned panel", async (
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue(
     "Draft feedback that should survive switching",
   );
-  await expect(page.getByLabel("Unpin supporting panel")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Unpin supporting panel" }),
+  ).toBeVisible();
 });
 test("returning to a session shows it while its view reloads", async ({
   page,
@@ -1373,21 +1378,24 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
   await page.getByLabel(LAUNCHER, { exact: true }).press("Enter");
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
-  await page.locator(".mobile-tabs").getByRole("button").nth(1).click();
+  await page
+    .locator(".mobile-tabs")
+    .getByRole("tab", { name: "Artifacts", exact: true })
+    .click();
   await expect(
     page.getByLabel("Supporting panel", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Merge to main", exact: true }),
   ).toBeVisible();
-  await page.getByLabel("Review actions", { exact: true }).click();
+  await page.getByLabel("Session actions", { exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Review this", exact: true }),
   ).toBeVisible();
   await page.keyboard.press("Escape");
   await page
     .locator(".mobile-tabs")
-    .getByRole("button", { name: "Conversation" })
+    .getByRole("tab", { name: "Conversation" })
     .click();
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
   expect(
@@ -1624,6 +1632,11 @@ test.describe("touch input", () => {
         .getByRole("button", { name: /^(Send|Queue)$/ })
         .click();
       await expect(message).toHaveValue("");
+      // A phone hands focus to the conversation so the composer collapses and
+      // the keyboard closes; wider screens keep typing.
+      if (width <= 600)
+        await expect(page.locator(".conversation-scroll")).toBeFocused();
+      else await expect(message).toBeFocused();
       const after = await details();
       expect(after.messages.length).toBe(before.messages.length + 1);
       expect(after.messages.at(-1).content).toBe("First line\nSecond line");
@@ -1777,12 +1790,163 @@ test.describe("phone composer", () => {
     expect((await messages()).at(-1).content).toBe(
       "One\nTwo\nThree\nFour\nFive\nSix",
     );
+    // Sending from the open composer hands focus to the conversation, which
+    // collapses the composer and closes the touch keyboard.
+    await message.tap();
+    await message.fill("A follow-up");
+    await expect(composer).not.toHaveClass(/collapsed/);
+    await send.tap();
+    await expect(message).toHaveValue("");
+    await expect(conversation).toBeFocused();
+    await expect(composer).toHaveClass(/collapsed/);
+    expect((await messages()).at(-1).content).toBe("A follow-up");
+    // A send that fails keeps the draft and the keyboard to retry.
+    const failing = `**/api/sessions/${session.id}/messages`;
+    await page.route(failing, (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status: 503, json: { error: "Try again" } })
+        : route.fallback(),
+    );
+    await message.tap();
+    await message.fill("Not sent");
+    const refused = page.waitForResponse(
+      (r) => r.url().endsWith("/messages") && r.request().method() === "POST",
+    );
+    await send.tap();
+    await refused;
+    await page.waitForTimeout(200);
+    await expect(message).toBeFocused();
+    await expect(message).toHaveValue("Not sent");
+    await expect(composer).not.toHaveClass(/collapsed/);
+    await page.unroute(failing);
+    await message.fill("");
+    await message.evaluate((el) => el.blur());
     // The queued turn can be stopped without opening the composer.
     await composer.getByRole("button", { name: "Stop", exact: true }).tap();
     await expect(
       composer.getByRole("button", { name: "Resume", exact: true }),
     ).toBeVisible();
     await expect(composer).toHaveClass(/collapsed/);
+  });
+});
+
+test.describe("compact screens", () => {
+  test.use({ hasTouch: true });
+
+  test("phones keep the session header to one row and switch views from one tab row", async ({
+    page,
+  }) => {
+    // Like Safari, pressing a button does not focus it: focus leaves for the
+    // page, so menus must not close on that blur before the click lands.
+    await page.addInitScript(() =>
+      document.addEventListener(
+        "mousedown",
+        (event) => {
+          if ((event.target as Element).closest?.("button"))
+            (document.activeElement as HTMLElement | null)?.blur();
+        },
+        true,
+      ),
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.keyboard.press("Control+e");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    // Upright, then on its side.
+    for (const [width, height] of [
+      [390, 844],
+      [844, 390],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+      // Merge and Archive stay beside the title; the rest moves to the menu.
+      const title = page.locator(".session-header h1");
+      const menu = page.getByLabel("Session actions", { exact: true });
+      const kept = [
+        page.getByRole("button", { name: "Merge to main", exact: true }),
+        page.getByRole("button", { name: "Archive session", exact: true }),
+        menu,
+      ];
+      const line = (await title.boundingBox())!;
+      for (const control of kept) {
+        await expect(control).toBeVisible();
+        const box = (await control.boundingBox())!;
+        expect(box.height).toBeGreaterThanOrEqual(32);
+        expect(box.y).toBeLessThan(line.y + line.height);
+        expect(box.y + box.height).toBeGreaterThan(line.y);
+      }
+      expect(
+        (await page.locator(".session-header").boundingBox())!.height,
+      ).toBeLessThan(56);
+      await expect(page.locator(".heading-status .status-dot")).toBeVisible();
+      await expect(
+        page.getByLabel("Review actions", { exact: true }),
+      ).toBeHidden();
+      await expect(
+        page.getByRole("button", { name: "Project settings" }),
+      ).toBeHidden();
+      await menu.click();
+      for (const name of [
+        "Review this",
+        "Review and fix",
+        "Open a draft PR",
+        "Project settings",
+      ])
+        await expect(
+          page.getByRole("button", { name, exact: true }),
+        ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: /^Model: / }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(
+        page.getByRole("button", { name: "Review this", exact: true }),
+      ).toBeHidden();
+      // Its choices act, then close the menu.
+      const model = page.getByRole("button", { name: /^Model: / });
+      await menu.click();
+      await model.click();
+      await expect(page.locator(".session-model")).toBeVisible();
+      await expect(model).toBeHidden();
+      await menu.click();
+      await model.click();
+      await expect(page.locator(".session-model")).toBeHidden();
+      await menu.click();
+      await page
+        .getByRole("button", { name: "Project settings", exact: true })
+        .click();
+      const settings = page.getByRole("dialog");
+      await expect(settings).toBeVisible();
+      await settings.getByRole("button", { name: "Close dialog" }).click();
+      await expect(settings).toBeHidden();
+      // A press outside the menu closes it.
+      await menu.click();
+      await expect(model).toBeVisible();
+      await title.click();
+      await expect(model).toBeHidden();
+      // One row of views: the panel tabs scroll beside Conversation.
+      const tabs = page.locator(".mobile-tabs");
+      const context = tabs.getByRole("tab", { name: "Context", exact: true });
+      await context.click();
+      await expect(context).toHaveAttribute("aria-selected", "true");
+      await expect(context).toBeInViewport({ ratio: 1 });
+      await expect(
+        page.getByLabel("Supporting panel", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator(".panel-tabs")).toBeHidden();
+      const conversation = tabs.getByRole("tab", { name: "Conversation" });
+      await expect(conversation).toBeInViewport({ ratio: 1 });
+      await conversation.click();
+      await expect(conversation).toHaveAttribute("aria-selected", "true");
+      await expect(context).toHaveAttribute("aria-selected", "false");
+      await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBeLessThanOrEqual(width);
+    }
   });
 });
 
@@ -3425,13 +3589,13 @@ test("conversation updates keep the reader's scroll position and follow only at 
     return el.scrollTop;
   });
   const tabs = page.locator(".mobile-tabs");
-  await tabs.getByRole("button").nth(1).click();
+  await tabs.getByRole("tab", { name: "Artifacts", exact: true }).click();
   await expect(conversation).toBeHidden();
   await reply(80, "Working in the background");
   await expect(
     page.getByText("Working in the background", { exact: true }),
   ).toBeAttached();
-  await tabs.getByRole("button", { name: "Conversation" }).click();
+  await tabs.getByRole("tab", { name: "Conversation" }).click();
   await expect(conversation).toBeVisible();
   await reply(80, "Back in view");
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();

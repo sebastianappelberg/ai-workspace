@@ -753,6 +753,26 @@ button.nav-toggle {
   text-overflow: ellipsis;
   max-width: 40vw;
 }
+.session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+/* Compact screens show the status beside the title and gather the less used
+   controls in the session menu; wider ones show the pill and every control. */
+.heading-status,
+.session-tools .session-menu {
+  display: none;
+}
+.menu-popover .session-menu-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  color: var(--ink);
+  text-transform: capitalize;
+}
 .session-tools {
   display: flex;
   gap: 6px;
@@ -764,7 +784,7 @@ button.nav-toggle {
    Merge to main is filled, as the primary action. */
 .session-tools > button,
 .delivery-actions > button,
-.delivery-actions .menu > summary,
+.session-tools .menu > summary,
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -782,7 +802,7 @@ button.nav-toggle {
 }
 @media (hover: hover) {
   .session-tools > button:hover:not(:disabled),
-  .delivery-actions .menu > summary:hover {
+  .session-tools .menu > summary:hover {
     background: var(--surface-hover);
   }
 }
@@ -799,22 +819,31 @@ button.nav-toggle {
   width: 16px;
   height: 16px;
 }
+.session-tools .session-menu > summary {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.session-tools .session-menu > summary .ui-icon {
+  width: 16px;
+  height: 16px;
+}
 .delivery-actions {
   display: flex;
   gap: 6px;
   align-items: center;
 }
-.delivery-actions .menu > summary {
+.session-tools .menu > summary {
   cursor: pointer;
   padding-right: 7px;
 }
-.delivery-actions .menu-popover {
+.session-tools .menu-popover {
   width: 260px;
   display: grid;
   gap: 6px;
   color: var(--muted);
 }
-.delivery-actions .menu-popover button {
+.session-tools .menu-popover button {
   font-size: 11px;
   color: var(--ink);
   padding: 7px 10px;
@@ -888,6 +917,10 @@ button.nav-toggle {
   overflow: auto;
   padding: 29px 32px 30px;
   scroll-behavior: auto;
+}
+/* Sending on a phone hands focus here, which is not a place to type. */
+.conversation-scroll:focus {
+  outline: none;
 }
 .message {
   margin-bottom: 29px;
@@ -2328,24 +2361,64 @@ dialog .inline + details {
   .resize {
     display: none;
   }
+  /* One row of views replaces the panel's own tabs: Conversation stays at
+     the start while the panel tabs scroll beside it. */
   .mobile-tabs {
     display: flex;
+    align-items: center;
+    flex-shrink: 0;
     border-bottom: 1px solid var(--line);
-    padding: 8px 20px;
-    gap: 8px;
+    padding: 4px 14px;
+    gap: 4px;
+  }
+  .mobile-tabs > [role="tablist"] {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    gap: 2px;
+  }
+  .mobile-panel-tabs {
+    position: relative;
+    display: flex;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-left: 1px solid var(--line);
+    padding-left: 4px;
+    margin-left: 2px;
+  }
+  .mobile-panel-tabs::-webkit-scrollbar {
+    display: none;
   }
   .mobile-tabs button {
+    flex-shrink: 0;
     background: none;
     border: 0;
+    padding: 6px 8px;
     font-size: 11px;
+    white-space: nowrap;
     color: var(--muted);
   }
-  .mobile-tabs button.active {
+  .mobile-tabs button[aria-selected="true"] {
     background: var(--surface-selected);
     color: var(--ink);
   }
+  .mobile-tabs > button {
+    font-size: 15px;
+    padding: 4px;
+    color: var(--faint);
+  }
+  .mobile-tabs > button.pinned {
+    color: var(--accent);
+  }
+  .panel-tabs {
+    display: none;
+  }
   .support {
-    padding: 0 16px max(16px, env(safe-area-inset-bottom));
+    padding: 10px 16px max(16px, env(safe-area-inset-bottom));
   }
   .session-heading h1 {
     max-width: 37vw;
@@ -2406,59 +2479,11 @@ dialog .inline + details {
   .overview-header h1 {
     font-size: 27px;
   }
-  /* Title row, then a full-width row of session controls. */
-  .session-header {
-    position: relative;
-    flex-wrap: wrap;
-    height: auto;
-    padding: 8px 14px 10px;
-    gap: 6px 8px;
-  }
-  .session-heading {
-    flex: 1;
-  }
-  .breadcrumb {
-    margin-bottom: 3px;
-  }
-  .session-heading h1 {
-    max-width: none;
-    font-size: 13px;
-  }
-  .session-tools {
-    flex-basis: 100%;
-    flex-shrink: 1;
-    min-width: 0;
-    gap: 4px;
-  }
-  .session-tools > button,
-  .delivery-actions > button,
-  .delivery-actions .menu > summary,
-  .status-pill {
-    height: 26px;
-    padding: 0 7px;
-    font-size: 10px;
-  }
-  .session-tools > button.icon-only {
-    width: 26px;
-    padding: 0;
-  }
   .merge-target {
     display: none;
   }
-  .session-tools > :last-child {
-    margin-left: auto;
-  }
-  /* Anchor the review menu to the header so it spans the screen width. */
-  .delivery-actions .menu {
-    position: static;
-  }
-  .delivery-actions .menu-popover {
-    left: 14px;
-    right: 14px;
-    width: auto;
-  }
   .conversation-scroll {
-    padding: 25px 20px;
+    padding: 16px 20px 25px;
   }
   /* Phones read the conversation larger than the dense desktop layout. */
   .message-content {
@@ -2557,18 +2582,88 @@ dialog .inline + details {
     background: none;
   }
 }
-/* Phone controls are sized for a fingertip rather than a pointer. */
-@media (max-width: 600px) and (pointer: coarse) {
+/* Phones, upright or on their side, keep the session header to one row: the
+   title with its status, then Merge, Archive and the session menu. */
+@media (max-width: 600px), (max-height: 500px) {
+  .session-header {
+    position: relative;
+    height: auto;
+    padding: 6px 14px;
+    gap: 8px;
+  }
+  .session-heading {
+    flex: 1;
+  }
+  .breadcrumb {
+    margin-bottom: 2px;
+  }
+  .session-heading h1 {
+    max-width: none;
+    font-size: 13px;
+  }
+  .heading-status {
+    display: flex;
+  }
+  .session-tools {
+    gap: 4px;
+  }
+  .session-tools > .status-pill,
+  .session-tools > .model-button,
+  .session-tools > .settings-button,
+  .delivery-actions > .review-menu {
+    display: none;
+  }
+  .session-tools .session-menu {
+    display: block;
+  }
   .session-tools > button,
   .delivery-actions > button,
-  .delivery-actions .menu > summary,
-  .status-pill {
+  .session-tools .menu > summary {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 10px;
+  }
+  .session-tools > button.icon-only,
+  .session-tools .session-menu > summary {
+    width: 26px;
+    padding: 0;
+  }
+  /* Anchor the session menu to the header so it spans the screen width. */
+  .session-tools .menu {
+    position: static;
+  }
+  .session-tools .menu-popover {
+    left: 14px;
+    right: 14px;
+    width: auto;
+    max-height: calc(100dvh - 80px);
+    overflow-y: auto;
+  }
+  .panel-tabs {
+    padding: 6px 0;
+  }
+  .panel-toolbar {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .conversation-scroll {
+    padding-top: 16px;
+  }
+}
+/* Phone controls are sized for a fingertip rather than a pointer. */
+@media (max-width: 600px) and (pointer: coarse),
+  (max-height: 500px) and (pointer: coarse) {
+  .session-tools > button,
+  .delivery-actions > button,
+  .session-tools .menu > summary {
     height: 32px;
     padding: 0 9px;
     font-size: 11px;
   }
-  .session-tools > button.icon-only {
+  .session-tools > button.icon-only,
+  .session-tools .session-menu > summary {
     width: 32px;
+    padding: 0;
   }
   .mobile-tabs button,
   .panel-tabs > div button {
