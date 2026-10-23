@@ -3317,9 +3317,17 @@ function Composer({
   });
   const [attachments, setAttachments] = useState<Artifact[]>([]),
     [sending, setSending] = useState(false);
-  const composer = useRef<HTMLTextAreaElement>(null),
+  // Phones give the conversation more room: while the owner is not typing,
+  // the composer shrinks to one line beside its main button.
+  const [phone, setPhone] = useState(() => narrowScreen.matches),
+    [typing, setTyping] = useState(false),
+    [width, setWidth] = useState(0);
+  const collapsed = phone && !typing;
+  const form = useRef<HTMLFormElement>(null),
+    composer = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
-    fileUpload = useRef<HTMLInputElement>(null);
+    fileUpload = useRef<HTMLInputElement>(null),
+    emptyHeight = useRef<{ key: string; height: number }>(undefined);
   const path = `/sessions/${s.id}`;
   const update = (value: Partial<ComposerMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
@@ -3329,6 +3337,50 @@ function Composer({
       nextCaret.current = undefined;
     }
   }, [memory.draft]);
+  useEffect(() => {
+    const change = () => setPhone(narrowScreen.matches);
+    narrowScreen.addEventListener("change", change);
+    return () => narrowScreen.removeEventListener("change", change);
+  }, []);
+  useEffect(() => {
+    // Text rewraps when the composer's width changes, so measure again.
+    const node = form.current;
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) =>
+      setWidth(Math.round(entry.contentRect.width)),
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const placeholder = s.activeExecutionId
+    ? "Add a follow-up while work continues…"
+    : workspace
+      ? "Ask about any project, or ask for something to be done…"
+      : "Discuss an idea or ask for a change…";
+  useLayoutEffect(() => {
+    // Grow with the draft from one line up to the CSS max-height, then scroll.
+    const node = composer.current;
+    if (!node) return;
+    node.style.height = "";
+    if (collapsed) {
+      node.scrollTop = 0;
+      return;
+    }
+    if (!node.scrollHeight) return;
+    // A placeholder wrapping onto more lines sizes the empty message; the
+    // first keystroke must not shrink it under the owner's thumb.
+    const key = `${node.clientWidth}:${placeholder}`;
+    if (emptyHeight.current?.key !== key) {
+      const probe = node.cloneNode() as HTMLTextAreaElement;
+      probe.value = "";
+      probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
+      node.after(probe);
+      emptyHeight.current = { key, height: probe.scrollHeight };
+      probe.remove();
+    }
+    const height = Math.max(node.scrollHeight, emptyHeight.current.height);
+    node.style.height = `${height + 1}px`;
+  }, [memory.draft, collapsed, width, placeholder]);
   useEffect(() => {
     // Merge only the fields this component owns, preserving panel preferences.
     localStorage.setItem(
@@ -3387,7 +3439,27 @@ function Composer({
     });
   }
   return (
-    <form className="composer" onSubmit={submit}>
+    <form
+      ref={form}
+      className={collapsed ? "composer collapsed" : "composer"}
+      onSubmit={submit}
+      onBlur={(ev) => {
+        if (!ev.currentTarget.contains(ev.relatedTarget)) setTyping(false);
+      }}
+      onMouseDown={(ev) => {
+        // Pressing a composer button keeps the cursor (and a touch keyboard)
+        // in the message instead of collapsing the composer mid-tap.
+        if (
+          document.activeElement === composer.current &&
+          ev.target !== composer.current
+        )
+          ev.preventDefault();
+      }}
+      onClick={(ev) => {
+        if (collapsed && !(ev.target as Element).closest("button"))
+          composer.current?.focus();
+      }}
+    >
       {attachments.length > 0 && (
         <div className="attachment-list">
           {attachments.map((a) => (
@@ -3403,42 +3475,54 @@ function Composer({
           ))}
         </div>
       )}
-      <textarea
-        aria-label="Message"
-        ref={composer}
-        placeholder={
-          s.activeExecutionId
-            ? "Add a follow-up while work continues…"
-            : workspace
-              ? "Ask about any project, or ask for something to be done…"
-              : "Discuss an idea or ask for a change…"
-        }
-        value={memory.draft}
-        onChange={(ev) => update({ draft: ev.target.value })}
-        onKeyDown={(ev) => {
-          if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
-            ev.preventDefault();
-            update({ mode: memory.mode === "plan" ? "build" : "plan" });
-            return;
-          }
-          if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-          if (ev.ctrlKey) {
-            ev.preventDefault();
-            const input = ev.currentTarget,
-              start = input.selectionStart,
-              end = input.selectionEnd;
-            nextCaret.current = start + 1;
-            update({
-              draft:
-                input.value.slice(0, start) + "\n" + input.value.slice(end),
-            });
-          } else if (!ev.shiftKey && !ev.altKey) {
-            if (touchKeyboard() && !ev.metaKey) return;
-            ev.preventDefault();
-            ev.currentTarget.form?.requestSubmit();
-          }
-        }}
-      />
+      <div className="composer-input">
+        <textarea
+          aria-label="Message"
+          ref={composer}
+          rows={1}
+          onFocus={() => setTyping(true)}
+          placeholder={placeholder}
+          value={memory.draft}
+          onChange={(ev) => update({ draft: ev.target.value })}
+          onKeyDown={(ev) => {
+            if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
+              ev.preventDefault();
+              update({ mode: memory.mode === "plan" ? "build" : "plan" });
+              return;
+            }
+            if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
+            if (ev.ctrlKey) {
+              ev.preventDefault();
+              const input = ev.currentTarget,
+                start = input.selectionStart,
+                end = input.selectionEnd;
+              nextCaret.current = start + 1;
+              update({
+                draft:
+                  input.value.slice(0, start) + "\n" + input.value.slice(end),
+              });
+            } else if (!ev.shiftKey && !ev.altKey) {
+              if (touchKeyboard() && !ev.metaKey) return;
+              ev.preventDefault();
+              ev.currentTarget.form?.requestSubmit();
+            }
+          }}
+        />
+        {collapsed && (
+          // One line of the draft that ends in an ellipsis when there is more;
+          // taps pass through to the message underneath.
+          <div
+            className={
+              memory.draft.trim()
+                ? "composer-preview"
+                : "composer-preview composer-placeholder"
+            }
+            aria-hidden="true"
+          >
+            {memory.draft.trim().replace(/\s+/g, " ") || placeholder}
+          </div>
+        )}
+      </div>
       <div className="composer-footer">
         <div>
           <input
@@ -3787,6 +3871,19 @@ function Workbench({
     following.current = atBottom(node);
     measured.current = { top: node.scrollTop, height: node.scrollHeight };
   }, [view]);
+  useEffect(() => {
+    // The composer growing, collapsing or a touch keyboard opening shortens
+    // the conversation; a reader following the newest message keeps it.
+    const node = conversation.current;
+    if (!node) return;
+    const observer = new ResizeObserver(() => {
+      if (!node.clientHeight || !following.current) return;
+      node.scrollTop = node.scrollHeight;
+      measured.current = { top: node.scrollTop, height: node.scrollHeight };
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   // Each preview address is good for one visit, so showing the panel again
   // asks for a new one.
   useEffect(() => {

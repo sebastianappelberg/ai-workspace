@@ -1025,12 +1025,14 @@ button.nav-toggle {
   font-size: 11px;
   padding: 6px 9px;
 }
+/* The message starts at one line; the composer grows it with the draft. */
 .composer textarea {
+  display: block;
   border: 0;
   padding: 0;
-  min-height: 70px;
   max-height: 230px;
-  resize: vertical;
+  overflow-y: auto;
+  resize: none;
   font-size: 12px;
   background: none;
   line-height: 1.8;
@@ -1084,6 +1086,55 @@ button.nav-toggle {
   gap: 5px;
   flex-wrap: wrap;
   margin-bottom: 10px;
+}
+@media (max-width: 600px) {
+  .composer textarea {
+    max-height: 70px;
+  }
+  /* Away from the message, the phone composer is one line beside its main
+     button, leaving the conversation room. */
+  .composer.collapsed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 8px;
+    padding: 8px 8px 8px 14px;
+  }
+  .composer.collapsed .attachment-list {
+    flex-basis: 100%;
+  }
+  .composer.collapsed .composer-input {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  .composer.collapsed textarea {
+    overflow: hidden;
+    color: transparent;
+  }
+  .composer.collapsed textarea::placeholder {
+    color: transparent;
+  }
+  .composer-preview {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    line-height: 1.8;
+    pointer-events: none;
+  }
+  .composer-placeholder {
+    color: var(--faint);
+  }
+  .composer.collapsed .composer-footer {
+    margin-top: 0;
+  }
+  .composer.collapsed .composer-footer > div:first-child,
+  .composer.collapsed .send:disabled {
+    display: none;
+  }
 }
 .attachment-list button {
   font-size: 10px;
@@ -2121,6 +2172,9 @@ dialog .inline + details {
 @media (any-pointer: coarse) {
   :root :is(input, select, textarea) {
     font-size: 16px !important;
+  }
+  .composer-preview {
+    font-size: 16px;
   }
 }
 /* Devices without a mouse or trackpad usually have no keyboard either. */

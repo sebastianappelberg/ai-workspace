@@ -1631,6 +1631,161 @@ test.describe("touch input", () => {
   }
 });
 
+test("the composer grows with the draft up to its cap and keeps the newest message in view", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const message = page.getByLabel("Message", { exact: true });
+  const height = async () => (await message.boundingBox())!.height;
+  const conversation = page.locator(".conversation-scroll");
+  const atBottom = () =>
+    conversation.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2,
+    );
+  const oneLine = await height();
+  expect(oneLine).toBeLessThan(30);
+  await expect(message).toHaveCSS("resize", "none");
+  // A long conversation, so following the newest message means scrolling.
+  await conversation.evaluate((el) =>
+    el.prepend(
+      Object.assign(document.createElement("div"), {
+        style: "height: 2000px",
+      }),
+    ),
+  );
+  await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await message.fill("One\nTwo\nThree");
+  await expect.poll(height).toBeGreaterThan(oneLine * 2.5);
+  await expect.poll(atBottom).toBe(true);
+  await message.fill(
+    Array.from({ length: 30 }, (_, i) => `Line ${i}`).join("\n"),
+  );
+  await expect.poll(height).toBe(230);
+  expect(
+    await message.evaluate((el) => el.scrollHeight > el.clientHeight),
+  ).toBe(true);
+  await expect.poll(atBottom).toBe(true);
+  await message.fill("");
+  await expect.poll(height).toBe(oneLine);
+});
+
+test.describe("phone composer", () => {
+  test.use({ hasTouch: true });
+
+  test("collapses to one line away from the message and keeps its main button", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto("/");
+    await page.keyboard.press("Control+e");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    const composer = page.locator(".composer");
+    const message = page.getByLabel("Message", { exact: true });
+    const mode = composer.getByRole("button", { name: /^Turn mode:/ });
+    const send = composer.getByRole("button", { name: /^(Send|Queue)$/ });
+    const height = async () => (await composer.boundingBox())!.height;
+    await message.evaluate((el) => el.blur());
+    await expect(composer).toHaveClass(/collapsed/);
+    await expect(mode).toBeHidden();
+    await expect(send).toBeHidden();
+    expect(await height()).toBeLessThan(60);
+    const preview = composer.locator(".composer-preview");
+    await expect(preview).toHaveText("Discuss an idea or ask for a change…");
+    await expect(preview).toHaveCSS("text-overflow", "ellipsis");
+    // It sits on the bar's one line, not below it.
+    expect((await preview.boundingBox())!.height).toBeLessThan(40);
+
+    // Opening the composer keeps a long conversation on its newest message.
+    const conversation = page.locator(".conversation-scroll");
+    await conversation.evaluate((el) =>
+      el.prepend(
+        Object.assign(document.createElement("div"), {
+          style: "height: 2000px",
+        }),
+      ),
+    );
+    await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await message.tap();
+    await expect(composer).not.toHaveClass(/collapsed/);
+    await expect(message).toBeFocused();
+    const expanded = await height();
+    expect(expanded).toBeGreaterThan(80);
+    await expect
+      .poll(() =>
+        conversation.evaluate(
+          (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2,
+        ),
+      )
+      .toBe(true);
+    await expect(preview).toHaveCount(0);
+    // On a narrower phone the placeholder wraps; typing must not shrink the box.
+    await page.setViewportSize({ width: 300, height: 700 });
+    const messageHeight = async () => (await message.boundingBox())!.height;
+    await expect.poll(messageHeight).toBeGreaterThan(50);
+    const empty = await messageHeight();
+    await message.fill("a");
+    expect(await messageHeight()).toBe(empty);
+    await message.fill("");
+    expect(await messageHeight()).toBe(empty);
+    await page.setViewportSize({ width: 390, height: 700 });
+    await expect.poll(messageHeight).toBeLessThan(empty);
+    // Switching the mode before typing keeps the composer open for the draft.
+    const before = await mode.getAttribute("aria-label");
+    await mode.tap();
+    await expect(mode).not.toHaveAttribute("aria-label", before!);
+    await expect(message).toBeFocused();
+    await expect(composer).not.toHaveClass(/collapsed/);
+
+    await message.fill("One\nTwo\nThree\nFour\nFive\nSix");
+    await expect.poll(messageHeight).toBe(70);
+
+    // A draft collapses too, beside the button that sends it.
+    await message.evaluate((el) => el.blur());
+    await expect(composer).toHaveClass(/collapsed/);
+    await expect(send).toBeVisible();
+    await expect(mode).toBeHidden();
+    expect(await height()).toBeLessThan(60);
+    // One line of it, ending in an ellipsis because there is more.
+    await expect(preview).toHaveText("One Two Three Four Five Six");
+    expect(
+      await preview.evaluate((el) => el.scrollWidth > el.clientWidth),
+    ).toBe(true);
+    const state = await (await request.get("/api/state")).json();
+    const session = state.sessions.find(
+      (s: { title: string }) => s.title === "Explore a better garden planner",
+    );
+    const messages = async () =>
+      (await (await request.get(`/api/sessions/${session.id}`)).json())
+        .messages;
+    const count = (await messages()).length;
+    await send.tap();
+    await expect(message).toHaveValue("");
+    await expect(composer).toHaveClass(/collapsed/);
+    expect((await messages()).length).toBe(count + 1);
+    expect((await messages()).at(-1).content).toBe(
+      "One\nTwo\nThree\nFour\nFive\nSix",
+    );
+    // The queued turn can be stopped without opening the composer.
+    await composer.getByRole("button", { name: "Stop", exact: true }).tap();
+    await expect(
+      composer.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await expect(composer).toHaveClass(/collapsed/);
+  });
+});
+
 test("the launcher shortcut focuses its box, keeps drafts, goes back to the previous session, toggles closed, and leaves the shell its keys", async ({
   page,
 }) => {
