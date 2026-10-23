@@ -150,7 +150,8 @@ The workspace is an installable web app (`manifest.webmanifest`, `public/sw.js`)
 
 - **Queueing:** a store observer (`Store.observe`) sees each session's state before and after every committed transaction. When the rule matches and the owner has a device, it writes a `pushes` notice in that same transaction, so a crash neither loses nor duplicates one. A step whose transaction already queued the next step is not a stop.
 - **Sending:** the application encrypts each notice for each device (RFC 8291) and signs it with the installation's VAPID key (RFC 8292) in [`server/push.ts`](../server/push.ts). It posts only to known browser push services and retries failures for a day. A device the push service reports gone is forgotten. The key lives in `push.json` in the data directory, never in the database.
-- **Showing:** the service worker shows every push, as browsers require, and closes it at once when a focused window already shows that session. Tapping it opens the session (`/?session=<id>`). It has no fetch handler and caches nothing.
+- **Presence:** a device with push reports which session its focused window shows (`PUT /api/push/subscriptions/:id/presence`), renewing it every 30 seconds and clearing it when the window loses focus, hides or closes. Each tab reports for itself, so a tab that loses focus late cannot clear the report of the tab that gained it. Sending skips a device that showed the notice's session within the last 45 seconds, so the phone the owner is reading stays quiet while their other devices still get the push. The reports live only in memory.
+- **Showing:** the service worker shows every push, as browsers require (Safari drops subscriptions whose pushes show nothing), and closes it at once when a focused window already shows that session. Tapping it opens the session (`/?session=<id>`). It has no fetch handler and caches nothing.
 
 ## Workspace
 

@@ -352,6 +352,99 @@ test("a turn that stops pushes to the owner's devices, and nothing else does", a
   assert.equal(sent.length, 1);
 });
 
+test("a device showing the session in a focused window gets no push about it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { store, session, request, sent, subscription } = setup();
+  const phone = (
+    await (
+      await request("/api/push/subscriptions", "POST", subscription)
+    ).json()
+  ).id;
+  const laptop = (
+    await (
+      await request("/api/push/subscriptions", "POST", {
+        ...subscription,
+        endpoint: `${endpoint}-laptop`,
+      })
+    ).json()
+  ).id;
+  const present = (id: string, sessionId: string | null, tab = "tab-1") =>
+    request(`/api/push/subscriptions/${id}/presence`, "PUT", {
+      tab,
+      sessionId,
+    });
+  const stop = async () => {
+    const s = store.require("sessions", session.id);
+    store.put("sessions", { ...s, status: "working" });
+    store.put("sessions", { ...s, status: "idle" });
+    await settle();
+  };
+  const reached = () => sent.splice(0).map((p) => p.url);
+
+  assert.equal((await present(phone, session.id)).status, 200);
+  await stop();
+  assert.deepEqual(reached(), [`${endpoint}-laptop`], "only the phone looks");
+  assert.equal(store.all("pushes").length, 0, "a skipped device is done");
+
+  await present(phone, "another-session");
+  await stop();
+  assert.deepEqual(reached().sort(), [endpoint, `${endpoint}-laptop`]);
+
+  await present(phone, session.id);
+  await present(phone, null);
+  await stop();
+  assert.equal(reached().length, 2, "leaving the session clears it");
+
+  // Switching tabs: the tab that lost focus reports after the one that
+  // gained it, and its late report clears only its own.
+  await present(phone, "another-session", "tab-1");
+  await present(phone, session.id, "tab-2");
+  await present(phone, null, "tab-1");
+  await stop();
+  assert.deepEqual(reached(), [`${endpoint}-laptop`], "tab 2 still shows it");
+  await present(phone, null, "tab-2");
+  await stop();
+  assert.equal(reached().length, 2);
+
+  // A report lapses unless the window renews it.
+  await present(phone, session.id);
+  t.mock.timers.tick(30_000);
+  await stop();
+  assert.equal(reached().length, 1);
+  t.mock.timers.tick(16_000);
+  await stop();
+  assert.equal(reached().length, 2, "a suspended app stops counting");
+
+  store.put("pushSubscriptions", {
+    ...store.require("pushSubscriptions", laptop),
+    id: "someone-else",
+    ownerId: "other",
+  });
+  assert.equal((await present("someone-else", session.id)).status, 404);
+  assert.equal((await present("unknown", session.id)).status, 404);
+  assert.equal((await present(phone, "")).status, 400);
+  assert.equal(
+    (
+      await request(`/api/push/subscriptions/${phone}/presence`, "PUT", {
+        sessionId: session.id,
+      })
+    ).status,
+    400,
+    "a report names its tab",
+  );
+  assert.equal(
+    (
+      await request(
+        `/api/push/subscriptions/${phone}/presence`,
+        "PUT",
+        { sessionId: session.id },
+        { origin: "https://attacker.example" },
+      )
+    ).status,
+    403,
+  );
+});
+
 test("push subscriptions only reach known push services and unsubscribe when gone", async () => {
   let status = 201;
   const { store, session, request, sent, subscription } = setup(() => status);

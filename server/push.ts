@@ -217,6 +217,17 @@ export type PushResult =
 const retryDelays = [30_000, 120_000, 600_000, 1800_000];
 /** Undelivered notices are dropped after this, like the push TTL. */
 const noticeLifetime = 24 * 3600_000;
+/**
+ * How long a device's report of the session it shows counts. A focused window
+ * renews it every 30 seconds (web/notifications.ts), so an app the phone
+ * suspended without a word stops counting soon after.
+ */
+const presenceLifetime = 45_000;
+export const presenceSchema = z.object({
+  /** The reporting tab: each tab of a browser reports for itself. */
+  tab: z.string().min(1).max(64),
+  sessionId: z.string().min(1).max(200).nullable(),
+});
 
 /**
  * Push notifications for the owner: subscriptions, the outbox of notices that
@@ -229,6 +240,19 @@ export function createPush(
 ) {
   let keys: VapidKeys | undefined;
   const vapid = () => (keys ??= vapidKeys(config.dataDir));
+  // The session each focused window shows, by device and tab. Pushes about
+  // it skip that device: a banner there would only repeat what is on screen.
+  // Tabs report apart, so a tab that lost focus late cannot clear the report
+  // of the tab that gained it. Kept in memory: after a restart the windows
+  // report again within seconds.
+  const presence = new Map<
+    string,
+    Map<string, { sessionId: string; until: number }>
+  >();
+  const watching = (deviceId: string, sessionId?: string) =>
+    [...(presence.get(deviceId)?.values() ?? [])].some(
+      (seen) => seen.sessionId === sessionId && seen.until > Date.now(),
+    );
 
   async function send(
     subscription: PushSubscription,
@@ -317,6 +341,10 @@ export function createPush(
       ownerId: notice.ownerId,
     })) {
       if (delivered.includes(subscription.id)) continue;
+      if (watching(subscription.id, notice.sessionId)) {
+        delivered.push(subscription.id);
+        continue;
+      }
       const result = await send(subscription, message);
       record(subscription, result);
       if (result.status === "retry") retry = true;
@@ -425,6 +453,25 @@ export function createPush(
       const known = store.get("pushSubscriptions", id);
       if (!known || known.ownerId !== ownerId) return false;
       store.remove("pushSubscriptions", id);
+      return true;
+    },
+    /** Records which session a device shows in a focused window, or none. */
+    present(
+      ownerId: string,
+      id: string,
+      { tab, sessionId }: z.infer<typeof presenceSchema>,
+    ) {
+      const known = store.get("pushSubscriptions", id);
+      if (!known || known.ownerId !== ownerId) return false;
+      const tabs = new Map(
+        [...(presence.get(id) ?? [])].filter(
+          ([other, seen]) => other !== tab && seen.until > Date.now(),
+        ),
+      );
+      if (sessionId)
+        tabs.set(tab, { sessionId, until: Date.now() + presenceLifetime });
+      if (tabs.size) presence.set(id, tabs);
+      else presence.delete(id);
       return true;
     },
     /** Sends a test notification to one device now and reports the outcome. */

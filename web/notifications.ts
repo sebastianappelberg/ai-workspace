@@ -54,6 +54,7 @@ function reportFocus() {
     localStorage.setItem(focusKey, `${tab} ${selected ?? ""}`);
   else if (localStorage.getItem(focusKey)?.startsWith(`${tab} `))
     localStorage.removeItem(focusKey);
+  reportPresence();
 }
 export function setFocusedSession(id: string | undefined) {
   selected = id;
@@ -101,6 +102,7 @@ document.addEventListener("visibilitychange", reportFocus);
 addEventListener("pagehide", () => {
   if (localStorage.getItem(focusKey)?.startsWith(`${tab} `))
     localStorage.removeItem(focusKey);
+  reportPresence(true);
 });
 addEventListener("storage", (e) => {
   if (e.key === enabledKey) changed();
@@ -137,6 +139,7 @@ let push: PushStatus = !pushSupported
 const setPushStatus = (next: PushStatus) => {
   push = next;
   for (const listener of pushListeners) listener();
+  reportPresence();
 };
 async function readPush() {
   if (!pushSupported) return;
@@ -165,6 +168,40 @@ export const pushDevice = () => localStorage.getItem(deviceKey) || undefined;
 export function forgetPushDevice() {
   localStorage.removeItem(deviceKey);
   void readPush().catch(() => {});
+}
+
+// A device with push tells the workspace which session its focused window
+// shows, renewing it while it stays there. Each tab reports for itself, so a
+// late blur in one tab never clears another's report. The workspace skips pushes
+// about that session to it (server/push.ts). The service worker cannot do
+// this itself: iOS has already sounded a notification before it could close
+// it, and drops subscriptions whose pushes show nothing.
+const presenceRenewal = 30_000;
+let presence: string | null = null,
+  presenceAt = 0,
+  presenceTimer: ReturnType<typeof setTimeout> | undefined;
+function reportPresence(leaving = false) {
+  const id = push === "on" ? pushDevice() : undefined,
+    sessionId = (!leaving && id && windowFocused() && selected) || null;
+  clearTimeout(presenceTimer);
+  if (sessionId) presenceTimer = setTimeout(reportPresence, presenceRenewal);
+  // Focus events come in bursts: repeat a report only to renew it.
+  if (
+    sessionId === presence &&
+    (!sessionId || Date.now() - presenceAt < presenceRenewal / 2)
+  )
+    return;
+  const device = id ?? pushDevice();
+  presence = sessionId;
+  presenceAt = Date.now();
+  if (device)
+    void fetch(`/api/push/subscriptions/${device}/presence`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tab, sessionId }),
+      // Still sent when the page is closing.
+      keepalive: true,
+    }).catch(() => {});
 }
 
 type Call = (path: string, method?: string, body?: unknown) => Promise<any>;

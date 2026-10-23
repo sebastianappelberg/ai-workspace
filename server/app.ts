@@ -25,7 +25,7 @@ import {
   type Config,
 } from "./auth.ts";
 import { installSetup } from "./setup.ts";
-import { createPush, pushSubscriptionSchema } from "./push.ts";
+import { createPush, presenceSchema, pushSubscriptionSchema } from "./push.ts";
 import type { Gateway } from "./gateway.ts";
 import {
   appCalls,
@@ -1022,6 +1022,15 @@ export function createApp(
   app.delete("/api/push/subscriptions/:id", (c) => {
     ensure(
       push.unsubscribe(owner(c), c.req.param("id")),
+      "Device not found",
+      404,
+    );
+    return c.json({ ok: true });
+  });
+  app.put("/api/push/subscriptions/:id/presence", async (c) => {
+    const report = presenceSchema.parse(await c.req.json());
+    ensure(
+      push.present(owner(c), c.req.param("id"), report),
       "Device not found",
       404,
     );
