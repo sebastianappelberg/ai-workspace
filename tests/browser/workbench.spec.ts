@@ -1015,8 +1015,15 @@ test("quiet overview, visible project selection, and continuous queued conversat
 }) => {
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "A place to work things out." }),
+    page.getByRole("heading", { name: "Workbench", level: 1 }),
   ).toBeVisible();
+  // The shortcut hint is for desktops; phones never show it.
+  const hint = page.locator(".overview-header .keyboard-hint");
+  await expect(hint).toBeVisible();
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(hint).toBeHidden();
+  await page.setViewportSize(viewport);
   await page
     .locator(".overview-header")
     .getByRole("button", { name: "Start a session" })
@@ -1152,7 +1159,7 @@ test("a missing remembered session returns to the overview and clears the stale 
   });
   await page.reload();
   await expect(
-    page.getByRole("heading", { name: "A place to work things out." }),
+    page.getByRole("heading", { name: "Workbench", level: 1 }),
   ).toBeVisible();
   await expect(page.getByText("Opening session…")).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
@@ -1173,7 +1180,7 @@ test("a missing remembered session returns to the overview and clears the stale 
   expect(previousRequests).toBeGreaterThan(0);
   await page.reload();
   await expect(
-    page.getByRole("heading", { name: "A place to work things out." }),
+    page.getByRole("heading", { name: "Workbench", level: 1 }),
   ).toBeVisible();
   expect(missingRequests).toHaveLength(previousRequests);
 });

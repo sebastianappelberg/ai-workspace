@@ -471,10 +471,15 @@ button.nav-toggle {
 .overview {
   max-width: 1060px;
   margin: auto;
-  padding: 72px 58px;
+  padding: 48px 58px;
 }
 .overview-header {
-  margin-bottom: 52px;
+  margin-bottom: 32px;
+}
+.overview-title {
+  display: flex;
+  align-items: center;
+  gap: 16px;
 }
 .eyebrow {
   font-size: 10px;
@@ -484,17 +489,16 @@ button.nav-toggle {
   margin-bottom: 16px;
 }
 .overview-header h1 {
-  font-size: 34px;
+  flex: 1;
+  min-width: 0;
+  font-size: 26px;
   font-weight: 500;
-  letter-spacing: -1.2px;
-  margin-bottom: 12px;
-}
-.overview-header > p:not(.eyebrow) {
-  color: var(--muted);
-  font-size: 14px;
-  margin-bottom: 24px;
+  letter-spacing: -0.8px;
+  margin: 0;
 }
 .overview-header .primary {
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 11px 16px;
   font-size: 13px;
   gap: 8px;
@@ -2322,7 +2326,7 @@ dialog .inline + details {
     padding: 6px;
   }
   .overview {
-    padding: 50px 35px;
+    padding: 36px 35px;
   }
   .projects {
     grid-template-columns: minmax(0, 1fr);
@@ -2451,11 +2455,18 @@ dialog .inline + details {
   .overview {
     padding: 16px 16px 42px;
   }
-  .overview .nav-toggle {
-    margin-bottom: 20px;
+  .overview-title {
+    gap: 10px;
   }
   .overview-header h1 {
-    font-size: 27px;
+    font-size: 22px;
+  }
+  .overview-header .primary {
+    padding: 9px 12px;
+  }
+  /* Phones that report a fine pointer still have no keyboard to press. */
+  .overview-header .keyboard-hint {
+    display: none;
   }
   .merge-target {
     display: none;
@@ -2920,7 +2931,7 @@ dialog .inline + details {
   margin: 0;
 }
 .overview-header .hint {
-  margin-top: 14px;
+  margin: 10px 0 0;
 }
 .message-label .origin-link {
   border: 0;

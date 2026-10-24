@@ -1051,14 +1051,14 @@ export default function App() {
         )}
         {!selected ? (
           <div className="overview">
-            <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
             <header className="overview-header">
-              <p className="eyebrow">YOUR WORKSPACE</p>
-              <h1>A place to work things out.</h1>
-              <p>Discuss an idea, try a change, and keep going.</p>
-              <button className="primary" onClick={() => launch()}>
-                <Icon icon={Plus} /> Start a session
-              </button>
+              <div className="overview-title">
+                <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
+                <h1>Workbench</h1>
+                <button className="primary" onClick={() => launch()}>
+                  <Icon icon={Plus} /> Start a session
+                </button>
+              </div>
               <p className="hint keyboard-hint">
                 Press <kbd>{launchKey}</kbd> anywhere to find a session, start
                 one, or ask Workspace.
