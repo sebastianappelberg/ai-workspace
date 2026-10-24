@@ -1049,7 +1049,7 @@ test("quiet overview, visible project selection, and continuous queued conversat
   ).toBeVisible();
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
 });
-test("session switching and reconnect preserve drafts and pinned panel", async ({
+test("session switching and reconnect preserve drafts and selected panel", async ({
   page,
 }) => {
   await page.goto("/");
@@ -1089,8 +1089,11 @@ test("session switching and reconnect preserve drafts and pinned panel", async (
     "Draft feedback that should survive switching",
   );
   await expect(
-    page.getByRole("button", { name: "Unpin supporting panel" }),
-  ).toBeVisible();
+    page.getByRole("tab", { name: "Context", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(
+    page.getByRole("button", { name: /pin supporting panel/i }),
+  ).toHaveCount(0);
 });
 test("returning to a session shows it while its view reloads", async ({
   page,
@@ -1271,61 +1274,88 @@ test("a restored session waits for the workspace state before opening", async ({
   );
   expect(errors).toEqual([]);
 });
-test("background progress preserves ordering, focus and pinned result", async ({
+test("background progress preserves ordering, focus and the default panel", async ({
   page,
   request,
+  baseURL,
 }) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const project = state.projects.find((p: any) => p.name === "Garden");
+  const created = await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: project.id,
+      prompt: "Background results stay on Preview",
+      requestId: "background-progress-panel",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const session = await created.json();
+  const leased = await request.post("/api/test/lease", {
+    headers,
+    data: { sessionId: session.id },
+  });
+  expect(leased.ok()).toBe(true);
+  const execution = await leased.json();
   await page.goto("/");
   await page
-    .getByRole("button", {
-      name: "Explore a better garden planner",
-      exact: true,
-    })
+    .getByRole("button", { name: session.title, exact: true })
     .first()
     .click();
-  await page.getByRole("tab", { name: "Context", exact: true }).click();
   const initial = await page.locator(".session-link").allTextContents();
   await page.getByLabel("Message", { exact: true }).focus();
-  const claim = await request.post("/api/worker/claim", {
-    headers: { Authorization: "Bearer browser-worker" },
-    data: {},
-  });
-  const { job } = await claim.json();
-  await request.post(`/api/worker/executions/${job.execution.id}/heartbeat`, {
+  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
     headers: { Authorization: "Bearer browser-worker" },
     data: {
-      leaseToken: job.execution.leaseToken,
+      leaseToken: execution.leaseToken,
       progress: "Background test",
       reply: "Exploring the experiment",
     },
   });
-  await request.post(`/api/worker/executions/${job.execution.id}/evidence`, {
-    headers: { Authorization: "Bearer browser-worker" },
-    data: {
-      leaseToken: job.execution.leaseToken,
-      artifact: {
-        kind: "test",
-        name: "Test evidence",
-        content: "Passed",
-        mime: "text/plain",
+  const evidence = await request.post(
+    `/api/worker/executions/${execution.id}/evidence`,
+    {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: execution.leaseToken,
+        systemArtifact: {
+          stream: "test",
+          kind: "test",
+          name: "Test evidence",
+          content: "Exit code: 1\nA test failed",
+          mime: "text/plain",
+        },
       },
     },
-  });
-  await expect(page.getByLabel("Message", { exact: true })).toBeFocused();
-  await expect(
-    page.getByRole("tab", { name: "Context", exact: true }),
-  ).toHaveAttribute("aria-selected", "true");
-  expect(await page.locator(".session-link").allTextContents()).toEqual(
-    initial,
   );
-  await request.post(`/api/worker/executions/${job.execution.id}/complete`, {
+  expect(evidence.ok()).toBe(true);
+  await request.post(`/api/worker/executions/${execution.id}/complete`, {
     headers: { Authorization: "Bearer browser-worker" },
     data: {
-      leaseToken: job.execution.leaseToken,
+      leaseToken: execution.leaseToken,
       status: "succeeded",
       output: "Completed",
     },
   });
+  const result = page
+    .getByLabel("Published results")
+    .getByRole("button", { name: "Test evidence", exact: true });
+  await expect(result).toBeVisible();
+  await expect(page.getByLabel("Message", { exact: true })).toBeFocused();
+  await expect(
+    page.getByRole("tab", { name: "Preview", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  expect(await page.locator(".session-link").allTextContents()).toEqual(
+    initial,
+  );
+  await result.click();
+  await expect(
+    page.getByRole("tab", { name: "Artifacts", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".artifact-content")).toContainText(
+    "A test failed",
+  );
 });
 test("manual editor creates checkpoints and retains an unsaved file draft", async ({
   page,
@@ -1377,6 +1407,9 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   await page.keyboard.press("Control+e");
   await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
   await page.getByLabel(LAUNCHER, { exact: true }).press("Enter");
+  await expect(
+    page.getByRole("button", { name: /pin supporting panel/i }),
+  ).toHaveCount(0);
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
   await page
     .locator(".mobile-tabs")
@@ -2416,14 +2449,19 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
   await page.keyboard.press("Escape");
-  await page
-    .getByRole("button", { name: "Unpin supporting panel", exact: true })
-    .click();
   await step({
     passed: true,
     findings: [],
     notes: ["All checks passed; optional owner decision remains"],
   });
+  await expect(
+    page.getByRole("tab", { name: "Changes", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page
+    .getByLabel("Published results")
+    .last()
+    .getByRole("button", { name: /^Independent review(?: v\d+)?$/ })
+    .click();
   const supporting = page.getByLabel("Supporting panel", { exact: true });
   await expect(
     supporting.getByText("Independent review passed", { exact: true }),
@@ -2979,7 +3017,7 @@ test("artifacts group deliverables and evidence, follow new versions and link fr
     panel.getByRole("heading", { name: "Plan", exact: true }),
   ).toBeVisible();
   await expect(panel.locator(".artifact-content")).toContainText("First plan");
-  // A pinned historical version remains selected when its artifact is revised.
+  // A chosen historical version remains selected when its artifact is revised.
   await request.post(`/api/sessions/${session.id}/messages`, {
     headers,
     data: {

@@ -26,8 +26,6 @@ import {
   ArrowUpRight,
   ChevronDown,
   MoreHorizontal,
-  Pin,
-  PinOff,
   RotateCw,
   Monitor,
   Square,
@@ -147,7 +145,6 @@ type Memory = {
   /** Unset until the session's composer first opens; see defaultMode. */
   mode?: TurnMode;
   panel: Panel;
-  pinned: boolean;
   /** The result shown in the Artifacts panel, by artifact identity. */
   artifactKey?: string;
   /** An older version the owner chose; otherwise the latest is shown. */
@@ -164,19 +161,19 @@ type ComposerMemory = { draft: string; mode: TurnMode };
 const defaults: Memory = {
   draft: "",
   panel: "preview",
-  pinned: false,
   scroll: 0,
   width: 48,
   mobile: "conversation",
 };
-const readMemory = (id: string): Memory => {
+const readMemory = (id: string, panel: Panel = "preview"): Memory => {
   try {
     return {
       ...defaults,
+      panel,
       ...JSON.parse(localStorage.getItem(`session:${id}`) || "{}"),
     };
   } catch {
-    return { ...defaults };
+    return { ...defaults, panel };
   }
 };
 const uuid = () => crypto.randomUUID();
@@ -3790,7 +3787,10 @@ function Workbench({
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
-      const { draft, mode, ...panels } = readMemory(s.id);
+      const { draft, mode, ...panels } = readMemory(
+        s.id,
+        isWorkspace || !e.definition.ports.length ? "artifacts" : "preview",
+      );
       return panels;
     }),
     [olderMessages, setOlderMessages] = useState<typeof view.messages>([]),
@@ -3808,7 +3808,6 @@ function Workbench({
     : e.definition.ports[0];
   const conversation = useRef<HTMLDivElement>(null),
     mobileTabs = useRef<HTMLDivElement>(null),
-    lastArtifact = useRef(view.artifacts.filter(notable).at(-1)?.id),
     savedScroll = useRef(memory.scroll),
     isInitial = useRef(true),
     // Whether the reader is at the bottom of the conversation. Set from their
@@ -3845,19 +3844,6 @@ function Workbench({
       }
     }).finally(() => setModelSaving(false));
   }
-  useEffect(() => {
-    // Only results that need the owner's attention take over the panel.
-    const newest = view.artifacts.filter(notable).at(-1);
-    if (newest && newest.id !== lastArtifact.current) {
-      lastArtifact.current = newest.id;
-      if (!memory.pinned)
-        update({
-          panel: "artifacts",
-          artifactKey: artifactKey(newest),
-          artifactVersionId: undefined,
-        });
-    }
-  }, [view.artifacts]);
   useLayoutEffect(() => {
     const node = conversation.current;
     // A hidden conversation (another tab on narrow screens) has no layout to
@@ -3939,7 +3925,6 @@ function Workbench({
       panel: "artifacts",
       artifactKey: artifactKey(v),
       artifactVersionId: latest && latest.id !== v.id ? v.id : undefined,
-      pinned: true,
       mobile: "panel",
     });
   }
@@ -3954,19 +3939,16 @@ function Workbench({
   ].filter(
     (t) => !isWorkspace || ["artifacts", "activity", "context"].includes(t.id),
   );
-  // A project without preview ports (a CLI or library) has nothing to show
-  // there; results open in Artifacts unless the owner chose Preview.
+  // A project without preview ports (a CLI or library) has nothing to show there.
   const noPreview = !isWorkspace && !e.definition.ports.length;
-  const panel =
-    tabs.some((t) => t.id === memory.panel) &&
-    !(memory.panel === "preview" && noPreview && !memory.pinned)
-      ? memory.panel
-      : "artifacts";
+  const panel = tabs.some((t) => t.id === memory.panel)
+    ? memory.panel
+    : "artifacts";
   // Actions the workspace agent took, shown with the reply of their turn.
   const actions = view.actions || [];
   const replied = new Set(messages.map((m) => m.executionId));
   function select(panel: Panel) {
-    update({ panel, pinned: true, mobile: "panel" });
+    update({ panel, mobile: "panel" });
   }
   function archive(archived: boolean) {
     return action(() => api(path + "/archive", archived ? "POST" : "DELETE"));
@@ -3988,17 +3970,6 @@ function Workbench({
     else if (end > strip.scrollLeft + strip.clientWidth)
       strip.scrollLeft = end - strip.clientWidth;
   }, [panel, memory.mobile]);
-  const pin = (
-    <button
-      className={memory.pinned ? "pinned" : ""}
-      aria-label={
-        memory.pinned ? "Unpin supporting panel" : "Pin supporting panel"
-      }
-      onClick={() => update({ pinned: !memory.pinned })}
-    >
-      <Icon icon={memory.pinned ? PinOff : Pin} />
-    </button>
-  );
   return (
     <div className="workbench">
       <header className="session-header">
@@ -4150,7 +4121,6 @@ function Workbench({
             ))}
           </div>
         </div>
-        {pin}
       </div>
       <div
         className="workbench-body"
@@ -4422,7 +4392,6 @@ function Workbench({
                 </button>
               ))}
             </div>
-            {pin}
           </header>
           <div className="panel-content">
             <Suspense fallback={<div className="loading">Opening tool…</div>}>
@@ -4656,7 +4625,6 @@ function Workbench({
                               update({
                                 artifactKey: artifactKey(a),
                                 artifactVersionId: undefined,
-                                pinned: true,
                               })
                             }
                           >
@@ -4683,7 +4651,6 @@ function Workbench({
                         update({
                           artifactVersionId:
                             id === artifact.id ? undefined : id,
-                          pinned: true,
                         })
                       }
                       state={state}
@@ -5905,12 +5872,6 @@ function exitCode(a: Artifact) {
   const code = a.kind === "test" && /^Exit code: (-?\d+)/.exec(a.content);
   return code ? Number(code[1]) : undefined;
 }
-/** New deliverables, reviews and failing or unreported tests need the owner. */
-const notable = (a: Artifact) =>
-  isResult(a) &&
-  (isDeliverable(a) ||
-    a.kind === "review" ||
-    (a.kind === "test" && exitCode(a) !== 0));
 /** Deliverables and evidence, newest first. */
 function artifactGroups(listed: Artifact[]) {
   const newest = listed.slice().reverse();
@@ -6244,7 +6205,7 @@ function Files({
         <Select
           aria-label="Session file"
           value={memory.file || ""}
-          onChange={(e) => update({ file: e.target.value, pinned: true })}
+          onChange={(e) => update({ file: e.target.value })}
         >
           <option value="">Choose a file</option>
           {[

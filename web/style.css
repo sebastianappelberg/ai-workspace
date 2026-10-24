@@ -1223,14 +1223,6 @@ button.nav-toggle {
   color: var(--ink);
   background: var(--surface-selected);
 }
-.panel-tabs > button {
-  font-size: 15px;
-  padding: 4px;
-  color: var(--faint);
-}
-.panel-tabs > button.pinned {
-  color: var(--accent);
-}
 .panel-content {
   flex: 1;
   min-height: 0;
@@ -2399,14 +2391,6 @@ dialog .inline + details {
   .mobile-tabs button[aria-selected="true"] {
     background: var(--surface-selected);
     color: var(--ink);
-  }
-  .mobile-tabs > button {
-    font-size: 15px;
-    padding: 4px;
-    color: var(--faint);
-  }
-  .mobile-tabs > button.pinned {
-    color: var(--accent);
   }
   .panel-tabs {
     display: none;
