@@ -257,6 +257,12 @@ details[open] > summary {
      so their backgrounds still reach the edge. */
   padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
+/* With the on-screen keyboard up, the workspace fills what is still visible
+   (useKeyboardViewport) and the keyboard covers the home indicator. */
+.keyboard-open .composer,
+.keyboard-open .archived-bar {
+  margin-bottom: 12px;
+}
 .sidebar {
   width: 250px;
   flex-shrink: 0;
@@ -2253,6 +2259,46 @@ dialog .inline + details {
 .launcher-options + .model-fields {
   margin-top: 12px;
 }
+/* A phone's new session: the project in the header, the message box below. */
+.new-session-repository {
+  display: block;
+  max-width: 260px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.new-session-hint {
+  margin: 0 0 16px;
+}
+/* A long draft gives up its own height before Start leaves the screen: the
+   keyboard shrinks the visible area without changing 100dvh. */
+.new-session .composer,
+.new-session .composer-input {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.new-session .composer textarea {
+  max-height: 40dvh;
+  min-height: 1.8em;
+}
+.new-session .composer-footer {
+  flex-shrink: 0;
+}
+.new-session .composer-footer > div:first-child .model-summary {
+  border: 1px solid var(--line);
+  font-size: 11px;
+  padding: 5px 7px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.new-session .model-summary .ui-icon {
+  flex-shrink: 0;
+}
+.new-session .composer-footer > div:first-child {
+  min-width: 0;
+}
 .switch-results .start-row q {
   quotes: "“" "”";
   display: -webkit-box;
@@ -2435,6 +2481,12 @@ dialog .inline + details {
     visibility: visible;
     box-shadow: 0 0 40px var(--shadow);
     transition: transform 0.2s ease;
+  }
+  /* A swipe moves the drawer with the finger until it settles. */
+  .sidebar.dragging {
+    visibility: visible;
+    box-shadow: 0 0 40px var(--shadow);
+    transition: none;
   }
   .nav-backdrop {
     position: fixed;

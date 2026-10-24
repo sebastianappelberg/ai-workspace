@@ -1815,6 +1815,19 @@ test.describe("phone composer", () => {
     expect(
       await preview.evaluate((el) => el.scrollWidth > el.clientWidth),
     ).toBe(true);
+    // Opening it again puts the caret after the draft, wherever the tap lands.
+    await message.tap({ position: { x: 8, y: 8 } });
+    await expect(composer).not.toHaveClass(/collapsed/);
+    await expect(message).toBeFocused();
+    expect(
+      await message.evaluate((el: HTMLTextAreaElement) => [
+        el.selectionStart,
+        el.selectionEnd,
+        el.value.length,
+      ]),
+    ).toEqual([27, 27, 27]);
+    await message.evaluate((el) => el.blur());
+    await expect(composer).toHaveClass(/collapsed/);
     const state = await (await request.get("/api/state")).json();
     const session = state.sessions.find(
       (s: { title: string }) => s.title === "Explore a better garden planner",
@@ -1867,6 +1880,263 @@ test.describe("phone composer", () => {
       composer.getByRole("button", { name: "Resume", exact: true }),
     ).toBeVisible();
     await expect(composer).toHaveClass(/collapsed/);
+  });
+});
+
+test.describe("phone new session", () => {
+  test.use({ hasTouch: true });
+
+  test("starts new work in an empty conversation that keeps its draft and goes back", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.keyboard.press("Control+e");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    const heading = page.getByRole("heading", {
+      name: "Explore a better garden planner",
+    });
+    await expect(heading).toBeVisible();
+    // On a phone the drawer lists sessions; a project's + starts new work there.
+    const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    const startIn = async (name: string) => {
+      await page.getByRole("button", { name: "Open menu", exact: true }).tap();
+      await expect(
+        nav.getByRole("button", { name: "Search or start", exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "New session", exact: true }),
+      ).toHaveCount(0);
+      await nav
+        .getByRole("button", { name: `New session in ${name}`, exact: true })
+        .tap();
+      await expect(nav).toBeHidden();
+    };
+    await startIn("Workspace");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    const draft = page.getByRole("region", { name: "New session" });
+    const message = draft.getByLabel("Message", { exact: true });
+    const start = draft.getByRole("button", { name: "Start", exact: true });
+    const header = page.locator(".new-session .session-header");
+    await expect(message).toBeFocused();
+    await expect(start).toBeDisabled();
+    // The header names where the work starts; there is no project picker.
+    await expect(header).toContainText("Workspace");
+    await expect(header.getByRole("heading")).toHaveText("New session");
+    await expect(page.getByLabel("Project", { exact: true })).toHaveCount(0);
+    await expect(draft).toContainText(
+      "Workspace sees every project and the session you were viewing.",
+    );
+    await expect(
+      draft.getByRole("button", { name: /^Turn mode: Build/ }),
+    ).toBeVisible();
+    await startIn("Garden");
+    await expect(header).toContainText("Garden");
+    await expect(draft).not.toContainText("Workspace sees every project");
+    await expect(
+      draft.getByRole("button", { name: /^Turn mode: Plan/ }),
+    ).toBeVisible();
+    // Return adds a line on a touch keyboard; Start sends.
+    await message.fill("Plan a herb spiral");
+    await message.press("Enter");
+    await page.keyboard.type("with a pond");
+    await expect(message).toHaveValue("Plan a herb spiral\nwith a pond");
+    await expect(
+      page.getByRole("region", { name: "New session" }),
+    ).toBeVisible();
+    // Looking at another project's settings leaves the draft where it was.
+    await page.getByRole("button", { name: "Open menu", exact: true }).tap();
+    await nav.getByRole("button", { name: "Notebook", exact: true }).tap();
+    await page.getByRole("button", { name: "Close dialog", exact: true }).tap();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(header).toContainText("Garden");
+    await expect(message).toHaveValue("Plan a herb spiral\nwith a pond");
+    // Closing goes back to the session, and the draft waits for next time.
+    await page
+      .getByRole("button", { name: "Close new session", exact: true })
+      .tap();
+    await expect(heading).toBeVisible();
+    await page.reload();
+    await startIn("Garden");
+    await expect(message).toHaveValue("Plan a herb spiral\nwith a pond");
+    await expect(header).toContainText("Garden");
+    // The view fits the phone, with Start above the fold.
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(390);
+    const bounds = (await start.boundingBox())!;
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(844);
+    await start.tap();
+    await expect(
+      page.getByRole("heading", { name: /Plan a herb spiral/ }),
+    ).toBeVisible();
+    await expect(draft).toHaveCount(0);
+    const state = await (await request.get("/api/state")).json();
+    const session = state.sessions.find((s: { title: string }) =>
+      s.title.startsWith("Plan a herb spiral"),
+    );
+    const details = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    expect(details.messages.at(-1).content).toBe(
+      "Plan a herb spiral\nwith a pond",
+    );
+    expect(details.messages.at(-1).mode).toBe("plan");
+    expect(session.projectId).toBe(
+      state.projects.find((p: { name: string }) => p.name === "Garden").id,
+    );
+    // A started session leaves no draft behind.
+    await startIn("Garden");
+    await expect(message).toHaveValue("");
+    // Widening the window hands new work to the launcher.
+    await message.fill("Keep this in hand");
+    await page.setViewportSize({ width: 1280, height: 844 });
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByRole("combobox", { name: LAUNCHER, exact: true }),
+    ).toHaveValue("Keep this in hand");
+  });
+
+  test("while the keyboard is up the workspace fills the visible area and keeps its header", async ({
+    page,
+  }) => {
+    // Safari reports the keyboard through the visual viewport only.
+    await page.addInitScript(() => {
+      const visible = Object.assign(new EventTarget(), {
+        height: innerHeight,
+        width: innerWidth,
+        offsetTop: 0,
+        offsetLeft: 0,
+        pageTop: 0,
+        pageLeft: 0,
+        scale: 1,
+      });
+      Object.defineProperty(window, "visualViewport", { value: visible });
+      (window as any).keyboard = (height: number, offsetTop: number) => {
+        Object.assign(visible, { height, offsetTop });
+        visible.dispatchEvent(new Event("resize"));
+      };
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Open menu", exact: true }).tap();
+    await page
+      .getByRole("button", { name: "New session in Garden", exact: true })
+      .tap();
+    const workspace = page.locator(".workspace");
+    const header = page.locator(".new-session .session-header");
+    const message = page.getByLabel("Message", { exact: true });
+    await expect(message).toBeFocused();
+    await page.evaluate(() => (window as any).keyboard(480, 300));
+    await expect(page.locator("html")).toHaveClass(/keyboard-open/);
+    await expect
+      .poll(async () => await workspace.boundingBox())
+      .toMatchObject({ y: 300, height: 480 });
+    const top = (await header.boundingBox())!;
+    expect(top.y).toBe(300);
+    const box = (await message.boundingBox())!;
+    expect(box.y + box.height).toBeLessThanOrEqual(780);
+    // A long draft scrolls inside its box and keeps Start above the keyboard.
+    await message.fill(
+      Array.from({ length: 40 }, (_, i) => `Line ${i}`).join("\n"),
+    );
+    await page.evaluate(() => (window as any).keyboard(400, 0));
+    await expect
+      .poll(async () => await workspace.boundingBox())
+      .toMatchObject({ y: 0, height: 400 });
+    const start = page.getByRole("button", { name: "Start", exact: true });
+    const bounds = (await start.boundingBox())!;
+    expect(bounds.y).toBeGreaterThanOrEqual(
+      (await header.boundingBox())!.height,
+    );
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(400);
+    const field = (await message.boundingBox())!;
+    expect(field.height).toBeGreaterThanOrEqual(25);
+    expect(field.y + field.height).toBeLessThanOrEqual(bounds.y);
+    expect(
+      await message.evaluate((el) => el.scrollHeight > el.clientHeight),
+    ).toBe(true);
+    await message.fill("");
+    // Zooming in shrinks the visible area too, but is not the keyboard.
+    await page.evaluate(() => {
+      const visible = window.visualViewport as any;
+      visible.scale = 2;
+      (window as any).keyboard(422, 0);
+    });
+    await expect(page.locator("html")).not.toHaveClass(/keyboard-open/);
+    await page.evaluate(() => {
+      (window.visualViewport as any).scale = 1;
+      (window as any).keyboard(844, 0);
+    });
+    await expect(page.locator("html")).not.toHaveClass(/keyboard-open/);
+    await expect
+      .poll(async () => (await workspace.boundingBox())?.height)
+      .toBe(844);
+  });
+
+  test("a sideways swipe opens and closes the drawer, unless something under it scrolls sideways", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.keyboard.press("Control+e");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    await expect(
+      page.getByRole("heading", { name: "Explore a better garden planner" }),
+    ).toBeVisible();
+    const cdp = await page.context().newCDPSession(page);
+    const swipe = async (from: [number, number], to: [number, number]) => {
+      const point = ([x, y]: [number, number]) => [{ x, y }];
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: point(from),
+      });
+      for (let i = 1; i <= 8; i++)
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: point([
+            from[0] + ((to[0] - from[0]) * i) / 8,
+            from[1] + ((to[1] - from[1]) * i) / 8,
+          ]),
+        });
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+    };
+    const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    await expect(nav).toBeHidden();
+    // Mostly upward is a scroll, not a swipe.
+    await swipe([100, 500], [160, 300]);
+    await expect(nav).toBeHidden();
+    // A swipe right from the middle of the conversation opens it.
+    await swipe([100, 400], [330, 410]);
+    await expect(nav).toBeVisible();
+    await expect(page.locator(".sidebar")).not.toHaveClass(/dragging/);
+    // A swipe left on the drawer closes it.
+    await swipe([250, 400], [20, 400]);
+    await expect(nav).toBeHidden();
+    // Content that scrolls sideways keeps the swipe for itself.
+    await page.locator(".conversation-scroll").evaluate((el) => {
+      const pre = document.createElement("pre");
+      pre.className = "wide-fixture";
+      pre.style.cssText =
+        "overflow-x: auto; white-space: pre; height: 200px; margin: 0";
+      pre.textContent = "x".repeat(400);
+      el.prepend(pre);
+      el.scrollTop = 0;
+    });
+    const wide = (await page.locator(".wide-fixture").boundingBox())!;
+    await swipe([wide.x + 40, wide.y + 100], [wide.x + 300, wide.y + 100]);
+    await expect(nav).toBeHidden();
   });
 });
 

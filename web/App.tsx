@@ -10,7 +10,9 @@ import {
   Suspense,
   type ComponentProps,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -459,6 +461,146 @@ function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
     </button>
   );
 }
+/**
+ * Safari keeps the full-height layout when the on-screen keyboard opens and
+ * slides the page up to the focused field: the header leaves the screen and
+ * the page scrolls past its end. While the keyboard is up, the workspace
+ * takes the visible area instead and stays pinned to it.
+ */
+function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const visible = window.visualViewport,
+      node = workspace.current;
+    if (!visible || !node) return;
+    const root = document.documentElement;
+    const update = () => {
+      // Pinch zoom also shrinks the visible area; only the keyboard keeps the scale.
+      const keyboard =
+        Math.abs(visible.scale - 1) < 0.01 &&
+        visible.height < root.clientHeight - 80;
+      root.classList.toggle("keyboard-open", keyboard);
+      Object.assign(node.style, {
+        position: keyboard ? "fixed" : "",
+        inset: keyboard ? "0 0 auto 0" : "",
+        height: keyboard ? `${visible.height}px` : "",
+        transform: keyboard ? `translateY(${visible.offsetTop}px)` : "",
+      });
+    };
+    update();
+    visible.addEventListener("resize", update);
+    visible.addEventListener("scroll", update);
+    return () => {
+      visible.removeEventListener("resize", update);
+      visible.removeEventListener("scroll", update);
+      root.classList.remove("keyboard-open");
+    };
+  }, [workspace]);
+}
+/** Whether a sideways swipe from this element belongs to it, not the drawer. */
+function ownsSwipe(target: EventTarget | null) {
+  if (!(target instanceof Element)) return false;
+  if (
+    target.closest(
+      "input, textarea, select, [contenteditable], .xterm, .cm-editor",
+    )
+  )
+    return true;
+  // Code blocks, tables, diffs and tab rows scroll sideways under the finger.
+  for (let el: Element | null = target; el; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const overflow = getComputedStyle(el).overflowX;
+      if (overflow === "auto" || overflow === "scroll") return true;
+    }
+  }
+  return false;
+}
+/**
+ * On phones a sideways swipe anywhere opens the drawer, which follows the
+ * finger, and a swipe back closes it. It cannot be an edge swipe: Safari and
+ * Android's gesture navigation keep the screen edge for going back.
+ */
+function useDrawerSwipe(
+  drawer: RefObject<HTMLElement | null>,
+  enabled: boolean,
+  open: boolean,
+  setOpen: (open: boolean) => void,
+) {
+  useEffect(() => {
+    const node = drawer.current;
+    if (!enabled || !node) return;
+    let swipe:
+      | { x: number; y: number; at: number; dx: number; dragging: boolean }
+      | undefined;
+    const width = () => node.getBoundingClientRect().width;
+    const offset = (dx: number) =>
+      Math.min(0, Math.max(-width(), open ? dx : dx - width()));
+    const start = (e: TouchEvent) => {
+      swipe = undefined;
+      if (e.touches.length !== 1 || ownsSwipe(e.target)) return;
+      if (String(getSelection() || "")) return;
+      // Closed, it opens from the page; open, it closes from itself or the backdrop.
+      if (
+        !open &&
+        (node.contains(e.target as Node) ||
+          document.querySelector("dialog[open]"))
+      )
+        return;
+      const t = e.touches[0];
+      swipe = {
+        x: t.clientX,
+        y: t.clientY,
+        at: e.timeStamp,
+        dx: 0,
+        dragging: false,
+      };
+    };
+    const move = (e: TouchEvent) => {
+      if (!swipe) return;
+      const t = e.touches[0],
+        dx = t.clientX - swipe.x,
+        dy = t.clientY - swipe.y;
+      if (!swipe.dragging) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        // Only a clearly sideways move toward the drawer's next state is a swipe.
+        if (Math.abs(dx) < 1.5 * Math.abs(dy) || (open ? dx > 0 : dx < 0)) {
+          swipe = undefined;
+          return;
+        }
+        swipe.dragging = true;
+        node.classList.add("dragging");
+      }
+      e.preventDefault();
+      swipe.dx = dx;
+      node.style.transform = `translateX(${offset(dx)}px)`;
+    };
+    const end = (e: TouchEvent) => {
+      if (!swipe?.dragging) return (swipe = undefined);
+      const { dx, at } = swipe,
+        speed = dx / Math.max(1, e.timeStamp - at);
+      swipe = undefined;
+      node.classList.remove("dragging");
+      node.style.transform = "";
+      const far = Math.abs(dx) > width() * 0.4 || Math.abs(speed) > 0.5;
+      setOpen(far ? !open : open);
+    };
+    const cancel = () => {
+      swipe = undefined;
+      node.classList.remove("dragging");
+      node.style.transform = "";
+    };
+    document.addEventListener("touchstart", start, { passive: true });
+    document.addEventListener("touchmove", move, { passive: false });
+    document.addEventListener("touchend", end);
+    document.addEventListener("touchcancel", cancel);
+    return () => {
+      cancel();
+      document.removeEventListener("touchstart", start);
+      document.removeEventListener("touchmove", move);
+      document.removeEventListener("touchend", end);
+      document.removeEventListener("touchcancel", cancel);
+    };
+  }, [drawer, enabled, open, setOpen]);
+}
 export default function App() {
   const [state, setState] = useState<State>(),
     [selected, setSelected] = useState<string | undefined>(
@@ -478,10 +620,14 @@ export default function App() {
     ),
     [compact, setCompact] = useState(() => narrowScreen.matches),
     [navOpen, setNavOpen] = useState(false),
+    // A phone starts new work in the main area instead of the launcher, in
+    // its own project: settings dialogs choose a project of their own.
+    [composing, setComposing] = useState<{ projectId?: string }>(),
     [hostSeen, setHostSeen] = useState(
       () => localStorage.getItem("host-update-seen") || "",
     );
   const sidebar = useRef<HTMLElement>(null),
+    workspaceNode = useRef<HTMLDivElement>(null),
     selectedRef = useRef(selected),
     refreshing = useRef(false),
     // What the next refresh reloads; requests made while one runs accumulate.
@@ -777,6 +923,18 @@ export default function App() {
   // On narrow screens the sidebar is a drawer: it closes whenever the owner
   // navigates, opens a dialog, presses Escape, or widens the window.
   useEffect(() => setNavOpen(false), [compact, selected, dialog]);
+  // Opening a session, also from a notification, leaves new work for later.
+  useEffect(() => setComposing(undefined), [selected]);
+  // Widening the window takes the new work in hand to the launcher.
+  useEffect(() => {
+    if (!compact && composing) {
+      setComposing(undefined);
+      setProjectId(composing.projectId);
+      setDialog("launch");
+    }
+  }, [compact]);
+  useDrawerSwipe(sidebar, compact, navOpen, setNavOpen);
+  useKeyboardViewport(workspaceNode);
   useEffect(() => {
     if (!navOpen) return;
     sidebar.current?.querySelector<HTMLElement>(".sidebar-toggle")?.focus();
@@ -803,12 +961,18 @@ export default function App() {
     setSelected(id);
     setDialog(null);
     setNavOpen(false);
+    setComposing(undefined);
   }
-  /** Opens the launcher, starting new work in the given project. */
+  /** Opens the launcher, or a phone's new session, starting new work in the given project. */
   function launch(id?: string) {
     if (id) localStorage.setItem(lastProjectKey, id);
-    setProjectId(id);
-    setDialog("launch");
+    if (narrowScreen.matches) {
+      setComposing({ projectId: id });
+      setNavOpen(false);
+    } else {
+      setProjectId(id);
+      setDialog("launch");
+    }
   }
   const project = state?.projects.find((p) => p.id === view?.session.projectId);
   // The Workspace is pinned apart from the projects it acts on.
@@ -883,7 +1047,7 @@ export default function App() {
         ];
       });
   return (
-    <div className="workspace">
+    <div className="workspace" ref={workspaceNode}>
       <aside
         ref={sidebar}
         className={`sidebar ${sidebarCollapsed && !compact ? "collapsed" : ""} ${navOpen ? "open" : ""}`}
@@ -892,7 +1056,10 @@ export default function App() {
           <button
             className="brand"
             aria-label="Workbench"
-            onClick={() => setSelected(undefined)}
+            onClick={() => {
+              setSelected(undefined);
+              setComposing(undefined);
+            }}
           >
             <span className="sidebar-text">Workbench</span>
           </button>
@@ -917,16 +1084,20 @@ export default function App() {
             </button>
           )}
         </div>
-        <button
-          className="new-button"
-          title={`Find a session, start one, or ask Workspace (${launchKey})`}
-          aria-label="Search or start"
-          onClick={() => launch()}
-        >
-          <Icon icon={Search} />
-          <span className="sidebar-text">Search or start…</span>
-          <kbd>{launchKey}</kbd>
-        </button>
+        {/* Phones switch sessions from the list below and start new work
+            from a project's +. */}
+        {!compact && (
+          <button
+            className="new-button"
+            title={`Find a session, start one, or ask Workspace (${launchKey})`}
+            aria-label="Search or start"
+            onClick={() => launch()}
+          >
+            <Icon icon={Search} />
+            <span className="sidebar-text">Search or start…</span>
+            <kbd>{launchKey}</kbd>
+          </button>
+        )}
         <nav aria-label="Projects and sessions">
           {[...(workspace ? [workspace] : []), ...projects].map((p) => (
             <section
@@ -1049,7 +1220,21 @@ export default function App() {
             </button>
           </div>
         )}
-        {!selected ? (
+        {composing && state ? (
+          <NewSession
+            key={composing.projectId || "new"}
+            state={state}
+            projectId={composing.projectId}
+            viewing={
+              view?.session.id === selected && !project?.scope
+                ? selected
+                : undefined
+            }
+            start={start}
+            onClose={() => setComposing(undefined)}
+            nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
+          />
+        ) : !selected ? (
           <div className="overview">
             <header className="overview-header">
               <div className="overview-title">
@@ -1415,6 +1600,80 @@ function QuotaDialog({
     </Modal>
   );
 }
+/**
+ * What new work starts with: the prompt, project, repository, mode and model.
+ * It survives closing the launcher or the phone's new session view until a
+ * session starts, and is shared between them.
+ */
+function useNewSessionDraft(state: State, projectId?: string) {
+  const [draft] = useState(readDraft);
+  const workspace = state.projects.find((p) => p.scope);
+  const known = (id?: string | null) => state.projects.find((p) => p.id === id);
+  const [pid, setPid] = useState(
+      () =>
+        (
+          known(projectId) ||
+          known(draft.projectId) ||
+          known(localStorage.getItem(lastProjectKey)) ||
+          known(state.sessions[0]?.projectId) ||
+          workspace ||
+          state.projects[0]
+        )?.id || "",
+    ),
+    [chosenRepository, setRepository] = useState(draft.repositoryId),
+    [text, setText] = useState(draft.prompt || ""),
+    [chosenMode, setMode] = useState(draft.mode),
+    [model, setModel] = useState(
+      draft.model || state.settings.providers[state.settings.defaultProvider],
+    );
+  const target = known(pid);
+  const mode = chosenMode ?? defaultMode(!!target?.scope);
+  const repositories = target?.repositories || [];
+  // A project with several repositories starts where the owner last started.
+  const repositoryId = (
+    repositories.find(
+      (r) =>
+        r.id ===
+        (chosenRepository ?? localStorage.getItem(`last-repository:${pid}`)),
+    ) || repositories[0]
+  )?.id;
+  useEffect(() => {
+    if (text.trim()) {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          prompt: text,
+          mode: chosenMode,
+          model,
+          projectId: pid,
+          repositoryId: chosenRepository,
+        }),
+      );
+    } else localStorage.removeItem(draftKey);
+  }, [text, chosenMode, model, pid, chosenRepository]);
+  // Choosing a project makes it the one new work starts in next time too.
+  function pick(id: string) {
+    setPid(id);
+    setRepository(undefined);
+    localStorage.setItem(lastProjectKey, id);
+  }
+  return {
+    workspace,
+    pid,
+    pick,
+    target,
+    repositories,
+    repositoryId,
+    setRepository,
+    text,
+    setText,
+    chosenMode,
+    mode,
+    setMode,
+    model,
+    setModel,
+  };
+}
 type LaunchRow =
   | { kind: "session"; session: Session; archived?: boolean }
   | { kind: "start"; project: Project }
@@ -1436,67 +1695,32 @@ function Launcher({
   start: (b: LaunchRequest) => Promise<void>;
   onClose: () => void;
 }) {
-  const [draft] = useState(readDraft);
-  const workspace = state.projects.find((p) => p.scope);
-  const known = (id?: string | null) => state.projects.find((p) => p.id === id);
-  const [pid, setPid] = useState(
-      () =>
-        (
-          known(projectId) ||
-          known(draft.projectId) ||
-          known(localStorage.getItem(lastProjectKey)) ||
-          known(state.sessions[0]?.projectId) ||
-          workspace ||
-          state.projects[0]
-        )?.id || "",
-    ),
-    [chosenRepository, setRepository] = useState(draft.repositoryId),
-    [text, setText] = useState(draft.prompt || ""),
-    [chosenMode, setMode] = useState(draft.mode),
-    [model, setModel] = useState(
-      draft.model || state.settings.providers[state.settings.defaultProvider],
-    ),
-    [modelOpen, setModelOpen] = useState(false),
+  const {
+    workspace,
+    pid,
+    pick,
+    target,
+    repositories,
+    repositoryId,
+    setRepository,
+    text,
+    setText,
+    chosenMode,
+    mode,
+    setMode,
+    model,
+    setModel,
+  } = useNewSessionDraft(state, projectId);
+  const [modelOpen, setModelOpen] = useState(false),
     [busy, setBusy] = useState(false),
     [activeIndex, setActiveIndex] = useState(0),
     [archived, setArchived] = useState<Session[]>(),
     [archivedError, setArchivedError] = useState("");
   const listId = useId();
   const input = useRef<HTMLTextAreaElement>(null);
-  const target = known(pid);
-  const mode = chosenMode ?? defaultMode(!!target?.scope);
-  const repositories = target?.repositories || [];
-  // A project with several repositories starts where the owner last started.
-  const repositoryId = (
-    repositories.find(
-      (r) =>
-        r.id ===
-        (chosenRepository ?? localStorage.getItem(`last-repository:${pid}`)),
-    ) || repositories[0]
-  )?.id;
   const query = text.trim();
   // "@name" picks the project new work starts in.
   const picking = /^@(\S*)$/.exec(query)?.[1].toLowerCase();
-  useEffect(() => {
-    if (text.trim()) {
-      localStorage.setItem(
-        draftKey,
-        JSON.stringify({
-          prompt: text,
-          mode: chosenMode,
-          model,
-          projectId: pid,
-          repositoryId: chosenRepository,
-        }),
-      );
-    } else localStorage.removeItem(draftKey);
-  }, [text, chosenMode, model, pid, chosenRepository]);
-  // Choosing a project makes it the one new work starts in next time too.
-  function pick(id: string) {
-    setPid(id);
-    setRepository(undefined);
-    localStorage.setItem(lastProjectKey, id);
-  }
   // Archived sessions are found by searching; fetched once there is a query.
   useEffect(() => {
     if (query && !archived && !archivedError)
@@ -1581,10 +1805,6 @@ function Launcher({
       choose(row.session.id);
     }
   }
-  const catalog = state.harnesses.find((c) => c.harness === model.harness);
-  const modelName =
-    catalog?.models.find((m) => m.id === model.model)?.name ||
-    modelDisplayName(model.model);
   return (
     <Modal title="Search or start" onClose={onClose}>
       <textarea
@@ -1661,17 +1881,12 @@ function Launcher({
           </Select>
         )}
         <ModeToggle mode={mode} onChange={setMode} />
-        <button
-          type="button"
-          className="model-summary"
-          aria-expanded={modelOpen}
-          aria-label={`Model settings: ${model.harness === "claude" ? "Claude" : "Codex"} ${modelName} ${model.effort}`}
-          onClick={() => setModelOpen(!modelOpen)}
-        >
-          {model.harness === "claude" ? "Claude" : "Codex"} · {modelName} ·{" "}
-          {model.effort}
-          <Icon icon={ChevronDown} />
-        </button>
+        <ModelSummary
+          model={model}
+          catalogs={state.harnesses}
+          open={modelOpen}
+          onToggle={() => setModelOpen(!modelOpen)}
+        />
       </div>
       {modelOpen && (
         <ModelFields
@@ -1772,6 +1987,211 @@ function Launcher({
         )}
       </div>
     </Modal>
+  );
+}
+/**
+ * A phone starts new work in an empty conversation: the project in the
+ * header and the message box at the bottom, where a session's would be.
+ */
+function NewSession({
+  state,
+  projectId,
+  viewing,
+  start,
+  onClose,
+  nav,
+}: {
+  state: State;
+  projectId?: string;
+  /** The session the owner came from, shown to Workspace. */
+  viewing?: string;
+  start: (b: LaunchRequest) => Promise<void>;
+  onClose: () => void;
+  nav: ReactNode;
+}) {
+  const {
+    target,
+    repositories,
+    repositoryId,
+    setRepository,
+    text,
+    setText,
+    mode,
+    setMode,
+    model,
+    setModel,
+  } = useNewSessionDraft(state, projectId);
+  const [modelOpen, setModelOpen] = useState(false),
+    [busy, setBusy] = useState(false);
+  const input = useRef<HTMLTextAreaElement>(null),
+    nextCaret = useRef<number | undefined>(undefined),
+    emptyHeight = useRef<{ key: string; height: number }>(undefined);
+  const prompt = text.trim();
+  const placeholder = target?.scope
+    ? "Ask about any project, or ask for something to be done…"
+    : "Discuss an idea or ask for a change…";
+  useLayoutEffect(() => {
+    const node = input.current;
+    if (!node) return;
+    if (nextCaret.current !== undefined) {
+      node.setSelectionRange(nextCaret.current, nextCaret.current);
+      nextCaret.current = undefined;
+    }
+    node.style.height = "";
+    fitMessage(node, emptyHeight, placeholder);
+  }, [text, placeholder]);
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!target || !prompt || busy) return;
+    setBusy(true);
+    try {
+      await start({
+        projectId: target.id,
+        workspace: !!target.scope,
+        prompt,
+        mode,
+        model,
+        repositoryId,
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="workbench new-session">
+      <header className="session-header">
+        {nav}
+        {/* The project is chosen by starting from its + in the drawer. */}
+        <div className="session-heading">
+          <span className="breadcrumb">
+            {target?.scope ? "Workspace" : target?.name}
+          </span>
+          <div className="session-title">
+            <h1>New session</h1>
+          </div>
+        </div>
+        <div className="session-tools">
+          <button
+            type="button"
+            className="icon-only"
+            aria-label="Close new session"
+            onClick={onClose}
+          >
+            <Icon icon={X} />
+          </button>
+        </div>
+      </header>
+      <div className="workbench-body">
+        <section
+          className="conversation mobile-active"
+          aria-label="New session"
+        >
+          <div className="conversation-scroll">
+            {target?.scope && (
+              <p className="hint new-session-hint">
+                Workspace sees every project
+                {viewing ? " and the session you were viewing" : ""}.
+              </p>
+            )}
+            {repositories.length > 1 && (
+              <label className="new-session-repository">
+                Repository
+                <Select
+                  value={repositoryId}
+                  onChange={(e) => setRepository(e.target.value)}
+                >
+                  {repositories.map((r) => (
+                    <option value={r.id} key={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            )}
+            {modelOpen && (
+              <ModelFields
+                value={model}
+                onChange={setModel}
+                catalogs={state.harnesses}
+                defaults={state.settings.providers}
+              />
+            )}
+          </div>
+          <form className="composer" onSubmit={submit}>
+            <div className="composer-input">
+              <textarea
+                ref={input}
+                aria-label="Message"
+                rows={1}
+                autoFocus
+                placeholder={placeholder}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={(ev) =>
+                  messageKey(
+                    ev,
+                    () => setMode(mode === "plan" ? "build" : "plan"),
+                    (draft, caret) => {
+                      nextCaret.current = caret;
+                      setText(draft);
+                    },
+                  )
+                }
+              />
+            </div>
+            <div className="composer-footer">
+              <div>
+                <ModeToggle mode={mode} onChange={setMode} />
+                <ModelSummary
+                  model={model}
+                  catalogs={state.harnesses}
+                  open={modelOpen}
+                  onToggle={() => setModelOpen(!modelOpen)}
+                />
+              </div>
+              <div>
+                <button
+                  className="primary send"
+                  disabled={!target || !prompt || busy}
+                >
+                  {busy ? "Starting…" : "Start"} <Icon icon={ArrowUp} />
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  );
+}
+/** The model new work starts with; opens its fields to change it. */
+function ModelSummary({
+  model,
+  catalogs,
+  open,
+  onToggle,
+}: {
+  model: Model;
+  catalogs: HarnessCatalog[];
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const catalog = catalogs.find((c) => c.harness === model.harness);
+  const modelName =
+    catalog?.models.find((m) => m.id === model.model)?.name ||
+    modelDisplayName(model.model);
+  const harness = model.harness === "claude" ? "Claude" : "Codex";
+  return (
+    <button
+      type="button"
+      className="model-summary"
+      aria-expanded={open}
+      aria-label={`Model settings: ${harness} ${modelName} ${model.effort}`}
+      onClick={onToggle}
+    >
+      {harness} · {modelName} · {model.effort}
+      <Icon icon={ChevronDown} />
+    </button>
   );
 }
 function ModelFields({
@@ -3299,6 +3719,58 @@ function PushSettings() {
   );
 }
 // Keep draft updates local: typing must not render the history or supporting panels.
+type EmptyHeight = { current?: { key: string; height: number } };
+/** Grows a message box with its draft, from one line up to its CSS max-height. */
+function fitMessage(
+  node: HTMLTextAreaElement,
+  empty: EmptyHeight,
+  placeholder: string,
+) {
+  if (!node.scrollHeight) return;
+  // A placeholder wrapping onto more lines sizes the empty message; the
+  // first keystroke must not shrink it under the owner's thumb.
+  const key = `${node.clientWidth}:${placeholder}`;
+  if (empty.current?.key !== key) {
+    const probe = node.cloneNode() as HTMLTextAreaElement;
+    probe.value = "";
+    probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
+    node.after(probe);
+    empty.current = { key, height: probe.scrollHeight };
+    probe.remove();
+  }
+  const height = Math.max(node.scrollHeight, empty.current.height);
+  node.style.height = `${height + 1}px`;
+}
+/**
+ * A message box's keys: Shift+Tab switches the turn mode, Ctrl+Enter adds a
+ * line, and Enter sends unless a touch keyboard's Return is adding one.
+ */
+function messageKey(
+  ev: ReactKeyboardEvent<HTMLTextAreaElement>,
+  toggleMode: (() => void) | undefined,
+  newline: (draft: string, caret: number) => void,
+) {
+  if (ev.key === "Tab" && ev.shiftKey && toggleMode) {
+    ev.preventDefault();
+    toggleMode();
+    return;
+  }
+  if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
+  if (ev.ctrlKey) {
+    ev.preventDefault();
+    const input = ev.currentTarget,
+      start = input.selectionStart,
+      end = input.selectionEnd;
+    newline(
+      input.value.slice(0, start) + "\n" + input.value.slice(end),
+      start + 1,
+    );
+  } else if (!ev.shiftKey && !ev.altKey) {
+    if (touchKeyboard() && !ev.metaKey) return;
+    ev.preventDefault();
+    ev.currentTarget.form?.requestSubmit();
+  }
+}
 function Composer({
   session: s,
   action,
@@ -3327,7 +3799,9 @@ function Composer({
     composer = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
     fileUpload = useRef<HTMLInputElement>(null),
-    emptyHeight = useRef<{ key: string; height: number }>(undefined);
+    emptyHeight = useRef<{ key: string; height: number }>(undefined),
+    // A press that starts on the collapsed bar opens it with the caret at the end.
+    opening = useRef(false);
   const path = `/sessions/${s.id}`;
   const update = (value: Partial<ComposerMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
@@ -3366,20 +3840,7 @@ function Composer({
       node.scrollTop = 0;
       return;
     }
-    if (!node.scrollHeight) return;
-    // A placeholder wrapping onto more lines sizes the empty message; the
-    // first keystroke must not shrink it under the owner's thumb.
-    const key = `${node.clientWidth}:${placeholder}`;
-    if (emptyHeight.current?.key !== key) {
-      const probe = node.cloneNode() as HTMLTextAreaElement;
-      probe.value = "";
-      probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
-      node.after(probe);
-      emptyHeight.current = { key, height: probe.scrollHeight };
-      probe.remove();
-    }
-    const height = Math.max(node.scrollHeight, emptyHeight.current.height);
-    node.style.height = `${height + 1}px`;
+    fitMessage(node, emptyHeight, placeholder);
   }, [memory.draft, collapsed, width, placeholder]);
   useEffect(() => {
     // Merge only the fields this component owns, preserving panel preferences.
@@ -3461,9 +3922,19 @@ function Composer({
         )
           ev.preventDefault();
       }}
+      onPointerDown={() => (opening.current = collapsed)}
       onClick={(ev) => {
-        if (collapsed && !(ev.target as Element).closest("button"))
-          composer.current?.focus();
+        const node = composer.current;
+        if (
+          !opening.current ||
+          !node ||
+          (ev.target as Element).closest("button")
+        )
+          return;
+        opening.current = false;
+        node.focus();
+        node.setSelectionRange(node.value.length, node.value.length);
+        node.scrollTop = node.scrollHeight;
       }}
     >
       {attachments.length > 0 && (
@@ -3490,29 +3961,19 @@ function Composer({
           placeholder={placeholder}
           value={memory.draft}
           onChange={(ev) => update({ draft: ev.target.value })}
-          onKeyDown={(ev) => {
-            if (ev.key === "Tab" && ev.shiftKey && !s.readOnly) {
-              ev.preventDefault();
-              update({ mode: memory.mode === "plan" ? "build" : "plan" });
-              return;
-            }
-            if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-            if (ev.ctrlKey) {
-              ev.preventDefault();
-              const input = ev.currentTarget,
-                start = input.selectionStart,
-                end = input.selectionEnd;
-              nextCaret.current = start + 1;
-              update({
-                draft:
-                  input.value.slice(0, start) + "\n" + input.value.slice(end),
-              });
-            } else if (!ev.shiftKey && !ev.altKey) {
-              if (touchKeyboard() && !ev.metaKey) return;
-              ev.preventDefault();
-              ev.currentTarget.form?.requestSubmit();
-            }
-          }}
+          onKeyDown={(ev) =>
+            messageKey(
+              ev,
+              s.readOnly
+                ? undefined
+                : () =>
+                    update({ mode: memory.mode === "plan" ? "build" : "plan" }),
+              (draft, caret) => {
+                nextCaret.current = caret;
+                update({ draft });
+              },
+            )
+          }
         />
         {collapsed && (
           // One line of the draft that ends in an ellipsis when there is more;
