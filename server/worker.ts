@@ -674,13 +674,9 @@ const claiming = (async () => {
     for (const name of orphans.stdout.trim().split("\n").filter(Boolean))
       await stopSubscriptionContainer(name);
   }
-  await recoverCredentials(
-    config,
-    (harness, outcome) => {
-      console.log(`Subscription recovery · ${harness} · ${outcome}`);
-    },
-    { legacyStopped: true },
-  );
+  await recoverCredentials(config, (harness, outcome) => {
+    console.log(`Subscription recovery · ${harness} · ${outcome}`);
+  });
   void reportCatalogs();
   // A sign-in a previous worker left running can no longer be completed. It
   // holds no shared login, so it is stopped beside claiming.

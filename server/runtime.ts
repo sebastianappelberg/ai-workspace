@@ -45,7 +45,11 @@ import type {
   StartupTiming,
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
-import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
+import {
+  hostGitEnvironment,
+  remoteGit,
+  remoteGitError,
+} from "./git-credentials.ts";
 import { previewOwnerToken } from "./auth.ts";
 import { revisionLabel as agentRevisionLabel } from "./harnesses.ts";
 import {
@@ -56,7 +60,6 @@ import {
   engineOf,
   idSchema,
   toolchainBin,
-  toolchainCache,
 } from "./validation.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
@@ -136,10 +139,6 @@ if hosts and all(map(loop,hosts)): sys.exit(${loopbackOnly})`;
 type PreparePhase = (title: string, detail?: string) => void;
 export const defaultEngineImage = "docker:28.5.2-dind";
 const engineImageLabel = "workbench.engine-image";
-// Base images earlier agent image definitions built from. Docker keeps a
-// pulled base image after the build; once nothing builds from it, it only
-// takes disk space.
-const retiredBaseImages = ["golang:1.25.14-bookworm"];
 const engineHost = "tcp://127.0.0.1:2375";
 /** Directories setup installs; Git ignores them in every session checkout. */
 export const dependencyDirectories = ["node_modules", ".venv", ".cache"];
@@ -298,25 +297,9 @@ export class Runtime {
   ) {
     const mirror = this.mirror(remote);
     return this.lock(`mirror:${mirror}`, async () => {
-      const remoteGit = async (args: string[]) => {
-        const r = await this.run(
-          "git",
-          [
-            ...gitCredentialArgs,
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "http.followRedirects=false",
-            ...args,
-          ],
-          { env: hostGitEnvironment(dirname(mirror), token || "") },
-        );
-        if (r.code)
-          throw new Error(
-            redact(
-              (r.stderr || r.stdout).split(token || "\0").join("[redacted]"),
-            ),
-          );
+      const mirrorGit = async (args: string[]) => {
+        const r = await remoteGit(this.run, dirname(mirror), token || "", args);
+        if (r.code) throw new Error(remoteGitError(r, token));
       };
       mkdirSync(dirname(mirror), { recursive: true, mode: 0o700 });
       // Windows refuses to rename a directory while a scanner or indexer
@@ -333,7 +316,7 @@ export class Runtime {
         });
       if (!existsSync(complete)) await remove();
       else {
-        await remoteGit([
+        await mirrorGit([
           "--git-dir",
           mirror,
           "fetch",
@@ -354,7 +337,7 @@ export class Runtime {
         if (head.code) await remove();
       }
       if (!existsSync(complete)) {
-        await remoteGit(["clone", "--bare", remote, mirror]);
+        await mirrorGit(["clone", "--bare", remote, mirror]);
         writeFileSync(complete, "");
       }
       return fn(mirror);
@@ -541,10 +524,7 @@ export class Runtime {
         if (
           alive.code === 0 &&
           alive.stdout.trim() === "true" &&
-          (deferPreview || state.preview?.status !== "failed") &&
-          // A running runtime from before /tmp was executable is replaced
-          // below rather than reused.
-          !(await this.legacyTmpfs(id))
+          (deferPreview || state.preview?.status !== "failed")
         ) {
           const cache = await this.setupCache(id, project.id, state.definition);
           const done = resolve(this.directory(id), "setup.done");
@@ -732,40 +712,6 @@ export class Runtime {
           ]);
         }
         const name = this.name(id);
-        // A runtime from before the preview door published the session's
-        // address itself; replace it once so the door can listen there.
-        if (!this.config.publishHost) {
-          const bindings = await this.run("docker", [
-            "inspect",
-            "--format",
-            "{{json .HostConfig.PortBindings}}",
-            name,
-          ]);
-          if (!bindings.code && /"HostPort":"[1-9]/.test(bindings.stdout)) {
-            await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
-            await this.run("docker", ["rm", "-fv", name]);
-          }
-        }
-        // A runtime from before the toolchains cache has the other shared
-        // caches but not its mount or PATH; replace it once.
-        const mounts = await this.run("docker", [
-          "inspect",
-          "--format",
-          "{{range .Mounts}}{{println .Destination}}{{end}}",
-          name,
-        ]);
-        if (
-          !mounts.code &&
-          mounts.stdout.includes("/var/cache/workbench/") &&
-          !mounts.stdout.includes(toolchainCache)
-        ) {
-          await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
-          await this.run("docker", ["rm", "-fv", name]);
-        }
-        if (await this.legacyTmpfs(id)) {
-          await this.run("docker", ["rm", "-fv", this.name(id, "engine")]);
-          await this.run("docker", ["rm", "-fv", name]);
-        }
         const check = await this.run("docker", [
           "inspect",
           "--format",
@@ -1095,19 +1041,6 @@ export class Runtime {
     this.previewChecks.set(id, { controller, promise });
   }
   /** Used only when a caller actually needs a ready preview. */
-  /**
-   * A runtime from before /tmp was executable cannot run what toolchains
-   * build there; preparation replaces it once, even while it runs.
-   */
-  private async legacyTmpfs(id: string) {
-    const tmpfs = await this.run("docker", [
-      "inspect",
-      "--format",
-      "{{json .HostConfig.Tmpfs}}",
-      this.name(id),
-    ]);
-    return !tmpfs.code && tmpfs.stdout.includes("noexec");
-  }
   async waitForPreview(id: string) {
     this.resumePreviewCheck(id);
     await this.previewChecks.get(id)?.promise;
@@ -2204,8 +2137,6 @@ export class Runtime {
       if (image && image !== this.engineImage())
         await this.run("docker", ["image", "rm", image]);
     }
-    for (const image of retiredBaseImages)
-      await this.run("docker", ["image", "rm", image]);
   }
   /**
    * Removes archived projects' shared caches; restoring a project builds
@@ -2496,11 +2427,7 @@ export class Runtime {
         "{{.State.Running}}",
         this.name(target.session.id),
       ]);
-      if (
-        !alive.code &&
-        alive.stdout.trim() === "true" &&
-        !(await this.legacyTmpfs(target.session.id))
-      )
+      if (!alive.code && alive.stdout.trim() === "true")
         return { state, error: target.environment.error };
     }
     return this.prepareChecked(target, token, undefined, {
@@ -3301,4 +3228,3 @@ export class Runtime {
     });
   }
 }
-export const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;

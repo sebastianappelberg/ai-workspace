@@ -148,7 +148,7 @@ type Memory = {
   mode?: TurnMode;
   panel: Panel;
   pinned: boolean;
-  /** The result shown in the Artifacts panel, by kind and name. */
+  /** The result shown in the Artifacts panel, by artifact identity. */
   artifactKey?: string;
   /** An older version the owner chose; otherwise the latest is shown. */
   artifactVersionId?: string;
@@ -3930,13 +3930,8 @@ function Workbench({
     (m) => m.state === "queued" && m.role === "user",
   ).length;
   const listed = view.artifacts.filter(isResult);
-  const legacySelection = listed.filter(
-    (a) => `${a.kind}:${a.name}` === memory.artifactKey,
-  );
   const artifact =
-    listed.find((a) => artifactKey(a) === memory.artifactKey) ||
-    (legacySelection.length === 1 ? legacySelection[0] : undefined) ||
-    listed.at(-1);
+    listed.find((a) => artifactKey(a) === memory.artifactKey) || listed.at(-1);
   // Opens a result in the panel; an older version stays chosen until changed.
   function show(v: ArtifactVersion) {
     const latest = listed.find((a) => artifactKey(a) === artifactKey(v));

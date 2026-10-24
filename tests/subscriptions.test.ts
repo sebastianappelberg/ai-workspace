@@ -270,7 +270,7 @@ test("failed-stop retries confirm the previous container before recovery or home
   assert.equal(calls, 1);
 });
 
-test("restart recovery stops the receipted container and legacy receipts require orphan cleanup", async (t) => {
+test("restart recovery stops the receipted container and leaves an unconfirmed version 1 receipt alone", async (t) => {
   const f = fixture(t);
   await assert.rejects(
     runWithCredentials(
@@ -316,11 +316,6 @@ test("restart recovery stops the receipted container and legacy receipts require
   );
   await recoverCredentials(f.config, (_, outcome) =>
     assert.equal(outcome, "termination_unconfirmed"),
-  );
-  await recoverCredentials(
-    f.config,
-    (_, outcome) => assert.equal(outcome, "adopted"),
-    { legacyStopped: true },
   );
 });
 

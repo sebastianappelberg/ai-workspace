@@ -1133,39 +1133,6 @@ test("a broken preview stops blocking turns: loopback listeners fail at once, re
     rmSync(root, { recursive: true, force: true });
   }
 });
-test("a runtime from before the toolchains cache is replaced once", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-toolchain-runtime-"));
-  try {
-    const docker = fakeDocker();
-    let mounts = "/var/cache/workbench/npm\n/repo\n";
-    const r = new Runtime(
-      { root, repositoryRoot: root, image: "agent" },
-      async (cmd, args, options) =>
-        args[0] === "inspect" &&
-        args.includes("{{range .Mounts}}{{println .Destination}}{{end}}") &&
-        docker.containers.has(args.at(-1)!)
-          ? { code: 0, stdout: mounts, stderr: "" }
-          : docker.run(cmd, args, options),
-    );
-    const definition = { ...defaultDefinition(), ports: [] };
-    await r.prepareChecked(fixtureSession("one", definition));
-    // Waking the session finds the old runtime.
-    await r.sleep("one");
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    const replaced = () =>
-      docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime");
-    assert.ok(replaced());
-    assert.ok(docker.started("workbench-one-runtime"));
-    mounts = "/var/cache/workbench/npm\n/var/cache/workbench/toolchains\n";
-    await r.sleep("one");
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.ok(!replaced());
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 test("a container engine needs the owner's permission and shares the runtime's network and paths", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-engine-args-"));
   try {
@@ -2520,58 +2487,6 @@ test("setup cache rejects tracked source and unsafe inputs and never caches a fa
   }
 });
 
-test("a runtime that published the session's address itself is replaced so the door can listen there", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-door-migration-"));
-  try {
-    const docker = fakeDocker();
-    let legacy = false;
-    const r = new Runtime(
-      { root, repositoryRoot: root, image: "agent" },
-      async (cmd, args, options) => {
-        if (
-          cmd === "docker" &&
-          args[0] === "inspect" &&
-          args.includes("{{json .HostConfig.PortBindings}}")
-        ) {
-          docker.calls.push(args);
-          if (!docker.containers.has(args.at(-1)!))
-            return { code: 1, stdout: "", stderr: "No such object" };
-          return {
-            code: 0,
-            stdout: `{"5173/tcp":[{"HostIp":"127.0.0.1","HostPort":"${legacy ? "41000" : ""}"}]}`,
-            stderr: "",
-          };
-        }
-        return docker.run(cmd, args, options);
-      },
-    );
-    const definition = { ...defaultDefinition(), ports: [5173] };
-    const removals = () =>
-      docker.calls.filter(
-        (a) => a[0] === "rm" && a.at(-1) === "workbench-one-runtime",
-      ).length;
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.equal(removals(), 0);
-    // Created before the door: the stable port is bound by Docker itself.
-    // It is replaced when the session next wakes.
-    legacy = true;
-    await r.sleep("one");
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.equal(removals(), 1);
-    assert.equal(
-      docker.calls.filter(
-        (a) => a[0] === "run" && a.includes("workbench-one-runtime"),
-      ).length,
-      2,
-    );
-    legacy = false;
-    await r.sleep("one");
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.equal(removals(), 1);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 test("archived sessions give back containers, network, built image and data not saved as project data", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-release-archive-"));
   try {
@@ -2770,7 +2685,7 @@ test("the orphan sweep removes only this installation's resources of sessions th
     rmSync(root, { recursive: true, force: true });
   }
 });
-test("unused engine images, their CLI copies and retired agent base images are removed", async () => {
+test("unused engine images and their CLI copies are removed", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-prune-images-"));
   try {
     const calls: string[] = [];
@@ -2807,7 +2722,6 @@ test("unused engine images, their CLI copies and retired agent base images are r
       "volume rm workbench-engine-cli-bbbbbbbbbbbb",
       // A CLI copy from before images were recorded names no image.
       "volume rm workbench-engine-cli-cccccccccccc",
-      "image rm golang:1.25.14-bookworm",
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2855,58 +2769,21 @@ test("archived projects' caches are released; other projects' caches stay", asyn
     rmSync(root, { recursive: true, force: true });
   }
 });
-test("runtimes get an executable /tmp, and a runtime from before it is replaced once", async () => {
+test("runtimes get an executable /tmp", async () => {
   // Docker adds noexec to a tmpfs unless exec is explicit.
   assert.match(projectTmpfs, /^\/tmp:rw,exec,nosuid,nodev,size=\d+m$/);
   assert.doesNotMatch(projectTmpfs, /noexec/);
   const root = mkdtempSync(resolve(tmpdir(), "workbench-tmpfs-runtime-"));
   try {
     const docker = fakeDocker();
-    let tmpfs = '{"/tmp":"rw,nosuid,noexec,size=512m"}';
     const r = new Runtime(
       { root, repositoryRoot: root, image: "agent" },
-      async (cmd, args, options) =>
-        args[0] === "inspect" &&
-        args.includes("{{json .HostConfig.Tmpfs}}") &&
-        docker.containers.has(args.at(-1)!)
-          ? { code: 0, stdout: tmpfs, stderr: "" }
-          : docker.run(cmd, args, options),
+      docker.run,
     );
     const definition = { ...defaultDefinition(), ports: [] };
     await r.prepareChecked(fixtureSession("one", definition));
     const run = docker.started("workbench-one-runtime")!;
     assert.equal(run[run.indexOf("--tmpfs") + 1], projectTmpfs);
-    await r.sleep("one");
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    const replaced = () =>
-      docker.calls.some((a) => a.join(" ") === "rm -fv workbench-one-runtime");
-    assert.ok(replaced());
-    assert.ok(docker.started("workbench-one-runtime"));
-    const current = `{"/tmp":"${projectTmpfs.slice(5)}"}`;
-    tmpfs = current;
-    await r.sleep("one");
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.ok(!replaced());
-    // A ready, running runtime from before is replaced rather than reused,
-    // by a turn's preparation and by manual control alike.
-    tmpfs = '{"/tmp":"rw,nosuid,noexec,size=512m"}';
-    assert.equal(r.state("one")!.status, "ready");
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    assert.ok(replaced());
-    assert.ok(docker.started("workbench-one-runtime"));
-    docker.calls.length = 0;
-    await r.prepareManual(fixtureSession("one", definition));
-    assert.ok(replaced());
-    // A current running runtime is reused as before.
-    tmpfs = current;
-    docker.calls.length = 0;
-    await r.prepareChecked(fixtureSession("one", definition));
-    await r.prepareManual(fixtureSession("one", definition));
-    assert.ok(!replaced());
-    assert.equal(docker.started("workbench-one-runtime"), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { command } from "./execution.ts";
 import { ensure, redact } from "./domain.ts";
-import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
+import { remoteGit, remoteGitError } from "./git-credentials.ts";
 import type { Delivery, Session } from "../shared/types.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 export function description(d: Delivery, s: Session) {
@@ -89,23 +89,14 @@ export async function publish(
     resolve(temp, "config"),
     "[core]\n repositoryformatversion = 0\n bare = true\n",
   );
-  const push = await command(
-    "git",
-    [
-      ...gitCredentialArgs,
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "http.followRedirects=false",
-      "--git-dir",
-      temp,
-      "push",
-      repository.remote,
-      `${d.reviewedRevision}:refs/heads/${target.environment.branch}`,
-    ],
-    { env: hostGitEnvironment(runtime.directory(s.id), token) },
-  );
-  ensure(push.code === 0, redact(push.stderr.split(token).join("[redacted]")));
+  const push = await remoteGit(command, runtime.directory(s.id), token, [
+    "--git-dir",
+    temp,
+    "push",
+    repository.remote,
+    `${d.reviewedRevision}:refs/heads/${target.environment.branch}`,
+  ]);
+  ensure(push.code === 0, remoteGitError(push, token));
   const repo = repository.remote
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");

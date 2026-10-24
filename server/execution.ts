@@ -303,8 +303,9 @@ type Receipt = {
   home: string;
   source: string;
   generation: string;
-  // Missing lifecycle fields are legacy receipts, recoverable only after the
-  // worker has stopped all of its orphan agent and probe containers.
+  // Version 1 receipts may lack these lifecycle fields. They are still read so
+  // recovery never fails on one, but without a container or a confirmed
+  // termination their credentials stay unconfirmed.
   container?: string;
   terminated?: boolean;
 };
@@ -552,18 +553,12 @@ async function recoverReceipt(
   harness: Provider,
   home: string,
   stopContainer = stopSubscriptionContainer,
-  legacyStopped = false,
 ): Promise<CredentialOutcome> {
   const receipt = readReceipt(receiptFile(config, harness, home));
   if (receipt && receipt.terminated !== true) {
     try {
       if (receipt.container) await stopContainer(receipt.container);
-      else if (
-        !legacyStopped ||
-        receipt.version !== 1 ||
-        receipt.terminated !== undefined
-      )
-        return "termination_unconfirmed";
+      else return "termination_unconfirmed";
       markCredentialsTerminated(config, harness, home);
     } catch {
       return "termination_unconfirmed";
@@ -577,19 +572,12 @@ export async function recoverHomeCredentials(
   harness: Provider,
   home: string,
   stopContainer = stopSubscriptionContainer,
-  legacyStopped = false,
 ): Promise<CredentialOutcome> {
   const key = receiptFile(config, harness, home);
   if (activeCredentialHomes.has(key)) return "termination_unconfirmed";
   activeCredentialHomes.add(key);
   try {
-    return await recoverReceipt(
-      config,
-      harness,
-      home,
-      stopContainer,
-      legacyStopped,
-    );
+    return await recoverReceipt(config, harness, home, stopContainer);
   } finally {
     activeCredentialHomes.delete(key);
   }
@@ -930,7 +918,6 @@ export async function recoverCredentials(
   report: (harness: Provider, outcome: CredentialOutcome) => void,
   options: {
     stopContainer?: (name: string) => Promise<void>;
-    legacyStopped?: boolean;
   } = {},
 ) {
   const directory = resolve(config.root, "subscription-receipts");
@@ -954,7 +941,6 @@ export async function recoverCredentials(
         receipt.harness,
         receipt.home,
         options.stopContainer,
-        options.legacyStopped,
       ),
     );
   }

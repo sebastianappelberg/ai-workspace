@@ -354,9 +354,6 @@ button.nav-toggle {
   width: 100%;
   padding: 8px 4px;
 }
-.settings-icon {
-  font-size: 17px;
-}
 .new-button kbd {
   margin-left: auto;
 }
@@ -2287,9 +2284,6 @@ dialog .inline + details {
 .archived-project button {
   font-size: 11px;
   padding: 5px 8px;
-}
-.settings-dialog h3 {
-  margin-top: 20px;
 }
 @keyframes pulse {
   50% {

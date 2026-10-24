@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
-import { gitCredentialArgs, hostGitEnvironment } from "./repository-clone.ts";
+import { remoteGit, remoteGitError } from "./git-credentials.ts";
 import { reviewVerdict } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
@@ -34,25 +34,13 @@ export async function resolveBaseBranch(
   token: string,
   known?: string,
 ) {
-  const result = await runtime.run(
-    "git",
-    [
-      ...gitCredentialArgs,
-      "-c",
-      "http.followRedirects=false",
-      "ls-remote",
-      "--symref",
-      remote,
-      "HEAD",
-    ],
-    { env: hostGitEnvironment(runtime.directory(id), token) },
-  );
-  ensure(
-    result.code === 0,
-    redact(
-      (result.stderr || result.stdout).split(token || "\0").join("[redacted]"),
-    ),
-  );
+  const result = await remoteGit(runtime.run, runtime.directory(id), token, [
+    "ls-remote",
+    "--symref",
+    remote,
+    "HEAD",
+  ]);
+  ensure(result.code === 0, remoteGitError(result, token));
   const branch = symrefBranch(result.stdout) ?? known ?? fallbackBranch;
   // The name becomes part of a refspec; refuse anything Git would not accept.
   const valid =
@@ -70,29 +58,15 @@ async function fetchMain(
   token: string,
   branch: string,
 ) {
-  const result = await runtime.run(
-    "git",
-    [
-      ...gitCredentialArgs,
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "http.followRedirects=false",
-      "--git-dir",
-      git,
-      "fetch",
-      "--no-tags",
-      remote,
-      `+refs/heads/${branch}:${mainRef}`,
-    ],
-    { env: hostGitEnvironment(runtime.directory(id), token) },
-  );
-  ensure(
-    result.code === 0,
-    redact(
-      (result.stderr || result.stdout).split(token || "\0").join("[redacted]"),
-    ),
-  );
+  const result = await remoteGit(runtime.run, runtime.directory(id), token, [
+    "--git-dir",
+    git,
+    "fetch",
+    "--no-tags",
+    remote,
+    `+refs/heads/${branch}:${mainRef}`,
+  ]);
+  ensure(result.code === 0, remoteGitError(result, token));
   const head = await runtime.run("git", [
     "--git-dir",
     git,
@@ -386,22 +360,13 @@ export async function publishMain(
       date,
       message,
     });
-    const push = await runtime.run(
-      "git",
-      [
-        ...gitCredentialArgs,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "http.followRedirects=false",
-        "--git-dir",
-        git,
-        "push",
-        repo.remote,
-        `${revision}:refs/heads/${branch}`,
-      ],
-      { env: hostGitEnvironment(runtime.directory(s.id), token) },
-    );
+    const push = await remoteGit(runtime.run, runtime.directory(s.id), token, [
+      "--git-dir",
+      git,
+      "push",
+      repo.remote,
+      `${revision}:refs/heads/${branch}`,
+    ]);
     // A normal push rejects concurrent divergent updates; never overwrite the branch.
     remoteHead = await fetchMain(
       runtime,
@@ -414,12 +379,7 @@ export async function publishMain(
     if (await ancestry(revision, remoteHead)) return await merged(revision);
     if (remoteHead !== mainRevision)
       return { status: "integrating" as const, mainRevision: remoteHead };
-    ensure(
-      push.code === 0,
-      redact(
-        (push.stderr || push.stdout).split(token || "\0").join("[redacted]"),
-      ),
-    );
+    ensure(push.code === 0, remoteGitError(push, token));
     throw new Error("GitHub did not retain the reviewed merge revision");
   } finally {
     rmSync(git, { recursive: true, force: true });

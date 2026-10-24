@@ -13,7 +13,7 @@ import { resolve } from "node:path";
 import { Runtime, runtimeUser } from "../../server/runtime.ts";
 import { command, harnessCommands } from "../../server/execution.ts";
 import { builtinCaches } from "../../server/validation.ts";
-import { gitCredentialSetup } from "../../server/repository-clone.ts";
+import { gitCredentialSetup } from "../../server/git-credentials.ts";
 import { defaultDefinition } from "../../shared/types.ts";
 import { entity } from "../../server/store.ts";
 import {
