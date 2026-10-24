@@ -2474,13 +2474,19 @@ dialog .inline + details {
     visibility: hidden;
     transition:
       transform 0.2s ease,
+      box-shadow 0.2s ease,
       visibility 0s linear 0.2s;
   }
   .sidebar.open {
     transform: none;
     visibility: visible;
     box-shadow: 0 0 40px var(--shadow);
-    transition: transform 0.2s ease;
+    transition:
+      transform 0.2s ease,
+      box-shadow 0.2s ease;
+  }
+  .sidebar:focus {
+    outline: none;
   }
   /* A swipe moves the drawer with the finger until it settles. */
   .sidebar.dragging {
@@ -2488,11 +2494,28 @@ dialog .inline + details {
     box-shadow: 0 0 40px var(--shadow);
     transition: none;
   }
+  /* The backdrop fades with the drawer and, during a swipe, follows it. */
   .nav-backdrop {
     position: fixed;
     inset: 0;
     z-index: 19;
     background: var(--overlay);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      opacity 0.2s ease,
+      visibility 0s linear 0.2s;
+  }
+  .nav-backdrop.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.2s ease;
+  }
+  .nav-backdrop.dragging {
+    visibility: visible;
+    transition: none;
   }
   button.nav-toggle {
     display: inline-flex;
@@ -2719,6 +2742,8 @@ dialog .inline + details {
   }
   .sidebar,
   .sidebar.open,
+  .nav-backdrop,
+  .nav-backdrop.open,
   .checkbox input::before {
     transition: none;
   }

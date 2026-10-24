@@ -517,23 +517,33 @@ function ownsSwipe(target: EventTarget | null) {
 /**
  * On phones a sideways swipe anywhere opens the drawer, which follows the
  * finger, and a swipe back closes it. It cannot be an edge swipe: Safari and
- * Android's gesture navigation keep the screen edge for going back.
+ * Android's gesture navigation keep the screen edge for going back. The
+ * backdrop dims as far as the drawer is open.
  */
 function useDrawerSwipe(
   drawer: RefObject<HTMLElement | null>,
+  backdrop: RefObject<HTMLElement | null>,
   enabled: boolean,
   open: boolean,
   setOpen: (open: boolean) => void,
 ) {
   useEffect(() => {
-    const node = drawer.current;
-    if (!enabled || !node) return;
+    const node = drawer.current,
+      shade = backdrop.current;
+    if (!enabled || !node || !shade) return;
     let swipe:
       | { x: number; y: number; at: number; dx: number; dragging: boolean }
       | undefined;
     const width = () => node.getBoundingClientRect().width;
     const offset = (dx: number) =>
       Math.min(0, Math.max(-width(), open ? dx : dx - width()));
+    const settle = () => {
+      swipe = undefined;
+      node.classList.remove("dragging");
+      node.style.transform = "";
+      shade.classList.remove("dragging");
+      shade.style.opacity = "";
+    };
     const start = (e: TouchEvent) => {
       swipe = undefined;
       if (e.touches.length !== 1 || ownsSwipe(e.target)) return;
@@ -568,38 +578,34 @@ function useDrawerSwipe(
         }
         swipe.dragging = true;
         node.classList.add("dragging");
+        shade.classList.add("dragging");
       }
       e.preventDefault();
       swipe.dx = dx;
-      node.style.transform = `translateX(${offset(dx)}px)`;
+      const x = offset(dx);
+      node.style.transform = `translateX(${x}px)`;
+      shade.style.opacity = String(1 + x / width());
     };
     const end = (e: TouchEvent) => {
       if (!swipe?.dragging) return (swipe = undefined);
       const { dx, at } = swipe,
         speed = dx / Math.max(1, e.timeStamp - at);
-      swipe = undefined;
-      node.classList.remove("dragging");
-      node.style.transform = "";
+      settle();
       const far = Math.abs(dx) > width() * 0.4 || Math.abs(speed) > 0.5;
       setOpen(far ? !open : open);
-    };
-    const cancel = () => {
-      swipe = undefined;
-      node.classList.remove("dragging");
-      node.style.transform = "";
     };
     document.addEventListener("touchstart", start, { passive: true });
     document.addEventListener("touchmove", move, { passive: false });
     document.addEventListener("touchend", end);
-    document.addEventListener("touchcancel", cancel);
+    document.addEventListener("touchcancel", settle);
     return () => {
-      cancel();
+      settle();
       document.removeEventListener("touchstart", start);
       document.removeEventListener("touchmove", move);
       document.removeEventListener("touchend", end);
-      document.removeEventListener("touchcancel", cancel);
+      document.removeEventListener("touchcancel", settle);
     };
-  }, [drawer, enabled, open, setOpen]);
+  }, [drawer, backdrop, enabled, open, setOpen]);
 }
 export default function App() {
   const [state, setState] = useState<State>(),
@@ -627,6 +633,7 @@ export default function App() {
       () => localStorage.getItem("host-update-seen") || "",
     );
   const sidebar = useRef<HTMLElement>(null),
+    backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
     selectedRef = useRef(selected),
     refreshing = useRef(false),
@@ -933,11 +940,13 @@ export default function App() {
       setDialog("launch");
     }
   }, [compact]);
-  useDrawerSwipe(sidebar, compact, navOpen, setNavOpen);
+  useDrawerSwipe(sidebar, backdrop, compact, navOpen, setNavOpen);
   useKeyboardViewport(workspaceNode);
   useEffect(() => {
     if (!navOpen) return;
-    sidebar.current?.querySelector<HTMLElement>(".sidebar-toggle")?.focus();
+    // Focus enters the drawer itself: focusing its close button would ring it
+    // whenever the browser decides script focus should be visible.
+    sidebar.current?.focus();
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") setNavOpen(false);
     };
@@ -1050,6 +1059,7 @@ export default function App() {
     <div className="workspace" ref={workspaceNode}>
       <aside
         ref={sidebar}
+        tabIndex={compact ? -1 : undefined}
         className={`sidebar ${sidebarCollapsed && !compact ? "collapsed" : ""} ${navOpen ? "open" : ""}`}
       >
         <div className="sidebar-heading">
@@ -1187,8 +1197,12 @@ export default function App() {
           </div>
         </footer>
       </aside>
-      {navOpen && (
-        <div className="nav-backdrop" onClick={() => setNavOpen(false)} />
+      {compact && (
+        <div
+          ref={backdrop}
+          className={`nav-backdrop ${navOpen ? "open" : ""}`}
+          onClick={() => setNavOpen(false)}
+        />
       )}
       <main className="main">
         {error && (

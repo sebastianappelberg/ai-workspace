@@ -2093,7 +2093,11 @@ test.describe("phone new session", () => {
       page.getByRole("heading", { name: "Explore a better garden planner" }),
     ).toBeVisible();
     const cdp = await page.context().newCDPSession(page);
-    const swipe = async (from: [number, number], to: [number, number]) => {
+    const swipe = async (
+      from: [number, number],
+      to: [number, number],
+      release = true,
+    ) => {
       const point = ([x, y]: [number, number]) => [{ x, y }];
       await cdp.send("Input.dispatchTouchEvent", {
         type: "touchStart",
@@ -2107,23 +2111,44 @@ test.describe("phone new session", () => {
             from[1] + ((to[1] - from[1]) * i) / 8,
           ]),
         });
-      await cdp.send("Input.dispatchTouchEvent", {
-        type: "touchEnd",
-        touchPoints: [],
-      });
+      if (release)
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
     };
     const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    const dimming = () =>
+      page
+        .locator(".nav-backdrop")
+        .evaluate((el) => Number(getComputedStyle(el).opacity));
     await expect(nav).toBeHidden();
     // Mostly upward is a scroll, not a swipe.
     await swipe([100, 500], [160, 300]);
     await expect(nav).toBeHidden();
-    // A swipe right from the middle of the conversation opens it.
-    await swipe([100, 400], [330, 410]);
+    // A swipe right from the middle of the conversation opens it, dimming
+    // the page as far as the drawer follows the finger. Focus moves into the
+    // drawer without ringing a button, even from a focused field.
+    await page.locator(".composer textarea").focus();
+    await swipe([100, 400], [250, 400], false);
+    expect(await dimming()).toBeCloseTo(0.5, 1);
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
     await expect(nav).toBeVisible();
+    await expect(page.locator(".sidebar")).toBeFocused();
+    expect(
+      await page.evaluate(
+        () => getComputedStyle(document.activeElement!).outlineStyle,
+      ),
+    ).toBe("none");
     await expect(page.locator(".sidebar")).not.toHaveClass(/dragging/);
+    await expect.poll(dimming).toBe(1);
     // A swipe left on the drawer closes it.
     await swipe([250, 400], [20, 400]);
     await expect(nav).toBeHidden();
+    await expect.poll(dimming).toBe(0);
     // Content that scrolls sideways keeps the swipe for itself.
     await page.locator(".conversation-scroll").evaluate((el) => {
       const pre = document.createElement("pre");
