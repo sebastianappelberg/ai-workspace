@@ -239,7 +239,7 @@ async function runTurn(
     }));
   // Sends recorded activity that has not been delivered yet before the run completes.
   const flush = async () => {
-    for (let failures = 0; activity.length && failures < 5; ) {
+    for (let failures = 0; activity.length && failures < 5;) {
       const before = activity.length;
       await reporting;
       await heartbeat();

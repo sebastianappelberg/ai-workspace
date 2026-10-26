@@ -615,7 +615,7 @@ async function sharedLoginChanges(
   timing: CredentialTiming,
   interrupted?: () => boolean,
 ) {
-  for (const deadline = Date.now() + timing.waitMs; ; ) {
+  for (const deadline = Date.now() + timing.waitMs; ;) {
     if (credentialGeneration(config, harness) !== generation) return true;
     if (Date.now() >= deadline || interrupted?.()) return false;
     await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
@@ -645,7 +645,7 @@ async function awaitRefreshTurn(
   timing: CredentialTiming,
   interrupted?: () => boolean,
 ) {
-  for (const deadline = Date.now() + timing.waitMs; ; ) {
+  for (const deadline = Date.now() + timing.waitMs; ;) {
     await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
     if (
       takeRefreshTurn(config, harness, key, timing.dueMs) ||

@@ -188,9 +188,8 @@ test("publication requires a requested, independently reviewed revision and excl
 });
 
 test("PR descriptions include behavior and validation, and updates are limited to the published owned head", async () => {
-  const { description, updateDescription } = await import(
-    "../server/delivery.ts"
-  );
+  const { description, updateDescription } =
+    await import("../server/delivery.ts");
   const { target: t } = target();
   t.delivery.summary =
     "Add an online filter to the homepage and API. Hybrid events remain excluded.";

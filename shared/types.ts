@@ -129,13 +129,7 @@ export interface Project extends Entity {
   data?: ProjectData;
 }
 export type SessionStatus =
-  | "idle"
-  | "queued"
-  | "working"
-  | "question"
-  | "blocked"
-  | "review"
-  | "paused";
+  "idle" | "queued" | "working" | "question" | "blocked" | "review" | "paused";
 export interface Session extends Entity {
   ownerId: string;
   projectId: string;
@@ -360,12 +354,7 @@ export interface ContextPart {
   calls?: number;
 }
 export type ActivityKind =
-  | "thinking"
-  | "message"
-  | "tool"
-  | "output"
-  | "error"
-  | "event";
+  "thinking" | "message" | "tool" | "output" | "error" | "event";
 /** One harness stream event, as the agent reported it while working. */
 export interface Activity extends Entity {
   projectId: string;

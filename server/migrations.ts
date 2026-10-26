@@ -128,7 +128,7 @@ export const migrations: Migration[] = [
   (store) => {
     store.pruneEvents(new Date(Date.now() - eventRetentionMs).toISOString());
     const update = store.db.prepare("UPDATE events SET data=? WHERE cursor=?");
-    for (let after = 0; ; ) {
+    for (let after = 0; ;) {
       const rows = store.db
         .prepare(
           "SELECT cursor, data FROM events WHERE cursor>? ORDER BY cursor LIMIT 500",

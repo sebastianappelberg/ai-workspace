@@ -38,7 +38,7 @@ export async function developmentUi(server: Server, config: Config) {
   const vite = await createServer({
     server: {
       middlewareMode: true,
-      hmr: { server },
+      ws: { server },
       watch: { ignored: (path: string) => ignoredByUi(root, path) },
     },
     appType: "spa",

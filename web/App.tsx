@@ -3871,8 +3871,7 @@ function Composer({
     const key = `pending-message:${s.id}`;
     const mode = s.readOnly ? "plan" : memory.mode;
     let saved:
-      | { draft: string; mode?: TurnMode; requestId: string }
-      | undefined;
+      { draft: string; mode?: TurnMode; requestId: string } | undefined;
     try {
       saved = JSON.parse(localStorage.getItem(key) || "null");
     } catch {}
@@ -5702,9 +5701,10 @@ function TokenUsagePanel({ view }: { view: SessionView }) {
   );
   const overhead = runs
     .filter((x) => x.kind !== "turn")
-    .reduce<
-      TokenUsage | undefined
-    >((sum, x) => addUsage(sum, x.usage), undefined);
+    .reduce<TokenUsage | undefined>(
+      (sum, x) => addUsage(sum, x.usage),
+      undefined,
+    );
   return (
     <details className="token-usage">
       <summary>Token usage</summary>

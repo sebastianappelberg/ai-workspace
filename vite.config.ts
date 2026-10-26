@@ -85,14 +85,15 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       outDir: "dist",
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks(id) {
-            if (
-              id.includes("/@codemirror/lang-javascript/") ||
-              id.includes("/@lezer/javascript/")
-            )
-              return "editor-language";
+          codeSplitting: {
+            groups: [
+              {
+                name: "editor-language",
+                test: /\/@(?:codemirror\/lang-javascript|lezer\/javascript)\//,
+              },
+            ],
           },
         },
       },
