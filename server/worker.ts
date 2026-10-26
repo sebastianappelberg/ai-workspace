@@ -26,6 +26,7 @@ import { DomainError, ensure, redact } from "./domain-error.ts";
 import { engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
+import { workerShutdownDeadlineMs } from "./child-process.ts";
 import { workerTerminalUpgrade } from "./terminal-socket.ts";
 import { publish, observe, updateDescription } from "./delivery.ts";
 import { publishMain } from "./main-delivery.ts";
@@ -52,6 +53,9 @@ import type { HarnessModel, Job } from "../shared/types.ts";
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
 if (!token) throw new Error("WORKER_TOKEN is required");
+// Tests shorten the deadline; installations always use the default.
+const shutdownDeadlineMs =
+  Number(process.env.WORKER_SHUTDOWN_DEADLINE_MS) || workerShutdownDeadlineMs;
 const config: WorkerConfig = {
   root: resolve(process.env.EXECUTION_DIR || "./data/workbench-runtime"),
   repositoryRoot: resolve(process.env.REPOSITORY_ROOT || "./repositories"),
@@ -598,7 +602,7 @@ function stop() {
       `Worker shutdown timed out while ${phase}. Saved session data is retained; final pause reporting may be incomplete.`,
     );
     process.exit(1);
-  }, 55_000);
+  }, shutdownDeadlineMs);
   shutdown = (async () => {
     // Background image copies can be large; close their clients and let their
     // normal failure cleanup finish before waiting for maintenance to settle.

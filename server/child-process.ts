@@ -34,10 +34,17 @@ export function killChild(child: ChildProcess, signal: NodeJS.Signals) {
   }
   child.kill(signal);
 }
+/** How long the launcher lets a service stop before forcing it. */
+export const serviceStopGraceMs = 60_000;
+/**
+ * The worker's own shutdown deadline. It ends before the launcher's grace, so
+ * the worker reports the phase that stalled instead of being killed silently.
+ */
+export const workerShutdownDeadlineMs = 55_000;
 // Signals cannot request a graceful exit on Windows, so ask over IPC.
 export async function stopChild(
   child?: ChildProcess,
-  { graceMs = 60_000, onForce = () => {} } = {},
+  { graceMs = serviceStopGraceMs, onForce = () => {} } = {},
 ) {
   if (!running(child)) {
     if (child) killChild(child, "SIGKILL");

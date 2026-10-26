@@ -10,8 +10,9 @@ const owner = (origin: string) => ({
 
 // Every worker gets its own fixture server (store, ports, preview app), so
 // journeys can run in parallel without sharing state. Tests within a worker
-// still share it, as they did when the whole suite ran serially.
-export const test = base.extend<{}, { serverOrigin: string }>({
+// share its server, which restores the seeded data before each one, so no
+// journey depends on which others ran before it.
+export const test = base.extend<{ fresh: void }, { serverOrigin: string }>({
   serverOrigin: [
     async ({}, use, workerInfo) => {
       const port = 4300 + workerInfo.parallelIndex * 4;
@@ -49,6 +50,19 @@ export const test = base.extend<{}, { serverOrigin: string }>({
       await exited;
     },
     { scope: "worker" },
+  ],
+  fresh: [
+    async ({ serverOrigin }, use) => {
+      const { name, value } = owner(serverOrigin);
+      const response = await fetch(`${serverOrigin}/api/test/reset`, {
+        method: "POST",
+        headers: { cookie: `${name}=${value}`, origin: serverOrigin },
+      });
+      if (!response.ok)
+        throw new Error(`Fixture reset failed: ${await response.text()}`);
+      await use();
+    },
+    { auto: true },
   ],
   baseURL: async ({ serverOrigin }, use) => use(serverOrigin),
   // The owner signs in through the launcher's link; journeys start signed in.

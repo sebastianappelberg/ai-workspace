@@ -15,6 +15,7 @@ import type { OperationOutcome } from "../server/operations.ts";
 import { previewDoors, previewGateway } from "../server/preview.ts";
 import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
 import { WebSocketServer } from "ws";
+import type { SQLInputValue } from "node:sqlite";
 import { createGitHubConnection } from "../server/github.ts";
 import { provisionRepository } from "../server/repository-provisioning.ts";
 import { appCalls } from "../server/protocol.ts";
@@ -83,10 +84,13 @@ domain.createSession("local-owner", {
   prompt: "Think through a writing tool",
   requestId: "notebook",
 });
-const files = new Map<string, { content: string; version: string }>([
+const initialFiles = [
   ["README.md", { content: "# Garden\n", version: "initial" }],
   ["tmp/build-cache.txt", { content: "Generated output", version: "fixture" }],
-]);
+] as const;
+const files = new Map<string, { content: string; version: string }>(
+  initialFiles,
+);
 let previewVersion = 0;
 // Like the runtime, saved files become a commit labelled by what changed.
 const unsaved = new Set<string>();
@@ -607,6 +611,25 @@ app.post("/api/test/github", async (c) => {
 app.get("/api/test/setup-code", (c) =>
   c.json({ code: readFileSync(setupCodeFile, "utf8").trim() }),
 );
+// Journeys share their worker's server, but each starts from the seeded data
+// whichever journeys ran before it: fixtures.ts resets before every test.
+app.post("/api/test/reset", async (c) => {
+  await github.stop();
+  // An operation run in flight would complete against restored records.
+  while (operating) await new Promise((done) => setTimeout(done, 10));
+  for (const restore of seeded) restore();
+  ensureSetupCode(setupDir);
+  files.clear();
+  for (const [path, file] of initialFiles) files.set(path, { ...file });
+  previewVersion = 0;
+  unsaved.clear();
+  commits = 0;
+  dataResets.length = 0;
+  githubOutput = authorizeGithub = verifyGithub = undefined;
+  createdRepositories.clear();
+  notes = 0;
+  return c.json({ ok: true });
+});
 app.use("/*", serveStatic({ root: "./dist" }));
 app.get("*", serveStatic({ path: "./dist/index.html" }));
 // A second installation, at setup.localhost, that has no owner yet. GitHub's
@@ -718,6 +741,36 @@ const ws = new WebSocketServer({
 ws.on("connection", (socket) =>
   socket.on("message", () => socket.send("Preview WebSocket connected")),
 );
+/** Captures a store's rows so a reset can put them back. */
+function restorable(s: Store) {
+  const tables = (
+    s.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+      )
+      .all() as { name: string }[]
+  ).map(({ name }) => ({
+    name,
+    rows: s.db.prepare(`SELECT * FROM ${name}`).all(),
+  }));
+  return () =>
+    s.transaction(() => {
+      for (const { name, rows } of tables) {
+        s.db.exec(`DELETE FROM ${name}`);
+        // Events keep their cursors; later ones still follow every cursor
+        // a page has seen.
+        for (const row of rows) {
+          const columns = Object.keys(row);
+          s.db
+            .prepare(
+              `INSERT INTO ${name}(${columns}) VALUES(${columns.map(() => "?")})`,
+            )
+            .run(...(Object.values(row) as SQLInputValue[]));
+        }
+      }
+    });
+}
+const seeded = [restorable(store), restorable(setupStore)];
 application.listen(previewAppPort, "127.0.0.1");
 server.listen(port, "127.0.0.1");
 const stop = async () => {

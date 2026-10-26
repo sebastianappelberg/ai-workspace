@@ -1,7 +1,36 @@
 import { test, expect } from "./fixtures.ts";
-import type { APIRequestContext } from "@playwright/test";
+import type { APIRequestContext, Locator, Page } from "@playwright/test";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
+
+/**
+ * Waits until the workspace shows its projects. The app handles shortcuts from
+ * its first render, before its state loads, but a key pressed right after
+ * navigation can arrive before that render and be lost.
+ */
+async function loaded(page: Page) {
+  await expect(page.locator(".project-group").first()).toBeAttached();
+}
+async function openLauncher(page: Page) {
+  await loaded(page);
+  await page.keyboard.press("Control+e");
+}
+/**
+ * Scrolls to `top`, by default the bottom, and waits for the scroll event,
+ * which the browser sends with the next frame. The app judges the reader's
+ * position from that event, so an action in the same frame would be judged
+ * against the layout after it.
+ */
+async function scrollTo(scroller: Locator, top?: number) {
+  await scroller.evaluate(
+    (el, top) =>
+      new Promise((done) => {
+        el.addEventListener("scroll", done, { once: true });
+        el.scrollTop = top ?? el.scrollHeight;
+      }),
+    top,
+  );
+}
 
 async function connectRepositoryAccount(
   request: APIRequestContext,
@@ -291,6 +320,8 @@ test("terminal shows why a shell is unavailable and retries only failures that c
         });
     },
   );
+  // Time runs normally until the test jumps it past any retry.
+  await page.clock.install();
   await page.goto("/");
   await page
     .getByRole("button", { name: session.title, exact: true })
@@ -307,7 +338,10 @@ test("terminal shows why a shell is unavailable and retries only failures that c
   await expect(rows).toContainText(
     "Shell unavailable: Disable the read-only lock to use the terminal.",
   );
-  await page.waitForTimeout(4000);
+  // Retries back off to at most 15 seconds; a scheduled one would fire now and
+  // reach the route within moments.
+  await page.clock.fastForward(30_000);
+  await page.waitForTimeout(500);
   expect(connections).toBe(2);
 });
 
@@ -1411,7 +1445,7 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
-  await page.keyboard.press("Control+e");
+  await openLauncher(page);
   await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
   await page.getByLabel(LAUNCHER, { exact: true }).press("Enter");
   await expect(
@@ -1634,7 +1668,7 @@ test.describe("touch input", () => {
     }) => {
       await page.setViewportSize({ width, height: 844 });
       await page.goto("/");
-      await page.keyboard.press("Control+e");
+      await openLauncher(page);
       const dialog = page.getByRole("dialog");
       const prompt = dialog.getByRole("combobox", { name: LAUNCHER });
       await expect(prompt).toHaveCSS("font-size", "16px");
@@ -1714,7 +1748,7 @@ test("the composer grows with the draft up to its cap and keeps the newest messa
       }),
     ),
   );
-  await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await scrollTo(conversation);
   await message.fill("One\nTwo\nThree");
   await expect.poll(height).toBeGreaterThan(oneLine * 2.5);
   await expect.poll(atBottom).toBe(true);
@@ -1739,7 +1773,7 @@ test.describe("phone composer", () => {
   }) => {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.goto("/");
-    await page.keyboard.press("Control+e");
+    await openLauncher(page);
     await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
     await page
       .getByRole("option", { name: /Explore a better garden planner/ })
@@ -1769,7 +1803,7 @@ test.describe("phone composer", () => {
         }),
       ),
     );
-    await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await scrollTo(conversation);
     await message.tap();
     await expect(composer).not.toHaveClass(/collapsed/);
     await expect(message).toBeFocused();
@@ -1892,7 +1926,7 @@ test.describe("phone new session", () => {
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
-    await page.keyboard.press("Control+e");
+    await openLauncher(page);
     await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
     await page
       .getByRole("option", { name: /Explore a better garden planner/ })
@@ -2084,7 +2118,7 @@ test.describe("phone new session", () => {
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
-    await page.keyboard.press("Control+e");
+    await openLauncher(page);
     await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
     await page
       .getByRole("option", { name: /Explore a better garden planner/ })
@@ -2185,7 +2219,7 @@ test.describe("compact screens", () => {
     );
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
-    await page.keyboard.press("Control+e");
+    await openLauncher(page);
     await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
     await page
       .getByRole("option", { name: /Explore a better garden planner/ })
@@ -2289,6 +2323,7 @@ test("the launcher shortcut focuses its box, keeps drafts, goes back to the prev
   page,
 }) => {
   await page.goto("/");
+  await loaded(page);
   const dialog = page.getByRole("dialog");
   // Browser tests run on Linux, where the shortcut is Ctrl+E, not ⌘E.
   await page.keyboard.press("Meta+e");
@@ -3921,6 +3956,21 @@ test("conversation updates keep the reader's scroll position and follow only at 
       ),
     )
     .toBeLessThan(40);
+  // A reader who scrolls away and back to the very same bottom follows again.
+  const bottom = await conversation.evaluate((el) => el.scrollTop);
+  await scrollTo(conversation, bottom - 500);
+  await scrollTo(conversation, bottom);
+  await reply(90);
+  await expect(
+    conversation.getByText("Paragraph 90", { exact: true }),
+  ).toBeVisible();
+  await expect
+    .poll(() =>
+      conversation.evaluate(
+        (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+      ),
+    )
+    .toBeLessThan(40);
   // On narrow screens, updates while another panel is shown keep the reading
   // position for when the reader returns to the conversation.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -3931,13 +3981,13 @@ test("conversation updates keep the reader's scroll position and follow only at 
   const tabs = page.locator(".mobile-tabs");
   await tabs.getByRole("tab", { name: "Artifacts", exact: true }).click();
   await expect(conversation).toBeHidden();
-  await reply(80, "Working in the background");
+  await reply(90, "Working in the background");
   await expect(
     page.getByText("Working in the background", { exact: true }),
   ).toBeAttached();
   await tabs.getByRole("tab", { name: "Conversation" }).click();
   await expect(conversation).toBeVisible();
-  await reply(80, "Back in view");
+  await reply(90, "Back in view");
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
   await page.waitForTimeout(300);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);

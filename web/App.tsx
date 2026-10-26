@@ -4611,8 +4611,16 @@ function Workbench({
             ref={conversation}
             tabIndex={-1}
             onScroll={(ev) => {
-              following.current = atBottom(ev.currentTarget);
-              update({ scroll: ev.currentTarget.scrollTop });
+              const node = ev.currentTarget;
+              // The event for a scroll to the newest message arrives a frame
+              // later, possibly after the composer grew again: at the position
+              // last measured, a reader following it still is. Anyone else
+              // following is judged by where they are now.
+              following.current =
+                (following.current &&
+                  node.scrollTop === measured.current?.top) ||
+                atBottom(node);
+              update({ scroll: node.scrollTop });
             }}
           >
             {olderOffset > 0 && (

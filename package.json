@@ -20,7 +20,7 @@
     "build": "concurrently -g -n tsc,vite \"tsc --noEmit\" \"vite build\"",
     "start": "node --env-file-if-exists=.env --import tsx server/index.ts",
     "worker": "node --env-file-if-exists=.env --import tsx server/worker.ts",
-    "test": "node --import tsx --test tests/*.test.ts",
+    "test": "node --import tsx --test --test-concurrency=4 tests/*.test.ts",
     "test:browser": "playwright test",
     "test:containers": "node --import tsx --test --test-concurrency=1 tests/containers/*.test.ts",
     "test:operations": "node --import tsx scripts/test-operations.ts",

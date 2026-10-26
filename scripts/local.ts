@@ -24,7 +24,7 @@ import {
 } from "../server/harnesses.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import { command } from "../server/execution.ts";
-import { killChild } from "../server/child-process.ts";
+import { killChild, serviceStopGraceMs } from "../server/child-process.ts";
 import { recordWorkerExit } from "../server/worker-health.ts";
 import {
   dataVersionAt,
@@ -249,7 +249,7 @@ async function start(develop = false) {
       await stopChild(child, {
         onForce: () =>
           console.error(
-            `${name} did not stop within 60 seconds; forcing its local processes to exit. Saved state is retained, but final shutdown reporting may be incomplete.`,
+            `${name} did not stop within ${serviceStopGraceMs / 1000} seconds; forcing its local processes to exit. Saved state is retained, but final shutdown reporting may be incomplete.`,
           ),
       })
     )
