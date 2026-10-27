@@ -85,6 +85,8 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 
 ## Authentication and networking
 
+GitHub owner logins last thirty days and renew during interaction with a visible, focused workspace window, at most once every five minutes. Background polling and event streams do not renew them. Login records stay in SQLite across restarts and updates, and sign-out revokes the current login. An unexpired login from an older release renews on its next foreground use; an already expired login needs one more sign-in. Reauthentication returns to the selected session with its unsent message preserved in that browser. API authentication failures include a credential-free `auth.reason`: `cookie_missing`, `session_invalid`, `session_expired`, or `owner_changed`.
+
 Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Open in tab and share links use this gateway on hosted installations, even when the local container engine also reports a `.localhost` address. Those local addresses are used only when Workbench itself is opened locally. Caddy routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
 
 The application uses `WORKER_URL=http://127.0.0.1:3081`. The worker uses `WORKSPACE_URL=http://127.0.0.1:3000`, `WORKER_PORT=3081`, and the same randomly generated `WORKER_TOKEN`. Session containers reach the worker's capability-authenticated tools at `host.docker.internal:3081`: Docker gives session networks addresses from `172.20.0.0/14` and the firewall admits port 3081 only from `172.16.0.0/12`. Never expose the Docker daemon.

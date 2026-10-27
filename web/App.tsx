@@ -368,6 +368,12 @@ export async function api<T = any>(
     throw new ApiError(value.error || `Request failed (${r.status})`, r.status);
   return value;
 }
+function signInHref(sessionId?: string) {
+  const back = new URL(location.href);
+  if (sessionId) back.searchParams.set("session", sessionId);
+  else back.searchParams.delete("session");
+  return `/auth/github?returnTo=${encodeURIComponent(back.pathname + back.search + back.hash)}`;
+}
 const Markdown = memo(function Markdown({ content }: { content: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>;
 });
@@ -834,6 +840,34 @@ export default function App() {
       if (next && next[0] === selectedRef.current) void follow(...next);
     }
   }
+  useEffect(() => {
+    // Explicit foreground activity renews the login; background refreshes and
+    // event streams must not keep an unattended browser signed in forever.
+    let lastAttempt = 0;
+    const active = () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus())
+        return;
+      if (Date.now() - lastAttempt < 5 * 60_000) return;
+      lastAttempt = Date.now();
+      void api("/auth/renew", "POST").catch((error) => {
+        if (error instanceof ApiError && error.status === 401)
+          setError(error.message);
+      });
+    };
+    active();
+    window.addEventListener("focus", active);
+    document.addEventListener("visibilitychange", active);
+    document.addEventListener("pointerdown", active);
+    document.addEventListener("keydown", active);
+    document.addEventListener("wheel", active, { passive: true });
+    return () => {
+      window.removeEventListener("focus", active);
+      document.removeEventListener("visibilitychange", active);
+      document.removeEventListener("pointerdown", active);
+      document.removeEventListener("keydown", active);
+      document.removeEventListener("wheel", active);
+    };
+  }, []);
   useEffect(() => {
     let stream: EventSource | undefined,
       closed = false,
@@ -1414,7 +1448,9 @@ export default function App() {
             <button onClick={() => setError("")} aria-label="Dismiss error">
               <Icon icon={X} />
             </button>
-            {error.includes("Sign in") && <a href="/auth/github">Sign in</a>}
+            {error.includes("Sign in") && (
+              <a href={signInHref(selected)}>Sign in</a>
+            )}
           </div>
         )}
         {state?.hostUpdate && state.hostUpdate.at !== hostSeen && (

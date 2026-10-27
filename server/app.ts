@@ -18,6 +18,8 @@ import { createHostNotices } from "./update-fix.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
   authenticated,
+  authentication,
+  renewOwnerSession,
   installationOwner,
   validOwnerOrigin,
   localHostname,
@@ -243,9 +245,19 @@ export function createApp(
       return c.req.path === "/api/setup" || c.req.path.startsWith("/api/setup/")
         ? next()
         : c.json({ error: "Set up this workspace first: open /setup" }, 503);
-    const owner = authenticated(c, store, config);
+    const { owner, reason } = authentication(c, store, config);
     if (!owner)
-      return c.json({ error: "Sign in to this private workspace" }, 401);
+      return c.json(
+        {
+          error:
+            reason === "session_expired"
+              ? "Sign in again: your workspace login expired."
+              : "Sign in to this private workspace",
+          // Request-local diagnostics contain no cookie, token or stored record.
+          auth: { reason },
+        },
+        401,
+      );
     c.set("owner", owner);
     if (
       !["GET", "HEAD"].includes(c.req.method) &&
@@ -254,6 +266,7 @@ export function createApp(
       return c.json({ error: "Invalid origin" }, 403);
     await next();
   });
+  app.post("/api/auth/renew", (c) => renewOwnerSession(c, store, config));
   const owner = (c: any) => c.get("owner") as string;
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
   const actions = createActions(store, domain, gateway, github);

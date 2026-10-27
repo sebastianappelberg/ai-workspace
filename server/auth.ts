@@ -30,6 +30,22 @@ export const localOwnerKey = (workerToken: string) =>
   digest(`local-owner:${workerToken}`);
 /** Lifetime of a one-time local sign-in code; the launcher opens it at once. */
 export const signInCodeLifetime = 120_000;
+/** Hosted logins expire after thirty days without foreground use. */
+export const ownerSessionLifetime = 30 * 86400_000;
+const ownerSessionSchema = z.object({
+  login: z.string(),
+  expires: z.number().finite(),
+});
+type Authentication =
+  | { owner: string; reason?: never }
+  | {
+      owner?: never;
+      reason:
+        | "cookie_missing"
+        | "session_invalid"
+        | "session_expired"
+        | "owner_changed";
+    };
 /**
  * Header the preview gateway and doors send with each request from the
  * workbench owner. Its value is the session's WORKBENCH_OWNER_TOKEN, so an
@@ -178,11 +194,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
 /** The id the owner's records carry, the same one `authenticated` returns. */
 export const installationOwner = (config: Config) =>
   config.devAuth ? "local-owner" : config.allowedLogin?.toLowerCase();
-export function authenticated(
+export function authentication(
   c: Context,
   store: Store,
   config: Config,
-): string | undefined {
+): Authentication {
   if (config.devAuth) {
     const key = getCookie(c, localOwnerCookie(config.origin));
     // An enclosing workbench vouches for its owner; it strips this header
@@ -194,20 +210,62 @@ export function authenticated(
       (vouched &&
         config.previewOwner &&
         secureEqual(vouched, config.previewOwner))
-      ? "local-owner"
-      : undefined;
+      ? { owner: "local-owner" }
+      : { reason: key ? "session_invalid" : "cookie_missing" };
   }
   const token = getCookie(c, "workspace_session");
-  if (!token) return;
+  if (!token) return { reason: "cookie_missing" };
   const session = store.get("meta", `session:${digest(token)}`);
-  if (!session) return;
-  const value = JSON.parse(session.value);
+  if (!session) return { reason: "session_invalid" };
+  let value: z.infer<typeof ownerSessionSchema>;
+  try {
+    value = ownerSessionSchema.parse(JSON.parse(session.value));
+  } catch {
+    return { reason: "session_invalid" };
+  }
+  if (value.expires <= Date.now()) return { reason: "session_expired" };
+  if (value.login !== config.allowedLogin?.toLowerCase())
+    return { reason: "owner_changed" };
+  return { owner: value.login };
+}
+export function authenticated(c: Context, store: Store, config: Config) {
+  return authentication(c, store, config).owner;
+}
+/** Only called after owner authentication and the API's origin check. */
+export function renewOwnerSession(c: Context, store: Store, config: Config) {
+  if (config.devAuth) return c.json({ ok: true });
+  const record = store.require(
+    "meta",
+    `session:${digest(getCookie(c, "workspace_session")!)}`,
+  );
+  const value = ownerSessionSchema.parse(JSON.parse(record.value));
+  // Bound writes during frequent activity; ordinary polling never reaches this route.
+  if (value.expires - Date.now() <= ownerSessionLifetime - 5 * 60_000) {
+    value.expires = Date.now() + ownerSessionLifetime;
+    store.put("meta", { ...record, value: JSON.stringify(value) });
+  }
+  setCookie(c, "workspace_session", getCookie(c, "workspace_session")!, {
+    httpOnly: true,
+    secure: config.origin.startsWith("https:"),
+    sameSite: "Lax",
+    path: "/",
+    maxAge: Math.floor((value.expires - Date.now()) / 1000),
+  });
+  return c.json({ ok: true });
+}
+/** OAuth returns only to this installation, never a supplied external URL. */
+function returnPath(value?: string) {
   if (
-    value.expires < Date.now() ||
-    value.login !== config.allowedLogin?.toLowerCase()
+    !value ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    /[\\\u0000-\u001f\u007f]/.test(value)
   )
-    return;
-  return value.login;
+    return "/";
+  const url = new URL(value, "https://workbench.invalid");
+  return url.origin === "https://workbench.invalid"
+    ? url.pathname + url.search + url.hash
+    : "/";
 }
 /** Authenticates a request outside routing, such as a WebSocket upgrade. */
 export function authenticatedRequest(
@@ -296,7 +354,11 @@ export function installAuth(
     const verifier = randomBytes(32).toString("base64url");
     store.put("meta", {
       ...entity(`oauth:${digest(state)}`),
-      value: JSON.stringify({ verifier, expires: Date.now() + 600_000 }),
+      value: JSON.stringify({
+        verifier,
+        expires: Date.now() + 600_000,
+        returnTo: returnPath(c.req.query("returnTo")),
+      }),
     });
     setCookie(c, "workspace_oauth", state, { ...cookie, maxAge: 600 });
     const url = new URL("https://github.com/login/oauth/authorize");
@@ -363,14 +425,16 @@ export function installAuth(
       ...entity(`session:${digest(session)}`),
       value: JSON.stringify({
         login: user.login.toLowerCase(),
-        expires: Date.now() + 7 * 86400_000,
+        expires: Date.now() + ownerSessionLifetime,
       }),
     });
     setCookie(c, "workspace_session", session, {
       ...cookie,
-      maxAge: 7 * 86400,
+      maxAge: ownerSessionLifetime / 1000,
     });
-    return c.redirect(config.origin);
+    return c.redirect(
+      config.origin + returnPath(JSON.parse(record.value).returnTo),
+    );
   });
   app.post("/auth/logout", (c) => {
     if (c.req.header("origin") !== config.origin)
