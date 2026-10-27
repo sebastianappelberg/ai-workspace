@@ -155,7 +155,6 @@ type Memory = {
   width: number;
   mobile: "conversation" | "panel";
   file?: string;
-  fileSearch?: string;
   showIgnored?: boolean;
 };
 type WorkbenchMemory = Omit<Memory, "draft" | "mode">;
@@ -6611,6 +6610,177 @@ function Changes({
     </div>
   );
 }
+/** Results drawn at once: a checkout lists up to 3000 files, and a search
+ *  narrows them. */
+const fileResultLimit = 200;
+/**
+ * Finds and opens a session file. The field shows the open file until it is
+ * focused; its results drop down beneath it, file name matches first, with
+ * the ignored-files filter at their foot.
+ */
+function FilePicker({
+  files,
+  file,
+  showIgnored,
+  onShowIgnored,
+  onPick,
+}: {
+  files: string[];
+  file?: string;
+  showIgnored: boolean;
+  onShowIgnored: (show: boolean) => void;
+  onPick: (file: string) => void;
+}) {
+  const listId = useId(),
+    input = useRef<HTMLInputElement>(null),
+    [open, setOpen] = useState(false),
+    // Unset while the field shows the open file rather than a search.
+    [query, setQuery] = useState<string>(),
+    [active, setActive] = useState(0);
+  const matches = useMemo(() => {
+    const needle = (query || "").trim().toLowerCase();
+    if (!needle) return files;
+    const named: string[] = [],
+      foldered: string[] = [];
+    for (const f of files) {
+      const lower = f.toLowerCase();
+      if (!lower.includes(needle)) continue;
+      (lower.slice(lower.lastIndexOf("/") + 1).includes(needle)
+        ? named
+        : foldered
+      ).push(f);
+    }
+    return [...named, ...foldered];
+  }, [files, query]);
+  const shown = matches.slice(0, fileResultLimit),
+    index = Math.min(active, shown.length - 1);
+  useEffect(() => {
+    if (open && index >= 0)
+      document
+        .getElementById(`${listId}-${index}`)
+        ?.scrollIntoView({ block: "nearest" });
+  }, [listId, open, index]);
+  // A long path shows its file name, which is at its end.
+  useLayoutEffect(() => {
+    if (!open && input.current) input.current.scrollLeft = 1e6;
+  }, [open, file]);
+  function close() {
+    setOpen(false);
+    setQuery(undefined);
+    setActive(0);
+  }
+  function pick(f: string) {
+    close();
+    input.current?.blur();
+    onPick(f);
+  }
+  return (
+    <div
+      className="file-picker"
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) close();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        // While it holds a search, Escape clears it before closing the list.
+        e.preventDefault();
+        if (query) {
+          setQuery("");
+          setActive(0);
+        } else setOpen(false);
+        input.current?.focus();
+      }}
+    >
+      <Icon icon={Search} />
+      <input
+        ref={input}
+        role="combobox"
+        aria-label="Find a file"
+        aria-expanded={open}
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={
+          open && index >= 0 ? `${listId}-${index}` : undefined
+        }
+        placeholder="Find a file…"
+        spellCheck={false}
+        autoComplete="off"
+        value={query ?? file ?? ""}
+        onFocus={(e) => {
+          e.currentTarget.select();
+          setOpen(true);
+        }}
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setActive(0);
+          setOpen(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            if (!open) return setOpen(true);
+            if (!shown.length) return;
+            setActive(
+              (index + (e.key === "ArrowDown" ? 1 : -1) + shown.length) %
+                shown.length,
+            );
+          } else if (e.key === "Enter" && open && shown[index]) {
+            e.preventDefault();
+            pick(shown[index]);
+          }
+        }}
+      />
+      {open && (
+        <div
+          className="file-picker-popover"
+          // Keep focus in the search while clicking a row or the filter, so
+          // the list stays open where clicks do not focus (Safari).
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <ul id={listId} role="listbox" aria-label="Session files">
+            {shown.map((f, i) => {
+              const slash = f.lastIndexOf("/");
+              return (
+                <li
+                  key={f}
+                  id={`${listId}-${i}`}
+                  role="option"
+                  aria-label={f}
+                  aria-selected={i === index}
+                  className={f === file ? "current" : undefined}
+                  onMouseMove={() => i !== index && setActive(i)}
+                  onClick={() => pick(f)}
+                >
+                  <span>{f.slice(slash + 1)}</span>
+                  {slash > 0 && <small>{f.slice(0, slash)}</small>}
+                </li>
+              );
+            })}
+          </ul>
+          {!shown.length && (
+            <p className="file-picker-note">
+              {files.length ? "No matching files." : "No files yet."}
+            </p>
+          )}
+          {matches.length > shown.length && (
+            <p className="file-picker-note">
+              {matches.length - shown.length} more; keep typing to narrow them.
+            </p>
+          )}
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={showIgnored}
+              onChange={(e) => onShowIgnored(e.target.checked)}
+            />
+            Show ignored files
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
 function Files({
   path,
   session: s,
@@ -6668,44 +6838,14 @@ function Files({
     );
   return (
     <div className="files-panel">
-      <div className="file-controls">
-        <input
-          aria-label="Find a file"
-          placeholder="Find a file…"
-          value={memory.fileSearch || ""}
-          onChange={(e) => update({ fileSearch: e.target.value })}
-        />
-        <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={memory.showIgnored || false}
-            onChange={(e) => update({ showIgnored: e.target.checked })}
-          />
-          Show ignored files
-        </label>
-      </div>
       <div className="panel-toolbar">
-        <Select
-          aria-label="Session file"
-          value={memory.file || ""}
-          onChange={(e) => update({ file: e.target.value })}
-        >
-          <option value="">Choose a file</option>
-          {[
-            ...new Set([
-              ...(memory.file ? [memory.file] : []),
-              ...files.filter((f) =>
-                f
-                  .toLowerCase()
-                  .includes((memory.fileSearch || "").toLowerCase()),
-              ),
-            ]),
-          ].map((f) => (
-            <option key={f} value={f}>
-              {f}
-            </option>
-          ))}
-        </Select>
+        <FilePicker
+          files={files}
+          file={memory.file}
+          showIgnored={memory.showIgnored || false}
+          onShowIgnored={(showIgnored) => update({ showIgnored })}
+          onPick={(file) => update({ file })}
+        />
         <button
           aria-label="New file"
           onClick={() => {
@@ -6788,7 +6928,7 @@ function Files({
       ) : (
         <div className="empty">
           <h3>Source, when you need it.</h3>
-          <p>Select a file to inspect it. Take control to edit.</p>
+          <p>Find a file above to inspect it. Take control to edit.</p>
         </div>
       )}
     </div>

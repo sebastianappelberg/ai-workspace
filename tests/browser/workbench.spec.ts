@@ -1425,7 +1425,11 @@ test("manual editor creates checkpoints and retains an unsaved file draft", asyn
   await expect(
     page.getByRole("button", { name: "Release", exact: true }),
   ).toBeVisible();
-  await page.getByLabel("Session file").selectOption("README.md");
+  await page.getByLabel("Find a file", { exact: true }).fill("readme");
+  await page.getByRole("option", { name: "README.md", exact: true }).click();
+  await expect(page.getByLabel("Find a file", { exact: true })).toHaveValue(
+    "README.md",
+  );
   const editor = page.locator(".cm-content");
   await expect(editor).toContainText("Garden");
   await editor.click();
@@ -2862,19 +2866,31 @@ test("file tools hide ignored build output, support searching, and release witho
       headers: { origin: baseURL! },
     });
   }
-  const files = page.getByLabel("Session file", { exact: true });
-  await expect(files.locator("option")).not.toContainText([
-    "tmp/build-cache.txt",
-  ]);
+  // The search opens its results on focus, with the ignored-files filter.
+  const find = page.getByLabel("Find a file", { exact: true });
+  const ignored = page.getByRole("option", {
+    name: "tmp/build-cache.txt",
+    exact: true,
+  });
+  await find.focus();
+  await expect(
+    page.getByRole("option", { name: "README.md", exact: true }),
+  ).toBeVisible();
+  await expect(ignored).toHaveCount(0);
   await page.getByLabel("Show ignored files", { exact: true }).check();
-  await expect(
-    files.locator('option[value="tmp/build-cache.txt"]'),
-  ).toHaveCount(1);
-  await page.getByLabel("Find a file", { exact: true }).fill("README");
-  await expect(
-    files.locator('option[value="tmp/build-cache.txt"]'),
-  ).toHaveCount(0);
+  await expect(ignored).toHaveCount(1);
+  await find.fill("README");
+  await expect(ignored).toHaveCount(0);
   await page.getByLabel("Show ignored files", { exact: true }).uncheck();
+  // Arrow keys and Enter open a result; the field then shows its path.
+  await find.press("ArrowDown");
+  await find.press("ArrowUp");
+  await find.press("Enter");
+  await expect(find).toHaveValue("README.md");
+  await expect(
+    page.getByRole("listbox", { name: "Session files" }),
+  ).toHaveCount(0);
+  await expect(page.locator(".cm-content")).toBeVisible();
   await page.getByRole("button", { name: "Take control", exact: true }).click();
   await page.getByRole("button", { name: "Release", exact: true }).click();
   await expect(
