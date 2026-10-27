@@ -38,6 +38,7 @@ export const settingsPatch = z.object({
   review: modelSchema,
   defaultProvider: z.enum(["codex", "claude"]).optional(),
   capacity: z.number().int().min(1).max(16),
+  fixFailedUpdates: z.boolean().optional(),
 });
 export type Actions = ReturnType<typeof createActions>;
 export const projectCreateSchema = projectPatch

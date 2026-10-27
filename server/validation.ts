@@ -239,12 +239,32 @@ export const projectPatch = z.object({
     .max(30)
     .optional(),
 });
-// Reported by the local launcher about updates of its own checkout.
+// Steps of a workbench update. "host" covers host tools (Node, gh, Caddy),
+// which no session can fix.
+export const hostUpdateSteps = [
+  "fetch",
+  "host",
+  "install",
+  "build",
+  "test",
+  "start",
+  "health",
+] as const;
+// Reported by the local launcher (or left by deploy/update.sh) about updates
+// of the installation's own checkout.
 export const hostNoticeSchema = z.object({
   status: z.enum(["updated", "skipped", "failed"]),
   revision: z.string().regex(/^[a-f0-9]{7,64}$/),
   message: z.string().max(1000),
   at: z.string().max(100),
+  /** The step that failed. */
+  step: z.enum(hostUpdateSteps).optional(),
+  /** The installation's origin, which identifies the project that fixes it. */
+  remote: z.string().max(500).optional(),
+  /** The tail of the failing step's output. */
+  log: z.string().max(20_000).optional(),
+  /** The session started to fix a failed update. */
+  sessionId: z.string().max(100).optional(),
 });
 
 export const previewStateSchema = z.object({

@@ -14,9 +14,11 @@ import {
   settingsPatch,
 } from "./actions.ts";
 import { createWorkspace } from "./workspace.ts";
+import { createHostNotices } from "./update-fix.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
   authenticated,
+  installationOwner,
   validOwnerOrigin,
   localHostname,
   installAuth,
@@ -1515,7 +1517,11 @@ export function createApp(
     domain.recordSquash(id, b.leaseToken, b.squash),
   );
   worker("deliveryUpdate", (b, id) => domain.updateDelivery(id, b));
-  return app;
+  // Updates of the installation itself (server/index.ts relays them).
+  const hostNotice = createHostNotices(store, domain, workspace.ask, () =>
+    installationOwner(config),
+  );
+  return Object.assign(app, { hostNotice });
 }
 function page(c: any) {
   const n = (name: string, fallback: number, max: number) =>

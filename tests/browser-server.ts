@@ -4,8 +4,7 @@ import { resolve } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Store, entity } from "../server/store.ts";
-import { hostNoticeSchema } from "../server/validation.ts";
+import { Store } from "../server/store.ts";
 import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
 import { startLeaseRecovery } from "../server/recovery.ts";
@@ -590,15 +589,8 @@ app.post("/api/test/session-event", async (c) => {
 });
 // What the launcher reports over IPC when it updates its own checkout.
 app.post("/api/test/host-update", async (c) => {
-  const notice = hostNoticeSchema.parse(await c.req.json());
-  store.transaction(() => {
-    store.put("meta", {
-      ...entity("host:update"),
-      value: JSON.stringify(notice),
-    });
-    store.event("host.updated", {});
-  });
-  return c.json({ ok: true });
+  const sessionId = app.hostNotice(await c.req.json());
+  return c.json({ ok: true, sessionId });
 });
 app.post("/api/test/github", async (c) => {
   const { step } = await c.req.json();

@@ -479,6 +479,8 @@ export interface Settings extends Entity {
   defaultProvider: Provider;
   review: Model;
   capacity: number;
+  /** Start a session to fix a failed workbench update. Absent means on. */
+  fixFailedUpdates?: boolean;
 }
 export interface HarnessModel {
   id: string;

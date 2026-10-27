@@ -36,7 +36,7 @@ release=$(readlink -f /opt/ai-workspace/current)
 EOF
 cat > /stub/npm <<'EOF'
 #!/usr/bin/env bash
-[[ ! -e FAILS_BUILD ]]
+[[ ! -e FAILS_BUILD ]] || { echo 'not ok 1 - the build fixture fails'; exit 1; }
 EOF
 cat > /stub/runuser <<'EOF'
 #!/usr/bin/env bash
@@ -46,7 +46,8 @@ cat > /stub/sqlite3 <<'EOF'
 #!/usr/bin/env bash
 cat /db.version
 EOF
-for tool in journalctl sleep; do printf '#!/bin/sh\n' > "/stub/$tool"; done
+printf '#!/bin/sh\necho "the release did not start (fixture)"\n' > /stub/journalctl
+printf '#!/bin/sh\n' > /stub/sleep
 chmod +x /stub/*
 printf '#!/bin/sh\necho "gh version 2.102.0 (fixture)"\n' > /usr/local/bin/gh && chmod +x /usr/local/bin/gh
 # Pinned tools are already in place, so nothing is downloaded or built.
@@ -73,10 +74,13 @@ git clone -q /origin /opt/ai-workspace/source
 update() { bash /origin/deploy/update.sh "$@" > /state/out 2>&1; }
 current() { cat /opt/ai-workspace/current/.revision; }
 notice() { python3 -c 'import json,sys; n=json.load(open("/var/lib/ai-workspace/host-update.json")); print(n["status"], n["revision"][:7], n["message"])'; }
+# A failure's step, origin and output, which the fix session starts from.
+failure() { python3 -c 'import json,sys; n=json.load(open("/var/lib/ai-workspace/host-update.json")); print(n.get("step"), n.get("remote"), n.get("log", "").strip())'; }
 
 update --now || { cat /state/out; fail 'first deployment'; }
 [[ $(current) == "$a" ]] || fail 'first release is not current'
 [[ $(notice) == "updated ${a:0:7} Workbench updated to ${a:0:7}." ]] || fail "notice: $(notice)"
+[[ $(failure) == "None /origin" ]] || fail "an update has a failure: $(failure)"
 [[ -e /state/active-ai-workspace && -e /state/active-ai-workspace-worker ]] || fail 'services not started'
 grep -q '^enable --quiet ai-workspace ai-workspace-worker caddy ai-workspace-update.timer' /state/systemctl.log || fail 'units not enabled'
 [[ -f /etc/systemd/system/ai-workspace-update.timer && -f /etc/caddy/Caddyfile ]] || fail 'units not installed'
@@ -90,6 +94,7 @@ b=$(commit 'broken build')
 update && fail 'a failing build succeeded'
 [[ $(current) == "$a" ]] || fail 'a failing build replaced the release'
 [[ $(notice) == "failed ${b:0:7} Update to ${b:0:7} did not start: Its build or tests failed"* ]] || fail "notice: $(notice)"
+[[ $(failure) == "test /origin not ok 1 - the build fixture fails" ]] || fail "failure: $(failure)"
 [[ -e /state/active-ai-workspace-worker ]] || fail 'a failing build stopped the worker'
 update || fail 'retrying a failed revision'
 grep -q 'which failed before' /state/out || fail 'a failed revision was rebuilt without --now'
@@ -101,6 +106,7 @@ update && fail 'an unhealthy release succeeded'
 [[ $(current) == "$a" ]] || fail 'the unhealthy release was not rolled back'
 [[ $(cat /var/lib/ai-workspace/workbench/workbench.sqlite) == original ]] || fail 'migrated data was not restored'
 [[ $(notice) == "failed ${c:0:7} Update to ${c:0:7} did not start and was rolled back to ${a:0:7}." ]] || fail "notice: $(notice)"
+[[ $(failure) == "health /origin the release did not start (fixture)" ]] || fail "failure: $(failure)"
 [[ -e /state/active-ai-workspace && -e /state/active-ai-workspace-worker ]] || fail 'the previous release was not restarted'
 
 rm /origin/UNHEALTHY

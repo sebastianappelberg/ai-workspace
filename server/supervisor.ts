@@ -161,6 +161,20 @@ export interface HostNotice {
   revision: string;
   message: string;
   at: string;
+  /** The step that failed; "host" is a host tool no session can fix. */
+  step?: "fetch" | "host" | "install" | "build" | "test" | "start" | "health";
+  /** The installation's origin, which identifies the project that fixes it. */
+  remote?: string;
+  /** The tail of the failing step's output. */
+  log?: string;
+}
+/** The last whole lines of a command's output, at most `max` characters. */
+export function outputTail(kept: string, chunk: string, max = 20_000) {
+  const text = kept + chunk;
+  if (text.length <= max) return text;
+  const tail = text.slice(-max);
+  const line = tail.indexOf("\n");
+  return line >= 0 ? tail.slice(line + 1) : tail;
 }
 /** The forward migration version of a stopped installation's data. */
 export function dataVersionAt(path: string) {

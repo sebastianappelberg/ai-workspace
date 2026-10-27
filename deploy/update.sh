@@ -33,15 +33,30 @@ flock -n 9 || { echo 'Another update is running.'; exit 0; }
 if [[ -z $manual && -e $data/updates-paused ]]; then echo 'Updates are paused.'; exit 0; fi
 
 log() { echo "[update] $*"; }
-notice() { # status revision message
-    python3 - "$notice_file" "$1" "$2" "$3" <<'PY'
-import json, os, sys, datetime
-path, status, revision, message = sys.argv[1:]
+# A failure names its step and keeps the tail of its output, so the workbench
+# can start a session in the project of this origin that fixes it.
+notice() { # status revision message [step] [output file]
+    python3 - "$notice_file" "$1" "$2" "$3" "${4:-}" "${5:-}" "$(git_source remote get-url origin 2>/dev/null || true)" <<'PY'
+import json, os, re, shutil, sys, datetime
+path, status, revision, message, step, output, remote = sys.argv[1:]
+notice = {"status": status, "revision": revision, "message": message[:1000],
+          "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+if step:
+    notice["step"] = step
+if remote:
+    notice["remote"] = re.sub(r"^(\w+://)[^/@]+@", r"\1", remote)[:500]
+if output and os.path.isfile(output):
+    with open(output, errors="replace") as source:
+        notice["log"] = source.read()[-8000:]
 temporary = path + ".tmp"
 with open(temporary, "w") as out:
-    json.dump({"status": status, "revision": revision, "message": message[:1000],
-               "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}, out)
-os.chmod(temporary, 0o644)
+    json.dump(notice, out)
+# Update output stays with the application's user.
+try:
+    shutil.chown(temporary, group="workspace")
+    os.chmod(temporary, 0o640)
+except (LookupError, OSError):
+    os.chmod(temporary, 0o644)
 os.replace(temporary, path)
 PY
 }
@@ -88,11 +103,11 @@ else
     git_source archive "$revision" | tar -C "$release" -xf -
 fi
 echo "$revision" > "$release/.revision"
-failed() { # message: nothing switched yet, so the running release stays
+failed() { # message step [output file]: nothing switched yet, so the running release stays
     log "$1"
     rm -rf "$release"
     [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
-    notice failed "$revision" "Update to $short did not start: $1 The workbench keeps running ${running_revision:0:7}."
+    notice failed "$revision" "Update to $short did not start: $1 The workbench keeps running ${running_revision:0:7}." "$2" "${3:-}"
     exit 1
 }
 
@@ -102,13 +117,13 @@ source "$release/deploy/versions.env"
 # shellcheck source=deploy/lib.sh
 source "$release/deploy/lib.sh"
 previous_node=$(readlink /opt/node 2>/dev/null || true)
-install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed."
+install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed." host
 chown -R workspace:workspace "$release"
 # shellcheck disable=SC2016 # $1 expands in the inner shell.
 if ! runuser -u workspace -- sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
     tail -40 "$state/build.log" >&2
     [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
-    failed "Its build or tests failed (see $state/build.log)."
+    failed "Its build or tests failed (see $state/build.log)." test "$state/build.log"
 fi
 chown -R root:root "$release"
 install_gh "$GH_VERSION" || log "gh $GH_VERSION could not be installed; keeping the current gh."
@@ -142,7 +157,8 @@ systemctl start ai-workspace
 if ! healthy; then
     log "Release $release_id did not become healthy; rolling back."
     systemctl stop ai-workspace
-    journalctl -u ai-workspace -n 40 --no-pager >&2 || true
+    journalctl -u ai-workspace -n 40 --no-pager > "$state/start.log" 2>&1 || true
+    cat "$state/start.log" >&2
     if [[ -n $previous ]]; then
         switch "$previous"
         [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
@@ -153,7 +169,7 @@ if ! healthy; then
             chown workspace:workspace "$database"
         fi
         [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
-        notice failed "$revision" "Update to $short did not start and was rolled back to ${running_revision:0:7}."
+        notice failed "$revision" "Update to $short did not start and was rolled back to ${running_revision:0:7}." health "$state/start.log"
         systemctl start ai-workspace
         healthy && systemctl start ai-workspace-worker
     fi

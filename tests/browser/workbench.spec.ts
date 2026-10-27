@@ -3757,6 +3757,35 @@ test("the workspace reports updates of its own checkout until dismissed", async 
   await page.reload();
   await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
 });
+test("a failed workbench update opens the session that fixes it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "failed",
+      revision: "def5678",
+      message: "Workbench update to def5678 failed and was rolled back.",
+      at: new Date().toISOString(),
+      step: "build",
+      remote: "https://github.com/fixture/not-a-project",
+      log: "error TS2304: Cannot find name 'x'.",
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench update to def5678 failed" });
+  await expect(banner).toBeVisible();
+  await banner.getByRole("button", { name: "Open fix session" }).click();
+  // No project has the installation's repository, so the Workspace investigates.
+  await expect(
+    page.getByText("error TS2304: Cannot find name 'x'.").first(),
+  ).toBeVisible();
+  await expect(page.getByText(/is not a project here/).first()).toBeVisible();
+});
 test("workspace theme switches mode, edits colors and applies an agent theme", async ({
   page,
   request,

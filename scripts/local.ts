@@ -32,6 +32,7 @@ import {
   graphPaths,
   hostUpdatePlan,
   normalizeRemote,
+  outputTail,
   restoreDataBackup,
   running,
   sourceGraph,
@@ -63,30 +64,56 @@ const hostCommand = (executable: string, args: string[]) =>
     detached: managingServices && process.platform !== "win32",
     onSpawn: trackHostChild,
   });
+/** A failed command run with its output kept: the tail of what it printed. */
+class CommandFailed extends Error {
+  constructor(
+    message: string,
+    readonly output: string,
+  ) {
+    super(message);
+  }
+}
 function foreground(
   executable: string,
   args: string[],
   environment = env.worker,
+  /** Also keep the output's tail for an error, still printing it. */
+  keep = false,
 ) {
   return new Promise<void>((done, reject) => {
     const child = spawn(executable, args, {
       cwd: root,
       env: environment,
-      stdio: "inherit",
+      stdio: keep ? ["inherit", "pipe", "pipe"] : "inherit",
       shell: process.platform === "win32" && executable === "npm",
       detached: managingServices && process.platform !== "win32",
     });
     trackHostChild(child);
+    let output = "";
+    for (const [stream, target] of [
+      [child.stdout, process.stdout],
+      [child.stderr, process.stderr],
+    ] as const)
+      stream?.on("data", (chunk: Buffer) => {
+        target.write(chunk);
+        output = outputTail(output, chunk.toString());
+      });
     child.once("error", reject);
-    child.once("exit", (code) =>
+    // close, not exit: the kept output is complete only once its pipes end.
+    child.once(keep ? "close" : "exit", (code) =>
       code === 0
         ? done()
-        : reject(new Error(`${executable} exited with code ${code}`)),
+        : reject(
+            new CommandFailed(`${executable} exited with code ${code}`, output),
+          ),
     );
   });
 }
 const npmRun = (...args: string[]) =>
   foreground(npm.executable, [...npm.args, ...args], env.app);
+/** npm for an update step, whose failing output a fix session reads. */
+const npmStep = (...args: string[]) =>
+  foreground(npm.executable, [...npm.args, ...args], env.app, true);
 async function freePort() {
   for (const port of [config.port, config.port + 1])
     await new Promise<void>((done, reject) => {
@@ -504,6 +531,8 @@ async function start(develop = false) {
       // Before the first start there is nothing to restart.
       const live = running(app);
       let merged = false;
+      // The step a failure belongs to; only code steps start a fix session.
+      let step: NonNullable<HostNotice["step"]> = "fetch";
       try {
         if (plan.restart || plan.relaunch) await stopServices();
         if (stopping) return;
@@ -522,10 +551,13 @@ async function start(develop = false) {
         await git(["merge", "--ff-only", "--quiet", checkout.remote]);
         merged = true;
         if (stopping) return;
-        if (plan.install) await npmRun("ci");
+        step = "install";
+        if (plan.install) await npmStep("ci");
         if (stopping) return;
-        if (!develop && buildStale()) await npmRun("run", "build");
+        step = "build";
+        if (!develop && buildStale()) await npmStep("run", "build");
         if (stopping) return;
+        step = "start";
         if (plan.relaunch) return relaunch(checkout.remote);
         notice = {
           status: "updated",
@@ -555,6 +587,9 @@ async function start(develop = false) {
             revision: checkout.remote,
             message: `Workbench update to ${target} failed and was rolled back: ${describe(error).slice(0, 300)}`,
             at: new Date().toISOString(),
+            step,
+            ...(origin && { remote: origin }),
+            ...(error instanceof CommandFailed && { log: error.output }),
           });
         } catch (rollback) {
           console.error(

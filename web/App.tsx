@@ -127,12 +127,14 @@ type State = {
   /** Subscription sign-ins started in Settings, as the worker reports them. */
   logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
-  /** The local launcher's latest update of its own checkout. */
+  /** The latest update of the installation's own checkout. */
   hostUpdate?: {
     status: "updated" | "skipped" | "failed";
     revision: string;
     message: string;
     at: string;
+    /** The session started to fix a failed update. */
+    sessionId?: string;
   };
 };
 type Panel =
@@ -1424,6 +1426,12 @@ export default function App() {
             {state.hostUpdate.status === "updated" && (
               <button onClick={() => window.location.reload()}>Reload</button>
             )}
+            {state.hostUpdate.status === "failed" &&
+              state.hostUpdate.sessionId && (
+                <button onClick={() => choose(state.hostUpdate!.sessionId!)}>
+                  Open fix session
+                </button>
+              )}
             <button
               aria-label="Dismiss workbench update notice"
               onClick={() => {
@@ -3431,6 +3439,7 @@ function SettingsDialog({
               review: settings.review,
               defaultProvider: settings.defaultProvider,
               capacity: settings.capacity,
+              fixFailedUpdates: settings.fixFailedUpdates !== false,
             });
             onClose();
           });
@@ -3492,6 +3501,16 @@ function SettingsDialog({
                 setSettings({ ...settings, capacity: Number(e.target.value) })
               }
             />
+          </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={settings.fixFailedUpdates !== false}
+              onChange={(e) =>
+                setSettings({ ...settings, fixFailedUpdates: e.target.checked })
+              }
+            />
+            Start a session to fix a failed workbench update
           </label>
         </div>
         <section className="settings-section github-settings">

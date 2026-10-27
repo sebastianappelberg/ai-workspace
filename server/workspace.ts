@@ -214,6 +214,7 @@ export function createWorkspace(
         .optional(),
       review: modelSchema.optional(),
       capacity: z.number().int().min(1).max(16).optional(),
+      fixFailedUpdates: z.boolean().optional(),
     })
     .strict();
   function archiveSession(owner: string, id: string, archived: boolean) {
@@ -577,12 +578,18 @@ export function createWorkspace(
     update_settings: {
       schema: settingsUpdate,
       run(_owner, b) {
-        const settings = store.require("settings", "settings");
+        const stored = store.require("settings", "settings");
+        // Absent means on, so undo restores an explicit value.
+        const settings = {
+          ...stored,
+          fixFailedUpdates: stored.fixFailedUpdates !== false,
+        };
         const next = settingsPatch.parse({
           providers: { ...settings.providers, ...b.providers },
           review: b.review ?? settings.review,
           defaultProvider: b.defaultProvider ?? settings.defaultProvider,
           capacity: b.capacity ?? settings.capacity,
+          fixFailedUpdates: b.fixFailedUpdates ?? settings.fixFailedUpdates,
         });
         const keys = Object.keys(b).filter((k) => (b as any)[k] !== undefined);
         ensure(keys.length, "Nothing to update");

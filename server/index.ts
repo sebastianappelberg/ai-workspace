@@ -4,8 +4,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { previewDoors, previewGateway } from "./preview.ts";
-import { Store, entity } from "./store.ts";
-import { hostNoticeSchema } from "./validation.ts";
+import { Store } from "./store.ts";
 import { migrate } from "./migrations.ts";
 import { readConfig } from "./auth.ts";
 import { createApp } from "./app.ts";
@@ -95,15 +94,8 @@ process.on("SIGINT", () => void stop());
 // The local launcher stops children over IPC because signals cannot request a
 // graceful exit on Windows. The channel must not keep the process alive.
 process.channel?.unref();
-function hostNotice(notice: unknown) {
-  store.transaction(() => {
-    store.put("meta", {
-      ...entity("host:update"),
-      value: JSON.stringify(hostNoticeSchema.parse(notice)),
-    });
-    store.event("host.updated", {});
-  });
-}
+// A failed update also starts a session that fixes it (server/update-fix.ts).
+const hostNotice = (notice: unknown) => app.hostNotice(notice);
 process.on("message", (message: any) => {
   if (message === "stop") void stop();
   // The launcher reports updates of its own checkout for the header notice.

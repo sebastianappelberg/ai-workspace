@@ -175,6 +175,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     publishHost: env.PUBLISH_HOST || undefined,
   };
 }
+/** The id the owner's records carry, the same one `authenticated` returns. */
+export const installationOwner = (config: Config) =>
+  config.devAuth ? "local-owner" : config.allowedLogin?.toLowerCase();
 export function authenticated(
   c: Context,
   store: Store,
