@@ -5128,3 +5128,358 @@ test("a late live answer never undoes the completed turn the view already shows"
   await expect(conversation.locator(".streaming-dot")).toHaveCount(0);
   await expect(page.locator(".agent-progress")).toHaveCount(0);
 });
+test.describe("keyboard", () => {
+  test("opening a session focuses its message, Escape returns there, and dialogs give focus back", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const message = page.getByLabel("Message", { exact: true });
+    await page
+      .getByRole("button", { name: "Explore a better garden planner" })
+      .first()
+      .click();
+    await expect(message).toBeFocused();
+    await page.keyboard.type("Garden draft");
+    await page.keyboard.press("Control+e");
+    await page.keyboard.type("writing");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".session-header h1")).toHaveText(
+      "Think through a writing tool",
+    );
+    await expect(message).toBeFocused();
+    // Closing a dialog returns to the message it was opened from.
+    await page.keyboard.press("Control+e");
+    await expect(message).not.toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(message).toBeFocused();
+    // Escape anywhere else in the session goes back to the message.
+    const context = page.getByRole("tab", { name: "Context", exact: true });
+    await context.click();
+    await expect(context).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(message).toBeFocused();
+    // The panel tabs are one Tab stop that the arrow keys move along.
+    const tabs = page.getByRole("tablist", { name: "Supporting tools" });
+    await expect(tabs.locator('[role="tab"][tabindex="0"]')).toHaveCount(1);
+    await context.focus();
+    await page.keyboard.press("ArrowRight");
+    const preview = page.getByRole("tab", { name: "Preview", exact: true });
+    await expect(preview).toBeFocused();
+    await expect(preview).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("End");
+    await expect(context).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("ArrowLeft");
+    const activity = page.getByRole("tab", { name: "Activity", exact: true });
+    await expect(activity).toBeFocused();
+    await expect(activity).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      (await activity.getAttribute("id"))!,
+    );
+    // The sidebar is one Tab stop too: the open session, then the arrows.
+    const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    await page.getByRole("button", { name: "Search or start" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(
+      nav.getByRole("button", { name: "Think through a writing tool" }),
+    ).toBeFocused();
+    await page.keyboard.press("Home");
+    await expect(nav.locator("button").first()).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(nav.locator("button").nth(1)).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(nav.locator(":focus")).toHaveCount(0);
+  });
+
+  test("Escape twice in the message stops the waiting turn and keeps the draft", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const headers = { origin: baseURL! };
+    const state = await (await request.get("/api/state")).json();
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: state.projects[0].id,
+          prompt: "Stop me from the keyboard",
+          requestId: "escape-stop",
+        },
+      })
+    ).json();
+    await request.post("/api/test/worker-status", {
+      headers,
+      data: { status: "draining" },
+    });
+    try {
+      await page.goto("/");
+      await page
+        .getByRole("button", { name: session.title, exact: true })
+        .first()
+        .click();
+      const message = page.getByLabel("Message", { exact: true });
+      await expect(message).toBeFocused();
+      await page.keyboard.type("Next idea");
+      const hint = page.getByText("again to stop");
+      // Holding Escape repeats the key; that is one press, not two.
+      await page.keyboard.down("Escape");
+      await page.keyboard.down("Escape");
+      await page.keyboard.up("Escape");
+      await expect(hint).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Stop", exact: true }),
+      ).toBeVisible();
+      await expect(hint).toBeHidden({ timeout: 4000 });
+      await page.keyboard.press("Escape");
+      await expect(hint).toBeVisible();
+      // A lone Escape lapses without stopping anything.
+      await expect(hint).toBeHidden({ timeout: 4000 });
+      await page.keyboard.press("Escape");
+      await expect(hint).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(
+        page.getByRole("button", { name: "Resume", exact: true }),
+      ).toBeVisible();
+      await expect(message).toHaveValue("Next idea");
+    } finally {
+      await request.post("/api/test/worker-status", {
+        headers,
+        data: { status: null },
+      });
+    }
+  });
+
+  test("the archive key moves on to the next session, and Back and Undo return", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const headers = { origin: baseURL! };
+    const project = await (
+      await request.post("/api/projects", {
+        headers,
+        data: { name: "Archive keys" },
+      })
+    ).json();
+    for (const prompt of ["First to archive", "Second to keep"])
+      await request.post("/api/sessions", {
+        headers,
+        data: { projectId: project.id, prompt, requestId: prompt },
+      });
+    await page.goto("/");
+    const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    await nav.getByRole("button", { name: "First to archive" }).click();
+    const heading = page.locator(".session-header h1");
+    await expect(heading).toHaveText("First to archive");
+    const titles = await nav
+      .locator(".session-link")
+      .evaluateAll((links) =>
+        links.map((link) => link.getAttribute("aria-label")),
+      );
+    const at = titles.indexOf("First to archive");
+    const next = titles[at + 1] || titles[at - 1];
+    await expect(
+      page.getByRole("button", { name: "Archive session" }),
+    ).toHaveAttribute("title", /Ctrl Alt ⌫/);
+    await page.keyboard.press("Control+Alt+Backspace");
+    await expect(heading).toHaveText(next!);
+    await expect(page.getByRole("status").getByText("Archived")).toBeVisible();
+    await expect(
+      nav.getByRole("button", { name: "First to archive" }),
+    ).toHaveCount(0);
+    await page.goBack();
+    await expect(heading).toHaveText("First to archive");
+    await expect(page.getByText("This session is archived.")).toBeVisible();
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(page.getByText("This session is archived.")).toHaveCount(0);
+    await expect(
+      nav.getByRole("button", { name: "First to archive" }),
+    ).toBeVisible();
+  });
+
+  test("the merge key merges from the message box without adding a line", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const headers = { origin: baseURL! };
+    const project = await (
+      await request.post("/api/projects", {
+        headers,
+        data: { name: "Merge keys" },
+      })
+    ).json();
+    await request.patch(`/api/projects/${project.id}`, {
+      headers,
+      data: {
+        repositories: [
+          {
+            id: "repo",
+            name: "fixture/app",
+            remote: "https://github.com/fixture/app",
+          },
+        ],
+      },
+    });
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          repositoryId: "repo",
+          prompt: "Merge from the keyboard",
+          requestId: "merge-key",
+        },
+      })
+    ).json();
+    const step = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id },
+    });
+    expect(step.ok()).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: session.title, exact: true })
+      .first()
+      .click();
+    const merge = page.getByRole("button", {
+      name: "Merge to main",
+      exact: true,
+    });
+    await expect(merge).toBeEnabled();
+    await expect(merge).toHaveAttribute("title", /Ctrl ⇧ ↵/);
+    const message = page.getByLabel("Message", { exact: true });
+    await expect(message).toBeFocused();
+    await page.keyboard.type("Unsent");
+    await page.keyboard.press("Control+Shift+Enter");
+    await expect(page.locator(".delivery-bar")).toContainText("integrating");
+    await expect(merge).toBeDisabled();
+    await expect(message).toHaveValue("Unsent");
+    // While it runs, the key says why it cannot merge again.
+    await page.keyboard.press("Control+Shift+Enter");
+    await expect(page.locator(".toast")).toContainText(/merge is/);
+    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await expect(page.locator(".toast")).toHaveCount(0);
+    // Escape dismisses it too, without moving focus out of the message.
+    await page.keyboard.press("Control+Shift+Enter");
+    await expect(page.locator(".toast")).toBeVisible();
+    await message.focus();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".toast")).toHaveCount(0);
+    await expect(message).toBeFocused();
+  });
+
+  test("Back and Forward step through panels and sessions without changing the address", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const address = page.url();
+    const heading = page.locator(".session-header h1");
+    const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+    await page
+      .getByRole("button", { name: "Explore a better garden planner" })
+      .first()
+      .click();
+    await expect(page).toHaveTitle(
+      "Explore a better garden planner · Workbench",
+    );
+    const first = await page
+      .getByRole("tab", { selected: true })
+      .first()
+      .innerText();
+    // Moves a moment apart are separate steps.
+    await tab("Artifacts").click();
+    await page.waitForTimeout(1100);
+    await tab("Context").click();
+    await page
+      .getByRole("button", { name: "Think through a writing tool" })
+      .first()
+      .click();
+    await expect(heading).toHaveText("Think through a writing tool");
+    await page.goBack();
+    await expect(heading).toHaveText("Explore a better garden planner");
+    await expect(tab("Context")).toHaveAttribute("aria-selected", "true");
+    await page.goBack();
+    await expect(tab("Artifacts")).toHaveAttribute("aria-selected", "true");
+    await page.goBack();
+    await expect(tab(first)).toHaveAttribute("aria-selected", "true");
+    await page.goForward();
+    await page.goForward();
+    await expect(tab("Context")).toHaveAttribute("aria-selected", "true");
+    await page.goForward();
+    await expect(heading).toHaveText("Think through a writing tool");
+    // Arrowing across the tabs is one step back.
+    await tab("Activity").click();
+    await page.waitForTimeout(1100);
+    await tab("Activity").focus();
+    for (const _ of [1, 2, 3]) await page.keyboard.press("ArrowLeft");
+    await expect(tab("Files")).toHaveAttribute("aria-selected", "false");
+    await page.goBack();
+    await expect(tab("Activity")).toHaveAttribute("aria-selected", "true");
+    // The overview is a place too.
+    await page.getByRole("button", { name: "Workbench" }).first().click();
+    await expect(
+      page.getByRole("heading", { name: "Workbench", level: 1 }),
+    ).toBeVisible();
+    await page.goBack();
+    await expect(heading).toHaveText("Think through a writing tool");
+    expect(page.url()).toBe(address);
+  });
+
+  test("Back from an opened file shows no file again", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const state = await (await request.get("/api/state")).json();
+    const garden = state.sessions.find(
+      (s: any) => s.title === "Explore a better garden planner",
+    );
+    if (
+      (await (await request.get(`/api/sessions/${garden.id}`)).json())
+        .environment.status === "new"
+    )
+      await request.post(`/api/sessions/${garden.id}/environment/prepare`, {
+        headers: { origin: baseURL! },
+      });
+    await page.goto("/");
+    await page
+      .getByRole("button", { name: "Explore a better garden planner" })
+      .first()
+      .click();
+    await page.getByRole("tab", { name: "Files", exact: true }).click();
+    const empty = page.getByText("Find a file above to inspect it.");
+    await expect(empty).toBeVisible();
+    // A moment later, opening a file is its own step.
+    await page.waitForTimeout(1100);
+    await page.getByLabel("Find a file", { exact: true }).focus();
+    await page.getByRole("option", { name: "README.md", exact: true }).click();
+    await expect(page.locator(".cm-content")).toBeVisible();
+    await page.goBack();
+    await expect(page.locator(".cm-content")).toHaveCount(0);
+    await expect(empty).toBeVisible();
+    await expect(
+      page.getByRole("tab", { name: "Files", exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("a phone's Back returns from a panel to the conversation", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.keyboard.press("Control+e");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .click();
+    const views = page.getByRole("tablist", { name: "Session views" });
+    const conversation = views.getByRole("tab", { name: "Conversation" });
+    await expect(conversation).toHaveAttribute("aria-selected", "true");
+    await views.getByRole("tab", { name: "Context" }).click();
+    await expect(conversation).toHaveAttribute("aria-selected", "false");
+    await page.goBack();
+    await expect(conversation).toHaveAttribute("aria-selected", "true");
+  });
+});

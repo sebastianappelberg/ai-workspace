@@ -97,7 +97,11 @@ runs a complete nested workbench with its own worker and agents. **Open in tab**
 
 ## Workbench controls
 
-Enter sends a chat message; Shift+Enter or Ctrl+Enter inserts a newline. On touch devices, Return inserts a newline in messages and the Search or start prompt; use Send/Queue or tap a launcher result to submit. Text composition does not submit unfinished input. From outside text fields, ⌘/Ctrl+Enter opens a new session. ⌘/Ctrl+K toggles the session switcher; Escape closes it, arrow keys move the highlighted result, and Enter opens it. Opening the switcher focuses its search field.
+Enter sends a chat message; Shift+Enter or Ctrl+Enter inserts a newline. On touch devices, Return inserts a newline in messages and the Search or start prompt; use Send/Queue or tap a launcher result to submit. Text composition does not submit unfinished input. ⌘E (Ctrl+E on Windows and Linux) toggles **Search or start** from anywhere but the terminal; arrow keys move the highlighted result, Enter opens it, ⌘/Ctrl+Enter starts new work even when sessions match, and Escape closes it.
+
+On a desktop, opening a session puts the cursor in its message box, and closing a dialog returns focus to where it was. Escape elsewhere in a session returns to the message box (the terminal keeps its Escape); while a turn runs or waits, Escape twice in the message box stops it and keeps the draft. ⌘⇧↵ (Ctrl+Shift+Enter) merges the open session to its base branch whenever **Merge** is available, and otherwise says why not. ⌘⌥⌫ (Ctrl+Alt+Backspace) archives it and opens the next session in the sidebar, with Undo. The panel tabs and the sidebar are one Tab stop each; arrow keys and Home/End move within them.
+
+The browser's Back and Forward (⌘[ and ⌘], Alt+← and Alt+→, mouse buttons, swipes, Android's back gesture) step through the sessions opened and the panel, result or file each showed, without changing the address. Moves within a second of each other in one session count as one step.
 
 Session model selections apply immediately to subsequent turns; Settings and new-session forms retain their Save/Start actions. The read-only lock is a separate persistent permission, available only under **Context → Advanced settings**. It blocks code changes, manual editing, and delivery across clients until unlocked. Drag the vertical divider left or right to resize the workbench; its arrow keys also adjust the split. The sidebar panel icon switches between full navigation and a compact rail. Sidebar mode and each session’s panel split persist across reloads.
 

@@ -105,6 +105,7 @@ import {
   usePush,
   useTurnNotifications,
 } from "./notifications.ts";
+import { currentPlace, onPlace, replacePlace, visit } from "./places.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -219,15 +220,31 @@ const readRecent = (): string[] => {
   }
 };
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+/** The page's own title, shown on the overview. */
+const appTitle = document.title;
 // Touch keyboards need Return for multiline prompts; submission has a button.
 const touchKeyboard = () => matchMedia("(any-pointer: coarse)").matches;
 /** ⌘E on Mac and Ctrl+E elsewhere: Mac text fields keep Ctrl+E for the line end. */
 const launchKey = mac ? "⌘ E" : "Ctrl E";
 const isLaunchKey = (e: KeyboardEvent) =>
-  e.key.toLowerCase() === "e" &&
-  !e.altKey &&
-  !e.shiftKey &&
-  (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+  e.key.toLowerCase() === "e" && !e.altKey && !e.shiftKey && command(e);
+/** A desktop: a wide screen whose main pointer is a mouse or trackpad, so the
+ *  cursor can wait in the message box without raising a touch keyboard. */
+const desktop = () =>
+  !narrowScreen.matches && matchMedia("(pointer: fine)").matches;
+/** ⌘ or Ctrl, whichever the platform's shortcuts use, and not the other. */
+const command = (e: KeyboardEvent) =>
+  mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+const mergeKey = mac ? "⌘ ⇧ ↵" : "Ctrl ⇧ ↵",
+  archiveKey = mac ? "⌘ ⌥ ⌫" : "Ctrl Alt ⌫";
+// Read from the physical key: Option changes the character on a Mac.
+const isMergeKey = (e: KeyboardEvent) =>
+  (e.code === "Enter" || e.code === "NumpadEnter") &&
+  command(e) &&
+  e.shiftKey &&
+  !e.altKey;
+const isArchiveKey = (e: KeyboardEvent) =>
+  e.code === "Backspace" && command(e) && e.altKey && !e.shiftKey;
 /** Why a queued session has not started, when it is the worker holding it back. */
 function heldBy(worker: State["worker"]) {
   if (worker.status === "draining")
@@ -413,6 +430,7 @@ function Modal({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
+    const before = document.activeElement;
     ref.current?.showModal();
     const target =
       ref.current?.querySelector<HTMLElement>("[data-dialog-autofocus]") ||
@@ -421,6 +439,18 @@ function Modal({
       );
     if (target) target.focus();
     else ref.current?.focus();
+    // On a desktop, closing returns to where the owner was, or to the open
+    // session's message box when that is gone, such as after switching.
+    return () => {
+      if (!desktop()) return;
+      const back =
+        before instanceof HTMLElement &&
+        before.isConnected &&
+        before !== document.body
+          ? before
+          : document.querySelector<HTMLElement>(".composer textarea");
+      back?.focus({ preventScroll: true });
+    };
   }, []);
   return (
     <dialog
@@ -630,7 +660,11 @@ export default function App() {
     [composing, setComposing] = useState<{ projectId?: string }>(),
     [hostSeen, setHostSeen] = useState(
       () => localStorage.getItem("host-update-seen") || "",
-    );
+    ),
+    // A short confirmation of what a key did, with its undo when it has one.
+    [toast, setToast] = useState<{ text: string; undo?: () => void }>(),
+    // The sidebar's one Tab stop; arrow keys move it.
+    [navFocus, setNavFocus] = useState<string>();
   const sidebar = useRef<HTMLElement>(null),
     backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
@@ -684,6 +718,8 @@ export default function App() {
         JSON.stringify(readRecent().filter((recent) => recent !== id)),
       );
       selectedRef.current = undefined;
+      // Going back to a session that is gone shows the overview in its place.
+      if (currentPlace()?.session === id) replacePlace({});
       setSelected(undefined);
       setView(undefined);
       return;
@@ -861,6 +897,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     setFocusedSession(selected);
+    visit({ session: selected });
     if (selected) {
       localStorage.setItem("selected-session", selected);
       localStorage.setItem(
@@ -918,6 +955,79 @@ export default function App() {
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   }, [dialog]);
+  // Back and forward return to a place: another session opens on what it
+  // showed there; the open session's Workbench applies its own.
+  useEffect(
+    () =>
+      onPlace((place) => {
+        setDialog(null);
+        setNavOpen(false);
+        setComposing(undefined);
+        if (place.session === selectedRef.current) return;
+        if (place.session && place.panel !== undefined) {
+          const { session, ...shown } = place;
+          localStorage.setItem(
+            `session:${session}`,
+            JSON.stringify({ ...readMemory(session), ...shown }),
+          );
+        }
+        const cached = place.session && views.current.get(place.session);
+        if (cached) setView(cached);
+        setSelected(place.session);
+      }),
+    [],
+  );
+  // Names each history entry after its session, so the browser's list of
+  // them reads as the places they are.
+  const title = view?.session.id === selected ? view?.session.title : "";
+  useEffect(() => {
+    document.title = title ? `${title} · Workbench` : appTitle;
+  }, [title]);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(undefined), 6000);
+    // Escape dismisses it, and only it, unless a dialog or menu is open.
+    const key = (e: KeyboardEvent) => {
+      if (
+        e.key !== "Escape" ||
+        dialog ||
+        document.querySelector("details[open]")
+      )
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      setToast(undefined);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("keydown", key, true);
+    };
+  }, [toast, dialog]);
+  // Merge and Archive act on the open session from anywhere but the shell,
+  // the message box included, so they go first.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      const merging = isMergeKey(e);
+      if ((!merging && !isArchiveKey(e)) || e.repeat) return;
+      const open = view?.session.id === selected ? view : undefined;
+      if (
+        !open ||
+        !project ||
+        dialog ||
+        composing ||
+        (merging && project.scope) ||
+        (e.target instanceof HTMLElement && e.target.closest(".xterm"))
+      )
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (merging) mergeByKey(open, project);
+      else void archiveByKey(open);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  });
   useEffect(() => {
     localStorage.setItem("sidebar-collapsed", String(sidebarCollapsed));
   }, [sidebarCollapsed]);
@@ -931,6 +1041,8 @@ export default function App() {
   useEffect(() => setNavOpen(false), [compact, selected, dialog]);
   // Opening a session, also from a notification, leaves new work for later.
   useEffect(() => setComposing(undefined), [selected]);
+  // The sidebar's Tab stop follows the open session.
+  useEffect(() => setNavFocus(undefined), [selected]);
   // Widening the window takes the new work in hand to the launcher.
   useEffect(() => {
     if (!compact && composing) {
@@ -986,6 +1098,48 @@ export default function App() {
   // The Workspace is pinned apart from the projects it acts on.
   const workspace = state?.projects.find((p) => p.scope);
   const projects = state?.projects.filter((p) => !p.scope) || [];
+  function mergeByKey(open: SessionView, project: Project) {
+    const { blocked } = mergeAvailability(open, project);
+    if (blocked) return setToast({ text: blocked });
+    setToast({
+      text: `Merging to ${deliveryState(open, project).branch}…`,
+    });
+    void action(() =>
+      api(`/sessions/${open.session.id}/merge`, "POST", { requestId: uuid() }),
+    );
+  }
+  /** Archives the open session and moves on to the next one in the sidebar. */
+  async function archiveByKey(open: SessionView) {
+    const s = open.session;
+    if (s.archivedAt) return;
+    if (s.activeExecutionId || s.writer)
+      return setToast({ text: archiveBlocked });
+    const order = [...(workspace ? [workspace] : []), ...projects].flatMap(
+      (p) => state?.sessions.filter((x) => x.projectId === p.id) || [],
+    );
+    const at = order.findIndex((x) => x.id === s.id);
+    const next = at < 0 ? undefined : order[at + 1] || order[at - 1];
+    setError("");
+    try {
+      await api(`/sessions/${s.id}/archive`, "POST");
+    } catch (e) {
+      return setError((e as Error).message);
+    }
+    // The owner may have moved on meanwhile.
+    if (selectedRef.current === s.id) {
+      if (next) choose(next.id);
+      else setSelected(undefined);
+    }
+    setToast({
+      text: `Archived “${s.title}”`,
+      undo: () =>
+        void action(async () => {
+          await api(`/sessions/${s.id}/archive`, "DELETE");
+          choose(s.id);
+        }),
+    });
+    await refresh();
+  }
   async function start(b: LaunchRequest) {
     await action(async () => {
       const { sessionId } = b.workspace
@@ -1030,6 +1184,26 @@ export default function App() {
     state?.settings.defaultProvider ||
     "codex";
   const quota = state?.quotas?.find((q) => q.provider === quotaProvider);
+  // The sidebar is one Tab stop, the open session's button unless the arrow
+  // keys moved it; the rest are reached with the arrow keys.
+  const navStops = [...(workspace ? [workspace] : []), ...projects].flatMap(
+    (p) => [
+      `project:${p.id}`,
+      `new:${p.id}`,
+      ...(state?.sessions || [])
+        .filter((s) => s.projectId === p.id)
+        .map((s) => `session:${s.id}`),
+    ],
+  );
+  const navStop =
+    [navFocus, `session:${selected}`].find(
+      (key) => key && navStops.includes(key),
+    ) || navStops[0];
+  const rove = (key: string) => ({
+    tabIndex: key === navStop ? 0 : -1,
+    "data-rove": "",
+    onFocus: () => setNavFocus(key),
+  });
   const quotaWindows =
     quota?.buckets.find((b) => b.id === quotaProvider)?.windows || [];
   const quotaStatus =
@@ -1107,7 +1281,32 @@ export default function App() {
             <kbd>{launchKey}</kbd>
           </button>
         )}
-        <nav aria-label="Projects and sessions">
+        <nav
+          aria-label="Projects and sessions"
+          onKeyDown={(e) => {
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key))
+              return;
+            e.preventDefault();
+            // A collapsed sidebar hides some buttons; they are skipped.
+            const items = [
+              ...e.currentTarget.querySelectorAll<HTMLElement>("[data-rove]"),
+            ].filter((item) => item.getClientRects().length);
+            const at = items.indexOf(document.activeElement as HTMLElement);
+            items[
+              e.key === "Home"
+                ? 0
+                : e.key === "End"
+                  ? items.length - 1
+                  : Math.max(
+                      0,
+                      Math.min(
+                        items.length - 1,
+                        at + (e.key === "ArrowDown" ? 1 : -1),
+                      ),
+                    )
+            ]?.focus();
+          }}
+        >
           {[...(workspace ? [workspace] : []), ...projects].map((p) => (
             <section
               key={p.id}
@@ -1115,6 +1314,7 @@ export default function App() {
             >
               <div className="project-label">
                 <button
+                  {...rove(`project:${p.id}`)}
                   title={
                     p.scope
                       ? "Workspace: sessions that see and act on every project"
@@ -1133,6 +1333,7 @@ export default function App() {
                   <span className="sidebar-text">{p.name}</span>
                 </button>
                 <button
+                  {...rove(`new:${p.id}`)}
                   aria-label={`New session in ${p.name}`}
                   onClick={() => launch(p.id)}
                 >
@@ -1144,6 +1345,7 @@ export default function App() {
                 .map((s) => (
                   <button
                     key={s.id}
+                    {...rove(`session:${s.id}`)}
                     title={s.title}
                     aria-label={s.title}
                     className={`session-link ${selected === s.id ? "selected" : ""}`}
@@ -1433,6 +1635,28 @@ export default function App() {
           <div className="loading">Opening session…</div>
         )}
       </main>
+      {toast && (
+        <div role="status" className="toast">
+          <span>{toast.text}</span>
+          {toast.undo && (
+            <button
+              onClick={() => {
+                setToast(undefined);
+                toast.undo!();
+              }}
+            >
+              Undo
+            </button>
+          )}
+          <button
+            className="toast-close"
+            aria-label="Dismiss"
+            onClick={() => setToast(undefined)}
+          >
+            <Icon icon={X} />
+          </button>
+        </div>
+      )}
       {dialog === "launch" && state && (
         <Launcher
           state={state}
@@ -3815,9 +4039,46 @@ function Composer({
     emptyHeight = useRef<{ key: string; height: number }>(undefined),
     // A press that starts on the collapsed bar opens it with the caret at the end.
     opening = useRef(false);
+  // Escape once in the message box while a turn runs asks for a second press.
+  const [stopArmed, setStopArmed] = useState(false);
   const path = `/sessions/${s.id}`;
+  const running = !!s.activeExecutionId || s.status === "queued";
   const update = (value: Partial<ComposerMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
+  const stop = () => void action(() => api(path + "/interrupt", "POST"));
+  useEffect(() => {
+    // On a desktop a session opens with the cursor in its message, after the draft.
+    const node = composer.current;
+    if (!node || !desktop() || document.querySelector("dialog[open]")) return;
+    node.focus({ preventScroll: true });
+    node.setSelectionRange(node.value.length, node.value.length);
+    node.scrollTop = node.scrollHeight;
+  }, []);
+  useEffect(() => {
+    // Escape elsewhere in the session returns to the message; the shell
+    // keeps it, and menus and fields that use it prevent its default.
+    const key = (e: KeyboardEvent) => {
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        !desktop() ||
+        document.querySelector("dialog[open]") ||
+        (e.target instanceof Element &&
+          e.target.closest(".xterm, [data-escape-clears]"))
+      )
+        return;
+      composer.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  useEffect(() => {
+    if (!running) setStopArmed(false);
+    if (!stopArmed || !running) return;
+    const timer = setTimeout(() => setStopArmed(false), 2000);
+    return () => clearTimeout(timer);
+  }, [stopArmed, running]);
   useLayoutEffect(() => {
     if (nextCaret.current !== undefined) {
       composer.current?.setSelectionRange(nextCaret.current, nextCaret.current);
@@ -3949,6 +4210,11 @@ function Composer({
         node.scrollTop = node.scrollHeight;
       }}
     >
+      {stopArmed && running && (
+        <p className="stop-hint" role="status">
+          Press <kbd>Esc</kbd> again to stop
+        </p>
+      )}
       {attachments.length > 0 && (
         <div className="attachment-list">
           {attachments.map((a) => (
@@ -3973,7 +4239,16 @@ function Composer({
           placeholder={placeholder}
           value={memory.draft}
           onChange={(ev) => update({ draft: ev.target.value })}
-          onKeyDown={(ev) =>
+          onKeyDown={(ev) => {
+            // Escape twice stops the running turn; the draft stays.
+            if (ev.key === "Escape" && running && !ev.nativeEvent.isComposing) {
+              ev.preventDefault();
+              // A held key repeats; stopping takes a second, separate press.
+              if (ev.repeat) return;
+              setStopArmed(!stopArmed);
+              if (stopArmed) stop();
+              return;
+            }
             messageKey(
               ev,
               s.readOnly
@@ -3984,8 +4259,8 @@ function Composer({
                 nextCaret.current = caret;
                 update({ draft });
               },
-            )
-          }
+            );
+          }}
         />
         {collapsed && (
           // One line of the draft that ends in an ellipsis when there is more;
@@ -4031,12 +4306,10 @@ function Composer({
               type="button"
               title={
                 s.activeExecutionId
-                  ? undefined
-                  : "Hold the queued turn; Resume starts it later"
+                  ? "Stop the running turn (Esc Esc)"
+                  : "Hold the queued turn; Resume starts it later (Esc Esc)"
               }
-              onClick={() =>
-                void action(() => api(path + "/interrupt", "POST"))
-              }
+              onClick={stop}
             >
               <Icon icon={Square} /> Stop
             </button>
@@ -4293,8 +4566,47 @@ function Workbench({
     width: number;
     available: number;
   } | null>(null);
+  const tabsId = useId();
   const update = (value: Partial<WorkbenchMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
+  // What the session shows is a place to come back to.
+  useEffect(
+    () =>
+      visit({
+        session: s.id,
+        panel: memory.panel,
+        artifactKey: memory.artifactKey,
+        artifactVersionId: memory.artifactVersionId,
+        file: memory.file,
+        mobile: memory.mobile,
+      }),
+    [
+      memory.panel,
+      memory.artifactKey,
+      memory.artifactVersionId,
+      memory.file,
+      memory.mobile,
+    ],
+  );
+  useEffect(
+    () =>
+      onPlace((place) => {
+        if (place.session !== s.id || place.panel === undefined) return;
+        update({
+          panel: place.panel as Panel,
+          artifactKey: place.artifactKey,
+          artifactVersionId: place.artifactVersionId,
+          file: place.file,
+          mobile: place.mobile || "conversation",
+        });
+      }),
+    [],
+  );
+  useEffect(() => {
+    // An archived session has no message box; its conversation takes the keys.
+    if (s.archivedAt && desktop() && !document.querySelector("dialog[open]"))
+      conversation.current?.focus({ preventScroll: true });
+  }, []);
   useEffect(() => {
     // Preserve the draft and mode owned by Composer during panel/scroll updates.
     localStorage.setItem(
@@ -4480,14 +4792,19 @@ function Workbench({
           <button
             className="icon-only"
             aria-label={s.archivedAt ? "Restore session" : "Archive session"}
+            aria-keyshortcuts={
+              s.archivedAt
+                ? undefined
+                : mac
+                  ? "Meta+Alt+Backspace"
+                  : "Control+Alt+Backspace"
+            }
             title={
               s.archivedAt
                 ? "Restore session"
                 : s.activeExecutionId || s.writer
-                  ? "Stop the running turn and release control before archiving"
-                  : s.status === "queued"
-                    ? "Archive session; its queued turn waits until you restore and resume it"
-                    : "Archive session"
+                  ? archiveBlocked
+                  : `${s.status === "queued" ? "Archive session; its queued turn waits until you restore and resume it" : "Archive session"} (${archiveKey})`
             }
             disabled={!s.archivedAt && (!!s.activeExecutionId || !!s.writer)}
             onClick={() => void archive(!s.archivedAt)}
@@ -4861,11 +5178,34 @@ function Workbench({
           aria-label="Supporting panel"
         >
           <header className="panel-tabs">
-            <div role="tablist" aria-label="Supporting tools">
+            <div
+              role="tablist"
+              aria-label="Supporting tools"
+              onKeyDown={(event) => {
+                const at = tabs.findIndex((t) => t.id === panel);
+                const next =
+                  event.key === "ArrowRight"
+                    ? (at + 1) % tabs.length
+                    : event.key === "ArrowLeft"
+                      ? (at - 1 + tabs.length) % tabs.length
+                      : event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? tabs.length - 1
+                          : -1;
+                if (next < 0) return;
+                event.preventDefault();
+                select(tabs[next].id);
+                document.getElementById(`${tabsId}-${tabs[next].id}`)?.focus();
+              }}
+            >
               {tabs.map((t) => (
                 <button
                   role="tab"
+                  id={`${tabsId}-${t.id}`}
                   aria-selected={panel === t.id}
+                  aria-controls={`${tabsId}-panel`}
+                  tabIndex={panel === t.id ? 0 : -1}
                   key={t.id}
                   onClick={() => select(t.id)}
                 >
@@ -4874,7 +5214,12 @@ function Workbench({
               ))}
             </div>
           </header>
-          <div className="panel-content">
+          <div
+            className="panel-content"
+            role="tabpanel"
+            id={`${tabsId}-panel`}
+            aria-labelledby={`${tabsId}-${panel}`}
+          >
             <Suspense fallback={<div className="loading">Opening tool…</div>}>
               {panel === "preview" && (
                 <div className="preview-panel">
@@ -6199,7 +6544,9 @@ function PopoverMenu({
           event.currentTarget.open = false;
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && event.currentTarget.open) {
+          // Handled here, so it does not also move focus to the message.
+          event.preventDefault();
           event.currentTarget.open = false;
           event.currentTarget.querySelector("summary")?.focus();
         }
@@ -6289,6 +6636,31 @@ function ReviewActions({
     </>
   );
 }
+const archiveBlocked =
+  "Stop the running turn and release control before archiving";
+/** Whether the session can merge to its base branch now, and if not, why. */
+function mergeAvailability(view: SessionView, project: Project) {
+  const s = view.session;
+  const { branch, busy, delivering } = deliveryState(view, project);
+  const recovery = deliveryRecovery(view);
+  const blocked = s.readOnly
+    ? "The session is locked read-only"
+    : !s.repositoryId
+      ? "The session has no repository"
+      : mergedToMain(view) === "current"
+        ? `Already on ${branch}; make new changes to merge again`
+        : delivering
+          ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
+          : busy
+            ? "Merging waits until the running turn finishes"
+            : undefined;
+  return {
+    blocked,
+    title:
+      blocked ||
+      `Integrate GitHub ${branch}, review changed code, and push to ${branch}`,
+  };
+}
 function DeliveryActions({
   path,
   view,
@@ -6300,10 +6672,8 @@ function DeliveryActions({
   project: Project;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
-  const s = view.session;
-  const { branch, busy, delivering } = deliveryState(view, project);
-  const onMain = mergedToMain(view) === "current";
-  const recovery = deliveryRecovery(view);
+  const { branch } = deliveryState(view, project);
+  const merge = mergeAvailability(view, project);
   return (
     <div className="delivery-actions">
       <PopoverMenu
@@ -6325,14 +6695,9 @@ function DeliveryActions({
       <button
         className="merge-main"
         aria-label={`Merge to ${branch}`}
-        title={
-          onMain
-            ? `Already on ${branch}; make new changes to merge again`
-            : delivering
-              ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
-              : `Integrate GitHub ${branch}, review changed code, and push to ${branch}`
-        }
-        disabled={s.readOnly || !s.repositoryId || busy || delivering || onMain}
+        aria-keyshortcuts={mac ? "Meta+Shift+Enter" : "Control+Shift+Enter"}
+        title={`${merge.title} (${mergeKey})`}
+        disabled={!!merge.blocked}
         onClick={() =>
           void action(() => api(path + "/merge", "POST", { requestId: uuid() }))
         }
@@ -6817,15 +7182,27 @@ function Files({
       .catch((e) => setFileError(e.message));
   }, [path, s.writer, memory.showIgnored, prepared]);
   useEffect(() => {
-    if (!memory.file || !prepared) return;
+    // Going back to no chosen file shows none, not the last one opened.
+    if (!memory.file) {
+      setFile(undefined);
+      setContent("");
+      return;
+    }
+    if (!prepared) return;
     if (file?.path === memory.file && file.version === "missing") return;
+    // A file chosen meanwhile, or none, wins over this one arriving late.
+    let chosen = true;
     void api(path + "/file?path=" + encodeURIComponent(memory.file))
       .then((v) => {
+        if (!chosen) return;
         setFile(v);
         setContent(localStorage.getItem(`file:${s.id}:${v.path}`) ?? v.content);
         setFileError("");
       })
-      .catch((e) => setFileError(e.message));
+      .catch((e) => chosen && setFileError(e.message));
+    return () => {
+      chosen = false;
+    };
   }, [memory.file, prepared]);
   if (!prepared)
     return (
