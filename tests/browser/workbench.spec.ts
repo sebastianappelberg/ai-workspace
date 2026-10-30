@@ -4510,15 +4510,18 @@ test("turn notifications fire only for sessions the owner is not looking at", as
   baseURL,
 }) => {
   const headers = { origin: baseURL! };
-  await page.addInitScript(() => {
+  // Every tab of the browser gets the same stand-in, which keeps a grant.
+  await page.context().addInitScript(() => {
     const w = window as any;
     w.shown = [];
     w.focused = true;
     Document.prototype.hasFocus = () => w.focused;
     w.Notification = class {
-      static permission = "default";
-      static requestPermission = async () =>
-        (w.Notification.permission = "granted");
+      static permission = localStorage.getItem("granted") ?? "default";
+      static requestPermission = async () => {
+        localStorage.setItem("granted", "granted");
+        return (w.Notification.permission = "granted");
+      };
       onclick?: () => void;
       constructor(title: string, options: NotificationOptions) {
         w.shown.push(this);
@@ -4607,6 +4610,34 @@ test("turn notifications fire only for sessions the owner is not looking at", as
       body: "Agent has a question",
       tag: `turn:${watched.id}`,
     });
+
+  // With a second tab open, a turn end notifies in only one of them.
+  const other = await page.context().newPage();
+  await other.goto("/");
+  await expect(
+    other.getByRole("button", { name: watched.title, exact: true }).first(),
+  ).toBeVisible();
+  await other.evaluate(() => {
+    (window as any).focused = false;
+    dispatchEvent(new Event("blur"));
+  });
+  await request.post(`/api/sessions/${watched.id}/messages`, {
+    headers,
+    data: { content: "The first one", mode: "build", requestId: "answer" },
+  });
+  await expect(other.locator(".status-pill .status-dot")).toHaveClass(/queued/);
+  await step(watched.id, { output: "Answered" });
+  const finished = async () =>
+    [
+      ...(await shown()),
+      ...(await other.evaluate(() =>
+        (window as any).shown.map(({ body }: any) => ({ body })),
+      )),
+    ].filter(({ body }) => body === "Turn finished");
+  await expect.poll(async () => (await finished()).length).toBe(2);
+  await page.waitForTimeout(500);
+  expect(await finished()).toHaveLength(2);
+  await other.close();
 
   // Clicking a notification opens its session.
   await page.evaluate(() => (window as any).shown[0].onclick());

@@ -80,19 +80,61 @@ export function turnWatcher(open: (id: string) => void) {
       const body = turnNotification(before.get(s.id), s);
       if (!body) continue;
       if (focusedSession() === s.id) continue;
-      try {
-        // One notification per session: other tabs and later turns replace it.
-        const n = new Notification(s.title, { body, tag: turnTag(s.id) });
-        n.onclick = () => {
-          window.focus();
-          open(s.id);
-          n.close();
-        };
-      } catch {
-        // Some mobile browsers only show notifications from a service worker.
-      }
+      void claim(s).then((mine) => {
+        if (!mine) return;
+        try {
+          // One notification per session: later turns replace it.
+          const n = new Notification(s.title, { body, tag: turnTag(s.id) });
+          n.onclick = () => {
+            window.focus();
+            open(s.id);
+            n.close();
+          };
+        } catch {
+          // Some mobile browsers only show notifications from a service worker.
+        }
+      });
     }
   };
+}
+
+// Every open tab sees a turn end, but only the first to claim it notifies:
+// replacing a notification by its tag still alerts again in some browsers,
+// such as Firefox on Windows. Tabs read their own state snapshots, so a later
+// change to the session can give them different updatedAt values; the same
+// status shortly after counts as the same turn end.
+const shownKey = "turn-notifications:shown",
+  sameTurnEnd = 5_000,
+  shownFor = 3_600_000;
+type Shown = Record<string, { status: string; updatedAt: string; at: number }>;
+async function claim(s: Session) {
+  const decide = () => {
+    let shown: Shown = {};
+    try {
+      shown = JSON.parse(localStorage.getItem(shownKey) ?? "{}");
+    } catch {}
+    const now = Date.now(),
+      last = shown[s.id];
+    if (
+      last &&
+      (last.updatedAt === s.updatedAt ||
+        (last.status === s.status && now - last.at < sameTurnEnd))
+    )
+      return false;
+    for (const [id, entry] of Object.entries(shown))
+      if (now - entry.at > shownFor) delete shown[id];
+    shown[s.id] = { status: s.status, updatedAt: s.updatedAt, at: now };
+    localStorage.setItem(shownKey, JSON.stringify(shown));
+    return true;
+  };
+  try {
+    // Without Web Locks each tab still decides alone, which mostly holds.
+    return await (navigator.locks
+      ? navigator.locks.request(shownKey, decide)
+      : decide());
+  } catch {
+    return true;
+  }
 }
 
 addEventListener("focus", reportFocus);
