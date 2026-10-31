@@ -340,9 +340,18 @@ async function start(develop = false) {
       exitCode = 1;
       void shutdown();
     });
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       if (stopping || updating || replaced.has(child)) return;
       // While developing, a crash is usually a half-saved edit: wait for the fix.
+      // A signal from outside, such as the out-of-memory killer in a memory-
+      // limited preview, is not the code's fault, so the service comes back.
+      if (develop && signal) {
+        console.error(`${name} was stopped by ${signal}; restarting it.`);
+        setTimeout(() => {
+          if (app === child) void restartApp("after it was stopped");
+        }, 2000);
+        return;
+      }
       if (develop) {
         console.error(
           `${name} stopped (${code}). It restarts after the next code change.`,
@@ -437,7 +446,7 @@ async function start(develop = false) {
     (lifecycle = lifecycle.then(fn).catch((error) => {
       console.error(describe(error));
     }));
-  const restartApp = () =>
+  const restartApp = (reason = "with the changed code") =>
     serialized(async () => {
       if (running(app)) {
         replaced.add(app);
@@ -447,7 +456,7 @@ async function start(develop = false) {
       startApp();
       if (notice && (await healthy(app, 600)))
         app!.send({ type: "host-update", notice });
-      console.log("Application restarted with the changed code.");
+      console.log(`Application restarted ${reason}.`);
     });
   let draining = false;
   const restartWorker = () => {

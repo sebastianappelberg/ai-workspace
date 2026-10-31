@@ -3681,7 +3681,16 @@ function SettingsDialog({
         </div>
         <section className="settings-section github-settings">
           <h3>GitHub</h3>
-          <p role="status" aria-live="polite" aria-atomic="true">
+          <p
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={
+              state.github.status === "error" && !githubPending
+                ? "error-text"
+                : undefined
+            }
+          >
             {githubProgress}
           </p>
           {state.github.status === "awaiting_authorization" && (
