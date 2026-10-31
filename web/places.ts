@@ -4,8 +4,10 @@
  * an entry. The address never changes; an entry's state is the place.
  */
 export type Place = {
-  /** Unset on the overview. */
+  /** Unset on the overview and on a project's page. */
   session?: string;
+  /** A project's page; its tab is the panel. */
+  project?: string;
   panel?: string;
   artifactKey?: string;
   artifactVersionId?: string;
@@ -15,6 +17,7 @@ export type Place = {
 };
 const fields = [
   "session",
+  "project",
   "panel",
   "artifactKey",
   "artifactVersionId",
@@ -28,27 +31,30 @@ export const currentPlace = (): Place | undefined => history.state?.place;
 export function replacePlace(place: Place) {
   history.replaceState({ ...history.state, place }, "");
 }
-// Moves within a session moments apart, such as arrowing across the panel
-// tabs, are one step.
-let lastMove = { session: undefined as string | undefined, at: 0 };
+// Moves within a session or a project's page moments apart, such as arrowing
+// across the panel tabs, are one step.
+let lastMove = { place: undefined as string | undefined, at: 0 };
+const placeKey = (place: Place) =>
+  place.session ? `session:${place.session}` : `project:${place.project}`;
 /**
  * Records that the owner is at a place. A session alone completes nothing
  * when that session is already the entry's; the first full place of a
- * session just opened completes its entry instead of adding one.
+ * session just opened completes its entry instead of adding one. A project's
+ * page is a place of its own, like a session.
  */
 export function visit(place: Place) {
   const current = currentPlace();
   if (current && same(current, place)) return;
   if (!current) return replacePlace(place);
-  if (current.session !== place.session) {
-    lastMove = { session: undefined, at: 0 };
+  if (current.session !== place.session || current.project !== place.project) {
+    lastMove = { place: undefined, at: 0 };
     return history.pushState({ place }, "");
   }
   if (place.panel === undefined) return;
   if (current.panel === undefined) return replacePlace(place);
   const now = Date.now(),
-    recent = lastMove.session === place.session && now - lastMove.at < 1000;
-  lastMove = { session: place.session, at: now };
+    recent = lastMove.place === placeKey(place) && now - lastMove.at < 1000;
+  lastMove = { place: placeKey(place), at: now };
   if (recent) replacePlace(place);
   else history.pushState({ place }, "");
 }
@@ -56,7 +62,7 @@ export function visit(place: Place) {
 export function onPlace(listener: (place: Place) => void) {
   const pop = (event: PopStateEvent) => {
     const place = event.state?.place as Place | undefined;
-    lastMove = { session: undefined, at: 0 };
+    lastMove = { place: undefined, at: 0 };
     if (place) listener(place);
   };
   window.addEventListener("popstate", pop);

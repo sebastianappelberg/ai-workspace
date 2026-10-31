@@ -112,7 +112,7 @@ button.new-button,
 button.project-start,
 .switch-results > button,
 button.session-link,
-.project-sessions button {
+button.project-session {
   justify-content: flex-start;
 }
 .sidebar-toggle .ui-icon {
@@ -598,27 +598,47 @@ button.nav-toggle {
   margin: 13px 0 23px;
   overflow-wrap: anywhere;
 }
-.project-sessions button {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 9px;
-  border: 0;
-  background: none;
-  padding: 9px 0;
-  font-size: 12px;
-  text-align: left;
+/* The card's name stretches over the card: all of it opens the project. */
+.project-card {
+  position: relative;
 }
-.project-sessions button > span:nth-child(2) {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.project-card h3 button.project-card-open {
+  font: inherit;
+  color: inherit;
 }
-.project-sessions small {
-  margin-left: auto;
-  font-size: 10px;
+.project-card-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+}
+.project-card-open:focus-visible {
+  outline: none;
+}
+.project-card:has(.project-card-open:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (hover: hover) {
+  .project-card:has(.project-card-open:hover) {
+    border-color: var(--line-strong);
+  }
+}
+.project-card header > .ui-icon {
+  width: 16px;
+  height: 16px;
   color: var(--faint);
+  flex-shrink: 0;
+}
+.project-card > p.project-card-summary {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: -12px;
+}
+/* Starting a session stays its own button above the stretched name. */
+.project-card .project-start {
+  position: relative;
+  z-index: 1;
 }
 .project-start {
   font-size: 11px;
@@ -3387,4 +3407,167 @@ dialog .inline + details {
 .toast-close .ui-icon {
   width: 16px;
   height: 16px;
+}
+/* A project's page (web/Project.tsx). */
+.project-page-header {
+  margin-bottom: 24px;
+}
+.project-page-header .project-icon {
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  font-size: 15px;
+}
+.project-page-header .workspace-mark {
+  width: 18px;
+  height: 18px;
+}
+.project-page-title {
+  flex: 1;
+  min-width: 0;
+}
+.project-page-title h1 {
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: -0.8px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-page-title p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+.project-page-header .primary {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 11px 16px;
+  font-size: 13px;
+  gap: 8px;
+}
+.project-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 22px;
+  overflow-x: auto;
+}
+.project-tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.project-tabs button[aria-selected="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+.project-section {
+  font-size: 13px;
+}
+.project-sessions-list .segmented {
+  margin: 0 0 14px;
+}
+.project-sessions-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.project-sessions-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px 0 0;
+}
+.project-sessions-list li + li {
+  border-top: 1px solid var(--line);
+}
+button.project-session {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  padding: 13px 16px;
+  font-size: 13px;
+  text-align: left;
+}
+.project-session > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-session small {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--faint);
+}
+.project-sessions-list li > button:not(.project-session) {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 5px 8px;
+}
+.project-sessions-list li > button.icon-only .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.project-sessions-list .text-button {
+  margin-top: 10px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 4px 0;
+  font-size: 12px;
+}
+.project-settings {
+  max-width: 720px;
+}
+.project-settings .dialog-actions {
+  align-items: center;
+  position: sticky;
+  bottom: 0;
+  padding: 12px 0;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+.save-state {
+  font-size: 12px;
+  color: var(--muted);
+}
+.document-history pre,
+.project-diagnostics pre {
+  max-height: 480px;
+  overflow: auto;
+}
+.project-diagnostics > button {
+  font-size: 12px;
+}
+@media (max-width: 600px) {
+  .project-page-title h1 {
+    font-size: 22px;
+  }
+  .project-page-header .primary {
+    padding: 9px 12px;
+  }
+  .project-page-header .project-icon {
+    display: none;
+  }
+  .project-session small {
+    display: none;
+  }
 }

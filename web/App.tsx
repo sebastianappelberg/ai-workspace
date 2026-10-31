@@ -39,7 +39,6 @@ import {
   Orbit,
   Undo2,
   Check,
-  type LucideIcon,
 } from "lucide-react";
 import type {
   Project,
@@ -105,7 +104,20 @@ import {
   usePush,
   useTurnNotifications,
 } from "./notifications.ts";
-import { currentPlace, onPlace, replacePlace, visit } from "./places.ts";
+import {
+  currentPlace,
+  onPlace,
+  replacePlace,
+  visit,
+  type Place,
+} from "./places.ts";
+import { api, ApiError, Icon } from "./ui.tsx";
+import {
+  ProjectPage,
+  isProjectTab,
+  repositorySummary,
+  type ProjectTab,
+} from "./Project.tsx";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -271,23 +283,6 @@ const attentionLabel = (status: Session["status"]) =>
     : status === "review"
       ? "Ready to review"
       : "Work is blocked";
-function Icon({
-  icon: Component,
-  className = "",
-}: {
-  icon: LucideIcon;
-  className?: string;
-}) {
-  return (
-    <Component
-      className={`ui-icon ${className}`}
-      size={20}
-      strokeWidth={1.8}
-      aria-hidden="true"
-      focusable="false"
-    />
-  );
-}
 /** A native select with the workbench chevron, so it looks the same in every
  *  browser instead of using each platform's own arrow. */
 function Select({ className = "", ...props }: ComponentProps<"select">) {
@@ -344,29 +339,6 @@ function operationLine(op: NonNullable<Environment["operation"]>) {
   const [running, failed] = operationNames[op.kind];
   if (op.status !== "failed") return running;
   return op.error ? `${failed}: ${op.error.split("\n", 1)[0]}` : failed;
-}
-class ApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-  }
-}
-export async function api<T = any>(
-  path: string,
-  method = "GET",
-  body?: unknown,
-): Promise<T> {
-  const r = await fetch(`/api${path}`, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const value = await r.json();
-  if (!r.ok)
-    throw new ApiError(value.error || `Request failed (${r.status})`, r.status);
-  return value;
 }
 function signInHref(sessionId?: string) {
   const back = new URL(location.href);
@@ -486,6 +458,36 @@ function Modal({
   );
 }
 const narrowScreen = window.matchMedia("(max-width: 600px)");
+/** A project card's line about its sessions in the overview. */
+function projectSummary(sessions: Session[]) {
+  if (!sessions.length) return "No active sessions";
+  const count = (status: Session["status"]) =>
+      sessions.filter((s) => s.status === status).length,
+    working = count("working"),
+    queued = count("queued"),
+    waiting = sessions.filter((s) =>
+      ["question", "blocked", "review"].includes(s.status),
+    ).length,
+    last = sessions
+      .map((s) => s.lastInteractionAt)
+      .sort()
+      .at(-1)!;
+  return [
+    `${sessions.length} active session${sessions.length === 1 ? "" : "s"}`,
+    working && `${working} running`,
+    queued && `${queued} queued`,
+    waiting && `${waiting} waiting for you`,
+    `last active ${new Date(last).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+/** The project page a place shows, if it shows one. */
+function projectPlace(place?: Place) {
+  if (!place?.project || place.session) return undefined;
+  const tab: ProjectTab = isProjectTab(place.panel) ? place.panel : "sessions";
+  return { id: place.project, tab };
+}
 function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   return (
     <button
@@ -652,6 +654,13 @@ export default function App() {
         linkedSession || localStorage.getItem("selected-session") || undefined,
     ),
     [view, setView] = useState<SessionView>(),
+    // The project whose page shows when no session is open.
+    [opened, setOpened] = useState<{ id: string; tab: ProjectTab } | undefined>(
+      () =>
+        linkedSession || localStorage.getItem("selected-session")
+          ? undefined
+          : projectPlace(currentPlace()),
+    ),
     [error, setError] = useState(""),
     [dialog, setDialog] = useState<
       "launch" | "settings" | "project" | "quota" | null
@@ -933,7 +942,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     setFocusedSession(selected);
-    visit({ session: selected });
+    if (selected) visit({ session: selected });
     if (selected) {
       localStorage.setItem("selected-session", selected);
       localStorage.setItem(
@@ -958,6 +967,11 @@ export default function App() {
     if (selected)
       void load(selected).catch((error) => sessionLoadFailed(selected, error));
   }, [selected]);
+  // Without an open session, the place is a project's page or the overview.
+  useEffect(() => {
+    if (!selected)
+      visit(opened ? { project: opened.id, panel: opened.tab } : {});
+  }, [selected, opened?.id, opened?.tab]);
   // Viewing a session's project makes it the one new work starts in.
   useEffect(() => {
     if (view && view.session.id === selected)
@@ -999,6 +1013,7 @@ export default function App() {
         setDialog(null);
         setNavOpen(false);
         setComposing(undefined);
+        setOpened(place.session ? undefined : projectPlace(place));
         if (place.session === selectedRef.current) return;
         if (place.session && place.panel !== undefined) {
           const { session, ...shown } = place;
@@ -1015,7 +1030,15 @@ export default function App() {
   );
   // Names each history entry after its session, so the browser's list of
   // them reads as the places they are.
-  const title = view?.session.id === selected ? view?.session.title : "";
+  const openedProject =
+    !selected && opened
+      ? state?.projects.find((p) => p.id === opened.id)
+      : undefined;
+  const title = selected
+    ? view?.session.id === selected
+      ? view.session.title
+      : ""
+    : openedProject?.name || "";
   useEffect(() => {
     document.title = title ? `${title} · Workbench` : appTitle;
   }, [title]);
@@ -1115,6 +1138,16 @@ export default function App() {
     const cached = views.current.get(id);
     if (cached) setView(cached);
     setSelected(id);
+    setOpened(undefined);
+    setDialog(null);
+    setNavOpen(false);
+    setComposing(undefined);
+  }
+  /** Opens a project's page, on its sessions unless another section is named. */
+  function openProject(id: string, tab: ProjectTab = "sessions") {
+    clearTimeout(prefetchTimer.current);
+    setSelected(undefined);
+    setOpened({ id, tab });
     setDialog(null);
     setNavOpen(false);
     setComposing(undefined);
@@ -1277,6 +1310,7 @@ export default function App() {
             aria-label="Workbench"
             onClick={() => {
               setSelected(undefined);
+              setOpened(undefined);
               setComposing(undefined);
             }}
           >
@@ -1356,10 +1390,10 @@ export default function App() {
                       ? "Workspace: sessions that see and act on every project"
                       : p.name
                   }
-                  onClick={() => {
-                    setProjectId(p.id);
-                    setDialog("project");
-                  }}
+                  aria-current={
+                    !selected && opened?.id === p.id ? "page" : undefined
+                  }
+                  onClick={() => openProject(p.id)}
                 >
                   {p.scope ? (
                     <Icon icon={Orbit} className="workspace-mark" />
@@ -1493,6 +1527,63 @@ export default function App() {
             onClose={() => setComposing(undefined)}
             nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
           />
+        ) : !selected && opened ? (
+          openedProject ? (
+            <ProjectPage
+              key={openedProject.id}
+              project={openedProject}
+              tab={opened.tab}
+              setTab={(tab) => setOpened({ id: openedProject.id, tab })}
+              active={state!.sessions.filter(
+                (s) => s.projectId === openedProject.id,
+              )}
+              changed={state!.sessions
+                .filter((s) => s.projectId === openedProject.id)
+                .map(
+                  (s) =>
+                    `${s.id}:${s.status}:${s.title}:${s.lastInteractionAt}:${s.activeExecutionId || ""}:${s.writer || ""}`,
+                )
+                .join()}
+              dot={(s) => <StatusDot session={s} state={state!} />}
+              open={choose}
+              launch={() => launch(openedProject.id)}
+              action={action}
+              nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
+              settings={
+                <ProjectSetup
+                  layout="page"
+                  project={openedProject}
+                  projects={state!.projects}
+                  github={state!.github}
+                  onClose={() => {}}
+                  onDone={() => void refresh()}
+                  archive={async () => {
+                    await api(`/projects/${openedProject.id}/archive`, "POST");
+                    setOpened(undefined);
+                    await refresh();
+                  }}
+                  save={async (b) => {
+                    const p = await api<Project>(
+                      `/projects/${openedProject.id}`,
+                      "PATCH",
+                      b,
+                    );
+                    await refresh();
+                    return p;
+                  }}
+                />
+              }
+            />
+          ) : state ? (
+            <div className="loading">
+              <p>This project is archived or no longer exists.</p>
+              <button onClick={() => setOpened(undefined)}>
+                Back to the overview
+              </button>
+            </div>
+          ) : (
+            <div className="loading">Opening project…</div>
+          )
         ) : !selected ? (
           <div className="overview">
             <header className="overview-header">
@@ -1596,47 +1687,28 @@ export default function App() {
                 <article className="project-card" key={p.id}>
                   <header>
                     <div>
-                      <span className="project-icon">
+                      <span className="project-icon" aria-hidden="true">
                         {p.name[0].toUpperCase()}
                       </span>
-                      <h3>{p.name}</h3>
-                    </div>
-                    <button
-                      onClick={() => {
-                        setProjectId(p.id);
-                        setDialog("project");
-                      }}
-                      aria-label={`Set up ${p.name}`}
-                    >
-                      <Icon icon={MoreHorizontal} />
-                    </button>
-                  </header>
-                  <p>
-                    {p.repositoryCreation &&
-                    p.repositoryCreation.status !== "succeeded"
-                      ? p.repositoryCreation.status === "failed"
-                        ? "Repository setup needs attention"
-                        : "Creating repository…"
-                      : p.repositories.length
-                        ? p.repositories.map((r) => r.name).join(", ")
-                        : "No repository connected"}
-                  </p>
-                  <div className="project-sessions">
-                    {state!.sessions
-                      .filter((s) => s.projectId === p.id)
-                      .slice(0, 4)
-                      .map((s) => (
+                      <h3>
+                        {/* The whole card opens the project's page. */}
                         <button
-                          key={s.id}
-                          onClick={() => choose(s.id)}
-                          {...prefetch(s.id)}
+                          className="project-card-open"
+                          aria-label={`Open ${p.name}`}
+                          onClick={() => openProject(p.id)}
                         >
-                          <StatusDot session={s} state={state!} />
-                          <span>{s.title}</span>
-                          <small>{s.status}</small>
+                          {p.name}
                         </button>
-                      ))}
-                  </div>
+                      </h3>
+                    </div>
+                    <Icon icon={ArrowRight} />
+                  </header>
+                  <p>{repositorySummary(p)}</p>
+                  <p className="project-card-summary">
+                    {projectSummary(
+                      state!.sessions.filter((s) => s.projectId === p.id),
+                    )}
+                  </p>
                   <button
                     className="project-start"
                     disabled={
@@ -1668,10 +1740,7 @@ export default function App() {
             state={state!}
             action={action}
             refresh={refresh}
-            setup={() => {
-              setProjectId(project?.id);
-              setDialog("project");
-            }}
+            setup={() => openProject(project.id, "settings")}
             open={choose}
             nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
           />
@@ -1711,23 +1780,17 @@ export default function App() {
           onClose={() => setDialog(null)}
         />
       )}
+      {/* Creating a project; an existing one is set up on its page. */}
       {dialog === "project" && state && (
         <ProjectSetup
-          key={projectId || "new"}
-          project={state.projects.find((p) => p.id === projectId)}
+          key="new"
           projects={state.projects}
           github={state.github}
           onClose={() => setDialog(null)}
-          archive={async () => {
-            await api(`/projects/${projectId}/archive`, "POST");
-            if (view?.session.projectId === projectId) setSelected(undefined);
-            setDialog(null);
-            await refresh();
-          }}
+          onDone={(p) => openProject(p.id)}
+          archive={async () => {}}
           save={async (b) => {
-            const p = projectId
-              ? await api<Project>(`/projects/${projectId}`, "PATCH", b)
-              : await api<Project>("/projects", "POST", b);
+            const p = await api<Project>("/projects", "POST", b);
             await refresh();
             return p;
           }}
@@ -2586,36 +2649,94 @@ function ModelFields({
     </div>
   );
 }
+/** The settings a project's form edits, as they stand in a saved project. */
+const projectFields = (p?: Project) => ({
+  name: p?.name || "",
+  instructions: p?.instructions || "",
+  repos: p?.repositories || [],
+  definition: JSON.stringify(p?.definition || defaultDefinition(), null, 2),
+  docs: p?.documents || [],
+  promote: p?.data?.promoteOnMerge ?? false,
+  engine: p?.allowContainerEngine ?? false,
+});
+/**
+ * A project's settings: a dialog that creates a project, or the Settings
+ * section of an existing project's page.
+ */
 function ProjectSetup({
   project,
   projects,
   github,
+  layout = "dialog",
   onClose,
+  onDone,
   save,
   archive,
 }: {
   project?: Project;
   projects: Project[];
   github: GitHubConnectionState;
+  layout?: "dialog" | "page";
   onClose: () => void;
+  /** The project is saved, with any repository it creates ready. */
+  onDone?: (p: Project) => void;
   save: (b: any) => Promise<Project>;
   archive: () => Promise<void>;
 }) {
-  const [name, setName] = useState(project?.name || ""),
-    [instructions, setInstructions] = useState(project?.instructions || ""),
-    [repos, setRepos] = useState(project?.repositories || []),
+  const page = layout === "page";
+  const [base, setBase] = useState(() => projectFields(project)),
+    [name, setName] = useState(base.name),
+    [instructions, setInstructions] = useState(base.instructions),
+    [repos, setRepos] = useState(base.repos),
     [remote, setRemote] = useState(""),
-    [definition, setDefinition] = useState(
-      JSON.stringify(project?.definition || defaultDefinition(), null, 2),
-    ),
-    [docs, setDocs] = useState(project?.documents || []),
-    [promote, setPromote] = useState(project?.data?.promoteOnMerge ?? false),
-    [engine, setEngine] = useState(project?.allowContainerEngine ?? false),
+    [definition, setDefinition] = useState(base.definition),
+    [docs, setDocs] = useState(base.docs),
+    [promote, setPromote] = useState(base.promote),
+    [engine, setEngine] = useState(base.engine),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [diagnostics, setDiagnostics] = useState(""),
+    [saved, setSaved] = useState(false),
+    [history, setHistory] = useState(""),
     [available, setAvailable] = useState<GitHubRepository[]>(),
     [availableError, setAvailableError] = useState("");
+  // On a page, edits not yet saved; a dialog is saved or cancelled as a whole.
+  const dirty =
+    page &&
+    JSON.stringify({
+      name,
+      instructions,
+      repos,
+      definition,
+      docs,
+      promote,
+      engine,
+    }) !== JSON.stringify(base);
+  /** Shows the project as saved, discarding any edits. */
+  function reset(p: Project) {
+    const f = projectFields(p);
+    setBase(f);
+    setName(f.name);
+    setInstructions(f.instructions);
+    setRepos(f.repos);
+    setDefinition(f.definition);
+    setDocs(f.docs);
+    setPromote(f.promote);
+    setEngine(f.engine);
+    setRemote("");
+    setError("");
+    setCreated(p);
+    if (!p.repositoryCreation || p.repositoryCreation.status === "succeeded")
+      setRepositoryMode("existing");
+  }
+  /** Saving finished: a dialog closes; a page shows what was saved. */
+  function done(p: Project) {
+    if (page) {
+      reset(p);
+      setSaved(true);
+    }
+    if (onDone) onDone(p);
+    else onClose();
+  }
   const [created, setCreated] = useState(project),
     [requestId] = useState(uuid),
     [repositoryMode, setRepositoryMode] = useState<"existing" | "new" | "none">(
@@ -2647,6 +2768,11 @@ function ProjectSetup({
   };
   const waiting =
     creation?.status === "queued" || creation?.status === "running";
+  // A page left open follows changes saved elsewhere, such as the agent
+  // tuning the environment, until the owner starts editing.
+  useEffect(() => {
+    if (page && project && !dirty && !busy && !waiting) reset(project);
+  }, [project?.updatedAt]);
   useEffect(() => {
     if (!created || !waiting) return;
     let current = true;
@@ -2658,7 +2784,7 @@ function ProjectSetup({
         if (!current) return;
         setCreated(p);
         setError("");
-        if (p.repositoryCreation?.status === "succeeded") onClose();
+        if (p.repositoryCreation?.status === "succeeded") done(p);
       } catch (e) {
         if (current) setError((e as Error).message);
       }
@@ -2669,7 +2795,7 @@ function ProjectSetup({
       current = false;
       clearInterval(timer);
     };
-  }, [created?.id, waiting, onClose]);
+  }, [created?.id, waiting]);
   const workspace = !!project?.scope;
   const connected = github.status === "connected";
   // A new project starts from the account's repositories when GitHub is connected.
@@ -2780,618 +2906,531 @@ function ProjectSetup({
         !saved.repositoryCreation ||
         saved.repositoryCreation.status === "succeeded"
       )
-        onClose();
+        done(saved);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
-  return (
-    <Modal
-      title={
-        workspace
-          ? "Workspace setup"
-          : project
-            ? "Project setup"
-            : "Create a project"
-      }
-      onClose={onClose}
-    >
-      <form onSubmit={submit}>
-        <fieldset disabled={busy || waiting} className="project-setup-fields">
-          <label>
-            Name
-            <input
-              autoFocus
-              value={name}
-              disabled={provisioning}
-              onChange={(e) => setName(e.target.value)}
-              required
-            />
-          </label>
-          {workspace ? (
-            <p className="hint">
-              Workspace sessions have no repository. Their agent reads every
-              project and acts through the same controls you use.
-            </p>
-          ) : (
-            <>
-              {!project && (
+  const form = (
+    <form onSubmit={submit}>
+      <fieldset disabled={busy || waiting} className="project-setup-fields">
+        <label>
+          Name
+          <input
+            autoFocus={!page}
+            value={name}
+            disabled={provisioning}
+            onChange={(e) => setName(e.target.value)}
+            required
+          />
+        </label>
+        {workspace ? (
+          <p className="hint">
+            Workspace sessions have no repository. Their agent reads every
+            project and acts through the same controls you use.
+          </p>
+        ) : (
+          <>
+            {!project && (
+              <label>
+                Repository
+                <select
+                  aria-label="Repository source"
+                  value={repositoryMode}
+                  disabled={provisioning}
+                  onChange={(e) =>
+                    setRepositoryMode(e.target.value as typeof repositoryMode)
+                  }
+                >
+                  <option value="existing">Use existing repository</option>
+                  <option value="new" disabled={!!created}>
+                    Create new repository
+                  </option>
+                  <option value="none">Continue without a repository</option>
+                </select>
+              </label>
+            )}
+            {repositoryMode === "new" && (
+              <div>
+                <p className="hint">
+                  {connected
+                    ? `Create under your GitHub account ${creation?.owner || github.login}.`
+                    : "Connect GitHub in Settings before creating a repository."}
+                </p>
                 <label>
-                  Repository
+                  Repository name
+                  <input
+                    required
+                    maxLength={100}
+                    pattern="[A-Za-z0-9_.\-]+"
+                    value={repositoryDetails.name}
+                    disabled={!!creation && creation.step !== "pending"}
+                    onChange={(e) => {
+                      setRepositoryName(e.target.value);
+                      setRepositoryNameEdited(true);
+                    }}
+                  />
+                </label>
+                <label>
+                  Repository description (optional)
+                  <input
+                    maxLength={350}
+                    value={repositoryDescription}
+                    disabled={!!creation && creation.step !== "pending"}
+                    onChange={(e) => setRepositoryDescription(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Visibility
                   <select
-                    aria-label="Repository source"
-                    value={repositoryMode}
-                    disabled={provisioning}
+                    aria-label="Visibility"
+                    value={repositoryPrivate ? "private" : "public"}
+                    disabled={!!creation && creation.step !== "pending"}
                     onChange={(e) =>
-                      setRepositoryMode(e.target.value as typeof repositoryMode)
+                      setRepositoryPrivate(e.target.value === "private")
                     }
                   >
-                    <option value="existing">Use existing repository</option>
-                    <option value="new" disabled={!!created}>
-                      Create new repository
-                    </option>
-                    <option value="none">Continue without a repository</option>
+                    <option value="private">Private</option>
+                    <option value="public">Public</option>
                   </select>
                 </label>
-              )}
-              {repositoryMode === "new" && (
-                <div>
-                  <p className="hint">
-                    {connected
-                      ? `Create under your GitHub account ${creation?.owner || github.login}.`
-                      : "Connect GitHub in Settings before creating a repository."}
-                  </p>
-                  <label>
-                    Repository name
-                    <input
-                      required
-                      maxLength={100}
-                      pattern="[A-Za-z0-9_.\-]+"
-                      value={repositoryDetails.name}
-                      disabled={!!creation && creation.step !== "pending"}
-                      onChange={(e) => {
-                        setRepositoryName(e.target.value);
-                        setRepositoryNameEdited(true);
-                      }}
-                    />
-                  </label>
-                  <label>
-                    Repository description (optional)
-                    <input
-                      maxLength={350}
-                      value={repositoryDescription}
-                      disabled={!!creation && creation.step !== "pending"}
-                      onChange={(e) => setRepositoryDescription(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    Visibility
-                    <select
-                      aria-label="Visibility"
-                      value={repositoryPrivate ? "private" : "public"}
-                      disabled={!!creation && creation.step !== "pending"}
-                      onChange={(e) =>
-                        setRepositoryPrivate(e.target.value === "private")
-                      }
-                    >
-                      <option value="private">Private</option>
-                      <option value="public">Public</option>
-                    </select>
-                  </label>
-                  <p className="hint">
-                    {creation?.owner || github.login || "Your account"}/
-                    {repositoryDetails.name || "repository-name"} · Includes a
-                    README and a main branch.
-                  </p>
-                </div>
-              )}
-              {repositoryMode === "existing" && (
-                <>
-                  <label>Repositories</label>
-                  {repos.map((r) => (
-                    <div className="repository" key={r.id}>
-                      <span>{r.name}</span>
-                      <button
-                        type="button"
-                        aria-label={`Remove ${r.name}`}
-                        onClick={() =>
-                          setRepos(repos.filter((x) => x.id !== r.id))
-                        }
-                      >
-                        <Icon icon={X} />
-                      </button>
-                    </div>
-                  ))}
-                  <div className="inline">
-                    <input
-                      aria-label="GitHub repository"
-                      data-dialog-autofocus={pickFirst || undefined}
-                      // While it holds a search, Escape clears it instead of closing.
-                      data-escape-clears={remote ? "" : undefined}
-                      placeholder={
-                        connected
-                          ? "Search your repositories, owner/repository or URL"
-                          : "owner/repository or GitHub URL"
-                      }
-                      {...(connected && {
-                        role: "combobox",
-                        "aria-expanded": true,
-                        "aria-controls": listId,
-                        "aria-autocomplete": "list" as const,
-                        "aria-activedescendant":
-                          active >= 0 && matches[active]
-                            ? `${listId}-${active}`
-                            : undefined,
-                      })}
-                      value={remote}
-                      onChange={(e) => {
-                        setRemote(e.target.value);
-                        setActive(e.target.value.trim() ? 0 : -1);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                          if (!matches.length) return;
-                          e.preventDefault();
-                          setActive((i) =>
-                            e.key === "ArrowDown"
-                              ? Math.min(i + 1, matches.length - 1)
-                              : Math.max(i - 1, 0),
-                          );
-                        } else if (e.key === "Escape" && remote) {
-                          e.preventDefault();
-                          setRemote("");
-                          setActive(-1);
-                        } else if (e.key === "Enter") {
-                          if (active >= 0 && matches[active]) {
-                            e.preventDefault();
-                            toggle(matches[active]);
-                          } else if (remote.trim()) {
-                            e.preventDefault();
-                            addRepo();
-                          }
-                        }
-                      }}
-                    />
-                    <button type="button" onClick={addRepo}>
-                      Add
-                    </button>
-                  </div>
-                  {connected ? (
-                    <>
-                      <ul
-                        id={listId}
-                        role="listbox"
-                        aria-multiselectable
-                        className="repository-picker"
-                        aria-label={`Repositories for ${github.login}`}
-                        aria-busy={!available && !availableError}
-                      >
-                        {matches.map((r, i) => {
-                          const used = usedBy(r.remote),
-                            added = repos.some((x) => x.remote === r.remote);
-                          return (
-                            <li
-                              key={r.remote}
-                              id={`${listId}-${i}`}
-                              role="option"
-                              aria-selected={added}
-                              className={i === active ? "active" : undefined}
-                              onMouseMove={() => i !== active && setActive(i)}
-                              // Keep focus in the search while clicking a row.
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => toggle(r)}
-                            >
-                              <span>
-                                <strong>{r.name}</strong>
-                                {r.private && <em>Private</em>}
-                                {r.description && (
-                                  <small>{r.description}</small>
-                                )}
-                              </span>
-                              {added ? (
-                                <Icon icon={Check} />
-                              ) : (
-                                used && <small>In {used}</small>
-                              )}
-                            </li>
-                          );
-                        })}
-                        {!matches.length && (
-                          <li
-                            className="repository-picker-note"
-                            role="presentation"
-                          >
-                            {availableError ||
-                              (!available
-                                ? `Loading repositories for ${github.login}…`
-                                : remote.trim()
-                                  ? "No matching repository. Press Enter to add it as owner/repository or a URL."
-                                  : `${github.login} has no repositories yet.`)}
-                          </li>
-                        )}
-                      </ul>
-                    </>
-                  ) : (
-                    <p className="hint">
-                      Connect GitHub in Settings to pick from your repositories.
-                    </p>
-                  )}
-                </>
-              )}
-            </>
-          )}
-          <fieldset disabled={provisioning} className="project-setup-fields">
-            <details open={workspace}>
-              <summary>Instructions and documents</summary>
-              <label>
-                {workspace ? "Workspace instructions" : "Project instructions"}
-                <textarea
-                  rows={5}
-                  value={instructions}
-                  onChange={(e) => setInstructions(e.target.value)}
-                />
-              </label>
-              {docs.map((d) => (
-                <div className="document-edit" key={d.id}>
-                  <input
-                    aria-label="Document name"
-                    value={d.name}
-                    onChange={(e) =>
-                      setDocs(
-                        docs.map((x) =>
-                          x.id === d.id
-                            ? {
-                                ...x,
-                                name: e.target.value,
-                                version: x.version + 1,
-                              }
-                            : x,
-                        ),
-                      )
-                    }
-                  />
-                  <textarea
-                    aria-label={d.name + " content"}
-                    rows={4}
-                    value={d.content}
-                    onChange={(e) =>
-                      setDocs(
-                        docs.map((x) =>
-                          x.id === d.id
-                            ? {
-                                ...x,
-                                content: e.target.value,
-                                version: x.version + 1,
-                              }
-                            : x,
-                        ),
-                      )
-                    }
-                  />
-                  {project && (
+                <p className="hint">
+                  {creation?.owner || github.login || "Your account"}/
+                  {repositoryDetails.name || "repository-name"} · Includes a
+                  README and a main branch.
+                </p>
+              </div>
+            )}
+            {repositoryMode === "existing" && (
+              <>
+                <label>Repositories</label>
+                {repos.map((r) => (
+                  <div className="repository" key={r.id}>
+                    <span>{r.name}</span>
                     <button
                       type="button"
+                      aria-label={`Remove ${r.name}`}
                       onClick={() =>
-                        void api(
-                          `/projects/${project.id}/documents/${d.id}/revisions`,
-                        )
-                          .then((v) =>
-                            setDiagnostics(JSON.stringify(v, null, 2)),
-                          )
-                          .catch((e) => setError(e.message))
+                        setRepos(repos.filter((x) => x.id !== r.id))
                       }
                     >
-                      Document history
+                      <Icon icon={X} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setDocs(docs.filter((x) => x.id !== d.id))}
-                  >
-                    Remove document
+                  </div>
+                ))}
+                <div className="inline">
+                  <input
+                    aria-label="GitHub repository"
+                    data-dialog-autofocus={pickFirst || undefined}
+                    // While it holds a search, Escape clears it instead of closing.
+                    data-escape-clears={remote ? "" : undefined}
+                    placeholder={
+                      connected
+                        ? "Search your repositories, owner/repository or URL"
+                        : "owner/repository or GitHub URL"
+                    }
+                    {...(connected && {
+                      role: "combobox",
+                      "aria-expanded": true,
+                      "aria-controls": listId,
+                      "aria-autocomplete": "list" as const,
+                      "aria-activedescendant":
+                        active >= 0 && matches[active]
+                          ? `${listId}-${active}`
+                          : undefined,
+                    })}
+                    value={remote}
+                    onChange={(e) => {
+                      setRemote(e.target.value);
+                      setActive(e.target.value.trim() ? 0 : -1);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                        if (!matches.length) return;
+                        e.preventDefault();
+                        setActive((i) =>
+                          e.key === "ArrowDown"
+                            ? Math.min(i + 1, matches.length - 1)
+                            : Math.max(i - 1, 0),
+                        );
+                      } else if (e.key === "Escape" && remote) {
+                        e.preventDefault();
+                        setRemote("");
+                        setActive(-1);
+                      } else if (e.key === "Enter") {
+                        if (active >= 0 && matches[active]) {
+                          e.preventDefault();
+                          toggle(matches[active]);
+                        } else if (remote.trim()) {
+                          e.preventDefault();
+                          addRepo();
+                        }
+                      }
+                    }}
+                  />
+                  <button type="button" onClick={addRepo}>
+                    Add
                   </button>
                 </div>
-              ))}
-              <button
-                type="button"
-                onClick={() =>
-                  setDocs([
-                    ...docs,
-                    {
-                      id: uuid(),
-                      name: "Project notes",
-                      content: "",
-                      version: 1,
-                    },
-                  ])
-                }
-              >
-                <Icon icon={Plus} /> Add document
-              </button>
-            </details>
-            {!workspace && (
-              <>
-                <details>
-                  <summary>Environment definition</summary>
-                  <p className="hint">
-                    Setup is inferred from the repository when commands are
-                    empty, and the project’s first Build turn tunes it. Changes
-                    apply to new sessions. Services and data volumes are
-                    isolated per session.
-                  </p>
-                  {project && (
-                    <div className="inline tuning">
-                      <span>
-                        {!project.tuned
-                          ? "Not tuned yet: the next Build turn tunes it."
-                          : `${project.tuned.by === "agent" ? "Tuned by the agent" : "Edited by you"} ${new Date(project.tuned.at).toLocaleString()}${project.tuned.revision ? ` at ${project.tuned.revision.slice(0, 7)}` : ""}. ${
-                              project.tuned.validation?.status === "passed"
-                                ? "Setup, start and the test command passed."
-                                : project.tuned.validation?.status === "flagged"
-                                  ? ""
-                                  : "Not validated yet."
-                            }`}
-                      </span>
-                      {project.tuned?.validation?.status === "flagged" && (
-                        <span className="hint warning">
-                          Flagged
-                          {project.tuned.validation.exitCode !== undefined &&
-                            `: the test command exits with ${project.tuned.validation.exitCode}`}
-                          . {project.tuned.validation.reason} The next Build
-                          turn tries to fix it.
-                        </span>
-                      )}
-                      {project.tuned && (
-                        <button
-                          type="button"
-                          title="Let the next Build turn tune this definition again"
-                          onClick={() =>
-                            void api(
-                              `/projects/${project.id}/retune`,
-                              "POST",
-                            ).catch((e) => setError(e.message))
-                          }
+                {connected ? (
+                  <>
+                    <ul
+                      id={listId}
+                      role="listbox"
+                      aria-multiselectable
+                      className="repository-picker"
+                      aria-label={`Repositories for ${github.login}`}
+                      aria-busy={!available && !availableError}
+                    >
+                      {matches.map((r, i) => {
+                        const used = usedBy(r.remote),
+                          added = repos.some((x) => x.remote === r.remote);
+                        return (
+                          <li
+                            key={r.remote}
+                            id={`${listId}-${i}`}
+                            role="option"
+                            aria-selected={added}
+                            className={i === active ? "active" : undefined}
+                            onMouseMove={() => i !== active && setActive(i)}
+                            // Keep focus in the search while clicking a row.
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => toggle(r)}
+                          >
+                            <span>
+                              <strong>{r.name}</strong>
+                              {r.private && <em>Private</em>}
+                              {r.description && <small>{r.description}</small>}
+                            </span>
+                            {added ? (
+                              <Icon icon={Check} />
+                            ) : (
+                              used && <small>In {used}</small>
+                            )}
+                          </li>
+                        );
+                      })}
+                      {!matches.length && (
+                        <li
+                          className="repository-picker-note"
+                          role="presentation"
                         >
-                          Re-tune environment
-                        </button>
+                          {availableError ||
+                            (!available
+                              ? `Loading repositories for ${github.login}…`
+                              : remote.trim()
+                                ? "No matching repository. Press Enter to add it as owner/repository or a URL."
+                                : `${github.login} has no repositories yet.`)}
+                        </li>
                       )}
-                    </div>
-                  )}
-                  <label>
-                    Versioned environment configuration
-                    <textarea
-                      className="code-input"
-                      rows={16}
-                      value={definition}
-                      onChange={(e) => setDefinition(e.target.value)}
-                    />
-                  </label>
-                  <div className="inline">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDefinition(
-                          JSON.stringify(
-                            {
-                              ...defaultDefinition(),
-                              services: [
-                                {
-                                  name: "db",
-                                  image: "postgres:17-alpine",
-                                  port: 5432,
-                                  user: "postgres",
-                                  environment: {
-                                    POSTGRES_USER: "workbench",
-                                    POSTGRES_PASSWORD: "development",
-                                    POSTGRES_DB: "app",
-                                  },
-                                  volume: "postgres",
-                                  mount: "/var/lib/postgresql/data",
-                                  health: [
-                                    "pg_isready -h 127.0.0.1 -U workbench -d app",
-                                  ],
-                                },
-                              ],
-                              variables: {
-                                DATABASE_URL:
-                                  "postgres://workbench:development@db:5432/app",
-                              },
-                            },
-                            null,
-                            2,
-                          ),
-                        )
-                      }
-                    >
-                      Use PostgreSQL example
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDefinition(
-                          JSON.stringify(
-                            {
-                              ...defaultDefinition(),
-                              services: [
-                                {
-                                  name: "cache",
-                                  image: "redis:8-alpine",
-                                  port: 6379,
-                                  user: "redis",
-                                  environment: {},
-                                  volume: "redis",
-                                  mount: "/data/store",
-                                  health: ["redis-cli ping"],
-                                },
-                              ],
-                              variables: { REDIS_URL: "redis://cache:6379" },
-                            },
-                            null,
-                            2,
-                          ),
-                        )
-                      }
-                    >
-                      Use Redis example
-                    </button>
-                  </div>
-                </details>
-                <details>
-                  <summary>Data and container engine</summary>
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={promote}
-                      onChange={(e) => setPromote(e.target.checked)}
-                    />
-                    Update project data when a session merges to main
-                  </label>
+                    </ul>
+                  </>
+                ) : (
                   <p className="hint">
-                    New sessions start from the project data. Without this, it
-                    changes only when you choose Save as project data in a
-                    session.
+                    Connect GitHub in Settings to pick from your repositories.
                   </p>
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={engine}
-                      onChange={(e) => setEngine(e.target.checked)}
-                    />
-                    Allow a container engine in sessions
-                  </label>
-                  <p className="hint warning">
-                    An environment with <code>"engine": true</code> gets its own
-                    Docker engine, so the application can run containers as it
-                    would locally. Locally that engine is a privileged
-                    container: code in the session effectively gets access to
-                    this computer. Allow it only for projects you trust.
-                  </p>
-                </details>
+                )}
               </>
             )}
-            {project && (
-              <details>
-                <summary>Diagnostics</summary>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void api(`/projects/${project.id}/diagnostics`)
-                      .then((v) => setDiagnostics(JSON.stringify(v, null, 2)))
-                      .catch((e) => setError(e.message))
-                  }
-                >
-                  Refresh diagnostics
-                </button>
-                <pre>
-                  {diagnostics ||
-                    "Diagnostics include recent execution and environment evidence."}
-                </pre>
-              </details>
-            )}
-          </fieldset>
-        </fieldset>
-        {creation && creation.status !== "succeeded" && (
-          <div role={creation.status === "failed" ? "alert" : "status"}>
-            <p>
-              {creation.status === "failed"
-                ? creation.error
-                : creation.step === "initializing"
-                  ? "Preparing the main branch…"
-                  : "Creating GitHub repository…"}
-            </p>
-            {(creation.repository || creation.step === "creating") && (
-              <p>
-                <a
-                  href={
-                    creation.repository?.remote ||
-                    `https://github.com/${creation.owner}/${creation.name}`
-                  }
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Open repository on GitHub
-                </a>
-              </p>
-            )}
-            {creation.status === "failed" && creation.step === "creating" && (
-              <button
-                type="button"
-                disabled={busy || !connected}
-                onClick={async () => {
-                  setBusy(true);
-                  setError("");
-                  try {
-                    setCreated(
-                      await api<Project>(
-                        `/projects/${created!.id}/repository-creation/retry`,
-                        "POST",
-                        { useExisting: true },
+          </>
+        )}
+        <fieldset disabled={provisioning} className="project-setup-fields">
+          <details open={workspace}>
+            <summary>Instructions and documents</summary>
+            <label>
+              {workspace ? "Workspace instructions" : "Project instructions"}
+              <textarea
+                rows={5}
+                value={instructions}
+                onChange={(e) => setInstructions(e.target.value)}
+              />
+            </label>
+            {docs.map((d) => (
+              <div className="document-edit" key={d.id}>
+                <input
+                  aria-label="Document name"
+                  value={d.name}
+                  onChange={(e) =>
+                    setDocs(
+                      docs.map((x) =>
+                        x.id === d.id
+                          ? {
+                              ...x,
+                              name: e.target.value,
+                              version: x.version + 1,
+                            }
+                          : x,
                       ),
-                    );
-                  } catch (e) {
-                    setError((e as Error).message);
-                  } finally {
-                    setBusy(false);
+                    )
                   }
-                }}
-              >
-                Use this repository
-              </button>
-            )}
-            {creation.status === "failed" && (
-              <>
-                {(creation.repository || creation.step === "creating") && (
-                  <p className="hint">
-                    Choosing another repository keeps any repository already
-                    created on GitHub.
-                  </p>
+                />
+                <textarea
+                  aria-label={d.name + " content"}
+                  rows={4}
+                  value={d.content}
+                  onChange={(e) =>
+                    setDocs(
+                      docs.map((x) =>
+                        x.id === d.id
+                          ? {
+                              ...x,
+                              content: e.target.value,
+                              version: x.version + 1,
+                            }
+                          : x,
+                      ),
+                    )
+                  }
+                />
+                {project && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void api(
+                        `/projects/${project.id}/documents/${d.id}/revisions`,
+                      )
+                        .then((v) => setHistory(JSON.stringify(v, null, 2)))
+                        .catch((e) => setError(e.message))
+                    }
+                  >
+                    Document history
+                  </button>
                 )}
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setError("");
-                    try {
-                      setCreated(
-                        await api<Project>(
-                          `/projects/${created!.id}/repository-creation/cancel`,
-                          "POST",
-                        ),
-                      );
-                      setRepositoryMode("existing");
-                    } catch (e) {
-                      setError((e as Error).message);
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
+                  onClick={() => setDocs(docs.filter((x) => x.id !== d.id))}
                 >
-                  Choose another repository
+                  Remove document
                 </button>
-              </>
-            )}
-          </div>
-        )}
-        {error && (
-          <p role="alert" className="error-text">
-            {error}
-          </p>
-        )}
-        <div className="dialog-actions">
-          {project && !workspace && (
+              </div>
+            ))}
             <button
               type="button"
-              className="archive-project"
-              disabled={busy}
-              title="Hide this project and its sessions. Restore it from the overview."
+              onClick={() =>
+                setDocs([
+                  ...docs,
+                  {
+                    id: uuid(),
+                    name: "Project notes",
+                    content: "",
+                    version: 1,
+                  },
+                ])
+              }
+            >
+              <Icon icon={Plus} /> Add document
+            </button>
+            {history && (
+              <div className="document-history">
+                <button type="button" onClick={() => setHistory("")}>
+                  Hide document history
+                </button>
+                <pre>{history}</pre>
+              </div>
+            )}
+          </details>
+          {!workspace && (
+            <>
+              <details>
+                <summary>Environment definition</summary>
+                <p className="hint">
+                  Setup is inferred from the repository when commands are empty,
+                  and the project’s first Build turn tunes it. Changes apply to
+                  new sessions. Services and data volumes are isolated per
+                  session.
+                </p>
+                {project && (
+                  <div className="inline tuning">
+                    <span>
+                      {!project.tuned
+                        ? "Not tuned yet: the next Build turn tunes it."
+                        : `${project.tuned.by === "agent" ? "Tuned by the agent" : "Edited by you"} ${new Date(project.tuned.at).toLocaleString()}${project.tuned.revision ? ` at ${project.tuned.revision.slice(0, 7)}` : ""}. ${
+                            project.tuned.validation?.status === "passed"
+                              ? "Setup, start and the test command passed."
+                              : project.tuned.validation?.status === "flagged"
+                                ? ""
+                                : "Not validated yet."
+                          }`}
+                    </span>
+                    {project.tuned?.validation?.status === "flagged" && (
+                      <span className="hint warning">
+                        Flagged
+                        {project.tuned.validation.exitCode !== undefined &&
+                          `: the test command exits with ${project.tuned.validation.exitCode}`}
+                        . {project.tuned.validation.reason} The next Build turn
+                        tries to fix it.
+                      </span>
+                    )}
+                    {project.tuned && (
+                      <button
+                        type="button"
+                        title="Let the next Build turn tune this definition again"
+                        onClick={() =>
+                          void api(
+                            `/projects/${project.id}/retune`,
+                            "POST",
+                          ).catch((e) => setError(e.message))
+                        }
+                      >
+                        Re-tune environment
+                      </button>
+                    )}
+                  </div>
+                )}
+                <label>
+                  Versioned environment configuration
+                  <textarea
+                    className="code-input"
+                    rows={16}
+                    value={definition}
+                    onChange={(e) => setDefinition(e.target.value)}
+                  />
+                </label>
+                <div className="inline">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDefinition(
+                        JSON.stringify(
+                          {
+                            ...defaultDefinition(),
+                            services: [
+                              {
+                                name: "db",
+                                image: "postgres:17-alpine",
+                                port: 5432,
+                                user: "postgres",
+                                environment: {
+                                  POSTGRES_USER: "workbench",
+                                  POSTGRES_PASSWORD: "development",
+                                  POSTGRES_DB: "app",
+                                },
+                                volume: "postgres",
+                                mount: "/var/lib/postgresql/data",
+                                health: [
+                                  "pg_isready -h 127.0.0.1 -U workbench -d app",
+                                ],
+                              },
+                            ],
+                            variables: {
+                              DATABASE_URL:
+                                "postgres://workbench:development@db:5432/app",
+                            },
+                          },
+                          null,
+                          2,
+                        ),
+                      )
+                    }
+                  >
+                    Use PostgreSQL example
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDefinition(
+                        JSON.stringify(
+                          {
+                            ...defaultDefinition(),
+                            services: [
+                              {
+                                name: "cache",
+                                image: "redis:8-alpine",
+                                port: 6379,
+                                user: "redis",
+                                environment: {},
+                                volume: "redis",
+                                mount: "/data/store",
+                                health: ["redis-cli ping"],
+                              },
+                            ],
+                            variables: { REDIS_URL: "redis://cache:6379" },
+                          },
+                          null,
+                          2,
+                        ),
+                      )
+                    }
+                  >
+                    Use Redis example
+                  </button>
+                </div>
+              </details>
+              <details>
+                <summary>Data and container engine</summary>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={promote}
+                    onChange={(e) => setPromote(e.target.checked)}
+                  />
+                  Update project data when a session merges to main
+                </label>
+                <p className="hint">
+                  New sessions start from the project data. Without this, it
+                  changes only when you choose Save as project data in a
+                  session.
+                </p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={engine}
+                    onChange={(e) => setEngine(e.target.checked)}
+                  />
+                  Allow a container engine in sessions
+                </label>
+                <p className="hint warning">
+                  An environment with <code>"engine": true</code> gets its own
+                  Docker engine, so the application can run containers as it
+                  would locally. Locally that engine is a privileged container:
+                  code in the session effectively gets access to this computer.
+                  Allow it only for projects you trust.
+                </p>
+              </details>
+            </>
+          )}
+        </fieldset>
+      </fieldset>
+      {creation && creation.status !== "succeeded" && (
+        <div role={creation.status === "failed" ? "alert" : "status"}>
+          <p>
+            {creation.status === "failed"
+              ? creation.error
+              : creation.step === "initializing"
+                ? "Preparing the main branch…"
+                : "Creating GitHub repository…"}
+          </p>
+          {(creation.repository || creation.step === "creating") && (
+            <p>
+              <a
+                href={
+                  creation.repository?.remote ||
+                  `https://github.com/${creation.owner}/${creation.name}`
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open repository on GitHub
+              </a>
+            </p>
+          )}
+          {creation.status === "failed" && creation.step === "creating" && (
+            <button
+              type="button"
+              disabled={busy || !connected}
               onClick={async () => {
-                setError("");
                 setBusy(true);
+                setError("");
                 try {
-                  await archive();
+                  setCreated(
+                    await api<Project>(
+                      `/projects/${created!.id}/repository-creation/retry`,
+                      "POST",
+                      { useExisting: true },
+                    ),
+                  );
                 } catch (e) {
                   setError((e as Error).message);
                 } finally {
@@ -3399,33 +3438,124 @@ function ProjectSetup({
                 }
               }}
             >
-              <Icon icon={Archive} /> Archive project
+              Use this repository
             </button>
           )}
+          {creation.status === "failed" && (
+            <>
+              {(creation.repository || creation.step === "creating") && (
+                <p className="hint">
+                  Choosing another repository keeps any repository already
+                  created on GitHub.
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError("");
+                  try {
+                    setCreated(
+                      await api<Project>(
+                        `/projects/${created!.id}/repository-creation/cancel`,
+                        "POST",
+                      ),
+                    );
+                    setRepositoryMode("existing");
+                  } catch (e) {
+                    setError((e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Choose another repository
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      <div className="dialog-actions">
+        {project && !workspace && (
+          <button
+            type="button"
+            className="archive-project"
+            disabled={busy}
+            title="Hide this project and its sessions. Restore it from the overview."
+            onClick={async () => {
+              setError("");
+              setBusy(true);
+              try {
+                await archive();
+              } catch (e) {
+                setError((e as Error).message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <Icon icon={Archive} /> Archive project
+          </button>
+        )}
+        {page ? (
+          <>
+            <span className="save-state" role="status">
+              {dirty ? "Unsaved changes" : saved ? "Saved" : ""}
+            </span>
+            <button
+              type="button"
+              disabled={!dirty || busy}
+              onClick={() => {
+                if (!project) return;
+                reset(project);
+                setSaved(false);
+              }}
+            >
+              Discard changes
+            </button>
+          </>
+        ) : (
           <button type="button" onClick={onClose}>
             Cancel
           </button>
-          <button
-            className="primary"
-            disabled={
-              busy ||
-              waiting ||
-              (repositoryMode === "new" &&
-                (!connected || creation?.step === "creating"))
-            }
-          >
-            {waiting
-              ? "Creating repository…"
-              : busy
-                ? "Saving…"
-                : provisioning
-                  ? "Retry repository setup"
-                  : !project && repositoryMode === "new"
-                    ? "Create project and repository"
-                    : "Save project"}
-          </button>
-        </div>
-      </form>
+        )}
+        <button
+          className="primary"
+          disabled={
+            busy ||
+            waiting ||
+            (page && !dirty && !provisioning) ||
+            (repositoryMode === "new" &&
+              (!connected || creation?.step === "creating"))
+          }
+        >
+          {waiting
+            ? "Creating repository…"
+            : busy
+              ? "Saving…"
+              : provisioning
+                ? "Retry repository setup"
+                : !project && repositoryMode === "new"
+                  ? "Create project and repository"
+                  : "Save project"}
+        </button>
+      </div>
+    </form>
+  );
+  return page ? (
+    <div className="project-settings">{form}</div>
+  ) : (
+    <Modal
+      title={project ? "Project setup" : "Create a project"}
+      onClose={onClose}
+    >
+      {form}
     </Modal>
   );
 }

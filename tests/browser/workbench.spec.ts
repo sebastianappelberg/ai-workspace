@@ -1004,9 +1004,11 @@ test("a connected GitHub account's repositories create a project from the keyboa
     await expect(list.getByRole("option")).toHaveCount(3);
     await search.press("Enter");
     await expect(dialog).toHaveCount(0);
-    await expect(
-      page.locator(".project-card", { hasText: "fixture-owner/orchard" }),
-    ).toContainText("orchard");
+    // A new project opens on its page.
+    await expect(page.locator(".project-page-title")).toContainText("orchard");
+    await expect(page.locator(".project-page-title")).toContainText(
+      "fixture-owner/orchard",
+    );
   } finally {
     await request.delete("/api/github/connect", { headers });
   }
@@ -1986,17 +1988,25 @@ test.describe("phone new session", () => {
     await expect(
       page.getByRole("region", { name: "New session" }),
     ).toBeVisible();
-    // Looking at another project's settings leaves the draft where it was.
+    // Looking at another project's page keeps the draft for later.
     await page.getByRole("button", { name: "Open menu", exact: true }).tap();
     await nav.getByRole("button", { name: "Notebook", exact: true }).tap();
-    await page.getByRole("button", { name: "Close dialog", exact: true }).tap();
-    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Notebook", level: 1 }),
+    ).toBeVisible();
+    await expect(draft).toHaveCount(0);
+    await startIn("Garden");
     await expect(header).toContainText("Garden");
     await expect(message).toHaveValue("Plan a herb spiral\nwith a pond");
-    // Closing goes back to the session, and the draft waits for next time.
+    // Closing goes back to where the owner was, and the draft waits for
+    // next time.
     await page
       .getByRole("button", { name: "Close new session", exact: true })
       .tap();
+    await expect(
+      page.getByRole("heading", { name: "Notebook", level: 1 }),
+    ).toBeVisible();
+    await page.goBack();
     await expect(heading).toBeVisible();
     await page.reload();
     await startIn("Garden");
@@ -2291,10 +2301,12 @@ test.describe("compact screens", () => {
       await page
         .getByRole("button", { name: "Project settings", exact: true })
         .click();
-      const settings = page.getByRole("dialog");
-      await expect(settings).toBeVisible();
-      await settings.getByRole("button", { name: "Close dialog" }).click();
-      await expect(settings).toBeHidden();
+      // It opens the project's page on its settings; Back returns here.
+      await expect(
+        page.getByRole("tab", { name: "Settings", exact: true }),
+      ).toHaveAttribute("aria-selected", "true");
+      await page.goBack();
+      await expect(menu).toBeVisible();
       // A press outside the menu closes it.
       await menu.click();
       await expect(model).toBeVisible();
@@ -4313,15 +4325,20 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
   await nav
     .getByTitle("Workspace: sessions that see and act on every project")
     .click();
-  const dialog = page.getByRole("dialog");
   await expect(
-    dialog.getByRole("heading", { name: "Workspace setup" }),
+    page.getByRole("heading", { name: "Workspace", level: 1 }),
   ).toBeVisible();
-  await expect(dialog.getByLabel("GitHub repository")).toHaveCount(0);
+  await page.getByRole("tab", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("tabpanel");
+  await expect(settings.getByLabel("Workspace instructions")).toBeVisible();
+  await expect(settings.getByLabel("GitHub repository")).toHaveCount(0);
   await expect(
-    dialog.getByRole("button", { name: "Archive project" }),
+    settings.getByText("Environment definition", { exact: true }),
   ).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(
+    settings.getByRole("button", { name: "Archive project" }),
+  ).toHaveCount(0);
+  const dialog = page.getByRole("dialog");
   // New work starts in the project used last: here, the latest session's.
   await page
     .getByRole("button", { name: "Search or start", exact: true })
@@ -4840,6 +4857,11 @@ test("new repository project creation supports private and public repositories",
   try {
     for (const visibility of ["private", "public"]) {
       await page.goto("/");
+      // A reload keeps the page of the project created last; the overview
+      // adds another.
+      await page
+        .getByRole("button", { name: "Workbench", exact: true })
+        .click();
       await page
         .getByRole("button", { name: /^(Add|Create) project$/ })
         .first()
@@ -4869,12 +4891,12 @@ test("new repository project creation supports private and public repositories",
         })
         .click();
       await expect(dialog).toHaveCount(0);
-      const card = page.locator(".project-card", {
-        hasText: `fixture-owner/New-${visibility}-app`,
-      });
-      await expect(card).toBeVisible();
+      // The project opens on its page once its repository is ready.
+      await expect(page.locator(".project-page-title")).toContainText(
+        `fixture-owner/New-${visibility}-app`,
+      );
       await expect(
-        card.getByRole("button", { name: "Start a session" }),
+        page.getByRole("button", { name: "Start a session" }),
       ).toBeEnabled();
       const state = await (await request.get("/api/state")).json();
       const project = state.projects.find(
@@ -4907,7 +4929,7 @@ test("new repository errors retain fields and retry the same project after reope
       .getByRole("button", { name: /^(Add|Create) project$/ })
       .first()
       .click();
-    let dialog = page.getByRole("dialog");
+    const dialog = page.getByRole("dialog");
     await dialog
       .getByLabel("Name", { exact: true })
       .fill("Permission recovery");
@@ -4937,17 +4959,29 @@ test("new repository errors retain fields and retry the same project after reope
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.reload();
     await page
-      .getByRole("button", { name: "Set up Permission recovery", exact: true })
+      .getByRole("button", { name: "Open Permission recovery", exact: true })
       .click();
-    dialog = page.getByRole("dialog");
-    await expect(dialog.getByRole("alert")).toContainText("HTTP 403");
-    await dialog
+    await expect(page.locator(".project-page-title")).toContainText(
+      "Repository setup needs attention",
+    );
+    await expect(
+      page.getByRole("button", { name: "Start a session" }),
+    ).toBeDisabled();
+    await page.getByRole("tab", { name: "Settings", exact: true }).click();
+    const settings = page.getByRole("tabpanel");
+    await expect(settings.getByRole("alert")).toContainText("HTTP 403");
+    await settings
       .getByLabel("Repository name", { exact: true })
       .fill("recovered-repository");
-    await dialog
+    await settings
       .getByRole("button", { name: "Retry repository setup", exact: true })
       .click();
-    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".project-page-title")).toContainText(
+      "fixture-owner/recovered-repository",
+    );
+    await expect(
+      settings.getByLabel("Repository name", { exact: true }),
+    ).toHaveCount(0);
     const state = await (await request.get("/api/state")).json();
     const matching = state.projects.filter(
       (p: any) => p.name === "Permission recovery",
@@ -5002,9 +5036,9 @@ test("new repository lost responses require explicit attachment", async ({
       .getByRole("button", { name: "Use this repository", exact: true })
       .click();
     await expect(dialog).toHaveCount(0);
-    await expect(
-      page.locator(".project-card", { hasText: "Lost response recovery" }),
-    ).toContainText("fixture-owner/lost-response");
+    await expect(page.locator(".project-page-title")).toContainText(
+      "fixture-owner/lost-response",
+    );
   } finally {
     await request.delete("/api/github/connect", { headers });
   }
@@ -5034,9 +5068,120 @@ test("new repository choice explains disconnection and supports continuing witho
     .getByRole("button", { name: "Save project", exact: true })
     .click();
   await expect(dialog).toHaveCount(0);
-  await expect(
-    page.locator(".project-card", { hasText: "Repository free project" }),
-  ).toContainText("No repository connected");
+  await expect(page.locator(".project-page-title")).toContainText(
+    "No repository connected",
+  );
+});
+test("a project's page lists active and archived sessions, saves settings and is a place in history", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Project page" },
+    })
+  ).json();
+  for (const prompt of ["Keep this going", "Put this away"])
+    await request.post("/api/sessions", {
+      headers,
+      data: { projectId: project.id, prompt, requestId: prompt },
+    });
+  await page.goto("/");
+  // The overview's card sums the project up and opens its page.
+  const card = page.locator(".project-card", { hasText: "Project page" });
+  await expect(card).toContainText("2 active sessions");
+  await card.getByRole("button", { name: "Open Project page" }).click();
+  const heading = page.getByRole("heading", { name: "Project page", level: 1 });
+  await expect(heading).toBeVisible();
+  await expect(page).toHaveTitle("Project page · Workbench");
+  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  await expect(tab("Sessions")).toHaveAttribute("aria-selected", "true");
+
+  // Archived sessions are listed apart, and restored from there.
+  const active = page.getByRole("list", { name: "Active sessions" });
+  await expect(active.getByRole("listitem")).toHaveCount(2);
+  await active.getByRole("button", { name: "Archive Put this away" }).click();
+  await expect(active.getByRole("listitem")).toHaveCount(1);
+  // Both lists are at hand: switching, or coming back to the page, shows
+  // them at once while the server is slow to answer.
+  const slow = "**/api/projects/*/sessions?*";
+  await page.route(slow, async (route) => {
+    await new Promise((done) => setTimeout(done, 3000));
+    await route.continue().catch(() => {});
+  });
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  const archived = page.getByRole("list", { name: "Archived sessions" });
+  await expect(archived.getByRole("listitem")).toHaveCount(1, {
+    timeout: 1000,
+  });
+  await tab("Settings").click();
+  await tab("Sessions").click();
+  await page.getByRole("button", { name: "Active", exact: true }).click();
+  await expect(active.getByRole("listitem")).toHaveCount(1, {
+    timeout: 1000,
+  });
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  await page.unroute(slow);
+  await expect(archived).toContainText("Put this away");
+  await archived.getByRole("button", { name: "Restore Put this away" }).click();
+  await expect(page.getByText("No archived sessions.")).toBeVisible();
+  await page.getByRole("button", { name: "Active", exact: true }).click();
+  await expect(active.getByRole("listitem")).toHaveCount(2);
+
+  // Settings save explicitly, and edits survive a look at another section.
+  await tab("Settings").click();
+  const settings = page.getByRole("tabpanel");
+  const save = settings.getByRole("button", { name: "Save project" });
+  await expect(save).toBeDisabled();
+  await settings.getByText("Instructions and documents").click();
+  const instructions = settings.getByLabel("Project instructions");
+  await instructions.fill("Prefer small steps.");
+  await expect(settings.getByText("Unsaved changes")).toBeVisible();
+  await tab("Diagnostics").click();
+  await expect(page.getByRole("tabpanel").locator("pre")).toContainText(
+    project.id,
+  );
+  await tab("Settings").click();
+  await expect(instructions).toHaveValue("Prefer small steps.");
+  await save.click();
+  await expect(settings.getByText("Saved", { exact: true })).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get("/api/state")).json()).projects.find(
+          (p: { id: string }) => p.id === project.id,
+        ).instructions,
+    )
+    .toBe("Prefer small steps.");
+
+  // A session opened from the page goes Back to the page, as does a reload.
+  await tab("Sessions").click();
+  await active
+    .getByRole("button", { name: "Keep this going", exact: true })
+    .click();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Keep this going",
+  );
+  await page.goBack();
+  await expect(heading).toBeVisible();
+  await expect(tab("Sessions")).toHaveAttribute("aria-selected", "true");
+  await page.reload();
+  await expect(heading).toBeVisible();
+  // The session's own Project settings opens the page on its settings.
+  await page.goForward();
+  await expect(page.locator(".session-header h1")).toHaveText(
+    "Keep this going",
+  );
+  await page.getByRole("button", { name: "Project settings" }).click();
+  await expect(tab("Settings")).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("button", { name: "Workbench", exact: true }).click();
+  await expect(card).toBeVisible();
+  await page.goBack();
+  await expect(tab("Settings")).toHaveAttribute("aria-selected", "true");
 });
 test("a running turn streams into its open session without reloading views, and other sessions' progress reloads nothing", async ({
   baseURL,

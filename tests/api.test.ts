@@ -1227,6 +1227,41 @@ test("archived sessions leave the workspace list, reject new turns and can be re
   );
   assert.deepEqual(await (await request("/api/sessions/archived")).json(), []);
 });
+test("a project's sessions list only its own, filtered by archived", async () => {
+  const { request, domain, store, project, session } = setup();
+  domain.complete(
+    domain.claim()!.execution.id,
+    store.list("executions", { sessionId: session.id, limit: 5 }).at(-1)!
+      .leaseToken!,
+    { status: "succeeded", output: "Done", revision: "a".repeat(40) },
+  );
+  const other = await (
+    await request("/api/projects", "POST", { name: "Elsewhere" })
+  ).json();
+  const elsewhere = domain.createSession("local-owner", {
+    projectId: other.id,
+    prompt: "Not this project",
+    requestId: "elsewhere",
+  });
+  domain.archive(session.id, "local-owner", true);
+  const ids = async (query: string) =>
+    (
+      await (
+        await request(`/api/projects/${project.id}/sessions${query}`)
+      ).json()
+    ).map((s: any) => s.id);
+  assert.deepEqual(await ids("?archived=true"), [session.id]);
+  assert.deepEqual(await ids("?archived=false"), []);
+  assert.deepEqual(await ids(""), [session.id]);
+  assert.ok(!(await ids("")).includes(elsewhere.id));
+  assert.equal(
+    (await request(`/api/projects/${project.id}/sessions?archived=yes`)).status,
+    400,
+  );
+  domain.archive(session.id, "local-owner", false);
+  assert.deepEqual(await ids("?archived=false"), [session.id]);
+  assert.deepEqual(await ids("?archived=true"), []);
+});
 test("archived projects hide their sessions, reject new work and restore them unchanged", async () => {
   const { request, domain, store, project, session } = setup();
   const path = `/api/projects/${project.id}`;

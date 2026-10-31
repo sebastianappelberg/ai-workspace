@@ -354,10 +354,16 @@ export function createApp(
   );
   app.get("/api/projects/:id/sessions", (c) => {
     domain.project(c.req.param("id"), owner(c));
+    // Without `archived`, both archived and active sessions are listed.
+    const archived = z
+      .enum(["true", "false"])
+      .optional()
+      .parse(c.req.query("archived"));
     return c.json(
       store.list("sessions", {
         projectId: c.req.param("id"),
         ownerId: owner(c),
+        ...(archived && { archived: archived === "true" }),
         ...page(c),
       }),
     );
