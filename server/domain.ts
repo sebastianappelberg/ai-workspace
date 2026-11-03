@@ -1021,6 +1021,23 @@ export class Domain {
             revision: d.squash.revision,
             baseRevision: d.squash.revision,
           });
+        if (b.status === "merged" && d.status !== "merged") {
+          // A PR may merge while a turn or manual writer is active. Keep that
+          // work intact, but archive immediately and hold queued follow-ups.
+          const current = this.store.require("sessions", s.id);
+          if (!current.archivedAt) {
+            this.store.put("sessions", {
+              ...this.held(current),
+              archivedAt: now(),
+            });
+            this.store.event(
+              "session.archived",
+              { id: s.id },
+              s.projectId,
+              s.id,
+            );
+          }
+        }
       }
       this.store.event("delivery.updated", value, s.projectId, s.id);
       return value;

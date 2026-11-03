@@ -205,7 +205,22 @@ test("main merge APIs require an explicit owner request and an exact reviewed re
     );
     assert.equal(f.store.require("deliveries", delivery.id).status, "merged");
     assert.equal(f.store.require("sessions", f.session.id).writer, null);
-    // The session continues from the merged commit.
+    assert.ok(f.store.require("sessions", f.session.id).archivedAt);
+    assert.throws(
+      () =>
+        f.domain.message(f.session.id, "local-owner", {
+          content: "Keep going",
+          attachments: [],
+          requestId: "archived-followup",
+        }),
+      /Restore this session/,
+    );
+    // Restoring continues from the merged commit.
+    f.domain.archive(f.session.id, "local-owner", false);
+    assert.equal(
+      f.store.require("sessions", f.session.id).archivedAt,
+      undefined,
+    );
     const environment = f.store.require("environments", f.session.id);
     assert.equal(environment.revision, squash.revision);
     assert.equal(environment.baseRevision, squash.revision);

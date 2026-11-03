@@ -771,6 +771,11 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     ).toBeUndefined();
     await expect(merge).toBeDisabled();
     await expect(merge).toHaveAttribute("title", /Already on main/);
+    await expect(
+      page.getByText("This session is archived.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Restore to continue" }).click();
     await page.getByLabel("Message", { exact: true }).fill("Keep going");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await step({ revision: "d".repeat(40) });

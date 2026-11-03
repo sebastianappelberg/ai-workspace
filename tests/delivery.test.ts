@@ -85,6 +85,99 @@ function mock(head = "a".repeat(40), failed = false, reviews: any[] = []) {
     return Response.json(body);
   }) as typeof fetch;
 }
+test("a detected PR merge archives once, preserves history, and can be restored", async () => {
+  const { store, domain, target: t } = target();
+  try {
+    const before = domain.view(t.session.id, "owner");
+    const result = await observe(t, "fixture", (async () =>
+      Response.json({ state: "closed", merged: true })) as typeof fetch);
+    assert.ok(result.status === "merged");
+    domain.updateDelivery(t.delivery.id, { status: result.status });
+    const archived = domain.view(t.session.id, "owner");
+    assert.ok(archived.session.archivedAt);
+    assert.deepEqual(archived.messages, before.messages);
+    assert.deepEqual(archived.environment, before.environment);
+    assert.equal(domain.deliveryTargets().length, 0);
+    const archiveEvents = () =>
+      store.events(0, 500).filter((e) => e.type === "session.archived");
+    assert.equal(archiveEvents().length, 1);
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.equal(
+      store.require("sessions", t.session.id).archivedAt,
+      archived.session.archivedAt,
+    );
+    domain.archive(t.session.id, "owner", false);
+    // A repeated observation must not undo an owner's explicit restore.
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.equal(store.require("sessions", t.session.id).archivedAt, undefined);
+    assert.equal(archiveEvents().length, 1);
+    domain.message(t.session.id, "owner", {
+      content: "Continue the discussion",
+      attachments: [],
+      requestId: "restored-followup",
+    });
+    assert.ok(domain.claim());
+  } finally {
+    store.close();
+  }
+});
+
+test("a PR merge holds queued work without taking an active writer", () => {
+  for (const writer of [null, "agent", "owner"] as const) {
+    const { store, domain, target: t } = target();
+    try {
+      domain.message(t.session.id, "owner", {
+        content: "Discuss next steps",
+        attachments: [],
+        requestId: "followup",
+      });
+      const active = writer === "agent" ? domain.claim()! : undefined;
+      if (writer === "owner")
+        store.put("sessions", {
+          ...store.require("sessions", t.session.id),
+          writer,
+        });
+      domain.updateDelivery(t.delivery.id, { status: "merged" });
+      const s = store.require("sessions", t.session.id);
+      assert.ok(s.archivedAt);
+      assert.equal(s.writer, writer);
+      assert.equal(s.activeExecutionId, active?.execution.id);
+      if (!writer) assert.equal(s.status, "paused");
+      if (active) {
+        domain.complete(active.execution.id, active.execution.leaseToken!, {
+          status: "succeeded",
+          output: "Done",
+        });
+        assert.ok(store.require("sessions", s.id).archivedAt);
+      }
+      assert.equal(domain.claim(), null);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("unmerged delivery updates never archive the session", () => {
+  for (const status of [
+    "draft",
+    "checks",
+    "owner_review",
+    "blocked",
+    "closed",
+  ] as const) {
+    const { store, domain, target: t } = target();
+    try {
+      domain.updateDelivery(t.delivery.id, { status });
+      assert.equal(
+        store.require("sessions", t.session.id).archivedAt,
+        undefined,
+      );
+    } finally {
+      store.close();
+    }
+  }
+});
+
 test("checks preserve owner merge control and an altered PR revision is blocked", async () => {
   const { target: t } = target();
   const green = await observe(t, "fixture", mock());
