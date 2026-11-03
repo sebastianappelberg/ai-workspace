@@ -5333,6 +5333,45 @@ test("a late live answer never undoes the completed turn the view already shows"
   await expect(conversation.locator(".streaming-dot")).toHaveCount(0);
   await expect(page.locator(".agent-progress")).toHaveCount(0);
 });
+for (const [device, viewport] of [
+  ["phone", { width: 390, height: 800 }],
+  ["tablet", { width: 1024, height: 1366 }],
+] as const) {
+  test.describe(`${device} dialog focus`, () => {
+    test.use({ viewport, hasTouch: true });
+    test("Settings opens focused on the dialog without opening a picker", async ({
+      page,
+    }) => {
+      await page.goto("/");
+      if (device === "phone")
+        await page
+          .getByRole("button", { name: "Open menu", exact: true })
+          .click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      const settings = page.getByRole("dialog", { name: "Settings" });
+      await expect(settings).toBeVisible();
+      await expect(settings).toBeFocused();
+      await expect(
+        settings.getByRole("combobox", { name: "New sessions start with" }),
+      ).not.toBeFocused();
+    });
+  });
+}
+
+test("desktop dialogs focus text entry but leave Settings pickers closed", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await expect(settings).toBeFocused();
+  await settings.getByRole("button", { name: "Close dialog" }).click();
+  await openLauncher(page);
+  await expect(
+    page.getByRole("dialog").getByRole("combobox", { name: LAUNCHER }),
+  ).toBeFocused();
+});
+
 test.describe("keyboard", () => {
   test("opening a session focuses its message, Escape returns there, and dialogs give focus back", async ({
     page,

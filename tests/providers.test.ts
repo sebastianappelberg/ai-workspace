@@ -431,7 +431,7 @@ const codexTurn = (prompt: string, command: string, output: string) => [
       content: [
         {
           type: "input_text",
-          text: "<skills_instructions>" + "s".repeat(3996),
+          text: "<system_instructions>" + "s".repeat(3996),
         },
       ],
     },

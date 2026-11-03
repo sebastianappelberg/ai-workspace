@@ -14,7 +14,6 @@ type ListFilter = {
   executionId?: string;
   ownerId?: string;
   documentId?: string;
-  skillId?: string;
   deliveryId?: string;
   /** One status, or any of several. */
   status?: string | string[];
@@ -140,7 +139,6 @@ export class Store {
       "executionId",
       "ownerId",
       "documentId",
-      "skillId",
       "deliveryId",
     ] as const)
       if (filter[k] !== undefined) {

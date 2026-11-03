@@ -456,22 +456,6 @@ app.post("/api/test/review-step", async (c) => {
     parentExecutionId: execution.parentExecutionId,
   });
 });
-// Claims queued turns as the worker would until one of the session's starts,
-// returning the skills that turn was given.
-app.post("/api/test/claim", async (c) => {
-  const { sessionId } = await c.req.json();
-  domain.session(sessionId, "local-owner");
-  for (let i = 0; i < 20; i++) {
-    const job = domain.claim();
-    if (!job) break;
-    if (job.session.id === sessionId)
-      return c.json({
-        executionId: job.execution.id,
-        skills: (job.skills ?? []).map((k) => k.name),
-      });
-  }
-  return c.json({ error: "No turn of this session could start" }, 409);
-});
 // Leases one session's queued turn so a test can report worker heartbeats for it.
 app.post("/api/test/lease", async (c) => {
   const { sessionId } = await c.req.json();

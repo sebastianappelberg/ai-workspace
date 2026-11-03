@@ -12,10 +12,7 @@ import {
   projectCreateSchema,
   sessionPatch,
   settingsPatch,
-  skillCreate,
-  skillPatch,
 } from "./actions.ts";
-import { skillMime, skillFormat } from "../shared/skills.ts";
 import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { proposalMime } from "../shared/workspace.ts";
@@ -391,41 +388,9 @@ export function createApp(
         readOnly: z.boolean().optional(),
         mode: z.enum(["plan", "build"]).optional(),
         requestId: z.string().min(1).max(100),
-        activeSkillIds: sessionPatch.shape.activeSkillIds,
       })
       .parse(await c.req.json());
     return c.json(domain.createSession(owner(c), b), 201);
-  });
-  // The owner's skill library, shared by every project.
-  app.get("/api/skills", (c) =>
-    c.json(store.all("skills", { ownerId: owner(c) })),
-  );
-  app.get("/api/skills/:id", (c) =>
-    c.json(domain.skill(c.req.param("id"), owner(c))),
-  );
-  app.post("/api/skills", async (c) =>
-    c.json(
-      actions.createSkill(owner(c), skillCreate.parse(await c.req.json())),
-      201,
-    ),
-  );
-  app.patch("/api/skills/:id", async (c) =>
-    c.json(
-      actions.updateSkill(
-        owner(c),
-        c.req.param("id"),
-        skillPatch.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.delete("/api/skills/:id", (c) =>
-    c.json(actions.deleteSkill(owner(c), c.req.param("id"))),
-  );
-  app.get("/api/skills/:id/revisions", (c) => {
-    const k = domain.skill(c.req.param("id"), owner(c));
-    return c.json(
-      store.list("skillRevisions", { skillId: k.id, newest: true, ...page(c) }),
-    );
   });
   app.get("/api/sessions/:id", (c) =>
     c.json(domain.view(c.req.param("id"), owner(c))),
@@ -799,13 +764,9 @@ export function createApp(
     const a = store.get("artifacts", c.req.param("id"));
     ensure(a, "Artifact not found", 404);
     const s = domain.session(a.sessionId, owner(c));
-    // Any session's agent may propose a skill; only Workspace proposes actions.
-    const skill =
-      a.mime === skillMime ||
-      (a.mime.includes("json") && a.content.includes(skillFormat));
     ensure(
-      skill || (a.mime === proposalMime && domain.inWorkspace(s)),
-      "Only Workspace proposals and proposed skills are applied",
+      a.mime === proposalMime && domain.inWorkspace(s),
+      "Only Workspace proposals are applied",
       409,
     );
     return c.json(
@@ -1018,7 +979,6 @@ export function createApp(
         focusSessionId: idSchema.optional(),
         model: modelSchema.optional(),
         mode: z.enum(["plan", "build"]).optional(),
-        activeSkillIds: sessionPatch.shape.activeSkillIds,
       })
       .parse(await c.req.json());
     return c.json(workspace.ask(owner(c), b), 201);

@@ -6,6 +6,12 @@ import { resolve } from "node:path";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { dataVersion, migrate, migrations } from "../server/migrations.ts";
+import { createApp } from "../server/app.ts";
+import {
+  localOwnerCookie,
+  localOwnerKey,
+  type Config,
+} from "../server/auth.ts";
 test("settings saved before a default provider existed start new sessions with Codex", () => {
   const store = new Store();
   new Domain(store);
@@ -196,5 +202,295 @@ test("artifact migration retains exact versions and groups only historical sessi
   );
   migrate(store);
   assert.equal(store.require("artifacts", "v2").artifactId, "v1");
+  store.close();
+});
+
+const owner = "local-owner";
+/** The owner's API over a store, as the browser calls it. */
+function ownerApi(store: Store) {
+  const config: Config = {
+    origin: "http://localhost:3080",
+    previewOrigin: "http://preview.localhost:3080",
+    devAuth: true,
+    workerToken: "worker-test-secret",
+    dataDir: "/tmp/test",
+  };
+  const app = createApp(store, config, {
+    async call() {
+      return { ok: true };
+    },
+  });
+  const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
+  return async (path: string, method = "GET") => {
+    const r = await app.request(config.origin + path, {
+      method,
+      headers: { origin: config.origin, cookie },
+    });
+    return { status: r.status, body: await r.json() };
+  };
+}
+test("data from the removed skill library upgrades: its records go, old actions and proposals stay readable", async (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-remove-library-"));
+  const path = resolve(root, "workbench.sqlite");
+  const store = new Store(path);
+  t.after(() => {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const domain = new Domain(store);
+  migrate(store, undefined, migrations.slice(0, 8));
+  const project = domain.createProject(owner, "Garden");
+  const target = domain.createSession(owner, {
+    projectId: project.id,
+    prompt: "Plan the beds",
+    requestId: "target",
+  });
+  const ws = domain.createSession(owner, {
+    projectId: domain.workspace(owner).id,
+    prompt: "Tidy up",
+    requestId: "ws",
+  });
+  // What the skill library's code (data version 8) left behind.
+  const raw = (kind: string, value: object) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(kind, (value as { id: string }).id, JSON.stringify(value));
+  const put = (kind: string, value: object) =>
+    store.db
+      .prepare("UPDATE records SET data=? WHERE kind=? AND id=?")
+      .run(JSON.stringify(value), kind, (value as { id: string }).id);
+  raw("skills", {
+    ...entity("skill-1"),
+    ownerId: owner,
+    name: "pdf-forms",
+    content: "Fill PDF forms",
+    files: [{ path: "forms.md", content: "Fields" }],
+    version: 2,
+  });
+  for (const version of [1, 2])
+    raw("skillRevisions", {
+      ...entity(`skill-1-v${version}`),
+      ownerId: owner,
+      skillId: "skill-1",
+      name: "pdf-forms",
+      content: "Fill PDF forms",
+      version,
+    });
+  const renamed = { ...target, title: "Beds", activeSkillIds: ["skill-1"] };
+  put("sessions", renamed);
+  // Session creation replies were cached for idempotent retries, too.
+  store.db
+    .prepare("UPDATE requests SET result=? WHERE scope=? AND key=?")
+    .run(JSON.stringify(renamed), `new-session:${owner}`, "target");
+  put("sessions", { ...ws, activeSkillIds: [] });
+  store.event("skill.created", { id: "skill-1", version: 1 });
+  store.event("session.updated", { id: target.id }, project.id, target.id);
+  const action = <T extends object>(id: string, value: T) => ({
+    ...entity(id),
+    projectId: ws.projectId,
+    sessionId: ws.id,
+    executionId: "turn",
+    target: {},
+    ...value,
+  });
+  const actions = [
+    action("created", {
+      action: "create_skill",
+      title: "Created skill /pdf-forms",
+      undo: { action: "delete_skill", input: { skillId: "skill-1" } },
+      applied: { kind: "skill", id: "skill-1", fields: { version: 1 } },
+    }),
+    action("updated", {
+      action: "update_skill",
+      title: "Updated content of skill /pdf-forms",
+      undo: {
+        action: "update_skill",
+        input: { skillId: "skill-1", content: "Old" },
+      },
+      applied: {
+        kind: "skill",
+        id: "skill-1",
+        fields: { content: "Fill PDF forms" },
+      },
+    }),
+    action("deleted", {
+      action: "delete_skill",
+      title: "Deleted skill /other",
+      undo: {
+        action: "create_skill",
+        input: { name: "other", content: "Other" },
+      },
+    }),
+    action("turned-on", {
+      action: "update_session",
+      title: "Changed skills of session “Beds”",
+      undo: {
+        action: "update_session",
+        input: { sessionId: target.id, activeSkillIds: [] },
+      },
+      applied: {
+        kind: "session",
+        id: target.id,
+        fields: { activeSkillIds: ["skill-1"] },
+      },
+    }),
+    action("renamed", {
+      action: "update_session",
+      title: "Changed title, skills of session “Beds”",
+      undo: {
+        action: "update_session",
+        input: {
+          sessionId: target.id,
+          title: "Plan the beds",
+          activeSkillIds: [],
+        },
+      },
+      applied: {
+        kind: "session",
+        id: target.id,
+        fields: { title: "Beds", activeSkillIds: ["skill-1"] },
+      },
+    }),
+    action("unrelated", {
+      action: "archive_project",
+      title: "Archived project “Garden”",
+      undo: { action: "restore_project", input: { projectId: project.id } },
+    }),
+  ];
+  for (const a of actions) raw("actions", a);
+  const proposal = {
+    ...entity("proposal"),
+    artifactId: "proposal",
+    projectId: project.id,
+    sessionId: target.id,
+    kind: "document",
+    name: "PDF forms skill",
+    content: JSON.stringify({
+      format: "workbench-skill/1",
+      name: "pdf-forms",
+      content: "Fill PDF forms",
+    }),
+    mime: "application/vnd.workbench.skill+json",
+    version: 1,
+    appliedAt: "2026-11-03T10:00:00.000Z",
+  };
+  raw("artifacts", proposal);
+  const jsonProposal = {
+    ...proposal,
+    id: "proposal-json",
+    artifactId: "proposal-json",
+    mime: "application/json",
+  };
+  raw("artifacts", jsonProposal);
+  assert.equal(dataVersion(store), 8);
+
+  // The deployed data is at version 8; this code knows it and moves on.
+  assert.deepEqual(migrate(store, path), { from: 8, to: migrations.length });
+  const backup = new Store(`${path}.pre-v8`);
+  try {
+    assert.equal(dataVersion(backup), 8);
+    assert.deepEqual(backup.require("sessions", target.id), renamed);
+    assert.ok(
+      backup.db.prepare("SELECT 1 FROM records WHERE kind='skills'").get(),
+    );
+  } finally {
+    backup.close();
+  }
+  const cached = store.db
+    .prepare("SELECT result FROM requests WHERE scope=? AND key=?")
+    .get(`new-session:${owner}`, "target")!;
+  assert.equal("activeSkillIds" in JSON.parse(String(cached.result)), false);
+  const kinds = store.db
+    .prepare(
+      "SELECT COUNT(*) n FROM records WHERE kind IN ('skills','skillRevisions')",
+    )
+    .get()!;
+  assert.equal(Number(kinds.n), 0);
+  const session = store.require("sessions", target.id);
+  assert.equal("activeSkillIds" in session, false);
+  // Rewritten in place: nothing else about the session changed.
+  const { activeSkillIds: _, ...expected } = renamed;
+  assert.deepEqual(session, expected);
+  assert.equal("activeSkillIds" in store.require("sessions", ws.id), false);
+  const types = store.events(0, 100).map((e) => e.type);
+  assert.ok(!types.some((t) => t.startsWith("skill.")));
+  assert.ok(types.includes("session.updated"));
+  // Skill actions stay in the history without an Undo; a session change
+  // keeps undoing what it changed besides skills.
+  const after = (id: string) => store.require("actions", id);
+  for (const id of ["created", "updated", "deleted", "turned-on"]) {
+    assert.equal(after(id).undo, undefined, id);
+    assert.equal(after(id).applied, undefined, id);
+    assert.equal(after(id).title, actions.find((a) => a.id === id)!.title);
+  }
+  assert.deepEqual(after("renamed").undo, {
+    action: "update_session",
+    input: { sessionId: target.id, title: "Plan the beds" },
+  });
+  assert.deepEqual(after("renamed").applied, {
+    kind: "session",
+    id: target.id,
+    fields: { title: "Beds" },
+  });
+  assert.deepEqual(after("unrelated"), actions.at(-1));
+  // Proposals keep their content, identity, version and timestamps as plain
+  // documents, including ones published with a generic JSON MIME type.
+  for (const a of [proposal, jsonProposal])
+    assert.deepEqual(store.require("artifacts", a.id), {
+      ...a,
+      mime: "text/plain",
+    });
+
+  // The owner's views load, and Undo does what it still can.
+  const request = ownerApi(store);
+  assert.equal((await request("/api/state")).status, 200);
+  const view = await request(`/api/sessions/${ws.id}`);
+  assert.equal(view.status, 200);
+  assert.equal(view.body.actions.length, actions.length);
+  const proposals = await request(`/api/sessions/${target.id}`);
+  assert.equal(proposals.status, 200);
+  assert.equal(
+    (await request("/api/artifacts/proposal/applied", "POST")).status,
+    409,
+  );
+  for (const id of ["created", "updated", "deleted", "turned-on"])
+    assert.equal(
+      (await request(`/api/actions/${id}/undo`, "POST")).status,
+      409,
+      id,
+    );
+  assert.equal(
+    (await request(`/api/actions/renamed/undo`, "POST")).status,
+    200,
+  );
+  assert.equal(store.require("sessions", target.id).title, "Plan the beds");
+  // Migrating again changes nothing.
+  assert.deepEqual(migrate(store), {
+    from: migrations.length,
+    to: migrations.length,
+  });
+});
+test("an undo recorded for an action this code no longer has is refused", async () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const ws = domain.createSession(owner, {
+    projectId: domain.workspace(owner).id,
+    prompt: "Tidy up",
+    requestId: "ws",
+  });
+  store.put("actions", {
+    ...entity("gone"),
+    projectId: ws.projectId,
+    sessionId: ws.id,
+    executionId: "turn",
+    action: "retired_action",
+    title: "Did something retired",
+    target: {},
+    undo: { action: "retired_inverse", input: {} },
+  });
+  const undone = await ownerApi(store)("/api/actions/gone/undo", "POST");
+  assert.equal(undone.status, 409);
+  assert.match(undone.body.error, /can't be undone/);
+  assert.equal(store.require("actions", "gone").undoneAt, undefined);
   store.close();
 });

@@ -113,21 +113,6 @@ import {
 } from "./places.ts";
 import { api, ApiError, Icon } from "./ui.tsx";
 import {
-  isSkillArtifact,
-  noteSkillUsed,
-  SkillChips,
-  SkillFinder,
-  SkillLibrary,
-  SkillPickerButton,
-  SkillProposal,
-  SkillsProvider,
-  useActiveSkills,
-  useSkillAutocomplete,
-  useSkills,
-  type LibraryOpen,
-} from "./Skills.tsx";
-import type { SkillSummary } from "../shared/skills.ts";
-import {
   ProjectPage,
   isProjectTab,
   repositorySummary,
@@ -154,8 +139,6 @@ type State = {
   /** Subscription sign-ins started in Settings, as the worker reports them. */
   logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
-  /** The owner's skill library, without instructions. */
-  skills?: SkillSummary[];
   /** The latest update of the installation's own checkout. */
   hostUpdate?: {
     status: "updated" | "skipped" | "failed";
@@ -238,8 +221,6 @@ type LaunchRequest = {
   mode: TurnMode;
   model: Model;
   repositoryId?: string;
-  /** Skills the new session starts with. */
-  skillIds?: string[];
 };
 // Sessions the owner viewed, newest first, and the project they last used.
 const recentKey = "recent-sessions",
@@ -422,12 +403,10 @@ function Modal({
   title,
   onClose,
   children,
-  className,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
-  className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -468,7 +447,6 @@ function Modal({
   return (
     <dialog
       ref={ref}
-      className={className}
       aria-labelledby={titleId}
       // Focusable itself, so a dialog can open without focusing a field.
       tabIndex={-1}
@@ -702,8 +680,6 @@ export default function App() {
     [dialog, setDialog] = useState<
       "launch" | "settings" | "project" | "quota" | null
     >(null),
-    // The skill library, open over any other dialog, and what it opens on.
-    [library, setLibrary] = useState<LibraryOpen | null>(null),
     [projectId, setProjectId] = useState<string>(),
     [connected, setConnected] = useState(false),
     [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -1256,7 +1232,6 @@ export default function App() {
             requestId: uuid(),
             model: b.model,
             mode: b.mode,
-            ...(b.skillIds?.length && { activeSkillIds: b.skillIds }),
             focusSessionId:
               view?.session.id === selected && !project?.scope
                 ? selected
@@ -1269,7 +1244,6 @@ export default function App() {
             model: b.model,
             mode: b.mode,
             requestId: uuid(),
-            ...(b.skillIds?.length && { activeSkillIds: b.skillIds }),
           }).then((s) => ({ sessionId: s.id }));
       localStorage.removeItem(draftKey);
       localStorage.setItem(lastProjectKey, b.projectId);
@@ -1338,12 +1312,7 @@ export default function App() {
           resetIn ? `resets ${resetIn}` : "",
         ];
       });
-  const skillLibrary = {
-    skills: state?.skills ?? [],
-    openLibrary: (open?: LibraryOpen) => setLibrary(open ?? {}),
-  };
-  // The skill library reaches every composer and picker through context.
-  const page = (
+  return (
     <div className="workspace" ref={workspaceNode}>
       <aside
         ref={sidebar}
@@ -1855,23 +1824,8 @@ export default function App() {
           onClose={() => setDialog(null)}
         />
       )}
-      {/* Opened last, so it stacks over the dialog it was opened from. */}
-      {library && state && (
-        <Modal
-          title="Skills"
-          className="skills-dialog"
-          onClose={() => setLibrary(null)}
-        >
-          <SkillLibrary
-            key={JSON.stringify(library)}
-            open={library}
-            refresh={() => refresh()}
-          />
-        </Modal>
-      )}
     </div>
   );
-  return <SkillsProvider value={skillLibrary}>{page}</SkillsProvider>;
 }
 function ArchivedProjects({
   action,
@@ -2123,21 +2077,6 @@ function Launcher({
     [archivedError, setArchivedError] = useState("");
   const listId = useId();
   const input = useRef<HTMLTextAreaElement>(null);
-  // Skills the new session starts with, picked with "/".
-  const [skillIds, setSkillIds] = useState<string[]>([]);
-  const toggleSkill = (id: string) => {
-    if (!skillIds.includes(id)) noteSkillUsed(id);
-    setSkillIds((ids) =>
-      ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id],
-    );
-  };
-  const skillMenu = useSkillAutocomplete({
-    text,
-    setText,
-    input,
-    active: skillIds,
-    toggle: toggleSkill,
-  });
   const query = text.trim();
   // "@name" picks the project new work starts in.
   const picking = /^@(\S*)$/.exec(query)?.[1].toLowerCase();
@@ -2207,7 +2146,6 @@ function Launcher({
         mode: chosenMode ?? defaultMode(!!project.scope),
         model,
         repositoryId: project.id === pid ? repositoryId : undefined,
-        skillIds,
       });
     } finally {
       setBusy(false);
@@ -2241,19 +2179,14 @@ function Launcher({
         aria-activedescendant={
           rows.length ? `${listId}-${selectedIndex}` : undefined
         }
-        {...skillMenu.comboProps}
-        placeholder="Find a session, or describe new work… (/ adds a skill)"
+        placeholder="Find a session, or describe new work…"
         aria-label="Find a session or describe new work"
         value={text}
-        onSelect={skillMenu.sync}
-        onBlur={skillMenu.sync}
         onChange={(e) => {
           setText(e.target.value);
           setActiveIndex(0);
-          skillMenu.sync();
         }}
         onKeyDown={(e) => {
-          if (skillMenu.onKeyDown(e)) return;
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Tab" && e.shiftKey) {
             e.preventDefault();
@@ -2278,10 +2211,6 @@ function Launcher({
           }
         }}
       />
-      {skillMenu.open && (
-        <div className="launcher-skills">{skillMenu.menu}</div>
-      )}
-      <SkillChips active={skillIds} onRemove={toggleSkill} />
       <div className="launcher-options">
         <Select
           aria-label="Project"
@@ -2331,7 +2260,6 @@ function Launcher({
         role="listbox"
         id={listId}
         aria-label="Sessions and new work"
-        hidden={skillMenu.open}
       >
         {rows.map((row, index) => {
           const shared = {
@@ -2457,20 +2385,6 @@ function NewSession({
   const input = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
     emptyHeight = useRef<{ key: string; height: number }>(undefined);
-  const [skillIds, setSkillIds] = useState<string[]>([]);
-  const toggleSkill = (id: string) => {
-    if (!skillIds.includes(id)) noteSkillUsed(id);
-    setSkillIds((ids) =>
-      ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id],
-    );
-  };
-  const skillMenu = useSkillAutocomplete({
-    text,
-    setText,
-    input,
-    active: skillIds,
-    toggle: toggleSkill,
-  });
   const prompt = text.trim();
   const placeholder = target?.scope
     ? "Ask about any project, or ask for something to be done…"
@@ -2497,7 +2411,6 @@ function NewSession({
         mode,
         model,
         repositoryId,
-        skillIds,
       });
     } finally {
       setBusy(false);
@@ -2564,25 +2477,16 @@ function NewSession({
             )}
           </div>
           <form className="composer" onSubmit={submit}>
-            <SkillChips active={skillIds} onRemove={toggleSkill} />
             <div className="composer-input">
-              {skillMenu.menu}
               <textarea
                 ref={input}
                 aria-label="Message"
                 rows={1}
                 autoFocus
-                {...skillMenu.comboProps}
                 placeholder={placeholder}
                 value={text}
-                onSelect={skillMenu.sync}
-                onBlur={skillMenu.sync}
-                onChange={(e) => {
-                  setText(e.target.value);
-                  skillMenu.sync();
-                }}
+                onChange={(e) => setText(e.target.value)}
                 onKeyDown={(ev) =>
-                  skillMenu.onKeyDown(ev) ||
                   messageKey(
                     ev,
                     () => setMode(mode === "plan" ? "build" : "plan"),
@@ -2596,7 +2500,6 @@ function NewSession({
             </div>
             <div className="composer-footer">
               <div>
-                <SkillPickerButton active={skillIds} onToggle={toggleSkill} />
                 <ModeToggle mode={mode} onChange={setMode} />
                 <ModelSummary
                   model={model}
@@ -3724,7 +3627,6 @@ function SettingsDialog({
         }}
       >
         <SubscriptionSettings state={state} action={action} />
-        <SkillSettings />
         <div className="settings-section">
           <h3>Models</h3>
           <p className="hint">
@@ -3882,26 +3784,6 @@ function SettingsDialog({
         </div>
       </form>
     </Modal>
-  );
-}
-/** Where the skill library lives; sessions turn skills on with `/`. */
-function SkillSettings() {
-  const { skills, openLibrary } = useSkills();
-  const count = skills.length;
-  return (
-    <section className="settings-section">
-      <h3>Skills</h3>
-      <p className="hint">
-        Instructions you keep once and turn on per session by typing{" "}
-        <kbd>/</kbd> and the skill’s name in a message.
-        {count
-          ? ` Your library has ${count} skill${count === 1 ? "" : "s"}.`
-          : ""}
-      </p>
-      <button type="button" onClick={() => openLibrary()}>
-        Manage skills
-      </button>
-    </section>
   );
 }
 /**
@@ -4373,23 +4255,6 @@ function Composer({
   const update = (value: Partial<ComposerMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
   const stop = () => void action(() => api(path + "/interrupt", "POST"));
-  // Skills stay on for the session; a running turn keeps the set it started with.
-  const skills = useActiveSkills(s.id, s.activeSkillIds, async (ids) => {
-    try {
-      await api(path, "PATCH", { activeSkillIds: ids });
-    } catch (error) {
-      void action(() => Promise.reject(error));
-      throw error;
-    }
-    void action(async () => {});
-  });
-  const skillMenu = useSkillAutocomplete({
-    text: memory.draft,
-    setText: (draft) => update({ draft }),
-    input: composer,
-    active: skills.active,
-    toggle: skills.toggle,
-  });
   useEffect(() => {
     // On a desktop a session opens with the cursor in its message, after the draft.
     const node = composer.current;
@@ -4484,9 +4349,6 @@ function Composer({
     localStorage.setItem(key, JSON.stringify({ draft, mode, requestId }));
     let sent = false;
     await action(async () => {
-      // A turn gets the skills on when it starts: choices still being saved
-      // reach the session before the message that may start it.
-      await skills.settled();
       await api(path + "/messages", "POST", {
         content: draft,
         mode,
@@ -4577,30 +4439,16 @@ function Composer({
           ))}
         </div>
       )}
-      <SkillChips
-        active={skills.active}
-        onRemove={skills.toggle}
-        note={running ? "Changes apply from the next turn" : undefined}
-      />
       <div className="composer-input">
-        {skillMenu.menu}
         <textarea
           aria-label="Message"
           ref={composer}
           rows={1}
-          {...skillMenu.comboProps}
           onFocus={() => setTyping(true)}
-          onSelect={skillMenu.sync}
-          onBlur={skillMenu.sync}
           placeholder={placeholder}
           value={memory.draft}
-          onChange={(ev) => {
-            update({ draft: ev.target.value });
-            skillMenu.sync();
-          }}
+          onChange={(ev) => update({ draft: ev.target.value })}
           onKeyDown={(ev) => {
-            // An open skill menu takes its keys first, Escape included.
-            if (skillMenu.onKeyDown(ev)) return;
             // Escape twice stops the running turn; the draft stays.
             if (ev.key === "Escape" && running && !ev.nativeEvent.isComposing) {
               ev.preventDefault();
@@ -4655,7 +4503,6 @@ function Composer({
           >
             <Icon icon={Plus} />
           </button>
-          <SkillPickerButton active={skills.active} onToggle={skills.toggle} />
           <ModeToggle
             mode={s.readOnly ? "plan" : memory.mode}
             locked={s.readOnly}
@@ -4744,40 +4591,6 @@ function WorkspaceActions({
         </li>
       ))}
     </ul>
-  );
-}
-/**
- * The session panel's skills: the ones on, and a search over the library to
- * turn more on. Changes apply from the next turn, even while one runs.
- */
-function SessionSkills({
-  session: s,
-  action,
-}: {
-  session: Session;
-  action: (fn: () => Promise<unknown>) => Promise<void>;
-}) {
-  const skills = useActiveSkills(s.id, s.activeSkillIds, async (ids) => {
-    try {
-      await api(`/sessions/${s.id}`, "PATCH", { activeSkillIds: ids });
-    } catch (error) {
-      void action(() => Promise.reject(error));
-      throw error;
-    }
-    void action(async () => {});
-  });
-  const on = skills.active.length;
-  return (
-    <details className="session-skills">
-      <summary>Skills{on ? ` (${on} on)` : ""}</summary>
-      <p className="hint">
-        Instructions from your library that this session’s turns follow. Type{" "}
-        <kbd>/</kbd> in a message to turn one on quickly.
-        {s.activeExecutionId ? " Changes apply from the next turn." : ""}
-      </p>
-      <SkillChips active={skills.active} onRemove={skills.toggle} />
-      <SkillFinder active={skills.active} onToggle={skills.toggle} />
-    </details>
   );
 }
 /** An owner-only change a workspace agent proposed: published as JSON in the action format. */
@@ -6082,7 +5895,6 @@ function Workbench({
                       </label>
                     ))}
                   </details>
-                  <SessionSkills session={s} action={action} />
                   <details>
                     <summary>Diagnostics and logs</summary>
                     <button
@@ -7265,12 +7077,6 @@ function ArtifactBody({
     <ThemeArtifact content={artifact.content} />
   ) : isProposal(artifact) ? (
     <Proposal artifact={artifact} state={state} action={action} open={open} />
-  ) : isSkillArtifact(artifact) ? (
-    <SkillProposal
-      artifact={artifact}
-      refresh={() => action(async () => {})}
-      markdown={(content) => <Markdown content={content} />}
-    />
   ) : artifact.mime === "text/markdown" ? (
     <Markdown content={artifact.content} />
   ) : (

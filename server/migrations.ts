@@ -143,15 +143,76 @@ export const migrations: Migration[] = [
       after = Number(rows.at(-1)!.cursor);
     }
   },
-  // 8. Sessions turn on skills from the owner's library; existing sessions
-  // start without any.
+  // 8. Added the skill library, since removed. Kept so the numbering of data
+  // that already reached this version still matches the code.
+  () => {},
+  // 9. The skill library is gone: its records, sessions' active skills and
+  // its events are removed, and recorded Workspace actions on skills stay in
+  // the history without an Undo, since their inverse no longer exists.
+  // Old proposals become plain documents, keeping their content and identity.
+  // Records are rewritten in SQL, so their update times stay as they were.
   (store) => {
-    for (let offset = 0; ; offset += 500) {
-      const rows = store.list("sessions", { limit: 500, offset });
-      for (const session of rows)
-        if (!Array.isArray(session.activeSkillIds))
-          store.put("sessions", { ...session, activeSkillIds: [] });
-      if (rows.length < 500) break;
+    store.db
+      .exec(`DELETE FROM records WHERE kind IN ('skills','skillRevisions');
+      UPDATE records SET data=json_remove(data,'$.activeSkillIds')
+        WHERE kind='sessions' AND json_type(data,'$.activeSkillIds') IS NOT NULL;
+      UPDATE requests SET result=json_remove(result,'$.activeSkillIds')
+        WHERE scope LIKE 'new-session:%' AND json_type(result,'$.activeSkillIds') IS NOT NULL;
+      DELETE FROM events WHERE type LIKE 'skill.%';
+      UPDATE records SET data=json_set(data,'$.mime','text/plain')
+        WHERE kind='artifacts' AND (
+          json_extract(data,'$.mime')='application/vnd.workbench.skill+json'
+          OR (json_extract(data,'$.mime') LIKE '%json%'
+            AND instr(json_extract(data,'$.content'),'workbench-skill/1')>0));`);
+    const removed = ["create_skill", "update_skill", "delete_skill"];
+    const update = store.db.prepare(
+      "UPDATE records SET data=? WHERE kind='actions' AND id=?",
+    );
+    const rows = store.db
+      .prepare(
+        "SELECT id, data FROM records WHERE kind='actions' AND (json_type(data,'$.undo') IS NOT NULL OR json_type(data,'$.applied') IS NOT NULL)",
+      )
+      .all();
+    for (const row of rows) {
+      const a = JSON.parse(String(row.data)) as {
+        action: string;
+        undo?: { action: string; input: Record<string, unknown> };
+        applied?: { kind: string; fields: Record<string, unknown> };
+      };
+      let { undo, applied } = a;
+      if (
+        removed.includes(a.action) ||
+        (undo && removed.includes(undo.action)) ||
+        applied?.kind === "skill"
+      )
+        undo = applied = undefined;
+      // A session change that also turned skills on or off undoes the rest;
+      // one that changed nothing else has nothing left to undo.
+      if (applied && "activeSkillIds" in applied.fields) {
+        const { activeSkillIds: _, ...fields } = applied.fields;
+        applied = { ...applied, fields };
+      }
+      if (undo && "activeSkillIds" in undo.input) {
+        const { activeSkillIds: _, ...input } = undo.input;
+        undo = { ...undo, input };
+      }
+      if (
+        undo &&
+        (undo !== a.undo || applied !== a.applied) &&
+        !Object.keys(undo.input).some((k) => k !== "sessionId")
+      )
+        undo = undefined;
+      if (!undo && a.undo) applied = undefined;
+      if (undo === a.undo && applied === a.applied) continue;
+      const { undo: _u, applied: _a, ...rest } = a;
+      update.run(
+        JSON.stringify({
+          ...rest,
+          ...(undo && { undo }),
+          ...(applied && { applied }),
+        }),
+        String(row.id),
+      );
     }
   },
 ];
