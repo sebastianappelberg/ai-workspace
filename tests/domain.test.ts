@@ -538,13 +538,24 @@ test("delivery allows one repair and verification, with an explicit repeatable c
       domain.retryDeliveryReview(session.id, "local-owner", "duplicate-cycle"),
     /finish queued/,
   );
+  // The retry repairs the open finding first instead of reviewing it again.
+  const retried = domain.claim()!;
+  assert.equal(retried.execution.kind, "repair");
+  assert.equal(retried.execution.editable, true);
+  assert.match(
+    store.require("messages", retried.execution.messageId).content,
+    /Check that each still applies[\s\S]*file:2: remaining defect/,
+  );
+  finish(domain, retried, { revision: "c".repeat(40) });
+  assert.deepEqual(store.require("deliveries", d.id).findings, []);
+  assert.equal(store.require("deliveries", d.id).repairs, 0);
   finish(domain, domain.claim()!, {
-    revision: "b".repeat(40),
+    revision: "c".repeat(40),
     review: { passed: true, findings: [] },
   });
   assert.equal(
     store.require("deliveries", d.id).reviewedRevision,
-    "b".repeat(40),
+    "c".repeat(40),
   );
   assert.equal(store.require("deliveries", d.id).status, "ready");
 });

@@ -530,6 +530,102 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
   }
 });
 
+test("Retry merge to main repairs the findings the last review left open before reviewing again", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Retried delivery" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        repositoryId: "repo",
+        prompt: "Retry with open findings",
+        requestId: "retry-findings",
+      },
+    })
+  ).json();
+  const step = async (data: object = {}) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+    return (await response.json()).kind;
+  };
+  const failing = {
+    passed: false,
+    findings: ["app.ts:1: wrong filter", "app.test.ts: missing case"],
+  };
+  await step();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: "Merge to main", exact: true })
+    .click();
+  const bar = page.locator(".delivery-bar");
+  await expect(bar).toContainText("integrating");
+  expect(await step({ conflictPaths: [] })).toBe("integration");
+  expect(await step({ review: failing })).toBe("review");
+  expect(await step()).toBe("repair");
+  expect(await step({ revision: "b".repeat(40), review: failing })).toBe(
+    "review",
+  );
+  await expect(bar).toContainText("blocked");
+  await expect(bar).toContainText("Blocking findings remain");
+  await bar
+    .getByRole("button", { name: "Retry merge to main", exact: true })
+    .click();
+  await expect(bar).toContainText("integrating");
+  // Integrate, then repair the open findings; no review in between.
+  expect(await step({ conflictPaths: [], revision: "b".repeat(40) })).toBe(
+    "integration",
+  );
+  await expect(bar).toContainText("repairing");
+  const queued = (
+    await (await request.get(`/api/sessions/${session.id}`)).json()
+  ).executions.filter((e: any) => e.status === "queued");
+  expect(queued.map((e: any) => e.kind)).toEqual(["repair"]);
+  expect(await step({ revision: "e".repeat(40) })).toBe("repair");
+  await expect(bar).toContainText("reviewing");
+  expect(
+    await step({
+      revision: "e".repeat(40),
+      review: { passed: true, findings: [] },
+    }),
+  ).toBe("review");
+  await expect(bar).toContainText("ready");
+  const delivery = (
+    await (await request.get(`/api/sessions/${session.id}`)).json()
+  ).delivery;
+  expect(delivery.reviewedRevision).toBe("e".repeat(40));
+  expect(delivery.findings).toEqual([]);
+  expect(delivery.repairs).toBe(0);
+});
+
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
   baseURL,
   page,

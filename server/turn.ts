@@ -383,18 +383,24 @@ async function runTurn(
           checkpoint,
           environment: report(runtime.state(id)),
         });
-        const reusedReviewId = await reusableMainReview(
-          runtime,
-          id,
-          job.artifacts,
-          checkpoint.revision,
-          integration.mainRevision,
-        );
+        // Findings the last review left open are repaired before any review.
+        const open = !!job.delivery.findings?.length;
+        const reusedReviewId = open
+          ? undefined
+          : await reusableMainReview(
+              runtime,
+              id,
+              job.artifacts,
+              checkpoint.revision,
+              integration.mainRevision,
+            );
         await complete({
           status: "succeeded",
-          output: reusedReviewId
-            ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
-            : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
+          output: open
+            ? `Integrated the latest ${integration.baseBranch}. Repairing the findings the last independent review left open, then reviewing before pushing.`
+            : reusedReviewId
+              ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
+              : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
           revision: checkpoint.revision,
           mainRevision: integration.mainRevision,
           conflictPaths: [],

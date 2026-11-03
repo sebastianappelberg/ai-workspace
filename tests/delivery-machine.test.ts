@@ -6,6 +6,8 @@ import {
   afterStep,
   descriptionOnly,
   publicationRefusal,
+  repairFindings,
+  retryDelivery,
   type StepOutcome,
 } from "../server/delivery-machine.ts";
 import type { Delivery } from "../shared/types.ts";
@@ -228,6 +230,145 @@ test("a passing review authorizes exactly the reviewed revision, and a reused on
   assert.deepEqual(blocked.conflictPaths, ["x"]);
   assert.equal(blocked.awaitingStep, "integration");
   assert.match(blocked.error!, /Merge conflicts remain/);
+});
+
+test("a retry repairs findings the last review left open before reviewing again", () => {
+  const open = ["file:1: bug", "file:2: missing test"];
+  const passing = { passed: true, findings: [] };
+  // A stopped main merge with open findings still integrates first.
+  const blocked = delivery({
+    mode: "merge_main",
+    status: "blocked",
+    findings: open,
+    repairs: 1,
+    reviewedRevision: a,
+    error: "Blocking findings remain after one repair.",
+  });
+  const merge = retryDelivery(blocked, "main");
+  assert.equal(merge.kind, "integration");
+  assert.equal(merge.delivery.status, "integrating");
+  assert.deepEqual(merge.delivery.findings, open);
+  assert.equal(merge.delivery.repairs, 0);
+  assert.equal(merge.delivery.reviewedRevision, undefined);
+  assert.equal(merge.delivery.error, undefined);
+  assert.match(
+    merge.content,
+    /repair the findings the last independent review left open/,
+  );
+  // Integration then repairs them with the automatic repair's instructions,
+  // even when the integrated code changed or a passing review is on offer.
+  for (const outcome of [
+    step({ kind: "integration", mainRevision: m, revision: a }),
+    step({
+      kind: "integration",
+      mainRevision: m,
+      revision: a,
+      reusableReview: { executionId: "r", verdict: passing },
+    }),
+  ]) {
+    const t = afterStep(merge.delivery, outcome, "Title");
+    assert.equal(t.delivery.status, "repairing");
+    assert.equal(t.delivery.reviewReused, false);
+    assert.equal(t.delivery.reviewedRevision, undefined);
+    assert.equal(t.delivery.repairs, 0, "the retry's repair is not counted");
+    assert.equal(t.next?.kind, "repair");
+    assert.equal(t.next?.intent, "edit");
+    assert.match(t.next!.content, /Check that each still applies/);
+    assert.ok(t.next!.content.endsWith(repairFindings(open).content));
+  }
+  // Conflicts wait for the owner and keep the findings for the repair after.
+  const waiting = afterStep(
+    merge.delivery,
+    step({
+      kind: "integration",
+      mainRevision: m,
+      revision: a,
+      conflictPaths: ["x"],
+    }),
+    "Title",
+  ).delivery;
+  assert.equal(waiting.status, "awaiting_input");
+  assert.deepEqual(waiting.findings, open);
+  const failed = afterStep(
+    merge.delivery,
+    step({ kind: "integration", status: "failed", error: "Stopped" }),
+    "Title",
+  ).delivery;
+  assert.deepEqual(failed.findings, open);
+  // A finished repair hands the findings to the next review, which can
+  // still spend the one automatic repair.
+  const repaired = afterStep(
+    { ...merge.delivery, status: "repairing" },
+    step({ kind: "repair", revision: a }),
+    "Title",
+  );
+  assert.equal(repaired.delivery.status, "reviewing");
+  assert.deepEqual(repaired.delivery.findings, []);
+  assert.equal(repaired.next?.kind, "review");
+  const again = afterStep(
+    repaired.delivery,
+    step({ review: { passed: false, findings: ["file:3: new"] }, revision: a }),
+    "Title",
+  );
+  assert.equal(again.delivery.status, "repairing");
+  assert.equal(again.delivery.repairs, 1);
+  assert.deepEqual(again.next, repairFindings(["file:3: new"]));
+  // An unfinished repair keeps them for the next retry.
+  const paused = afterStep(
+    { ...merge.delivery, status: "repairing" },
+    step({ kind: "repair", status: "paused" }),
+    "Title",
+  ).delivery;
+  assert.deepEqual(paused.findings, open);
+  // A draft PR has nothing to integrate: its retry starts with the repair.
+  const draft = retryDelivery(
+    delivery({ status: "blocked", findings: open, repairs: 1 }),
+    "main",
+  );
+  assert.equal(draft.kind, "repair");
+  assert.equal(draft.delivery.status, "repairing");
+  assert.equal(draft.delivery.repairs, 0);
+  assert.match(draft.content, /^Retry the requested draft PR\. /);
+  assert.ok(draft.content.endsWith(repairFindings(open).content));
+});
+
+test("a retry without open findings integrates or reviews as before", () => {
+  const merge = retryDelivery(
+    delivery({ mode: "merge_main", status: "blocked", error: "Stopped" }),
+    "master",
+  );
+  assert.equal(merge.kind, "integration");
+  assert.equal(merge.delivery.status, "integrating");
+  assert.match(merge.content, /merge to master\..*reuse a passing review/);
+  const clean = afterStep(
+    merge.delivery,
+    step({ kind: "integration", mainRevision: m, revision: a }),
+    "Title",
+  );
+  assert.equal(clean.next?.kind, "review");
+  assert.equal(
+    afterStep(
+      merge.delivery,
+      step({
+        kind: "integration",
+        mainRevision: m,
+        revision: a,
+        reusableReview: {
+          executionId: "r",
+          verdict: { passed: true, findings: [] },
+        },
+      }),
+      "Title",
+    ).delivery.status,
+    "ready",
+  );
+  const draft = retryDelivery(
+    delivery({ status: "blocked", repairs: 1 }),
+    "main",
+  );
+  assert.equal(draft.kind, "review");
+  assert.equal(draft.delivery.status, "reviewing");
+  assert.equal(draft.delivery.repairs, 0);
 });
 
 test("a review-and-fix cycle repairs once and verifies once", () => {

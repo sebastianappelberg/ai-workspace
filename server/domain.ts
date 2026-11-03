@@ -46,6 +46,7 @@ import {
 import {
   afterReviewFixStep,
   afterStep,
+  retryDelivery,
   descriptionOnly,
   publicationRefusal,
   type PublicationUpdate,
@@ -1079,36 +1080,23 @@ export class Domain {
         "Wait for the PR summary update before retrying delivery",
         409,
       );
-      const value = this.store.put("deliveries", {
-        ...d,
-        status: d.mode === "merge_main" ? "integrating" : "reviewing",
-        reviewedRevision: undefined,
-        error: undefined,
-        findings: [],
-        notes: [],
-        repairs: 0,
-        maxRepairs: 1,
-      });
+      const retry = retryDelivery(
+        d,
+        baseBranch(this.store.require("projects", s.projectId), s, d),
+      );
+      const value = this.store.put("deliveries", retry.delivery);
       const m = this.store.put("messages", {
         ...entity(),
         projectId: s.projectId,
         sessionId: id,
         role: "user",
-        content:
-          d.mode === "merge_main"
-            ? `Retry the requested merge to ${baseBranch(this.store.require("projects", s.projectId), s, d)}. Integrate its current state, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result.`
-            : "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
+        content: retry.content,
         attachments: [],
         state: "queued",
         intent: "deliver",
         requestId,
       });
-      this.enqueue(
-        s,
-        m,
-        d.mode === "merge_main" ? "integration" : "review",
-        value,
-      );
+      this.enqueue(s, m, retry.kind, value);
       this.touch(s);
       this.store.event("message.created", m, s.projectId, id);
       this.store.event("delivery.updated", value, s.projectId, id);

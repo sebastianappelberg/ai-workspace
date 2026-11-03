@@ -49,6 +49,69 @@ const repair = (content: string): NextStep => ({
   content,
   intent: "edit",
 });
+/**
+ * The repair a delivery runs for blocking review findings: the automatic one
+ * after a failed review, and the one a retry starts with for findings the
+ * last review left open. After a retry the code may have changed (main was
+ * integrated), so the agent first checks that each finding still applies.
+ */
+export function repairFindings(findings: string[], carried = false): NextStep {
+  return repair(
+    `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope:\n${findings.join("\n")}`,
+  );
+}
+
+/** The step a retry starts with, and the delivery reset for it. */
+export interface Retry {
+  delivery: Delivery;
+  kind: "integration" | "review" | "repair";
+  /** What the queued owner message asks for. */
+  content: string;
+}
+/**
+ * An owner's retry of a stopped delivery. A main merge integrates main
+ * first; open findings from the last failed review are then repaired before
+ * the next review instead of reviewed again unchanged. The retry's repair
+ * spends no automatic repair: the cycle after it still allows one.
+ */
+export function retryDelivery(d: Delivery, branch: string): Retry {
+  const findings = d.findings ?? [];
+  const delivery: Delivery = {
+    ...d,
+    status:
+      d.mode === "merge_main"
+        ? "integrating"
+        : findings.length
+          ? "repairing"
+          : "reviewing",
+    reviewedRevision: undefined,
+    error: undefined,
+    findings,
+    notes: [],
+    repairs: 0,
+    maxRepairs: 1,
+  };
+  if (d.mode === "merge_main")
+    return {
+      delivery,
+      kind: "integration",
+      content: findings.length
+        ? `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, then repair the findings the last independent review left open, and push the independently reviewed result.`
+        : `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result.`,
+    };
+  if (findings.length)
+    return {
+      delivery,
+      kind: "repair",
+      content: `Retry the requested draft PR. ${repairFindings(findings, true).content}`,
+    };
+  return {
+    delivery,
+    kind: "review",
+    content:
+      "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
+  };
+}
 
 /** The delivery after one of its steps ended. */
 export function afterStep(
@@ -89,9 +152,15 @@ export function afterStep(
       },
       question: true,
     };
+  // The findings are handled; the review that follows records its own.
   if (step.kind === "repair")
     return {
-      delivery: { ...d, status: "reviewing", reviewedRevision: undefined },
+      delivery: {
+        ...d,
+        status: "reviewing",
+        reviewedRevision: undefined,
+        findings: [],
+      },
       next: review("Independently review the revised change."),
     };
   return { delivery: d };
@@ -125,6 +194,12 @@ function afterIntegration(d: Delivery, step: StepOutcome): Transition {
         error:
           "Integration did not return a main revision and a completed checkpoint",
       },
+    };
+  // A retry repairs what the last failed review left open before reviewing.
+  if (d.findings?.length)
+    return {
+      delivery: { ...integrated, status: "repairing", error: undefined },
+      next: repairFindings(d.findings, true),
     };
   const reused = step.reusableReview;
   if (reused)
@@ -202,9 +277,7 @@ function afterReview(
         notes: verdict.notes,
         error: undefined,
       },
-      next: repair(
-        `Repair these review findings within the owner's requested scope:\n${findings.join("\n")}`,
-      ),
+      next: repairFindings(findings),
     };
   }
   return {

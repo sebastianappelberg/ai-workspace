@@ -526,3 +526,159 @@ test("a cloned default branch fills in an unknown repository branch, and only a 
     f.store.close();
   }
 });
+
+test("retrying a merge with open findings integrates, repairs them, and only then reviews", async () => {
+  const f = fixture();
+  try {
+    const open = ["code.ts:1: wrong filter", "code.test.ts: missing case"];
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
+    f.finish(f.domain.claim()!, clean);
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    const repair = f.domain.claim()!;
+    assert.equal(repair.execution.kind, "repair");
+    f.finish(repair);
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    const blocked = f.store.require("deliveries", d.id);
+    assert.equal(blocked.status, "blocked");
+    assert.deepEqual(blocked.findings, open);
+    // The owner's "Retry merge to main".
+    const retried = await f.request(
+      `/api/sessions/${f.session.id}/delivery/review`,
+      { requestId: "retry" },
+    );
+    assert.equal(retried.status, 200);
+    assert.deepEqual(f.store.require("deliveries", d.id).findings, open);
+    const kinds: string[] = [];
+    const integration = f.domain.claim()!;
+    kinds.push(integration.execution.kind);
+    assert.match(
+      f.store.require("messages", integration.execution.messageId).content,
+      /repair the findings the last independent review left open/,
+    );
+    // Main did not move: the code is identical, but the repair still runs.
+    f.finish(integration, clean);
+    const retryRepair = f.domain.claim()!;
+    kinds.push(retryRepair.execution.kind);
+    assert.equal(retryRepair.execution.editable, true);
+    assert.equal(
+      retryRepair.execution.parentExecutionId,
+      integration.execution.id,
+    );
+    const instructions = f.store.require(
+      "messages",
+      retryRepair.execution.messageId,
+    ).content;
+    assert.match(instructions, /Check that each still applies/);
+    for (const finding of open) assert.ok(instructions.includes(finding));
+    assert.equal(f.store.require("deliveries", d.id).status, "repairing");
+    assert.equal(f.store.require("deliveries", d.id).repairs, 0);
+    f.finish(retryRepair, { revision: "b".repeat(40) });
+    assert.deepEqual(f.store.require("deliveries", d.id).findings, []);
+    // The normal loop follows: review, one automatic repair, review again.
+    const review = f.domain.claim()!;
+    kinds.push(review.execution.kind);
+    assert.deepEqual(kinds, ["integration", "repair", "review"]);
+    f.finish(review, {
+      revision: "b".repeat(40),
+      review: { passed: false, findings: ["code.ts:9: new defect"] },
+    });
+    const automatic = f.domain.claim()!;
+    assert.equal(automatic.execution.kind, "repair");
+    assert.equal(f.store.require("deliveries", d.id).repairs, 1);
+    f.finish(automatic, { revision: "e".repeat(40) });
+    const verification = f.domain.claim()!;
+    assert.equal(verification.execution.kind, "review");
+    f.finish(verification, {
+      revision: "e".repeat(40),
+      review: { passed: true, findings: [] },
+    });
+    const ready = f.store.require("deliveries", d.id);
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.reviewedRevision, "e".repeat(40));
+    assert.deepEqual(ready.findings, []);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a retry repairs open findings after a conflicted integration the owner's reply finishes", () => {
+  const f = fixture();
+  try {
+    const open = ["code.ts:1: wrong filter"];
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
+    f.finish(f.domain.claim()!, clean);
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.finish(f.domain.claim()!);
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.domain.retryDeliveryReview(f.session.id, "local-owner", "retry");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "d".repeat(40),
+      conflictPaths: ["code.ts"],
+      question: true,
+    });
+    const waiting = f.store.require("deliveries", d.id);
+    assert.equal(waiting.status, "awaiting_input");
+    assert.deepEqual(waiting.findings, open);
+    f.domain.message(f.session.id, "local-owner", {
+      content: "Keep main's label",
+      attachments: [],
+      requestId: "reply",
+      mode: "build",
+    });
+    const reply = f.domain.claim()!;
+    assert.equal(reply.execution.kind, "integration");
+    f.finish(reply, { mainRevision: "d".repeat(40), conflictPaths: [] });
+    const repair = f.domain.claim()!;
+    assert.equal(repair.execution.kind, "repair");
+    assert.ok(
+      f.store
+        .require("messages", repair.execution.messageId)
+        .content.includes(open[0]),
+    );
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a retry without open findings integrates and reviews as before, and handled findings are not repaired again", () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
+    f.finish(f.domain.claim()!, clean);
+    f.finish(f.domain.claim()!, {
+      review: { passed: false, findings: ["code.ts:1: bug"] },
+    });
+    f.finish(f.domain.claim()!);
+    f.finish(f.domain.claim()!, {
+      review: { passed: false, findings: ["code.ts:1: bug"] },
+    });
+    f.domain.retryDeliveryReview(f.session.id, "local-owner", "first");
+    f.finish(f.domain.claim()!, clean);
+    f.finish(f.domain.claim()!, { revision: "b".repeat(40) });
+    // The review after the retry's repair stops before reporting.
+    const review = f.domain.claim()!;
+    assert.equal(review.execution.kind, "review");
+    f.domain.complete(review.execution.id, review.execution.leaseToken!, {
+      status: "failed",
+      output: "",
+      error: "Provider returned no response",
+    });
+    const stopped = f.store.require("deliveries", d.id);
+    assert.equal(stopped.status, "blocked");
+    assert.deepEqual(stopped.findings, []);
+    f.domain.retryDeliveryReview(f.session.id, "local-owner", "second");
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    assert.match(
+      f.store.require("messages", integration.execution.messageId).content,
+      /reuse a passing review for unchanged code/,
+    );
+    f.finish(integration, { ...clean, revision: "b".repeat(40) });
+    assert.equal(f.domain.claim()!.execution.kind, "review");
+  } finally {
+    f.store.close();
+  }
+});

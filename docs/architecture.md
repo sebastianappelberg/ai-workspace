@@ -108,14 +108,18 @@ Before creating the remote, the worker saves its intent. It saves the returned r
 
 [`server/delivery-machine.ts`](../server/delivery-machine.ts) holds the delivery state machine as pure functions. The domain applies them in the same transaction that records a step's outcome:
 
-| After                                    | The delivery                                                                                  |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
-| A step that failed or paused             | blocks (keeping merge conflicts, so a Build reply continues)                                  |
-| Clean main integration                   | is ready if a passing review of identical code can be reused, otherwise queues a fresh review |
-| Integration with conflicts or a question | waits for the owner's Build reply                                                             |
-| A passing review                         | is ready for exactly the reviewed revision                                                    |
-| Blocking findings                        | queues one repair, then a fresh review; findings after that repair block                      |
-| A missing or contradictory verdict       | blocks without repairing anything                                                             |
+| After                                    | The delivery                                                                                                                           |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| A step that failed or paused             | blocks (keeping merge conflicts, so a Build reply continues)                                                                           |
+| Clean main integration                   | repairs findings a retry kept open; else is ready if a passing review of identical code can be reused, otherwise queues a fresh review |
+| Integration with conflicts or a question | waits for the owner's Build reply                                                                                                      |
+| A passing review                         | is ready for exactly the reviewed revision                                                                                             |
+| Blocking findings                        | queues one repair, then a fresh review; findings after that repair block                                                               |
+| A missing or contradictory verdict       | blocks without repairing anything                                                                                                      |
+| A finished repair                        | clears the findings it repaired and queues a fresh review                                                                              |
+| The owner's retry                        | integrates main (main merge), then repairs any findings left open before reviewing                                                     |
+
+A retry (**Retry merge to main**, **Review and retry PR**, or the Workspace's `retry_review`) keeps the findings a failed review left open. A main merge integrates main first, as without findings; a draft PR has no integration. Then a repair with the same instructions as the automatic one, told to check first that each finding still applies, runs before any review, even when integration changed the code or stopped for conflicts and a Build reply finished it. That repair spends no automatic repair, so the review after it can still have one repair and a verification. A repair that fails or is interrupted keeps the findings for the next retry. Without open findings, a retry integrates and reuses or runs a review as before.
 
 Review-and-fix cycles without a delivery follow the same rules: one repair, then an independent verification.
 
