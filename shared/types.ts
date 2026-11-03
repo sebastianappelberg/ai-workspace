@@ -146,6 +146,11 @@ export interface Session extends Entity {
   handoffExecutionId?: string;
   panelRevision: number;
   contextDocumentIds: string[];
+  /**
+   * Skills from the owner's library that this session's turns follow, in the
+   * order they were turned on. New sessions start without any.
+   */
+  activeSkillIds?: string[];
   archivedAt?: string;
   /** The workspace session that started this session. */
   origin?: Origin;
@@ -557,6 +562,38 @@ export interface DocumentRevision extends Entity {
   content: string;
   version: number;
 }
+/** A text file beside a skill's SKILL.md, such as a reference or script. */
+export interface SkillFile {
+  /** Relative to the skill's directory, e.g. `references/style.md`. */
+  path: string;
+  content: string;
+}
+/**
+ * Reusable agent instructions in the owner's library, shared by every project.
+ * Sessions turn skills on by id and always get the latest version.
+ */
+export interface Skill extends Entity {
+  ownerId: string;
+  /**
+   * Typed after `/` to turn it on: lowercase words joined by hyphens, unique
+   * among the owner's skills. The owner turns skills on, so no description
+   * tells agents when one applies.
+   */
+  name: string;
+  /** Markdown instructions agents follow while the skill is on. */
+  content: string;
+  files?: SkillFile[];
+  version: number;
+}
+/** An immutable version of a skill, kept so earlier versions stay readable. */
+export interface SkillRevision extends Entity {
+  ownerId: string;
+  skillId: string;
+  name: string;
+  content: string;
+  files?: SkillFile[];
+  version: number;
+}
 /** One action a workspace session's agent took through the shared action layer. */
 export interface WorkspaceAction extends Entity {
   projectId: string;
@@ -605,6 +642,8 @@ export type PushDevice = Pick<
 >;
 export interface Tables {
   documentRevisions: DocumentRevision;
+  skills: Skill;
+  skillRevisions: SkillRevision;
   projects: Project;
   sessions: Session;
   messages: Message;
@@ -673,6 +712,8 @@ export interface Job {
   /** Latest plan heads, including those outside the recent content window. */
   plans?: ArtifactVersion[];
   summary?: Artifact;
+  /** The session's active skills, resolved when the turn was claimed; reviews get none. */
+  skills?: Skill[];
   delivery?: Delivery;
   /** The native conversation to continue, and what it was already given. */
   continuation?: {

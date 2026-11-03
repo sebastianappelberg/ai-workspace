@@ -5,7 +5,14 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact } from "./domain.ts";
-import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
+import {
+  type Actions,
+  sessionPatch,
+  settingsPatch,
+  skillCreate,
+  skillPatch,
+} from "./actions.ts";
+import { skillSummary } from "../shared/skills.ts";
 import { definitionSchema, idSchema, modelSchema } from "./validation.ts";
 import { workspaceLimits } from "../shared/workspace.ts";
 import { matchRepositories } from "../shared/repositories.ts";
@@ -86,8 +93,16 @@ const documentInput = z
   })
   .strict();
 type Context = { ws: Session; e: Execution; reportTurn: boolean };
+const fieldLabel = (k: string) =>
+  k === "contextDocumentIds"
+    ? "documents"
+    : k === "activeSkillIds"
+      ? "skills"
+      : k === "version"
+        ? "the skill"
+        : k;
 type Applied = {
-  kind: "project" | "session" | "settings";
+  kind: "project" | "session" | "settings" | "skill";
   id: string;
   fields: Record<string, unknown>;
 };
@@ -136,6 +151,10 @@ export function createWorkspace(
     if (applied.kind === "session") {
       const s = domain.session(applied.id, owner);
       return { ...s, archived: !!s.archivedAt };
+    }
+    if (applied.kind === "skill") {
+      const k = domain.skill(applied.id, owner);
+      return { ...k, files: k.files ?? [] };
     }
     const p = domain.project(applied.id, owner);
     return {
@@ -323,6 +342,25 @@ export function createWorkspace(
       target: { projectId: s.projectId, sessionId: s.id },
     };
   }
+  // Undoing a deletion recreates the skill from what it was, without its
+  // history and turned off in every session.
+  function deleteSkill(owner: string, id: string) {
+    const k = actions.deleteSkill(owner, id);
+    return {
+      result: { skillId: k.id, deleted: true },
+      title: `Deleted skill /${k.name}`,
+      target: {},
+      undo: {
+        action: "create_skill",
+        input: {
+          name: k.name,
+          content: k.content,
+          ...(k.files?.length && { files: k.files }),
+        },
+      },
+    } satisfies Outcome;
+  }
+  const skillInput = z.object({ skillId: idSchema }).strict();
   const writes: Record<
     string,
     {
@@ -506,7 +544,7 @@ export function createWorkspace(
         return {
           result: { sessionId: s.id, updated: Object.keys(patch) },
           title: `Changed ${Object.keys(patch)
-            .map((k) => (k === "contextDocumentIds" ? "documents" : k))
+            .map(fieldLabel)
             .join(", ")} of session “${value.title}”`,
           target: { projectId: s.projectId, sessionId: s.id },
           undo: {
@@ -522,6 +560,62 @@ export function createWorkspace(
           },
         };
       },
+    },
+    create_skill: {
+      schema: skillCreate,
+      run(owner, b) {
+        const k = actions.createSkill(owner, b);
+        return {
+          result: { skillId: k.id, name: k.name },
+          title: `Created skill /${k.name}`,
+          target: {},
+          undo: { action: "delete_skill", input: { skillId: k.id } },
+          // Any later edit makes a new version: undo then refuses rather
+          // than delete the owner's changes with the skill.
+          applied: { kind: "skill", id: k.id, fields: { version: k.version } },
+        };
+      },
+    },
+    update_skill: {
+      schema: skillPatch.extend({ skillId: idSchema }).strict(),
+      run(owner, b) {
+        const before = domain.skill(b.skillId, owner);
+        const { skillId: _, ...patch } = b;
+        const keys = Object.keys(patch).filter(
+          (k) => (patch as any)[k] !== undefined,
+        );
+        ensure(keys.length, "Nothing to update");
+        const previous = Object.fromEntries(
+          keys.map((k) => [
+            k,
+            k === "files" ? (before.files ?? []) : (before as any)[k],
+          ]),
+        );
+        const value = actions.updateSkill(owner, before.id, patch);
+        return {
+          result: { skillId: value.id, version: value.version },
+          title: `Updated ${keys.join(", ")} of skill /${value.name}`,
+          target: {},
+          undo: {
+            action: "update_skill",
+            input: { skillId: value.id, ...previous },
+          },
+          applied: {
+            kind: "skill",
+            id: value.id,
+            fields: Object.fromEntries(
+              keys.map((k) => [
+                k,
+                k === "files" ? (value.files ?? []) : (value as any)[k],
+              ]),
+            ),
+          },
+        };
+      },
+    },
+    delete_skill: {
+      schema: skillInput,
+      run: (owner, b) => deleteSkill(owner, b.skillId),
     },
     interrupt: {
       schema: sessionInput,
@@ -687,6 +781,22 @@ export function createWorkspace(
         definition: redactDeep(p.definition),
       };
     },
+    // The owner's skill library: summaries, or one skill in full.
+    skills(owner, input) {
+      z.object({}).strict().parse(input);
+      return store.all("skills", { ownerId: owner }).map(skillSummary);
+    },
+    skill(owner, input) {
+      const k = domain.skill(skillInput.parse(input).skillId, owner);
+      return {
+        ...skillSummary(k),
+        content: clip(k.content, 50_000),
+        files: (k.files ?? []).map((f) => ({
+          path: f.path,
+          content: clip(f.content, 20_000),
+        })),
+      };
+    },
     project_diagnostics: (owner, input) =>
       domain.diagnostics(projectInput.parse(input).projectId, owner),
     session(owner, input) {
@@ -701,6 +811,7 @@ export function createWorkspace(
           ...sessionSummary(s),
           repositoryId: s.repositoryId,
           contextDocumentIds: s.contextDocumentIds,
+          activeSkillIds: s.activeSkillIds ?? [],
         },
         project: { id: p.id, name: p.name },
         environment: {
@@ -956,7 +1067,7 @@ export function createWorkspace(
         const fields = changed(owner, applied);
         ensure(
           !fields.length,
-          `Can't undo: ${fields.map((k) => (k === "contextDocumentIds" ? "documents" : k)).join(", ")} changed since this action`,
+          `Can't undo: ${fields.map(fieldLabel).join(", ")} changed since this action`,
           409,
         );
       }
@@ -976,6 +1087,7 @@ export function createWorkspace(
       focusSessionId?: string;
       model?: Model;
       mode?: TurnMode;
+      activeSkillIds?: string[];
     },
   ): { sessionId: string } {
     return store.dedupe(`workspace-ask:${owner}`, b.requestId, () => {
@@ -994,6 +1106,7 @@ export function createWorkspace(
         mode: b.mode ?? "build",
         requestId: b.requestId,
         focus,
+        activeSkillIds: b.activeSkillIds,
       });
       return { sessionId: s.id };
     });

@@ -26,13 +26,70 @@ import type {
   Environment,
   Session,
   Settings,
+  Skill,
 } from "../shared/types.ts";
+import {
+  skillFileProblem,
+  skillLimits,
+  skillName,
+  skillSummary,
+} from "../shared/skills.ts";
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
   readOnly: z.boolean().optional(),
   contextDocumentIds: z.array(idSchema).max(100).optional(),
+  activeSkillIds: z.array(idSchema).max(skillLimits.active).optional(),
 });
+const skillFileSchema = z
+  .object({
+    path: z.string().trim(),
+    content: z.string().max(skillLimits.fileContent),
+  })
+  .strict()
+  .superRefine((f, ctx) => {
+    const problem = skillFileProblem(f.path);
+    if (problem) ctx.addIssue({ code: "custom", message: problem });
+  });
+const skillFields = {
+  // Any text becomes a valid name: lowercase words joined by hyphens.
+  name: z
+    .string()
+    .max(200)
+    .transform(skillName)
+    .refine((v) => v, {
+      message: "Give the skill a name with letters or digits",
+    }),
+  content: z
+    .string()
+    .max(skillLimits.content)
+    .refine((v) => v.trim(), {
+      message: "Write the skill's instructions",
+    }),
+  files: z
+    .array(skillFileSchema)
+    .max(skillLimits.files)
+    .refine(
+      (files) => new Set(files.map((f) => f.path)).size === files.length,
+      { message: "Each supporting file needs its own path" },
+    )
+    // A file can't also be a folder of another, such as `a` beside `a/b`.
+    .refine(
+      (files) =>
+        !files.some((a) => files.some((b) => b.path.startsWith(`${a.path}/`))),
+      { message: "A supporting file's path can't be another file's folder" },
+    ),
+};
+export const skillCreate = z
+  .object({ ...skillFields, files: skillFields.files.optional() })
+  .strict();
+export const skillPatch = z
+  .object({
+    name: skillFields.name.optional(),
+    content: skillFields.content.optional(),
+    files: skillFields.files.optional(),
+  })
+  .strict();
 export const settingsPatch = z.object({
   providers: z.object({ codex: modelSchema, claude: modelSchema }),
   review: modelSchema,
@@ -187,6 +244,8 @@ export function createActions(
       github: github?.status() ?? { status: "disconnected" },
       worker,
       authNotices,
+      // Metadata only: pickers filter it without loading instructions.
+      skills: store.all("skills", { ownerId: owner }).map(skillSummary),
       hostUpdate: store.get("meta", "host:update")
         ? JSON.parse(store.require("meta", "host:update").value)
         : undefined,
@@ -348,11 +407,17 @@ export function createActions(
     b: z.infer<typeof sessionPatch>,
   ) {
     const s = domain.session(id, owner);
+    // Skills can change any time: the next turn claimed gets the new set,
+    // while a running turn keeps what it was given.
+    const onlySkills = Object.entries(b).every(
+      ([k, v]) => k === "activeSkillIds" || v === undefined,
+    );
     ensure(
-      !s.activeExecutionId && s.writer !== "delivery",
+      onlySkills || (!s.activeExecutionId && s.writer !== "delivery"),
       "Interrupt the current turn before changing session permissions or model",
       409,
     );
+    if (b.activeSkillIds) domain.activeSkills(owner, b.activeSkillIds);
     // The terminal stays open only while the session is unlocked.
     ensure(
       !(b.readOnly && !s.readOnly && s.writer === "owner"),
@@ -378,6 +443,93 @@ export function createActions(
       });
       event(s, "session.updated", { id: s.id });
       return value;
+    });
+  }
+  /** Records a skill's version as an immutable revision. */
+  function revise(k: Skill) {
+    store.put("skillRevisions", {
+      ...entity(),
+      ownerId: k.ownerId,
+      skillId: k.id,
+      name: k.name,
+      content: k.content,
+      ...(k.files?.length && { files: k.files }),
+      version: k.version,
+    });
+  }
+  function ensureFreeName(owner: string, name: string, except?: string) {
+    const taken = store
+      .all("skills", { ownerId: owner })
+      .some((k) => k.name === name && k.id !== except);
+    ensure(
+      !taken,
+      `You already have a skill named ${name}; choose another name`,
+      409,
+    );
+  }
+  function createSkill(owner: string, input: z.input<typeof skillCreate>) {
+    const b = skillCreate.parse(input);
+    return store.transaction(() => {
+      ensureFreeName(owner, b.name);
+      const k = store.put("skills", {
+        ...entity(),
+        ownerId: owner,
+        name: b.name,
+        content: b.content,
+        ...(b.files?.length && { files: b.files }),
+        version: 1,
+      });
+      revise(k);
+      store.event("skill.created", { id: k.id, version: k.version });
+      return k;
+    });
+  }
+  function updateSkill(
+    owner: string,
+    id: string,
+    input: z.input<typeof skillPatch>,
+  ) {
+    const b = skillPatch.parse(input);
+    const k = domain.skill(id, owner);
+    const next: Skill = {
+      ...k,
+      ...(b.name !== undefined && { name: b.name }),
+      ...(b.content !== undefined && { content: b.content }),
+    };
+    if (b.files) next.files = b.files.length ? b.files : undefined;
+    const changed =
+      next.name !== k.name ||
+      next.content !== k.content ||
+      JSON.stringify(next.files ?? []) !== JSON.stringify(k.files ?? []);
+    if (!changed) return k;
+    return store.transaction(() => {
+      if (next.name !== k.name) ensureFreeName(owner, next.name, k.id);
+      const value = store.put("skills", { ...next, version: k.version + 1 });
+      revise(value);
+      store.event("skill.updated", { id: k.id, version: value.version });
+      return value;
+    });
+  }
+  /**
+   * Deletes a skill with its version history and turns it off in every
+   * session. A running turn keeps the instructions it started with.
+   */
+  function deleteSkill(owner: string, id: string) {
+    const k = domain.skill(id, owner);
+    return store.transaction(() => {
+      for (const s of store.all("sessions", { ownerId: owner }))
+        if (s.activeSkillIds?.includes(k.id)) {
+          store.put("sessions", {
+            ...s,
+            activeSkillIds: s.activeSkillIds.filter((x) => x !== k.id),
+          });
+          event(s, "session.updated", { id: s.id });
+        }
+      for (const r of store.all("skillRevisions", { skillId: k.id }))
+        store.remove("skillRevisions", r.id);
+      store.remove("skills", k.id);
+      store.event("skill.deleted", { id: k.id });
+      return k;
     });
   }
   function updateSettings(b: z.infer<typeof settingsPatch>): Settings {
@@ -464,6 +616,9 @@ export function createActions(
     updateProject,
     retuneProject,
     updateSession,
+    createSkill,
+    updateSkill,
+    deleteSkill,
     updateSettings,
     environmentAction,
     refreshPreview,

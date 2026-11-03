@@ -9,6 +9,7 @@ import { Store, entity, now } from "./store.ts";
 import type {
   Project,
   Session,
+  Skill,
   Message,
   Execution,
   Artifact,
@@ -30,6 +31,7 @@ import {
   workspaceDefinition,
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
+import { skillLimits } from "../shared/skills.ts";
 import { reviewVerdict } from "./providers.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
@@ -319,6 +321,34 @@ export class Domain {
       return p;
     });
   }
+  /** One of the owner's skills. */
+  skill(id: string, owner: string): Skill {
+    const k = this.store.get("skills", id);
+    ensure(k && k.ownerId === owner, "Skill not found", 404);
+    return k;
+  }
+  /**
+   * Checks skills a session turns on: the owner's own, each once, at most
+   * `skillLimits.active`.
+   */
+  activeSkills(owner: string, ids: string[]): string[] {
+    ensure(new Set(ids).size === ids.length, "Each skill can be on only once");
+    ensure(
+      ids.length <= skillLimits.active,
+      `A session can have at most ${skillLimits.active} skills on`,
+    );
+    for (const id of ids) {
+      const k = this.store.get("skills", id);
+      ensure(k && k.ownerId === owner, "Skill not found", 404);
+    }
+    return ids;
+  }
+  /** The skills a session's turns follow, in the order they were turned on. */
+  sessionSkills(s: Session): Skill[] {
+    return (s.activeSkillIds ?? [])
+      .map((id) => this.store.get("skills", id))
+      .filter((k): k is Skill => !!k && k.ownerId === s.ownerId);
+  }
   /** Whether a session belongs to its owner's Workspace. */
   inWorkspace(s: Session) {
     return this.store.get("projects", s.projectId)?.scope === "workspace";
@@ -337,9 +367,12 @@ export class Domain {
       /** Set when a Workspace session's agent starts this session. */
       origin?: Origin;
       focus?: { sessionId: string };
+      /** Skills the session starts with; none unless the owner picked some. */
+      activeSkillIds?: string[];
     },
   ): Session {
     const p = this.project(input.projectId, owner);
+    const activeSkillIds = this.activeSkills(owner, input.activeSkillIds ?? []);
     ensure(!p.archivedAt, "Restore this project to start sessions in it", 409);
     ensure(
       !p.repositoryCreation || p.repositoryCreation.status === "succeeded",
@@ -369,6 +402,7 @@ export class Domain {
         lastInteractionAt: now(),
         panelRevision: 0,
         contextDocumentIds: p.documents.map((d) => d.id),
+        activeSkillIds,
         ...(input.origin && { origin: input.origin }),
       });
       this.store.put("environments", {
@@ -1252,6 +1286,8 @@ export class Domain {
         artifacts: this.store.latestArtifacts(s.id, 100),
         plans: this.store.artifactHeads(s.id, "plan", 0, 21),
         summary: this.store.latestArtifact(s.id, "summary"),
+        // Independent reviews judge the revision on its own, without skills.
+        skills: e.kind === "review" ? [] : this.sessionSkills(s),
         delivery: e.deliveryId
           ? this.store.require("deliveries", e.deliveryId)
           : undefined,

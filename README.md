@@ -30,7 +30,7 @@ When working on the workbench itself, run `npm run local:dev` instead of `npm ru
 ## Work in a session
 
 1. Create a project, connect a GitHub repository, and optionally add instructions or documents. With one repository, selection is automatic; with several, the new-session form requires a selection.
-2. Start a session with a prompt. Questions are exploratory. Clear requests to change code authorize edits; the optional read-only lock enforces a read-only checkout.
+2. Start a session with a prompt. Questions are exploratory. Clear requests to change code authorize edits; the optional read-only lock enforces a read-only checkout. Keep reusable instructions as skills in **Settings → Skills**, and turn them on for a session by typing `/` and part of a skill's name in a message; they stay on for its turns until you turn them off.
 3. Try the running application in Preview. Runtime processes and backing services survive agent completion, interruption, and launcher restarts. Configured inactivity puts environments to sleep while retaining dependencies and development data.
 4. Add feedback or queue a follow-up. Switch sessions without losing drafts, selected artifacts, scroll position, or layout. Selecting a panel pins it; unpinning lets relevant results follow the conversation.
 5. Take manual control to edit or use the terminal. The worker stops the current agent before granting the writer, creates a checkpoint, and rejects stale file writes. Release control and resume when ready.

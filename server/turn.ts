@@ -4,8 +4,8 @@
 // starts, so a retry, resume or worker restart continues where it stopped:
 // a finished model run is never repeated, and the agent's commit subject,
 // summary and definition attempts survive.
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { command, type WorkerConfig } from "./execution.ts";
 import type { Runtime, RuntimeState } from "./runtime.ts";
@@ -18,6 +18,7 @@ import {
   shouldRunFullTests,
   turnCommitMessage,
   withoutRuntime,
+  skillFiles,
 } from "./turn-context.ts";
 import {
   reviewVerdict,
@@ -441,6 +442,24 @@ async function runTurn(
         Buffer.from(a.content, "base64"),
         { mode: 0o644 },
       );
+    // Active skills' supporting files; their instructions are in the context.
+    // Paths were checked when saved; resolving again keeps them in skills/.
+    const skillRoot = resolve(ctx, "skills");
+    rmSync(skillRoot, { recursive: true, force: true });
+    for (const f of skillFiles(job)) {
+      const target = resolve(ctx, f.path);
+      if (!target.startsWith(skillRoot + sep)) continue;
+      try {
+        mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+        writeFileSync(target, f.content, { mode: 0o644 });
+      } catch (error) {
+        // One unwritable supporting file never stops the turn.
+        record({
+          kind: "event",
+          title: `Skipped skill file ${f.path}: ${(error as Error).message}`,
+        });
+      }
+    }
     const home = resolve(
       runtime.directory(id),
       "agent-homes",

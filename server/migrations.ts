@@ -143,6 +143,17 @@ export const migrations: Migration[] = [
       after = Number(rows.at(-1)!.cursor);
     }
   },
+  // 8. Sessions turn on skills from the owner's library; existing sessions
+  // start without any.
+  (store) => {
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("sessions", { limit: 500, offset });
+      for (const session of rows)
+        if (!Array.isArray(session.activeSkillIds))
+          store.put("sessions", { ...session, activeSkillIds: [] });
+      if (rows.length < 500) break;
+    }
+  },
 ];
 
 export const dataVersion = (store: Store) =>
