@@ -1098,6 +1098,10 @@ button.nav-toggle {
   font-size: 11px;
   padding: 6px 9px;
 }
+/* It sits on the message box, which keeps the margin below them. */
+div.archived-bar {
+  margin-bottom: 8px;
+}
 /* The message starts at one line; the composer grows it with the draft. */
 .composer textarea {
   display: block;

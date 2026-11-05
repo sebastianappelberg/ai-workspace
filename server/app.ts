@@ -452,6 +452,7 @@ export function createApp(
             ])
             .optional(),
           mode: z.enum(["plan", "build"]).optional(),
+          restore: z.boolean().optional(),
         })
         .parse(await c.req.json());
     return c.json(domain.message(s.id, owner(c), b), 201);
@@ -1191,6 +1192,32 @@ export function createApp(
         ? store.require("deliveries", e.deliveryId)
         : undefined,
       ...(domain.inWorkspace(s) && { workspace: workspace.context(e, s) }),
+    };
+  });
+  // Paged like artifact reads, for what the transcript in context left out.
+  worker("messages", (b, id) => {
+    const e = domain.leased(id, b.leaseToken);
+    const page = store.transcriptPage(
+      e.sessionId,
+      e.messageId,
+      b.offset,
+      b.limit,
+    );
+    return {
+      total: page.total,
+      items: page.items.map((m) => {
+        const content = redact(m.content);
+        return {
+          id: m.id,
+          role: m.role,
+          createdAt: m.createdAt,
+          content: content.slice(0, 100_000),
+          contentLength: content.length,
+        };
+      }),
+      ...(b.offset + b.limit < page.total && {
+        nextOffset: b.offset + b.limit,
+      }),
     };
   });
   // A Workspace turn's tools: reads in any turn, owner actions in Build turns.

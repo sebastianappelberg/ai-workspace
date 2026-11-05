@@ -85,6 +85,7 @@ import {
   formatTokens,
   promptTokens,
   conversationBreakdown,
+  freshStartLabels,
   type BreakdownPart,
   usageLine,
 } from "../shared/usage.ts";
@@ -4386,6 +4387,8 @@ function Composer({
         mode,
         attachments: attachments.map((a) => a.id),
         requestId,
+        // Writing to an archived session means continuing it.
+        ...(s.archivedAt && { restore: true }),
       });
       localStorage.removeItem(key);
       update({ draft: "" });
@@ -4555,7 +4558,7 @@ function Composer({
             >
               <Icon icon={Square} /> Stop
             </button>
-          ) : s.status === "paused" && s.writer !== "owner" ? (
+          ) : s.status === "paused" && s.writer !== "owner" && !s.archivedAt ? (
             <button
               type="button"
               onClick={() => void action(() => api(path + "/resume", "POST"))}
@@ -4844,11 +4847,6 @@ function Workbench({
       }),
     [],
   );
-  useEffect(() => {
-    // An archived session has no message box; its conversation takes the keys.
-    if (s.archivedAt && desktop() && !document.querySelector("dialog[open]"))
-      conversation.current?.focus({ preventScroll: true });
-  }, []);
   useEffect(() => {
     // Preserve the draft and mode owned by Composer during panel/scroll updates.
     localStorage.setItem(
@@ -5335,29 +5333,29 @@ function Workbench({
               </p>
             )}
           </div>
-          {s.archivedAt ? (
+          {s.archivedAt && (
             <div className="archived-bar">
-              <span>This session is archived.</span>
+              <div>
+                <span>This session is archived.</span>{" "}
+                <small>Sending a message restores it.</small>
+              </div>
               <button type="button" onClick={() => void archive(false)}>
-                <Icon icon={ArchiveRestore} /> Restore to continue
+                <Icon icon={ArchiveRestore} /> Restore
               </button>
             </div>
-          ) : (
-            <Composer
-              session={s}
-              action={action}
-              workspace={isWorkspace}
-              onAccepted={() => {
-                // Sending returns to the newest message from wherever the
-                // owner was reading, and stays with it as the message arrives.
-                following.current = true;
-                showNewest();
-              }}
-              onSent={() =>
-                conversation.current?.focus({ preventScroll: true })
-              }
-            />
           )}
+          <Composer
+            session={s}
+            action={action}
+            workspace={isWorkspace}
+            onAccepted={() => {
+              // Sending returns to the newest message from wherever the
+              // owner was reading, and stays with it as the message arrives.
+              following.current = true;
+              showNewest();
+            }}
+            onSent={() => conversation.current?.focus({ preventScroll: true })}
+          />
         </section>
         <div
           className="resize"
@@ -6058,6 +6056,11 @@ function Workbench({
               {mergedToMain(view) === "changed" && (
                 <small>New changes since this merge.</small>
               )}
+              {view.delivery.status === "merged" &&
+                !s.archivedAt &&
+                view.summary?.remaining && (
+                  <small>Still to do: {view.summary.remaining}</small>
+                )}
               {view.delivery.reviewReused && (
                 <small>
                   Previous independent review reused; code is unchanged.
@@ -6194,7 +6197,9 @@ function turnStart(e: Pick<Execution, "usage" | "context">) {
       ? percent(opening.cacheRead / opening.prompt)
       : undefined;
   const start = e.context && (e.context.resumed ? "Resumed" : "Fresh");
-  return [start, served].filter(Boolean).join(" · ") || "–";
+  const fresh = e.context?.freshStart && freshStartLabels[e.context.freshStart];
+  const compacted = e.context?.conversation?.compaction && "compacted";
+  return [start, fresh, served, compacted].filter(Boolean).join(" · ") || "–";
 }
 const formatBytes = (bytes: number) =>
   bytes >= 1024 ** 3

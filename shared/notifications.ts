@@ -10,6 +10,8 @@ export const turnEnded: Partial<Record<SessionStatus, string>> = {
   paused: "Paused: resume when ready",
 };
 const busy = new Set<SessionStatus | undefined>(["queued", "working"]);
+/** Sent when a session's delivery merges, whether or not it was archived. */
+export const mergedNotice = "Merged";
 
 /**
  * What to tell the owner when a session moved from `was` to its current

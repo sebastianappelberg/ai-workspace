@@ -285,6 +285,7 @@ test("Claude usage counts each request once with its final output", () => {
     reasoning: 0,
     calls: 2,
     peakContext: 49_436,
+    closing: 49_436,
     opening: { prompt: 49_206, cacheRead: 47_173 },
   });
   // The result's usage covers this run, while its cost and modelUsage accumulate
@@ -382,6 +383,7 @@ test("Codex usage is the run's share of the thread total in its rollout", () => 
     reasoning: 5,
     calls: 2,
     peakContext: 3000,
+    closing: 3000,
     opening: { prompt: 2000, cacheRead: 200 },
   });
   // A new thread, or one whose total restarted, has nothing to subtract.
@@ -543,6 +545,25 @@ test("a Codex rollout shows what the thread holds, split at where the run began"
     compacted.parts.map((p) => [p.name, p.tokens]),
     [["Workbench instructions", 500]],
   );
+  // It happened this run, and is not reported again by a run after it.
+  assert.deepEqual(compacted.compaction, { count: 1 });
+  const before = `${earlier}\n${log(
+    {
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: { last_token_usage: { input_tokens: 240_000 } },
+      },
+    },
+    { type: "compacted", payload: { message: "Summary" } },
+  )}`;
+  assert.deepEqual(codexConversation(before, 0).compaction, {
+    count: 1,
+    preTokens: 240_000,
+  });
+  const later = codexConversation(before, Buffer.byteLength(before));
+  assert.equal(later.compacted, true);
+  assert.equal(later.compaction, undefined);
 });
 
 test("a Claude transcript shows what the conversation holds, with reasoning from measured output", () => {
@@ -647,6 +668,20 @@ test("a Claude transcript shows what the conversation holds, with reasoning from
   assert.deepEqual(
     compacted.parts.map((p) => [p.name, p.tokens]),
     [["Compaction summary", 1500]],
+  );
+  assert.deepEqual(compacted.compaction, { count: 1 });
+  const boundary = `${transcript}\n${log({
+    type: "system",
+    subtype: "compact_boundary",
+    compactMetadata: { trigger: "auto", preTokens: 967_000 },
+  })}`;
+  assert.deepEqual(claudeConversation(boundary, 0).compaction, {
+    count: 1,
+    preTokens: 967_000,
+  });
+  assert.equal(
+    claudeConversation(boundary, Buffer.byteLength(boundary)).compaction,
+    undefined,
   );
 });
 

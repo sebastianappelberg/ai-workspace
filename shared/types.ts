@@ -312,15 +312,22 @@ export interface TokenUsage {
   calls?: number;
   /** The largest prompt of a single request. */
   peakContext?: number;
+  /** The last request's prompt: how full the conversation ended. */
+  closing?: number;
   /** The first request's prompt and how much of it the cache served. */
   opening?: { prompt: number; cacheRead: number };
 }
+/** Why a turn began a new native conversation in a continuing session. */
+export type FreshReason =
+  "merged" | "provider" | "cold" | "build" | "recovered";
 export interface ExecutionContext {
   /** Size of /context/context.json. */
   bytes: number;
   promptBytes: number;
   /** Continued the provider's native conversation instead of starting fresh. */
   resumed: boolean;
+  /** Why a continuing session started a new conversation here. */
+  freshStart?: FreshReason;
   messages: number;
   artifacts: number;
   /** context.json's top-level sections, largest first. */
@@ -346,6 +353,8 @@ export interface ConversationLog {
   largest: { name: string; when: "earlier" | "current"; tokens: number }[];
   /** The harness compacted the conversation; only what followed is counted. */
   compacted?: boolean;
+  /** Compactions during this turn, and the context size before the latest. */
+  compaction?: { count: number; preTokens?: number };
 }
 export interface ContextPart {
   name: string;
@@ -384,6 +393,8 @@ export interface Artifact extends Entity {
     | "log"
     | "screenshot"
     | "summary";
+  /** Summaries: requested or planned work this session has not done yet. */
+  remaining?: string;
   name: string;
   content: string;
   mime: string;
@@ -442,6 +453,8 @@ export interface Delivery extends Entity {
     | "owner_review"
     | "merged"
     | "closed";
+  /** When it first became merged; later updates leave this alone. */
+  mergedAt?: string;
   revision?: string;
   reviewedRevision?: string;
   reviewExecutionId?: string;
@@ -679,6 +692,12 @@ export interface Job {
     nativeId: string;
     history?: { messageIds: string[]; artifactIds: string[] };
   };
+  /** Why this turn begins a new conversation in a continuing session. */
+  freshStart?: { reason: FreshReason; revision?: string };
+  /** Stored messages older than `messages`, which the agent can page. */
+  olderMessages?: number;
+  /** The summary describes work that has since been merged. */
+  summaryMerged?: boolean;
   /** The session's open delivery, for a turn that isn't one of its steps. */
   pendingDelivery?: {
     mode: NonNullable<Delivery["mode"]>;

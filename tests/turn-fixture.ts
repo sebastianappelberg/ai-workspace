@@ -32,6 +32,8 @@ export async function turn(
   tools: object[] = [],
   tuned = true,
   overrides: object = {},
+  /** What the claimed job adds, and rollout lines its agent's run writes. */
+  scenario: { job?: object; rollout?: object[] } = {},
 ) {
   // The fixture executable lives in the ignored checkout-local directory,
   // since /tmp may be noexec where tests run.
@@ -49,6 +51,10 @@ if(args.includes('workbench.role=agent')) {
  all.push(args); fs.writeFileSync(runs,JSON.stringify(all));
  const round=all.length-1;
  const env=(name)=>args.find(a=>a.startsWith(name+'='))?.slice(name.length+1);
+ const mount=(dst)=>args.find(a=>a.includes(',dst='+dst))?.match(/src=([^,]+)/)?.[1];
+ if(!round) fs.copyFileSync(path.join(mount('/context'),'context.json'),path.join(root,'context.json'));
+ const rollout=${JSON.stringify(scenario.rollout ?? null)};
+ if(rollout && !round) { const dir=path.join(mount('/home/agent'),'.codex','sessions'); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(dir,'rollout-native-fixture.jsonl'),rollout.map(l=>JSON.stringify(l)).join('\\n')+'\\n'); }
  if(!round) { const replies=[]; for(const body of ${JSON.stringify(tools)}) {
   const r=await fetch(env('WORKBENCH_TOOLS_URL'),{method:'POST',headers:{authorization:'Bearer '+env('WORKBENCH_CAPABILITY'),'content-type':'application/json'},body:JSON.stringify(body)});
   replies.push({status:r.status,body:await r.json()}); }
@@ -119,6 +125,7 @@ if(args[0]==='exec' && args.includes('validate')) {
     },
     artifacts: [],
     messages: [],
+    ...scenario.job,
   };
   const requests: { path: string; body: any }[] = [];
   let claimed = false;
@@ -200,6 +207,7 @@ if(args[0]==='exec' && args.includes('validate')) {
         (r) => r.path === "/executions/fix-execution/complete",
       )!.body,
       runs,
+      context: JSON.parse(readFileSync(resolve(root, "context.json"), "utf8")),
       artifactCalls: requests.filter(
         (r) =>
           r.path === "/executions/fix-execution/artifacts" || r.body.artifact,
@@ -207,6 +215,9 @@ if(args[0]==='exec' && args.includes('validate')) {
       tests: requests
         .map((r) => r.body.systemArtifact)
         .filter((a) => a?.kind === "test"),
+      summaries: requests
+        .map((r) => r.body.systemArtifact)
+        .filter((a) => a?.kind === "summary"),
       activity: requests.flatMap((r) => r.body.activity ?? []),
       checkpoints: requests.map((r) => r.body.checkpoint).filter(Boolean) as {
         revision: string;

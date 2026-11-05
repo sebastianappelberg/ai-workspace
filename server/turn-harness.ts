@@ -25,7 +25,7 @@ import {
   type ProviderResult,
 } from "./providers.ts";
 import { redact } from "./domain-error.ts";
-import { usageLine } from "../shared/usage.ts";
+import { formatTokens, usageLine } from "../shared/usage.ts";
 import type {
   EnvironmentDefinition,
   ExecutionContext,
@@ -304,9 +304,28 @@ export async function runHarness(
       (native ? undefined : usage);
   if (logAfter && o.measured)
     try {
-      o.measured.conversation = (
+      const conversation = (
         e.harness === "codex" ? codexConversation : claudeConversation
       )(logAfter.toString("utf8"), start ?? 0);
+      const now = conversation.compaction;
+      if (now)
+        o.record({
+          kind: "event",
+          title: `Harness compacted the conversation${now.preTokens ? ` at ${formatTokens(now.preTokens)}` : ""}`,
+        });
+      // A fix round's log starts after the first run, whose compactions count too.
+      const before = o.measured.conversation?.compaction;
+      o.measured.conversation = {
+        ...conversation,
+        ...((before || now) && {
+          compaction: {
+            count: (before?.count ?? 0) + (now?.count ?? 0),
+            ...((now?.preTokens ?? before?.preTokens)
+              ? { preTokens: now?.preTokens ?? before?.preTokens }
+              : {}),
+          },
+        }),
+      };
     } catch (error) {
       console.error(`Conversation log: ${redact(String(error))}`);
     }

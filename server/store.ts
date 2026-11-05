@@ -305,6 +305,37 @@ export class Store {
       .map((r) => JSON.parse(String(r.data)))
       .reverse();
   }
+  /** Stored messages older than one, which a transcript may have left out. */
+  messagesBefore(sessionId: string, messageId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) n FROM records WHERE kind='messages' AND json_extract(data,'$.sessionId')=? AND rowid<(SELECT rowid FROM records WHERE kind='messages' AND id=?)",
+      )
+      .get(sessionId, messageId) as { n: number };
+    return Number(row.n);
+  }
+  /** A page of the transcript from its start, as `transcript` would show it. */
+  transcriptPage(
+    sessionId: string,
+    messageId: string,
+    offset: number,
+    limit: number,
+  ) {
+    const scope =
+      "kind='messages' AND json_extract(data,'$.sessionId')=? AND (rowid<=(SELECT rowid FROM records WHERE kind='messages' AND id=?) OR json_extract(data,'$.role')!='user')";
+    const { n } = this.db
+      .prepare(`SELECT COUNT(*) n FROM records WHERE ${scope}`)
+      .get(sessionId, messageId) as { n: number };
+    return {
+      total: Number(n),
+      items: this.db
+        .prepare(
+          `SELECT data FROM records WHERE ${scope} ORDER BY rowid LIMIT ? OFFSET ?`,
+        )
+        .all(sessionId, messageId, limit, offset)
+        .map((r) => JSON.parse(String(r.data))) as Tables["messages"][],
+    };
+  }
   /**
    * Calls `fn` with a record's state before and after each transaction that
    * changed it, just before the transaction commits, so what `fn` writes

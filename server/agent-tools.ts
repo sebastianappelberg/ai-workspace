@@ -84,8 +84,17 @@ export async function runTool(
       return { body: { ok: true } };
     case "summary":
       ensure(e.editable, "Only a writable turn changes code", 409);
-      await turn.save({ summary: b.content });
+      // Each summary replaces the last, so one without `remaining` clears it.
+      await turn.save({ summary: b.content, remaining: b.remaining ?? "" });
       return { body: { ok: true } };
+    case "messages":
+      return {
+        body: await app(
+          "messages",
+          { leaseToken: lease, offset: b.offset, limit: b.limit },
+          e.id,
+        ),
+      };
   }
   // The remaining tools change or run the environment.
   ensure(

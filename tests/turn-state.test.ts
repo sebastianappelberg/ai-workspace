@@ -73,6 +73,7 @@ test("a new turn continues the session's latest conversation on its provider, wi
   });
   const codex = f.next("Try Codex");
   assert.equal(codex.continuation, undefined);
+  // It never got far enough to have a conversation, so nothing moved on.
   f.finish(codex);
   f.store.put("sessions", {
     ...f.store.require("sessions", f.session.id),

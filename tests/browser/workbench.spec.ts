@@ -774,10 +774,12 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     await expect(
       page.getByText("This session is archived.", { exact: true }),
     ).toBeVisible();
-    await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
-    await page.getByRole("button", { name: "Restore to continue" }).click();
+    // Sending from an archived session restores it, with no separate step.
     await page.getByLabel("Message", { exact: true }).fill("Keep going");
     await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(
+      page.getByText("This session is archived.", { exact: true }),
+    ).toHaveCount(0);
     await step({ revision: "d".repeat(40) });
     await expect(page.locator(".delivery-bar")).toContainText(
       "New changes since this merge.",
@@ -2469,6 +2471,67 @@ test.describe("phone new session", () => {
 
 test.describe("compact screens", () => {
   test.use({ hasTouch: true });
+
+  test("a phone continues an archived session by sending from its message box", async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const headers = { origin: baseURL! };
+    const project = await (
+      await request.post("/api/projects", {
+        headers,
+        data: { name: "Archived on a phone" },
+      })
+    ).json();
+    const created = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          prompt: "Finished work to continue",
+          requestId: `archived-phone-${Date.now()}`,
+          mode: "plan",
+        },
+      })
+    ).json();
+    // Archiving a running or queued turn is refused, so stop it first.
+    await request.post(`/api/sessions/${created.id}/interrupt`, { headers });
+    expect(
+      (
+        await request.post(`/api/sessions/${created.id}/archive`, { headers })
+      ).ok(),
+    ).toBe(true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    // What the merge notice links to.
+    await page.goto(`/?session=${created.id}`);
+    await expect(
+      page.getByText("This session is archived.", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Sending a message restores it."),
+    ).toBeVisible();
+    // Resume needs a restored session, so the message box doesn't offer it.
+    await expect(
+      page.locator(".composer").getByRole("button", { name: "Resume" }),
+    ).toHaveCount(0);
+    const message = page.getByLabel("Message", { exact: true });
+    await message.tap();
+    await message.fill("Go ahead with the next part");
+    await page.getByRole("button", { name: "Send", exact: true }).tap();
+    await expect(
+      page.getByText("This session is archived.", { exact: true }),
+    ).toHaveCount(0);
+    const view = await (
+      await request.get(`/api/sessions/${created.id}`)
+    ).json();
+    expect(view.session.archivedAt).toBeUndefined();
+    expect(
+      view.messages.some(
+        (m: { content: string }) => m.content === "Go ahead with the next part",
+      ),
+    ).toBe(true);
+  });
 
   test("phones keep the session header to one row and switch views from one tab row", async ({
     page,

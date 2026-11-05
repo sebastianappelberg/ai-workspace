@@ -31,6 +31,7 @@ import {
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
+import { freshReason } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
 import { createOperations, type Operations } from "./operations.ts";
@@ -212,9 +213,16 @@ export class Domain {
   private held(s: Session): Session {
     return s.status === "queued" ? { ...s, status: "paused" } : s;
   }
-  /** Archived sessions, and every session of an archived project, accept no new work. */
-  private ensureContinuable(s: Session) {
-    ensure(!s.archivedAt, "Restore this session to continue it", 409);
+  /**
+   * Archived sessions, and every session of an archived project, accept no new
+   * work. The owner's own message may restore its archived session on the way.
+   */
+  private ensureContinuable(s: Session, restoring = false) {
+    ensure(
+      restoring || !s.archivedAt,
+      "Restore this session to continue it",
+      409,
+    );
     ensure(
       !this.store.require("projects", s.projectId).archivedAt,
       "Restore this project to continue its sessions",
@@ -420,10 +428,12 @@ export class Domain {
       focus?: { sessionId: string };
       /** A report of other sessions' outcomes back to a Workspace session. */
       followUp?: boolean;
+      /** Sent from an archived session's message box: restores it first. */
+      restore?: boolean;
     },
   ): Message {
-    const s = this.session(id, owner);
-    this.ensureContinuable(s);
+    let s = this.session(id, owner);
+    this.ensureContinuable(s, input.restore);
     for (const a of input.attachments) {
       const artifact = this.store.get("artifacts", a);
       ensure(
@@ -468,6 +478,7 @@ export class Domain {
       409,
     );
     return this.store.dedupe(`message:${id}`, input.requestId, () => {
+      if (input.restore && s.archivedAt) s = this.archive(id, owner, false);
       const m = this.store.put("messages", {
         ...entity(),
         projectId: s.projectId,
@@ -998,7 +1009,13 @@ export class Domain {
       const value = this.store.put(
         "deliveries",
         b.status
-          ? { ...d, ...fields, ...releasedLease }
+          ? {
+              ...d,
+              ...fields,
+              ...releasedLease,
+              ...(b.status === "merged" &&
+                d.status !== "merged" && { mergedAt: now() }),
+            }
           : {
               ...d,
               descriptionUpdateRequested: false,
@@ -1022,10 +1039,18 @@ export class Domain {
             baseRevision: d.squash.revision,
           });
         if (b.status === "merged" && d.status !== "merged") {
-          // A PR may merge while a turn or manual writer is active. Keep that
-          // work intact, but archive immediately and hold queued follow-ups.
+          // A PR may merge while a turn or manual writer is active; that work
+          // stays intact. The session is done unless the agent declared work
+          // remaining or the owner has already asked for more.
           const current = this.store.require("sessions", s.id);
-          if (!current.archivedAt) {
+          const continues =
+            !!this.store.latestArtifact(s.id, "summary")?.remaining ||
+            this.store.list("executions", {
+              sessionId: s.id,
+              status: "queued",
+              limit: 1,
+            }).length > 0;
+          if (!current.archivedAt && !continues) {
             this.store.put("sessions", {
               ...this.held(current),
               archivedAt: now(),
@@ -1248,33 +1273,67 @@ export class Domain {
         s.id,
       );
       const p = this.store.require("projects", s.projectId);
+      const conversation = this.conversation(e, s);
+      // A retry that starts over still knows why this turn began anew.
+      if (conversation.freshStart && !this.turnOf(e).freshStart)
+        e = this.store.put("executions", {
+          ...e,
+          turn: turnStateSchema.parse({
+            ...this.turnOf(e),
+            freshStart: conversation.freshStart,
+          }),
+        });
+      const messages = this.store.transcript(s.id, e.messageId);
+      const olderMessages = messages.length
+        ? this.store.messagesBefore(s.id, messages[0].id)
+        : 0;
+      const summary = this.store.latestArtifact(s.id, "summary");
+      const mergedAt = this.lastMerge(s.id)?.mergedAt;
       return {
         execution: e,
         session: s,
         project: p,
         environment: this.store.require("environments", s.id),
-        messages: this.store.transcript(s.id, e.messageId),
+        messages,
+        ...(olderMessages && { olderMessages }),
         artifacts: this.store.latestArtifacts(s.id, 100),
         plans: this.store.artifactHeads(s.id, "plan", 0, 21),
-        summary: this.store.latestArtifact(s.id, "summary"),
+        summary,
+        ...(summary &&
+          mergedAt &&
+          summary.createdAt < mergedAt && { summaryMerged: true }),
         delivery: e.deliveryId
           ? this.store.require("deliveries", e.deliveryId)
           : undefined,
         ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
-        continuation: this.continuation(e),
+        ...conversation,
       };
     }
     return null;
   }
+  /** When the session's work was last merged, and at which revision. */
+  private lastMerge(sessionId: string) {
+    return this.store
+      .all("deliveries", { sessionId })
+      .filter((d) => d.mergedAt)
+      .sort((a, b) => b.mergedAt!.localeCompare(a.mergedAt!))[0];
+  }
   /**
-   * The native conversation a turn continues: a retry resumes its own; a new
-   * turn resumes the session's latest conversation on the same provider,
-   * with the messages and artifacts that conversation was already given.
-   * Reviews always start fresh, and a conversation once abandoned is never
-   * resumed again.
+   * How a turn's native conversation starts: a retry resumes its own; a new
+   * turn resumes the session's latest conversation on the same provider, with
+   * the messages and artifacts that conversation was already given, unless
+   * `freshReason` starts a new one. Reviews always start fresh, and a
+   * conversation once abandoned is never resumed again. A new conversation in
+   * a session with earlier turns says why, so its agent knows to rebuild from
+   * the session's durable state. The rules hold no state of their own, so a
+   * fresh turn that dies before saving its identity decides fresh again.
    */
-  private continuation(e: Execution): Job["continuation"] {
-    if (e.kind === "review") return;
+  private conversation(
+    e: Execution,
+    s: Session,
+  ): Pick<Job, "continuation" | "freshStart"> {
+    if (e.kind === "review") return {};
+    const self = this.turnOf(e);
     // Most recently active first: a resumed older turn continued its conversation.
     const history = this.store
       .list("executions", { sessionId: e.sessionId, newest: true, limit: 500 })
@@ -1286,17 +1345,71 @@ export class Domain {
         .map(({ turn }) => turn.abandoned!.id),
     );
     const retry = e.attempt > 1;
-    for (const { execution, turn } of history) {
+    const started = (x: { execution: Execution }) =>
+      x.execution.id !== e.id &&
+      x.execution.kind !== "review" &&
+      x.execution.attempt > 0;
+    // Why there is nothing to resume, when the session has run before.
+    const none = (): Pick<Job, "freshStart"> => {
+      if (self.freshStart) return { freshStart: self.freshStart };
+      if (e.kind !== "turn" || !history.some(started)) return {};
+      return {
+        freshStart: {
+          reason: history.some(
+            (x) => started(x) && x.execution.harness !== e.harness,
+          )
+            ? "provider"
+            : "recovered",
+        },
+      };
+    };
+    for (const [index, { execution, turn }] of history.entries()) {
       if (retry !== (execution.id === e.id)) continue;
       if (execution.kind === "review" || turn.native?.harness !== e.harness)
         continue;
-      if (abandoned.has(turn.native.id)) return;
+      if (abandoned.has(turn.native.id)) return none();
+      const nativeId = turn.native.id;
+      if (!retry && e.kind === "turn") {
+        const size = history.find(
+          (x) => x.turn.native?.id === nativeId && x.execution.usage,
+        )?.execution.usage;
+        const merge = this.lastMerge(s.id);
+        const reason = freshReason({
+          harness: e.harness,
+          editable: e.editable,
+          workspace: this.inWorkspace(s),
+          mergedAt: merge?.mergedAt,
+          lastRunAt: execution.updatedAt,
+          lastRunEditable: execution.editable,
+          contextTokens: size?.closing ?? size?.peakContext ?? 0,
+          otherProviderSince: history
+            .slice(0, index)
+            .some(
+              (x) =>
+                started(x) &&
+                !!x.turn.native &&
+                x.turn.native.harness !== e.harness,
+            ),
+          now: Date.now(),
+        });
+        if (reason)
+          return {
+            freshStart: {
+              reason,
+              ...(reason === "merged" &&
+                merge?.revision && { revision: merge.revision }),
+            },
+          };
+      }
       return {
-        nativeId: turn.native.id,
-        // A retry rebuilds the full context; a new turn adds only what is new.
-        ...(!retry && turn.context && { history: turn.context }),
+        continuation: {
+          nativeId,
+          // A retry rebuilds the full context; a new turn adds only what is new.
+          ...(!retry && turn.context && { history: turn.context }),
+        },
       };
     }
+    return none();
   }
   /** A turn's saved progress; an unreadable record counts as none. */
   turnOf(e: Execution): TurnState {
@@ -1856,6 +1969,7 @@ export class Domain {
         artifactId: previous ? previous.artifactId : identity.id,
         content:
           input.kind === "attachment" ? input.content : redact(input.content),
+        ...(input.remaining && { remaining: redact(input.remaining) }),
         projectId: s.projectId,
         sessionId: s.id,
         version: previous ? previous.version + 1 : 1,
@@ -1885,7 +1999,7 @@ export class Domain {
   systemArtifact(
     s: Session,
     stream: string,
-    input: ArtifactContent & { executionId?: string },
+    input: ArtifactContent & { executionId?: string; remaining?: string },
   ) {
     return this.store.transaction(() =>
       this.artifact(s, {

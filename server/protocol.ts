@@ -12,6 +12,7 @@ import {
   definitionSchema,
   definitionValidationSchema,
   executionContextSchema,
+  freshReasonSchema,
   idSchema,
   previewStateSchema,
   startupTimingSchema,
@@ -26,6 +27,7 @@ import type {
   EnvironmentDefinition,
   Environment,
   Job,
+  Message,
   Operation,
   Project,
   ProjectData,
@@ -183,9 +185,18 @@ export const turnStateSchema = z
         artifactIds: z.array(z.string().max(200)).max(1000),
       })
       .optional(),
+    /** Why this turn began a new conversation; a retry keeps the reason. */
+    freshStart: z
+      .object({
+        reason: freshReasonSchema,
+        revision: z.string().max(200).optional(),
+      })
+      .optional(),
     fixRounds: z.number().int().min(0).max(10).optional(),
     commitMessage: z.string().min(1).max(120).optional(),
     summary: z.string().min(1).max(20_000).optional(),
+    /** Saved with the summary; empty when the latest summary declares none. */
+    remaining: z.string().max(500).optional(),
     attempts: z.array(attemptSchema).max(30).optional(),
     /** The finished result, replayed if its report to the application was lost. */
     result: completionSchema.optional(),
@@ -379,6 +390,24 @@ export const appCalls = {
       ...leased,
       action: z.string().min(1).max(100),
       input: z.unknown().optional(),
+    }),
+  ),
+  messages: call<{
+    items: {
+      id: string;
+      role: Message["role"];
+      createdAt: string;
+      content: string;
+      contentLength: number;
+    }[];
+    total: number;
+    nextOffset?: number;
+  }>()(
+    "/executions/:id/messages",
+    z.object({
+      ...leased,
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(50),
     }),
   ),
   artifacts: call<
@@ -663,6 +692,12 @@ export const toolSchema = z.discriminatedUnion("operation", [
   z.object({
     operation: z.literal("summary"),
     content: z.string().trim().min(1).max(20_000),
+    remaining: z.string().trim().min(1).max(500).optional(),
+  }),
+  z.object({
+    operation: z.literal("messages"),
+    offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).max(50).default(50),
   }),
   z.object({
     operation: z.literal("environment"),

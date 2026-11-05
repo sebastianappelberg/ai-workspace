@@ -49,7 +49,7 @@ import {
   type Input,
   type TurnState,
 } from "./protocol.ts";
-import { addUsage } from "../shared/usage.ts";
+import { addUsage, freshStartLine } from "../shared/usage.ts";
 import type {
   DefinitionValidation,
   ExecutionContext,
@@ -548,14 +548,19 @@ async function runTurn(
         (native && e.attempt > 1
           ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
           : "");
+      const freshStart = !native ? job.freshStart?.reason : undefined;
       context = {
         bytes: Buffer.byteLength(contextJson),
         promptBytes: Buffer.byteLength(prompt),
         resumed: !!native,
+        ...(freshStart && { freshStart }),
         messages: supplied.messages.length,
         artifacts: supplied.artifacts.length,
         ...contextParts(supplied),
       };
+      harness.measured = context;
+      if (freshStart)
+        record({ kind: "event", title: freshStartLine(freshStart) });
       const first = await harnessRun(
         prompt,
         native,
@@ -793,6 +798,7 @@ async function checkAndFix(
             mime: "text/markdown",
             content: turn.state.summary,
             revision,
+            ...(turn.state.remaining && { remaining: turn.state.remaining }),
           },
         });
     }

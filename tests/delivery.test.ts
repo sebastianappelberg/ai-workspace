@@ -122,15 +122,114 @@ test("a detected PR merge archives once, preserves history, and can be restored"
   }
 });
 
-test("a PR merge holds queued work without taking an active writer", () => {
-  for (const writer of [null, "agent", "owner"] as const) {
+test("a merge with an owner message queued leaves the session open to run it", () => {
+  for (const writer of [null, "owner"] as const) {
     const { store, domain, target: t } = target();
     try {
       domain.message(t.session.id, "owner", {
-        content: "Discuss next steps",
+        content: "Go ahead with the next part",
         attachments: [],
         requestId: "followup",
       });
+      if (writer)
+        store.put("sessions", {
+          ...store.require("sessions", t.session.id),
+          writer,
+        });
+      domain.updateDelivery(t.delivery.id, { status: "merged" });
+      const s = store.require("sessions", t.session.id);
+      assert.equal(s.archivedAt, undefined);
+      assert.equal(s.writer, writer);
+      if (!writer) assert.equal(domain.claim()?.session.id, s.id);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("a merge leaves a session open while its latest summary declares work remaining", () => {
+  const { store, domain, target: t } = target();
+  try {
+    const summary = (remaining?: string) =>
+      domain.systemArtifact(t.session, "summary", {
+        kind: "summary",
+        name: "Session summary",
+        mime: "text/markdown",
+        content: "Built M1",
+        ...(remaining && { remaining }),
+      });
+    summary("M2 and M3");
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.equal(store.require("sessions", t.session.id).archivedAt, undefined);
+    assert.equal(domain.deliveryTargets().length, 0);
+    assert.ok(store.require("deliveries", t.delivery.id).mergedAt);
+    // Repeated reports change nothing, and leave the merge time alone.
+    const mergedAt = store.require("deliveries", t.delivery.id).mergedAt;
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.equal(store.require("deliveries", t.delivery.id).mergedAt, mergedAt);
+  } finally {
+    store.close();
+  }
+  // A later summary without it means nothing remains, so the merge archives.
+  const later = target();
+  try {
+    later.domain.systemArtifact(later.target.session, "summary", {
+      kind: "summary",
+      name: "Session summary",
+      mime: "text/markdown",
+      content: "Built M1",
+      remaining: "M2",
+    });
+    later.domain.systemArtifact(later.target.session, "summary", {
+      kind: "summary",
+      name: "Session summary",
+      mime: "text/markdown",
+      content: "Built M1 and M2",
+    });
+    later.domain.updateDelivery(later.target.delivery.id, { status: "merged" });
+    assert.ok(
+      later.store.require("sessions", later.target.session.id).archivedAt,
+    );
+  } finally {
+    later.store.close();
+  }
+});
+
+test("sending from an archived session restores it; other senders still restore first", () => {
+  const { store, domain, target: t } = target();
+  try {
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.ok(store.require("sessions", t.session.id).archivedAt);
+    const send = (requestId: string, restore?: boolean) =>
+      domain.message(t.session.id, "owner", {
+        content: "Go ahead with M3",
+        attachments: [],
+        requestId,
+        ...(restore !== undefined && { restore }),
+      });
+    assert.throws(() => send("refused"), /Restore this session/);
+    assert.ok(store.require("sessions", t.session.id).archivedAt);
+    send("restoring", true);
+    const s = store.require("sessions", t.session.id);
+    assert.equal(s.archivedAt, undefined);
+    assert.equal(s.status, "queued");
+    assert.equal(domain.claim()?.session.id, s.id);
+  } finally {
+    store.close();
+  }
+});
+
+test("a PR merge with no queued work archives without taking an active writer", () => {
+  for (const writer of [null, "agent", "owner"] as const) {
+    const { store, domain, target: t } = target();
+    try {
+      // A turn already running took its message, so nothing is left queued.
+      if (writer === "agent")
+        domain.message(t.session.id, "owner", {
+          content: "Discuss next steps",
+          attachments: [],
+          requestId: "followup",
+        });
       const active = writer === "agent" ? domain.claim()! : undefined;
       if (writer === "owner")
         store.put("sessions", {
@@ -142,7 +241,6 @@ test("a PR merge holds queued work without taking an active writer", () => {
       assert.ok(s.archivedAt);
       assert.equal(s.writer, writer);
       assert.equal(s.activeExecutionId, active?.execution.id);
-      if (!writer) assert.equal(s.status, "paused");
       if (active) {
         domain.complete(active.execution.id, active.execution.leaseToken!, {
           status: "succeeded",

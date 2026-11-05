@@ -819,14 +819,20 @@ export function createWorkspace(
       };
     },
     artifact(owner, input) {
-      const id = z
-        .object({ artifactId: idSchema })
+      const b = z
+        .object({
+          artifactId: idSchema,
+          offset: z.number().int().min(0).default(0),
+          limit: z.number().int().min(1).max(100_000).default(50_000),
+        })
         .strict()
-        .parse(input).artifactId;
-      const a = store.get("artifacts", id);
+        .parse(input);
+      const a = store.get("artifacts", b.artifactId);
       ensure(a, "Artifact not found", 404);
       domain.session(a.sessionId, owner);
       const binary = a.kind === "attachment" || a.kind === "screenshot";
+      // Redacted before it is cut, so a chunk can't end inside a secret.
+      const text = binary ? "" : redact(a.content);
       return {
         id: a.id,
         artifactId: a.artifactId,
@@ -836,7 +842,13 @@ export function createWorkspace(
         mime: a.mime,
         version: a.version,
         revision: a.revision,
-        content: binary ? "[binary content omitted]" : clip(a.content, 50_000),
+        content: binary
+          ? "[binary content omitted]"
+          : text.slice(b.offset, b.offset + b.limit),
+        contentLength: text.length,
+        ...(b.offset + b.limit < text.length && {
+          nextOffset: b.offset + b.limit,
+        }),
       };
     },
     async logs(owner, input) {

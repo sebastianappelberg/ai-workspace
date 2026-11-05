@@ -308,6 +308,7 @@ export const tokenUsageSchema = z.object({
   reasoning: tokens,
   calls: tokens.optional(),
   peakContext: tokens.optional(),
+  closing: tokens.optional(),
   opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
 });
 const contextPart = z.object({
@@ -320,10 +321,18 @@ const conversationPart = z.object({
   when: z.enum(["earlier", "current"]),
   tokens,
 });
+export const freshReasonSchema = z.enum([
+  "merged",
+  "provider",
+  "cold",
+  "build",
+  "recovered",
+]);
 export const executionContextSchema = z.object({
   bytes: tokens,
   promptBytes: tokens,
   resumed: z.boolean(),
+  freshStart: freshReasonSchema.optional(),
   messages: tokens,
   artifacts: tokens,
   sections: z.array(contextPart).max(50).optional(),
@@ -334,6 +343,9 @@ export const executionContextSchema = z.object({
       parts: z.array(conversationPart.extend({ items: tokens })).max(100),
       largest: z.array(conversationPart).max(20),
       compacted: z.boolean().optional(),
+      compaction: z
+        .object({ count: tokens, preTokens: tokens.optional() })
+        .optional(),
     })
     .optional(),
 });

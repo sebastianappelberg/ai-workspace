@@ -996,3 +996,70 @@ test("workspace turns search the connected GitHub account's repositories, best m
   assert.equal(owned.status, 200);
   assert.equal(owned.body.length, 3);
 });
+test("the Workspace reads a long artifact in full by paging, with secrets redacted across chunks", async () => {
+  const { turn, target, store, domain } = setup();
+  const session = store.require("sessions", target.id);
+  const plan = `# Start\n${"Milestone detail. ".repeat(4300)}\nThe end\n`;
+  assert.ok(plan.length > 77_000);
+  const long = domain.artifact(session, {
+    kind: "plan",
+    name: "Long plan",
+    mime: "text/markdown",
+    content: plan,
+  });
+  const report = await turn("Read the plan");
+  const whole = await report.act("artifact", { artifactId: long.id });
+  assert.equal(whole.status, 200);
+  assert.equal(whole.body.content.length, 50_000);
+  assert.equal(whole.body.contentLength, plan.length);
+  assert.equal(whole.body.nextOffset, 50_000);
+  let read = whole.body.content,
+    offset = whole.body.nextOffset;
+  while (offset !== undefined) {
+    const page = await report.act("artifact", {
+      artifactId: long.id,
+      offset,
+      limit: 10_000,
+    });
+    assert.equal(page.status, 200);
+    read += page.body.content;
+    offset = page.body.nextOffset;
+  }
+  assert.equal(read, plan);
+  const beyond = await report.act("artifact", {
+    artifactId: long.id,
+    limit: 100_001,
+  });
+  assert.equal(beyond.status, 400);
+  // Stored before redaction applied at write: a chunk must not reveal a part.
+  const secret = `ghp_${"a".repeat(36)}`;
+  const old = store.put("artifacts", {
+    ...long,
+    id: "old-secret",
+    artifactId: "old-secret",
+    content: `before ${secret} after`,
+  });
+  const first = await report.act("artifact", {
+    artifactId: old.id,
+    limit: 15,
+  });
+  const rest = await report.act("artifact", {
+    artifactId: old.id,
+    offset: first.body.nextOffset,
+  });
+  assert.equal(
+    first.body.content + rest.body.content,
+    "before [redacted] after",
+  );
+  const shot = store.put("artifacts", {
+    ...long,
+    id: "shot",
+    artifactId: "shot",
+    kind: "screenshot",
+    content: "aGVsbG8=",
+  });
+  const binary = await report.act("artifact", { artifactId: shot.id });
+  assert.equal(binary.body.content, "[binary content omitted]");
+  assert.equal(binary.body.nextOffset, undefined);
+  report.finish();
+});

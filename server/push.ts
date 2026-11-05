@@ -22,8 +22,10 @@ import type {
   PushDevice,
   PushNotice,
   PushSubscription,
+  Session,
 } from "../shared/types.ts";
 import {
+  mergedNotice,
   sessionLink,
   turnNotification,
   turnTag,
@@ -304,27 +306,35 @@ export function createPush(
 
   // A session whose turn stopped where the owner is needed queues a notice
   // in the transaction that changed it, if the owner has a subscription.
-  store.observe("sessions", (before, after) => {
-    const body = turnNotification(before?.status, after);
+  const notify = (session: Session, body: string) => {
     if (
-      !body ||
-      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
+      !store.list("pushSubscriptions", { ownerId: session.ownerId, limit: 1 })
         .length
     )
       return;
     store.put("pushes", {
       ...entity(),
-      ownerId: after.ownerId,
-      sessionId: after.id,
-      title: after.title,
+      ownerId: session.ownerId,
+      sessionId: session.id,
+      title: session.title,
       body,
-      tag: turnTag(after.id),
-      url: sessionLink(after.id),
+      tag: turnTag(session.id),
+      url: sessionLink(session.id),
       delivered: [],
       attempts: 0,
       nextAttemptAt: now(),
     });
     wake();
+  };
+  store.observe("sessions", (before, after) => {
+    const body = turnNotification(before?.status, after);
+    if (body) notify(after, body);
+  });
+  // A merge usually archives its session, which turn notices leave out, and
+  // this link is how the owner finds it again to continue.
+  store.observe("deliveries", (before, after) => {
+    if (after.status !== "merged" || before?.status === "merged") return;
+    notify(store.require("sessions", after.sessionId), mergedNotice);
   });
 
   async function deliver(notice: PushNotice) {

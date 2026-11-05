@@ -550,3 +550,51 @@ test("device labels name the phone or computer and its browser", () => {
   );
   assert.equal(deviceLabel(undefined), "Browser");
 });
+
+test("a merge pushes a link to the session, once, even when it archives the session", async () => {
+  const { domain, store, session, request, sent, subscription } = setup();
+  await request("/api/push/subscriptions", "POST", subscription);
+  const first = domain.claim()!;
+  domain.complete(first.execution.id, first.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  await settle();
+  sent.length = 0;
+  const project = store.require("projects", session.projectId);
+  store.put("projects", {
+    ...project,
+    repositories: [
+      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const review = domain.claim()!;
+  domain.complete(review.execution.id, review.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Reviewed",
+    revision: "a".repeat(40),
+    review: { passed: true, findings: [] },
+  });
+  await settle();
+  sent.length = 0;
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    prNumber: 1,
+    prUrl: "https://github.com/owner/app/pull/1",
+    status: "draft" as const,
+  });
+  domain.updateDelivery(d.id, { status: "merged" });
+  await settle();
+  assert.ok(store.require("sessions", session.id).archivedAt);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].message.body, "Merged");
+  assert.equal(sent[0].message.url, `/?session=${session.id}`);
+  domain.updateDelivery(d.id, { status: "merged" });
+  await settle();
+  assert.equal(sent.length, 1, "a repeated report stays quiet");
+});

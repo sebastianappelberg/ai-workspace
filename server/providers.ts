@@ -15,7 +15,7 @@ export interface ProviderResult {
   error?: string;
   usage?: TokenUsage;
 }
-type Tokens = Omit<TokenUsage, "calls" | "peakContext" | "opening">;
+type Tokens = Omit<TokenUsage, "calls" | "peakContext" | "closing" | "opening">;
 const count = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 const claudeTokens = (u: any, into?: Tokens): Tokens => ({
@@ -56,6 +56,7 @@ const withRequests = (total: Tokens, requests: Tokens[], calls?: number) => ({
   ...(requests.length
     ? {
         peakContext: Math.max(...requests.map(promptTokens)),
+        closing: promptTokens(requests.at(-1)!),
         opening: {
           prompt: promptTokens(requests[0]),
           cacheRead: requests[0].cacheRead,
@@ -191,6 +192,7 @@ class Tally {
   private parts = new Map<string, ConversationPart>();
   private items: ConversationLog["largest"] = [];
   private compacted = false;
+  private compaction?: NonNullable<ConversationLog["compaction"]>;
   system?: number;
   add(name: string, when: Turn, tokens: number, item?: string) {
     name = label(name);
@@ -202,19 +204,28 @@ class Tally {
     if (item && tokens) this.items.push({ name: label(item), when, tokens });
   }
   /** After compaction, only what follows is in the conversation. */
-  compact() {
+  compact(when: Turn, preTokens?: number) {
     this.parts.clear();
     this.items = [];
     this.compacted = true;
+    if (when === "current")
+      this.compaction = {
+        count: (this.compaction?.count ?? 0) + 1,
+        ...(preTokens ? { preTokens } : {}),
+      };
   }
   log(): ConversationLog {
     const bySize = (a: { tokens: number }, b: { tokens: number }) =>
       b.tokens - a.tokens;
     return {
       ...(this.system ? { system: this.system } : {}),
-      parts: [...this.parts.values()].filter((p) => p.tokens).sort(bySize),
+      parts: [...this.parts.values()]
+        .filter((p) => p.tokens)
+        .sort(bySize)
+        .slice(0, 100),
       largest: this.items.sort(bySize).slice(0, 8),
       ...(this.compacted ? { compacted: true } : {}),
+      ...(this.compaction ? { compaction: this.compaction } : {}),
     };
   }
 }
@@ -300,13 +311,16 @@ export function codexConversation(
       );
     else tally.add("Other", when, textTokens(p));
   };
+  let lastPrompt: number | undefined;
   for (const { e, when } of entries(rollout, start)) {
     const p = e.payload;
-    if (e.type === "session_meta") {
+    if (e.type === "event_msg" && p?.type === "token_count")
+      lastPrompt = count(p.info?.last_token_usage?.input_tokens) || lastPrompt;
+    else if (e.type === "session_meta") {
       const base = p?.base_instructions;
       if (base) tally.system = textTokens(base.text ?? base);
     } else if (e.type === "compacted") {
-      tally.compact();
+      tally.compact(when, lastPrompt);
       if (Array.isArray(p?.replacement_history))
         for (const x of p.replacement_history) item(x, when);
       else if (p?.message)
@@ -345,7 +359,7 @@ export function claudeConversation(
   for (const { e, when } of entries(transcript, start)) {
     const m = e.message;
     if (e.type === "system" && e.subtype === "compact_boundary") {
-      tally.compact();
+      tally.compact(when, count(e.compactMetadata?.preTokens));
       messages.clear();
     } else if (e.type === "attachment") {
       const a = e.attachment ?? {};

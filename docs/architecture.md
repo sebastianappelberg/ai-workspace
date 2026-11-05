@@ -127,6 +127,7 @@ Publication needs the lease, the reviewed revision and an unchanged checkout:
 
 - **Draft PR:** pushes that revision from a sanitized trusted bare copy and opens or reuses a draft PR. The owner merges.
 - **Main merge:** lands as one commit, with the reviewed files on top of the integrated main. Its subject is the session agent's latest commit subject and its body is the running summary. The commit is deterministic and recorded on the delivery before the push, so a retry after a lost response recognizes it. The push is a normal fast-forward that never overwrites main. If main moved, the delivery returns to integration. Afterwards the session continues from that commit, and its earlier history stays reachable under `refs/workbench/delivered/<delivery>`.
+- **After a merge:** the session archives, unless its latest summary declared `remaining` work or an owner message is already queued. Either way the owner gets a push linking to the session. Archiving puts the environment to sleep and releases what setup can rebuild; sending from an archived session restores it, and only the owner's message box does this, so a Workspace agent restores first. A session that continues starts a [new conversation](agent-interface.md#fresh-starts). A direct main merge moves the session's base to the merged commit; a merged pull request leaves it on its old base.
 
 GitHub checks and the owner's change requests feed bounded repair turns. External PR head changes block the delivery.
 

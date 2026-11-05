@@ -62,7 +62,10 @@ export const agentArtifactSchema = z.union(
   },
 );
 export const systemArtifactSchema = artifactContentSchema
-  .extend({ stream: z.string().min(1).max(1000) })
+  .extend({
+    stream: z.string().min(1).max(1000),
+    remaining: z.string().min(1).max(500).optional(),
+  })
   .strict();
 export type ArtifactWrite = z.infer<typeof artifactWriteSchema>;
 export type ArtifactContent = z.infer<typeof artifactContentSchema>;

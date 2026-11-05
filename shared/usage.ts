@@ -1,4 +1,29 @@
-import type { Execution, ExecutionContext, TokenUsage } from "./types.ts";
+import type {
+  Execution,
+  ExecutionContext,
+  FreshReason,
+  TokenUsage,
+} from "./types.ts";
+
+/** Why a continuing session began a new conversation, for the owner. */
+export const freshStartLabels: Record<FreshReason, string> = {
+  merged: "after merge",
+  provider: "on this provider",
+  cold: "cache expired",
+  build: "for the build",
+  recovered: "after a failure",
+};
+/** The quiet activity line for a new conversation in a continuing session. */
+export const freshStartLine = (reason: FreshReason) =>
+  `Started a new conversation ${
+    {
+      merged: "after the merge",
+      provider: "on this provider",
+      cold: "because the cache expired on a long one",
+      build: "for the build",
+      recovered: "after a failure",
+    }[reason]
+  }; history and plan carried over`;
 
 /** Every prompt token, whether the cache served it, stored it or neither. */
 export const promptTokens = (u: TokenUsage) =>
@@ -23,6 +48,7 @@ export function addUsage(
       a.peakContext === undefined && b.peakContext === undefined
         ? undefined
         : Math.max(a.peakContext ?? 0, b.peakContext ?? 0),
+    closing = b.closing ?? a.closing,
     opening = a.opening ?? b.opening;
   return {
     input: a.input + b.input,
@@ -32,6 +58,7 @@ export function addUsage(
     reasoning: a.reasoning + b.reasoning,
     ...(calls === undefined ? {} : { calls }),
     ...(peakContext === undefined ? {} : { peakContext }),
+    ...(closing === undefined ? {} : { closing }),
     ...(opening ? { opening } : {}),
   };
 }
@@ -68,6 +95,10 @@ export const contextSummary = (context?: ExecutionContext) =>
     bytes: context.bytes,
     promptBytes: context.promptBytes,
     resumed: context.resumed,
+    ...(context.freshStart && { freshStart: context.freshStart }),
+    ...(context.conversation?.compaction && {
+      compaction: context.conversation.compaction,
+    }),
     messages: context.messages,
     artifacts: context.artifacts,
   };
