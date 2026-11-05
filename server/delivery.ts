@@ -156,7 +156,7 @@ export async function publish(
     prNumber: pr.number,
   };
 }
-export async function githubRequest(
+async function githubRequest(
   path: string,
   token: string,
   body?: unknown,

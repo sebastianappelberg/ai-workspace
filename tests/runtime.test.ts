@@ -1067,18 +1067,6 @@ test("engine DNS follows the session network after recreation and reports startu
       ).length,
       engines,
     );
-    assert.ok(
-      docker.calls.some(
-        (a) =>
-          a[0] === "exec" &&
-          a.includes("workbench-dns-engine") &&
-          a
-            .at(-1)
-            ?.includes(
-              "mount --bind /run/workbench-resolv.conf /etc/resolv.conf",
-            ),
-      ),
-    );
     await r.sleep("dns");
     docker.containers.delete("workbench-dns-runtime");
     docker.calls.length = 0;

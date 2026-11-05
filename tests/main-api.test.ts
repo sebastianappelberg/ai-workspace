@@ -6,20 +6,12 @@ import { createApp } from "../server/app.ts";
 import { promptFor } from "../server/turn-context.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Job } from "../shared/types.ts";
+import { configured } from "./fixtures.ts";
 
 function fixture() {
   const store = new Store(),
     domain = new Domain(store);
-  const model = {
-    harness: "codex" as const,
-    model: "fixture",
-    effort: "high" as const,
-  };
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model, claude: { ...model, harness: "claude" } },
-    review: model,
-  });
+  configured(store);
   const project = domain.createProject("local-owner", "Test");
   store.put("projects", {
     ...project,

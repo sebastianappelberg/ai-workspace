@@ -4668,12 +4668,10 @@ test("a starting or failed preview keeps the session usable and opens when readi
   const input = page.getByLabel("Message", { exact: true });
   await input.fill("Continue implementing while the preview starts");
   preview = { ...preview, status: "ready" };
-  const execution = await (
-    await request.post("/api/test/lease", {
-      headers,
-      data: { sessionId: session.id },
-    })
-  ).json();
+  await request.post("/api/test/lease", {
+    headers,
+    data: { sessionId: session.id },
+  });
   await expect(
     page.locator('iframe[title="Live application preview"]'),
   ).toBeVisible();
@@ -4871,7 +4869,7 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
     mode: "plan",
   });
   expect(started.sessionId).toBeTruthy();
-  const proposedInstructions = await act("update_project", {
+  await act("update_project", {
     projectId: orchard.id,
     instructions: "Water at dawn",
   });

@@ -25,6 +25,7 @@ import { Store, entity } from "../server/store.ts";
 import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
 import type { DeliveryTarget } from "../server/protocol.ts";
 import type { Squash } from "../server/main-delivery.ts";
+import { configured, model } from "./fixtures.ts";
 
 async function fixture(branch = "main") {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
@@ -721,16 +722,7 @@ test("main advancing before or during a push returns to integration and never ov
 function domainFixture() {
   const store = new Store(),
     domain = new Domain(store);
-  const model = {
-    harness: "codex" as const,
-    model: "fixture",
-    effort: "high" as const,
-  };
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model, claude: { ...model, harness: "claude" } },
-    review: model,
-  });
+  configured(store);
   const project = domain.createProject("owner", "Project");
   store.put("projects", {
     ...project,
@@ -746,7 +738,7 @@ function domainFixture() {
     projectId: project.id,
     prompt: "Discuss",
     requestId: "initial",
-    model,
+    model: model(),
   });
   const finish = (job: Job, result: object = {}) =>
     domain.complete(job.execution.id, job.execution.leaseToken!, {

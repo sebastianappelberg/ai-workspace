@@ -8,11 +8,7 @@ import { connect as tcp, type AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
-import {
-  localOwnerCookie,
-  localOwnerKey,
-  type Config,
-} from "../server/auth.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import {
   terminalSockets,
   workerTerminalUpgrade,
@@ -23,14 +19,8 @@ import {
   terminalClose,
   terminalRetries,
 } from "../shared/terminal.ts";
+import { config } from "./fixtures.ts";
 
-const config: Config = {
-  origin: "http://localhost:3080",
-  previewOrigin: "http://preview.localhost:3080",
-  devAuth: true,
-  workerToken: "worker-test-secret",
-  dataDir: "/tmp/test",
-};
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
 const listen = (server: Server) =>
   new Promise<number>((done) =>

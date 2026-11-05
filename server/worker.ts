@@ -4,6 +4,7 @@
 // session tools, and in the background keeps environments, storage, quotas,
 // titles and deliveries current. Work state lives in the application; a
 // restarted worker continues from it.
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
@@ -586,7 +587,7 @@ function every(name: string, ms: number, task: () => Promise<unknown>) {
           console.error(`${name}: ${redact(String(error))}`),
         );
       for (let waited = 0; waited < ms && !stopping; waited += 250)
-        await new Promise((r) => setTimeout(r, 250));
+        await delay(250);
     }
   })();
 }
@@ -716,7 +717,7 @@ const claiming = (async () => {
         lastDrainReport = Date.now();
         await status("draining").catch((e) => console.error(redact(String(e))));
       }
-      await new Promise((r) => setTimeout(r, 500));
+      await delay(500);
       continue;
     }
     try {
@@ -763,7 +764,7 @@ const claiming = (async () => {
     } catch (error) {
       console.error(redact(String(error)));
     }
-    await new Promise((r) => setTimeout(r, 500));
+    await delay(500);
   }
 })();
 await claiming;

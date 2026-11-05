@@ -1,4 +1,5 @@
 // Subscription login utilities shared by the trusted worker and local launcher.
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -17,7 +18,7 @@ import {
 } from "node:fs";
 import { dirname, resolve, relative, sep } from "node:path";
 import { pipeline } from "node:stream";
-import type { Provider, Execution } from "../shared/types.ts";
+import type { Provider } from "../shared/types.ts";
 export interface WorkerConfig {
   root: string;
   repositoryRoot: string;
@@ -151,14 +152,6 @@ export function pipeCommands(
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
   });
-}
-async function checkedCommand(args: string[], runner: typeof command) {
-  const result = await runner("docker", args);
-  if (result.code)
-    throw new Error(
-      result.stderr || result.stdout || "Container command failed",
-    );
-  return result.stdout.trim();
 }
 function writeAtomic(path: string, value: unknown) {
   const temporary = `${path}.${randomUUID()}.tmp`;
@@ -453,7 +446,7 @@ export function returnCredentials(
  * newer than the shared login; a copy that is unreadable or implausible may be
  * partly written and is checked again later. Returns the adopted generation.
  */
-export function adoptRunningCredentials(
+function adoptRunningCredentials(
   config: WorkerConfig,
   harness: Provider,
   home: string,
@@ -591,7 +584,7 @@ export interface CredentialTiming {
   /** A shared access token this close to expiry is refreshed by one run at a time. */
   dueMs: number;
 }
-export const credentialTiming: CredentialTiming = {
+const credentialTiming: CredentialTiming = {
   pollMs: 2000,
   waitMs: 60_000,
   dueMs: 5 * 60_000,
@@ -606,7 +599,6 @@ function refreshDue(config: WorkerConfig, harness: Provider, dueMs: number) {
   const at = login ? subscription.expiresAt(login) : 0;
   return at > 0 && at - Date.now() < dueMs;
 }
-const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** Waits until the shared login no longer has `generation`; false on timeout. */
 async function sharedLoginChanges(
   config: WorkerConfig,
@@ -618,7 +610,7 @@ async function sharedLoginChanges(
   for (const deadline = Date.now() + timing.waitMs; ;) {
     if (credentialGeneration(config, harness) !== generation) return true;
     if (Date.now() >= deadline || interrupted?.()) return false;
-    await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
+    await delay(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
   }
 }
 /** Takes the provider's refresh turn when its shared login is due. False while
@@ -646,7 +638,7 @@ async function awaitRefreshTurn(
   interrupted?: () => boolean,
 ) {
   for (const deadline = Date.now() + timing.waitMs; ;) {
-    await pause(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
+    await delay(Math.min(timing.pollMs, Math.max(1, deadline - Date.now())));
     if (
       takeRefreshTurn(config, harness, key, timing.dueMs) ||
       Date.now() >= deadline ||
@@ -949,7 +941,6 @@ export async function recoverCredentials(
 // Credential-bearing probes run only the harness, never project code, so their
 // /tmp stays noexec; containers that build project code use projectTmpfs.
 export function isolationArgs(
-  config: WorkerConfig,
   directory: string,
   home: string,
   context: string,

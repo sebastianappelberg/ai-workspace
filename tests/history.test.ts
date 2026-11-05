@@ -14,26 +14,18 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import type { Config } from "../server/auth.ts";
 import type { Delivery, Environment } from "../shared/types.ts";
+import { configured, model } from "./fixtures.ts";
 
-const model = {
-  harness: "codex" as const,
-  model: "test-model",
-  effort: "high" as const,
-};
 function setup() {
   const store = new Store(),
     domain = new Domain(store),
     project = domain.createProject("local-owner", "History");
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model, claude: { ...model, harness: "claude" } },
-    review: model,
-  });
+  configured(store);
   const session = domain.createSession("local-owner", {
     projectId: project.id,
     prompt: "Keep going",
     requestId: "initial",
-    model,
+    model: model(),
   });
   return { store, domain, project, session };
 }

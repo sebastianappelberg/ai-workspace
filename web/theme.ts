@@ -22,7 +22,7 @@ function read() {
     return normalizeStoredTheme(null);
   }
 }
-export const currentScheme = (stored = current): Scheme =>
+const currentScheme = (stored = current): Scheme =>
   stored.mode === "system" ? (dark.matches ? "dark" : "light") : stored.mode;
 /** Resolved colors for code that cannot use CSS variables, such as the terminal. */
 export const currentPalette = () => resolvePalette(current, currentScheme());

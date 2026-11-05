@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -411,7 +412,7 @@ async function start(develop = false) {
       } catch {
         /* Wait for the child listener. */
       }
-      await new Promise((done) => setTimeout(done, 100));
+      await delay(100);
     }
     return false;
   };
@@ -609,7 +610,7 @@ async function start(develop = false) {
         }
       } finally {
         // The checkout's own file events must not restart services again.
-        await new Promise((done) => setTimeout(done, 1000));
+        await delay(1000);
         changed.clear();
         clearTimeout(flushTimer);
         updating = false;
@@ -762,7 +763,7 @@ try {
     });
     console.log(await response.text());
     process.exitCode = response.ok ? 0 : 1;
-  } else if (action === "start" || action === "agents") await start();
+  } else if (action === "start") await start();
   else if (action === "dev") await start(true);
   else throw new Error(`Unknown local command: ${action}`);
 } catch (error) {

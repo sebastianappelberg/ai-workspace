@@ -29,7 +29,7 @@ export const localOwnerCookie = (origin: string) =>
 export const localOwnerKey = (workerToken: string) =>
   digest(`local-owner:${workerToken}`);
 /** Lifetime of a one-time local sign-in code; the launcher opens it at once. */
-export const signInCodeLifetime = 120_000;
+const signInCodeLifetime = 120_000;
 /** Hosted logins expire after thirty days without foreground use. */
 export const ownerSessionLifetime = 30 * 86400_000;
 const ownerSessionSchema = z.object({
@@ -228,7 +228,7 @@ export function authentication(
     return { reason: "owner_changed" };
   return { owner: value.login };
 }
-export function authenticated(c: Context, store: Store, config: Config) {
+function authenticated(c: Context, store: Store, config: Config) {
   return authentication(c, store, config).owner;
 }
 /** Only called after owner authentication and the API's origin check. */

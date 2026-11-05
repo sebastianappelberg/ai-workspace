@@ -13,15 +13,10 @@ import {
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import { freshStartLine } from "../shared/usage.ts";
 import { turn as workerTurn } from "./turn-fixture.ts";
-import type { Config } from "../server/auth.ts";
 import type { Job, TokenUsage } from "../shared/types.ts";
+import { config, configured, model } from "./fixtures.ts";
 
 const owner = "owner";
-const model = (harness: "codex" | "claude") => ({
-  harness,
-  model: "fixture",
-  effort: "high" as const,
-});
 const usage = (closing: number): TokenUsage => ({
   input: 0,
   cacheRead: closing,
@@ -35,11 +30,7 @@ const usage = (closing: number): TokenUsage => ({
 function setup(workspace = false) {
   const domain = new Domain(new Store()),
     store = domain.store;
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
-  });
+  configured(store);
   const project = workspace
     ? domain.workspace(owner)
     : domain.createProject(owner, "Project");
@@ -405,13 +396,6 @@ test("a turn resumed as normal is told nothing about fresh starts", () => {
   assert.doesNotMatch(promptFor(first), /no memory of earlier turns/);
 });
 
-const config: Config = {
-  origin: "http://localhost:3080",
-  previewOrigin: "http://preview.localhost:3080",
-  devAuth: true,
-  workerToken: "worker-test-secret",
-  dataDir: "/tmp/test",
-};
 test("a fresh conversation continues a multi-milestone plan from durable state alone", async () => {
   const f = setup();
   const app = createApp(f.store, config, { call: async () => ({ ok: true }) });

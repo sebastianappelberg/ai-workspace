@@ -17,7 +17,7 @@ const repository = (target: DeliveryTarget) => {
 };
 const trustedConfig = "[core]\n repositoryformatversion = 0\n bare = true\n";
 /** Used when the remote does not advertise its default branch. */
-export const fallbackBranch = "main";
+const fallbackBranch = "main";
 /** The branch `git ls-remote --symref <remote> HEAD` reports as the default. */
 export function symrefBranch(output: string) {
   return /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(output)?.[1];

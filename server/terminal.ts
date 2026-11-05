@@ -7,7 +7,7 @@ import { redact } from "./domain.ts";
 import { stopChild } from "./child-process.ts";
 import { closeReason, terminalClose } from "../shared/terminal.ts";
 // The PTY lives in the development container. Docker stdin transports resize and input messages.
-export const terminalScript = `import os,pty,sys,select,json,fcntl,termios,struct,signal
+const terminalScript = `import os,pty,sys,select,json,fcntl,termios,struct,signal
 pid,fd=pty.fork()
 if pid==0:
  os.environ['TERM']='xterm-256color'
@@ -44,7 +44,7 @@ interface TerminalState {
   closing?: { code: number; reason: string };
 }
 /** Starts the shell process for a session's runtime container. */
-export type ShellCommand = (container: string) => [string, string[]];
+type ShellCommand = (container: string) => [string, string[]];
 const dockerShell: ShellCommand = (container) => [
   "docker",
   ["exec", "-i", container, "python3", "-u", "-c", terminalScript],

@@ -4,7 +4,7 @@ import type { command } from "./execution.ts";
 // The delivery token reaches Git only through this helper. The model never gets it.
 // Git runs shell credential helpers through its installed shell, so the helper
 // never writes an executable and works on a noexec /tmp. The secret stays in env.
-const credentialHelper = `!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$DELIVERY_TOKEN"; fi; }; f`;
+export const credentialHelper = `!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$DELIVERY_TOKEN"; fi; }; f`;
 // Host-side git takes the helper directly, since the host may have no sh on PATH
 // (Git for Windows exposes only git.exe but runs helpers through its bundled shell).
 const gitCredentialArgs = [
@@ -23,12 +23,6 @@ export const hostGitEnvironment = (home: string, token?: string) => ({
   GIT_TERMINAL_PROMPT: "0",
   ...(token === undefined ? {} : { DELIVERY_TOKEN: token }),
 });
-export const gitCredentialSetup = `
-git_with_credentials() {
-  git -c credential.helper= -c 'credential.helper=${credentialHelper}' "$@"
-}
-export GIT_TERMINAL_PROMPT=0
-`;
 // Remote Git on the host with the delivery token: no hooks, no redirects, no
 // prompts. Callers decide what a failure means; remoteGitError explains it.
 export const remoteGit = (

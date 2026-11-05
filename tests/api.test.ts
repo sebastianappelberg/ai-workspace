@@ -18,7 +18,6 @@ import {
   previewOwnerToken,
   validOwnerOrigin,
 } from "../server/auth.ts";
-import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
 import {
   defaultDefinition,
@@ -26,27 +25,9 @@ import {
   type Operation,
 } from "../shared/types.ts";
 import type { OperationOutcome } from "../server/operations.ts";
-const config: Config = {
-  origin: "http://localhost:3080",
-  previewOrigin: "http://preview.localhost:3080",
-  devAuth: true,
-  workerToken: "worker-test-secret",
-  dataDir: "/tmp/test",
-};
+import type { Config } from "../server/auth.ts";
+import { config, configured, model } from "./fixtures.ts";
 const ownerCookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-const model = (harness: "codex" | "claude") => ({
-  harness,
-  model: "test-model",
-  effort: "high" as const,
-});
-function configured(store: Store) {
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
-  });
-  return store;
-}
 function setup() {
   const domain = new Domain(new Store()),
     store = configured(domain.store),
@@ -60,7 +41,7 @@ function setup() {
   // Like a real checkout, written files produce a new revision.
   let writes = 0;
   const gateway: Gateway = {
-    async call(op, s, e, input) {
+    async call(op, s, _execution, input) {
       calls.push({ op, id: s.id, input });
       if (op === "write") writes++;
       if (op === "checkpoint")
@@ -622,7 +603,7 @@ test("only an explicitly requested delivery can claim publication and stale revi
   assert.equal(view.delivery.leaseToken, undefined);
 });
 test("project documents keep immutable revisions and reject duplicate identities", async () => {
-  const { request, project, store } = setup();
+  const { request, project } = setup();
   const document = {
     id: "document",
     name: "Notes",
@@ -1694,9 +1675,9 @@ test("open in tab sends the owner through the workbench to the session's own add
     ...store.require("environments", session.id),
     services: [{ port: 5173, target: "http://127.0.0.1:12345", url: home }],
   });
-  // Until a runtime from before the door is replaced, it serves its address.
-  const legacy = createApp(store, config, undefined, undefined, () => false);
-  const direct = await legacy.request(
+  // Whoever holds a port the door couldn't open gets no owner grant.
+  const closed = createApp(store, config, undefined, undefined, () => false);
+  const direct = await closed.request(
     `${config.origin}/api/sessions/${session.id}/preview/open?port=5173`,
     { headers: { cookie: ownerCookie } },
   );

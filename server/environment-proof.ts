@@ -13,7 +13,7 @@ import { canonicalJson, definitionSchema } from "./validation.ts";
 export const maxFixRounds = 2;
 /** Failed definition proofs per turn before the agent must flag or stop. */
 export const maxFailedProofs = 3;
-export type ProofStep = "setup" | "start" | "test";
+type ProofStep = "setup" | "start" | "test";
 export interface Proof {
   passed: boolean;
   /** The session was configured differently meanwhile; nothing was proven. */

@@ -49,7 +49,7 @@ const secretKey =
  * Redacts, and optionally clips, every string in a JSON value. A string under
  * a key that names a credential is withheld entirely.
  */
-export function redactDeep(value: unknown, max = Infinity, key = ""): unknown {
+function redactDeep(value: unknown, max = Infinity, key = ""): unknown {
   if (typeof value === "string")
     return key && secretKey.test(key) && value
       ? "[redacted]"
@@ -827,7 +827,7 @@ export function createWorkspace(
     // structured redaction so secret-named fields are masked as well as text.
     return JSON.stringify(redactDeep(body));
   };
-  function propose(ws: Session, e: Execution, action: string, input: unknown) {
+  function propose(e: Execution, action: string, input: unknown) {
     const raw = z.record(z.string(), z.unknown()).parse(input);
     const { requestId, ...fields } = raw;
     return domain.publishArtifact(e.id, e.leaseToken!, {
@@ -1517,7 +1517,7 @@ export function createWorkspace(
       ) ||
       (action === "update_session" && (input as any)?.readOnly === false)
     ) {
-      const result = propose(ws, e, action, input);
+      const result = propose(e, action, input);
       return { ...result, status: "proposed" };
     }
     const b = write.schema.parse(input ?? {});

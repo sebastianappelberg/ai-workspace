@@ -11,7 +11,7 @@ export interface Model {
   model: string;
   effort: Effort;
 }
-export interface Service {
+interface Service {
   name: string;
   image: string;
   port: number;
@@ -75,7 +75,7 @@ export interface DefinitionValidation {
   revision?: string;
   at: string;
 }
-export interface ProjectTuning {
+interface ProjectTuning {
   by: "agent" | "owner";
   at: string;
   /** The session whose environment proved the definition, and its revision. */
@@ -444,7 +444,7 @@ export type ArtifactVersion = Pick<
   | "executionId"
   | "createdAt"
 >;
-export interface Checkpoint extends Entity {
+interface Checkpoint extends Entity {
   projectId: string;
   sessionId: string;
   revision: string;
@@ -544,7 +544,6 @@ export interface HarnessCatalog extends Entity {
   version: string;
   models: HarnessModel[];
   checkedAt: string;
-  updateError?: string;
 }
 export interface QuotaWindow {
   usedPercent: number;
@@ -600,7 +599,7 @@ export interface GitHubRepository {
   description?: string;
   pushedAt?: string;
 }
-export interface DocumentRevision extends Entity {
+interface DocumentRevision extends Entity {
   projectId: string;
   documentId: string;
   name: string;
@@ -676,7 +675,7 @@ export interface Tables {
   meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */
-export interface WorkspaceProposal extends Entity {
+interface WorkspaceProposal extends Entity {
   ownerId: string;
   projectId: string;
   sessionId: string;

@@ -1,6 +1,6 @@
 // Forward-only data migrations for an installation that keeps its data across
-// updates. Storage from before the rebuild is never imported. Each step runs in
-// its own transaction and records its number in SQLite's user_version.
+// updates. Each step runs in its own transaction and records its number in
+// SQLite's user_version.
 import { existsSync, rmSync } from "node:fs";
 import { eventData, eventRetentionMs, type Store } from "./store.ts";
 import { canonicalJson } from "./validation.ts";

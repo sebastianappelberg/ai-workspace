@@ -32,7 +32,7 @@ export const eventRetentionMs = 14 * 24 * 60 * 60_000;
  * themselves. Only these identifying fields are kept, so no event copies a
  * prompt, reply, document, definition or one-time code.
  */
-export const eventFields = [
+const eventFields = [
   "id",
   "status",
   "kind",

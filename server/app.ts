@@ -17,7 +17,6 @@ import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
-  authenticated,
   authentication,
   renewOwnerSession,
   installationOwner,
@@ -137,7 +136,7 @@ export function previewExchange(
 }
 /** How long an owner stays in a preview before the workbench is asked again. */
 const ownerVisit = 12 * 3600_000;
-export const shareLifetime = 7 * 86400_000;
+const shareLifetime = 7 * 86400_000;
 // The gateway proxies only to ports the worker published: on loopback, or on
 // the configured host of a remote engine.
 export function previewTarget(target: string, config: Config) {
@@ -942,8 +941,7 @@ export function createApp(
           to.hostname.endsWith(`.${home.hostname}`)),
       "That address is not this session's preview",
     );
-    // A runtime started before the door still holds its address until the
-    // session next wakes, and serves it directly.
+    // A closed door means someone else may hold the port: never hand them a grant.
     if (!doorOpen(Number(home.port))) return c.redirect(to.href);
     return c.redirect(
       `${to.origin}/__auth?token=${token()}&to=${encodeURIComponent(to.pathname + to.search)}`,

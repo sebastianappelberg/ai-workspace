@@ -62,7 +62,7 @@ import {
   type Work,
 } from "./protocol.ts";
 export { DomainError, ensure, redact };
-export const ACTIVITY_LIMIT = 5000;
+const ACTIVITY_LIMIT = 5000;
 /** A streaming reply keeps its latest characters up to this length. */
 export const replyLimit = 200_000;
 /** A reply's generation once its text becomes `content`: kept while it only grows. */

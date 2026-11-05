@@ -94,7 +94,7 @@ const repositoryRefName = branchNameSchema
         .every((p) => p && !p.startsWith(".") && !p.endsWith(".lock")),
     "Invalid repository ref",
   );
-export const repositoryRefSchema = z.discriminatedUnion("kind", [
+const repositoryRefSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("default") }).strict(),
   z.object({ kind: z.literal("branch"), name: repositoryRefName }).strict(),
   z.object({ kind: z.literal("tag"), name: repositoryRefName }).strict(),
@@ -112,7 +112,7 @@ export const repositoryPrepareSchema = z
       .strict(),
   })
   .strict();
-export const codeSourceSchema = z.discriminatedUnion("kind", [
+const codeSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("repository"), readId: idSchema }).strict(),
   z
     .object({
@@ -198,7 +198,7 @@ export const repositoryInspectSchema = z.object({
 });
 
 /** What the worker reports of a session's environment; nothing runtime-internal. */
-export const environmentReportSchema = z.object({
+const environmentReportSchema = z.object({
   status: z.enum(["new", "preparing", "ready", "sleeping", "failed"]),
   definition: definitionSchema.optional(),
   baseRevision: z.string().optional(),
@@ -253,7 +253,7 @@ const reviewSchema = z.object({
   validation: z.array(z.string().max(5000)).max(30).optional(),
 });
 /** How a turn, review, repair or integration ended. */
-export const completionSchema = z.object({
+const completionSchema = z.object({
   status: z.enum(["succeeded", "failed", "paused"]),
   output: z.string().max(200_000),
   sessionId: z.string().max(200).optional(),
@@ -279,7 +279,7 @@ const validationRunSchema = z.object({
   cached: z.boolean().optional(),
 });
 /** A definition the agent tried to save during its turn, and how its proof went. */
-export const attemptSchema = z.object({
+const attemptSchema = z.object({
   definition: definitionSchema,
   proof: z.object({
     passed: z.boolean(),
@@ -374,7 +374,7 @@ export const newRepositorySchema = z.object({
   description: z.string().trim().max(350).default(""),
   private: z.boolean().default(true),
 });
-export const createdRepositorySchema = z.object({
+const createdRepositorySchema = z.object({
   id: idSchema,
   name: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
   remote: z.string().regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/),

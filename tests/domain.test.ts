@@ -2,26 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
-import { defaultDefinition } from "../shared/types.ts";
-const model = {
-  harness: "codex" as const,
-  model: "test-model",
-  effort: "high" as const,
-};
+import { configured, model } from "./fixtures.ts";
 function setup() {
   const store = new Store(),
     domain = new Domain(store),
     project = domain.createProject("local-owner", "Example");
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model, claude: { ...model, harness: "claude" } },
-    review: model,
-  });
+  configured(store);
   const session = domain.createSession("local-owner", {
     projectId: project.id,
     prompt: "What are our options?",
     requestId: "initial",
-    model,
+    model: model(),
   });
   return { store, domain, project, session };
 }
@@ -657,7 +648,7 @@ test("chat can request a review-and-fix cycle without changing exploratory revie
   );
 });
 test("diagnostics redact logs and exclude credentials and worker leases", () => {
-  const { domain, store, project } = setup();
+  const { domain, project } = setup();
   const job = domain.claim()!;
   domain.heartbeat(
     job.execution.id,
@@ -670,7 +661,7 @@ test("diagnostics redact logs and exclude credentials and worker leases", () => 
   assert.ok(d.includes("[redacted]"));
 });
 test("persistent sessions page recent messages and exclude queued follow-ups from an earlier turn", () => {
-  const { store, domain, session } = setup();
+  const { domain, session } = setup();
   for (let n = 0; n < 120; n++)
     domain.message(session.id, "local-owner", {
       content: "Discuss " + n,
@@ -1296,7 +1287,10 @@ test("a run paused by a provider limit resumes on the model configured since", (
   // Pauses without a provider limit keep their model and native conversation.
   domain.interrupt(session.id, "local-owner");
   finish(domain, moved, { status: "paused" });
-  store.put("sessions", { ...store.require("sessions", session.id), model });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    model: model(),
+  });
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.harness, "claude");
 });

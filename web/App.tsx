@@ -67,12 +67,7 @@ import type {
   RecentMerge,
   Delivery,
 } from "../shared/types.ts";
-import {
-  proposalActions,
-  proposalFormat,
-  proposalMime,
-  type ProposalAction,
-} from "../shared/workspace.ts";
+import { proposalMime } from "../shared/workspace.ts";
 import { baseBranch, defaultDefinition } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { matchRepositories } from "../shared/repositories.ts";
@@ -1808,7 +1803,6 @@ export default function App() {
             project={project}
             state={state!}
             action={action}
-            refresh={refresh}
             setup={() => openProject(project.id, "settings")}
             open={choose}
             nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
@@ -4611,12 +4605,10 @@ function Composer({
 /** What a workspace agent did in a turn; the owner can undo each while nothing changed since. */
 function WorkspaceActions({
   actions,
-  state,
   open,
   action,
 }: {
   actions: WorkspaceAction[];
-  state: State;
   open: (id: string) => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
@@ -4665,12 +4657,10 @@ function Proposal({
   artifact,
   state,
   action,
-  open,
 }: {
   artifact: Artifact;
   state: State;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  open: (id: string) => void;
 }) {
   const [proposal, setProposal] = useState<{
     status: string;
@@ -4762,7 +4752,6 @@ function Workbench({
   project,
   state,
   action,
-  refresh,
   setup,
   open,
   nav,
@@ -4771,7 +4760,6 @@ function Workbench({
   project: Project;
   state: State;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  refresh: () => Promise<void>;
   setup: () => void;
   /** Opens another session, such as the workspace session that sent a message. */
   open: (id: string) => void;
@@ -5309,7 +5297,6 @@ function Workbench({
                       actions={actions.filter(
                         (a) => a.executionId === m.executionId,
                       )}
-                      state={state}
                       open={open}
                       action={action}
                     />
@@ -5319,7 +5306,6 @@ function Workbench({
             })}
             <WorkspaceActions
               actions={actions.filter((a) => !replied.has(a.executionId))}
-              state={state}
               open={open}
               action={action}
             />
@@ -5766,7 +5752,6 @@ function Workbench({
                       }
                       state={state}
                       action={action}
-                      open={open}
                     />
                   ) : (
                     <div className="empty">
@@ -7130,7 +7115,6 @@ function ArtifactView({
   pick,
   state,
   action,
-  open,
 }: {
   latest: Artifact;
   versions: ArtifactVersion[];
@@ -7138,7 +7122,6 @@ function ArtifactView({
   pick: (id: string) => void;
   state: State;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  open: (id: string) => void;
 }) {
   const chosen =
     versionId &&
@@ -7201,7 +7184,6 @@ function ArtifactView({
           artifact={artifact}
           state={state}
           action={action}
-          open={open}
         />
       )}
     </div>
@@ -7211,12 +7193,10 @@ function ArtifactBody({
   artifact,
   state,
   action,
-  open,
 }: {
   artifact: Artifact;
   state: State;
   action: (fn: () => Promise<unknown>) => Promise<void>;
-  open: (id: string) => void;
 }) {
   return artifact.kind === "screenshot" ? (
     <img
@@ -7228,7 +7208,7 @@ function ArtifactBody({
   ) : isThemeArtifact(artifact) ? (
     <ThemeArtifact content={artifact.content} />
   ) : isProposal(artifact) ? (
-    <Proposal artifact={artifact} state={state} action={action} open={open} />
+    <Proposal artifact={artifact} state={state} action={action} />
   ) : artifact.mime === "text/markdown" ? (
     <Markdown content={artifact.content} />
   ) : (

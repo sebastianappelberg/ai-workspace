@@ -52,7 +52,7 @@ type TitleRun = {
   env: string[];
   preamble: string;
 };
-export function titleRuns(
+function titleRuns(
   config: WorkerConfig,
   codexModels: HarnessModel[] = [],
 ): TitleRun[] {
@@ -156,7 +156,7 @@ async function titleFrom(
           "--name",
           container.name,
           ...container.labels,
-          ...isolationArgs(config, empty, home, empty, false),
+          ...isolationArgs(empty, home, empty, false),
           ...run.env.flatMap((value) => ["-e", value]),
           config.image,
           ...run.args,

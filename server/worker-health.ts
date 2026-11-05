@@ -12,7 +12,7 @@ export const workerExitSchema = z.object({
   reason: z.string().max(2000),
   runtime: workerRuntimeSchema,
 });
-export const workerRuntime = () => ({
+const workerRuntime = () => ({
   node: process.version,
   platform: process.platform,
   arch: process.arch,

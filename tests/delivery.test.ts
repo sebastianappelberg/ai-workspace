@@ -3,19 +3,7 @@ import assert from "node:assert/strict";
 import { observe, publish } from "../server/delivery.ts";
 import { Domain } from "../server/domain.ts";
 import { Store } from "../server/store.ts";
-const model = (harness: "codex" | "claude") => ({
-  harness,
-  model: "test-model",
-  effort: "high" as const,
-});
-function configured(store: Store) {
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
-  });
-  return store;
-}
+import { configured } from "./fixtures.ts";
 function target() {
   const domain = new Domain(new Store()),
     store = configured(domain.store),

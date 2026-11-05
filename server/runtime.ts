@@ -114,11 +114,11 @@ export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() |
  */
 export const projectTmpfs = "/tmp:rw,exec,nosuid,nodev,size=512m";
 /** Default bound on one run of a definition's test command. */
-export const validationTimeout = 20 * 60_000;
+const validationTimeout = 20 * 60_000;
 // Compiled stacks may build for minutes on a cold cache before listening.
 const previewStartTimeout = 300_000;
 /** A preview that kept running without opening its port in time. */
-export class PreviewTimeout extends Error {}
+class PreviewTimeout extends Error {}
 const loopbackOnly = 3;
 // Exits 1 when the start command's process group is gone, and `loopbackOnly`
 // when the port listens only on loopback, which Docker cannot publish.
@@ -141,7 +141,7 @@ export const defaultEngineImage = "docker:28.5.2-dind";
 const engineImageLabel = "workbench.engine-image";
 const engineHost = "tcp://127.0.0.1:2375";
 /** Directories setup installs; Git ignores them in every session checkout. */
-export const dependencyDirectories = ["node_modules", ".venv", ".cache"];
+const dependencyDirectories = ["node_modules", ".venv", ".cache"];
 /** A shared engine template, recorded once its engine stopped cleanly. */
 export interface EngineTemplate {
   key: string;
@@ -1507,33 +1507,6 @@ export class Runtime {
         "--tls=false",
         `--dns=${dnsAddress}`,
       ]);
-    } else {
-      // Engines from before DNS forwarding was introduced can keep running.
-      // Docker reads this file for newly created nested containers; repair it
-      // without interrupting existing applications or an owner's login flow.
-      const parent = await this.docker([
-        "exec",
-        this.name(id),
-        "cat",
-        "/etc/resolv.conf",
-      ]);
-      const settings = parent
-        .split("\n")
-        .filter((line) => /^(?:search|domain|options)\s/.test(line));
-      await this.docker(
-        [
-          "exec",
-          "-i",
-          name,
-          "sh",
-          "-c",
-          // container: networking shares Docker's resolver bind mount with
-          // the runtime. Overlay an engine-private file so the forwarder's
-          // parent resolver cannot accidentally be replaced with itself.
-          "cat > /run/workbench-resolv.conf\nif ! [ /run/workbench-resolv.conf -ef /etc/resolv.conf ]; then mount --bind /run/workbench-resolv.conf /etc/resolv.conf; fi",
-        ],
-        [`nameserver ${dnsAddress}`, ...settings, ""].join("\n"),
-      );
     }
     await this.engineReady(name);
     await this.preload(name, engineOf(definition)?.preload ?? [], phase);
@@ -1548,7 +1521,7 @@ export class Runtime {
           `Container engine did not start:\n${redact(logs.stdout + "\n" + logs.stderr).slice(-3000)}`,
         );
       }
-      await new Promise((done) => setTimeout(done, 1000));
+      await delay(1000);
     }
   }
   /** Copies the images an engine lacks from the host engine. */

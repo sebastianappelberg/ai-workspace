@@ -17,9 +17,7 @@ import type {
 import type { z } from "zod";
 import type { newRepositorySchema, repositoryRetrySchema } from "./protocol.ts";
 
-export function repositoryState(
-  op: RepositoryCreation,
-): RepositoryCreationState {
+function repositoryState(op: RepositoryCreation): RepositoryCreationState {
   const {
     id,
     owner,

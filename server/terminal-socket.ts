@@ -20,7 +20,7 @@ import type { Session } from "../shared/types.ts";
  * frame, end only that connection. Without an error listener they would be
  * thrown and stop the whole process.
  */
-export function acceptSocket(
+function acceptSocket(
   sockets: WebSocketServer,
   req: IncomingMessage,
   socket: Duplex,
@@ -33,7 +33,7 @@ export function acceptSocket(
   });
 }
 /** Accepts a socket only to close it with the reason it is refused. */
-export function refuseSocket(
+function refuseSocket(
   sockets: WebSocketServer,
   req: IncomingMessage,
   socket: Duplex,

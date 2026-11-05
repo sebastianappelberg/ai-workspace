@@ -92,7 +92,7 @@ async function imageLabels(image: string, runner: Runner) {
   return (JSON.parse(result.stdout || "null") || {}) as Record<string, string>;
 }
 
-export async function imageVersions(
+async function imageVersions(
   image: string,
   runner: Runner = command,
 ): Promise<HarnessVersions | undefined> {
@@ -204,7 +204,7 @@ export async function updateAgentImage(
   return { updated: true, versions: wanted };
 }
 
-export function parseCodexModels(output: string): HarnessModel[] {
+function parseCodexModels(output: string): HarnessModel[] {
   const catalog = JSON.parse(output) as {
     models?: {
       slug: string;
@@ -238,7 +238,7 @@ export function parseCodexModels(output: string): HarnessModel[] {
     });
 }
 
-export function parseClaudeEfforts(help: string): Effort[] {
+function parseClaudeEfforts(help: string): Effort[] {
   const listed = /--effort\s+<[^>]+>[^(]*\(([^)]*)\)/.exec(help)?.[1];
   const supported = (listed || "")
     .split(/[\s,]+/)
@@ -346,7 +346,7 @@ export async function harnessCatalogs(
           "--name",
           container.name,
           ...container.labels,
-          ...isolationArgs(config, empty, home, empty, false),
+          ...isolationArgs(empty, home, empty, false),
           config.image,
           ...args,
         ],

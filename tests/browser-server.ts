@@ -73,7 +73,7 @@ store.put("harnesses", {
 domain.workspace("local-owner");
 const project = domain.createProject("local-owner", "Garden"),
   other = domain.createProject("local-owner", "Notebook");
-const s = domain.createSession("local-owner", {
+domain.createSession("local-owner", {
   projectId: project.id,
   prompt: "Explore a better garden planner",
   requestId: "garden",

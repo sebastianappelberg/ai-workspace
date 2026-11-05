@@ -6,15 +6,9 @@ import { Domain } from "../server/domain.ts";
 import { Store } from "../server/store.ts";
 import { previewDoors } from "../server/preview.ts";
 import { previewGrant } from "../server/app.ts";
-import { previewOwnerToken, type Config } from "../server/auth.ts";
+import { previewOwnerToken } from "../server/auth.ts";
+import { config } from "./fixtures.ts";
 
-const config: Config = {
-  origin: "http://localhost:3080",
-  previewOrigin: "http://preview.localhost:3080",
-  devAuth: true,
-  workerToken: "worker-test-secret",
-  dataDir: "/tmp/test",
-};
 async function freePort() {
   const probe = createServer();
   await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));

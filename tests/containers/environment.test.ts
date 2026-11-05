@@ -383,9 +383,6 @@ test("a session engine runs containers with shared bind mounts, preloaded images
     await r.startEngine(id, definition, false);
     assert.equal(await exec(r, id, "cat /session-logs/engine-dns.pid"), dnsPid);
     assert.equal(await exec(r, id, "cat /etc/resolv.conf"), parentResolver);
-    // Repeated preparation must reuse the private resolver mount as well.
-    await r.startEngine(id, definition, false);
-    assert.equal(await exec(r, id, "cat /etc/resolv.conf"), parentResolver);
     const runtimeAddress = await r.docker([
       "inspect",
       "--format",

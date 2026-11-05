@@ -4,16 +4,15 @@ import {
   mkdtempSync,
   cpSync,
   writeFileSync,
-  mkdirSync,
   readFileSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { Runtime, runtimeUser } from "../../server/runtime.ts";
+import { Runtime } from "../../server/runtime.ts";
 import { command, harnessCommands } from "../../server/execution.ts";
 import { builtinCaches } from "../../server/validation.ts";
-import { gitCredentialSetup } from "../../server/git-credentials.ts";
+import { credentialHelper } from "../../server/git-credentials.ts";
 import { defaultDefinition } from "../../shared/types.ts";
 import { entity } from "../../server/store.ts";
 import {
@@ -366,7 +365,7 @@ test("credential helper works with noexec /tmp and leaves credentials outside th
     "bash",
     "-eu",
     "-c",
-    `${gitCredentialSetup}\nprintf 'protocol=https\\nhost=github.com\\n\\n' | git_with_credentials credential fill\n! test -e /tmp/askpass\n`,
+    `export GIT_TERMINAL_PROMPT=0\nprintf 'protocol=https\\nhost=github.com\\n\\n' | git -c credential.helper= -c 'credential.helper=${credentialHelper}' credential fill\n! test -e /tmp/askpass\n`,
   ]);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /password=fixture-secret/);

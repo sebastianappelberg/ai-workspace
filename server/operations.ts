@@ -24,7 +24,7 @@ import type {
 } from "../shared/types.ts";
 
 /** Asks the session's agent to fix a definition the owner could not save. */
-export function ownerProofFailure(
+function ownerProofFailure(
   definition: EnvironmentDefinition,
   validation: DefinitionValidation,
 ) {
@@ -32,7 +32,7 @@ export function ownerProofFailure(
 }
 
 /** What a proof reports, beside the environment it left. */
-export interface ProofReport {
+interface ProofReport {
   definition?: EnvironmentDefinition;
   superseded?: boolean;
   passed: boolean;

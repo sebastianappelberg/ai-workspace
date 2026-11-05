@@ -85,7 +85,7 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 
 ## Authentication and networking
 
-GitHub owner logins last thirty days and renew during interaction with a visible, focused workspace window, at most once every five minutes. Background polling and event streams do not renew them. Login records stay in SQLite across restarts and updates, and sign-out revokes the current login. An unexpired login from an older release renews on its next foreground use; an already expired login needs one more sign-in. Reauthentication returns to the selected session with its unsent message preserved in that browser. API authentication failures include a credential-free `auth.reason`: `cookie_missing`, `session_invalid`, `session_expired`, or `owner_changed`.
+GitHub owner logins last thirty days and renew during interaction with a visible, focused workspace window, at most once every five minutes. Background polling and event streams do not renew them. Login records stay in SQLite across restarts and updates, and sign-out revokes the current login. Reauthentication returns to the selected session with its unsent message preserved in that browser. API authentication failures include a credential-free `auth.reason`: `cookie_missing`, `session_invalid`, `session_expired`, or `owner_changed`.
 
 Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Open in tab and share links use this gateway on hosted installations, even when the local container engine also reports a `.localhost` address. Those local addresses are used only when Workbench itself is opened locally. Caddy routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
 
@@ -95,7 +95,7 @@ Application variables contain data storage, the worker gateway credential, initi
 
 ## Operation
 
-Keep PRs as drafts while checks run, review results as the owner, and merge on GitHub. The worker never merges. Disconnect/reconnect GitHub if trusted access expires; sign in to a subscription again from Settings when its login cannot be renewed. Subscription failures remain separate from environment/container errors. Project and session diagnostics retain bounded redacted causal evidence.
+Draft PRs stay drafts while checks run: review the result and merge on GitHub, because the worker never merges a pull request. A direct merge to main happens only when you ask for one ([deliveries](architecture.md#deliveries)). Disconnect/reconnect GitHub if trusted access expires; sign in to a subscription again from Settings when its login cannot be renewed. Subscription failures remain separate from environment/container errors. Project and session diagnostics retain bounded redacted causal evidence.
 
 Code checkpoints restore Git code only. Development databases and caches live in named Docker volumes. Sleeping or stopping the worker preserves them. Resetting development data deletes only that session's volumes and requires an explicit owner action.
 
@@ -103,26 +103,16 @@ Hetzner's daily backups cover the whole disk. For a consistent backup of your ow
 
 Hosted acceptance requires the actual host, valid provider logins, and an explicitly selected disposable GitHub repository. It must include both providers, an interactive preview, warm reload, a backing database, terminal reconnect, and a reviewed draft PR. Do not claim hosted acceptance from local fixture tests.
 
+### Rolling back
+
+- **A release fails its health check.** `deploy/update.sh` rolls back by itself: the previous release, its Node.js, and the database copy migrations took.
+- **A release starts but is bad.** Nothing rolls this back automatically. Migrated data refuses older code, so going back to an earlier release means restoring its `workbench.sqlite.pre-vN` copy and losing everything written since. Fixing forward on `main` is the normal route.
+- **The whole host needs recovering.** `sudo deploy/rollback.sh /path/to/backup.tar.gz` runs `deploy/restore.sh` on a backup made earlier with `deploy/backup.sh`, then starts the application. It replaces **all** data with the backup's, and starts the application without the verification `restore.sh` asks for, so verify locally before starting Caddy and the worker. Updates make no such backup, so take one before you might need it.
+
 ### Session process and thread limits
 
-The worker's `CONTAINER_PIDS_LIMIT` setting defaults to **1024** per agent,
-runtime (including setup, preview, commands and validation), and backing-service
-container. It must be a positive safe integer; zero, negative and fractional
-values are rejected. Linux counts each thread against this finite limit. This
-is a worker setting, not a project environment field. The local launcher reads
-it from `.env.local` or the launching shell (the shell takes precedence),
-validates it and forwards it only to the worker.
+The worker's `CONTAINER_PIDS_LIMIT` setting defaults to **1024** per agent, runtime (including setup, preview, commands and validation), and backing-service container. It must be a positive safe integer; zero, negative and fractional values are rejected. Linux counts each thread against this limit. This is a worker setting, not a project environment field. The local launcher reads it from `.env.local` or the launching shell (the shell takes precedence), validates it and forwards it only to the worker.
 
-Previously the Docker creation flags explicitly set 256 for Codex/Claude agent
-containers and backing services, and 512 for the runtime. Credential-only
-harness probes retain 256, file helpers retain 16, and the session-private
-Docker engine retains 8192. Trusted maintenance, login and engine-template
-builder containers have no explicit pids flag and follow the Docker daemon's
-default; there is no separate preview container.
+Credential-only harness probes use 256, file helpers 16, and the session-private Docker engine 8192. Trusted maintenance, login and engine-template builder containers set no limit and follow the Docker daemon's default; there is no separate preview container.
 
-Restart the worker after changing the setting. It applies when containers are
-created: each new agent invocation picks it up, but existing runtime and service
-containers must be recreated while preserving their data volumes. Sleeping and
-waking only stops and starts these containers, so it does not update their
-limits. Images, dependency snapshots and engine data templates do not cache
-these Docker host options and need no rebuild.
+Restart the worker after changing the setting. It applies when containers are created: each new agent invocation picks it up, but existing runtime and service containers must be recreated while preserving their data volumes. Sleeping and waking only stops and starts these containers, so it does not update their limits. Images, dependency snapshots and engine data templates do not cache these Docker host options and need no rebuild.

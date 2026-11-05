@@ -171,7 +171,7 @@ export async function readCodexQuota(
           "--name",
           container.name,
           ...container.labels,
-          ...isolationArgs(config, empty, home, empty, false),
+          ...isolationArgs(empty, home, empty, false),
           config.image,
           "python3",
           "-c",

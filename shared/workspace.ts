@@ -16,4 +16,3 @@ export const proposalActions = {
   save_project_data: "{sessionId}",
   reset_session_data: "{sessionId}",
 } as const;
-export type ProposalAction = keyof typeof proposalActions;

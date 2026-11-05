@@ -26,6 +26,7 @@ import {
   deliveryNotification,
   turnNotification,
 } from "../shared/notifications.ts";
+import { configured } from "./fixtures.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -316,16 +317,7 @@ const endpoint = "https://fcm.googleapis.com/fcm/send/device-1";
 function setup(answer: (url: string) => number = () => 201) {
   const domain = new Domain(new Store()),
     store = domain.store;
-  const model = (harness: "codex" | "claude") => ({
-    harness,
-    model: "test-model",
-    effort: "high" as const,
-  });
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
-  });
+  configured(store);
   const project = domain.createProject("local-owner", "Test"),
     session = domain.createSession("local-owner", {
       projectId: project.id,

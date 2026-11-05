@@ -28,7 +28,7 @@ const path = z
 const volumeName = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/);
 // Language toolchains the image lacks: setup installs them in the cache, and
 // the commands it links into bin/ follow the image's own on PATH.
-export const toolchainCache = "/var/cache/workbench/toolchains";
+const toolchainCache = "/var/cache/workbench/toolchains";
 export const toolchainBin = `${toolchainCache}/bin`;
 // Package caches shared by a project's sessions, keyed by the tool's own variable.
 // A definition's variables come later on the command line, so a project can move one.
@@ -241,7 +241,7 @@ export const projectPatch = z.object({
 });
 // Steps of a workbench update. "host" covers host tools (Node, gh, Caddy),
 // which no session can fix.
-export const hostUpdateSteps = [
+const hostUpdateSteps = [
   "fetch",
   "host",
   "install",

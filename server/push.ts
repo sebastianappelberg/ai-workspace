@@ -538,4 +538,3 @@ export function createPush(
     stop: () => clearTimeout(retry),
   };
 }
-export type Push = ReturnType<typeof createPush>;

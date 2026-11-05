@@ -10,7 +10,7 @@ export interface Leased {
   leaseExpiresAt?: string;
 }
 /** How long a lease lasts without renewal; workers renew well within it. */
-export const leaseMs = 90_000;
+const leaseMs = 90_000;
 export const grantLease = (ms = leaseMs): Required<Leased> => ({
   leaseToken: randomBytes(32).toString("hex"),
   leaseExpiresAt: new Date(Date.now() + ms).toISOString(),

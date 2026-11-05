@@ -47,7 +47,7 @@ export interface LocalConfig {
   agentImageUpdateHours: string;
 }
 
-export function setupLocal(home: string, autoUpdate = true): string {
+function setupLocal(home: string, autoUpdate = true): string {
   const path = resolve(home, ".env.local");
   if (!existsSync(path)) {
     const token = randomBytes(32).toString("hex");
@@ -77,7 +77,7 @@ const relocatable = [
   "OPEN_BROWSER",
 ];
 // Preview hostnames sit below the workspace's own, as preview.localhost does.
-export function previewOriginFor(origin: string) {
+function previewOriginFor(origin: string) {
   const url = new URL(origin);
   url.hostname = `preview.${["127.0.0.1", "[::1]"].includes(url.hostname) ? "localhost" : url.hostname}`;
   return url.origin;

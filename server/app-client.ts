@@ -1,5 +1,6 @@
 // The worker's typed client for the application's worker API
 // (server/protocol.ts appCalls).
+import { setTimeout as delay } from "node:timers/promises";
 import { DomainError } from "./domain-error.ts";
 import {
   appCalls,
@@ -43,7 +44,7 @@ export function createAppClient(url: string, token: string): AppCall {
             "ECONNREFUSED"
         )
           throw error;
-        await new Promise((done) => setTimeout(done, 500));
+        await delay(500);
       }
     }
     const value = await r.json();

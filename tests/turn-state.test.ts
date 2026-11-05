@@ -8,21 +8,13 @@ import { Domain } from "../server/domain.ts";
 import { savedProviderRun } from "../server/turn.ts";
 import type { TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
+import { configured, model } from "./fixtures.ts";
 
 const owner = "owner";
 function setup() {
   const domain = new Domain(new Store()),
     store = domain.store;
-  const model = (harness: "codex" | "claude") => ({
-    harness,
-    model: "fixture",
-    effort: "high" as const,
-  });
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
-  });
+  configured(store);
   const project = domain.createProject(owner, "Project");
   const session = domain.createSession(owner, {
     projectId: project.id,

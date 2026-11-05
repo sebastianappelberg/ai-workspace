@@ -8,7 +8,7 @@ import { api, Icon } from "./ui.tsx";
  * one entry here, so a new one (activity, health, ...) is one more entry.
  */
 export type ProjectTab = "sessions" | "settings" | "diagnostics";
-export const projectTabs: { id: ProjectTab; name: string }[] = [
+const projectTabs: { id: ProjectTab; name: string }[] = [
   { id: "sessions", name: "Sessions" },
   { id: "settings", name: "Settings" },
   { id: "diagnostics", name: "Diagnostics" },

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const id = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
-export const artifactKind = z.enum([
+const artifactKind = z.enum([
   "plan",
   "document",
   "test",
@@ -10,7 +10,7 @@ export const artifactKind = z.enum([
   "screenshot",
   "summary",
 ]);
-export const artifactContentSchema = z.object({
+const artifactContentSchema = z.object({
   kind: artifactKind,
   name: z.string().trim().min(1).max(200),
   content: z.string().max(6_000_000),

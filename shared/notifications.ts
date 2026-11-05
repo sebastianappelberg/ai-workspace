@@ -8,7 +8,7 @@ import type {
 // Statuses a turn ends in where the owner is needed to move the work forward.
 // Browser tabs and push notifications both follow this table and the functions
 // below, so they cannot disagree.
-export const turnEnded: Partial<Record<SessionStatus, string>> = {
+const turnEnded: Partial<Record<SessionStatus, string>> = {
   idle: "Turn finished",
   question: "Agent has a question",
   review: "Review ready",

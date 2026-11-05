@@ -18,7 +18,7 @@ const enabledKey = "turn-notifications",
   supported = "Notification" in window && isSecureContext,
   listeners = new Set<() => void>();
 
-export type TurnNotifications = "unsupported" | "blocked" | "off" | "on";
+type TurnNotifications = "unsupported" | "blocked" | "off" | "on";
 
 const read = (): TurnNotifications =>
   !supported
@@ -190,7 +190,7 @@ const worker = pushSupported
   ? navigator.serviceWorker.register("/sw.js").catch(() => undefined)
   : undefined;
 
-export type PushStatus = "unsupported" | "install" | "blocked" | "off" | "on";
+type PushStatus = "unsupported" | "install" | "blocked" | "off" | "on";
 let push: PushStatus = !pushSupported
   ? appleMobile && !installed
     ? "install"

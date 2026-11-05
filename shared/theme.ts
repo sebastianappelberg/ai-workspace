@@ -251,7 +251,7 @@ export const themeColors = [
   },
 ] as const satisfies readonly ThemeColorDefinition[];
 export type ThemeColorName = (typeof themeColors)[number]["name"];
-export type Palette = Partial<Record<ThemeColorName, string>>;
+type Palette = Partial<Record<ThemeColorName, string>>;
 export interface Theme {
   format: typeof themeFormat;
   name?: string;
@@ -266,7 +266,7 @@ export interface StoredTheme {
 }
 
 const names = new Set<string>(themeColors.map((c) => c.name));
-export const isThemeColorName = (name: string): name is ThemeColorName =>
+const isThemeColorName = (name: string): name is ThemeColorName =>
   names.has(name);
 // Hex only, so a stored or pasted theme can never inject other CSS.
 export const isHexColor = (value: unknown): value is string =>
@@ -371,7 +371,7 @@ const luminance = (hex: string) => {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 };
 /** WCAG contrast ratio between two opaque hex colors (alpha is ignored). */
-export function contrast(a: string, b: string) {
+function contrast(a: string, b: string) {
   const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p);
   return (x + 0.05) / (y + 0.05);
 }

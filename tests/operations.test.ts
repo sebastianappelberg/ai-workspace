@@ -4,21 +4,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
+import { configured } from "./fixtures.ts";
 
 const owner = "owner";
 function setup() {
   const domain = new Domain(new Store()),
     store = domain.store;
-  const model = {
-    harness: "codex" as const,
-    model: "m",
-    effort: "high" as const,
-  };
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model, claude: { ...model, harness: "claude" } },
-    review: model,
-  });
+  configured(store);
   const project = domain.createProject(owner, "Project");
   const session = domain.createSession(owner, {
     projectId: project.id,

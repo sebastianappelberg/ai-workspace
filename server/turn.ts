@@ -4,6 +4,7 @@
 // starts, so a retry, resume or worker restart continues where it stopped:
 // a finished model run is never repeated, and the agent's commit subject,
 // summary and definition attempts survive.
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -77,7 +78,7 @@ export interface TurnDeps {
  * The turn's saved state. Each save merges into the execution record under
  * the turn's lease, one at a time, and the local copy follows it.
  */
-export class TurnRecorder {
+class TurnRecorder {
   state: TurnState;
   private saving: Promise<unknown> = Promise.resolve();
   constructor(
@@ -245,7 +246,7 @@ async function runTurn(
       await heartbeat();
       if (activity.length >= before) {
         failures++;
-        await new Promise((r) => setTimeout(r, 1000));
+        await delay(1000);
       }
     }
   };

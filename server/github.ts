@@ -14,7 +14,7 @@ export type GitHubRunner = (
   signal: AbortSignal,
   onOutput?: (chunk: string) => void,
 ) => Promise<string>;
-export const runGitHub: GitHubRunner = (args, env, signal, onOutput) =>
+const runGitHub: GitHubRunner = (args, env, signal, onOutput) =>
   new Promise((done, reject) => {
     const child = spawn("gh", args, {
       env,
@@ -55,7 +55,7 @@ export function lastPage(link: string | null): number | undefined {
   return undefined;
 }
 
-export function githubEnvironment(directory: string): NodeJS.ProcessEnv {
+function githubEnvironment(directory: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH,
     HOME: directory,

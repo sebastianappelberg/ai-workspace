@@ -4,33 +4,19 @@ import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
-import type { Config } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
 import type { GitHubConnection } from "../server/github.ts";
 import type { GitHubConnectionState } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import type { Job } from "../shared/types.ts";
-const config: Config = {
-  origin: "http://localhost:3080",
-  previewOrigin: "http://preview.localhost:3080",
-  devAuth: true,
-  workerToken: "worker-test-secret",
-  dataDir: "/tmp/test",
-};
+import { config, configured } from "./fixtures.ts";
 const owner = "local-owner";
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-const model = (harness: "codex" | "claude") => ({
-  harness,
-  model: "test-model",
-  effort: "high" as const,
-});
 function setup(github?: GitHubConnection) {
   const domain = new Domain(new Store()),
     store = domain.store;
   store.put("settings", {
-    ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
-    review: model("codex"),
+    ...configured(store).require("settings", "settings"),
     capacity: 16,
   });
   const project = domain.createProject(owner, "Garden");

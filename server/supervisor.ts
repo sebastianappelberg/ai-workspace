@@ -25,7 +25,7 @@ export const graphPaths = (root: string, entry: string) =>
     relative(root, file).split(sep).join("/"),
   );
 
-export { running, waitExit, stopChild, drainChild } from "./child-process.ts";
+export { running, stopChild, drainChild } from "./child-process.ts";
 
 /** Retry unexpected service exits without overlapping children or spinning on bad code. */
 export function superviseService(
