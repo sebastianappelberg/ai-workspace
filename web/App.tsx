@@ -540,12 +540,35 @@ function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
         transform: keyboard ? `translateY(${visible.offsetTop}px)` : "",
       });
     };
+    // Closing, Safari can skip the last size report or leave the page slid up
+    // until the next touch, floating the composer above the screen's bottom.
+    // So look again as the keyboard goes; the workspace itself never scrolls.
+    let timers: ReturnType<typeof setTimeout>[] = [];
+    const settle = () => {
+      update();
+      if (
+        !root.classList.contains("keyboard-open") &&
+        Math.abs(visible.scale - 1) < 0.01 &&
+        !document.activeElement?.matches(
+          "input, textarea, select, [contenteditable]",
+        ) &&
+        (window.scrollY || visible.offsetTop)
+      )
+        window.scrollTo(0, 0);
+    };
+    const left = () => {
+      timers.forEach(clearTimeout);
+      timers = [100, 300, 600].map((delay) => setTimeout(settle, delay));
+    };
     update();
     visible.addEventListener("resize", update);
     visible.addEventListener("scroll", update);
+    document.addEventListener("focusout", left);
     return () => {
+      timers.forEach(clearTimeout);
       visible.removeEventListener("resize", update);
       visible.removeEventListener("scroll", update);
+      document.removeEventListener("focusout", left);
       root.classList.remove("keyboard-open");
     };
   }, [workspace]);
@@ -2396,7 +2419,6 @@ function NewSession({
       node.setSelectionRange(nextCaret.current, nextCaret.current);
       nextCaret.current = undefined;
     }
-    node.style.height = "";
     fitMessage(node, emptyHeight, placeholder);
   }, [text, placeholder]);
   async function submit(e: FormEvent) {
@@ -4172,20 +4194,27 @@ function fitMessage(
   empty: EmptyHeight,
   placeholder: string,
 ) {
-  if (!node.scrollHeight) return;
-  // A placeholder wrapping onto more lines sizes the empty message; the
-  // first keystroke must not shrink it under the owner's thumb.
-  const key = `${node.clientWidth}:${placeholder}`;
-  if (empty.current?.key !== key) {
-    const probe = node.cloneNode() as HTMLTextAreaElement;
-    probe.value = "";
-    probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
-    node.after(probe);
-    empty.current = { key, height: probe.scrollHeight };
-    probe.remove();
+  // Measuring empties the box for a moment. Hold the space around it, or the
+  // conversation above grows meanwhile and the browser clamps its scroll.
+  const outer = node.parentElement!;
+  outer.style.minHeight = `${outer.offsetHeight}px`;
+  node.style.height = "";
+  if (node.scrollHeight) {
+    // A placeholder wrapping onto more lines sizes the empty message; the
+    // first keystroke must not shrink it under the owner's thumb.
+    const key = `${node.clientWidth}:${placeholder}`;
+    if (empty.current?.key !== key) {
+      const probe = node.cloneNode() as HTMLTextAreaElement;
+      probe.value = "";
+      probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
+      node.after(probe);
+      empty.current = { key, height: probe.scrollHeight };
+      probe.remove();
+    }
+    const height = Math.max(node.scrollHeight, empty.current.height);
+    node.style.height = `${height + 1}px`;
   }
-  const height = Math.max(node.scrollHeight, empty.current.height);
-  node.style.height = `${height + 1}px`;
+  outer.style.minHeight = "";
 }
 /**
  * A message box's keys: Shift+Tab switches the turn mode, Ctrl+Enter adds a
@@ -4221,11 +4250,14 @@ function Composer({
   session: s,
   action,
   workspace = false,
+  onAccepted,
   onSent,
 }: {
   session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
   workspace?: boolean;
+  /** The server took the message, which may already be showing or not yet. */
+  onAccepted?: () => void;
   /** Takes focus on a phone once a message from the open composer is sent. */
   onSent?: () => void;
 }) {
@@ -4318,8 +4350,8 @@ function Composer({
     // Grow with the draft from one line up to the CSS max-height, then scroll.
     const node = composer.current;
     if (!node) return;
-    node.style.height = "";
     if (collapsed) {
+      node.style.height = "";
       node.scrollTop = 0;
       return;
     }
@@ -4359,6 +4391,7 @@ function Composer({
       update({ draft: "" });
       setAttachments([]);
       sent = true;
+      onAccepted?.();
     });
     setSending(false);
     // A phone then collapses the composer and closes its keyboard so the reply
@@ -4861,15 +4894,19 @@ function Workbench({
     following.current = atBottom(node);
     measured.current = { top: node.scrollTop, height: node.scrollHeight };
   }, [view]);
+  function showNewest() {
+    const node = conversation.current;
+    if (!node?.clientHeight) return;
+    node.scrollTop = node.scrollHeight;
+    measured.current = { top: node.scrollTop, height: node.scrollHeight };
+  }
   useEffect(() => {
     // The composer growing, collapsing or a touch keyboard opening shortens
     // the conversation; a reader following the newest message keeps it.
     const node = conversation.current;
     if (!node) return;
     const observer = new ResizeObserver(() => {
-      if (!node.clientHeight || !following.current) return;
-      node.scrollTop = node.scrollHeight;
-      measured.current = { top: node.scrollTop, height: node.scrollHeight };
+      if (following.current) showNewest();
     });
     observer.observe(node);
     return () => observer.disconnect();
@@ -5310,6 +5347,12 @@ function Workbench({
               session={s}
               action={action}
               workspace={isWorkspace}
+              onAccepted={() => {
+                // Sending returns to the newest message from wherever the
+                // owner was reading, and stays with it as the message arrives.
+                following.current = true;
+                showNewest();
+              }}
               onSent={() =>
                 conversation.current?.focus({ preventScroll: true })
               }

@@ -1871,8 +1871,161 @@ test("the composer grows with the draft up to its cap and keeps the newest messa
   await expect.poll(height).toBe(oneLine);
 });
 
+test("typing in a grown composer stays at the newest message and sending returns to it", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 700 });
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const message = page.getByLabel("Message", { exact: true });
+  const conversation = page.locator(".conversation-scroll");
+  const atBottom = () =>
+    conversation.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2,
+    );
+  // Without scroll anchoring, as in Safari, nothing hides a clamped scroll.
+  await page.addStyleTag({
+    content: ".conversation-scroll { overflow-anchor: none }",
+  });
+  await conversation.evaluate((el) =>
+    el.prepend(
+      Object.assign(document.createElement("div"), {
+        style: "height: 2000px",
+      }),
+    ),
+  );
+  await scrollTo(conversation);
+  // The reply to the send can be slower than the event that shows the message.
+  let answered = () => {};
+  await page.route("**/api/sessions/*/messages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    await new Promise<void>((done) => (answered = done));
+    await route.fulfill({ response });
+  });
+  await message.fill(
+    Array.from({ length: 6 }, (_, i) => `Line ${i}`).join("\n"),
+  );
+  await expect.poll(atBottom).toBe(true);
+  const top = await conversation.evaluate((el) => el.scrollTop);
+  await message.pressSequentially("typed");
+  await expect.poll(atBottom).toBe(true);
+  expect(await conversation.evaluate((el) => el.scrollTop)).toBe(top);
+
+  await message.press("Enter");
+  await expect(
+    conversation.locator("article.message", { hasText: "Line 5typed" }),
+  ).toBeVisible();
+  await expect.poll(atBottom).toBe(true);
+  answered();
+  await expect(message).toHaveValue("");
+  await expect.poll(atBottom).toBe(true);
+
+  // Sending also returns a reader who had scrolled up to read.
+  await scrollTo(
+    conversation,
+    await conversation.evaluate((el) => el.scrollTop - 500),
+  );
+  await message.fill("Sent while reading above");
+  await page.unroute("**/api/sessions/*/messages");
+  await message.press("Enter");
+  await expect(
+    conversation.locator("article.message", {
+      hasText: "Sent while reading above",
+    }),
+  ).toBeVisible();
+  await expect.poll(atBottom).toBe(true);
+});
+
 test.describe("phone composer", () => {
   test.use({ hasTouch: true });
+
+  test("closing leaves the composer at the bottom when Safari's keyboard reports go missing", async ({
+    page,
+  }) => {
+    // Stands in for Safari's keyboard: only the test decides what is reported.
+    await page.addInitScript(() => {
+      const scale = window.visualViewport!.scale,
+        viewport = new EventTarget();
+      let keyboard = 0;
+      Object.defineProperties(viewport, {
+        height: { get: () => window.innerHeight - keyboard },
+        offsetTop: { get: () => 0 },
+        scale: { get: () => scale },
+      });
+      Object.defineProperty(window, "visualViewport", {
+        get: () => viewport,
+      });
+      Object.assign(window, {
+        keyboard(height: number, report: boolean) {
+          keyboard = height;
+          if (report) viewport.dispatchEvent(new Event("resize"));
+        },
+      });
+    });
+    const setKeyboard = (height: number, report = true) =>
+      page.evaluate(
+        ([height, report]) =>
+          (
+            window as unknown as {
+              keyboard: (height: number, report: boolean) => void;
+            }
+          ).keyboard(height as number, report as boolean),
+        [height, report] as const,
+      );
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto("/");
+    await openLauncher(page);
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    const composer = page.locator(".composer");
+    const message = page.getByLabel("Message", { exact: true });
+    const conversation = page.locator(".conversation-scroll");
+    const below = async () =>
+      700 -
+      (await composer.boundingBox())!.y -
+      (await composer.boundingBox())!.height;
+    await message.evaluate((el) => el.blur());
+    await expect(composer).toHaveClass(/collapsed/);
+    const resting = await below();
+
+    // The closing keyboard reports a part-way size and never the final one.
+    await message.tap();
+    await setKeyboard(300);
+    await expect.poll(below).toBeGreaterThan(300);
+    await conversation.evaluate((el: HTMLElement) => el.focus());
+    await expect(composer).toHaveClass(/collapsed/);
+    await setKeyboard(120);
+    await setKeyboard(0, false);
+    await expect.poll(below).toBe(resting);
+
+    // While the message is in use, sliding the page is Safari's to do, even
+    // before it reports the keyboard.
+    await page.addStyleTag({ content: "html { min-height: 200vh }" });
+    await message.tap();
+    await page.evaluate(() => window.scrollTo(0, 200));
+    await message.evaluate((el) => {
+      el.blur();
+      el.focus();
+    });
+    await page.waitForTimeout(700);
+    expect(await page.evaluate(() => window.scrollY)).toBe(200);
+
+    // The page is left slid up after the keyboard went, and returns by itself.
+    await setKeyboard(300);
+    await conversation.evaluate((el: HTMLElement) => el.focus());
+    await setKeyboard(0);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+    await expect.poll(below).toBe(resting);
+  });
 
   test("collapses to one line away from the message and keeps its main button", async ({
     page,
