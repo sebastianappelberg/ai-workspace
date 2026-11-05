@@ -22,7 +22,10 @@ import {
   vapidAuthorization,
   vapidKeys,
 } from "../server/push.ts";
-import { turnNotification } from "../shared/notifications.ts";
+import {
+  deliveryNotification,
+  turnNotification,
+} from "../shared/notifications.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -175,6 +178,103 @@ test("turn notifications follow busy sessions that stop where the owner is neede
   assert.equal(turnNotification("working", { status: "queued" }), undefined);
   assert.equal(
     turnNotification("working", { status: "idle", archivedAt: "now" }),
+    undefined,
+  );
+});
+
+test("a delivery's step leaves the alert to the delivery, unless it needs the owner", () => {
+  const delivery = (status: "ready" | "blocked" | "owner_review") => ({
+    status,
+    ownsLastTurn: true,
+  });
+  for (const stopped of ["ready", "blocked"] as const)
+    assert.equal(
+      turnNotification("working", {
+        status: "review",
+        delivery: delivery(stopped),
+      }),
+      undefined,
+    );
+  assert.equal(
+    turnNotification("working", {
+      status: "question",
+      delivery: delivery("blocked"),
+    }),
+    "Agent has a question",
+  );
+  assert.equal(
+    turnNotification("working", {
+      status: "paused",
+      delivery: delivery("blocked"),
+    }),
+    "Paused: resume when ready",
+  );
+  // An ordinary turn after the delivery stopped is news of its own.
+  assert.equal(
+    turnNotification("working", {
+      status: "idle",
+      delivery: { status: "blocked", ownsLastTurn: false },
+    }),
+    "Turn finished",
+  );
+  assert.equal(
+    turnNotification("working", {
+      status: "idle",
+      delivery: delivery("owner_review"),
+    }),
+    "Turn finished",
+  );
+});
+
+test("delivery notifications name what stopped, once", () => {
+  const stopped = (fields: object = {}) => ({
+    mode: "merge_main" as const,
+    status: "blocked" as const,
+    findings: 0,
+    ...fields,
+  });
+  const session = { status: "review" as const };
+  assert.equal(
+    deliveryNotification("reviewing", stopped({ findings: 2 }), session),
+    "Review failed: 2 issues remain",
+  );
+  assert.equal(
+    deliveryNotification("reviewing", stopped({ findings: 1 }), session),
+    "Review failed: 1 issue remains",
+  );
+  assert.equal(
+    deliveryNotification("ready", stopped(), session),
+    "Merge failed",
+  );
+  assert.equal(
+    deliveryNotification("ready", stopped({ mode: "draft_pr" }), session),
+    "Draft PR failed",
+  );
+  assert.equal(deliveryNotification("blocked", stopped(), session), undefined);
+  assert.equal(
+    deliveryNotification("draft", stopped({ changedByOwner: true }), session),
+    undefined,
+  );
+  assert.equal(
+    deliveryNotification("ready", stopped(), { status: "paused" }),
+    undefined,
+  );
+  assert.equal(
+    deliveryNotification("ready", stopped(), {
+      status: "review",
+      archivedAt: "now",
+    }),
+    undefined,
+  );
+  const draft = {
+    mode: "draft_pr" as const,
+    status: "draft" as const,
+    findings: 0,
+  };
+  assert.equal(deliveryNotification("ready", draft, session), "Draft PR ready");
+  assert.equal(deliveryNotification("checks", draft, session), undefined);
+  assert.equal(
+    deliveryNotification("reviewing", { ...draft, status: "ready" }, session),
     undefined,
   );
 });
@@ -551,6 +651,148 @@ test("device labels name the phone or computer and its browser", () => {
   assert.equal(deviceLabel(undefined), "Browser");
 });
 
+test("a merge sends one alert per outcome, and none while it retries", async () => {
+  const { domain, store, session, request, sent, subscription } = setup();
+  await request("/api/push/subscriptions", "POST", subscription);
+  const first = domain.claim()!;
+  domain.complete(first.execution.id, first.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    revision: "a".repeat(40),
+  });
+  await settle();
+  sent.length = 0;
+  const project = store.require("projects", session.projectId);
+  store.put("projects", {
+    ...project,
+    repositories: [
+      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const finish = (result: object = {}) => {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "a".repeat(40),
+      ...result,
+    });
+  };
+  const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
+  const failing = { review: { passed: false, findings: ["a.ts:1", "a.ts:2"] } };
+
+  // Failed reviews, a repair, and an automatic retry: all silent.
+  const d = domain.requestMerge(session.id, "local-owner", "merge");
+  finish(clean);
+  finish(failing);
+  finish();
+  finish(failing);
+  finish(clean);
+  finish();
+  await settle();
+  assert.equal(sent.length, 0, "nothing while the merge is still trying");
+  // The retry's review fails: that is the one outcome the owner hears.
+  finish(failing);
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.message.body),
+    ["Review failed: 2 issues remain"],
+  );
+  sent.length = 0;
+
+  // A failed push, with nothing running, alerts just the same.
+  domain.retryDeliveryReview(session.id, "local-owner", "retry");
+  finish(clean);
+  finish();
+  finish({ review: { passed: true, findings: [] } });
+  await settle();
+  assert.equal(sent.length, 0, "a passing review on the way to a merge");
+  assert.equal(store.require("deliveries", d.id).status, "ready");
+  domain.updateDelivery(d.id, { status: "blocked", error: "push rejected" });
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.message.body),
+    ["Merge failed"],
+  );
+  sent.length = 0;
+
+  // An ordinary turn while it stays stopped still reports its own end.
+  domain.message(session.id, "local-owner", {
+    content: "Why did that fail?",
+    attachments: [],
+    requestId: "ask",
+  });
+  finish();
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.message.body),
+    ["Turn finished"],
+  );
+});
+
+test("a follow-up turn on an open draft PR reports its own end, not a failed delivery", async () => {
+  const { domain, store, session, request, sent, subscription } = setup();
+  await request("/api/push/subscriptions", "POST", subscription);
+  const finish = (result: object = {}) => {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "a".repeat(40),
+      ...result,
+    });
+  };
+  finish();
+  await settle();
+  const project = store.require("projects", session.projectId);
+  store.put("projects", {
+    ...project,
+    repositories: [
+      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const d = domain.requestDelivery(session.id, "local-owner");
+  finish({ review: { passed: true, findings: [] } });
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    prNumber: 1,
+    prUrl: "https://github.com/owner/app/pull/1",
+    status: "draft" as const,
+  });
+  await settle();
+  sent.length = 0;
+
+  domain.message(session.id, "local-owner", {
+    content: "Rename the filter",
+    attachments: [],
+    requestId: "follow-up",
+    mode: "build",
+  });
+  const turn = domain.claim()!;
+  assert.equal(turn.execution.editable, true);
+  await settle();
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(sent.length, 0, "starting the owner's own change is no failure");
+  domain.complete(turn.execution.id, turn.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+    revision: "b".repeat(40),
+  });
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.message.body),
+    ["Turn finished"],
+  );
+});
+
 test("a merge pushes a link to the session, once, even when it archives the session", async () => {
   const { domain, store, session, request, sent, subscription } = setup();
   await request("/api/push/subscriptions", "POST", subscription);
@@ -581,13 +823,19 @@ test("a merge pushes a link to the session, once, even when it archives the sess
     review: { passed: true, findings: [] },
   });
   await settle();
-  sent.length = 0;
+  assert.equal(sent.length, 0, "a passing review is not worth an alert");
   store.put("deliveries", {
     ...store.require("deliveries", d.id),
     prNumber: 1,
     prUrl: "https://github.com/owner/app/pull/1",
     status: "draft" as const,
   });
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.message.body),
+    ["Draft PR ready"],
+  );
+  sent.length = 0;
   domain.updateDelivery(d.id, { status: "merged" });
   await settle();
   assert.ok(store.require("sessions", session.id).archivedAt);

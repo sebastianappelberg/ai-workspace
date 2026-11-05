@@ -61,11 +61,15 @@ export function repairFindings(findings: string[], carried = false): NextStep {
   );
 }
 
+/** Why a delivery stopped when files changed after its review. */
+export const filesChangedAfterReview =
+  "Files changed after review; request another review before delivery";
+
 /** The step a retry starts with, and the delivery reset for it. */
 export interface Retry {
   delivery: Delivery;
   kind: "integration" | "review" | "repair";
-  /** What the queued owner message asks for. */
+  /** What the queued message asks for. */
   content: string;
 }
 /**
@@ -90,6 +94,8 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
     notes: [],
     repairs: 0,
     maxRepairs: 1,
+    // Retrying by hand never earns another automatic retry.
+    ...(d.autoRetry && { autoRetry: "spent" as const }),
   };
   if (d.mode === "merge_main")
     return {
@@ -110,6 +116,41 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
     kind: "review",
     content:
       "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
+  };
+}
+
+/**
+ * The one retry a delivery gets by itself, once a step stopped it. The cause
+ * must be something another attempt can fix: a pause waits for Resume, and a
+ * question or conflicts wait for the owner's reply. A published pull request
+ * also waits: a retry would review and publish again without the repair its
+ * GitHub feedback asked for. Open findings use up the delivery's repair, so a
+ * review that still fails after this one stops. A delivery with no findings
+ * keeps the repairs it has left.
+ */
+export function automaticRetry(
+  d: Delivery,
+  step: StepOutcome,
+  branch: string,
+): Retry | undefined {
+  if (
+    d.status !== "blocked" ||
+    d.autoRetry ||
+    d.prNumber ||
+    step.status === "paused" ||
+    step.question ||
+    d.conflictPaths?.length
+  )
+    return;
+  const retry = retryDelivery(d, branch);
+  return {
+    ...retry,
+    content: `The last attempt stopped, so this is its one automatic retry. ${retry.content}`,
+    delivery: {
+      ...retry.delivery,
+      autoRetry: "running",
+      repairs: d.findings.length ? d.maxRepairs : d.repairs,
+    },
   };
 }
 
@@ -288,7 +329,9 @@ function afterReview(
       reviewedRevision: undefined,
       notes: verdict.notes,
       error:
-        "Blocking findings remain after one repair. Review and retry when ready.",
+        d.autoRetry === "running"
+          ? `Review still found ${verdict.findings.length} ${verdict.findings.length === 1 ? "issue" : "issues"} after one automatic retry.`
+          : "Blocking findings remain after one repair. Review and retry when ready.",
     },
   };
 }

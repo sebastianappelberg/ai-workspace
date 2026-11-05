@@ -354,6 +354,54 @@ test("delivery feedback triggers bounded repair and requires a new exact revisio
     "ready",
   );
 });
+test("a published PR's feedback cycle waits for the owner instead of retrying by itself", () => {
+  const stops = [
+    {
+      name: "failed feedback repair",
+      run: (domain: Domain) => {
+        const repair = domain.claim()!;
+        assert.equal(repair.execution.kind, "repair");
+        domain.complete(repair.execution.id, repair.execution.leaseToken!, {
+          status: "failed",
+          output: "",
+          error: "Repair crashed",
+        });
+      },
+    },
+    {
+      name: "findings after the feedback repair",
+      run: (domain: Domain) => {
+        const repair = domain.claim()!;
+        domain.complete(repair.execution.id, repair.execution.leaseToken!, {
+          status: "succeeded",
+          output: "Repaired",
+          revision: "b".repeat(40),
+        });
+        const review = domain.claim()!;
+        assert.equal(review.execution.kind, "review");
+        domain.complete(review.execution.id, review.execution.leaseToken!, {
+          status: "succeeded",
+          output: "Reviewed",
+          revision: "b".repeat(40),
+          review: { passed: false, findings: ["file:1: still broken"] },
+        });
+      },
+    },
+  ];
+  for (const { name, run } of stops) {
+    const { store, domain, target: t } = target();
+    const d = domain.deliveryFeedback(t.delivery.id, {
+      content: "CI failed",
+      at: "2026-10-05T12:00:00Z",
+    });
+    run(domain);
+    const stopped = store.require("deliveries", d.id);
+    assert.equal(stopped.status, "blocked", name);
+    assert.equal(stopped.autoRetry, undefined, name);
+    assert.equal(stopped.reviewedRevision, undefined, name);
+    assert.equal(domain.claim(), null, `${name} queues nothing`);
+  }
+});
 test("publication requires a requested, independently reviewed revision and exclusive writer", async () => {
   const { target: t } = target();
   await assert.rejects(

@@ -47,10 +47,13 @@ import {
 import {
   afterReviewFixStep,
   afterStep,
+  automaticRetry,
+  filesChangedAfterReview,
   retryDelivery,
   descriptionOnly,
   publicationRefusal,
   type PublicationUpdate,
+  type Retry,
 } from "./delivery-machine.ts";
 import {
   turnStateSchema,
@@ -79,6 +82,12 @@ function pendingDelivery(d?: Delivery) {
     }
   );
 }
+/** The system message an automatic retry queues for its first step. */
+const retryIntent: Record<Retry["kind"], Message["intent"]> = {
+  integration: "merge",
+  review: "review",
+  repair: "edit",
+};
 /** Why a delivery stopped when the step it waited on ended without completing. */
 function stoppedDeliveryError(d: Delivery, step?: Execution) {
   const retry =
@@ -1815,8 +1824,30 @@ export class Domain {
             t.delivery,
             e,
           );
-        this.store.put("deliveries", t.delivery);
-        this.store.event("delivery.updated", t.delivery, s.projectId, s.id);
+        const retry = this.mayRetryByItself(s, e, t.delivery)
+          ? automaticRetry(
+              t.delivery,
+              step,
+              baseBranch(
+                this.store.require("projects", s.projectId),
+                s,
+                t.delivery,
+              ),
+            )
+          : undefined;
+        if (retry)
+          // Queueing moves a session a failed step blocked back to queued,
+          // in the transaction whose outcome would have alerted the owner.
+          this.enqueue(
+            s,
+            this.systemMessage(s, retry.content, retryIntent[retry.kind]),
+            retry.kind,
+            retry.delivery,
+            e,
+          );
+        const delivery = retry?.delivery ?? t.delivery;
+        this.store.put("deliveries", delivery);
+        this.store.event("delivery.updated", delivery, s.projectId, s.id);
       } else if (e.reviewAndFix) {
         const next = afterReviewFixStep(step);
         if (next)
@@ -1840,6 +1871,26 @@ export class Domain {
       );
       return { ok: true };
     });
+  }
+  /**
+   * An automatic retry asks for what the owner's retry does, so it needs what
+   * that needs. It never runs past the owner's stop, or ahead of work they
+   * queued, which may change what they want.
+   */
+  private mayRetryByItself(s: Session, e: Execution, d: Delivery) {
+    return (
+      !e.interruptRequested &&
+      !s.readOnly &&
+      !s.writer &&
+      !s.archivedAt &&
+      !this.store.require("projects", s.projectId).archivedAt &&
+      !d.descriptionUpdateRequested &&
+      !this.store.list("executions", {
+        sessionId: s.id,
+        status: "queued",
+        limit: 1,
+      }).length
+    );
   }
   /**
    * The passing review the worker found reusable for integrated code, if it
@@ -2270,8 +2321,7 @@ export class Domain {
           ...d,
           reviewedRevision: undefined,
           status: "blocked",
-          error:
-            "Files changed after review; request another review before delivery",
+          error: filesChangedAfterReview,
         });
         this.store.event(
           "delivery.invalidated",

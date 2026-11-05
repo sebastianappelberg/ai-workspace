@@ -156,6 +156,25 @@ export interface Session extends Entity {
   /** Tokens spent naming the session. */
   titleUsage?: TokenUsage;
 }
+/** What the session list shows and alerts need of a session's open delivery. */
+export interface DeliverySignal {
+  mode?: Delivery["mode"];
+  status: Delivery["status"];
+  /** Review findings still open. */
+  findings: number;
+  /** The session's latest turn was one of this delivery's steps. */
+  ownsLastTurn: boolean;
+  /** It stopped because the owner's work changed files after its review. */
+  changedByOwner: boolean;
+}
+/** A session as the workbench state lists it. */
+export type ListedSession = Session & { delivery?: DeliverySignal };
+/** A recent delivery that merged, so browser tabs can tell the owner. */
+export interface RecentMerge {
+  sessionId: string;
+  title: string;
+  mergedAt: string;
+}
 /** Work a workspace session started or sent to another session. */
 export interface Origin {
   sessionId: string;
@@ -484,6 +503,11 @@ export interface Delivery extends Entity {
   checks?: { name: string; status: string; conclusion?: string }[];
   error?: string;
   lastFeedbackAt?: string;
+  /**
+   * The one automatic retry a delivery gets: running from when it starts,
+   * spent once the owner has retried since. Absent means still available.
+   */
+  autoRetry?: "running" | "spent";
   /** The worker publishing it holds this lease while it pushes. */
   leaseToken?: string;
   leaseExpiresAt?: string;

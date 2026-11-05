@@ -63,6 +63,9 @@ import type {
   Execution,
   TokenUsage,
   PushDevice,
+  ListedSession,
+  RecentMerge,
+  Delivery,
 } from "../shared/types.ts";
 import {
   proposalActions,
@@ -123,7 +126,8 @@ const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
   projects: Project[];
-  sessions: Session[];
+  sessions: ListedSession[];
+  merges?: RecentMerge[];
   settings: Settings;
   cursor: number;
   github: GitHubConnectionState;
@@ -267,23 +271,42 @@ function heldBy(worker: State["worker"]) {
   if (worker.status !== "ready")
     return "The worker is offline. Queued sessions start once it is running.";
 }
+type StatusOf = {
+  status: Session["status"];
+  delivery?: Pick<Delivery, "status">;
+};
+/** A session whose status alone would not say that its delivery stopped. */
+function shownStatus(s: StatusOf) {
+  return s.delivery?.status === "blocked" &&
+    (s.status === "idle" || s.status === "review")
+    ? "blocked"
+    : s.status;
+}
 /** A queued session the worker cannot start reads as waiting, not as running. */
-function StatusDot({ session: s, state }: { session: Session; state: State }) {
-  const held = s.status === "queued" && heldBy(state.worker);
+function StatusDot({ session: s, state }: { session: StatusOf; state: State }) {
+  const status = shownStatus(s),
+    held = status === "queued" && heldBy(state.worker);
   return (
     <span
-      className={`status-dot ${s.status}${held ? " held" : ""}`}
-      title={held || s.status}
+      className={`status-dot ${status}${held ? " held" : ""}`}
+      title={held || status}
     />
   );
 }
+const needsAttention = (s: ListedSession) =>
+  ["question", "blocked", "review"].includes(shownStatus(s));
 /** Why a session in the overview's attention list is waiting for the owner. */
-const attentionLabel = (status: Session["status"]) =>
-  status === "question"
+function attentionLabel(s: ListedSession) {
+  if (s.delivery?.status === "blocked" && shownStatus(s) === "blocked")
+    return s.delivery.mode === "merge_main"
+      ? "Merge stopped"
+      : "Draft PR stopped";
+  return s.status === "question"
     ? "A question for you"
-    : status === "review"
+    : s.status === "review"
       ? "Ready to review"
       : "Work is blocked";
+}
 /** A native select with the workbench chevron, so it looks the same in every
  *  browser instead of using each platform's own arrow. */
 function Select({ className = "", ...props }: ComponentProps<"select">) {
@@ -476,15 +499,13 @@ function Modal({
 }
 const narrowScreen = window.matchMedia("(max-width: 600px)");
 /** A project card's line about its sessions in the overview. */
-function projectSummary(sessions: Session[]) {
+function projectSummary(sessions: ListedSession[]) {
   if (!sessions.length) return "No active sessions";
   const count = (status: Session["status"]) =>
       sessions.filter((s) => s.status === status).length,
     working = count("working"),
     queued = count("queued"),
-    waiting = sessions.filter((s) =>
-      ["question", "blocked", "review"].includes(s.status),
-    ).length,
+    waiting = sessions.filter(needsAttention).length,
     last = sessions
       .map((s) => s.lastInteractionAt)
       .sort()
@@ -815,7 +836,7 @@ export default function App() {
         if (want.state) {
           const next = await api<State>("/state");
           setState(next);
-          watchTurns.current(next.sessions);
+          watchTurns.current(next.sessions, next.merges);
           cursor.current = Math.max(cursor.current, next.cursor);
         }
         if (id && viewing)
@@ -1209,6 +1230,16 @@ export default function App() {
   const projects = state?.projects.filter((p) => !p.scope) || [];
   function mergeByKey(open: SessionView, project: Project) {
     const { blocked } = mergeAvailability(open, project);
+    if (open.delivery?.mode === "merge_main" && canRetryDelivery(open)) {
+      setToast({
+        text: `Retrying the merge to ${deliveryState(open, project).branch}…`,
+      });
+      return void action(() =>
+        api(`/sessions/${open.session.id}/delivery/review`, "POST", {
+          requestId: uuid(),
+        }),
+      );
+    }
     if (blocked) return setToast({ text: blocked });
     setToast({
       text: `Merging to ${deliveryState(open, project).branch}…`,
@@ -1283,10 +1314,7 @@ export default function App() {
       choose(sessionId);
     });
   }
-  const notices =
-    state?.sessions.filter((s) =>
-      ["question", "blocked", "review"].includes(s.status),
-    ) || [];
+  const notices = state?.sessions.filter(needsAttention) || [];
   // Summarize the provider in use: the open session's, else the default for new sessions.
   const quotaProvider =
     (view?.session.id === selected && view?.session.model.harness) ||
@@ -1465,8 +1493,11 @@ export default function App() {
                     <StatusDot session={s} state={state!} />
                     <span className="sidebar-text">{s.title}</span>
                     <span className="session-initial">{s.title[0]}</span>
-                    {["question", "blocked", "review"].includes(s.status) && (
-                      <span className="attention-dot" aria-label={s.status}>
+                    {needsAttention(s) && (
+                      <span
+                        className="attention-dot"
+                        aria-label={shownStatus(s)}
+                      >
                         •
                       </span>
                     )}
@@ -1671,7 +1702,7 @@ export default function App() {
                     onClick={() => choose(s.id)}
                     {...prefetch(s.id)}
                   >
-                    <span className={`status-dot ${s.status}`} />
+                    <span className={`status-dot ${shownStatus(s)}`} />
                     <div>
                       <strong>{s.title}</strong>
                       <small>
@@ -1679,12 +1710,10 @@ export default function App() {
                           state?.projects.find((p) => p.id === s.projectId)
                             ?.name
                         }
-                        <span> · {attentionLabel(s.status)}</span>
+                        <span> · {attentionLabel(s)}</span>
                       </small>
                     </div>
-                    <span className="status-label">
-                      {attentionLabel(s.status)}
-                    </span>
+                    <span className="status-label">{attentionLabel(s)}</span>
                     <Icon icon={ArrowRight} />
                   </button>
                 ))}
@@ -4970,7 +4999,10 @@ function Workbench({
       ?.models.find((model) => model.id === s.model.model)?.name ||
     modelDisplayName(s.model.model) ||
     "Choose model";
-  const status = s.status === "working" ? "Working" : s.status;
+  // What the header and the phone menu show of the session's state.
+  const headerStatus = { status: s.status, delivery: view.delivery };
+  const shown = shownStatus(headerStatus);
+  const status = shown === "working" ? "Working" : shown;
   useEffect(() => {
     // The narrow-screen tab row scrolls; keep the chosen panel's tab in it.
     const strip = mobileTabs.current;
@@ -4989,14 +5021,14 @@ function Workbench({
           <span className="breadcrumb">{project?.name}</span>
           <div className="session-title">
             <span className="heading-status">
-              <StatusDot session={s} state={state} />
+              <StatusDot session={headerStatus} state={state} />
             </span>
             <h1>{s.title}</h1>
           </div>
         </div>
         <div className="session-tools">
-          <span className={`status-pill ${s.status}`}>
-            <StatusDot session={s} state={state} />
+          <span className={`status-pill ${shown}`}>
+            <StatusDot session={headerStatus} state={state} />
             {status}
           </span>
           {!isWorkspace && (
@@ -5052,7 +5084,7 @@ function Workbench({
             summary={<Icon icon={MoreHorizontal} />}
           >
             <p className="session-menu-status">
-              <StatusDot session={s} state={state} />
+              <StatusDot session={headerStatus} state={state} />
               {status}
             </p>
             <button
@@ -5093,7 +5125,8 @@ function Workbench({
           />
         </div>
       )}
-      {(s.status === "blocked" || (s.status === "paused" && !s.writer)) && (
+      {((s.status === "blocked" && !recovery.ownsFailure) ||
+        (s.status === "paused" && !s.writer)) && (
         <div className="notice inline-notice">
           <span>
             {view.executions.filter((x) => x.error).at(-1)?.error ||
@@ -5293,7 +5326,12 @@ function Workbench({
             {active && (
               <div className="agent-progress" role="status">
                 <span className="pulse" />
-                <span>{active.progress}</span>
+                <span>
+                  {view.delivery?.autoRetry === "running" &&
+                    active.deliveryId === view.delivery.id &&
+                    "Retrying automatically: "}
+                  {active.progress}
+                </span>
                 <button
                   type="button"
                   className="text-button"
@@ -5305,7 +5343,13 @@ function Workbench({
             )}
             {!active && s.status === "queued" && (
               <div className="agent-progress queued" role="status">
-                <span>{heldBy(state.worker) || "Waiting to start."}</span>
+                <span>
+                  {heldBy(state.worker) ||
+                    (view.delivery?.autoRetry === "running" &&
+                    recovery.step?.status === "queued"
+                      ? "Retrying automatically: waiting to start."
+                      : "Waiting to start.")}
+                </span>
               </div>
             )}
             {pending > 1 && (
@@ -5325,6 +5369,15 @@ function Workbench({
                 <Icon icon={ArchiveRestore} /> Restore
               </button>
             </div>
+          )}
+          {view.delivery && recovery.stopped && (
+            <StoppedDelivery
+              path={path}
+              view={view}
+              delivery={view.delivery}
+              project={project}
+              action={action}
+            />
           )}
           <Composer
             session={s}
@@ -6048,63 +6101,6 @@ function Workbench({
                   Previous independent review reused; code is unchanged.
                 </small>
               )}
-              {recovery.interrupted && (
-                <button
-                  disabled={!!s.writer || !!s.activeExecutionId}
-                  title="Continue the interrupted delivery step"
-                  onClick={() =>
-                    void action(() => api(path + "/resume", "POST"))
-                  }
-                >
-                  Resume {recovery.interrupted.kind}
-                </button>
-              )}
-              {(view.delivery.status === "blocked" || recovery.stalled) && (
-                <button
-                  disabled={
-                    s.readOnly ||
-                    !!s.writer ||
-                    !!s.activeExecutionId ||
-                    view.executions.some((e) => e.status === "queued")
-                  }
-                  onClick={() =>
-                    void action(() =>
-                      api(path + "/delivery/review", "POST", {
-                        requestId: uuid(),
-                      }),
-                    )
-                  }
-                >
-                  {view.delivery.mode === "merge_main"
-                    ? `Retry merge to ${baseBranch(project, s, view.delivery)}`
-                    : "Review and retry PR"}
-                </button>
-              )}
-              {recovery.cancellable && (
-                <button
-                  disabled={!!s.activeExecutionId || s.writer === "delivery"}
-                  title="End this delivery without publishing"
-                  onClick={() =>
-                    void action(() =>
-                      api(path + "/delivery/cancel", "POST", {
-                        requestId: uuid(),
-                      }),
-                    )
-                  }
-                >
-                  Cancel delivery
-                </button>
-              )}
-              {view.delivery.error ? (
-                <p>{view.delivery.error}</p>
-              ) : (
-                recovery.stalled && (
-                  <p>
-                    The delivery's {recovery.step?.kind ?? "next"} step is no
-                    longer running.
-                  </p>
-                )
-              )}
               {view.delivery.prNumber && (
                 <PRSummary
                   path={path}
@@ -6728,7 +6724,133 @@ function deliveryRecovery(view: SessionView) {
     stopped,
     interrupted: stopped && step?.status === "paused" ? step : undefined,
     cancellable: stopped && !d.prNumber && !d.conflictPaths?.length,
+    // The failure the session shows is the delivery's: its card speaks for it.
+    ownsFailure:
+      stopped &&
+      view.executions.filter((e) => e.status !== "queued").at(-1)
+        ?.deliveryId === d.id,
   };
+}
+/** Whether the owner can retry the session's stopped delivery right now. */
+function canRetryDelivery(view: SessionView) {
+  const s = view.session;
+  return (
+    (view.delivery?.status === "blocked" || !!deliveryRecovery(view).stalled) &&
+    !s.readOnly &&
+    !s.writer &&
+    !s.activeExecutionId &&
+    !view.executions.some((e) => e.status === "queued")
+  );
+}
+/** A delivery that stopped, above the message box where the owner is looking. */
+function StoppedDelivery({
+  path,
+  view,
+  delivery: d,
+  project,
+  action,
+}: {
+  path: string;
+  view: SessionView;
+  delivery: Delivery;
+  project: Project;
+  action: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const s = view.session,
+    recovery = deliveryRecovery(view),
+    merge = d.mode === "merge_main",
+    branch = baseBranch(project, s, d),
+    reason =
+      d.error ||
+      `The delivery's ${recovery.step?.kind ?? "next"} step is no longer running.`,
+    // Two lines hold about this much at the narrowest; beyond it Details helps.
+    long = reason.length > 90,
+    details = useId(),
+    [open, setOpen] = useState(false);
+  return (
+    <div className="stopped-delivery" role="alert">
+      <div className="stopped-delivery-row">
+        <div className="stopped-delivery-reason">
+          <strong>
+            {merge ? `Merge to ${branch} stopped` : "Draft PR stopped"}
+          </strong>
+          <span>{reason}</span>
+        </div>
+        <div className="stopped-delivery-actions">
+          {(long || !!d.findings.length) && (
+            <button
+              type="button"
+              className="text-button"
+              aria-expanded={open}
+              aria-controls={open ? details : undefined}
+              onClick={() => setOpen(!open)}
+            >
+              {open ? "Hide details" : "Details"}
+            </button>
+          )}
+          {recovery.interrupted && (
+            <button
+              type="button"
+              disabled={!!s.writer || !!s.activeExecutionId}
+              title="Continue the interrupted delivery step"
+              onClick={() => void action(() => api(path + "/resume", "POST"))}
+            >
+              Resume {recovery.interrupted.kind}
+            </button>
+          )}
+          {recovery.cancellable && (
+            <button
+              type="button"
+              disabled={!!s.activeExecutionId || s.writer === "delivery"}
+              title="End this delivery without publishing"
+              onClick={() =>
+                void action(() =>
+                  api(path + "/delivery/cancel", "POST", {
+                    requestId: uuid(),
+                  }),
+                )
+              }
+            >
+              Cancel
+            </button>
+          )}
+          {(d.status === "blocked" || recovery.stalled) && (
+            <button
+              type="button"
+              className="primary"
+              disabled={!canRetryDelivery(view)}
+              title={
+                merge
+                  ? `Integrate ${branch} again and retry the merge (${mergeKey})`
+                  : "Review again and retry the draft PR"
+              }
+              onClick={() =>
+                void action(() =>
+                  api(path + "/delivery/review", "POST", {
+                    requestId: uuid(),
+                  }),
+                )
+              }
+            >
+              {merge ? "Retry merge" : "Review and retry PR"}
+            </button>
+          )}
+        </div>
+      </div>
+      {open && (
+        <div className="stopped-delivery-details" id={details}>
+          {long && <p>{reason}</p>}
+          {!!d.findings.length && (
+            <ul>
+              {d.findings.map((finding) => (
+                <li key={finding}>{finding}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 /** Whether the session's code still matches its last direct merge to main. */
 function mergedToMain(view: SessionView) {
@@ -6889,7 +7011,7 @@ function mergeAvailability(view: SessionView, project: Project) {
       : mergedToMain(view) === "current"
         ? `Already on ${branch}; make new changes to merge again`
         : delivering
-          ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it below" : recovery.stopped ? "retry it below" : "wait for it to finish"}`
+          ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it above the message box" : recovery.stopped ? "retry it above the message box" : "wait for it to finish"}`
           : busy
             ? "Merging waits until the running turn finishes"
             : undefined;

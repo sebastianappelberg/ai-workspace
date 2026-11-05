@@ -385,6 +385,10 @@ test("a failed integration on a master repository leaves turns runnable, and the
       repositoryId: "repo",
     });
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      autoRetry: "spent",
+    });
     const failed = f.domain.claim()!;
     assert.equal(failed.execution.kind, "integration");
     f.domain.complete(failed.execution.id, failed.execution.leaseToken!, {
@@ -547,6 +551,10 @@ test("retrying a merge with open findings integrates, repairs them, and only the
   try {
     const open = ["code.ts:1: wrong filter", "code.test.ts: missing case"];
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      autoRetry: "spent",
+    });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
     f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
@@ -617,11 +625,87 @@ test("retrying a merge with open findings integrates, repairs them, and only the
   }
 });
 
+test("a merge whose review keeps failing retries once by itself, within seven steps", () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
+    const failing = { review: { passed: false, findings: ["code.ts:1: bug"] } };
+    const kinds: string[] = [];
+    const next = () => {
+      const job = f.domain.claim()!;
+      kinds.push(job.execution.kind);
+      return job;
+    };
+    f.finish(next(), clean);
+    f.finish(next(), failing);
+    f.finish(next());
+    f.finish(next(), failing);
+    // The failure queued the retry at once: nothing waits for the owner.
+    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
+    assert.equal(f.store.require("sessions", f.session.id).status, "queued");
+    const integration = next();
+    assert.equal(
+      f.store.require("messages", integration.execution.messageId).role,
+      "system",
+    );
+    f.finish(integration, clean);
+    f.finish(next());
+    f.finish(next(), {
+      review: { passed: false, findings: ["code.ts:1: bug", "code.ts:2: bug"] },
+    });
+    assert.deepEqual(kinds, [
+      "integration",
+      "review",
+      "repair",
+      "review",
+      "integration",
+      "repair",
+      "review",
+    ]);
+    const stopped = f.store.require("deliveries", d.id);
+    assert.equal(stopped.status, "blocked");
+    assert.match(stopped.error!, /still found 2 issues/);
+    assert.equal(f.domain.claim(), null);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a merge's conflicts and questions wait for the owner instead of retrying", () => {
+  const f = fixture();
+  try {
+    const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    const integration = f.domain.claim()!;
+    f.domain.complete(
+      integration.execution.id,
+      integration.execution.leaseToken!,
+      {
+        status: "failed",
+        output: "",
+        error: "Could not finish resolving",
+        conflictPaths: ["code.ts"],
+      },
+    );
+    const stopped = f.store.require("deliveries", d.id);
+    assert.equal(stopped.status, "blocked");
+    assert.deepEqual(stopped.conflictPaths, ["code.ts"]);
+    assert.equal(stopped.autoRetry, undefined);
+    assert.equal(f.domain.claim(), null);
+  } finally {
+    f.store.close();
+  }
+});
+
 test("a retry repairs open findings after a conflicted integration the owner's reply finishes", () => {
   const f = fixture();
   try {
     const open = ["code.ts:1: wrong filter"];
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      autoRetry: "spent",
+    });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
     f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
@@ -661,6 +745,10 @@ test("a retry without open findings integrates and reviews as before, and handle
   const f = fixture();
   try {
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
+    f.store.put("deliveries", {
+      ...f.store.require("deliveries", d.id),
+      autoRetry: "spent",
+    });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
     f.finish(f.domain.claim()!, {

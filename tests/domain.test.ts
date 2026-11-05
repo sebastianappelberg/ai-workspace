@@ -25,6 +25,13 @@ function setup() {
   });
   return { store, domain, project, session };
 }
+/** For tests of what happens once a delivery's automatic retry is used up. */
+function spendAutomaticRetry(store: Store, id: string) {
+  store.put("deliveries", {
+    ...store.require("deliveries", id),
+    autoRetry: "spent",
+  });
+}
 function finish(
   domain: Domain,
   job: NonNullable<ReturnType<Domain["claim"]>>,
@@ -480,6 +487,7 @@ test("missing or inconsistent verdict stops delivery without spending a repair",
   const { domain, store, session } = setup();
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
+  spendAutomaticRetry(store, d.id);
   finish(domain, domain.claim()!);
   assert.equal(store.require("deliveries", d.id).status, "blocked");
   assert.equal(store.require("deliveries", d.id).repairs, 0);
@@ -499,6 +507,7 @@ test("delivery allows one repair and verification, with an explicit repeatable c
   const { domain, store, session } = setup();
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
+  spendAutomaticRetry(store, d.id);
   const review = domain.claim()!;
   finish(domain, review, {
     review: { passed: false, findings: ["file:1: broken filter"] },
@@ -907,6 +916,7 @@ test("resume never replays a failure superseded by later work or a finished deli
   assert.equal(domain.claim(), null);
 
   const d = domain.requestDelivery(session.id, "local-owner");
+  spendAutomaticRetry(store, d.id);
   const review = domain.claim()!;
   finish(domain, review, { status: "failed", error: "Reviewer crashed" });
   assert.equal(store.require("deliveries", d.id).status, "blocked");
@@ -929,6 +939,105 @@ test("resume never replays a failure superseded by later work or a finished deli
   assert.equal(domain.resume(session.id, "local-owner").status, "queued");
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
   assert.equal(domain.claim()!.execution.id, review.execution.id);
+});
+test("a draft PR retries once by itself, repairing what its reviews left open", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const failing = (issue: string) => ({
+    review: { passed: false, findings: [issue] },
+  });
+  finish(domain, domain.claim()!, failing("file:1: first"));
+  finish(domain, domain.claim()!);
+  finish(domain, domain.claim()!, failing("file:2: second"));
+  const repair = domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  assert.equal(repair.execution.editable, true);
+  const asked = store.require("messages", repair.execution.messageId);
+  assert.equal(asked.role, "system");
+  assert.match(asked.content, /one automatic retry/);
+  assert.ok(asked.content.includes("file:2: second"));
+  assert.equal(store.require("deliveries", d.id).autoRetry, "running");
+  finish(domain, repair);
+  finish(domain, domain.claim()!, failing("file:3: third"));
+  const stopped = store.require("deliveries", d.id);
+  assert.equal(stopped.status, "blocked");
+  assert.match(stopped.error!, /still found 1 issue after one automatic retry/);
+  assert.equal(domain.claim(), null, "it stops after the one retry");
+});
+test("a failed delivery step retries by itself and leaves the session queued", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  finish(domain, domain.claim()!, { status: "failed", error: "Crashed" });
+  const again = store.require("deliveries", d.id);
+  assert.equal(again.status, "reviewing");
+  assert.equal(again.error, undefined);
+  assert.equal(store.require("sessions", session.id).status, "queued");
+  // No findings were open, so the repair is still there for the next review.
+  assert.equal(again.repairs, 0);
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  finish(domain, review, {
+    review: { passed: false, findings: ["file:1: bug"] },
+  });
+  assert.equal(domain.claim()!.execution.kind, "repair");
+});
+test("a delivery does not retry by itself past the owner's stop, lock or queued work", () => {
+  const stopped: [string, (f: ReturnType<typeof setup>) => void][] = [
+    [
+      "read-only lock",
+      ({ store, session }) =>
+        store.put("sessions", {
+          ...store.require("sessions", session.id),
+          readOnly: true,
+        }),
+    ],
+    [
+      "owner's queued message",
+      ({ domain, session }) =>
+        domain.message(session.id, "local-owner", {
+          content: "Actually, wait",
+          attachments: [],
+          requestId: "queued",
+        }),
+    ],
+    [
+      "owner's stop",
+      ({ store, session }) => {
+        const { activeExecutionId } = store.require("sessions", session.id);
+        store.put("executions", {
+          ...store.require("executions", activeExecutionId!),
+          interruptRequested: true,
+        });
+      },
+    ],
+  ];
+  for (const [name, arrange] of stopped) {
+    const f = setup();
+    finish(f.domain, f.domain.claim()!);
+    const d = f.domain.requestDelivery(f.session.id, "local-owner");
+    const review = f.domain.claim()!;
+    arrange(f);
+    finish(f.domain, review, { status: "failed", error: "Crashed" });
+    const after = f.store.require("deliveries", d.id);
+    assert.equal(after.status, "blocked", name);
+    assert.equal(after.autoRetry, undefined, name);
+  }
+});
+test("the owner's retry after the automatic one gets a full round but no second automatic retry", () => {
+  const { domain, store, session } = setup();
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  finish(domain, domain.claim()!, { status: "failed", error: "Crashed" });
+  finish(domain, domain.claim()!, { status: "failed", error: "Crashed again" });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(domain.claim(), null);
+  domain.retryDeliveryReview(session.id, "local-owner", "owner");
+  assert.equal(store.require("deliveries", d.id).autoRetry, "spent");
+  finish(domain, domain.claim()!, { status: "failed", error: "Third crash" });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+  assert.equal(domain.claim(), null);
 });
 test("unset models default to the reported catalog without replacing explicit choices", () => {
   const store = new Store(),

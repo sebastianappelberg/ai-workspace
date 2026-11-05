@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from "react";
-import type { Session, SessionStatus } from "../shared/types.ts";
-import { turnNotification, turnTag } from "../shared/notifications.ts";
+import type { ListedSession, RecentMerge } from "../shared/types.ts";
+import {
+  deliveryNotification,
+  mergedNotice,
+  turnNotification,
+  turnTag,
+} from "../shared/notifications.ts";
 
 // Turn notifications are per browser, like the theme: the owner enables them
 // here and the browser grants permission.
@@ -70,31 +75,45 @@ const focusedSession = () =>
  */
 export function turnWatcher(open: (id: string) => void) {
   opener = open;
-  let previous: Map<string, SessionStatus> | undefined;
-  return (sessions: Session[]) => {
-    const before = previous;
-    previous = new Map(sessions.map((s) => [s.id, s.status]));
+  let previous: Map<string, ListedSession> | undefined,
+    merged: Set<string> | undefined;
+  const show = (id: string, title: string, body: string, updatedAt: string) => {
+    if (focusedSession() === id) return;
+    void claim(id, body, updatedAt).then((mine) => {
+      if (!mine) return;
+      try {
+        // One notification per session: later turns replace it.
+        const n = new Notification(title, { body, tag: turnTag(id) });
+        n.onclick = () => {
+          window.focus();
+          open(id);
+          n.close();
+        };
+      } catch {
+        // Some mobile browsers only show notifications from a service worker.
+      }
+    });
+  };
+  return (sessions: ListedSession[], merges: RecentMerge[] = []) => {
+    const before = previous,
+      mergedBefore = merged;
+    previous = new Map(sessions.map((s) => [s.id, s]));
+    merged = new Set(merges.map((m) => m.mergedAt + m.sessionId));
     // Push notifications replace these in a browser that receives them.
     if (!before || current !== "on" || push === "on") return;
     for (const s of sessions) {
-      const body = turnNotification(before.get(s.id), s);
-      if (!body) continue;
-      if (focusedSession() === s.id) continue;
-      void claim(s).then((mine) => {
-        if (!mine) return;
-        try {
-          // One notification per session: later turns replace it.
-          const n = new Notification(s.title, { body, tag: turnTag(s.id) });
-          n.onclick = () => {
-            window.focus();
-            open(s.id);
-            n.close();
-          };
-        } catch {
-          // Some mobile browsers only show notifications from a service worker.
-        }
-      });
+      const was = before.get(s.id);
+      const body =
+        turnNotification(was?.status, s) ??
+        (s.delivery &&
+          was &&
+          was.delivery?.status !== s.delivery.status &&
+          deliveryNotification(was.delivery?.status, s.delivery, s));
+      if (body) show(s.id, s.title, body, s.updatedAt);
     }
+    for (const m of merges)
+      if (!mergedBefore?.has(m.mergedAt + m.sessionId))
+        show(m.sessionId, m.title, mergedNotice, m.mergedAt);
   };
 }
 
@@ -102,28 +121,27 @@ export function turnWatcher(open: (id: string) => void) {
 // replacing a notification by its tag still alerts again in some browsers,
 // such as Firefox on Windows. Tabs read their own state snapshots, so a later
 // change to the session can give them different updatedAt values; the same
-// status shortly after counts as the same turn end.
+// message shortly after counts as the same turn end.
 const shownKey = "turn-notifications:shown",
   sameTurnEnd = 5_000,
   shownFor = 3_600_000;
 type Shown = Record<string, { status: string; updatedAt: string; at: number }>;
-async function claim(s: Session) {
+async function claim(id: string, status: string, updatedAt: string) {
   const decide = () => {
     let shown: Shown = {};
     try {
       shown = JSON.parse(localStorage.getItem(shownKey) ?? "{}");
     } catch {}
     const now = Date.now(),
-      last = shown[s.id];
+      last = shown[id];
     if (
-      last &&
-      (last.updatedAt === s.updatedAt ||
-        (last.status === s.status && now - last.at < sameTurnEnd))
+      last?.status === status &&
+      (last.updatedAt === updatedAt || now - last.at < sameTurnEnd)
     )
       return false;
     for (const [id, entry] of Object.entries(shown))
       if (now - entry.at > shownFor) delete shown[id];
-    shown[s.id] = { status: s.status, updatedAt: s.updatedAt, at: now };
+    shown[id] = { status, updatedAt, at: now };
     localStorage.setItem(shownKey, JSON.stringify(shown));
     return true;
   };

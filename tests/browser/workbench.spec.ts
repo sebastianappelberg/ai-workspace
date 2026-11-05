@@ -486,33 +486,31 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
     await expect(merge).toBeDisabled();
     await expect(merge).toHaveAttribute(
       "title",
-      /resume, retry or cancel it below/,
+      /resume, retry or cancel it above the message box/,
     );
-    const resume = bar.getByRole("button", {
+    const card = page.locator(".stopped-delivery");
+    const resume = card.getByRole("button", {
       name: "Resume repair",
       exact: true,
     });
     await expect(resume).toBeVisible();
     await expect(
-      bar.getByRole("button", { name: "Retry merge to main", exact: true }),
+      card.getByRole("button", { name: "Retry merge", exact: true }),
     ).toBeVisible();
-    const cancel = bar.getByRole("button", {
-      name: "Cancel delivery",
+    const cancel = card.getByRole("button", {
+      name: "Cancel",
       exact: true,
     });
     await expect(cancel).toBeEnabled();
+    await expect(card).toContainText("The repair step was interrupted");
+    await expect(bar).toContainText("blocked");
     if (legacy) {
       // The application now reconciles even an old interrupted delivery.
-      await expect(bar).toContainText("blocked");
-      await expect(bar).toContainText("The repair step was interrupted");
       await cancel.click();
       await expect(bar).toContainText("closed");
-      await expect(bar).toContainText("Cancelled by the owner");
-      await expect(cancel).toHaveCount(0);
+      await expect(card).toHaveCount(0);
       await expect(merge).toBeEnabled();
     } else {
-      await expect(bar).toContainText("blocked");
-      await expect(bar).toContainText("The repair step was interrupted");
       await resume.click();
       await expect(bar).toContainText("repairing");
       await expect(resume).toHaveCount(0);
@@ -530,7 +528,7 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
   }
 });
 
-test("Retry merge to main repairs the findings the last review left open before reviewing again", async ({
+test("Retry merge repairs the findings the last review left open, after the automatic retry could not", async ({
   baseURL,
   page,
   request,
@@ -594,12 +592,38 @@ test("Retry merge to main repairs the findings the last review left open before 
   expect(await step({ revision: "b".repeat(40), review: failing })).toBe(
     "review",
   );
-  await expect(bar).toContainText("blocked");
-  await expect(bar).toContainText("Blocking findings remain");
-  await bar
-    .getByRole("button", { name: "Retry merge to main", exact: true })
-    .click();
+  // The merge retries once by itself, and nothing asks the owner to act.
+  const card = page.locator(".stopped-delivery");
   await expect(bar).toContainText("integrating");
+  await expect(card).toHaveCount(0);
+  // A worker that is running: otherwise the line says it is offline instead.
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: "ready" },
+  });
+  await expect(page.locator(".agent-progress")).toContainText(
+    "Retrying automatically",
+  );
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: null },
+  });
+  expect(await step({ conflictPaths: [], revision: "b".repeat(40) })).toBe(
+    "integration",
+  );
+  expect(await step({ revision: "c".repeat(40) })).toBe("repair");
+  expect(await step({ revision: "c".repeat(40), review: failing })).toBe(
+    "review",
+  );
+  await expect(bar).toContainText("blocked");
+  await expect(card).toContainText("Merge to main stopped");
+  await expect(card).toContainText("still found 2 issues");
+  await expect(bar.getByRole("button")).toHaveCount(0);
+  await card.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(card).toContainText("app.test.ts: missing case");
+  await card.getByRole("button", { name: "Retry merge", exact: true }).click();
+  await expect(bar).toContainText("integrating");
+  await expect(card).toHaveCount(0);
   // Integrate, then repair the open findings; no review in between.
   expect(await step({ conflictPaths: [], revision: "b".repeat(40) })).toBe(
     "integration",
@@ -624,6 +648,121 @@ test("Retry merge to main repairs the findings the last review left open before 
   expect(delivery.reviewedRevision).toBe("e".repeat(40));
   expect(delivery.findings).toEqual([]);
   expect(delivery.repairs).toBe(0);
+});
+
+test("a stopped merge shows above the message box, on a phone and in the overview, and the merge key retries it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Stopped merge" },
+    })
+  ).json();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      repositories: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        repositoryId: "repo",
+        prompt: "Stop and retry",
+        requestId: "stopped-merge",
+      },
+    })
+  ).json();
+  const step = async (data: object = {}) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const failing = { passed: false, findings: ["app.ts:1: wrong filter"] };
+  await step();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: "Merge to main", exact: true })
+    .click();
+  await expect(page.locator(".delivery-bar")).toContainText("integrating");
+  await step({ conflictPaths: [] });
+  await step({ review: failing });
+  await step();
+  await step({ revision: "b".repeat(40), review: failing });
+  // A worker that is running: otherwise the line says it is offline instead.
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: "ready" },
+  });
+  await expect(page.locator(".agent-progress")).toContainText(
+    "Retrying automatically",
+  );
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: null },
+  });
+  await step({ conflictPaths: [], revision: "b".repeat(40) });
+  await step({ revision: "c".repeat(40) });
+  await step({ revision: "c".repeat(40), review: failing });
+
+  const card = page.locator(".stopped-delivery");
+  await expect(card).toContainText("still found 1 issue");
+  await expect(card).toHaveAttribute("role", "alert");
+  // A review the session ended on reads as blocked, not ready to review.
+  await expect(page.locator(".status-pill")).toHaveClass(/blocked/);
+
+  // The overview names it, since the session's own status would not.
+  await page.getByRole("button", { name: "Workbench", exact: true }).click();
+  await expect(page.locator(".attention")).toContainText("Merge stopped");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+
+  // On a phone it is there without leaving the conversation.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(card).toBeVisible();
+  const box = (await card.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // The key that started the merge retries it, from the message box too.
+  const message = page.getByLabel("Message", { exact: true });
+  await message.focus();
+  await page.keyboard.press("Control+Shift+Enter");
+  await expect(page.locator(".toast")).toContainText("Retrying the merge");
+  await expect(page.locator(".delivery-bar")).toContainText("integrating");
+  await expect(card).toHaveCount(0);
+
+  // A failed step offers one way back: the card's, not a second "Retry turn".
+  await step({ status: "failed", error: "Provider returned nothing" });
+  await expect(card).toContainText("Provider returned nothing");
+  await expect(page.locator(".status-pill")).toHaveClass(/blocked/);
+  await expect(
+    page.getByRole("button", { name: "Retry turn", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    card.getByRole("button", { name: "Retry merge", exact: true }),
+  ).toBeEnabled();
 });
 
 test("Merge to main reuses a passing review, pauses for conflict decisions, and publishes the reviewed result", async ({
@@ -3148,7 +3287,8 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await page
     .getByRole("button", { name: "Open a draft PR", exact: true })
     .click();
-  await step(); // Missing verdict stops without editing.
+  await step(); // Missing verdict stops without editing, and retries by itself.
+  await step(); // Missing again: now it waits for the owner.
   const retry = page.getByRole("button", {
     name: "Review and retry PR",
     exact: true,

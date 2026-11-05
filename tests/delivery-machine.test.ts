@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   afterReviewFixStep,
   afterStep,
+  automaticRetry,
   descriptionOnly,
   publicationRefusal,
   repairFindings,
@@ -492,5 +493,79 @@ test("publication reports need the lease, the reviewed revision and, for main, t
   );
   assert.ok(
     !descriptionOnly({ descriptionUpdateRequested: false, status: "draft" }),
+  );
+});
+
+test("only a stop another attempt can fix retries by itself", () => {
+  const blocked = (fields: Partial<Delivery> = {}) =>
+    delivery({ status: "blocked", ...fields });
+  const retries: [string, Delivery, StepOutcome][] = [
+    ["findings", blocked({ findings: ["x"], repairs: 1 }), step({})],
+    ["incomplete verdict", blocked(), step({})],
+    ["failed step", blocked(), step({ status: "failed" })],
+    ["failed main step", blocked({ mode: "merge_main" }), step({})],
+  ];
+  for (const [name, d, outcome] of retries)
+    assert.equal(
+      automaticRetry(d, outcome, "main")?.delivery.autoRetry,
+      "running",
+      name,
+    );
+  const waits: [string, Delivery, StepOutcome][] = [
+    ["paused step", blocked(), step({ status: "paused" })],
+    ["question", blocked(), step({ status: "failed", question: true })],
+    ["conflicts", blocked({ conflictPaths: ["a.ts"] }), step({})],
+    ["published PR", blocked({ prNumber: 1 }), step({ status: "failed" })],
+    ["already used", blocked({ autoRetry: "running" }), step({})],
+    ["owner retried", blocked({ autoRetry: "spent" }), step({})],
+    ["not stopped", delivery({ status: "reviewing" }), step({})],
+  ];
+  for (const [name, d, outcome] of waits)
+    assert.equal(automaticRetry(d, outcome, "main"), undefined, name);
+});
+
+test("an automatic retry spends the repair only when it starts with findings", () => {
+  const open = automaticRetry(
+    delivery({ status: "blocked", findings: ["x"], repairs: 1 }),
+    step({}),
+    "main",
+  )!;
+  assert.equal(open.kind, "repair");
+  assert.equal(open.delivery.repairs, 1);
+  assert.equal(open.delivery.status, "repairing");
+  assert.match(open.content, /one automatic retry/);
+
+  const none = automaticRetry(
+    delivery({ status: "blocked" }),
+    step({ status: "failed" }),
+    "main",
+  )!;
+  assert.equal(none.kind, "review");
+  assert.equal(none.delivery.repairs, 0);
+
+  const merge = automaticRetry(
+    delivery({ mode: "merge_main", status: "blocked", findings: ["x"] }),
+    step({}),
+    "trunk",
+  )!;
+  assert.equal(merge.kind, "integration");
+  assert.match(merge.content, /merge to trunk/);
+});
+
+test("findings after the automatic retry say so, and the owner's retry marks it used", () => {
+  const failing = { passed: false, findings: ["a", "b"] };
+  const after = afterStep(
+    delivery({ autoRetry: "running", repairs: 1 }),
+    step({ review: failing, revision: a }),
+    "Title",
+  ).delivery;
+  assert.equal(after.status, "blocked");
+  assert.match(after.error!, /still found 2 issues after one automatic retry/);
+  const retried = retryDelivery(after, "main").delivery;
+  assert.equal(retried.autoRetry, "spent");
+  assert.equal(retried.repairs, 0);
+  assert.equal(
+    retryDelivery(delivery({ status: "blocked" }), "main").delivery.autoRetry,
+    undefined,
   );
 });

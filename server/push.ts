@@ -16,15 +16,19 @@ import {
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { filesChangedAfterReview } from "./delivery-machine.ts";
 import type { Store } from "./store.ts";
 import { entity, now } from "./store.ts";
 import type {
+  Delivery,
+  DeliverySignal,
   PushDevice,
   PushNotice,
   PushSubscription,
   Session,
 } from "../shared/types.ts";
 import {
+  deliveryNotification,
   mergedNotice,
   sessionLink,
   turnNotification,
@@ -231,6 +235,20 @@ export const presenceSchema = z.object({
   sessionId: z.string().min(1).max(200).nullable(),
 });
 
+/** What the session list and alerts read of a session's open delivery. */
+export function deliverySignal(store: Store, d: Delivery): DeliverySignal {
+  const last = store
+    .list("executions", { sessionId: d.sessionId, newest: true, limit: 20 })
+    .find((e) => e.status !== "queued");
+  return {
+    mode: d.mode,
+    status: d.status,
+    findings: d.findings.length,
+    ownsLastTurn: last?.deliveryId === d.id,
+    changedByOwner: d.error === filesChangedAfterReview,
+  };
+}
+
 /**
  * Push notifications for the owner: subscriptions, the outbox of notices that
  * session changes queue in their own transaction, and the loop that sends them.
@@ -327,14 +345,33 @@ export function createPush(
     wake();
   };
   store.observe("sessions", (before, after) => {
-    const body = turnNotification(before?.status, after);
+    if (!turnNotification(before?.status, after)) return;
+    const [latest] = store.list("deliveries", {
+      sessionId: after.id,
+      newest: true,
+      limit: 1,
+    });
+    const delivery =
+      latest && !["merged", "closed"].includes(latest.status)
+        ? deliverySignal(store, latest)
+        : undefined;
+    const body = turnNotification(before?.status, { ...after, delivery });
     if (body) notify(after, body);
   });
-  // A merge usually archives its session, which turn notices leave out, and
-  // this link is how the owner finds it again to continue.
+  // Observers run once the transaction committed, so a delivery and a turn
+  // that ended together read each other's final state and only one speaks.
   store.observe("deliveries", (before, after) => {
-    if (after.status !== "merged" || before?.status === "merged") return;
-    notify(store.require("sessions", after.sessionId), mergedNotice);
+    if (before?.status === after.status) return;
+    const session = store.require("sessions", after.sessionId);
+    // A merge usually archives its session, which turn notices leave out, and
+    // this link is how the owner finds it again to continue.
+    if (after.status === "merged") return notify(session, mergedNotice);
+    const body = deliveryNotification(
+      before?.status,
+      deliverySignal(store, after),
+      session,
+    );
+    if (body) notify(session, body);
   });
 
   async function deliver(notice: PushNotice) {

@@ -1102,6 +1102,81 @@ button.nav-toggle {
 div.archived-bar {
   margin-bottom: 8px;
 }
+/* A stopped delivery sits on the message box, like the archived bar. */
+.stopped-delivery {
+  margin: 0 24px 8px;
+  padding: 11px 13px 11px 15px;
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--danger);
+  border-radius: 11px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.stopped-delivery-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.stopped-delivery-reason {
+  flex: 1;
+  min-width: 0;
+}
+.stopped-delivery-reason strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink);
+  font-weight: 500;
+}
+/* A long error stays two lines here; Details shows all of it. */
+.stopped-delivery-reason span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.stopped-delivery-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.stopped-delivery-actions button {
+  font-size: 11px;
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+.stopped-delivery-details {
+  max-height: 30vh;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.stopped-delivery-details p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.stopped-delivery-details ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+@media (max-width: 600px) {
+  .stopped-delivery {
+    margin: 0 16px 8px;
+  }
+  .stopped-delivery-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 9px;
+  }
+  .stopped-delivery-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
 /* The message starts at one line; the composer grows it with the draft. */
 .composer textarea {
   display: block;
@@ -1895,9 +1970,6 @@ div.archived-bar {
 .delivery-bar strong {
   color: var(--ink);
   font-weight: 500;
-}
-.delivery-bar p {
-  margin: 0;
 }
 .delivery-bar button {
   font-size: 10px;

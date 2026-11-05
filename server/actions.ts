@@ -4,6 +4,7 @@ import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
+import { deliverySignal } from "./push.ts";
 import {
   workerCalls,
   type EnvironmentReport,
@@ -23,10 +24,24 @@ import {
 } from "./validation.ts";
 import type {
   DefinitionValidation,
+  Delivery,
   Environment,
+  ListedSession,
+  RecentMerge,
   Session,
   Settings,
 } from "../shared/types.ts";
+const openDeliveryStatuses: Delivery["status"][] = [
+  "integrating",
+  "awaiting_input",
+  "reviewing",
+  "repairing",
+  "ready",
+  "draft",
+  "checks",
+  "blocked",
+  "owner_review",
+];
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
@@ -152,6 +167,36 @@ export function createActions(
       return value;
     });
   }
+  /** The owner's active sessions, each with its open delivery if it has one. */
+  function listedSessions(owner: string): ListedSession[] {
+    const open = new Map(
+      store
+        .all("deliveries", { status: openDeliveryStatuses })
+        .map((d) => [d.sessionId, d]),
+    );
+    return store
+      .list("sessions", {
+        ownerId: owner,
+        archived: false,
+        projectArchived: false,
+        limit: 100,
+      })
+      .map((s) => {
+        const d = open.get(s.id);
+        return d ? { ...s, delivery: deliverySignal(store, d) } : s;
+      });
+  }
+  /** The latest merges: merging usually archives a session out of that list. */
+  function recentMerges(owner: string): RecentMerge[] {
+    return store
+      .list("deliveries", { status: "merged", newest: true, limit: 20 })
+      .flatMap((d) => {
+        const s = store.get("sessions", d.sessionId);
+        return s?.ownerId === owner && d.mergedAt
+          ? [{ sessionId: s.id, title: s.title, mergedAt: d.mergedAt }]
+          : [];
+      });
+  }
   function state(owner: string) {
     // The Workspace exists from the owner's first look at the workbench.
     domain.workspace(owner);
@@ -174,12 +219,8 @@ export function createActions(
         archived: false,
         limit: 100,
       }),
-      sessions: store.list("sessions", {
-        ownerId: owner,
-        archived: false,
-        projectArchived: false,
-        limit: 100,
-      }),
+      sessions: listedSessions(owner),
+      merges: recentMerges(owner),
       cursor: store.cursor(),
       settings: store.require("settings", "settings"),
       harnesses: store.list("harnesses"),
