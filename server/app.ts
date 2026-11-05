@@ -42,6 +42,7 @@ import {
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
 import {
+  canonicalJson,
   definitionSchema,
   projectPatch,
   modelSchema,
@@ -770,6 +771,11 @@ export function createApp(
       "Only Workspace proposals are applied",
       409,
     );
+    ensure(
+      !store.get("proposals", a.id),
+      "Use the atomic Apply action for this proposal",
+      409,
+    );
     return c.json(
       store.transaction(() => {
         const value = store.put("artifacts", {
@@ -781,6 +787,14 @@ export function createApp(
       }),
     );
   });
+  app.get("/api/artifacts/:id/proposal", (c) =>
+    c.json(workspace.proposalView(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/artifacts/:id/apply", async (c) =>
+    c.json(
+      workspace.applyProposal(owner(c), c.req.param("id"), await c.req.json()),
+    ),
+  );
   app.post("/api/sessions/:id/delivery", (c) =>
     c.json(domain.requestDelivery(c.req.param("id"), owner(c)), 201),
   );
@@ -1360,6 +1374,22 @@ export function createApp(
       "Workspace sessions have no environment to change",
       409,
     );
+    if (e.workspaceOrigin ?? store.get("messages", e.messageId)?.origin) {
+      if (
+        canonicalJson(store.require("projects", s.projectId).definition) ===
+        canonicalJson(b.definition)
+      )
+        return b.definition;
+      ensure(
+        domain.proposeDefinition,
+        "Workspace proposal handler is unavailable",
+        503,
+      );
+      return {
+        savedToProject: false as const,
+        proposal: domain.proposeDefinition(e, b.definition),
+      };
+    }
     return store.transaction(() => {
       const p = store.require("projects", s.projectId);
       const value = store.put("projects", {

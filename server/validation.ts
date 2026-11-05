@@ -273,6 +273,7 @@ export const previewStateSchema = z.object({
   error: z.string().max(5000).optional(),
 });
 export const definitionValidationSchema = z.object({
+  proposal: z.object({ id: idSchema, artifactId: idSchema }).optional(),
   id: z.string().max(100).optional(),
   status: z.enum(["running", "passed", "failed", "flagged"]),
   step: z.enum(["setup", "start", "test"]).optional(),

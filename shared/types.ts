@@ -59,6 +59,8 @@ export interface EnvironmentDefinition {
  * exactly as post-turn validation runs it.
  */
 export interface DefinitionValidation {
+  /** Proof succeeded locally, but promoting this default needs owner Apply. */
+  proposal?: { id: string; artifactId: string };
   /** The owner's proof this record belongs to. */
   id?: string;
   status: "running" | "passed" | "failed" | "flagged";
@@ -227,6 +229,8 @@ export interface Environment extends Entity {
   };
 }
 export interface Execution extends Entity {
+  /** Trusted origin inherited by repairs, never inferred from model text. */
+  workspaceOrigin?: Origin;
   projectId: string;
   sessionId: string;
   messageId: string;
@@ -273,12 +277,19 @@ export interface Execution extends Entity {
 export interface Operation extends Entity {
   projectId: string;
   sessionId: string;
-  kind: "prepare" | "prove" | "refresh" | "reset-data" | "save-data";
+  kind:
+    | "prepare"
+    | "prove"
+    | "refresh"
+    | "reset-data"
+    | "save-data"
+    | "repository-read";
   input: Record<string, unknown>;
   status: "queued" | "running" | "succeeded" | "failed";
   leaseToken?: string;
   leaseExpiresAt?: string;
   error?: string;
+  result?: unknown;
 }
 export interface RepositoryCreationState {
   id: string;
@@ -430,6 +441,8 @@ export interface ReviewVerdict {
   validation?: string[];
 }
 export interface Delivery extends Entity {
+  /** Origin of the currently authorized delivery cycle, inherited by automatic work. */
+  workspaceOrigin?: Origin;
   projectId: string;
   sessionId: string;
   requestedBy: string;
@@ -617,6 +630,7 @@ export type PushDevice = Pick<
   "id" | "label" | "createdAt" | "lastSentAt" | "lastError"
 >;
 export interface Tables {
+  proposals: WorkspaceProposal;
   documentRevisions: DocumentRevision;
   projects: Project;
   sessions: Session;
@@ -636,6 +650,21 @@ export interface Tables {
   pushSubscriptions: PushSubscription;
   pushes: PushNotice;
   meta: Entity & { value: string };
+}
+/** Server-compiled owner approval, deliberately absent from agent context. */
+export interface WorkspaceProposal extends Entity {
+  ownerId: string;
+  projectId: string;
+  sessionId: string;
+  executionId: string;
+  artifactId: string;
+  action: string;
+  input: Record<string, unknown>;
+  beforeHash: string;
+  before: unknown;
+  after: unknown;
+  appliedAt?: string;
+  result?: Record<string, unknown>;
 }
 export interface Event {
   cursor: number;

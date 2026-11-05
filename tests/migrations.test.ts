@@ -494,3 +494,77 @@ test("an undo recorded for an action this code no longer has is refused", async 
   assert.equal(store.require("actions", "gone").undoneAt, undefined);
   store.close();
 });
+
+test("Workspace migration keeps legacy proposals inert and carries origin into queued repairs and reports", () => {
+  const store = new Store(),
+    domain = new Domain(store);
+  const wp = domain.workspace(owner);
+  const ws = domain.createSession(owner, {
+    projectId: wp.id,
+    prompt: "Coordinate",
+    requestId: "workspace",
+    mode: "build",
+  });
+  const project = domain.createProject(owner, "Target");
+  const origin = { sessionId: ws.id };
+  const target = domain.createSession(owner, {
+    projectId: project.id,
+    prompt: "Build this",
+    requestId: "delegated",
+    mode: "build",
+    origin,
+  });
+  const parent = store.all("executions", { sessionId: target.id })[0];
+  const repair = domain.enqueue(
+    store.require("sessions", target.id),
+    domain.systemMessage(target, "Fix this", "edit"),
+    "repair",
+    undefined,
+    parent,
+  );
+  const report = domain.message(ws.id, owner, {
+    content: "Report back",
+    attachments: [],
+    requestId: "report",
+    intent: "edit",
+    mode: "build",
+    followUp: true,
+  });
+  for (const e of store.all("executions")) {
+    const { workspaceOrigin: _, ...legacy } = e;
+    store.put("executions", legacy);
+  }
+  const artifact = domain.artifact(ws, {
+    kind: "document",
+    name: "Legacy approval",
+    mime: "application/vnd.workbench.action+json",
+    content: JSON.stringify({
+      format: "workbench-action/1",
+      action: "allow_container_engine",
+      input: { projectId: project.id, allow: true },
+    }),
+    appliedAt: "2026-01-01T00:00:00Z",
+  });
+  store.db.exec(`PRAGMA user_version=${migrations.length - 1}`);
+  migrate(store);
+  assert.equal(
+    store.require("executions", parent.id).workspaceOrigin?.sessionId,
+    ws.id,
+  );
+  assert.equal(
+    store.require("executions", repair.id).workspaceOrigin?.sessionId,
+    ws.id,
+  );
+  assert.equal(
+    store
+      .all("executions", { sessionId: ws.id })
+      .find((e) => e.messageId === report.id)?.editable,
+    false,
+  );
+  assert.equal(
+    store.require("artifacts", artifact.id).appliedAt,
+    "2026-01-01T00:00:00Z",
+  );
+  assert.equal(store.all("proposals").length, 0);
+  store.close();
+});

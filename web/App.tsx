@@ -327,6 +327,7 @@ const operationNames: Record<
   NonNullable<Environment["operation"]>["kind"],
   [running: string, failed: string]
 > = {
+  "repository-read": ["Reading repository…", "Reading repository failed"],
   prepare: ["Starting the environment…", "Starting the environment failed"],
   prove: ["Validating the definition…", "Validating the definition failed"],
   refresh: ["Rebuilding the preview…", "Rebuilding the preview failed"],
@@ -4630,9 +4631,7 @@ function WorkspaceActions({
   );
 }
 /** An owner-only change a workspace agent proposed: published as JSON in the action format. */
-const isProposal = (a: Artifact) =>
-  a.mime === proposalMime ||
-  (a.mime.includes("json") && a.content.includes(proposalFormat));
+const isProposal = (a: Artifact) => a.mime === proposalMime;
 function Proposal({
   artifact,
   state,
@@ -4644,105 +4643,88 @@ function Proposal({
   action: (fn: () => Promise<unknown>) => Promise<void>;
   open: (id: string) => void;
 }) {
-  const content = artifact.content;
-  const [applied, setApplied] = useState(!!artifact.appliedAt);
-  let value: {
+  const [proposal, setProposal] = useState<{
+    status: string;
     action?: string;
-    input?: Record<string, unknown>;
-    reason?: unknown;
-  };
+    title?: string;
+    warning?: string;
+    before?: unknown;
+    after?: unknown;
+    message?: string;
+  }>();
+  useEffect(() => {
+    let current = true;
+    api(`/artifacts/${artifact.id}/proposal`)
+      .then((value) => {
+        if (current) setProposal(value);
+      })
+      .catch(() => {
+        if (current) setProposal({ status: "unavailable" });
+      });
+    return () => {
+      current = false;
+    };
+  }, [artifact.id, artifact.appliedAt, state.cursor]);
+  let reason: string | undefined;
   try {
-    value = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim());
+    reason = JSON.parse(artifact.content).reason;
   } catch {
-    value = {};
+    /* Invalid proposals stay view-only. */
   }
-  const input = value.input ?? {};
-  const projectId = typeof input.projectId === "string" ? input.projectId : "",
-    sessionId = typeof input.sessionId === "string" ? input.sessionId : "";
-  const p = state.projects.find((x) => x.id === projectId),
-    s = state.sessions.find((x) => x.id === sessionId),
-    sp = s && state.projects.find((x) => x.id === s.projectId);
-  const session = s ? `“${s.title}”${sp ? ` in ${sp.name}` : ""}` : "a session",
-    project = p?.name ?? "a project";
-  const plans: Record<
-    ProposalAction,
-    { text: string; warn?: string; ready: boolean; run: () => Promise<unknown> }
-  > = {
-    allow_container_engine: {
-      text: `${input.allow ? "Allow" : "Stop allowing"} a container engine in ${project}’s sessions`,
-      warn: input.allow
-        ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
-        : undefined,
-      ready: !!projectId,
-      run: () =>
-        api(`/projects/${projectId}`, "PATCH", {
-          allowContainerEngine: !!input.allow,
-        }),
-    },
-    promote_data_on_merge: {
-      text: `${input.promote ? "Update" : "Stop updating"} ${project}’s project data when a session merges to main`,
-      ready: !!projectId,
-      run: () =>
-        api(`/projects/${projectId}`, "PATCH", {
-          data: { promoteOnMerge: !!input.promote },
-        }),
-    },
-    save_project_data: {
-      text: `Save the data of ${session} as its project’s data`,
-      ready: !!sessionId,
-      run: () => api(`/sessions/${sessionId}/data/save-default`, "POST"),
-    },
-    reset_session_data: {
-      text: `Reset the development data of ${session}`,
-      warn: "Its databases and file volumes are replaced. Code and checkpoints are kept.",
-      ready: !!sessionId,
-      run: () => api(`/sessions/${sessionId}/data/reset`, "POST"),
-    },
-  };
-  const plan =
-    value.action && value.action in proposalActions
-      ? plans[value.action as ProposalAction]
-      : undefined;
-  if (!plan || !plan.ready)
-    return (
-      <p className="error-text">
-        This proposal isn’t in a form the workbench can apply.
-      </p>
-    );
   return (
     <div className="proposal">
       <p className="eyebrow">Proposed by Workspace</p>
       <p>
-        <strong>{plan.text}</strong>
+        <strong>
+          {proposal?.title ??
+            proposal?.action?.replaceAll("_", " ") ??
+            artifact.name}
+        </strong>
       </p>
-      {typeof value.reason === "string" && <Markdown content={value.reason} />}
-      {plan.warn && <p className="hint warning">{plan.warn}</p>}
-      <div className="inline">
-        {applied ? (
-          <span role="status" className="hint">
-            Applied.
-          </span>
-        ) : (
-          <button
-            type="button"
-            className="primary"
-            onClick={() =>
-              void action(async () => {
-                await plan.run();
-                setApplied(true);
-                await api(`/artifacts/${artifact.id}/applied`, "POST");
-              })
-            }
-          >
-            Apply
-          </button>
-        )}
-        {s && (
-          <button type="button" onClick={() => open(s.id)}>
-            Open session
-          </button>
-        )}
-      </div>
+      {typeof reason === "string" && <Markdown content={reason} />}
+      {proposal?.warning && <p className="hint warning">{proposal.warning}</p>}
+      {proposal?.after !== undefined && (
+        <>
+          <details>
+            <summary>Current values</summary>
+            <pre>{JSON.stringify(proposal.before, null, 2)}</pre>
+          </details>
+          <details open>
+            <summary>Proposed values (exact changes)</summary>
+            <pre>{JSON.stringify(proposal.after, null, 2)}</pre>
+          </details>
+        </>
+      )}
+      {proposal?.status === "pending" ? (
+        <button
+          type="button"
+          className="primary"
+          onClick={() =>
+            void action(async () => {
+              await api(`/artifacts/${artifact.id}/apply`, "POST", {
+                requestId: crypto.randomUUID(),
+                expectedVersionId: artifact.id,
+              });
+              setProposal((value) => value && { ...value, status: "applied" });
+            })
+          }
+        >
+          Apply
+        </button>
+      ) : (
+        <p role="status" className="hint">
+          {!proposal
+            ? "Loading proposal…"
+            : proposal.status === "applied"
+              ? "Applied."
+              : proposal.status === "stale"
+                ? "The target changed. Ask Workspace for an updated proposal."
+                : proposal.status === "superseded"
+                  ? "A newer version replaces this proposal."
+                  : (proposal.message ??
+                    "This proposal needs a new validated version before it can be applied.")}
+        </p>
+      )}
     </div>
   );
 }

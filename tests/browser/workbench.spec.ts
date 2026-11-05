@@ -4731,10 +4731,27 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
     mode: "plan",
   });
   expect(started.sessionId).toBeTruthy();
-  await act("update_project", {
+  const proposedInstructions = await act("update_project", {
     projectId: orchard.id,
     instructions: "Water at dawn",
   });
+  expect(
+    (await (await request.get("/api/state")).json()).projects.find(
+      (p: any) => p.id === orchard.id,
+    ).instructions,
+  ).toBe("");
+  await page.getByRole("tab", { name: "Artifacts" }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Proposed update project/ })
+    .click();
+  await expect(
+    page.getByText("Water at dawn", { exact: false }).last(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
   await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
     headers: worker,
     data: {
@@ -4754,7 +4771,7 @@ test("the pinned Workspace starts sessions, answers launcher questions about the
         name: "Allow Docker in Orchard",
         mime: "application/vnd.workbench.action+json",
         content: JSON.stringify({
-          format: "workbench-action/1",
+          format: "workbench-action/2",
           action: "allow_container_engine",
           input: { projectId: orchard.id, allow: true },
           reason: "Its tests start containers.",
@@ -6043,4 +6060,294 @@ test.describe("keyboard", () => {
     await page.goBack();
     await expect(conversation).toHaveAttribute("aria-selected", "true");
   });
+});
+
+test("Workspace approval shows stale configuration and cannot replay an applied proposal", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! },
+    worker = { Authorization: "Bearer browser-worker" };
+  const state = await (await request.get("/api/state")).json();
+  const workspace = state.projects.find((p: any) => p.scope === "workspace");
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Proposal target" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: workspace.id,
+        prompt: "Propose configuration",
+        mode: "build",
+        requestId: "approval-session",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const propose = async (instructions: string) =>
+    (
+      await request.post(`/api/worker/executions/${execution.id}/workspace`, {
+        headers: worker,
+        data: {
+          leaseToken: execution.leaseToken,
+          action: "update_project",
+          input: { projectId: project.id, instructions },
+        },
+      })
+    ).json();
+  const first = await propose("First proposed instructions");
+  await page.goto(`/?session=${session.id}`);
+  await page.getByRole("tab", { name: "Artifacts" }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Proposed update project/ })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Apply", exact: true }),
+  ).toBeVisible();
+  await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: { instructions: "Owner changed instructions" },
+  });
+  await expect(
+    page.getByText(
+      "The target changed. Ask Workspace for an updated proposal.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Apply", exact: true }),
+  ).toHaveCount(0);
+  expect(
+    (
+      await request.post(`/api/artifacts/${first.id}/apply`, {
+        headers,
+        data: { requestId: "stale", expectedVersionId: first.id },
+      })
+    ).status(),
+  ).toBe(409);
+  const next = await propose("Current proposed instructions");
+  const proposals = page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Proposed update project/ });
+  await expect(proposals).toHaveCount(2);
+  await proposals.first().click();
+  await expect(page.locator(".proposal")).toContainText(
+    "Current proposed instructions",
+  );
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
+  expect(
+    (
+      await request.post(`/api/artifacts/${next.id}/apply`, {
+        headers,
+        data: { requestId: "replay", expectedVersionId: next.id },
+      })
+    ).status(),
+  ).toBe(409);
+  const current = await (await request.get("/api/state")).json();
+  expect(
+    current.projects.find((p: any) => p.id === project.id).instructions,
+  ).toBe("Current proposed instructions");
+});
+
+test("Workspace debugs live untracked session code and records scoped read activity", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! },
+    worker = { Authorization: "Bearer browser-worker" };
+  const state = await (await request.get("/api/state")).json();
+  const target = state.sessions.find(
+    (s: any) => s.title === "Explore a better garden planner",
+  );
+  expect(
+    (
+      await request.post(`/api/sessions/${target.id}/control`, { headers })
+    ).ok(),
+  ).toBe(true);
+  const save = await request.put(`/api/sessions/${target.id}/file`, {
+    headers,
+    data: {
+      path: "untracked.ts",
+      content: "export const liveNeedle = 42;\n",
+      version: "missing",
+    },
+  });
+  expect(save.ok()).toBe(true);
+  const project = state.projects.find((p: any) => p.scope === "workspace");
+  const ws = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Debug live source",
+        mode: "plan",
+        requestId: "debug-live",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: ws.id },
+    })
+  ).json();
+  const act = async (action: string, input: object) => {
+    const r = await request.post(
+      `/api/worker/executions/${execution.id}/workspace`,
+      {
+        headers: worker,
+        data: { leaseToken: execution.leaseToken, action, input },
+      },
+    );
+    expect(r.ok()).toBe(true);
+    return r.json();
+  };
+  const source = { kind: "session", sessionId: target.id };
+  const tree = await act("repo_tree", { source });
+  expect(
+    tree.entries.some((e: any) => e.path === "untracked.ts" && e.untracked),
+  ).toBe(true);
+  const file = await act("repo_read", { source, path: "untracked.ts" });
+  expect(file.content).toContain("liveNeedle");
+  expect(file.provenance.immutable).toBe(false);
+  const search = await act("repo_search", { source, query: "liveNeedle" });
+  expect(search.matches[0].path).toBe("untracked.ts");
+  const diff = await act("repo_diff", { source });
+  expect(diff.content).toContain("liveNeedle");
+  expect(
+    (await (await request.get(`/api/sessions/${target.id}`)).json()).session
+      .writer,
+  ).toBe("owner");
+  await page.goto(`/?session=${ws.id}`);
+  await page.getByRole("tab", { name: "Activity", exact: true }).click();
+  await expect(
+    page.getByText(`repo_read ${target.id} untracked.ts`, { exact: true }),
+  ).toBeVisible();
+});
+
+test("Workspace approval shows exact commands and changed credentials before Apply", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const workspace = state.projects.find((p: any) => p.scope === "workspace");
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Credential proposal target" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: workspace.id,
+        prompt: "Propose the database configuration",
+        mode: "build",
+        requestId: "credential-approval-session",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const password = "fixture-browser-database-password";
+  const bearer = "fixture-browser-setup-bearer";
+  const previousToken = "fixture-browser-original-token";
+  const proposedToken = "fixture-browser-replacement-token";
+  const setup = `npm ci; password=$(fixture_hidden_command); curl -H 'Authorization: Bearer ${bearer}' https://example.test`;
+  expect(
+    (
+      await request.patch(`/api/projects/${project.id}`, {
+        headers,
+        data: {
+          definition: {
+            ...project.definition,
+            variables: { API_TOKEN: previousToken },
+          },
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  const proposed = await request.post(
+    `/api/worker/executions/${execution.id}/workspace`,
+    {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: execution.leaseToken,
+        action: "update_project",
+        input: {
+          projectId: project.id,
+          definition: {
+            variables: {
+              DB_PASSWORD: password,
+              API_TOKEN: proposedToken,
+              REGION: "east",
+            },
+            setup,
+          },
+        },
+      },
+    },
+  );
+  expect(proposed.ok()).toBe(true);
+  await page.goto(`/?session=${session.id}`);
+  await page.getByRole("tab", { name: "Artifacts" }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Proposed update project/ })
+    .click();
+  const card = page.locator(".proposal");
+  const proposedValues = card
+    .locator("details")
+    .filter({ has: page.locator("summary", { hasText: "Proposed values" }) });
+  await expect(proposedValues).toContainText(setup);
+  await expect(proposedValues).toContainText(password);
+  await expect(proposedValues).toContainText(proposedToken);
+  await expect(proposedValues).toContainText("east");
+  await card.locator("summary", { hasText: "Current values" }).click();
+  const currentValues = card
+    .locator("details")
+    .filter({ has: page.locator("summary", { hasText: "Current values" }) });
+  await expect(currentValues).toContainText(previousToken);
+  const artifact = await (
+    await request.get(`/api/artifacts/${(await proposed.json()).id}`)
+  ).json();
+  expect(artifact.content).not.toContain(password);
+  expect(artifact.content).not.toContain(bearer);
+  expect(artifact.content).not.toContain(proposedToken);
+  expect(artifact.content).not.toContain("fixture_hidden_command");
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
+  const current = await (await request.get("/api/state")).json();
+  expect(
+    current.projects.find((p: any) => p.id === project.id).definition.variables
+      .REGION,
+  ).toBe("east");
+  const applied = current.projects.find(
+    (p: any) => p.id === project.id,
+  ).definition;
+  expect(applied.setup).toBe(setup);
+  expect(applied.variables.API_TOKEN).toBe(proposedToken);
 });

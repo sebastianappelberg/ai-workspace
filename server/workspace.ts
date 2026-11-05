@@ -2,12 +2,29 @@
 // writes go through the same owner actions as the UI, are recorded with their
 // inverse so the owner can undo them, and never reach the Workspace itself.
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact } from "./domain.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
-import { definitionSchema, idSchema, modelSchema } from "./validation.ts";
-import { workspaceLimits } from "../shared/workspace.ts";
+import {
+  canonicalJson,
+  definitionSchema,
+  idSchema,
+  modelSchema,
+} from "./validation.ts";
+import {
+  workspaceLimits,
+  proposalActions,
+  proposalFormat,
+  proposalMime,
+} from "../shared/workspace.ts";
+import {
+  workspaceProposalSchema,
+  proposalApplySchema,
+  repositoryPrepareSchema,
+  codeToolSchema,
+  type RepositoryReadSnapshot,
+} from "./protocol.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import { contextSummary } from "../shared/usage.ts";
 import type {
@@ -19,7 +36,7 @@ import type {
   TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
-import { baseBranch } from "../shared/types.ts";
+import { baseBranch, defaultDefinition } from "../shared/types.ts";
 const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
@@ -298,8 +315,8 @@ export function createWorkspace(
     else if (action === "merge_main")
       domain.requestMerge(s.id, owner, requestId, from);
     else if (action === "review_fix")
-      domain.requestReviewFix(s.id, owner, requestId);
-    else domain.retryDeliveryReview(s.id, owner, requestId);
+      domain.requestReviewFix(s.id, owner, requestId, from);
+    else domain.retryDeliveryReview(s.id, owner, requestId, from);
     const [delivery] = store.list("deliveries", {
       sessionId: s.id,
       newest: true,
@@ -629,6 +646,556 @@ export function createWorkspace(
       run: (owner, b, ctx) => deliver(owner, b.sessionId, "retry_review", ctx),
     },
   };
+  const digest = (value: unknown) =>
+    createHash("sha256").update(canonicalJson(value)).digest("hex");
+  const ownerSchemas: Record<string, z.ZodType<any>> = {
+    allow_container_engine: z
+      .object({ projectId: idSchema, allow: z.boolean() })
+      .strict(),
+    promote_data_on_merge: z
+      .object({ projectId: idSchema, promote: z.boolean() })
+      .strict(),
+    save_project_data: sessionInput,
+    reset_session_data: sessionInput,
+  };
+  function proposalInput(
+    owner: string,
+    action: string,
+    raw: Record<string, unknown>,
+  ) {
+    if (action === "update_project") {
+      const b = projectUpdate
+        .extend({
+          removeDefinitionFields: z
+            .array(
+              z.enum(
+                Object.keys(definitionSchema.shape) as [string, ...string[]],
+              ),
+            )
+            .max(30)
+            .optional(),
+          definition: z
+            .object(definitionSchema.shape)
+            .partial()
+            .strict()
+            .optional(),
+        })
+        .strict()
+        .parse(raw);
+      const p = project(owner, b.projectId);
+      ensure(Object.keys(b).length > 1, "Nothing to update");
+      const { removeDefinitionFields, ...fields } = b;
+      const definition = { ...p.definition, ...b.definition } as Record<
+        string,
+        unknown
+      >;
+      for (const key of removeDefinitionFields ?? []) delete definition[key];
+      return projectUpdate.parse({
+        ...fields,
+        ...(b.documents && {
+          documents: b.documents.map((d) => {
+            const { version, ...value } = document(p, d);
+            return value;
+          }),
+        }),
+        ...(b.repositories && {
+          repositories: b.repositories.map((r) => repository(p, r)),
+        }),
+        ...((b.definition || removeDefinitionFields?.length) && {
+          definition: definitionSchema.parse(definition),
+        }),
+      });
+    }
+    const b = (ownerSchemas[action] ?? writes[action]?.schema)?.parse(raw);
+    ensure(b, "Unsupported proposal action");
+    if (action === "create_project")
+      return {
+        ...b,
+        instructions: b.instructions ?? "",
+        documents: (b.documents ?? []).map((d: any) => {
+          const { version, ...value } = document(
+            { documents: [] } as unknown as Project,
+            d,
+          );
+          return value;
+        }),
+        repositories: (b.repositories ?? []).map((r: any) =>
+          repository(undefined, r),
+        ),
+        definition: b.definition ?? defaultDefinition(),
+      };
+    if (action === "update_settings" && b.providers)
+      b.providers = {
+        ...store.require("settings", "settings").providers,
+        ...b.providers,
+      };
+    if (b.projectId) project(owner, b.projectId);
+    if (b.sessionId) session(owner, b.sessionId);
+    return b;
+  }
+  function proposalBefore(owner: string, action: string, b: any) {
+    if (action === "create_project") return {};
+    if (action === "update_settings") {
+      const stored = store.require("settings", "settings");
+      return Object.fromEntries(
+        Object.keys(b).map((k) => [k, (stored as any)[k]]),
+      );
+    }
+    if (action === "update_project") {
+      const p = current(owner, {
+        kind: "project",
+        id: b.projectId,
+        fields: {},
+      }) as any;
+      return Object.fromEntries(
+        Object.keys(b)
+          .filter((k) => k !== "projectId")
+          .map((k) => [k, p[k]]),
+      );
+    }
+    if (action === "update_session") {
+      const s = session(owner, b.sessionId) as any;
+      return Object.fromEntries(
+        Object.keys(b)
+          .filter((k) => k !== "sessionId")
+          .map((k) => [k, s[k]]),
+      );
+    }
+    if (action === "allow_container_engine")
+      return { allow: !!project(owner, b.projectId).allowContainerEngine };
+    if (action === "promote_data_on_merge")
+      return { promote: !!project(owner, b.projectId).data?.promoteOnMerge };
+    const s = session(owner, b.sessionId),
+      p = project(owner, s.projectId),
+      env = store.require("environments", s.id);
+    return {
+      sessionId: s.id,
+      projectId: p.id,
+      definition: env.definition,
+      generation: env.generation,
+      data: p.data ?? null,
+    };
+  }
+  domain.registerProposal = (a, raw) => {
+    if (a.mime !== proposalMime) return;
+    ensure(
+      domain.inWorkspace(
+        domain.session(
+          a.sessionId,
+          store.require("sessions", a.sessionId).ownerId,
+        ),
+      ),
+      "Only Workspace publishes action proposals",
+      403,
+    );
+    const body = workspaceProposalSchema.parse(JSON.parse(raw));
+    const ws = store.require("sessions", a.sessionId);
+    ensure(
+      !store
+        .all("proposals", { sessionId: ws.id })
+        .some((p) => p.artifactId === a.artifactId && p.appliedAt),
+      "This proposal was already applied; create a new proposal",
+      409,
+    );
+    ensure(
+      store.list("proposals", { executionId: a.executionId, limit: 500 })
+        .length < 30,
+      "Too many proposals in this turn",
+      429,
+    );
+    ensure(
+      !/\[redacted(?:\s[^\]]*)?\]/i.test(JSON.stringify(body.input)),
+      "A proposal cannot replace configuration with redacted values; omit unchanged fields",
+      400,
+    );
+    const b = proposalInput(ws.ownerId, body.action, body.input);
+    const before = proposalBefore(ws.ownerId, body.action, b);
+    store.put("proposals", {
+      ...entity(a.id),
+      ownerId: ws.ownerId,
+      projectId: ws.projectId,
+      sessionId: ws.id,
+      executionId: a.executionId ?? "",
+      artifactId: a.artifactId,
+      action: body.action,
+      input: b,
+      beforeHash: digest(before),
+      before: redactDeep(before),
+      after: redactDeep(b),
+    });
+    // Exact values stay in the private compiled proposal. Public evidence uses
+    // structured redaction so secret-named fields are masked as well as text.
+    return JSON.stringify(redactDeep(body));
+  };
+  function propose(ws: Session, e: Execution, action: string, input: unknown) {
+    const raw = z.record(z.string(), z.unknown()).parse(input);
+    const { requestId, ...fields } = raw;
+    return domain.publishArtifact(e.id, e.leaseToken!, {
+      action: "create",
+      requestId: idSchema.parse(requestId ?? randomUUID()),
+      kind: "document",
+      name: `Proposed ${action.replaceAll("_", " ")}`,
+      mime: proposalMime,
+      content: JSON.stringify({
+        format: proposalFormat,
+        action,
+        input: fields,
+      }),
+    });
+  }
+  function proposalView(owner: string, id: string) {
+    const a = store.require("artifacts", id);
+    domain.session(a.sessionId, owner);
+    const p = store.get("proposals", id);
+    if (!p)
+      return {
+        status: a.appliedAt ? "applied" : "legacy",
+        message: "This proposal needs a new version before it can be applied.",
+      };
+    const latest = store.latestArtifactVersion(a.sessionId, a.artifactId);
+    const consumed = store
+      .all("proposals", { sessionId: a.sessionId })
+      .find((x) => x.artifactId === a.artifactId && x.appliedAt);
+    const target = p.input.projectId
+      ? domain.project(p.input.projectId as string, owner).name
+      : undefined;
+    const targetSession = p.input.sessionId
+      ? domain.session(p.input.sessionId as string, owner)
+      : undefined;
+    const sessionLabel = targetSession
+      ? `“${targetSession.title}” in ${domain.project(targetSession.projectId, owner).name}`
+      : "";
+    const title =
+      p.action === "allow_container_engine"
+        ? `${p.input.allow ? "Allow" : "Stop allowing"} a container engine in ${target}’s sessions`
+        : p.action === "create_project"
+          ? `Create project ${p.input.name}`
+          : targetSession
+            ? `${p.action.replaceAll("_", " ")} — ${sessionLabel}`
+            : target
+              ? `${p.action.replaceAll("_", " ")} — ${target}`
+              : p.action.replaceAll("_", " ");
+    // This route is owner-authenticated. Approval must show the same complete
+    // input Apply uses, including values masked in agent-readable artifacts.
+    const before = proposalBefore(owner, p.action, p.input);
+    return {
+      id: a.id,
+      artifactId: a.artifactId,
+      action: p.action,
+      title,
+      warning:
+        p.action === "allow_container_engine" && p.input.allow
+          ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
+          : p.action === "reset_session_data"
+            ? "Its databases and file volumes are replaced. Code and checkpoints are kept."
+            : undefined,
+      before,
+      after: p.input,
+      status: consumed
+        ? "applied"
+        : latest?.id !== id
+          ? "superseded"
+          : digest(before) !== p.beforeHash
+            ? "stale"
+            : "pending",
+    };
+  }
+  function applyProposal(owner: string, id: string, raw: unknown) {
+    const b = proposalApplySchema.parse(raw);
+    return store.transaction(() => {
+      const a = store.require("artifacts", id);
+      domain.session(a.sessionId, owner);
+      ensure(b.expectedVersionId === id, "Proposal version changed", 409);
+      const p = store.get("proposals", id);
+      ensure(
+        p && p.ownerId === owner,
+        "This proposal needs a new validated version",
+        409,
+      );
+      ensure(
+        Object.hasOwn(proposalActions, p.action),
+        "This action is no longer supported",
+        409,
+      );
+      const fingerprint = digest({ id, ...b });
+      const saved = store.dedupe(`proposal-apply:${owner}`, b.requestId, () => {
+        const consumed = store
+          .all("proposals", { sessionId: a.sessionId })
+          .find((x) => x.artifactId === a.artifactId && x.appliedAt);
+        ensure(!consumed, "This proposal was already applied", 409);
+        ensure(
+          store.latestArtifactVersion(a.sessionId, a.artifactId)?.id === id,
+          "Proposal was superseded",
+          409,
+        );
+        ensure(
+          digest(proposalBefore(owner, p.action, p.input)) === p.beforeHash,
+          "Target changed since the proposal; request a new proposal",
+          409,
+        );
+        let out: Outcome;
+        if (writes[p.action])
+          out = writes[p.action].run(
+            owner,
+            writes[p.action].schema.parse(p.input),
+          );
+        else if (
+          p.action === "allow_container_engine" ||
+          p.action === "promote_data_on_merge"
+        ) {
+          const input = p.input as any;
+          actions.updateProject(
+            owner,
+            input.projectId,
+            p.action === "allow_container_engine"
+              ? { allowContainerEngine: input.allow }
+              : { data: { promoteOnMerge: input.promote } },
+          );
+          out = {
+            title: `Applied ${p.action.replaceAll("_", " ")}`,
+            target: { projectId: input.projectId },
+            result: { projectId: input.projectId },
+          };
+        } else {
+          const s = session(owner, p.input.sessionId as string);
+          const op = domain.operations.request(
+            s,
+            p.action === "save_project_data" ? "save-data" : "reset-data",
+          );
+          out = {
+            title: `Requested ${p.action.replaceAll("_", " ")}`,
+            target: { projectId: s.projectId, sessionId: s.id },
+            result: { operationId: op.id },
+          };
+        }
+        const record = store.put("actions", {
+          ...entity(),
+          projectId: p.projectId,
+          sessionId: p.sessionId,
+          executionId: p.executionId,
+          action: p.action,
+          title: out.title,
+          target: out.target ?? {},
+          ...(out.undo && { undo: out.undo }),
+          ...(out.applied && { applied: out.applied }),
+        });
+        const result = {
+          status: "applied",
+          actionId: record.id,
+          ...out.result,
+        };
+        store.put("proposals", { ...p, appliedAt: now(), result });
+        store.put("artifacts", { ...a, appliedAt: now() });
+        store.event("artifact.applied", { id: a.id }, a.projectId, a.sessionId);
+        store.event(
+          "workspace.action",
+          { id: record.id },
+          p.projectId,
+          p.sessionId,
+        );
+        return { fingerprint, result };
+      });
+      ensure(
+        saved.fingerprint === fingerprint,
+        "Apply requestId was already used for a different proposal",
+        409,
+      );
+      return saved.result;
+    });
+  }
+  domain.proposeDefinition = (e, definition) => {
+    const from =
+      e.workspaceOrigin ?? store.get("messages", e.messageId)?.origin;
+    ensure(from, "Missing Workspace origin");
+    const ws = domain.session(
+      from.sessionId,
+      store.require("sessions", e.sessionId).ownerId,
+    );
+    ensure(domain.inWorkspace(ws), "Invalid Workspace origin", 403);
+    const previous = store.require("projects", e.projectId).definition;
+    const changes = Object.fromEntries(
+      Object.entries(definition).filter(
+        ([k, v]) => canonicalJson(v) !== canonicalJson((previous as any)[k]),
+      ),
+    );
+    const removed = Object.keys(previous).filter((k) => !(k in definition));
+    const key = digest(definition);
+    return store.transaction(() =>
+      store.dedupe(`workspace-definition:${e.id}`, key, () => {
+        const a = domain.artifact(ws, {
+          kind: "document",
+          name: "Proposed project environment",
+          executionId: e.id,
+          mime: proposalMime,
+          content: JSON.stringify({
+            format: proposalFormat,
+            action: "update_project",
+            input: {
+              projectId: e.projectId,
+              definition: changes,
+              ...(removed.length && { removeDefinitionFields: removed }),
+            },
+          }),
+        });
+        return { id: a.id, artifactId: a.artifactId };
+      }),
+    );
+  };
+  const connectionKey = () =>
+    digest(store.get("meta", "github:credential")?.value ?? "anonymous");
+  function readOperation(ws: Session, id: string) {
+    const op = store.get("operations", id);
+    ensure(
+      op && op.kind === "repository-read" && op.sessionId === ws.id,
+      "Repository read not found in this Workspace session",
+      404,
+    );
+    const p = domain.project(op.input.projectId as string, ws.ownerId);
+    ensure(
+      p.repositories.some(
+        (r) => r.id === op.input.repositoryId && r.remote === op.input.remote,
+      ) && op.input.connectionKey === connectionKey(),
+      "Source configuration or GitHub connection changed; prepare a new read",
+      409,
+    );
+    return { op, p };
+  }
+  async function repositoryTool(
+    ws: Session,
+    e: Execution,
+    lease: string,
+    action: string,
+    raw: unknown,
+  ) {
+    let result: Record<string, unknown>;
+    let title = action;
+    if (action === "repo_prepare") {
+      const b = repositoryPrepareSchema.parse(raw),
+        p = domain.project(b.source.projectId, ws.ownerId);
+      const r = p.repositories.find((r) => r.id === b.source.repositoryId);
+      ensure(r, "Repository does not belong to this project", 404);
+      const input = {
+          ...b.source,
+          remote: r.remote,
+          connectionKey: connectionKey(),
+        },
+        fingerprint = digest(input);
+      result = store.transaction(() => {
+        const saved = store.dedupe(
+          `repository-read:${ws.id}`,
+          b.requestId,
+          () => {
+            ensure(
+              store
+                .all("operations", {
+                  sessionId: ws.id,
+                  status: ["queued", "running"],
+                })
+                .filter((o) => o.kind === "repository-read").length < 8,
+              "Too many pending repository reads",
+              429,
+            );
+            const op = domain.operations.request(ws, "repository-read", input);
+            return { fingerprint, operationId: op.id };
+          },
+        );
+        ensure(
+          saved.fingerprint === fingerprint,
+          "Read requestId already used for a different source",
+          409,
+        );
+        return {
+          operationId: saved.operationId,
+          status: store.require("operations", saved.operationId).status,
+        };
+      });
+      title = `repo_prepare ${p.name} / ${r.name}`;
+    } else if (action === "repo_status") {
+      const b = z.object({ operationId: idSchema }).strict().parse(raw),
+        { op } = readOperation(ws, b.operationId);
+      const snapshot = op.result as RepositoryReadSnapshot | undefined;
+      result = {
+        operationId: op.id,
+        status: op.status,
+        ...(op.error && { error: op.error }),
+        ...(op.status === "succeeded" &&
+          snapshot && {
+            status: "ready",
+            readId: op.id,
+            provenance: {
+              projectId: snapshot.projectId,
+              repositoryId: snapshot.repositoryId,
+              commitSha: snapshot.commitSha,
+              rootTreeSha: snapshot.rootTreeSha,
+              fetchedAt: snapshot.fetchedAt,
+              immutable: true,
+            },
+          }),
+      };
+    } else {
+      const b = codeToolSchema.parse({
+        ...z.record(z.string(), z.unknown()).parse(raw),
+        action: action.replace("repo_", ""),
+      });
+      const { source, ...query } = b;
+      let target: Session, workerSource: any, identity: Record<string, unknown>;
+      if (source.kind === "session") {
+        target = domain.session(source.sessionId, ws.ownerId);
+        if (source.revision)
+          ensure(
+            source.revision ===
+              store.require("environments", target.id).baseRevision ||
+              store
+                .all("checkpoints", { sessionId: target.id })
+                .some((c) => c.revision === source.revision),
+            "Select a recorded revision in this session",
+            403,
+          );
+        workerSource = { kind: "session", revision: source.revision };
+        identity = {
+          projectId: target.projectId,
+          sessionId: target.id,
+          repositoryId: target.repositoryId,
+        };
+      } else {
+        const { op, p } = readOperation(ws, source.readId);
+        ensure(
+          op.status === "succeeded" && op.result,
+          "Repository read is not ready",
+          409,
+        );
+        const snapshot = op.result as RepositoryReadSnapshot;
+        target = ws;
+        workerSource = {
+          kind: "repository",
+          remote: snapshot.remote,
+          commitSha: snapshot.commitSha,
+          rootTreeSha: snapshot.rootTreeSha,
+          fetchedAt: snapshot.fetchedAt,
+          readId: op.id,
+        };
+        identity = { projectId: p.id, repositoryId: snapshot.repositoryId };
+      }
+      const value = await actions.call(target, "repositoryInspect", {
+        source: workerSource,
+        query,
+      });
+      domain.leased(e.id, lease);
+      if (source.kind === "repository") readOperation(ws, source.readId);
+      else domain.session(source.sessionId, ws.ownerId);
+      result = {
+        ...value,
+        provenance: { ...(value.provenance as object), ...identity },
+      };
+      title = `${action} ${String(identity.sessionId ?? identity.repositoryId)} ${query.path}`;
+    }
+    const safe = redactDeep(result) as Record<string, unknown>;
+    if (canonicalJson(safe) !== canonicalJson(result)) safe.redacted = true;
+    domain.heartbeat(e.id, lease, undefined, undefined, [
+      { kind: "tool", title: redact(title).slice(0, 500) },
+    ]);
+    return safe;
+  }
   const reads: Record<
     string,
     (owner: string, input: any) => unknown | Promise<unknown>
@@ -906,11 +1473,36 @@ export function createWorkspace(
       "Only Workspace sessions act on the workspace",
       403,
     );
+    if (
+      [
+        "repo_prepare",
+        "repo_status",
+        "repo_tree",
+        "repo_read",
+        "repo_search",
+        "repo_diff",
+      ].includes(action)
+    ) {
+      try {
+        return await repositoryTool(ws, e, leaseToken, action, input);
+      } catch (error) {
+        domain.heartbeat(e.id, leaseToken, undefined, undefined, [
+          { kind: "error", title: `${action} failed` },
+        ]);
+        throw error;
+      }
+    }
     const read = reads[action];
     // Everything the agent reads leaves redacted, whichever read produced it.
     if (read) return redactDeep(await read(ws.ownerId, input ?? {}));
     const write = writes[action];
     ensure(write, `Unknown workspace action: ${action}`, 404);
+    const reportTurn = !!store.get("messages", e.messageId)?.followUp;
+    ensure(
+      !reportTurn,
+      "A report-back turn can't start work or deliver; it can only read and propose",
+      409,
+    );
     ensure(
       e.editable &&
         !ws.readOnly &&
@@ -919,6 +1511,15 @@ export function createWorkspace(
       "Write actions need a Build turn in a Workspace session without the read-only lock",
       409,
     );
+    if (
+      ["create_project", "update_project", "update_settings"].includes(
+        action,
+      ) ||
+      (action === "update_session" && (input as any)?.readOnly === false)
+    ) {
+      const result = propose(ws, e, action, input);
+      return { ...result, status: "proposed" };
+    }
     const b = write.schema.parse(input ?? {});
     return store.transaction(() => {
       const done = store.list("actions", { executionId: e.id, limit: 500 });
@@ -1065,11 +1666,21 @@ export function createWorkspace(
     };
   }
   return {
+    proposalView,
+    applyProposal,
     run,
     undo,
     ask,
     context,
-    reads: Object.keys(reads),
+    reads: [
+      ...Object.keys(reads),
+      "repo_prepare",
+      "repo_status",
+      "repo_tree",
+      "repo_read",
+      "repo_search",
+      "repo_diff",
+    ],
     writes: Object.keys(writes),
   };
 }

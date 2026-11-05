@@ -1019,7 +1019,7 @@ export async function saveProjectDefinition(
   validation: DefinitionValidation,
 ) {
   const e = job.execution;
-  await app(
+  const saved = await app(
     "projectDefinition",
     {
       leaseToken: e.leaseToken!,
@@ -1047,5 +1047,7 @@ export async function saveProjectDefinition(
     },
     e.id,
   );
-  return validation;
+  return saved && "proposal" in saved
+    ? { ...validation, proposal: saved.proposal }
+    : validation;
 }

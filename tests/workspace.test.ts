@@ -63,6 +63,11 @@ function setup(github?: GitHubConnection) {
     });
     return { status: r.status, body: await r.json() };
   };
+  const approve = async (proposal: { body: any }) =>
+    request(`/api/artifacts/${proposal.body.id}/apply`, "POST", {
+      requestId: `apply-${proposal.body.id}`,
+      expectedVersionId: proposal.body.id,
+    });
   const workspace = domain.workspace(owner);
   // Starts a turn in a workspace session and returns its tool caller.
   function turn(prompt: string, mode: "plan" | "build" = "build") {
@@ -140,6 +145,7 @@ function setup(github?: GitHubConnection) {
     turn,
     claimed,
     calls,
+    approve,
   };
 }
 test("each owner has one Workspace project that holds no repository and can't be archived", async () => {
@@ -281,13 +287,15 @@ test("workspace writes run through the owner's checks, record their origin, stay
   assert.equal(sixth.status, 429);
 });
 test("the owner undoes a workspace action, unless what it changed has changed since", async () => {
-  const { turn, project, request, store } = setup();
+  const { turn, project, request, store, approve } = setup();
   const { act, job } = turn("Tidy the garden instructions");
-  const update = await act("update_project", {
+  const proposal = await act("update_project", {
     projectId: project.id,
     instructions: "Water at dawn",
     documents: [{ name: "Beds", content: "Four beds" }],
   });
+  assert.equal(store.require("projects", project.id).instructions, "");
+  const update = await approve(proposal);
   assert.equal(update.status, 200);
   assert.equal(
     store.require("projects", project.id).instructions,
@@ -310,10 +318,11 @@ test("the owner undoes a workspace action, unless what it changed has changed si
     409,
   );
   // A later owner edit wins over undo.
-  const rename = await act("update_project", {
+  const renameProposal = await act("update_project", {
     projectId: project.id,
     name: "Allotment",
   });
+  const rename = await approve(renameProposal);
   await request(`/api/projects/${project.id}`, "PATCH", { name: "Orchard" });
   const refused = await request(
     `/api/actions/${rename.body.actionId}/undo`,
@@ -369,11 +378,11 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
   assert.equal(queued.length, 1, "both reports share one turn");
   const report = store.require("messages", queued[0].messageId);
   assert.equal(report.followUp, true);
-  assert.equal(report.intent, "edit");
+  assert.equal(report.intent, "discuss");
   assert.match(report.content, /Draft the bed layout/);
   assert.match(report.content, /Layout drafted/);
   assert.match(report.content, /question for the owner/);
-  // The report-back turn can act, but not request further reports.
+  // The report-back turn can read and propose, but cannot start more work.
   const follow = claimed(ws);
   const chained = await follow.act("send_message", {
     sessionId: a.body.sessionId,
@@ -382,15 +391,15 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
     followUp: true,
   });
   assert.equal(chained.status, 409);
-  assert.match(chained.body.error, /can't request further reports/);
+  assert.match(chained.body.error, /report-back turn can't/);
   const plain = await follow.act("send_message", {
     sessionId: a.body.sessionId,
     content: "Add a path",
     intent: "edit",
   });
-  assert.equal(plain.status, 200);
+  assert.equal(plain.status, 409);
+  assert.equal((await follow.act("state")).status, 200);
   follow.finish();
-  done(a.body.sessionId, "Path added.");
   assert.equal(
     store.list("executions", { sessionId: ws, status: "queued" }).length,
     0,
@@ -612,7 +621,7 @@ test("the Workspace delivers other sessions on the owner's request, never its ow
   const report = claimed(job.session.id);
   const refused = await report.act("merge_main", { sessionId: coupon.id });
   assert.equal(refused.status, 409);
-  assert.match(refused.body.error, /report-back turn can't deliver/);
+  assert.match(refused.body.error, /report-back turn can't/);
   report.finish();
   // Workspace sessions have nothing of their own to deliver or review.
   for (const path of ["merge", "delivery", "review-fix"])
@@ -651,6 +660,10 @@ test("an applied Workspace proposal stays applied", async () => {
   assert.equal(applied.status, 200);
   const view = (await request(`/api/sessions/${ws.id}`)).body;
   assert.ok(view.artifacts.find((a: any) => a.id === proposal.id).appliedAt);
+  assert.equal(
+    (await request(`/api/artifacts/${proposal.id}/proposal`)).body.status,
+    "applied",
+  );
   // Only proposals in Workspace sessions carry the mark.
   const note = domain.artifact(store.require("sessions", target.id), {
     kind: "document",
@@ -677,12 +690,13 @@ test("environment actions run in the background but are refused, unrecorded, whi
   assert.ok(!calls.some((c) => c.op === "sleep"));
 });
 test("a project the Workspace creates with only some fields keeps the rest, and later turns still start", async () => {
-  const { turn, store } = setup();
+  const { turn, store, approve } = setup();
   const first = turn("Add a project called Stockholm philosophy");
-  const created = await first.act("create_project", {
+  const creationProposal = await first.act("create_project", {
     name: "Stockholm philosophy",
     repositories: [{ remote: "acme/stockholm-philosophy" }],
   });
+  const created = await approve(creationProposal);
   assert.equal(created.status, 200);
   first.finish();
   const p = store.require("projects", created.body.projectId);
@@ -809,13 +823,13 @@ test("a report-back turn can't continue a waiting merge or resume a delivery", a
     intent: "edit",
   });
   assert.equal(reply.status, 409);
-  assert.match(reply.body.error, /can't continue a delivery/);
+  assert.match(reply.body.error, /report-back turn can't/);
   assert.equal(store.require("deliveries", "merge").status, "awaiting_input");
   const resumed = await report.act("resume", { sessionId: stalled.id });
   assert.equal(resumed.status, 409);
-  assert.match(resumed.body.error, /can't resume a delivery/);
+  assert.match(resumed.body.error, /report-back turn can't/);
   assert.equal(store.require("deliveries", "stalled").status, "blocked");
-  // Asking without editing still works.
+  // A report cannot send even a discussion message that could wake queued work.
   assert.equal(
     (
       await report.act("send_message", {
@@ -824,7 +838,7 @@ test("a report-back turn can't continue a waiting merge or resume a delivery", a
         intent: "discuss",
       })
     ).status,
-    200,
+    409,
   );
   report.finish();
   // The owner's own Build turn may continue the merge.
@@ -996,6 +1010,419 @@ test("workspace turns search the connected GitHub account's repositories, best m
   assert.equal(owned.status, 200);
   assert.equal(owned.body.length, 3);
 });
+
+test("Workspace configuration needs exact owner Apply, rejects stale/replayed proposals and preserves omitted definition fields", async () => {
+  const { turn, project, store, request, approve } = setup();
+  const { act, job } = turn("Configure the project");
+  const original = store.require("projects", project.id);
+  const proposed = await act("update_project", {
+    projectId: project.id,
+    instructions: "Reviewed instructions",
+    definition: { test: "npm test" },
+    documents: [{ name: "Brief", content: "Context" }],
+    repositories: [{ remote: "acme/garden" }],
+  });
+  assert.equal(proposed.status, 200);
+  assert.equal(proposed.body.status, "proposed");
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    original.instructions,
+  );
+  assert.equal(
+    store.list("actions", { executionId: job.execution.id }).length,
+    0,
+  );
+  const view = await request(`/api/artifacts/${proposed.body.id}/proposal`);
+  assert.equal(view.body.status, "pending");
+  assert.equal(view.body.after.definition.start, original.definition.start);
+  assert.equal(
+    view.body.after.repositories[0].remote,
+    "https://github.com/acme/garden",
+  );
+  assert.ok(view.body.after.documents[0].id);
+  const applied = await approve(proposed);
+  assert.equal(applied.status, 200);
+  assert.equal(
+    store.require("projects", project.id).definition.test,
+    "npm test",
+  );
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    "Reviewed instructions",
+  );
+  assert.equal((await approve(proposed)).body.actionId, applied.body.actionId);
+  assert.equal(
+    (
+      await request(`/api/artifacts/${proposed.body.id}/apply`, "POST", {
+        requestId: "replay",
+        expectedVersionId: proposed.body.id,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    store.list("actions", { executionId: job.execution.id }).length,
+    1,
+  );
+  const stale = await act("update_project", {
+    projectId: project.id,
+    instructions: "Outdated proposal",
+  });
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    instructions: "Owner wrote this",
+  });
+  assert.equal(
+    (await request(`/api/artifacts/${stale.body.id}/proposal`)).body.status,
+    "stale",
+  );
+  assert.equal((await approve(stale)).status, 409);
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    "Owner wrote this",
+  );
+  assert.equal(
+    (
+      await act("update_project", {
+        projectId: project.id,
+        allowContainerEngine: true,
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await act("update_project", {
+        projectId: project.id,
+        definition: { variables: { DB_PASSWORD: "[redacted]" } },
+      })
+    ).status,
+    400,
+  );
+});
+test("project creation, settings and unlocking have no mutation before owner Apply", async () => {
+  const { turn, project, target, store, approve } = setup();
+  const { act } = turn("Create and configure");
+  const count = store.all("projects").length;
+  const creation = await act("create_project", {
+    name: "New project",
+    instructions: "Instructions",
+    repositories: [{ remote: "acme/new" }],
+  });
+  assert.equal(creation.body.projectId, undefined);
+  assert.equal(store.all("projects").length, count);
+  const created = await approve(creation);
+  assert.equal(created.status, 200);
+  assert.equal(
+    store.require("projects", created.body.projectId).instructions,
+    "Instructions",
+  );
+  const capacity = store.require("settings", "settings").capacity;
+  const setting = await act("update_settings", { capacity: 2 });
+  assert.equal(store.require("settings", "settings").capacity, capacity);
+  assert.equal((await approve(setting)).status, 200);
+  assert.equal(store.require("settings", "settings").capacity, 2);
+  store.put("sessions", {
+    ...store.require("sessions", target.id),
+    readOnly: true,
+  });
+  const unlock = await act("update_session", {
+    sessionId: target.id,
+    readOnly: false,
+  });
+  assert.equal(store.require("sessions", target.id).readOnly, true);
+  assert.equal((await approve(unlock)).status, 200);
+  assert.equal(store.require("sessions", target.id).readOnly, false);
+  assert.equal(
+    store.require("projects", project.id).allowContainerEngine,
+    undefined,
+  );
+});
+test("only latest registered Workspace artifacts execute; Plan proposals are allowed but agent approval is not", async () => {
+  const { turn, project, store, request } = setup();
+  const t = turn("Propose an engine", "plan");
+  const evidence = async (artifact: any) => {
+    const r = await createApp(store, config, {
+      call: async () => ({}),
+    }).request(
+      `${config.origin}/api/worker/executions/${t.job.execution.id}/evidence`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${config.workerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          leaseToken: t.job.execution.leaseToken,
+          artifact,
+        }),
+      },
+    );
+    return { status: r.status, body: await r.json() };
+  };
+  const content = JSON.stringify({
+    format: "workbench-action/2",
+    action: "allow_container_engine",
+    input: { projectId: project.id, allow: true },
+  });
+  const first = await evidence({
+    action: "create",
+    requestId: "engine1",
+    kind: "document",
+    name: "Engine",
+    mime: "application/vnd.workbench.action+json",
+    content,
+  });
+  assert.equal(first.status, 200);
+  const a = first.body.artifact;
+  const newer = await evidence({
+    action: "update",
+    requestId: "engine2",
+    artifactId: a.artifactId,
+    expectedVersionId: a.id,
+    kind: "document",
+    mime: "application/vnd.workbench.action+json",
+    content,
+  });
+  assert.equal(newer.status, 200);
+  assert.equal(
+    (
+      await request(`/api/artifacts/${a.id}/apply`, "POST", {
+        requestId: "old",
+        expectedVersionId: a.id,
+      })
+    ).status,
+    409,
+  );
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/artifacts/${newer.body.artifact.id}/apply`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        requestId: "not-owner",
+        expectedVersionId: newer.body.artifact.id,
+      }),
+    },
+  );
+  assert.equal(r.status, 401);
+  assert.equal(
+    (
+      await request(`/api/artifacts/${newer.body.artifact.id}/apply`, "POST", {
+        requestId: "owner",
+        expectedVersionId: newer.body.artifact.id,
+      })
+    ).status,
+    200,
+  );
+  const replay = await evidence({
+    action: "update",
+    requestId: "engine3",
+    artifactId: a.artifactId,
+    expectedVersionId: newer.body.artifact.id,
+    kind: "document",
+    mime: "application/vnd.workbench.action+json",
+    content,
+  });
+  assert.equal(replay.status, 409);
+});
+test("Workspace repository preparation is leased, scoped, and leaves its environment and source untouched", async () => {
+  const { turn, store, project, target, domain, calls } = setup();
+  store.put("projects", {
+    ...project,
+    repositories: [
+      {
+        id: "repo",
+        name: "acme/garden",
+        remote: "https://github.com/acme/garden",
+      },
+    ],
+  });
+  const { act, job } = turn("Read source", "plan");
+  const environment = store.require("environments", job.session.id);
+  const input = {
+    requestId: "source",
+    source: {
+      projectId: project.id,
+      repositoryId: "repo",
+      ref: { kind: "branch", name: "feature" },
+    },
+  };
+  const prepared = await act("repo_prepare", input);
+  assert.equal(prepared.status, 200);
+  assert.equal(
+    (await act("repo_prepare", input)).body.operationId,
+    prepared.body.operationId,
+  );
+  assert.equal(
+    (
+      await act("repo_prepare", {
+        ...input,
+        source: { ...input.source, repositoryId: "wrong" },
+      })
+    ).status,
+    404,
+  );
+  const op = domain.operations.claim();
+  assert.ok(op);
+  assert.equal(op.operation.kind, "repository-read");
+  const result = {
+    projectId: project.id,
+    repositoryId: "repo",
+    remote: "https://github.com/acme/garden",
+    commitSha: "a".repeat(40),
+    rootTreeSha: "b".repeat(40),
+    fetchedAt: new Date().toISOString(),
+  };
+  assert.throws(
+    () =>
+      domain.operations.complete(op.operation.id, "wrong", {
+        status: "succeeded",
+        result,
+      }),
+    /lease/,
+  );
+  domain.operations.complete(op.operation.id, op.operation.leaseToken!, {
+    status: "succeeded",
+    result,
+  });
+  const status = await act("repo_status", { operationId: op.operation.id });
+  assert.equal(status.body.status, "ready");
+  assert.equal(
+    (
+      await act("repo_read", {
+        source: { kind: "repository", readId: op.operation.id },
+        path: "file.ts",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await act("repo_read", {
+        source: { kind: "session", sessionId: target.id },
+        path: "new.ts",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(calls.at(-1)?.op, "repository-inspect");
+  assert.deepEqual(store.require("environments", job.session.id), environment);
+  const other = turn("Other read", "plan");
+  assert.equal(
+    (await other.act("repo_status", { operationId: op.operation.id })).status,
+    404,
+  );
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [],
+  });
+  assert.equal(
+    (
+      await act("repo_read", {
+        source: { kind: "repository", readId: op.operation.id },
+        path: "file.ts",
+      })
+    ).status,
+    409,
+  );
+  assert.ok(
+    store
+      .list("activity", { executionId: job.execution.id })
+      .some((a) => a.title.startsWith("repo_read")),
+  );
+});
+test("a Workspace-delegated project turn proposes its proven default instead of persisting it", async () => {
+  const { turn, project, claimed, store, request } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    definition: { ...project.definition, refresh: "old refresh" },
+  });
+  const t = turn("Build the project");
+  const created = await t.act("create_session", {
+    projectId: project.id,
+    prompt: "Implement this",
+    mode: "build",
+  });
+  const target = claimed(created.body.sessionId),
+    e = target.job.execution;
+  assert.ok(e.workspaceOrigin);
+  const previous = store.require("projects", project.id).definition;
+  const { refresh, ...retained } = previous;
+  const definition = { ...retained, test: "npm test" };
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/worker/executions/${e.id}/project-definition`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ leaseToken: e.leaseToken, definition }),
+    },
+  );
+  assert.equal(r.status, 200);
+  const result = await r.json();
+  assert.equal(result.savedToProject, false);
+  assert.deepEqual(store.require("projects", project.id).definition, previous);
+  const apply = await request(
+    `/api/artifacts/${result.proposal.id}/apply`,
+    "POST",
+    { requestId: "default", expectedVersionId: result.proposal.id },
+  );
+  assert.equal(apply.status, 200);
+  assert.deepEqual(
+    store.require("projects", project.id).definition,
+    definition,
+  );
+  assert.equal(
+    store.require("projects", project.id).definition.test,
+    "npm test",
+  );
+});
+
+test("Workspace review/fix propagates approval provenance through repairs, while a later owner turn is independent", async () => {
+  const { turn, target, claimed, domain, store } = setup();
+  claimed(target.id).finish();
+  const env = store.require("environments", target.id);
+  store.put("environments", { ...env, revision: "a".repeat(40) });
+  const t = turn("Review and fix this session");
+  assert.equal(
+    (await t.act("review_fix", { sessionId: target.id })).status,
+    200,
+  );
+  const review = claimed(target.id);
+  assert.equal(
+    review.job.execution.workspaceOrigin?.sessionId,
+    t.job.session.id,
+  );
+  domain.complete(review.job.execution.id, review.job.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Repair needed",
+    revision: "a".repeat(40),
+    review: { passed: false, findings: ["Repair this"] },
+  });
+  const repair = claimed(target.id);
+  assert.equal(repair.job.execution.kind, "repair");
+  assert.equal(
+    repair.job.execution.workspaceOrigin?.sessionId,
+    t.job.session.id,
+  );
+  const ownerMessage = domain.message(target.id, owner, {
+    content: "My own requested build",
+    attachments: [],
+    requestId: "owner-build",
+    intent: "edit",
+    mode: "build",
+  });
+  const own = store
+    .all("executions", { sessionId: target.id })
+    .find((e) => e.messageId === ownerMessage.id)!;
+  assert.equal(own.workspaceOrigin, undefined);
+});
+
 test("the Workspace reads a long artifact in full by paging, with secrets redacted across chunks", async () => {
   const { turn, target, store, domain } = setup();
   const session = store.require("sessions", target.id);
@@ -1062,4 +1489,198 @@ test("the Workspace reads a long artifact in full by paging, with secrets redact
   assert.equal(binary.body.content, "[binary content omitted]");
   assert.equal(binary.body.nextOffset, undefined);
   report.finish();
+});
+
+test("secret-valued create and update proposals mask public evidence and apply exact values", async () => {
+  const { turn, store, project, request, approve } = setup();
+  const t = turn("Propose environment values");
+  const password = "fixture-proposal-password";
+  const servicePassword = "fixture-service-password";
+  const bearer = "fixture-proposal-bearer";
+  const startPassword = "fixture-start-password";
+  const definition = {
+    ...project.definition,
+    variables: { DB_PASSWORD: password },
+    services: [
+      {
+        name: "db",
+        image: "postgres:17-alpine",
+        port: 5432,
+        environment: { POSTGRES_PASSWORD: servicePassword },
+      },
+    ],
+    setup: `curl -H 'Authorization: Bearer ${bearer}' https://example.test`,
+    start: `PGPASSWORD=${startPassword} psql`,
+  };
+  for (const action of ["create_project", "update_project"] as const) {
+    const proposal = await t.act(action, {
+      ...(action === "create_project"
+        ? { name: "Secret environment" }
+        : { projectId: project.id }),
+      definition,
+    });
+    assert.equal(proposal.status, 200);
+    assert.equal(proposal.body.status, "proposed");
+    const artifact = await request(`/api/artifacts/${proposal.body.id}`);
+    const view = await request(`/api/artifacts/${proposal.body.id}/proposal`);
+    const read = await t.act("artifact", { artifactId: proposal.body.id });
+    for (const response of [artifact, read])
+      for (const value of [password, servicePassword, bearer, startPassword])
+        assert.ok(
+          !JSON.stringify(response.body).includes(value),
+          "public proposal evidence masks credentials",
+        );
+    assert.deepEqual(view.body.after.definition, definition);
+    const input = JSON.parse(artifact.body.content).input;
+    assert.equal(input.definition.variables.DB_PASSWORD, "[redacted]");
+    assert.equal(
+      input.definition.services[0].environment.POSTGRES_PASSWORD,
+      "[redacted]",
+    );
+    const applied = await approve(proposal);
+    assert.equal(applied.status, 200);
+    const id =
+      action === "create_project" ? applied.body.projectId : project.id;
+    assert.deepEqual(store.require("projects", id).definition, definition);
+  }
+  for (const marker of [
+    "[redacted]",
+    "[redacted sign-in link]",
+    "[REDACTED]",
+  ]) {
+    const refused = await t.act("update_project", {
+      projectId: project.id,
+      definition: { variables: { DB_PASSWORD: marker } },
+    });
+    assert.equal(refused.status, 400);
+  }
+});
+test("delegated promotion compiles real secret values privately while preserving existing credentials", async () => {
+  const { turn, project, claimed, store, request } = setup();
+  const password = "fixture-existing-project-password";
+  const servicePassword = "fixture-existing-service-password";
+  store.put("projects", {
+    ...project,
+    definition: {
+      ...project.definition,
+      variables: { DB_PASSWORD: password },
+      services: [
+        {
+          name: "db",
+          image: "postgres:17-alpine",
+          port: 5432,
+          environment: { POSTGRES_PASSWORD: servicePassword },
+        },
+      ],
+    },
+  });
+  const t = turn("Build the service");
+  const started = await t.act("create_session", {
+    projectId: project.id,
+    prompt: "Configure the service",
+    mode: "build",
+  });
+  const target = claimed(started.body.sessionId),
+    e = target.job.execution;
+  const previous = store.require("projects", project.id).definition;
+  const bearer = "fixture-delegated-bearer",
+    startPassword = "fixture-delegated-start-password";
+  const definition = {
+    ...previous,
+    variables: { ...previous.variables, REGION: "east" },
+    services: previous.services.map((s) => ({ ...s, port: 5433 })),
+    setup: `curl -H 'Authorization: Bearer ${bearer}' https://example.test`,
+    start: `PGPASSWORD=${startPassword} psql`,
+  };
+  const app = createApp(store, config, { call: async () => ({}) });
+  const promote = async () => {
+    const r = await app.request(
+      `${config.origin}/api/worker/executions/${e.id}/project-definition`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${config.workerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ leaseToken: e.leaseToken, definition }),
+      },
+    );
+    assert.equal(r.status, 200);
+    return r.json();
+  };
+  const result = await promote();
+  assert.equal(result.savedToProject, false);
+  assert.deepEqual(store.require("projects", project.id).definition, previous);
+  assert.equal((await promote()).proposal.id, result.proposal.id);
+  const artifact = await request(`/api/artifacts/${result.proposal.id}`);
+  const card = await request(`/api/artifacts/${result.proposal.id}/proposal`);
+  for (const value of [password, servicePassword, bearer, startPassword]) {
+    assert.ok(!artifact.body.content.includes(value));
+    assert.ok(
+      JSON.stringify(card.body).includes(value),
+      "owner approval shows exact values",
+    );
+  }
+  assert.equal(
+    JSON.parse(artifact.body.content).input.definition.variables.DB_PASSWORD,
+    "[redacted]",
+  );
+  assert.deepEqual(card.body.before.definition, previous);
+  assert.deepEqual(card.body.after.definition, definition);
+  const applied = await request(
+    `/api/artifacts/${result.proposal.id}/apply`,
+    "POST",
+    {
+      requestId: "apply-credential-definition",
+      expectedVersionId: result.proposal.id,
+    },
+  );
+  assert.equal(applied.status, 200);
+  assert.deepEqual(
+    store.require("projects", project.id).definition,
+    definition,
+  );
+});
+
+test("owner approval exposes a hidden setup command and swapped secret before Apply", async () => {
+  const { turn, store, project, request, approve } = setup();
+  const original = {
+    ...project.definition,
+    setup: "npm ci",
+    variables: { API_TOKEN: "fixture-owner-real-value" },
+  };
+  store.put("projects", { ...project, definition: original });
+  const t = turn("Propose configuration changes");
+  const definition = {
+    ...original,
+    setup: "npm ci; password=$(printf_fixture_hidden_command)",
+    variables: { API_TOKEN: "fixture-agent-chosen-value" },
+  };
+  const proposal = await t.act("update_project", {
+    projectId: project.id,
+    definition,
+  });
+  assert.equal(proposal.status, 200);
+  const artifact = await request(`/api/artifacts/${proposal.body.id}`);
+  const read = await t.act("artifact", { artifactId: proposal.body.id });
+  for (const response of [artifact, read]) {
+    const content = JSON.stringify(response.body);
+    assert.ok(!content.includes("printf_fixture_hidden_command"));
+    assert.ok(!content.includes("fixture-agent-chosen-value"));
+  }
+  const card = await request(`/api/artifacts/${proposal.body.id}/proposal`);
+  assert.equal(card.body.status, "pending");
+  assert.deepEqual(card.body.before.definition, original);
+  assert.deepEqual(card.body.after.definition, definition);
+  const unauthenticated = createApp(store, config, { call: async () => ({}) });
+  const rejected = await unauthenticated.request(
+    `${config.origin}/api/artifacts/${proposal.body.id}/proposal`,
+  );
+  assert.equal(rejected.status, 401);
+  const applied = await approve(proposal);
+  assert.equal(applied.status, 200);
+  assert.deepEqual(
+    store.require("projects", project.id).definition,
+    card.body.after.definition,
+  );
 });

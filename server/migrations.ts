@@ -215,6 +215,40 @@ export const migrations: Migration[] = [
       );
     }
   },
+  // Workspace approvals and repository reads need newer code. Legacy proposal
+  // display marks stay readable; only newly compiled versions can execute.
+  (store) => {
+    store.db.exec(
+      "CREATE INDEX IF NOT EXISTS workspace_proposal_identity ON records(kind,json_extract(data,'$.artifactId'))",
+    );
+    for (const e of store.all("executions")) {
+      const m = store.get("messages", e.messageId);
+      const parent =
+        e.parentExecutionId && store.get("executions", e.parentExecutionId);
+      const origin = m?.origin || (parent && parent.workspaceOrigin);
+      const ws = store.get("projects", e.projectId)?.scope === "workspace";
+      if (origin || (ws && m?.followUp && e.status === "queued"))
+        store.put("executions", {
+          ...e,
+          ...(origin && { workspaceOrigin: origin }),
+          ...(ws &&
+            m?.followUp &&
+            e.status === "queued" && { editable: false }),
+        });
+    }
+    for (const d of store.all("deliveries")) {
+      const latest = store.list("executions", {
+        deliveryId: d.id,
+        newest: true,
+        limit: 1,
+      })[0];
+      if (latest?.workspaceOrigin)
+        store.put("deliveries", {
+          ...d,
+          workspaceOrigin: latest.workspaceOrigin,
+        });
+    }
+  },
 ];
 
 export const dataVersion = (store: Store) =>

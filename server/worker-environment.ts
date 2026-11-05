@@ -21,6 +21,10 @@ import type { Terminals } from "./terminal.ts";
 import type { AppCall } from "./app-client.ts";
 import type { Environment, Project, Session } from "../shared/types.ts";
 import type { OperationOutcome } from "./operations.ts";
+import {
+  inspectRepository,
+  prepareRepositoryRead,
+} from "./repository-reader.ts";
 
 export interface EnvironmentDeps {
   runtime: Runtime;
@@ -45,6 +49,8 @@ type Handlers = {
 };
 /** Each short call, compiled against the result the application expects. */
 const handlers: Handlers = {
+  repositoryInspect: ({ runtime }, { session }, input) =>
+    inspectRepository(runtime, session.id, input),
   async configure({ runtime, terminals }, { session }, { definition }) {
     await terminals.close(session.id);
     return environmentReport(await runtime.configure(session.id, definition));
@@ -150,6 +156,11 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
   async function perform(): Promise<OperationOutcome> {
     const token = await deps.githubToken();
     switch (op.kind) {
+      case "repository-read":
+        return {
+          status: "succeeded",
+          result: await prepareRepositoryRead(runtime, op.input, token, op.id),
+        };
       case "prepare": {
         const { state, error } = await runtime.prepareChecked(job, token);
         return error

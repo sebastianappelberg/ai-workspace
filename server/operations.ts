@@ -14,6 +14,7 @@ import {
 } from "./leases.ts";
 import type { Domain } from "./domain.ts";
 import type { EnvironmentReport } from "./protocol.ts";
+import { repositoryReadSnapshotSchema } from "./protocol.ts";
 import type {
   DefinitionValidation,
   EnvironmentDefinition,
@@ -47,6 +48,7 @@ export interface OperationOutcome {
 }
 
 const busy: Record<Operation["kind"], string> = {
+  "repository-read": "The repository is being fetched",
   prove: "The environment definition is being validated; wait for it to finish",
   prepare: "The environment is being prepared; wait for it to finish",
   refresh: "The preview is being rebuilt; wait for it to finish",
@@ -56,6 +58,8 @@ const busy: Record<Operation["kind"], string> = {
 /** Whether the session's writer allows the operation to run now. */
 function allowed(kind: Operation["kind"], s: Session) {
   switch (kind) {
+    case "repository-read":
+      return true;
     case "prepare":
     case "prove":
       return (
@@ -75,7 +79,9 @@ export function createOperations(store: Store, domain: Domain) {
   const env = (id: string) => store.require("environments", id);
   function open(sessionId: string): Operation | undefined {
     for (const status of ["running", "queued"] as const) {
-      const [op] = store.list("operations", { sessionId, status, limit: 1 });
+      const op = store
+        .all("operations", { sessionId, status })
+        .find((op) => op.kind !== "repository-read");
       if (op) return op;
     }
   }
@@ -112,6 +118,15 @@ export function createOperations(store: Store, domain: Domain) {
         input,
         status: "queued",
       });
+      if (kind === "repository-read") {
+        store.event(
+          "operation.requested",
+          { id: op.id, kind },
+          s.projectId,
+          s.id,
+        );
+        return op;
+      }
       const e = env(s.id);
       store.put("environments", {
         ...e,
@@ -145,6 +160,29 @@ export function createOperations(store: Store, domain: Domain) {
   function claim() {
     for (const op of store.all("operations", { status: "queued" })) {
       const s = store.require("sessions", op.sessionId);
+      if (op.kind === "repository-read") {
+        if (
+          store
+            .all("operations", { status: "running" })
+            .filter((x) => x.kind === "repository-read").length >= 2
+        )
+          continue;
+        const p = store.get("projects", op.input.projectId as string);
+        if (
+          !p ||
+          p.ownerId !== s.ownerId ||
+          !p.repositories.some(
+            (r) =>
+              r.id === op.input.repositoryId && r.remote === op.input.remote,
+          )
+        ) {
+          finish(op, {
+            status: "failed",
+            error: "Repository configuration changed; prepare a new read",
+          });
+          continue;
+        }
+      }
       if (!allowed(op.kind, s)) {
         // The session changed hands since the request: tell the owner.
         if (
@@ -167,10 +205,11 @@ export function createOperations(store: Store, domain: Domain) {
         status: "running",
         ...grantLease(),
       });
-      store.put("environments", {
-        ...env(op.sessionId),
-        operation: { id: op.id, kind: op.kind, status: "running" },
-      });
+      if (op.kind !== "repository-read")
+        store.put("environments", {
+          ...env(op.sessionId),
+          operation: { id: op.id, kind: op.kind, status: "running" },
+        });
       store.event(
         "operation.started",
         { id: op.id },
@@ -202,6 +241,17 @@ export function createOperations(store: Store, domain: Domain) {
         409,
       );
       requireLease(op, token, "Operation");
+      if (op.kind === "repository-read" && outcome.status === "succeeded") {
+        const result = repositoryReadSnapshotSchema.parse(outcome.result);
+        ensure(
+          result.projectId === op.input.projectId &&
+            result.repositoryId === op.input.repositoryId &&
+            result.remote === op.input.remote,
+          "Repository read result does not match its source",
+          409,
+        );
+        outcome = { ...outcome, result };
+      }
       finish(op, outcome);
       return { ok: true as const };
     });
@@ -227,7 +277,17 @@ export function createOperations(store: Store, domain: Domain) {
       ...releasedLease,
       status: outcome.status,
       error,
+      result: outcome.result,
     });
+    if (op.kind === "repository-read") {
+      store.event(
+        "operation.completed",
+        { id: op.id, status: outcome.status },
+        op.projectId,
+        op.sessionId,
+      );
+      return;
+    }
     const s = store.require("sessions", op.sessionId);
     const current = env(s.id);
     const reported: Partial<EnvironmentReport> = outcome.environment

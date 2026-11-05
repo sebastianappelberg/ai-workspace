@@ -106,3 +106,40 @@ if (process.platform !== "win32") {
   test("native file helper never follows a concurrently swapped directory link", () =>
     sessionFileRace(200));
 }
+
+test("Workspace code helper reads live source in a read-only installed helper container", async () => {
+  const { sessionCode } = await import("../../server/files.ts");
+  const { codeQuerySchema } = await import("../../server/protocol.ts");
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-code-helper-"));
+  try {
+    writeFileSync(resolve(root, "new.ts"), "untracked needle\n");
+    const read = await sessionCode(
+      root,
+      codeQuerySchema.parse({ action: "read", path: "new.ts" }),
+      helper,
+    );
+    assert.equal(read.content, "untracked needle\n");
+    const search = await sessionCode(
+      root,
+      codeQuerySchema.parse({
+        action: "search",
+        path: "new.ts",
+        query: "needle",
+      }),
+      helper,
+    );
+    assert.equal((search.matches as any[])[0].line, 1);
+    const tree = await sessionCode(
+      root,
+      codeQuerySchema.parse({ action: "tree" }),
+      helper,
+    );
+    assert.ok((tree.entries as any[]).some((e) => e.path === "new.ts"));
+    assert.equal(
+      readFileSync(resolve(root, "new.ts"), "utf8"),
+      "untracked needle\n",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

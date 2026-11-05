@@ -20,6 +20,7 @@ import {
 } from "./validation.ts";
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
+import { proposalActions, proposalFormat } from "../shared/workspace.ts";
 import type {
   Artifact,
   ArtifactVersion,
@@ -63,6 +64,138 @@ const empty = z.object({});
 const revision = z.string().regex(/^[a-f0-9]{40,64}$/);
 const leased = { leaseToken: z.string().min(1).max(200) };
 const harness = z.enum(["codex", "claude"]);
+export const workspaceProposalSchema = z
+  .object({
+    format: z.literal(proposalFormat),
+    action: z.enum(
+      Object.keys(proposalActions) as [
+        keyof typeof proposalActions,
+        ...(keyof typeof proposalActions)[],
+      ],
+    ),
+    input: z.record(z.string(), z.unknown()),
+    reason: z.string().max(20_000).optional(),
+  })
+  .strict();
+export const proposalApplySchema = z
+  .object({ requestId: idSchema, expectedVersionId: idSchema })
+  .strict();
+const repositoryRefName = branchNameSchema
+  .min(1)
+  .max(200)
+  .refine(
+    (v) =>
+      !v.includes("..") &&
+      !v.includes("@{") &&
+      !v.endsWith(".") &&
+      !/[\u0000-\u0020\u007f]/.test(v) &&
+      v
+        .split("/")
+        .every((p) => p && !p.startsWith(".") && !p.endsWith(".lock")),
+    "Invalid repository ref",
+  );
+export const repositoryRefSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("default") }).strict(),
+  z.object({ kind: z.literal("branch"), name: repositoryRefName }).strict(),
+  z.object({ kind: z.literal("tag"), name: repositoryRefName }).strict(),
+  z.object({ kind: z.literal("commit"), sha: revision }).strict(),
+]);
+export const repositoryPrepareSchema = z
+  .object({
+    requestId: idSchema,
+    source: z
+      .object({
+        projectId: idSchema,
+        repositoryId: idSchema,
+        ref: repositoryRefSchema,
+      })
+      .strict(),
+  })
+  .strict();
+export const codeSourceSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("repository"), readId: idSchema }).strict(),
+  z
+    .object({
+      kind: z.literal("session"),
+      sessionId: idSchema,
+      revision: revision.optional(),
+    })
+    .strict(),
+]);
+export const codeQuerySchema = z
+  .object({
+    action: z.enum(["tree", "read", "search", "diff"]),
+    path: z.string().max(1000).default(""),
+    includeIgnored: z.boolean().default(false),
+    cursor: z.string().max(3000).optional(),
+    limit: z.number().int().min(1).max(200).default(200),
+    offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+    limitBytes: z.number().int().min(1).max(8000).default(8000),
+    expectedVersion: z.string().max(200).optional(),
+    query: z.string().max(256).default(""),
+    caseSensitive: z.boolean().default(true),
+    baseRevision: revision.optional(),
+  })
+  .strict()
+  .refine(
+    (q) => q.action !== "search" || (!!q.query && !/[\r\n\0]/.test(q.query)),
+    "Search needs a nonempty single-line fixed string",
+  );
+export const codeToolSchema = codeQuerySchema.safeExtend({
+  source: codeSourceSchema,
+});
+export type CodeQuery = z.infer<typeof codeQuerySchema>;
+export type CodeResult = Record<string, unknown>;
+export const repositoryReadOperationSchema = z
+  .object({
+    projectId: idSchema,
+    repositoryId: idSchema,
+    remote: z
+      .string()
+      .regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/),
+    ref: repositoryRefSchema,
+    connectionKey: z.string().optional(),
+  })
+  .strict();
+export interface RepositoryReadSnapshot {
+  projectId: string;
+  repositoryId: string;
+  remote: string;
+  commitSha: string;
+  rootTreeSha: string;
+  fetchedAt: string;
+}
+export const repositoryReadSnapshotSchema = z
+  .object({
+    projectId: idSchema,
+    repositoryId: idSchema,
+    remote: repositoryReadOperationSchema.shape.remote,
+    commitSha: revision,
+    rootTreeSha: revision,
+    fetchedAt: z.string().datetime(),
+  })
+  .strict();
+export const codePositionSchema = z
+  .object({
+    path: z.string().max(1000).optional(),
+    line: z.number().int().nonnegative().optional(),
+    offset: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export const repositoryInspectSchema = z.object({
+  query: codeQuerySchema,
+  source: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("session"), revision: revision.optional() }),
+    z.object({
+      kind: z.literal("repository"),
+      remote: repositoryReadOperationSchema.shape.remote,
+      commitSha: revision,
+      rootTreeSha: revision,
+      fetchedAt: z.string(),
+      readId: idSchema,
+    }),
+  ]),
+});
 
 /** What the worker reports of a session's environment; nothing runtime-internal. */
 export const environmentReportSchema = z.object({
@@ -450,7 +583,10 @@ export const appCalls = {
       defaultBranch: branchNameSchema.optional(),
     }),
   ),
-  projectDefinition: call<EnvironmentDefinition>()(
+  projectDefinition: call<
+    | EnvironmentDefinition
+    | { savedToProject: false; proposal: { id: string; artifactId: string } }
+  >()(
     "/executions/:id/project-definition",
     z.object({
       ...leased,
@@ -609,6 +745,10 @@ export interface SessionFile {
 }
 /** Application → worker, as POST /rpc with the session's current records. */
 export const workerCalls = {
+  repositoryInspect: call<CodeResult>()(
+    "repository-inspect",
+    repositoryInspectSchema,
+  ),
   configure: call<EnvironmentReport>()(
     "configure",
     z.object({ definition: definitionSchema }),
@@ -666,6 +806,7 @@ export const rpcSchema = z.object({
 
 /** Long operations the owner requests; the worker claims and runs them. */
 export const operationInputs = {
+  "repository-read": repositoryReadOperationSchema,
   prepare: empty,
   prove: z.object({ definition: definitionSchema }),
   refresh: z.object({ force: z.boolean().optional() }),

@@ -23,7 +23,7 @@ import { spawn } from "node:child_process";
 import { createServer, isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { engineDnsLauncher, engineDnsServer } from "./engine-dns.ts";
-import { sessionFile } from "./files.ts";
+import { sessionFile, sessionCode } from "./files.ts";
 import { inferDefinition } from "./infer.ts";
 import {
   hostResources,
@@ -294,12 +294,16 @@ export class Runtime {
     remote: string,
     token: string | undefined,
     fn: (mirror: string) => Promise<T>,
+    timeout?: number,
   ) {
     const mirror = this.mirror(remote);
     return this.lock(`mirror:${mirror}`, async () => {
       const mirrorGit = async (args: string[]) => {
-        const r = await remoteGit(this.run, dirname(mirror), token || "", args);
+        const runner: typeof this.run = (exe, argv, options) =>
+          this.run(exe, argv, { ...options, ...(timeout && { timeout }) });
+        const r = await remoteGit(runner, dirname(mirror), token || "", args);
         if (r.code) throw new Error(remoteGitError(r, token));
+        return r.stdout;
       };
       mkdirSync(dirname(mirror), { recursive: true, mode: 0o700 });
       // Windows refuses to rename a directory while a scanner or indexer
@@ -325,7 +329,7 @@ export class Runtime {
           "+refs/heads/*:refs/heads/*",
           "+refs/tags/*:refs/tags/*",
         ]);
-        // A renamed default branch leaves HEAD dangling; start over.
+        // Repair a renamed default without discarding objects pinned by reads.
         const head = await this.run("git", [
           "--git-dir",
           mirror,
@@ -334,7 +338,25 @@ export class Runtime {
           "--quiet",
           "HEAD",
         ]);
-        if (head.code) await remove();
+        if (head.code) {
+          const remoteHead = await mirrorGit([
+            "ls-remote",
+            "--symref",
+            remote,
+            "HEAD",
+          ]);
+          const branch = /^ref: (refs\/heads\/[^\r\n]+)\s+HEAD$/m.exec(
+            remoteHead,
+          )?.[1];
+          if (branch)
+            await mirrorGit([
+              "--git-dir",
+              mirror,
+              "symbolic-ref",
+              "HEAD",
+              branch,
+            ]);
+        }
       }
       if (!existsSync(complete)) {
         await mirrorGit(["clone", "--bare", remote, mirror]);
@@ -2836,6 +2858,20 @@ export class Runtime {
       ? { image: this.config.image, user: runtimeUser, runtime: this.name(id) }
       : undefined;
   }
+  codeFiles(
+    id: string,
+    query: import("./protocol.ts").CodeQuery,
+    extra: {
+      files?: string[];
+      position?: { path?: string; line?: number };
+    } = {},
+  ) {
+    return sessionCode(
+      this.repo(id),
+      { ...query, ...extra },
+      this.fileHelper(id),
+    );
+  }
   async checkpoint(id: string, label: string, message?: string) {
     return this.lock(id, async () => {
       const merging = await this.mergeHead(id);
@@ -2961,6 +2997,8 @@ export class Runtime {
       "diff",
       "--no-ext-diff",
       "--no-textconv",
+      // Keep nested session-controlled config out of host-side dirty checks.
+      "--ignore-submodules=dirty",
       s.baseRevision,
       "--",
       ".",

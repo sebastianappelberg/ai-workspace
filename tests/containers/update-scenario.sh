@@ -75,7 +75,7 @@ update() { bash /origin/deploy/update.sh "$@" > /state/out 2>&1; }
 current() { cat /opt/ai-workspace/current/.revision; }
 notice() { python3 -c 'import json,sys; n=json.load(open("/var/lib/ai-workspace/host-update.json")); print(n["status"], n["revision"][:7], n["message"])'; }
 # A failure's step, origin and output, which the fix session starts from.
-failure() { python3 -c 'import json,sys; n=json.load(open("/var/lib/ai-workspace/host-update.json")); print(n.get("step"), n.get("remote"), n.get("log", "").strip())'; }
+failure() { python3 -c 'import json,sys; n=json.load(open("/var/lib/ai-workspace/host-update.json")); print(" ".join(str(v) for v in (n.get("step"), n.get("remote"), n.get("log", "").strip())).rstrip())'; }
 
 update --now || { cat /state/out; fail 'first deployment'; }
 [[ $(current) == "$a" ]] || fail 'first release is not current'

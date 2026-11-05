@@ -231,7 +231,8 @@ export async function runTool(
   return {
     body: {
       ...environmentReport(result),
-      savedToProject: true,
+      savedToProject: !attempt.saved?.proposal,
+      ...(attempt.saved?.proposal && { proposal: attempt.saved.proposal }),
       validation: attempt.saved,
     },
   };

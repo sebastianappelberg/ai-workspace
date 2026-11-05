@@ -97,6 +97,60 @@ let commits = 0;
 const dataResets: string[] = [];
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
+    if (op === "repository-inspect") {
+      const q = input.query;
+      const provenance = {
+        sessionId: session.id,
+        immutable: false,
+        headSha: e.revision,
+        observedAt: new Date().toISOString(),
+      };
+      if (q.action === "read") {
+        const file = files.get(q.path);
+        if (!file) throw new Error("File not found");
+        return {
+          path: q.path,
+          content: file.content,
+          fileVersion: file.version,
+          eof: true,
+          provenance,
+        };
+      }
+      if (q.action === "tree")
+        return {
+          entries: [...files].map(([path]) => ({
+            path,
+            type: "file",
+            untracked: unsaved.has(path),
+          })),
+          complete: true,
+          provenance,
+        };
+      if (q.action === "search")
+        return {
+          matches: [...files].flatMap(([path, file]) =>
+            file.content.includes(q.query)
+              ? [
+                  {
+                    path,
+                    line: 1,
+                    text: file.content,
+                    fileVersion: file.version,
+                  },
+                ]
+              : [],
+          ),
+          complete: true,
+          provenance,
+        };
+      return {
+        content: [...unsaved]
+          .map((path) => `New file: ${path}\n${files.get(path)?.content}`)
+          .join("\n"),
+        complete: true,
+        provenance,
+      };
+    }
     if (op === "prepare" || op === "prepare-manual")
       return {
         status: "ready",
@@ -179,7 +233,8 @@ const gateway: Gateway = {
     }
     if (op === "write") {
       const old = files.get(input.path);
-      if (old?.version !== input.version) throw new Error("Stale write");
+      if ((old?.version ?? "missing") !== input.version)
+        throw new Error("Stale write");
       const f = { content: input.content, version: String(Date.now()) };
       files.set(input.path, f);
       unsaved.add(input.path);
