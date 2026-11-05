@@ -2,7 +2,8 @@
 # Runs deploy/update.sh as root in a disposable container against stubbed
 # systemd, npm, health checks and SQLite, through a first deployment, an
 # unchanged main, a failing build, a release that migrates data and never
-# becomes healthy, and a good release. /deploy holds the code under test.
+# becomes healthy, a good release, and presses of Update now. /deploy holds the
+# code under test.
 set -euo pipefail
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p /stub /state
@@ -25,7 +26,9 @@ case $1 in
             fi
         done ;;
     stop) for unit in "${@:2}"; do rm -f "/state/active-$unit"; done ;;
-    kill) rm -f /state/active-ai-workspace-worker ;;
+    kill)
+        cp /var/lib/ai-workspace/host-update.json /state/notice-while-draining
+        rm -f /state/active-ai-workspace-worker ;;
     *) ;;
 esac
 EOF
@@ -36,6 +39,7 @@ release=$(readlink -f /opt/ai-workspace/current)
 EOF
 cat > /stub/npm <<'EOF'
 #!/usr/bin/env bash
+cp /var/lib/ai-workspace/host-update.json /state/notice-while-building
 [[ ! -e FAILS_BUILD ]] || { echo 'not ok 1 - the build fixture fails'; exit 1; }
 EOF
 cat > /stub/runuser <<'EOF'
@@ -84,6 +88,8 @@ update --now || { cat /state/out; fail 'first deployment'; }
 [[ -e /state/active-ai-workspace && -e /state/active-ai-workspace-worker ]] || fail 'services not started'
 grep -q '^enable --quiet ai-workspace ai-workspace-worker caddy ai-workspace-update.timer' /state/systemctl.log || fail 'units not enabled'
 [[ -f /etc/systemd/system/ai-workspace-update.timer && -f /etc/caddy/Caddyfile ]] || fail 'units not installed'
+[[ -f /etc/systemd/system/ai-workspace-update.path ]] || fail 'the button unit was not installed'
+grep -q '^enable --now --quiet ai-workspace-update.path' /state/systemctl.log || fail 'the button unit was not enabled'
 
 : > /state/systemctl.log
 update || fail 'unchanged main'
@@ -117,8 +123,132 @@ update || { cat /state/out; fail 'a good release'; }
 for n in 1 2 3; do echo "$n" > /origin/change; commit more > /dev/null; update || fail 'later release'; done
 (( $(find /opt/ai-workspace/releases -mindepth 1 -maxdepth 1 | wc -l) == 3 )) || fail 'old releases were not pruned'
 
+request=/var/lib/ai-workspace/workbench/update-requested
+status() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"], json.load(open(sys.argv[1]))["message"])' "$1"; }
+head=$(current)
+
+# The notice shows each step of an update while the application still runs.
+echo progress > /origin/change; e=$(commit progress)
+update || fail 'an update with progress'
+[[ $(status /state/notice-while-building) == "running Building and testing ${e:0:7}…" ]] || fail "building: $(status /state/notice-while-building)"
+[[ $(status /state/notice-while-draining) == "running ${e:0:7} passed its tests."* ]] || fail "draining: $(status /state/notice-while-draining)"
+head=$e
+
+# A timer run with nothing to do leaves the last notice alone; a press answers.
+before=$(notice)
+update || fail 'a timer run on an unchanged main'
+[[ $(notice) == "$before" ]] || fail "a timer run changed the notice: $(notice)"
+touch "$request"
+: > /state/systemctl.log
+update || fail 'a press on an unchanged main'
+[[ ! -e $request ]] || fail 'the request was not consumed'
+[[ $(notice) == "current ${head:0:7} Already up to date: main is still at ${head:0:7}." ]] || fail "unchanged press: $(notice)"
+[[ ! -s /state/systemctl.log ]] || fail 'an unchanged press touched services'
+
+# A press deploys a moved main, and retries a revision that failed.
+touch /origin/FAILS_BUILD
+f=$(commit 'broken again')
+update && fail 'a failing build succeeded'
+update || fail 'a timer run on a failed revision'
+grep -q 'which failed before' /state/out || fail 'a failed revision was rebuilt by the timer'
+rm /origin/FAILS_BUILD
+echo moved > /origin/change; g=$(commit 'moved')
+touch "$request"
+update || { cat /state/out; fail 'a press on a moved main'; }
+[[ $(current) == "$g" ]] || fail 'a press did not deploy main'
+[[ ! -e $request ]] || fail 'the deploying press was not consumed'
+head=$g
+touch /origin/FAILS_BUILD
+h=$(commit 'still broken')
+update && fail 'a failing build succeeded'
+touch "$request"
+update && fail 'a pressed retry of a failing build succeeded'
+grep -q 'which failed before' /state/out && fail 'a press did not retry a failed revision'
+[[ $(failure) == "test /origin not ok 1 - the build fixture fails" ]] || fail "pressed retry: $(failure)"
+rm /origin/FAILS_BUILD
+i=$(commit 'fixed')
+update || fail 'the fixed release'
+head=$i
+
+# A press that cannot fetch says so; a timer run stays quiet about it.
+git -C /opt/ai-workspace/source remote set-url origin /nowhere
+before=$(notice)
+update && fail 'a timer run fetched from nowhere'
+[[ $(notice) == "$before" ]] || fail "a failed timer fetch changed the notice: $(notice)"
+touch "$request"
+update && fail 'a press fetched from nowhere'
+[[ $(notice) == "failed ${head:0:7} Could not fetch main, so the workbench stays on ${head:0:7}." ]] || fail "failed fetch: $(notice)"
+python3 -c 'import json; assert json.load(open("/var/lib/ai-workspace/host-update.json"))["step"] == "fetch"' || fail 'the failed fetch names no step'
+git -C /opt/ai-workspace/source remote set-url origin /origin
+
+# A step that stops without reporting does not leave progress on screen.
+echo unexpected > /origin/change; j=$(commit unexpected)
+mv /opt/ai-workspace/releases /opt/ai-workspace/releases.away
+: > /opt/ai-workspace/releases
+update && fail 'an update without a releases directory succeeded'
+rm /opt/ai-workspace/releases
+mv /opt/ai-workspace/releases.away /opt/ai-workspace/releases
+[[ $(notice) == "failed ${j:0:7} The update stopped unexpectedly"* ]] || fail "unexpected stop: $(notice)"
+# A progress notice that outlived its run, as after a reboot, is closed.
+update || fail 'the update after an unexpected stop'
+head=$j
+python3 - <<'PY'
+import json
+path = "/var/lib/ai-workspace/host-update.json"
+notice = json.load(open(path))
+notice.update(status="running", message="Preparing…", at="2026-01-01T00:00:00+00:00")
+json.dump(notice, open(path, "w"))
+PY
+update || fail 'a run after an interrupted one'
+[[ $(notice) == "skipped ${head:0:7} The last update was interrupted before it finished." ]] || fail "interrupted: $(notice)"
+
+# The running release's updater sets up the unit an older updater did not.
+rm /etc/systemd/system/ai-workspace-update.path
+: > /state/systemctl.log
+update || fail 'setting up the button unit'
+[[ -f /etc/systemd/system/ai-workspace-update.path ]] || fail 'the first rollout did not install the unit'
+grep -q '^enable --now --quiet ai-workspace-update.path' /state/systemctl.log || fail 'the first rollout did not enable the unit'
+
+# Rolling back to a release from before the unit existed still finishes.
+git -C /origin rm -q deploy/ai-workspace-update.path
+k=$(commit 'a release from before the button')
+update || { cat /state/out; fail 'a release without the unit'; }
+git -C /origin checkout -q HEAD~1 -- deploy/ai-workspace-update.path
+touch /origin/UNHEALTHY
+l=$(commit 'never starts')
+update && fail 'an unhealthy release succeeded'
+[[ $(current) == "$k" ]] || { cat /state/out; fail 'the rollback to a release without the unit did not finish'; }
+[[ $(notice) == "failed ${l:0:7} Update to ${l:0:7} did not start and was rolled back to ${k:0:7}." ]] || fail "rollback: $(notice)"
+[[ -e /state/active-ai-workspace && -e /state/active-ai-workspace-worker ]] || fail 'the rollback did not restart the services'
+rm /origin/UNHEALTHY
+m=$(commit 'good again')
+update || fail 'the release after the rollback'
+head=$m
+
+# A press during another update waits for the lock; a timer run leaves.
+exec 8> /var/lib/ai-workspace-update/lock
+flock 8
+update || fail 'a timer run during an update'
+grep -q 'Another update is running' /state/out || fail 'a timer run waited for the lock'
+touch "$request"
+update & waiting=$!
+/bin/sleep 1
+kill -0 "$waiting" 2>/dev/null || fail 'a press did not wait for the lock'
+[[ -e $request ]] || fail 'a waiting press lost its request'
+flock -u 8
+exec 8>&-
+wait "$waiting" || fail 'the press that waited'
+[[ ! -e $request ]] || fail 'the press that waited kept its request'
+[[ $(notice) == "current ${head:0:7} "* ]] || fail "the press that waited: $(notice)"
+
 touch /var/lib/ai-workspace/workbench/updates-paused
 echo paused > /origin/change; commit paused > /dev/null
 update || fail 'paused update'
 grep -q 'Updates are paused' /state/out || fail 'updates were not paused'
+[[ $(current) == "$head" ]] || fail 'a paused update deployed'
+touch "$request"
+update || fail 'a press while paused'
+[[ ! -e $request ]] || fail 'a press while paused kept its request'
+[[ $(notice) == "skipped ${head:0:7} Updates are paused, so the workbench stays on ${head:0:7}." ]] || fail "paused press: $(notice)"
+[[ $(current) == "$head" ]] || fail 'a press overrode the pause'
 echo PASS

@@ -102,8 +102,8 @@ process.on("message", (message: any) => {
   else if (message?.type === "host-update") hostNotice(message.notice);
 });
 // A hosted installation's updater (deploy/update.sh) leaves its latest notice
-// here: before it starts the application, or while the running release stays
-// because an update failed.
+// here: its progress, what it did before starting the application, or why the
+// running release stays. It runs at the owner's request too, so look often.
 function readHostNotice(file: string) {
   try {
     const notice = JSON.parse(readFileSync(file, "utf8"));
@@ -117,5 +117,5 @@ function readHostNotice(file: string) {
 const noticeFile = process.env.HOST_NOTICE_FILE;
 if (noticeFile) {
   readHostNotice(noticeFile);
-  setInterval(() => readHostNotice(noticeFile), 60_000).unref();
+  setInterval(() => readHostNotice(noticeFile), 5_000).unref();
 }

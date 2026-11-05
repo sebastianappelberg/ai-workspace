@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Keeps a hosted installation on its repository's main. The timer runs this
-# every half hour: when main moved, it builds and tests the new revision as
+# every half hour, and the owner's Update now button starts it through
+# ai-workspace-update.path: when main moved, it builds and tests the new revision as
 # the application user, updates the pinned host tools, lets running agent
 # turns finish, switches releases and checks health. Anything that fails
 # before the switch leaves the running release alone; a release that does
 # not become healthy is rolled back with its data. The worker keeps the agent
 # image and harness CLIs current itself.
 #
-#   bash update.sh                 follow main (what the timer runs)
+#   bash update.sh                 follow main (what the timer and the button run)
 #   bash update.sh --now           also retry a revision that failed before
 #   bash update.sh --source DIR    deploy a reviewed checkout instead
 set -euo pipefail
@@ -18,6 +19,10 @@ state=/var/lib/ai-workspace-update
 data=/var/lib/ai-workspace/workbench
 notice_file=/var/lib/ai-workspace/host-update.json
 database=$data/workbench.sqlite
+# Left by the application when the owner presses Update now. It counts as
+# --now, and every press gets an answer in the notice. Only its existence
+# matters: the application owns this directory, so nothing here reads it.
+request=$data/update-requested
 manual='' now=false
 while (( $# )); do
     case $1 in
@@ -28,14 +33,19 @@ while (( $# )); do
 done
 install -d -m 0700 "$state"
 exec 9> "$state/lock"
-flock -n 9 || { echo 'Another update is running.'; exit 0; }
-# The owner can pause updates; a reviewed checkout is still deployed on request.
-if [[ -z $manual && -e $data/updates-paused ]]; then echo 'Updates are paused.'; exit 0; fi
+# A request waits its turn: leaving now would keep it on disk and start this
+# service again at once. The timer has another chance in half an hour.
+if [[ -z $manual && -e $request ]]; then
+    flock 9
+else
+    flock -n 9 || { echo 'Another update is running.'; exit 0; }
+fi
 
 log() { echo "[update] $*"; }
 # A failure names its step and keeps the tail of its output, so the workbench
 # can start a session in the project of this origin that fixes it.
 notice() { # status revision message [step] [output file]
+    [[ $1 == running ]] && in_progress=true || in_progress=false
     python3 - "$notice_file" "$1" "$2" "$3" "${4:-}" "${5:-}" "$(git_source remote get-url origin 2>/dev/null || true)" <<'PY'
 import json, os, re, shutil, sys, datetime
 path, status, revision, message, step, output, remote = sys.argv[1:]
@@ -77,14 +87,59 @@ git_source() {
     fi
 }
 
+# The unit behind the Update now button. A rollback can return to a release
+# that predates it, so a missing file is fine and it is not in switch's list.
+# The running release's updater sets it up even if main has not moved since
+# an older updater deployed that release.
+request_unit() {
+    local unit=$1/deploy/ai-workspace-update.path target=/etc/systemd/system/ai-workspace-update.path
+    [[ -f $unit ]] && ! cmp -s "$unit" "$target" || return 0
+    install -m 0644 "$unit" "$target" && systemctl daemon-reload \
+        && systemctl enable --now --quiet ai-workspace-update.path
+}
+
 current=$(readlink -f /opt/ai-workspace/current 2>/dev/null || true)
 running_revision=$(cat "$current/.revision" 2>/dev/null || true)
+here=${running_revision:-0000000}
+# A progress notice that ends without a result would stay on screen.
+in_progress=false
+finish() {
+    local code=$?
+    if [[ $in_progress == true ]]; then
+        notice failed "${revision:-$here}" "The update stopped unexpectedly (exit code $code); see journalctl -u ai-workspace-update." host || true
+    fi
+}
+trap finish EXIT
+# This run holds the lock, so a notice still in progress outlived its run (a reboot, say).
+if grep -qs '"status": "running"' "$notice_file"; then
+    notice skipped "$here" "The last update was interrupted before it finished."
+fi
+[[ -z $current ]] || request_unit "$current" || log 'Could not set up the Update now button.'
+requested=false
+if [[ -z $manual && -e $request ]]; then
+    requested=true now=true
+    rm -f "$request"
+fi
+# The owner can pause updates; a reviewed checkout is still deployed on request.
+if [[ -z $manual && -e $data/updates-paused ]]; then
+    echo 'Updates are paused.'
+    [[ $requested != true ]] || notice skipped "$here" "Updates are paused, so the workbench stays on ${here:0:7}."
+    exit 0
+fi
 if [[ -n $manual ]]; then
     revision=$(git -C "$manual" rev-parse HEAD 2>/dev/null || echo 0000000)
 else
-    git_source fetch --quiet origin main
+    [[ $requested != true ]] || notice running "$here" 'Checking main for updates…'
+    if ! git_source fetch --quiet origin main 2> "$state/fetch.log"; then
+        cat "$state/fetch.log" >&2
+        [[ $requested != true ]] || notice failed "$here" "Could not fetch main, so the workbench stays on ${here:0:7}." fetch "$state/fetch.log"
+        exit 1
+    fi
     revision=$(git_source rev-parse FETCH_HEAD)
-    if [[ $revision == "$running_revision" ]]; then exit 0; fi
+    if [[ $revision == "$running_revision" ]]; then
+        [[ $requested != true ]] || notice current "$revision" "Already up to date: main is still at ${revision:0:7}."
+        exit 0
+    fi
     if [[ $now != true && $revision == "$(cat "$state/failed-revision" 2>/dev/null)" ]]; then
         log "Main is still at ${revision:0:7}, which failed before; waiting for a newer revision."
         exit 0
@@ -94,6 +149,7 @@ short=${revision:0:7}
 release_id=$(date -u +%Y%m%dT%H%M%S%NZ)-$short
 release="$releases/$release_id"
 log "Preparing $short as $release_id."
+notice running "$revision" "Preparing $short…"
 install -d -m 0755 "$releases"
 mkdir "$release"
 if [[ -n $manual ]]; then
@@ -119,6 +175,7 @@ source "$release/deploy/lib.sh"
 previous_node=$(readlink /opt/node 2>/dev/null || true)
 install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed." host
 chown -R workspace:workspace "$release"
+notice running "$revision" "Building and testing $short…"
 # shellcheck disable=SC2016 # $1 expands in the inner shell.
 if ! runuser -u workspace -- sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
     tail -40 "$state/build.log" >&2
@@ -134,9 +191,11 @@ build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_
 # Agent turns finish first: the worker claims nothing new and exits when idle.
 if systemctl is-active --quiet ai-workspace-worker; then
     log 'Waiting for running agent turns to finish…'
+    notice running "$revision" "$short passed its tests. Waiting for running agent turns to finish before restarting…"
     systemctl kill --kill-whom=main --signal=SIGUSR2 ai-workspace-worker
     while systemctl is-active --quiet ai-workspace-worker; do sleep 5; done
 fi
+notice running "$revision" "Restarting on $short…"
 # A worker that crashed while draining may be restarting; its turns resume later.
 systemctl stop ai-workspace-worker ai-workspace 2>/dev/null || true
 version_before=$(data_version)
@@ -149,6 +208,7 @@ switch() {
         /etc/systemd/system/
     install -m 0644 "$1/deploy/Caddyfile" /etc/caddy/Caddyfile
     systemctl daemon-reload
+    request_unit "$1" || log 'Could not set up the Update now button.'
 }
 switch "$release"
 # The application shows the latest notice from the moment it starts.

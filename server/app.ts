@@ -15,6 +15,7 @@ import {
 } from "./actions.ts";
 import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
+import { hostStatus, requestHostUpdate } from "./host-update.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
   authentication,
@@ -284,8 +285,19 @@ export function createApp(
     });
   };
   app.get("/api/state", (c) =>
-    c.json({ ...actions.state(owner(c)), logins: [...logins.values()] }),
+    c.json({
+      ...actions.state(owner(c)),
+      logins: [...logins.values()],
+      host: hostStatus(config),
+    }),
   );
+  // Only the owner's browser presses this: no agent tool reaches it, so text in
+  // a session cannot restart production.
+  app.post("/api/host/update", (c) => {
+    requestHostUpdate(config);
+    store.event("host.updated", {});
+    return c.json({ requested: true }, 202);
+  });
   app.get("/api/projects", (c) =>
     c.json(
       store.list("projects", {

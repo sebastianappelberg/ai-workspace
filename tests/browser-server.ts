@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
@@ -290,6 +296,8 @@ const config = {
   devAuth: true,
   dataDir: root,
   workerToken: "browser-worker",
+  hostUpdates: true,
+  hostRevision: "c0ffee0".padEnd(40, "0"),
 };
 let githubOutput: ((chunk: string) => void) | undefined,
   authorizeGithub: (() => void) | undefined,
@@ -642,6 +650,16 @@ app.post("/api/test/session-event", async (c) => {
   store.event(type, { id: s.id }, s.projectId, s.id);
   return c.json({ ok: true });
 });
+// What deploy/update.sh and an owner on the server do to these files.
+app.post("/api/test/host-updater", async (c) => {
+  const { paused, pickUp } = await c.req.json();
+  const pause = resolve(root, "updates-paused"),
+    request = resolve(root, "update-requested");
+  if (paused) writeFileSync(pause, "");
+  if (pickUp) rmSync(request, { force: true });
+  store.event("host.updated", {});
+  return c.json({ requested: existsSync(request) });
+});
 // What the launcher reports over IPC when it updates its own checkout.
 app.post("/api/test/host-update", async (c) => {
   const sessionId = app.hostNotice(await c.req.json());
@@ -666,6 +684,8 @@ app.post("/api/test/reset", async (c) => {
   while (operating) await new Promise((done) => setTimeout(done, 10));
   for (const restore of seeded) restore();
   ensureSetupCode(setupDir);
+  rmSync(resolve(root, "updates-paused"), { force: true });
+  rmSync(resolve(root, "update-requested"), { force: true });
   files.clear();
   for (const [path, file] of initialFiles) files.set(path, { ...file });
   previewVersion = 0;

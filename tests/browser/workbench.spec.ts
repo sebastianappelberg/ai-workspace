@@ -4226,6 +4226,258 @@ test("the workspace reports updates of its own checkout until dismissed", async 
   await page.reload();
   await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
 });
+test("reloading after a workbench update clears its notice", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "abc1234",
+      message: "Workbench updated to abc1234.",
+      at: new Date().toISOString(),
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench updated to abc1234." });
+  await banner.getByRole("button", { name: "Reload" }).click();
+  await page.waitForLoadState();
+  await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
+  await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
+});
+test("a page that opened on the updated release has nothing to reload", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "c0ffee0".padEnd(40, "0"),
+      message: "Workbench updated to c0ffee0.",
+      at: new Date().toISOString(),
+    },
+  });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
+  await expect(page.getByText("Workbench updated to c0ffee0.")).toBeHidden();
+});
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 700 },
+]) {
+  test(`the workbench update notice moves nothing on a ${viewport.width}px screen`, async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    const main = page.locator(".main");
+    const content = main.locator("> *").first();
+    await expect(content).toBeVisible();
+    const before = await content.boundingBox();
+    // The page neither grows under the notice nor gains a sideways scroll.
+    const scroll = () =>
+      page.evaluate(() => ({
+        height: document.querySelector(".main")!.scrollHeight,
+        wide: document.documentElement.scrollWidth > window.innerWidth,
+      }));
+    const scrolled = await scroll();
+    await request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: {
+        status: "updated",
+        revision: "abc1234",
+        message: "Workbench updated to abc1234.",
+        at: new Date().toISOString(),
+      },
+    });
+    const banner = page.getByRole("status").filter({ hasText: "abc1234" });
+    await expect(banner).toBeVisible();
+    // Measures the page beneath it, whichever element comes first now.
+    const after = await main
+      .locator("> :not(.host-banner-anchor)")
+      .first()
+      .boundingBox();
+    expect(after).toEqual(before);
+    const box = (await banner.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+    expect(await scroll()).toEqual(scrolled);
+    expect(scrolled.wide).toBe(false);
+    // On a phone it stays clear of the header's menu button.
+    const menu = page.getByRole("button", { name: "Open menu" });
+    if (await menu.isVisible()) {
+      const button = (await menu.boundingBox())!;
+      expect(box.y).toBeGreaterThanOrEqual(button.y + button.height);
+    }
+  });
+}
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 780 },
+]) {
+  test(`the workbench update notice covers no session controls on a ${viewport.width}px screen`, async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    const menu = page.getByRole("button", { name: "Open menu" });
+    if (await menu.isVisible()) await menu.click();
+    await page.getByText("Think through a writing tool").first().click();
+    const header = page.locator(".session-header");
+    await expect(header).toBeVisible();
+    await request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: {
+        status: "failed",
+        revision: "def5678",
+        message:
+          "Update to def5678 did not start: Its build or tests failed. The workbench keeps running c0ffee0.",
+        at: new Date().toISOString(),
+        step: "build",
+        remote: "https://github.com/fixture/not-a-project",
+        log: "error TS2304",
+      },
+    });
+    const banner = page
+      .getByRole("status")
+      .filter({ hasText: "Update to def5678" });
+    const action = banner.getByRole("button", { name: "Open fix session" });
+    await expect(action).toBeVisible();
+    const box = (await banner.boundingBox())!;
+    // Below the header, and clear of the panel tabs beside or beneath it.
+    const bottom = (await header.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(bottom.y + bottom.height);
+    const tab = (await page
+      .getByText("Preview", { exact: true })
+      .locator("visible=true")
+      .first()
+      .boundingBox())!;
+    const clear = box.x + box.width <= tab.x || box.y >= tab.y + tab.height;
+    expect(clear, `${JSON.stringify(box)} covers ${JSON.stringify(tab)}`).toBe(
+      true,
+    );
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+    // Its action stays on one line.
+    expect((await action.boundingBox())!.height).toBeLessThan(36);
+    expect(
+      await action.evaluate(
+        (button) => button.scrollWidth <= button.clientWidth,
+      ),
+    ).toBe(true);
+  });
+}
+test("an update's progress stays in Settings until it needs something", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const notice = (data: object) =>
+    request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: { revision: "abc1234", at: new Date().toISOString(), ...data },
+    });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.locator(".system-settings");
+  const banner = page.locator(".host-banner");
+  for (const [status, message] of [
+    ["running", "Building and testing abc1234…"],
+    ["running", "abc1234 passed its tests. Waiting for running agent turns…"],
+    ["current", "Already up to date: main is still at abc1234."],
+    ["skipped", "Updates are paused, so the workbench stays on abc1234."],
+  ]) {
+    await notice({ status, message });
+    await expect(settings).toContainText(message);
+    await expect(banner).toHaveCount(0);
+  }
+  await notice({ status: "updated", message: "Workbench updated to abc1234." });
+  await expect(settings).toContainText("Workbench updated to abc1234.");
+  await expect(banner).toContainText("Workbench updated to abc1234.");
+  await expect(banner.getByRole("button", { name: "Reload" })).toHaveCount(1);
+  await notice({
+    status: "failed",
+    message: "Could not fetch main, so the workbench stays on abc1234.",
+    step: "fetch",
+  });
+  await expect(banner).toContainText("Could not fetch main");
+});
+test("a local installation still hears why its update was skipped", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  // The local launcher has no Update now button, so only the header can say it.
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const { host: _host, ...state } = await response.json();
+    await route.fulfill({ response, json: state });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Settings", exact: true }),
+  ).toBeVisible();
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "skipped",
+      revision: "abc1234",
+      message:
+        "Workbench update to abc1234 skipped: the host checkout has local changes.",
+      at: new Date().toISOString(),
+    },
+  });
+  await expect(page.locator(".host-banner")).toContainText("local changes");
+});
+test("Update now asks the installation to update and shows what it is running", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  const settings = page.locator(".system-settings");
+  await expect(settings).toContainText("Running c0ffee0.");
+  await settings.getByRole("button", { name: "Update now" }).click();
+  const requested = settings.getByRole("button", { name: "Update requested" });
+  await expect(requested).toBeDisabled();
+  const updater = (data: object) =>
+    request.post("/api/test/host-updater", {
+      headers: { origin: baseURL! },
+      data,
+    });
+  expect(await (await updater({})).json()).toEqual({ requested: true });
+  // The updater picks it up and answers, and the button can be pressed again.
+  await updater({ pickUp: true });
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "current",
+      revision: "c0ffee0".padEnd(40, "0"),
+      message: "Already up to date: main is still at c0ffee0.",
+      at: new Date().toISOString(),
+    },
+  });
+  await expect(settings).toContainText("Already up to date");
+  await expect(
+    settings.getByRole("button", { name: "Update now" }),
+  ).toBeEnabled();
+  // Paused updates stay paused: the button says so instead of overriding it.
+  await updater({ paused: true });
+  await expect(
+    settings.getByRole("button", { name: "Update now" }),
+  ).toBeDisabled();
+  await expect(settings).toContainText("Updates are paused");
+});
 test("a failed workbench update opens the session that fixes it", async ({
   baseURL,
   page,

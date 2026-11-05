@@ -1,0 +1,12 @@
+[Unit]
+Description=Update the AI Workspace when its owner presses Update now
+
+[Path]
+# The application leaves this file and update.sh removes it. Root never reads
+# it, so the application can ask for an update of main but not choose its code.
+# While an update runs, the file waits; it starts another when that one ends.
+PathExists=/var/lib/ai-workspace/workbench/update-requested
+Unit=ai-workspace-update.service
+
+[Install]
+WantedBy=paths.target

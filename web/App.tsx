@@ -140,15 +140,43 @@ type State = {
   logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
   /** The latest update of the installation's own checkout. */
-  hostUpdate?: {
-    status: "updated" | "skipped" | "failed";
-    revision: string;
-    message: string;
-    at: string;
-    /** The session started to fix a failed update. */
-    sessionId?: string;
+  hostUpdate?: HostUpdate;
+  /** A hosted installation, whose owner can ask it to update now. */
+  host?: {
+    /** The revision the application runs. */
+    revision?: string;
+    paused: boolean;
+    /** Update now was pressed and the updater has not picked it up yet. */
+    requested: boolean;
   };
 };
+type HostUpdate = {
+  status: "running" | "current" | "updated" | "skipped" | "failed";
+  revision: string;
+  message: string;
+  at: string;
+  /** The session started to fix a failed update. */
+  sessionId?: string;
+};
+/**
+ * The header only speaks when there is something to do: reload or look at a
+ * failure. Settings → System shows everything else about an update.
+ */
+function showsHostUpdate(
+  update: HostUpdate,
+  seen: string,
+  /** The release this page loaded and the updater behind it, if hosted. */
+  page: { revision?: string; hosted: boolean },
+) {
+  if (update.at === seen) return false;
+  if (update.status === "running" || update.status === "current") return false;
+  // A local launcher's skip needs its checkout looked at, and it has no button.
+  if (update.status === "skipped" && page.hosted) return false;
+  // This page already loaded that release, so it has nothing to reload.
+  if (update.status === "updated" && update.revision === page.revision)
+    return false;
+  return true;
+}
 type Panel =
   | "preview"
   | "artifacts"
@@ -738,6 +766,14 @@ export default function App() {
     [toast, setToast] = useState<{ text: string; undo?: () => void }>(),
     // The sidebar's one Tab stop; arrow keys move it.
     [navFocus, setNavFocus] = useState<string>();
+  // The release this page loaded, which later states may have moved past.
+  const hostLoaded = useRef<{ revision?: string }>(undefined);
+  if (state && !hostLoaded.current)
+    hostLoaded.current = { revision: state.host?.revision };
+  const seeHostUpdate = (update: HostUpdate) => {
+    localStorage.setItem("host-update-seen", update.at);
+    setHostSeen(update.at);
+  };
   const sidebar = useRef<HTMLElement>(null),
     backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
@@ -1553,32 +1589,44 @@ export default function App() {
             )}
           </div>
         )}
-        {state?.hostUpdate && state.hostUpdate.at !== hostSeen && (
-          <div
-            role="status"
-            className={`host-banner ${state.hostUpdate.status}`}
-          >
-            <span>{state.hostUpdate.message}</span>
-            {state.hostUpdate.status === "updated" && (
-              <button onClick={() => window.location.reload()}>Reload</button>
-            )}
-            {state.hostUpdate.status === "failed" &&
-              state.hostUpdate.sessionId && (
-                <button onClick={() => choose(state.hostUpdate!.sessionId!)}>
-                  Open fix session
+        {state?.hostUpdate &&
+          showsHostUpdate(state.hostUpdate, hostSeen, {
+            ...hostLoaded.current,
+            hosted: Boolean(state.host),
+          }) && (
+            <div className="host-banner-anchor">
+              <div
+                role="status"
+                className={`host-banner ${state.hostUpdate.status}`}
+              >
+                <span>{state.hostUpdate.message}</span>
+                {state.hostUpdate.status === "updated" && (
+                  <button
+                    onClick={() => {
+                      seeHostUpdate(state.hostUpdate!);
+                      window.location.reload();
+                    }}
+                  >
+                    Reload
+                  </button>
+                )}
+                {state.hostUpdate.status === "failed" &&
+                  state.hostUpdate.sessionId && (
+                    <button
+                      onClick={() => choose(state.hostUpdate!.sessionId!)}
+                    >
+                      Open fix session
+                    </button>
+                  )}
+                <button
+                  aria-label="Dismiss workbench update notice"
+                  onClick={() => seeHostUpdate(state.hostUpdate!)}
+                >
+                  <Icon icon={X} />
                 </button>
-              )}
-            <button
-              aria-label="Dismiss workbench update notice"
-              onClick={() => {
-                localStorage.setItem("host-update-seen", state.hostUpdate!.at);
-                setHostSeen(state.hostUpdate!.at);
-              }}
-            >
-              <Icon icon={X} />
-            </button>
-          </div>
-        )}
+              </div>
+            </div>
+          )}
         {composing && state ? (
           <NewSession
             key={composing.projectId || "new"}
@@ -3998,6 +4046,39 @@ function SubscriptionLogin({
     </div>
   );
 }
+/** Runs the installation's updater now rather than at its next scheduled check. */
+function HostUpdateButton({ host }: { host: NonNullable<State["host"]> }) {
+  const [pressing, setPressing] = useState(false),
+    [error, setError] = useState("");
+  return (
+    <div className="host-update-action">
+      <button
+        disabled={pressing || host.paused || host.requested}
+        onClick={async () => {
+          setPressing(true);
+          setError("");
+          try {
+            await api("/host/update", "POST");
+          } catch (e) {
+            setError((e as Error).message);
+          } finally {
+            setPressing(false);
+          }
+        }}
+      >
+        {host.requested ? "Update requested" : "Update now"}
+      </button>
+      {host.paused ? (
+        <span className="hint">Updates are paused on this installation.</span>
+      ) : (
+        <span className="hint">
+          Tests main, waits for running agent turns, then restarts.
+        </span>
+      )}
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  );
+}
 /** What keeps this installation running and current, at a glance. */
 function SystemSettings({ state }: { state: State }) {
   const versions = (["claude", "codex"] as const)
@@ -4042,12 +4123,20 @@ function SystemSettings({ state }: { state: State }) {
             )
           )}
         </dd>
-        {state.hostUpdate && (
+        {(state.hostUpdate || state.host) && (
           <>
             <dt>Workbench</dt>
             <dd>
-              {state.hostUpdate.message}{" "}
-              <span className="hint">{when(state.hostUpdate.at)}</span>
+              {state.host?.revision && (
+                <div>Running {state.host.revision.slice(0, 7)}.</div>
+              )}
+              {state.hostUpdate && (
+                <div role="status">
+                  {state.hostUpdate.message}{" "}
+                  <span className="hint">{when(state.hostUpdate.at)}</span>
+                </div>
+              )}
+              {state.host && <HostUpdateButton host={state.host} />}
             </dd>
           </>
         )}

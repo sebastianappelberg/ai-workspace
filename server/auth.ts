@@ -80,6 +80,10 @@ export interface Config {
   previewOwner?: string;
   /** Host where a remote engine publishes preview ports. */
   publishHost?: string;
+  /** deploy/update.sh keeps this installation current, so the owner can ask it to run. */
+  hostUpdates?: boolean;
+  /** The revision of the release this application runs, on such an installation. */
+  hostRevision?: string;
 }
 // The owner's GitHub sign-in app and login, once set up in the browser.
 // Environment variables, when all set, take precedence. Deleting the file
@@ -189,7 +193,21 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dataDir,
     previewOwner: env.WORKBENCH_OWNER_TOKEN || undefined,
     publishHost: env.PUBLISH_HOST || undefined,
+    // Every hosted installation has this variable; deploy/update.sh leaves the
+    // release's revision in the working directory.
+    ...(env.HOST_NOTICE_FILE && {
+      hostUpdates: true,
+      hostRevision: releaseRevision(),
+    }),
   };
+}
+function releaseRevision() {
+  try {
+    const revision = readFileSync(".revision", "utf8").trim();
+    return /^[a-f0-9]{7,64}$/.test(revision) ? revision : undefined;
+  } catch {
+    return undefined;
+  }
 }
 /** The id the owner's records carry, the same one `authenticated` returns. */
 export const installationOwner = (config: Config) =>
