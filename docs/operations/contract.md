@@ -2,7 +2,7 @@
 
 An app implements this so the workbench can monitor its production without anyone handling a credential. It's small on purpose: a few read-only JSON endpoints in the app's own language, checked by `check.mjs`.
 
-This version covers **discovery** and **health**. Later capabilities (logs, queues) are additions and don't change these endpoints. Implement only what's listed here.
+This version covers **discovery**, **health** and **logs**. Later capabilities (queues) are additions and don't change these endpoints. Implement only what's listed here.
 
 All endpoints sit under a base URL the app chooses, for example `https://example.com/api/v1/ops`. Every response is JSON and should be `Cache-Control: no-store`.
 
@@ -48,11 +48,11 @@ Public keys are given as base64url: the raw 32 bytes, the same as the `x` member
   "format": "workbench-ops/1",
   "app": "example",
   "build": "2026.11.03-abc1234",
-  "capabilities": ["health"]
+  "capabilities": ["health", "logs"]
 }
 ```
 
-`build` identifies what's running, such as a commit or version.
+`build` identifies what's running, such as a commit or version. `capabilities` lists what the app offers: `health` always, and `logs` once `/logs` works. The workbench reads this list, so adding a capability needs no other change.
 
 ## Health: `GET {base}/health`
 
@@ -77,6 +77,51 @@ Follows the shape of the IETF *Health Check Response Format for HTTP APIs* draft
 - Keep it fast: it's called every minute, so use cached figures for anything slow.
 - `output` is shown to the owner and to agents, so **never put secrets or personal data in it.**
 
+## Logs: `GET {base}/logs?after=<cursor>&limit=<n>`
+
+The app keeps its own recent log lines and the workbench collects them about every 30 seconds, so they're still readable after a crash and after the app restarts.
+
+```json
+{
+  "lines": [
+    {
+      "cursor": "1790000000123",
+      "time": "2026-11-03T12:00:00.123Z",
+      "severityNumber": 17,
+      "severityText": "ERROR",
+      "body": "Couldn't reach the mail server",
+      "attributes": { "job": "digest", "attempt": 3 }
+    }
+  ]
+}
+```
+
+**Paging**
+
+- Answer lines oldest first, starting straight after the line whose `cursor` is `after`. Without `after`, start from your oldest line.
+- Answer at most `limit` lines, and never more than 500. Fewer is fine. Keep a response under 4 MB.
+- Answer `"lines": []` when there's nothing new. The workbench carries on from the last cursor it received.
+- **If you can't place `after`**, because it fell out of what you keep or isn't one of yours, add `"gap": true` and start from your oldest line. The owner is shown that lines are missing. Don't answer an error, or collection stops for good.
+
+**Cursors** are opaque strings of up to 200 characters. They must only ever increase in your own order, and never be used for a different line, including after a restart or after losing your store. Starting from the current time in milliseconds and adding one per line does this. A counter that restarts from 1 doesn't.
+
+**Fields**
+
+| Field | Meaning |
+|---|---|
+| `cursor`, `time`, `body`, `severityNumber` | Required. `time` is RFC 3339. `body` is plain text; the workbench keeps its first 8 KB. |
+| `severityNumber` | As in OpenTelemetry: 1–4 trace, 5–8 debug, 9–12 info, 13–16 warn, 17–20 error, 21–24 fatal. |
+| `severityText` | Optional: your own level name. |
+| `attributes` | Optional: up to 20 flat key/value pairs, searchable. Values are kept as text, up to 500 characters each. |
+
+**Keeping lines**
+
+- Keep at least 7 days or a few tens of MB, whichever is smaller, in a store that survives restarts: a capped SQLite table, or a JSON-lines file you trim.
+- **Write each line before moving on, and flush on fatal errors,** so the lines just before a crash are there after the restart. Log something when the app starts.
+- Keep writing to stdout as well, so the host keeps its own copy.
+- **Scrub secrets and personal data before storing a line.** Lines are shown to the owner and to agents. The workbench removes secrets it recognises, but only the app knows what's personal.
+- Collect only this app's own lines. On a machine shared with other apps, each one serves only its own.
+
 ## Being a good citizen
 
 - These endpoints only read. They must not change anything.
@@ -90,7 +135,7 @@ node check.mjs keygen dev-key.json          # prints a throwaway public key to t
 node check.mjs https://your-app/base --key dev-key.json
 ```
 
-The checker reports each problem in a sentence, including an app that accepts a token it should refuse. **It must report no problems.** Trust the development key only in development, and never commit its private key. The workbench runs the same checker against production, and again every hour.
+The checker reports each problem in a sentence, including an app that accepts a token it should refuse. **It must report no problems.** Have at least two log lines stored when you run it, because it can't check paging without them, and says so in a `NOTE`. Trust the development key only in development, and never commit its private key. The workbench runs the same checker against production, and again every hour.
 
 ## Versions
 

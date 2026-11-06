@@ -5,7 +5,9 @@ import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact } from "./domain.ts";
+import { secretKey } from "./domain-error.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
+import { logsQuerySchema } from "./project-operations.ts";
 import {
   canonicalJson,
   definitionSchema,
@@ -41,10 +43,6 @@ const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
     : value;
-// Keys whose string values are credentials whatever they look like, such as
-// DB_PASSWORD in a definition's variables or a service's environment.
-const secretKey =
-  /pass(?:word|wd|phrase)?$|secret|token|api_?key|access_?key|private_?key|credential|cookie/i;
 /**
  * Redacts, and optionally clips, every string in a JSON value. A string under
  * a key that names a credential is withheld entirely.
@@ -445,7 +443,10 @@ export function createWorkspace(
           result: {
             connectionId: c.id,
             status: c.status,
-            note: "A Build session starts in the project as soon as the operations runner has made its key.",
+            note:
+              c.status === "awaiting_key"
+                ? "A Build session starts in the project as soon as the operations runner has made its key."
+                : "A Build session has started adding logs to this app, which was already connected.",
             reportsBack: !!b.followUp,
           },
           title: `Started making ${p.name} operable`,
@@ -1487,6 +1488,27 @@ export function createWorkspace(
     operations(owner, input) {
       const b = projectInput.parse(input);
       return operationsRead(owner, b.projectId);
+    },
+    // Production text, so marked untrusted; long lines are cut to fit a turn.
+    operations_logs(owner, input) {
+      const { projectId, ...query } = logsQuerySchema
+        .omit({ after: true })
+        .extend({
+          projectId: idSchema,
+          limit: z.number().int().min(1).max(200).default(50),
+        })
+        .strict()
+        .parse(input);
+      const page = actions.operations.logs(owner, projectId, query);
+      return {
+        untrusted: true,
+        sources: actions.operations.overview(owner, projectId).logs,
+        more: page.more,
+        lines: page.lines.map((line) => ({
+          ...line,
+          body: clip(line.body, 2_000),
+        })),
+      };
     },
     async github_repositories(owner, input) {
       const b = z

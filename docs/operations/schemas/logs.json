@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 logs",
+  "type": "object",
+  "required": ["lines"],
+  "properties": {
+    "lines": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "required": ["cursor", "time", "severityNumber", "body"],
+        "properties": {
+          "cursor": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "time": { "type": "string", "format": "date-time" },
+          "severityNumber": { "type": "integer", "minimum": 1, "maximum": 24 },
+          "severityText": { "type": "string" },
+          "body": { "type": "string" },
+          "attributes": { "type": "object", "maxProperties": 20 }
+        }
+      }
+    },
+    "gap": { "type": "boolean" }
+  }
+}

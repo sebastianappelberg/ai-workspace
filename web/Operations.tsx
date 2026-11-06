@@ -1,13 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Project } from "../shared/types.ts";
 import type {
   ConnectionStatus,
   ConnectionView,
+  LogLine,
+  LogSeverity,
+  LogSource,
   OperationsHealth,
   OperationsOverview,
   OperationsSignal,
   RunnerState,
 } from "../shared/operations.ts";
+import { logFloors, logLevelName } from "../shared/operations.ts";
 import { api } from "./ui.tsx";
 
 const healthWords: Record<OperationsHealth, string> = {
@@ -283,10 +287,13 @@ function AddProbe({
 }
 function MakeOperable({
   project,
+  addingLogs,
   start,
   cancel,
 }: {
   project: Project;
+  /** For an app already connected: only the logs are new. */
+  addingLogs: boolean;
   start: (body: {
     baseUrl?: string;
     repositoryId?: string;
@@ -309,21 +316,32 @@ function MakeOperable({
         });
       }}
     >
-      <p className="hint">
-        For an app on a server you run. A Build session adds a small health
-        endpoint to the app and tests it. You review and deliver it as usual,
-        and once it's live the workbench connects by itself, with no token to
-        handle.
-      </p>
-      <label>
-        Production address of the contract (optional, the session can work it
-        out)
-        <input
-          placeholder="https://example.com/api/ops"
-          value={baseUrl}
-          onChange={(event) => setBaseUrl(event.target.value)}
-        />
-      </label>
+      {addingLogs ? (
+        <p className="hint">
+          A Build session adds a small log store and a logs endpoint to the app
+          and tests them. You review and deliver it as usual. Once it's live,
+          collecting starts within the hour, or at once if you press Test
+          connection.
+        </p>
+      ) : (
+        <>
+          <p className="hint">
+            For an app on a server you run. A Build session adds small health
+            and logs endpoints to the app and tests them. You review and deliver
+            it as usual, and once it's live the workbench connects by itself,
+            with no token to handle.
+          </p>
+          <label>
+            Production address of the contract (optional, the session can work
+            it out)
+            <input
+              placeholder="https://example.com/api/ops"
+              value={baseUrl}
+              onChange={(event) => setBaseUrl(event.target.value)}
+            />
+          </label>
+        </>
+      )}
       {project.repositories.length > 1 && (
         <label>
           Repository
@@ -350,6 +368,347 @@ function MakeOperable({
     </form>
   );
 }
+const logRanges = {
+  "": "All kept lines",
+  hour: "Last hour",
+  day: "Last 24 hours",
+  week: "Last 7 days",
+  custom: "Choose times…",
+} as const;
+const logRangeMs: Partial<Record<keyof typeof logRanges, number>> = {
+  hour: 3600_000,
+  day: 24 * 3600_000,
+  week: 7 * 24 * 3600_000,
+};
+/** How much of a log the page holds, and asks for at a time. */
+const logPageSize = 200;
+const logsKept = 2_000;
+/** Lines reach the workbench about every 30 seconds; this only shows them. */
+const tailMs = 5_000;
+const logTime = (at: string) => {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString(undefined, { hour12: false });
+  return date.toDateString() === new Date().toDateString()
+    ? time
+    : `${date.toLocaleDateString()} ${time}`;
+};
+const lineClass = (line: LogLine) =>
+  line.severity >= logFloors.error
+    ? "error"
+    : line.severity >= logFloors.warn
+      ? "warn"
+      : "";
+function gapSize(from?: string, to?: string) {
+  if (!from || !to) return "";
+  const minutes = Math.round((Date.parse(to) - Date.parse(from)) / 60_000);
+  if (minutes < 1) return " (under a minute)";
+  if (minutes < 120) return ` (about ${minutes} min)`;
+  return ` (about ${Math.round(minutes / 60)} h)`;
+}
+function LogRow({ line }: { line: LogLine }) {
+  if (line.gap)
+    return (
+      <li className="operations-log-gap" role="note">
+        Lines are missing here: the app no longer had them
+        {line.gapFrom &&
+          ` from ${new Date(line.gapFrom).toLocaleString()}`} to{" "}
+        {new Date(line.time).toLocaleString()}
+        {gapSize(line.gapFrom, line.time)}.
+      </li>
+    );
+  const attributes = Object.entries(line.attributes ?? {});
+  return (
+    <li className={lineClass(line)}>
+      <time dateTime={line.time} title={new Date(line.time).toLocaleString()}>
+        {logTime(line.time)}
+      </time>
+      <span className="operations-log-level">
+        {line.severityText ?? logLevelName(line.severity)}
+      </span>
+      <span className="operations-log-body">
+        {line.body}
+        {attributes.map(([name, value]) => (
+          <small key={name}>
+            {" "}
+            {name}={value}
+          </small>
+        ))}
+      </span>
+    </li>
+  );
+}
+function logNotice(source: LogSource) {
+  switch (source.state) {
+    case "unavailable":
+      return `Logs from ${source.name} have been unavailable since ${new Date(source.since!).toLocaleString()}. Earlier lines stay here, and collection resumes from where it stopped.`;
+    case "stale":
+      return `Logs from ${source.name} were last collected ${ago(source.okAt)}.`;
+    case "blocked":
+      return `Logs from ${source.name} wait on the connection: ${source.message ?? "see Connections"}.`;
+    case "paused":
+      return `${source.name} is paused, so its logs aren't being collected.`;
+    case "waiting":
+      return `Logs from ${source.name} haven't been collected yet.`;
+    default:
+      return undefined;
+  }
+}
+/** Production logs only: development logs stay in their sessions. */
+function Logs({
+  project,
+  sources,
+}: {
+  project: Project;
+  sources: LogSource[];
+}) {
+  const [lines, setLines] = useState<LogLine[]>(),
+    [older, setOlder] = useState(false),
+    [error, setError] = useState(""),
+    [typed, setTyped] = useState(""),
+    [q, setQ] = useState(""),
+    [severity, setSeverity] = useState<"" | LogSeverity>(""),
+    [range, setRange] = useState<keyof typeof logRanges>(""),
+    [from, setFrom] = useState(""),
+    [to, setTo] = useState(""),
+    [live, setLive] = useState(true);
+  const list = useRef<HTMLDivElement>(null),
+    following = useRef(true),
+    // A page keeps its place when older lines load above it.
+    above = useRef<number | undefined>(undefined),
+    newest = useRef(0),
+    // Which filter is showing, so an answer to an earlier one is dropped.
+    showing = useRef(0);
+  const until = range === "custom" ? to : "";
+  const canTail = !until;
+  const ask = (page: { before?: number; after?: number }) => {
+    const query = new URLSearchParams({ limit: String(logPageSize) });
+    if (q) query.set("q", q);
+    if (severity) query.set("severity", severity);
+    const since = logRangeMs[range];
+    if (since) query.set("from", new Date(Date.now() - since).toISOString());
+    if (range === "custom" && from)
+      query.set("from", new Date(from).toISOString());
+    if (until) query.set("to", new Date(until).toISOString());
+    if (page.before) query.set("before", String(page.before));
+    if (page.after !== undefined) query.set("after", String(page.after));
+    return api<{ lines: LogLine[]; more: boolean }>(
+      `/projects/${project.id}/operations/logs?${query}`,
+    );
+  };
+  // Any change of filter starts over, and only the latest answer counts.
+  useEffect(() => {
+    const asked = ++showing.current;
+    let retry: ReturnType<typeof setTimeout>;
+    setLines(undefined);
+    following.current = true;
+    const load = () =>
+      ask({}).then(
+        (page) => {
+          if (asked !== showing.current) return;
+          setLines(page.lines);
+          setOlder(page.more);
+          newest.current = page.lines.at(-1)?.id ?? 0;
+          setError("");
+        },
+        (e) => {
+          if (asked !== showing.current) return;
+          setError((e as Error).message);
+          retry = setTimeout(load, tailMs);
+        },
+      );
+    void load();
+    return () => {
+      clearTimeout(retry);
+      if (asked === showing.current) showing.current++;
+    };
+  }, [project.id, q, severity, range, from, to]);
+  useEffect(() => {
+    if (!live || !canTail || lines === undefined) return;
+    const asked = showing.current;
+    const timer = setInterval(() => {
+      ask({ after: newest.current }).then(
+        (page) => {
+          if (asked !== showing.current) return;
+          setError("");
+          // Two answers can overlap on a slow connection.
+          const fresh = page.lines.filter((l) => l.id > newest.current);
+          if (!fresh.length) return;
+          newest.current = fresh.at(-1)!.id;
+          setLines((known) => {
+            const all = [...(known ?? []), ...fresh];
+            if (all.length > logsKept) setOlder(true);
+            return all.slice(-logsKept);
+          });
+        },
+        (e) => {
+          if (asked === showing.current) setError((e as Error).message);
+        },
+      );
+    }, tailMs);
+    return () => clearInterval(timer);
+  }, [
+    live,
+    canTail,
+    lines === undefined,
+    project.id,
+    q,
+    severity,
+    range,
+    from,
+  ]);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    if (above.current !== undefined) {
+      el.scrollTop = el.scrollHeight - above.current;
+      above.current = undefined;
+    } else if (following.current) el.scrollTop = el.scrollHeight;
+  }, [lines]);
+  const loadOlder = () => {
+    const first = lines?.[0];
+    if (!first) return;
+    const asked = showing.current;
+    ask({ before: first.id }).then(
+      (page) => {
+        if (asked !== showing.current) return;
+        above.current = list.current
+          ? list.current.scrollHeight - list.current.scrollTop
+          : undefined;
+        setLines((known) => [...page.lines, ...(known ?? [])]);
+        setOlder(page.more);
+      },
+      (e) => {
+        if (asked === showing.current) setError((e as Error).message);
+      },
+    );
+  };
+  const notices = sources.flatMap((source) => {
+    const text = logNotice(source);
+    return text ? [{ id: source.connectionId, text }] : [];
+  });
+  return (
+    <section className="operations-logs" aria-label="Production logs">
+      <h2>Production logs</h2>
+      {notices.map((notice) => (
+        <p key={notice.id} role="status" className="operations-banner">
+          {notice.text}
+        </p>
+      ))}
+      <form
+        className="operations-log-filters"
+        role="search"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setQ(typed.trim());
+        }}
+      >
+        <input
+          type="search"
+          aria-label="Search logs"
+          placeholder="Search"
+          value={typed}
+          maxLength={200}
+          onChange={(event) => {
+            setTyped(event.target.value);
+            if (!event.target.value) setQ("");
+          }}
+        />
+        <select
+          aria-label="Lowest level shown"
+          value={severity}
+          onChange={(event) =>
+            setSeverity(event.target.value as "" | LogSeverity)
+          }
+        >
+          <option value="">All levels</option>
+          <option value="info">Info and above</option>
+          <option value="warn">Warnings and errors</option>
+          <option value="error">Errors only</option>
+        </select>
+        <select
+          aria-label="Time range"
+          value={range}
+          onChange={(event) =>
+            setRange(event.target.value as keyof typeof logRanges)
+          }
+        >
+          {Object.entries(logRanges).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        {range === "custom" && (
+          <>
+            <label>
+              From
+              <input
+                type="datetime-local"
+                value={from}
+                onChange={(event) => setFrom(event.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="datetime-local"
+                value={to}
+                onChange={(event) => setTo(event.target.value)}
+              />
+            </label>
+          </>
+        )}
+        <label className="operations-log-live">
+          <input
+            type="checkbox"
+            checked={live && canTail}
+            disabled={!canTail}
+            onChange={(event) => setLive(event.target.checked)}
+          />
+          Live
+        </label>
+      </form>
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      {lines === undefined ? (
+        !error && <p className="hint">Loading logs…</p>
+      ) : !lines.length ? (
+        <p className="hint">
+          {q || severity || range
+            ? "No lines match."
+            : "No lines have been collected yet."}
+        </p>
+      ) : (
+        <div
+          ref={list}
+          className="operations-log-lines"
+          tabIndex={0}
+          aria-label="Log lines"
+          role="group"
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            following.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          }}
+        >
+          {older && (
+            <button type="button" onClick={loadOlder}>
+              Load older lines
+            </button>
+          )}
+          <ol>
+            {lines.map((line) => (
+              <LogRow key={line.id} line={line} />
+            ))}
+          </ol>
+        </div>
+      )}
+    </section>
+  );
+}
 /** How often the page refreshes: staleness shows even when nothing else changes. */
 const refreshMs = 10_000;
 export function Operations({
@@ -366,7 +725,8 @@ export function Operations({
     [error, setError] = useState(""),
     // Apart from loading, so the next refresh doesn't clear why a change failed.
     [actionError, setActionError] = useState(""),
-    [adding, setAdding] = useState<"probe" | "operable">();
+    [adding, setAdding] = useState<"probe" | "operable" | "logs">(),
+    [showing, setShowing] = useState<"overview" | "logs">("overview");
   const load = () =>
     api<OperationsOverview>(`/projects/${project.id}/operations`).then(
       (value) => {
@@ -377,6 +737,7 @@ export function Operations({
     );
   useEffect(() => {
     setOverview(undefined);
+    setShowing("overview");
     void load();
     const timer = setInterval(() => void load(), refreshMs);
     return () => clearInterval(timer);
@@ -394,9 +755,15 @@ export function Operations({
       return false;
     }
   };
-  const hasApp = overview?.connections.some(
-    (c) => c.provider === "ops-contract",
-  );
+  const app = overview?.connections.find((c) => c.provider === "ops-contract");
+  // Set up, without logs yet: a session can add them, with no new connection.
+  const canAddLogs =
+    !!app?.publicKey &&
+    app.status !== "awaiting_key" &&
+    app.status !== "awaiting_deploy" &&
+    !app.capabilities.includes("logs");
+  const hasLogs = !!overview?.logs.length;
+  const shown = hasLogs ? showing : "overview";
   return (
     <div className="operations">
       {(actionError || error) && (
@@ -409,11 +776,28 @@ export function Operations({
       ) : (
         <>
           <RunnerBanner runner={overview.runner} />
-          <section aria-label="Overview">
+          {hasLogs && (
+            <nav className="operations-views" aria-label="Operations views">
+              {(["overview", "logs"] as const).map((view) => (
+                <button
+                  key={view}
+                  type="button"
+                  aria-current={shown === view ? "page" : undefined}
+                  onClick={() => setShowing(view)}
+                >
+                  {view === "logs" ? "Logs" : "Overview"}
+                </button>
+              ))}
+            </nav>
+          )}
+          {shown === "logs" && (
+            <Logs project={project} sources={overview.logs} />
+          )}
+          <section aria-label="Overview" hidden={shown !== "overview"}>
             <h2>Overview</h2>
             <Signals overview={overview} />
           </section>
-          <section aria-label="Connections">
+          <section aria-label="Connections" hidden={shown !== "overview"}>
             <h2>Connections</h2>
             {!!overview.connections.length && (
               <ul className="operations-list" aria-label="Connections">
@@ -440,9 +824,10 @@ export function Operations({
                   })
                 }
               />
-            ) : adding === "operable" ? (
+            ) : adding === "operable" || adding === "logs" ? (
               <MakeOperable
                 project={project}
+                addingLogs={adding === "logs"}
                 cancel={() => setAdding(undefined)}
                 start={(body) =>
                   act(
@@ -459,7 +844,16 @@ export function Operations({
                 <button type="button" onClick={() => setAdding("probe")}>
                   Add site check
                 </button>
-                {!hasApp && (
+                {canAddLogs && (
+                  <button
+                    type="button"
+                    disabled={!project.repositories.length}
+                    onClick={() => setAdding("logs")}
+                  >
+                    Add logs
+                  </button>
+                )}
+                {!app && (
                   <button
                     type="button"
                     disabled={!project.repositories.length}

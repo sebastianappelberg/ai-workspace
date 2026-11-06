@@ -43,6 +43,13 @@ export interface ContractState {
   /** Each thing the app gets wrong, in the checker's words. */
   problems?: string[];
 }
+export interface LogCollection {
+  /** When the app last answered. */
+  okAt?: string;
+  /** Since when it hasn't, and why. */
+  failedAt?: string;
+  error?: string;
+}
 export interface Connection extends Entity {
   ownerId: string;
   projectId: string;
@@ -82,6 +89,10 @@ export interface Connection extends Entity {
   errors?: number;
   nextDueAt?: string;
   nextConformanceAt?: string;
+  /** Collecting logs, for an app that offers them. The cursor is with the lines. */
+  logs?: LogCollection;
+  logErrors?: number;
+  nextLogsAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
@@ -95,6 +106,8 @@ export type ConnectionView = Omit<
   | "nextConformanceAt"
   | "errors"
   | "testRequestedAt"
+  | "logErrors"
+  | "nextLogsAt"
 > & { testing: boolean };
 export interface OperationsSignal {
   connectionId: string;
@@ -120,6 +133,58 @@ export interface OperationsOverview {
   runner: RunnerState;
   connections: ConnectionView[];
   signals: OperationsSignal[];
+  /** Where this project's logs come from; empty until an app offers them. */
+  logs: LogSource[];
+}
+/** One stored log line. A gap marks lines the app no longer had. */
+export interface LogLine {
+  id: number;
+  connectionId: string;
+  time: string;
+  severity: number;
+  severityText?: string;
+  body: string;
+  attributes?: Record<string, string>;
+  gap?: boolean;
+  /** A gap's start: its end is `time`. */
+  gapFrom?: string;
+}
+export const logSeverities = ["debug", "info", "warn", "error"] as const;
+export type LogSeverity = (typeof logSeverities)[number];
+/** OpenTelemetry's severity numbers, where each level starts. */
+export const logFloors = {
+  debug: 5,
+  info: 9,
+  warn: 13,
+  error: 17,
+  fatal: 21,
+} as const;
+/** A level's name for lines that gave only a number. */
+export const logLevelName = (severity: number) =>
+  severity >= logFloors.fatal
+    ? "FATAL"
+    : severity >= logFloors.error
+      ? "ERROR"
+      : severity >= logFloors.warn
+        ? "WARN"
+        : severity >= logFloors.info
+          ? "INFO"
+          : severity >= logFloors.debug
+            ? "DEBUG"
+            : severity >= 1
+              ? "TRACE"
+              : "";
+export const logsIntervalMs = 30_000;
+/** Failures in a row before logs count as unavailable, so one blip stays quiet. */
+const logFailuresShown = 2;
+export interface LogSource {
+  connectionId: string;
+  name: string;
+  state: "live" | "waiting" | "unavailable" | "stale" | "blocked" | "paused";
+  okAt?: string;
+  /** When they became unavailable. */
+  since?: string;
+  message?: string;
 }
 
 /** Silence after which the owner is told monitoring has paused. */
@@ -189,6 +254,59 @@ export function signalState(
     ? "stale"
     : check.state;
 }
+type LogFields = Pick<Connection, "status" | "logs" | "logErrors"> & {
+  capabilities?: Connection["capabilities"];
+};
+/** Whether logs can be trusted to be current, for an app offering them. */
+function logState(c: LogFields, at: number): LogSource["state"] | undefined {
+  if (!c.capabilities?.includes("logs")) return undefined;
+  if (c.status === "paused") return "paused";
+  if (c.status === "needs_sign_in" || c.status === "clock_skew")
+    return "blocked";
+  if (c.status !== "connected" && c.status !== "failing") return "waiting";
+  if ((c.logErrors ?? 0) >= logFailuresShown) return "unavailable";
+  if (!c.logs?.okAt) return "waiting";
+  return at - Date.parse(c.logs.okAt) > logsIntervalMs * staleIntervals + 5_000
+    ? "stale"
+    : "live";
+}
+export function logSource(
+  c: LogFields & Pick<Connection, "id" | "name" | "lastError">,
+  at = Date.now(),
+): LogSource | undefined {
+  const state = logState(c, at);
+  if (!state) return undefined;
+  return {
+    connectionId: c.id,
+    name: c.name,
+    state,
+    okAt: c.logs?.okAt,
+    ...(state === "unavailable" && {
+      since: c.logs?.failedAt,
+      message: c.logs?.error,
+    }),
+    ...(state === "blocked" && { message: c.lastError }),
+  };
+}
+const logSignalStates: Record<LogSource["state"], SignalState> = {
+  live: "ok",
+  waiting: "unknown",
+  unavailable: "down",
+  stale: "stale",
+  blocked: "blocked",
+  paused: "unknown",
+};
+/** A log source as one line of the Overview. */
+export const logSignal = (source: LogSource): OperationsSignal => ({
+  connectionId: source.connectionId,
+  connectionName: source.name,
+  checkId: "logs",
+  label: "Logs",
+  state: logSignalStates[source.state],
+  observedAt: source.okAt,
+  sinceAt: source.since,
+  output: source.message,
+});
 const attentionStates = new Set<SignalState>(["down", "degraded", "blocked"]);
 const troubled = new Set<ConnectionStatus>([
   "needs_sign_in",
@@ -197,7 +315,8 @@ const troubled = new Set<ConnectionStatus>([
 ]);
 /** One state for a project's dot. A project waiting on a deploy needs nothing. */
 export function operationsHealth(
-  connections: Pick<Connection, "status" | "provider" | "checks">[],
+  connections: (Pick<Connection, "status" | "provider" | "checks"> &
+    Partial<LogFields>)[],
   at = Date.now(),
 ): OperationsHealth | undefined {
   const live = connections.filter(
@@ -211,9 +330,13 @@ export function operationsHealth(
   if (live.some((c) => troubled.has(c.status))) return "attention";
   const states = live.flatMap((c) => {
     const checks = Object.values(c.checks);
-    return checks.length
-      ? checks.map((check) => signalState(c, check, at))
-      : [c.status === "connected" ? "unknown" : "blocked"];
+    const logs = logState(c, at);
+    return [
+      ...(checks.length
+        ? checks.map((check) => signalState(c, check, at))
+        : [c.status === "connected" ? "unknown" : "blocked"]),
+      ...(logs ? [logSignalStates[logs]] : []),
+    ];
   });
   if (states.some((s) => attentionStates.has(s as SignalState)))
     return "attention";

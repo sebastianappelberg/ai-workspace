@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../server/store.ts";
+import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
@@ -969,4 +969,527 @@ test("a connection in trouble needs attention even when its only check looks fin
       undefined,
       status,
     );
+});
+
+/** An app connected with logs on offer, and its health just reported. */
+async function connectedWithLogs(
+  t: ReturnType<typeof setup>,
+  capabilities = ["health", "logs"],
+) {
+  const id = await connected(t);
+  t.store.put("connections", {
+    ...t.store.require("connections", id),
+    testRequestedAt: new Date().toISOString(),
+  });
+  const [check] = await t.claim();
+  assert.equal(check.kind, "conformance");
+  await t.report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: {
+      format: "workbench-ops/1",
+      app: "garden",
+      build: "b2",
+      capabilities,
+    },
+  });
+  const [health] = await t.claim();
+  assert.equal(health.kind, "health");
+  await t.report(health, healthy);
+  return id;
+}
+const logsDue = (t: ReturnType<typeof setup>, id: string) =>
+  t.store.put("connections", {
+    ...t.store.require("connections", id),
+    nextLogsAt: new Date(0).toISOString(),
+  });
+const logLine = (n: number, extra: object = {}) => ({
+  cursor: String(n),
+  time: new Date(Date.parse("2026-11-01T00:00:00Z") + n * 1000).toISOString(),
+  severity: 9,
+  severityText: "INFO",
+  body: `line ${n}`,
+  ...extra,
+});
+const logsOf = async (
+  t: ReturnType<typeof setup>,
+  query = "",
+  projectId = t.project.id,
+) => {
+  const r = await t.owned(`/api/projects/${projectId}/operations/logs${query}`);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return r.body as { lines: any[]; more: boolean };
+};
+const overviewOf = async (t: ReturnType<typeof setup>) =>
+  (await t.owned(`/api/projects/${t.project.id}/operations`)).body;
+
+test("logs are collected only from an app that offers them, resuming from the cursor", async () => {
+  const t = setup();
+  const without = await connected(t);
+  const [health] = await t.claim();
+  await t.report(health, healthy);
+  assert.deepEqual(await t.claim(), [], "No logs asked of an app without them");
+  assert.deepEqual((await overviewOf(t)).logs, []);
+  // A deploy adds them: the hourly check, or Test connection, notices.
+  await t.owned(`/api/connections/${without}/test`, "POST");
+  const [check] = await t.claim();
+  await t.report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { app: "garden", capabilities: ["health", "logs", "invented"] },
+  });
+  assert.deepEqual(t.store.require("connections", without).capabilities, [
+    "health",
+    "logs",
+  ]);
+  const [checked] = await t.claim();
+  assert.equal(checked.kind, "health", "Test connection also checks health");
+  await t.report(checked, healthy);
+  const [first] = await t.claim();
+  assert.equal(first.kind, "logs");
+  assert.ok(first.kind === "logs" && first.after === undefined);
+  assert.deepEqual(await t.claim(), [], "One piece of work per connection");
+  assert.equal(
+    (
+      await t.report(first, {
+        outcome: "ok",
+        lines: [logLine(1), logLine(2)],
+      })
+    ).status,
+    200,
+  );
+  assert.deepEqual(
+    (await logsOf(t)).lines.map((l) => l.body),
+    ["line 1", "line 2"],
+  );
+  // Not due again for a while, then from where it stopped.
+  assert.deepEqual(await t.claim(), []);
+  logsDue(t, without);
+  const [next] = await t.claim();
+  assert.ok(next.kind === "logs" && next.after === "2");
+  // An app with more waiting is asked again straight away.
+  await t.report(next, { outcome: "ok", lines: [logLine(3)], more: true });
+  const [more] = await t.claim();
+  assert.ok(more.kind === "logs" && more.after === "3");
+  await t.report(more, { outcome: "ok", lines: [] });
+  assert.equal((await logsOf(t)).lines.length, 3);
+  // Health stays first: logs never make it wait.
+  t.due();
+  logsDue(t, without);
+  const [first_] = await t.claim();
+  assert.equal(first_.kind, "health");
+});
+
+test("a lost report repeats nothing and skips nothing, and a stale one is refused", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "ok", lines: [logLine(1)] });
+  // Reported twice, such as when the first response was lost.
+  const again = await t.report(work, { outcome: "ok", lines: [logLine(1)] });
+  assert.equal(again.status, 409);
+  assert.equal((await logsOf(t)).lines.length, 1);
+  // An expired claim: whoever held it can't move the cursor any more.
+  logsDue(t, id);
+  const [held] = await t.claim();
+  t.store.put("connections", {
+    ...t.store.require("connections", id),
+    leaseExpiresAt: new Date(0).toISOString(),
+  });
+  const [newer] = await t.claim();
+  assert.ok(newer.kind === "logs" && newer.after === "1");
+  assert.equal(
+    (await t.report(held, { outcome: "ok", lines: [logLine(99)] })).status,
+    409,
+  );
+  await t.report(newer, { outcome: "ok", lines: [logLine(2)] });
+  assert.deepEqual(
+    (await logsOf(t)).lines.map((l) => l.body),
+    ["line 1", "line 2"],
+  );
+});
+
+test("while an app is down logs say since when, earlier lines stay, and only health alerts", async () => {
+  const t = setup();
+  t.store.put("pushSubscriptions", {
+    id: "device",
+    createdAt: "",
+    updatedAt: "",
+    ownerId: owner,
+    endpoint: "https://push.example/x",
+    p256dh: "k",
+    auth: "a",
+    label: "Phone",
+  });
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "ok", lines: [logLine(1)] });
+  const source = async () => (await overviewOf(t)).logs[0];
+  assert.equal((await source()).state, "live");
+  const signal = async () =>
+    (await overviewOf(t)).signals.find(
+      (s: { checkId: string }) => s.checkId === "logs",
+    );
+  assert.equal((await signal()).state, "ok");
+
+  // One failure is a blip.
+  const fail = async () => {
+    logsDue(t, id);
+    const [w] = await t.claim();
+    assert.equal(w.kind, "logs");
+    await t.report(w, {
+      outcome: "unreachable",
+      message: "connect ECONNREFUSED",
+    });
+  };
+  await fail();
+  assert.equal((await source()).state, "live");
+  const failedAt = t.store.require("connections", id).logs!.failedAt!;
+  const spaced = t.store.require("connections", id).nextLogsAt!;
+  await fail();
+  const down = await source();
+  assert.equal(down.state, "unavailable");
+  assert.equal(down.since, failedAt, "Since the first failure");
+  assert.match(down.message, /ECONNREFUSED/);
+  assert.equal((await signal()).state, "down");
+  assert.ok(
+    t.store.require("connections", id).nextLogsAt! > spaced,
+    "Failures space out",
+  );
+  assert.deepEqual(
+    (await logsOf(t)).lines.map((l) => l.body),
+    ["line 1"],
+    "Earlier lines stay browsable",
+  );
+  assert.equal(
+    (await t.owned("/api/state")).body.operationsHealth[t.project.id],
+    "attention",
+  );
+  assert.deepEqual(
+    t.store.all("pushes").map((p) => p.body),
+    [],
+    "Logs don't alert by themselves",
+  );
+
+  // Health sees the app back: its last lines are fetched at once, whatever the
+  // backoff had reached.
+  t.store.put("connections", {
+    ...t.store.require("connections", id),
+    status: "failing",
+    nextDueAt: new Date(0).toISOString(),
+  });
+  const [health] = await t.claim();
+  assert.equal(health.kind, "health");
+  await t.report(health, healthy);
+  const [resumed] = await t.claim();
+  assert.ok(resumed.kind === "logs" && resumed.after === "1");
+  await t.report(resumed, {
+    outcome: "ok",
+    lines: [logLine(2, { severity: 21, body: "fatal: out of memory" })],
+  });
+  assert.equal((await source()).state, "live");
+  assert.equal(t.store.require("connections", id).logs?.failedAt, undefined);
+  assert.equal(
+    (await logsOf(t)).lines.at(-1).body,
+    "fatal: out of memory",
+    "The last lines before the crash arrive after the restart",
+  );
+});
+
+test("logs show why they aren't current: refused, a wrong clock, paused or stale", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  assert.equal((await overviewOf(t)).logs[0].state, "waiting");
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "ok", lines: [] });
+  // The runner went away: nothing claims that they're current.
+  t.store.put("connections", {
+    ...t.store.require("connections", id),
+    logs: { okAt: new Date(Date.now() - 5 * 60_000).toISOString() },
+  });
+  assert.equal((await overviewOf(t)).logs[0].state, "stale");
+  assert.equal(
+    (await t.owned("/api/state")).body.operationsHealth[t.project.id],
+    "stale",
+  );
+  for (const [status, state] of [
+    ["needs_sign_in", "blocked"],
+    ["clock_skew", "blocked"],
+    ["paused", "paused"],
+  ] as const) {
+    t.store.put("connections", {
+      ...t.store.require("connections", id),
+      status,
+    });
+    assert.equal((await overviewOf(t)).logs[0].state, state);
+    logsDue(t, id);
+    assert.ok(
+      !(await t.claim()).some((w) => w.kind === "logs"),
+      `No logs asked for while ${status}`,
+    );
+  }
+});
+
+test("a refused page is reported the same way, without changing the connection", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "invalid", message: "Not the contract." });
+  const c = t.store.require("connections", id);
+  assert.equal(c.status, "connected", "Health decides about the connection");
+  assert.equal(c.logs?.error, "Not the contract.");
+  assert.equal(c.lastError, undefined);
+  logsDue(t, id);
+  const [unauthorized] = await t.claim();
+  await t.report(unauthorized, { outcome: "unauthorized" });
+  assert.match(
+    t.store.require("connections", id).logs!.error!,
+    /refused the workbench/,
+  );
+});
+
+test("a gap arrives as a marker, and a new address starts from a new cursor", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "ok", lines: [logLine(1)] });
+  logsDue(t, id);
+  const [lost] = await t.claim();
+  await t.report(lost, { outcome: "ok", gap: true, lines: [logLine(900)] });
+  const { lines } = await logsOf(t);
+  assert.deepEqual(
+    lines.map((l) => !!l.gap),
+    [false, true, false],
+  );
+  assert.equal(lines[1].gapFrom, logLine(1).time);
+  // Another address is another log, and a page for the old one no longer counts.
+  logsDue(t, id);
+  const [old] = await t.claim();
+  assert.equal(old.kind, "logs");
+  const moved = await t.owned(`/api/connections/${id}/url`, "PUT", {
+    url: "https://other.example/ops",
+  });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(
+    (await t.report(old, { outcome: "ok", lines: [logLine(901)] })).status,
+    409,
+  );
+  const [check] = await t.claim();
+  await t.report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { app: "garden", capabilities: ["health", "logs"] },
+  });
+  const [health] = await t.claim();
+  await t.report(health, healthy);
+  const [fresh] = await t.claim();
+  assert.ok(fresh.kind === "logs" && fresh.after === undefined);
+  assert.equal(
+    t.store.require("connections", id).logs,
+    undefined,
+    "What was known about the old address went with it",
+  );
+});
+
+test("each project reads only its own logs, and a removed connection's are gone", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, {
+    outcome: "ok",
+    lines: [logLine(1, { body: "garden secret", attributes: { job: "a" } })],
+  });
+  // A second, unrelated project on the same runner, with its own lines.
+  const other = t.domain.createProject(owner, "Almanac");
+  t.store.put("projects", {
+    ...t.store.require("projects", other.id),
+    repositories: [
+      { id: "almanac", remote: "acme/almanac", name: "acme/almanac" },
+    ],
+  });
+  await t.owned(`/api/projects/${other.id}/operations/make-operable`, "POST", {
+    baseUrl: "https://almanac.example/v2/ops",
+    requestId: "operable-almanac",
+  });
+  const [key] = await t.claim();
+  await t.report(key, { publicKey: "B".repeat(43), keyId: "kid-2" });
+  const [check] = await t.claim();
+  await t.report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { app: "almanac", capabilities: ["logs", "health"] },
+  });
+  const [health] = await t.claim();
+  await t.report(health, { outcome: "ok", status: "warn" });
+  const [almanac] = await t.claim();
+  assert.equal(almanac.kind, "logs");
+  await t.report(almanac, {
+    outcome: "ok",
+    lines: [
+      {
+        cursor: "2026-11-01/a",
+        time: logLine(2).time,
+        severity: 17,
+        body: "almanac error",
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    (await logsOf(t)).lines.map((l) => l.body),
+    ["garden secret"],
+  );
+  assert.deepEqual(
+    (await logsOf(t, "", other.id)).lines.map((l) => l.body),
+    ["almanac error"],
+  );
+  assert.deepEqual((await logsOf(t, "?q=almanac")).lines, []);
+  assert.deepEqual((await logsOf(t, "?q=garden", other.id)).lines, []);
+  // Filters reach the store through the API, and bad ones say why.
+  assert.equal((await logsOf(t, "?severity=error", other.id)).lines.length, 1);
+  assert.equal((await logsOf(t, "?severity=error")).lines.length, 0);
+  assert.equal(
+    (await t.owned(`/api/projects/${t.project.id}/operations/logs?from=soon`))
+      .status,
+    400,
+  );
+  assert.equal(
+    (
+      await t.owned(
+        `/api/projects/${t.project.id}/operations/logs?severity=everything`,
+      )
+    ).status,
+    400,
+  );
+  // Another owner's project, or none, isn't readable.
+  assert.equal(
+    (await t.owned("/api/projects/nobody/operations/logs")).status,
+    404,
+  );
+  // The runner's token reaches nothing of this.
+  assert.equal(
+    (
+      await t.send(`/api/projects/${t.project.id}/operations/logs`, "GET", {
+        authorization: `Bearer ${config.runnerToken}`,
+      })
+    ).status,
+    401,
+  );
+  // Removing a connection forgets its logs for good.
+  await t.owned(`/api/connections/${id}`, "DELETE");
+  assert.deepEqual((await logsOf(t)).lines, []);
+  assert.equal((await logsOf(t, "", other.id)).lines.length, 1);
+});
+
+test("a line with a sensitive attribute name stays readable through the API", async () => {
+  const t = setup();
+  await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, {
+    outcome: "ok",
+    lines: [logLine(1, { attributes: { password: "test-value", job: "a" } })],
+  });
+  const { lines } = await logsOf(t);
+  assert.deepEqual(lines[0].attributes, { password: "[redacted]", job: "a" });
+});
+
+test("development logs never reach a project's logs", async () => {
+  const t = setup();
+  await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, {
+    outcome: "ok",
+    lines: [logLine(1, { body: "production line" })],
+  });
+  // A session running in the project, writing to its development logs.
+  const s = t.domain.createSession(owner, {
+    projectId: t.project.id,
+    prompt: "Work",
+    requestId: "dev",
+  });
+  t.store.event("worker.log", { text: "development line" }, t.project.id, s.id);
+  t.store.put("environments", {
+    ...entity(s.id),
+    projectId: t.project.id,
+    status: "ready",
+    logs: "development line",
+  } as any);
+  assert.deepEqual(
+    (await logsOf(t)).lines.map((l) => l.body),
+    ["production line"],
+  );
+  assert.deepEqual((await logsOf(t, "?q=development")).lines, []);
+});
+
+test("an app without logs can gain them through a session, keeping its connection", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t, ["health"]);
+  const before = t.store.require("connections", id);
+  const add = await t.owned(
+    `/api/projects/${t.project.id}/operations/make-operable`,
+    "POST",
+    { requestId: "add-logs" },
+  );
+  assert.equal(add.status, 202, JSON.stringify(add.body));
+  assert.equal(add.body.id, id, "The same connection");
+  const c = t.store.require("connections", id);
+  assert.equal(c.status, "connected", "Monitoring carries on meanwhile");
+  assert.equal(c.publicKey, before.publicKey, "With the key it already has");
+  assert.notEqual(c.sessionId, before.sessionId);
+  const message = t.store
+    .list("messages", { sessionId: c.sessionId! })
+    .find((m) => m.role === "user")!;
+  assert.match(message.content, /Add production logs/);
+  assert.equal(message.mode, "build");
+  const attached = message.attachments.map(
+    (a) => t.store.require("artifacts", a).name,
+  );
+  assert.ok(attached.includes("check.mjs"));
+  const contract = Buffer.from(
+    message.attachments
+      .map((a) => t.store.require("artifacts", a))
+      .find((a) => a.name.endsWith(".md"))!.content,
+    "base64",
+  ).toString();
+  assert.match(contract, /schemas\/logs\.json/);
+  // A retry starts nothing more.
+  const retried = await t.owned(
+    `/api/projects/${t.project.id}/operations/make-operable`,
+    "POST",
+    { requestId: "add-logs" },
+  );
+  assert.equal(retried.body.id, id);
+  assert.equal(t.store.require("connections", id).sessionId, c.sessionId);
+  // Once it offers them, there's nothing to add.
+  await t.owned(`/api/connections/${id}/test`, "POST");
+  const [check] = await t.claim();
+  await t.report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { app: "garden", capabilities: ["health", "logs"] },
+  });
+  const again = await t.owned(
+    `/api/projects/${t.project.id}/operations/make-operable`,
+    "POST",
+    { requestId: "add-logs-2" },
+  );
+  assert.equal(again.status, 409);
+  assert.match(again.body.error, /already provides its logs/);
+});
+
+test("the owner's view shows how logs stand, never their schedule", async () => {
+  const t = setup();
+  const id = await connectedWithLogs(t);
+  const [work] = await t.claim();
+  await t.report(work, { outcome: "unreachable", message: "no" });
+  assert.ok(t.store.require("connections", id).nextLogsAt);
+  const view = JSON.stringify(await overviewOf(t));
+  assert.ok(!view.includes("nextLogsAt"));
+  assert.ok(!view.includes("logErrors"));
+  assert.ok(view.includes('"failedAt"'));
 });

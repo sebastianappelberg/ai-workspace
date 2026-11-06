@@ -17,7 +17,10 @@ import {
   checkContract,
   healthChecks,
   healthProblems,
+  logLines,
+  logPageLimit,
   signToken,
+  type ContractKey,
 } from "../docs/operations/check.mjs";
 
 /** Checks running at once, across all connections. */
@@ -25,6 +28,9 @@ const capacity = 4;
 const pollMs = 2_000;
 /** Well inside the 90-second lease, so a missed renewal or two does no harm. */
 const renewMs = 25_000;
+/** What a page of logs may be, coming in and going on to the application. */
+const logResponseBytes = 5 * 1024 * 1024;
+const logReportBytes = 4 * 1024 * 1024;
 const leaseLost = (error: unknown) =>
   /lease is no longer valid/.test(String(error));
 const clip = (value: unknown, max = 500) =>
@@ -107,43 +113,32 @@ export async function runWork(
       };
     }
   }
+  if (work.kind === "logs") return readLogs(work, key, egress);
   if (!key)
     return {
       kind: "health",
       outcome: "credential_missing",
     };
-  const started = performance.now();
   try {
-    const response = await guardedFetch(egress)(
+    const { refused, status, body, latencyMs } = await signedGet(
       `${work.baseUrl.replace(/\/+$/, "")}/health`,
-      {
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${signToken(key, work.baseUrl)}`,
-        },
-      },
+      work.baseUrl,
+      key,
+      egress,
     );
-    const latencyMs = performance.now() - started;
-    let body: any;
-    try {
-      body = JSON.parse(await response.text());
-    } catch {}
-    if (response.status === 401 || response.status === 403)
+    if (refused)
       return {
         kind: "health",
-        outcome:
-          body?.error?.code === "clock_skew" ? "clock_skew" : "unauthorized",
+        outcome: refused.outcome,
         latencyMs,
-        ...(typeof body?.error?.message === "string" && {
-          message: clip(body.error.message),
-        }),
+        ...refused.detail,
       };
-    if (response.status !== 200)
+    if (status !== 200)
       return {
         kind: "health",
         outcome: "unreachable",
         latencyMs,
-        message: `The app answered HTTP ${response.status}.`,
+        message: `The app answered HTTP ${status}.`,
       };
     const problems = healthProblems(body);
     if (problems.length)
@@ -166,6 +161,104 @@ export async function runWork(
     };
   } catch (error) {
     return { kind: "health", outcome: "unreachable", message: clip(error) };
+  }
+}
+/** One signed request to an app, and how it answered. */
+async function signedGet(
+  url: string,
+  audience: string,
+  key: ContractKey,
+  egress: EgressOptions,
+) {
+  const started = performance.now();
+  const response = await guardedFetch(egress)(url, {
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${signToken(key, audience)}`,
+    },
+  });
+  const latencyMs = performance.now() - started;
+  let body: any;
+  try {
+    body = JSON.parse(await response.text());
+  } catch {}
+  return {
+    status: response.status,
+    body,
+    latencyMs,
+    refused:
+      response.status === 401 || response.status === 403
+        ? {
+            outcome:
+              body?.error?.code === "clock_skew"
+                ? ("clock_skew" as const)
+                : ("unauthorized" as const),
+            detail:
+              typeof body?.error?.message === "string"
+                ? { message: clip(body.error.message) }
+                : {},
+          }
+        : undefined,
+  };
+}
+/** Reads the page after the cursor it was given. Only named fields go further. */
+async function readLogs(
+  work: Extract<RunnerWork, { kind: "logs" }>,
+  key: ContractKey | undefined,
+  egress: EgressOptions,
+  limit = logPageLimit,
+): Promise<Report> {
+  if (!key) return { kind: "logs", outcome: "credential_missing" };
+  const query = new URLSearchParams({
+    limit: String(limit),
+    ...(work.after !== undefined && { after: work.after }),
+  });
+  try {
+    const { refused, status, body } = await signedGet(
+      `${work.baseUrl.replace(/\/+$/, "")}/logs?${query}`,
+      work.baseUrl,
+      key,
+      { ...egress, maxBytes: logResponseBytes },
+    );
+    if (refused)
+      return { kind: "logs", outcome: refused.outcome, ...refused.detail };
+    if (status !== 200)
+      return {
+        kind: "logs",
+        outcome: "unreachable",
+        message: `The app answered HTTP ${status}.`,
+      };
+    const all = logLines(body);
+    if (!all)
+      return {
+        kind: "logs",
+        outcome: "invalid",
+        message: "The app's logs don't follow the contract.",
+      };
+    // Lines left out here come next, because the cursor stops at the last one
+    // reported, so a page of long lines can't outgrow the report.
+    let size = 0;
+    const count = all.findIndex(
+      (line) =>
+        (size += Buffer.byteLength(JSON.stringify(line))) > logReportBytes,
+    );
+    const lines = count < 0 ? all : all.slice(0, Math.max(count, 1));
+    return {
+      kind: "logs",
+      outcome: "ok",
+      lines,
+      ...(body.gap === true && { gap: true }),
+      // A cursor that didn't move means more asking wouldn't help.
+      ...(all.length >= limit &&
+        lines.at(-1)?.cursor !== work.after && { more: true }),
+      ...(lines.length < all.length && { more: true }),
+    };
+  } catch (error) {
+    // Long lines can make a page too big to read, which would stop the stream
+    // for good, so ask for fewer of them.
+    if (limit > 1 && /larger than/.test(String(error)))
+      return readLogs(work, key, egress, Math.max(1, Math.floor(limit / 10)));
+    return { kind: "logs", outcome: "unreachable", message: clip(error) };
   }
 }
 

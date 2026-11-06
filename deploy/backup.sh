@@ -33,7 +33,9 @@ fi
 # need the same care as the host: store them encrypted.
 runner_paths=()
 if [[ -d /var/lib/workspace-runner ]]; then runner_paths=(var/lib/workspace-runner); fi
-tar --acls --xattrs --numeric-owner -C / -czf "$backup_path.partial" \
+# Collected production logs are large and expendable: apps send what they still
+# hold again after a restore, so they stay out of copies.
+tar --acls --xattrs --numeric-owner -C / --exclude='var/lib/ai-workspace/workbench/operations-logs.sqlite*' -czf "$backup_path.partial" \
     etc/ai-workspace etc/caddy var/lib/ai-workspace var/lib/workspace-executions \
     var/lib/workspace-worker "${runner_paths[@]}" var/lib/workspace-repositories var/lib/caddy opt/ai-workspace "${volume_paths[@]}"
 gzip -t "$backup_path.partial"

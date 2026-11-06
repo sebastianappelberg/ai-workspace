@@ -6554,6 +6554,254 @@ test.describe("keyboard", () => {
   });
 });
 
+test("operations logs: read, search, follow live and stay honest through an outage", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const created = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Logbook",
+        repositories: [
+          {
+            id: "logbook",
+            name: "acme/logbook",
+            remote: "https://github.com/acme/logbook",
+          },
+        ],
+      },
+    })
+  ).json();
+  const runner = {
+    Authorization: "Bearer browser-runner",
+    "Content-Type": "application/json",
+  };
+  /** The runner's next work on this project's connection, of one kind. */
+  const claim = async (kind: string) => {
+    await expect
+      .poll(
+        async () => {
+          const { work } = await (
+            await request.post("/api/runner/claim", {
+              headers: runner,
+              data: { protocol: 2, capacity: 32 },
+            })
+          ).json();
+          claimed.push(...work);
+          return claimed.some(
+            (w) => w.connectionId === connectionId && w.kind === kind,
+          );
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    const at = claimed.findIndex(
+      (w) => w.connectionId === connectionId && w.kind === kind,
+    );
+    return claimed.splice(at, 1)[0];
+  };
+  const claimed: { connectionId: string; leaseToken: string; kind: string }[] =
+    [];
+  let connectionId = "";
+  const report = (
+    work: { connectionId: string; leaseToken: string; kind: string },
+    body: object,
+  ) =>
+    request.post(`/api/runner/connections/${work.connectionId}/report`, {
+      headers: runner,
+      data: { kind: work.kind, leaseToken: work.leaseToken, ...body },
+    });
+  const contract = (capabilities: string[]) => ({
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { format: "workbench-ops/1", app: "logbook", capabilities },
+  });
+  const line = (n: number, body: string, severity = 9, extra: object = {}) => ({
+    cursor: String(n),
+    time: new Date(Date.now() - (1000 - n) * 1000).toISOString(),
+    severity,
+    body,
+    ...extra,
+  });
+
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Logbook" })
+    .getByRole("button", { name: "Open Logbook" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const panel = page.getByRole("tabpanel");
+
+  // A connected app with no logs: no such view, and a way to add them.
+  const made = await (
+    await request.post(`/api/projects/${created.id}/operations/make-operable`, {
+      headers,
+      data: { requestId: "logbook", baseUrl: "https://logbook.example/ops" },
+    })
+  ).json();
+  connectionId = made.id;
+  await report(await claim("key"), {
+    publicKey: "L".repeat(43),
+    keyId: "kid-l",
+  });
+  await report(await claim("conformance"), contract(["health"]));
+  await report(await claim("health"), { outcome: "ok", status: "pass" });
+  await expect(panel.getByRole("button", { name: "Add logs" })).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(
+    panel.getByRole("navigation", { name: "Operations views" }),
+  ).toBeHidden();
+
+  // The app deploys them: the next check notices, and the view appears.
+  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await report(await claim("conformance"), contract(["health", "logs"]));
+  await report(await claim("health"), { outcome: "ok", status: "pass" });
+  const views = panel.getByRole("navigation", { name: "Operations views" });
+  await expect(views).toBeVisible({ timeout: 15_000 });
+  await expect(panel.getByRole("button", { name: "Add logs" })).toBeHidden();
+  await views.getByRole("button", { name: "Logs" }).click();
+  const logs = panel.getByRole("region", { name: "Production logs" });
+  await expect(
+    logs.getByText("No lines have been collected yet."),
+  ).toBeVisible();
+  await expect(logs.getByRole("status")).toContainText(
+    "haven't been collected",
+  );
+
+  // Lines arrive, in order, with what each one says about itself.
+  await report(await claim("logs"), {
+    outcome: "ok",
+    more: true,
+    lines: [
+      line(1, "Started", 9, { severityText: "INFO" }),
+      line(2, "Mail server is slow", 13, { attributes: { job: "digest" } }),
+      line(3, "Couldn't reach the mail server", 17, { severityText: "ERROR" }),
+    ],
+  });
+  const rows = logs
+    .getByRole("group", { name: "Log lines" })
+    .getByRole("listitem");
+  await expect(rows).toHaveCount(3, { timeout: 15_000 });
+  await expect(rows.nth(0)).toContainText("Started");
+  await expect(rows.nth(1)).toContainText("WARN");
+  await expect(rows.nth(1)).toContainText("job=digest");
+  await expect(rows.nth(2)).toContainText("ERROR");
+  await expect(logs.getByRole("status")).toBeHidden({ timeout: 15_000 });
+
+  // Live: a new line shows by itself, and a planted tag stays text.
+  await report(await claim("logs"), {
+    outcome: "ok",
+    more: true,
+    lines: [line(4, '<img src=x onerror="alert(1)"> arrives live')],
+  });
+  await expect(rows).toHaveCount(4, { timeout: 15_000 });
+  await expect(rows.nth(3)).toContainText("arrives live");
+  await expect(logs.locator("img")).toHaveCount(0);
+
+  // Level, search and time each narrow it, and clearing brings it back.
+  await logs.getByLabel("Lowest level shown").selectOption("error");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Couldn't reach");
+  await logs.getByLabel("Lowest level shown").selectOption("");
+  await expect(rows).toHaveCount(4);
+  await logs.getByLabel("Search logs").fill("mail server");
+  await logs.getByLabel("Search logs").press("Enter");
+  await expect(rows).toHaveCount(2);
+  await logs.getByLabel("Search logs").fill('nothing"at all(');
+  await logs.getByLabel("Search logs").press("Enter");
+  await expect(logs.getByText("No lines match.")).toBeVisible();
+  await logs.getByLabel("Search logs").fill("");
+  await expect(rows).toHaveCount(4);
+  await logs.getByLabel("Time range").selectOption("custom");
+  await logs.getByLabel("To").fill("2020-01-01T00:00");
+  await expect(logs.getByText("No lines match.")).toBeVisible();
+  await expect(logs.getByLabel("Live")).toBeDisabled();
+  await logs.getByLabel("Time range").selectOption("");
+  await expect(rows).toHaveCount(4);
+
+  // A gap says what's missing.
+  await report(await claim("logs"), {
+    outcome: "ok",
+    more: true,
+    gap: true,
+    lines: [line(900, "Back after a long outage")],
+  });
+  await expect(logs.getByRole("note")).toContainText("Lines are missing here", {
+    timeout: 15_000,
+  });
+  await expect(rows.last()).toContainText("Back after a long outage");
+
+  // Older lines load above, on request.
+  await report(await claim("logs"), {
+    outcome: "ok",
+    more: true,
+    lines: Array.from({ length: 300 }, (_, i) =>
+      line(1000 + i, `Busy line ${i}`),
+    ),
+  });
+  await logs.getByLabel("Live").uncheck();
+  await page.reload();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  await panel
+    .getByRole("navigation", { name: "Operations views" })
+    .getByRole("button", { name: "Logs" })
+    .click();
+  await expect(rows).toHaveCount(200, { timeout: 15_000 });
+  await logs.getByRole("button", { name: "Load older lines" }).click();
+  await expect(rows).toHaveCount(305);
+  await expect(rows.first()).toContainText("Started");
+  await expect(
+    logs.getByRole("button", { name: "Load older lines" }),
+  ).toBeHidden();
+
+  // Works at phone width with nothing cut off.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(logs.getByLabel("Search logs")).toBeVisible();
+  const overflow = await panel.evaluate(
+    (el) => el.scrollWidth - el.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // The app goes down: logs say since when, and every line stays.
+  const fail = (work: Awaited<ReturnType<typeof claim>>) =>
+    report(work, { outcome: "unreachable", message: "connect ECONNREFUSED" });
+  await fail(await claim("logs"));
+  // The check that brings an app back also makes its logs due at once.
+  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await report(await claim("conformance"), {
+    ...contract(["health", "logs"]),
+    problems: ["GET /health answered HTTP 502 to a valid token."],
+  });
+  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await report(await claim("conformance"), contract(["health", "logs"]));
+  await report(await claim("health"), { outcome: "ok", status: "pass" });
+  await fail(await claim("logs"));
+  await expect(logs.getByRole("status")).toContainText(
+    "have been unavailable since",
+    { timeout: 15_000 },
+  );
+  await expect(rows.first()).toContainText("Started");
+  await expect(rows).toHaveCount(305);
+  await expect(
+    page.getByRole("img", { name: "Production needs attention" }).first(),
+  ).toBeVisible();
+  await panel
+    .getByRole("navigation", { name: "Operations views" })
+    .getByRole("button", { name: "Overview" })
+    .click();
+  const signals = panel.getByRole("list", { name: "Production signals" });
+  await expect(
+    signals.getByRole("listitem").filter({ hasText: "Logs" }),
+  ).toContainText("Down");
+  await expect(signals).toContainText("ECONNREFUSED");
+});
+
 test("operations shows a project's production health, with no token anywhere", async ({
   baseURL,
   page,
@@ -6585,7 +6833,7 @@ test("operations shows a project's production health, with no token anywhere", a
       await (
         await request.post("/api/runner/claim", {
           headers: runner,
-          data: { protocol: 1, capacity: 4 },
+          data: { protocol: 2, capacity: 4 },
         })
       ).json()
     ).work;

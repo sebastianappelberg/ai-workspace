@@ -15,6 +15,10 @@ export function ensure(
 ): asserts value {
   if (!value) throw new DomainError(message, status);
 }
+// Keys whose string values are credentials whatever they look like, such as
+// DB_PASSWORD in a definition's variables or a service's environment.
+export const secretKey =
+  /pass(?:word|wd|phrase)?$|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie/i;
 export function redact(value: string) {
   return value
     .replace(

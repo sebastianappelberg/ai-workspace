@@ -17,6 +17,12 @@ import { pathToFileURL } from "node:url";
 export const contractFormat = "workbench-ops/1";
 export const healthStatuses = ["pass", "warn", "fail"];
 export const checkName = /^[\w.:-]{1,64}$/;
+/** The most lines a page may hold, and how long a line's parts may be. */
+export const logPageLimit = 500;
+export const logCursorLength = 200;
+const logBodyLength = 8192;
+const logAttributeCount = 20;
+const logAttributeLength = 500;
 const tokenLifetime = 60;
 const b64 = (value) => Buffer.from(value).toString("base64url");
 
@@ -178,6 +184,166 @@ export function healthChecks(body) {
     })
     .filter((check) => healthStatuses.includes(check.status));
 }
+const usableCursor = (cursor) =>
+  typeof cursor === "string" &&
+  cursor.length > 0 &&
+  cursor.length <= logCursorLength;
+const logSeverities = {
+  TRACE: 1,
+  DEBUG: 5,
+  INFO: 9,
+  NOTICE: 10,
+  WARN: 13,
+  WARNING: 13,
+  ERROR: 17,
+  CRITICAL: 21,
+  FATAL: 21,
+};
+/** Why a page of logs breaks the contract, or an empty list. */
+export function logsProblems(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    return ["GET /logs must answer a JSON object."];
+  if (!Array.isArray(body.lines)) return ['Logs need a "lines" list.'];
+  const problems = [];
+  if (body.lines.length > logPageLimit)
+    problems.push(`Logs answered more than ${logPageLimit} lines.`);
+  if (body.gap !== undefined && typeof body.gap !== "boolean")
+    problems.push('Logs "gap" must be true or false.');
+  for (const line of body.lines.slice(0, 20)) {
+    if (!usableCursor(line?.cursor))
+      problems.push(
+        `A log line needs a "cursor" string of 1 to ${logCursorLength} characters.`,
+      );
+    if (typeof line?.time !== "string" || Number.isNaN(Date.parse(line.time)))
+      problems.push('A log line needs a "time" in RFC 3339.');
+    if (
+      !Number.isInteger(line?.severityNumber) ||
+      line.severityNumber < 1 ||
+      line.severityNumber > 24
+    )
+      problems.push('A log line needs a "severityNumber" from 1 to 24.');
+    if (typeof line?.body !== "string")
+      problems.push('A log line needs a "body" string.');
+    if (
+      line?.attributes !== undefined &&
+      (typeof line.attributes !== "object" ||
+        !line.attributes ||
+        Array.isArray(line.attributes))
+    )
+      problems.push('A log line\'s "attributes" must be an object.');
+    if (problems.length) break;
+  }
+  return problems;
+}
+// Colour codes and control characters mean nothing once stored; newlines do.
+const plainText = (text) =>
+  text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+const attributeValue = (value) =>
+  plainText(
+    typeof value === "string" ? value : (JSON.stringify(value) ?? ""),
+  ).slice(0, logAttributeLength);
+/**
+ * A page's lines, in the shape the workbench records: named fields only, each
+ * clipped. One odd line shouldn't stop a stream, so anything but its cursor can
+ * fall back. Without cursors the stream can't resume, so that's `undefined`.
+ */
+export function logLines(body, receivedAt = new Date().toISOString()) {
+  if (!Array.isArray(body?.lines)) return undefined;
+  if (!body.lines.every((line) => usableCursor(line?.cursor))) return undefined;
+  return body.lines.slice(0, logPageLimit).map((line) => {
+    const at = typeof line.time === "string" ? Date.parse(line.time) : NaN;
+    const text =
+      typeof line.severityText === "string"
+        ? plainText(line.severityText).slice(0, 20)
+        : undefined;
+    const severity =
+      Number.isInteger(line.severityNumber) &&
+      line.severityNumber >= 1 &&
+      line.severityNumber <= 24
+        ? line.severityNumber
+        : (logSeverities[text?.toUpperCase()] ?? 0);
+    const attributes =
+      line.attributes &&
+      typeof line.attributes === "object" &&
+      !Array.isArray(line.attributes)
+        ? Object.entries(line.attributes).slice(0, logAttributeCount)
+        : [];
+    return {
+      cursor: line.cursor,
+      time: Number.isNaN(at) ? receivedAt : new Date(at).toISOString(),
+      severity,
+      ...(text && { severityText: text }),
+      body: plainText(
+        typeof line.body === "string"
+          ? line.body
+          : (JSON.stringify(line.body) ?? ""),
+      ).slice(0, logBodyLength),
+      ...(attributes.length && {
+        attributes: Object.fromEntries(
+          attributes.map(([name, value]) => [
+            name.slice(0, 64),
+            attributeValue(value),
+          ]),
+        ),
+      }),
+    };
+  });
+}
+/** Paging through logs: limits are kept, `after` excludes itself, gaps are told. */
+async function checkLogs(url, request, token) {
+  const problems = [];
+  const notes = [];
+  const page = async (query) => {
+    const response = await request(`/logs?${query}`, token());
+    if (response.status !== 200) {
+      problems.push(
+        `GET ${url}/logs?${query} answered HTTP ${response.status} to a valid token.`,
+      );
+      return;
+    }
+    const body = await readJson(response);
+    const wrong = logsProblems(body);
+    problems.push(...wrong);
+    return wrong.length ? undefined : body;
+  };
+  try {
+    const first = await page("limit=1");
+    if (first) {
+      if (first.lines.length > 1)
+        problems.push(
+          "GET /logs answered more lines than its `limit` allowed.",
+        );
+      const cursor = first.lines[0]?.cursor;
+      if (cursor === undefined)
+        notes.push(
+          "The app has no log lines yet, so paging through them wasn't checked. Write one and check again.",
+        );
+      else {
+        const next = await page(`limit=1&after=${encodeURIComponent(cursor)}`);
+        if (next?.gap)
+          problems.push(
+            'GET /logs answered "gap" for a cursor it just gave out.',
+          );
+        if (next?.lines.some((line) => line.cursor === cursor))
+          problems.push(
+            "GET /logs repeated the line named by `after`. It must answer only lines after it.",
+          );
+      }
+    }
+    const lost = await page("limit=1&after=workbench-check-unknown-cursor");
+    if (lost && lost.gap !== true)
+      problems.push(
+        'GET /logs must answer "gap": true for a cursor it can\'t place, and start from its oldest line.',
+      );
+  } catch (error) {
+    problems.push(
+      `GET ${url}/logs could not be reached: ${error?.message ?? error}`,
+    );
+  }
+  return { problems, notes };
+}
 /**
  * Runs every check against a base URL. `fetcher` is how requests leave, so the
  * workbench can send them through its egress guard. Returns the contract as
@@ -225,6 +391,9 @@ export async function checkContract({ base, key, fetcher = fetch }) {
       ],
     };
   const contract = {};
+  const notes = [];
+  const offersLogs =
+    Array.isArray(body?.capabilities) && body.capabilities.includes("logs");
   if (!body || typeof body !== "object") {
     problems.push(`GET ${url} must answer a JSON object.`);
   } else {
@@ -251,9 +420,10 @@ export async function checkContract({ base, key, fetcher = fetch }) {
         .slice(0, 20)
         .map((c) => c.slice(0, 50));
   }
-  // A token the app should refuse, on both endpoints it could leak from.
+  // A token the app should refuse, on every endpoint it could leak from.
+  const guarded = ["", "/health", ...(offersLogs ? ["/logs"] : [])];
   for (const { what, token, code } of badTokens(key, base)) {
-    for (const path of ["", "/health"]) {
+    for (const path of guarded) {
       let response;
       try {
         response = await request(path, token);
@@ -301,11 +471,17 @@ export async function checkContract({ base, key, fetcher = fetch }) {
       );
     else problems.push(...healthProblems(await readJson(health)));
   }
+  if (offersLogs) {
+    const logs = await checkLogs(url, request, () => signToken(key, base));
+    problems.push(...logs.problems);
+    notes.push(...logs.notes);
+  }
   return {
     reachable: true,
     outcome: "ok",
     contract,
     problems: problems.slice(0, 50),
+    ...(notes.length && { notes }),
   };
 }
 
@@ -332,6 +508,7 @@ const main = async (args) => {
   });
   const result = await checkContract({ base: args[0], key });
   for (const problem of result.problems) console.log(`PROBLEM: ${problem}`);
+  for (const note of result.notes ?? []) console.log(`NOTE: ${note}`);
   if (result.problems.length) return 1;
   console.log(`OK: ${result.contract.app} conforms to ${contractFormat}.`);
   return 0;

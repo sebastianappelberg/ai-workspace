@@ -4,7 +4,7 @@
 import { z } from "zod";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 1;
+export const runnerProtocol = 2;
 const check = z.object({
   id: z.string().regex(/^[\w.:-]{1,64}$/),
   status: z.enum(["pass", "warn", "fail"]),
@@ -17,6 +17,14 @@ const contract = z.object({
   app: z.string().max(200).optional(),
   build: z.string().max(200).optional(),
   capabilities: z.array(z.string().max(50)).max(20).optional(),
+});
+const logLine = z.object({
+  cursor: z.string().min(1).max(200),
+  time: z.string().max(100),
+  severity: z.number().int().min(0).max(24),
+  severityText: z.string().max(20).optional(),
+  body: z.string().max(8192),
+  attributes: z.record(z.string().max(64), z.string().max(500)).optional(),
 });
 const leased = { leaseToken: z.string().min(1).max(200) };
 export const runnerOutcome = z.enum([
@@ -55,6 +63,16 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     ...leased,
+    kind: z.literal("logs"),
+    outcome: runnerOutcome,
+    message: z.string().max(2000).optional(),
+    lines: z.array(logLine).max(500).optional(),
+    gap: z.boolean().optional(),
+    /** The app has more lines ready, so ask again without waiting. */
+    more: z.boolean().optional(),
+  }),
+  z.object({
+    ...leased,
     kind: z.literal("conformance"),
     outcome: runnerOutcome,
     /** The app answered at all, so its problems are worth reporting. */
@@ -71,6 +89,7 @@ export type RunnerWork = {
   | { kind: "key"; keyName: string }
   | { kind: "probe"; url: string; expectText?: string }
   | { kind: "health" | "conformance"; baseUrl: string; keyName: string }
+  | { kind: "logs"; baseUrl: string; keyName: string; after?: string }
 );
 export const runnerClaimSchema = z.object({
   protocol: z.number().int(),

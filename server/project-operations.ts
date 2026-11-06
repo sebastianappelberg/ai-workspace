@@ -12,7 +12,11 @@ import {
   requireLease,
 } from "./leases.ts";
 import { OperationsData, type OperationsSample } from "./operations-data.ts";
-import { makeOperablePrompt, operationsKit } from "./operations-kit.ts";
+import {
+  addLogsPrompt,
+  makeOperablePrompt,
+  operationsKit,
+} from "./operations-kit.ts";
 import {
   runnerProtocol,
   type RunnerClaim,
@@ -21,6 +25,10 @@ import {
   type RunnerWork,
 } from "./runner-protocol.ts";
 import {
+  logSeverities,
+  logSignal,
+  logSource,
+  logsIntervalMs,
   observeCheck,
   operationsHealth,
   runnerOfflineMs,
@@ -78,12 +86,28 @@ export const makeOperableSchema = z.object({
   repositoryId: z.string().optional(),
   requestId: z.string().min(1).max(100),
 });
+const logTime = z
+  .string()
+  .max(40)
+  .refine((value) => !Number.isNaN(Date.parse(value)), "Enter a date and time")
+  .transform((value) => new Date(value).toISOString());
+/** What can be asked of a project's logs, by the owner's page and by agents. */
+export const logsQuerySchema = z.object({
+  from: logTime.optional(),
+  to: logTime.optional(),
+  severity: z.enum(logSeverities).optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+  before: z.coerce.number().int().positive().optional(),
+  after: z.coerce.number().int().nonnegative().optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+});
 const healthFailure: Record<string, string> = {
   invalid: "The app's health response doesn't follow the contract.",
   unreachable: "The app could not be reached.",
   credential_missing:
     "The runner no longer has this project's key. Make the project operable again to issue a new one.",
 };
+const refusedSignature = "The app refused the workbench's signature.";
 const clip = (value: string | undefined, max = 500) =>
   value === undefined ? undefined : redact(value).slice(0, max);
 const check = (
@@ -96,6 +120,16 @@ const stateOf: Record<
   Exclude<CheckState, "unknown">
 > = { pass: "ok", warn: "degraded", fail: "down" };
 const after = (ms: number) => new Date(Date.now() + ms).toISOString();
+const freshLogs = {
+  logs: undefined,
+  logErrors: undefined,
+  nextLogsAt: undefined,
+};
+/** What a contract's discovery offers that the workbench can use. */
+const offered = (capabilities: string[]): Connection["capabilities"] => [
+  "health",
+  ...(capabilities.includes("logs") ? (["logs"] as const) : []),
+];
 
 export type ProjectOperations = ReturnType<typeof createProjectOperations>;
 export function createProjectOperations(
@@ -116,6 +150,8 @@ export function createProjectOperations(
     nextDueAt: _n,
     nextConformanceAt: _c,
     errors: _r,
+    logErrors: _f,
+    nextLogsAt: _g,
     testRequestedAt,
     ...c
   }: Connection): ConnectionView => ({ ...c, testing: !!testRequestedAt });
@@ -160,23 +196,41 @@ export function createProjectOperations(
     return {
       runner: runnerState(at),
       connections: connections.map(view),
+      logs: connections.flatMap((c) => logSource(c, at) ?? []),
       signals: connections.flatMap((c) => {
         const uptime = data.uptime(c.id, at);
-        return Object.values(c.checks).map((k) => ({
-          connectionId: c.id,
-          connectionName: c.name,
-          checkId: k.id,
-          label: k.label,
-          state: signalState(c, k, at),
-          observedAt: k.observedAt,
-          sinceAt: k.sinceAt,
-          output: k.output,
-          value: k.value,
-          unit: k.unit,
-          ...(uptime[k.id] !== undefined && { uptime24h: uptime[k.id] }),
-        }));
+        const logs = logSource(c, at);
+        return [
+          ...Object.values(c.checks).map((k) => ({
+            connectionId: c.id,
+            connectionName: c.name,
+            checkId: k.id,
+            label: k.label,
+            state: signalState(c, k, at),
+            observedAt: k.observedAt,
+            sinceAt: k.sinceAt,
+            output: k.output,
+            value: k.value,
+            unit: k.unit,
+            ...(uptime[k.id] !== undefined && { uptime24h: uptime[k.id] }),
+          })),
+          ...(logs ? [logSignal(logs)] : []),
+        ];
       }),
     };
+  }
+  /** A project's production lines. Only its own connections are ever asked for. */
+  function logs(
+    owner: string,
+    projectId: string,
+    input: z.input<typeof logsQuerySchema>,
+  ) {
+    domain.project(projectId, owner);
+    const connections = store.list("connections", { projectId, limit: 200 });
+    return data.logs.query(
+      connections.map((c) => c.id),
+      logsQuerySchema.parse(input),
+    );
   }
   /** Each project's dot, for the project list. */
   function health(owner: string): Record<string, OperationsHealth> {
@@ -221,7 +275,7 @@ export function createProjectOperations(
       return view(c);
     });
   }
-  function startSession(c: Connection): Connection {
+  function startSession(c: Connection, addingLogs = false): Connection {
     const pending = c.pendingSession;
     if (!pending) return c;
     const p = store.require("projects", c.projectId);
@@ -229,12 +283,14 @@ export function createProjectOperations(
       const s = domain.createSession(c.ownerId, {
         projectId: c.projectId,
         repositoryId: pending.repositoryId,
-        prompt: makeOperablePrompt({
-          projectName: p.name,
-          publicKey: c.publicKey!,
-          keyId: c.keyId!,
-          baseUrl: c.baseUrl,
-        }),
+        prompt: addingLogs
+          ? addLogsPrompt({ projectName: p.name, baseUrl: c.baseUrl })
+          : makeOperablePrompt({
+              projectName: p.name,
+              publicKey: c.publicKey!,
+              keyId: c.keyId!,
+              baseUrl: c.baseUrl,
+            }),
         model: pending.model as Model | undefined,
         mode: "build",
         intent: "edit",
@@ -284,7 +340,38 @@ export function createProjectOperations(
       const open = store
         .list("connections", { projectId, limit: 200 })
         .find((c) => c.provider === "ops-contract");
-      ensure(!open, `${p.name} already has an app connection`, 409);
+      if (open) {
+        // Still being set up: its session is working on the contract already.
+        ensure(
+          open.publicKey &&
+            open.status !== "awaiting_key" &&
+            open.status !== "awaiting_deploy",
+          `${p.name} already has an app connection`,
+          409,
+        );
+        ensure(
+          !open.capabilities.includes("logs"),
+          `${p.name} already provides its logs`,
+          409,
+        );
+        const next = store.put(
+          "connections",
+          startSession(
+            {
+              ...open,
+              pendingSession: {
+                requestId: b.requestId,
+                repositoryId,
+                ...(input.model && { model: input.model }),
+                ...(input.origin && { origin: input.origin }),
+              },
+            },
+            true,
+          ),
+        );
+        changed(next);
+        return view(next);
+      }
       const created: Connection = {
         ...entity(),
         ownerId: owner,
@@ -329,11 +416,13 @@ export function createProjectOperations(
       const next = store.put("connections", {
         ...c,
         ...releasedLease,
+        ...freshLogs,
         baseUrl: value,
         contract: undefined,
         lastError: undefined,
         nextDueAt: now(),
       });
+      data.logs.resetCursor(c.id);
       changed(next);
       return view(next);
     });
@@ -350,8 +439,11 @@ export function createProjectOperations(
     const unproven: ConnectionStatus = c.publicKey
       ? "awaiting_deploy"
       : "awaiting_key";
+    // Another address is another log: its cursors mean nothing here.
+    data.logs.resetCursor(id);
     return update(owner, id, {
       ...releasedLease,
+      ...freshLogs,
       baseUrl: value,
       testRequestedAt: now(),
       nextDueAt: now(),
@@ -415,7 +507,12 @@ export function createProjectOperations(
     )
       return "conformance";
     if (c.status === "awaiting_deploy") return;
-    return due(c.nextDueAt) ? "health" : undefined;
+    if (due(c.nextDueAt)) return "health";
+    return (c.status === "connected" || c.status === "failing") &&
+      c.capabilities.includes("logs") &&
+      due(c.nextLogsAt)
+      ? "logs"
+      : undefined;
   }
   function seen(claim: RunnerClaim) {
     const stored = store.get("meta", "runner:status")?.value;
@@ -442,6 +539,10 @@ export function createProjectOperations(
     )
       store.event("operations.runner", { status: "online" });
   }
+  const cursorOf = (id: string) => {
+    const value = data.logs.cursor(id);
+    return value === undefined ? {} : { after: value };
+  };
   function claim(b: RunnerClaim): RunnerClaimResult {
     store.transaction(() => seen(b));
     ensure(
@@ -480,7 +581,15 @@ export function createProjectOperations(
                   url: c.baseUrl!,
                   ...(c.expectText && { expectText: c.expectText }),
                 }
-              : { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId },
+              : kind === "logs"
+                ? {
+                    ...base,
+                    kind,
+                    baseUrl: c.baseUrl!,
+                    keyName: c.projectId,
+                    ...cursorOf(c.id),
+                  }
+                : { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId },
         );
       }
       return { work };
@@ -613,9 +722,7 @@ export function createProjectOperations(
     }
     const errors = (c.errors ?? 0) + 1;
     const message = clip(
-      b.message ??
-        healthFailure[b.outcome] ??
-        "The app refused the workbench's signature.",
+      b.message ?? healthFailure[b.outcome] ?? refusedSignature,
     );
     const nextDueAt = after(backoff(errors));
     if (b.outcome === "unauthorized" || b.outcome === "credential_missing")
@@ -729,6 +836,37 @@ export function createProjectOperations(
       nextConformanceAt,
     };
   }
+  /**
+   * Records a page and moves the cursor as one step, so a lost report can't skip
+   * lines or repeat them. A failure says logs are unavailable and nothing more:
+   * health decides whether the app is down, and only health alerts.
+   */
+  function reportLogs(
+    c: Connection,
+    b: Extract<RunnerReport, { kind: "logs" }>,
+    at: string,
+  ): Partial<Connection> {
+    if (b.outcome === "ok") {
+      data.logs.add(c.id, { lines: b.lines ?? [], gap: b.gap }, at);
+      return {
+        logs: { okAt: at },
+        logErrors: 0,
+        nextLogsAt: b.more ? now() : after(logsIntervalMs),
+      };
+    }
+    const errors = (c.logErrors ?? 0) + 1;
+    return {
+      logs: {
+        ...c.logs,
+        failedAt: c.logs?.failedAt ?? at,
+        error: clip(b.message ?? healthFailure[b.outcome] ?? refusedSignature),
+      },
+      logErrors: errors,
+      nextLogsAt: after(
+        Math.min(maxBackoff, logsIntervalMs * 2 ** Math.max(0, errors - 1)),
+      ),
+    };
+  }
   /** Keeps a long check's lease, for the runner that still holds it. */
   function renew(connectionId: string, leaseToken: string) {
     return store.transaction(() => {
@@ -757,6 +895,8 @@ export function createProjectOperations(
           keyId: b.keyId,
           nextDueAt: now(),
         });
+      } else if (b.kind === "logs") {
+        next = { ...next, ...reportLogs(c, b, at) };
       } else {
         const { samples: recorded, ...patch } =
           b.kind === "probe"
@@ -769,11 +909,19 @@ export function createProjectOperations(
           ...next,
           ...patch,
           ...(b.kind !== "health" && { testRequestedAt: undefined }),
+          ...(b.kind === "conformance" &&
+            b.contract?.capabilities && {
+              capabilities: offered(b.contract.capabilities),
+            }),
         };
+        // An app back from an outage has its last lines waiting.
+        if (c.status !== "connected" && next.status === "connected")
+          next.nextLogsAt = now();
       }
       store.put("connections", next);
       if (
         c.status !== next.status ||
+        logSource(c)?.state !== logSource(next)?.state ||
         operationsHealth([c]) !== operationsHealth([next]) ||
         c.contract?.checkedAt !== next.contract?.checkedAt ||
         c.testRequestedAt !== next.testRequestedAt ||
@@ -789,6 +937,7 @@ export function createProjectOperations(
   }
   return {
     overview,
+    logs,
     health,
     addProbe,
     makeOperable,

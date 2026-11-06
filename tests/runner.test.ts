@@ -37,11 +37,15 @@ import { runnerProtocol } from "../server/runner-protocol.ts";
 import {
   checkContract,
   checkName,
+  signToken,
   contractFormat,
   generateKey,
   healthChecks,
   healthProblems,
   healthStatuses,
+  logLines,
+  logPageLimit,
+  logsProblems,
   type ContractKey,
 } from "../docs/operations/check.mjs";
 
@@ -68,11 +72,16 @@ const until = async (what: string, ready: () => unknown, ms = 60_000) => {
 };
 
 /** A contract app whose faults a test chooses. */
-function fakeApp(key: ContractKey, faults: Partial<Faults> = {}) {
-  const state = {
+function fakeApp(
+  key: ContractKey,
+  faults: Partial<Faults> = {},
+  lines?: FakeLine[],
+) {
+  const state: AppState = {
     base: "",
     faults: { ...faults } as Partial<Faults>,
     seen: [] as string[],
+    lines,
   };
   const server = createServer((req, res) => handle(req, res, key, state));
   return { server, state };
@@ -90,12 +99,58 @@ type Faults = {
   skewEverything: boolean;
   skewBadSignature: boolean;
   refuseAll: boolean;
+  logsRepeat: boolean;
+  logsIgnoreLimit: boolean;
+  logsNoGap: boolean;
+  logsNotAList: boolean;
+  logsNoSeverity: boolean;
+  logsUnguarded: boolean;
+  logsBroken: boolean;
+  logsGapAlways: boolean;
 };
+type FakeLine = Record<string, unknown> & { cursor: string };
+type AppState = {
+  base: string;
+  faults: Partial<Faults>;
+  seen: string[];
+  /** The app's log store; an app without one doesn't offer logs. */
+  lines?: FakeLine[];
+};
+function logsAnswer(url: URL, state: AppState) {
+  const f = state.faults;
+  if (f.logsNotAList) return { entries: [] };
+  const lines = state.lines!;
+  const after = url.searchParams.get("after");
+  const at = after === null ? -1 : lines.findIndex((l) => l.cursor === after);
+  const limit = f.logsIgnoreLimit
+    ? logPageLimit
+    : Math.min(Number(url.searchParams.get("limit")) || 100, logPageLimit);
+  const from = f.logsRepeat ? Math.max(at, 0) : at + 1;
+  const page = lines.slice(from, from + limit).map((line) => {
+    if (!f.logsNoSeverity) return line;
+    const { severityNumber: _dropped, ...rest } = line;
+    return rest;
+  });
+  return {
+    lines: page,
+    ...(((after !== null && at < 0 && !f.logsNoGap) || f.logsGapAlways) && {
+      gap: true,
+    }),
+  };
+}
+const fakeLine = (n: number, extra: object = {}): FakeLine => ({
+  cursor: String(1_790_000_000_000 + n),
+  time: new Date(Date.UTC(2026, 10, 3, 12, 0, n)).toISOString(),
+  severityNumber: 9,
+  severityText: "INFO",
+  body: `line ${n}`,
+  ...extra,
+});
 function handle(
   req: IncomingMessage,
   res: ServerResponse,
   key: ContractKey,
-  state: { base: string; faults: Partial<Faults>; seen: string[] },
+  state: AppState,
 ) {
   const f = state.faults;
   const json = (status: number, body: unknown) => {
@@ -109,9 +164,12 @@ function handle(
         ? { message: "no" }
         : { error: { code, message: "Refused." } },
     );
-  const path = new URL(req.url!, "http://x").pathname;
+  const url = new URL(req.url!, "http://x");
+  const path = url.pathname;
   state.seen.push(req.headers.authorization ?? "");
   if (f.refuseAll) return refuse();
+  if (f.logsUnguarded && path === "/ops/logs")
+    return json(200, logsAnswer(url, state));
   if (f.skewEverything) return refuse("clock_skew");
   if (!f.noAuth) {
     const token = /^Bearer (.+)$/.exec(req.headers.authorization || "")?.[1];
@@ -148,8 +206,12 @@ function handle(
       format: f.badFormat ? "something/9" : contractFormat,
       app: "fake",
       build: "b1",
-      capabilities: ["health"],
+      capabilities: state.lines ? ["health", "logs"] : ["health"],
     });
+  if (path === "/ops/logs" && state.lines)
+    return f.logsBroken
+      ? json(500, { error: { code: "broken", message: "Broken." } })
+      : json(200, logsAnswer(url, state));
   if (path === "/ops/health")
     return json(
       200,
@@ -173,9 +235,9 @@ function handle(
     );
   json(404, { error: { code: "not_found", message: "Unknown." } });
 }
-async function conformance(faults: Partial<Faults>) {
+async function conformance(faults: Partial<Faults>, lines?: FakeLine[]) {
   const key = generateKey();
-  const { server, state } = fakeApp(key, faults);
+  const { server, state } = fakeApp(key, faults, lines);
   const port = await listen(server);
   state.base = `http://127.0.0.1:${port}/ops`;
   try {
@@ -220,6 +282,207 @@ for (const [name, faults, expected] of [
       `Expected ${expected} in ${JSON.stringify(result.problems)}`,
     );
   });
+
+test("the checker passes an app that serves logs, and says what it couldn't check", async () => {
+  const result = await conformance({}, [fakeLine(1), fakeLine(2), fakeLine(3)]);
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(result.contract?.capabilities, ["health", "logs"]);
+  assert.equal(result.notes, undefined);
+  const empty = await conformance({}, []);
+  assert.deepEqual(empty.problems, []);
+  assert.match(empty.notes![0], /no log lines yet/);
+});
+
+for (const [name, faults, expected] of [
+  [
+    "repeating the line after asks past",
+    { logsRepeat: true },
+    /repeated the line/,
+  ],
+  ["ignoring the limit", { logsIgnoreLimit: true }, /more lines than/],
+  ["no gap for a lost cursor", { logsNoGap: true }, /"gap": true/],
+  ["a gap for a cursor it gave out", { logsGapAlways: true }, /just gave out/],
+  ["logs that aren't a list", { logsNotAList: true }, /"lines" list/],
+  ["a line with no severity", { logsNoSeverity: true }, /severityNumber/],
+  [
+    "logs nobody signed for",
+    { logsUnguarded: true },
+    /logs answered HTTP 200 to .* must refuse/,
+  ],
+  ["logs that fail", { logsBroken: true }, /logs\?limit=1 answered HTTP 500/],
+] as [string, Partial<Faults>, RegExp][])
+  test(`the checker reports an app whose logs get wrong: ${name}`, async () => {
+    const result = await conformance(faults, [fakeLine(1), fakeLine(2)]);
+    assert.ok(
+      result.problems.some((p) => expected.test(p)),
+      `Expected ${expected} in ${JSON.stringify(result.problems)}`,
+    );
+  });
+
+test("only a log line's named fields go further, and one odd line doesn't stop a stream", () => {
+  const at = "2026-11-03T12:00:00.000Z";
+  const [good, odd, levelOnly] = logLines(
+    {
+      lines: [
+        {
+          cursor: "1",
+          time: "2026-11-03T13:00:00+01:00",
+          severityNumber: 17,
+          severityText: "ERROR",
+          body: "\x1b[31mred\x1b[0m\nsecond line\x07",
+          attributes: { job: "digest", attempt: 3, nested: { a: 1 } },
+          secretField: "not-forwarded",
+        },
+        {
+          cursor: "2",
+          time: "soon",
+          severityNumber: 99,
+          body: { a: 1 },
+          attributes: [1],
+        },
+        {
+          cursor: "3",
+          time: at,
+          severityText: "warning",
+          body: "x".repeat(9000),
+        },
+      ],
+    },
+    at,
+  )!;
+  assert.deepEqual(good, {
+    cursor: "1",
+    time: at,
+    severity: 17,
+    severityText: "ERROR",
+    body: "red\nsecond line",
+    attributes: { job: "digest", attempt: "3", nested: '{"a":1}' },
+  });
+  assert.deepEqual(odd, {
+    cursor: "2",
+    time: at,
+    severity: 0,
+    body: '{"a":1}',
+  });
+  assert.equal(levelOnly.severity, 13);
+  assert.equal(levelOnly.body.length, 8192);
+  // Without cursors there's no resuming, so the page is refused.
+  assert.equal(logLines({ lines: [{ body: "no cursor" }] }), undefined);
+  assert.equal(logLines({ lines: [{ cursor: "x".repeat(201) }] }), undefined);
+  assert.equal(logLines({ lines: [{ cursor: 7 }] }), undefined);
+  assert.equal(logLines({}), undefined);
+});
+
+test("reading a page of logs: where it starts, what it reports and how it fails", async () => {
+  const key = generateKey();
+  const { server, state } = fakeApp(key, {}, [
+    fakeLine(1, { secretField: "not-forwarded" }),
+    fakeLine(2),
+  ]);
+  const port = await listen(server);
+  state.base = `http://127.0.0.1:${port}/ops`;
+  const directory = mkdtempSync(resolve(tmpdir(), "ops-logs-runner-"));
+  const vault = createVault(directory);
+  const made = vault.ensureKey("project");
+  state.faults = { noAuth: true };
+  const read = (after?: string, keyName = "project") =>
+    runWork(
+      {
+        connectionId: "c",
+        leaseToken: "l",
+        kind: "logs",
+        baseUrl: state.base,
+        keyName,
+        ...(after !== undefined && { after }),
+      },
+      vault,
+      { allowPrivate: true },
+    );
+  try {
+    const first = (await read()) as any;
+    assert.equal(first.outcome, "ok");
+    assert.deepEqual(
+      first.lines.map((l: any) => l.body),
+      ["line 1", "line 2"],
+    );
+    assert.equal(first.more, undefined);
+    assert.ok(!JSON.stringify(first).includes("not-forwarded"));
+    const next = (await read(first.lines[1].cursor)) as any;
+    assert.deepEqual(next.lines, []);
+    const lost = (await read("gone")) as any;
+    assert.equal(lost.gap, true);
+    assert.equal(lost.lines.length, 2);
+    // A full page means there's more; a page bigger than a report gets split.
+    state.lines = Array.from({ length: logPageLimit + 1 }, (_, i) =>
+      fakeLine(i),
+    );
+    const full = (await read()) as any;
+    assert.equal(full.lines.length, logPageLimit);
+    assert.equal(full.more, true);
+    state.lines = Array.from({ length: logPageLimit }, (_, i) =>
+      fakeLine(i, {
+        body: "x".repeat(8192),
+        attributes: { a: "y".repeat(500) },
+      }),
+    );
+    const big = (await read()) as any;
+    assert.ok(big.lines.length < logPageLimit);
+    assert.equal(big.more, true);
+    assert.ok(JSON.stringify(big).length <= 4.1 * 1024 * 1024);
+    // Measured in bytes: this is what the application's size limit counts.
+    state.lines = Array.from({ length: logPageLimit }, (_, i) =>
+      fakeLine(i, { body: "å".repeat(8192) }),
+    );
+    const wide = (await read()) as any;
+    assert.ok(Buffer.byteLength(JSON.stringify(wide)) <= 4.1 * 1024 * 1024);
+    assert.equal(wide.more, true);
+    // A page too big to read at all: fewer lines at a time, so it keeps moving.
+    state.lines = Array.from({ length: logPageLimit }, (_, i) =>
+      fakeLine(i, { body: "x".repeat(20_000) }),
+    );
+    const huge = (await read()) as any;
+    assert.equal(huge.outcome, "ok");
+    assert.ok(huge.lines.length > 0 && huge.lines.length <= 50);
+    assert.equal(huge.more, true);
+    assert.equal(huge.lines[0].body.length, 8192);
+    // Down to one line at a time, however few fit, and never to none.
+    state.lines = Array.from({ length: 6 }, (_, i) =>
+      fakeLine(i, { body: "x".repeat(2 * 1024 * 1024) }),
+    );
+    const single = (await read()) as any;
+    assert.equal(single.outcome, "ok");
+    assert.equal(single.lines.length, 1);
+    assert.equal(single.more, true);
+    // One line too big to read at all says so, rather than asking for nothing.
+    state.lines = [fakeLine(1, { body: "x".repeat(6 * 1024 * 1024) })];
+    const tooBig = (await read()) as any;
+    assert.equal(tooBig.outcome, "unreachable");
+    assert.match(tooBig.message, /larger than/);
+    // Failures are outcomes, for the application to judge.
+    state.faults = { noAuth: true, logsBroken: true };
+    assert.deepEqual(await read(), {
+      kind: "logs",
+      outcome: "unreachable",
+      message: "The app answered HTTP 500.",
+    });
+    state.faults = { noAuth: true, logsNotAList: true };
+    assert.equal(((await read()) as any).outcome, "invalid");
+    state.faults = { refuseAll: true };
+    assert.equal(((await read()) as any).outcome, "unauthorized");
+    state.faults = { skewEverything: true };
+    assert.equal(((await read()) as any).outcome, "clock_skew");
+    assert.equal(
+      ((await read(undefined, "lost")) as any).outcome,
+      "credential_missing",
+    );
+    await close(server);
+    assert.equal(((await read()) as any).outcome, "unreachable");
+    assert.ok(made.x);
+  } finally {
+    await close(server);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("a refusal the checker couldn't test is a problem, not a pass", async () => {
   const key = generateKey();
@@ -298,6 +561,15 @@ test("the schemas and the checker agree", () => {
     checkName.source.replace("{1,64}", "{1,64}"),
   );
   assert.equal(read("discovery.json").properties.format.const, contractFormat);
+  const logs = read("logs.json");
+  assert.equal(logs.properties.lines.maxItems, logPageLimit);
+  const required = logs.properties.lines.items.required;
+  for (const name of required) {
+    const line: Record<string, unknown> = { ...fakeLine(1) };
+    delete line[name];
+    assert.ok(logsProblems({ lines: [line] }).length, `${name} is required`);
+  }
+  assert.deepEqual(logsProblems({ lines: [fakeLine(1)], gap: true }), []);
   assert.deepEqual(healthProblems({ status: "pass" }), []);
   assert.ok(
     healthProblems({
@@ -328,35 +600,67 @@ test("the schemas and the checker agree", () => {
   );
 });
 
-test("the TypeScript reference implementation passes the checker", async (t) => {
+test("the TypeScript reference implementation passes the checker, and keeps its lines through a crash", async (t) => {
   const key = generateKey();
   const probe = createServer();
   const port = await listen(probe);
   await close(probe);
   const base = `http://127.0.0.1:${port}/ops`;
-  const child = spawn(
-    process.execPath,
-    [resolve(root, "docs/operations/reference/server.ts")],
-    {
-      env: {
-        ...process.env,
-        PORT: String(port),
-        OPS_PUBLIC_KEYS: key.x,
-        OPS_BASE_URL: base,
+  const directory = mkdtempSync(resolve(tmpdir(), "ops-reference-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const start = () =>
+    spawn(
+      process.execPath,
+      [resolve(root, "docs/operations/reference/server.ts")],
+      {
+        env: {
+          ...process.env,
+          PORT: String(port),
+          OPS_PUBLIC_KEYS: key.x,
+          OPS_BASE_URL: base,
+          OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
+        },
+        stdio: "ignore",
       },
-      stdio: "ignore",
-    },
-  );
+    );
+  let child = start();
   t.after(() => child.kill());
-  await until("the reference server", () =>
-    fetch(base).then(
-      () => true,
-      () => false,
-    ),
-  );
+  const answering = () =>
+    until("the reference server", () =>
+      fetch(base).then(
+        () => true,
+        () => false,
+      ),
+    );
+  await answering();
   const result = await checkContract({ base, key });
   assert.deepEqual(result.problems, []);
   assert.equal(result.outcome, "ok");
+  assert.deepEqual(result.contract?.capabilities, ["health", "logs"]);
+  assert.equal(result.notes, undefined);
+  const page = async (query = "") => {
+    const r = await fetch(`${base}/logs${query}`, {
+      headers: { Authorization: `Bearer ${signToken(key, base)}` },
+    });
+    return r.json();
+  };
+  const before = await page();
+  // Killed outright, as a crash would, then started again.
+  child.kill("SIGKILL");
+  await new Promise((done) => child.once("exit", done));
+  child = start();
+  await answering();
+  const after = await page(`?after=${before.lines.at(-1).cursor}`);
+  assert.equal(after.gap, undefined, "The old cursor still means something");
+  assert.ok(after.lines.length, "Its start after the crash is new");
+  const all = await page();
+  assert.deepEqual(all.lines.slice(0, before.lines.length), before.lines);
+  const cursors = all.lines.map((l: { cursor: string }) => BigInt(l.cursor));
+  assert.deepEqual(
+    cursors,
+    [...cursors].sort((x: bigint, y: bigint) => (x < y ? -1 : 1)),
+  );
+  assert.equal(new Set(cursors).size, cursors.length);
 });
 
 test("the Go reference implementation passes the checker", async (t) => {
@@ -370,6 +674,8 @@ test("the Go reference implementation passes the checker", async (t) => {
   const port = await listen(probe);
   await close(probe);
   const base = `http://127.0.0.1:${port}/ops`;
+  const directory = mkdtempSync(resolve(tmpdir(), "ops-reference-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const child = spawn(
     go,
     ["run", resolve(root, "docs/operations/reference/server.go")],
@@ -380,6 +686,7 @@ test("the Go reference implementation passes the checker", async (t) => {
         PORT: String(port),
         OPS_PUBLIC_KEYS: key.x,
         OPS_BASE_URL: base,
+        OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
       },
       stdio: "ignore",
       detached: true,
@@ -397,6 +704,7 @@ test("the Go reference implementation passes the checker", async (t) => {
   );
   const result = await checkContract({ base, key });
   assert.deepEqual(result.problems, []);
+  assert.deepEqual(result.contract?.capabilities, ["health", "logs"]);
 });
 
 test("check.mjs runs from the command line, including after being copied", () => {
@@ -694,12 +1002,20 @@ test("the runner renews its lease through a slow check, then stops", async () =>
       application.seen.renewals >= 2,
       `Renewed ${application.seen.renewals} times during the check`,
     );
-    const after = application.seen.renewals;
-    await new Promise((done) => setTimeout(done, 150));
-    assert.equal(
-      application.seen.renewals,
-      after,
-      "Finished work stops renewing",
+    // One can still be on its way as the report lands, so this waits for them to
+    // go quiet: renewing every 40 ms would never leave a gap this long.
+    let renewals = application.seen.renewals,
+      changedAt = Date.now();
+    await until(
+      "finished work to stop renewing",
+      () => {
+        if (application.seen.renewals !== renewals) {
+          renewals = application.seen.renewals;
+          changedAt = Date.now();
+        }
+        return Date.now() - changedAt >= 300;
+      },
+      5_000,
     );
   } finally {
     await runner.stop();
@@ -736,7 +1052,8 @@ test("a runner that lost its lease gives the report up instead of retrying", asy
   }
 });
 
-test("end to end: a real runner process connects an app by itself, with no session, worker or shared files", async (t) => {
+/** The real application over HTTP, and a way to start a real runner against it. */
+async function liveWorkbench(dataPath?: string) {
   const config: Config = {
     origin: "http://localhost:3080",
     previewOrigin: "http://preview.localhost:3080",
@@ -745,7 +1062,6 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     runnerToken: "runner-e2e-secret",
     dataDir: "/tmp/test",
   };
-  const owner = "local-owner";
   const domain = new Domain(new Store());
   const { store } = domain;
   const model = {
@@ -759,27 +1075,37 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     review: model,
     capacity: 16,
   });
-  const project = domain.createProject(owner, "Garden");
-  store.put("projects", {
-    ...store.require("projects", project.id),
-    repositories: [
-      { id: crypto.randomUUID(), remote: "acme/garden", name: "acme/garden" },
-    ],
-  });
-  const data = new OperationsData();
-  const app = createApp(
-    store,
-    config,
-    { call: async () => ({}) },
-    undefined,
-    () => true,
-    fetch,
-    data,
+  const project = (name: string) => {
+    const p = domain.createProject("local-owner", name);
+    store.put("projects", {
+      ...store.require("projects", p.id),
+      repositories: [
+        {
+          id: crypto.randomUUID(),
+          remote: `acme/${name.toLowerCase()}`,
+          name: `acme/${name.toLowerCase()}`,
+        },
+      ],
+    });
+    return p;
+  };
+  let data = new OperationsData(dataPath);
+  const makeApp = () =>
+    createApp(
+      store,
+      config,
+      { call: async () => ({}) },
+      undefined,
+      () => true,
+      fetch,
+      data,
+    );
+  let app = makeApp();
+  const appServer = createServer((req, res) =>
+    getRequestListener(app.fetch)(req, res),
   );
-  const appServer = createServer(getRequestListener(app.fetch));
   const appPort = await listen(appServer);
   const directory = mkdtempSync(resolve(tmpdir(), "ops-runner-"));
-  let runner: ChildProcess | undefined;
   const start = () =>
     spawn(process.execPath, ["--import", "tsx", "server/runner.ts"], {
       cwd: root,
@@ -792,8 +1118,6 @@ test("end to end: a real runner process connects an app by itself, with no sessi
       },
       stdio: "ignore",
     });
-  const exited = (child: ChildProcess) =>
-    new Promise((done) => child.once("exit", done));
   const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
   const owned = async (path: string, method = "GET", body?: unknown) => {
     const r = await app.request(config.origin + path, {
@@ -807,6 +1131,39 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     });
     return r.json();
   };
+  return {
+    store,
+    domain,
+    project,
+    get data() {
+      return data;
+    },
+    /** As the application restarting: the same files, opened again. */
+    restart() {
+      data.close();
+      data = new OperationsData(dataPath);
+      app = makeApp();
+    },
+    appServer,
+    directory,
+    start,
+    owned,
+  };
+}
+const exited = (child: ChildProcess) =>
+  new Promise((done) => child.once("exit", done));
+test("end to end: a real runner process connects an app by itself, with no session, worker or shared files", async (t) => {
+  const {
+    store,
+    project: newProject,
+    data,
+    appServer,
+    directory,
+    start,
+    owned,
+  } = await liveWorkbench();
+  const project = newProject("Garden");
+  let runner: ChildProcess | undefined;
   let fake: ReturnType<typeof fakeApp> | undefined;
   const fakeServerState: { port?: number } = {};
   t.after(async () => {
@@ -940,4 +1297,193 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   );
   // The key survived in its directory: the same one still works.
   assert.equal(connection().publicKey, key.x);
+});
+
+test("end to end: logs arrive in order with no duplicates, through restarts and outages on either side", async (t) => {
+  const scratch = mkdtempSync(resolve(tmpdir(), "ops-logs-e2e-"));
+  const w = await liveWorkbench(resolve(scratch, "operations.sqlite"));
+  const { store } = w;
+  let runner = w.start();
+  const servers: Server[] = [];
+  t.after(async () => {
+    if (runner.exitCode === null) {
+      runner.kill();
+      await exited(runner);
+    }
+    await close(w.appServer);
+    for (const server of servers) await close(server);
+    w.data.close();
+    rmSync(w.directory, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  /** A project through Make operable to a live app of its own. */
+  const operable = async (name: string, lines: FakeLine[]) => {
+    const project = w.project(name);
+    const made = await w.owned(
+      `/api/projects/${project.id}/operations/make-operable`,
+      "POST",
+      { requestId: `e2e-${name}` },
+    );
+    const connection = () => store.require("connections", made.id);
+    await until("the project's key", () => connection().publicKey);
+    const key = JSON.parse(
+      readFileSync(resolve(w.directory, "keys", `${project.id}.json`), "utf8"),
+    ) as ContractKey;
+    const fake = fakeApp(key, {}, lines);
+    servers.push(fake.server);
+    const port = await listen(fake.server);
+    fake.state.base = `http://127.0.0.1:${port}/ops`;
+    await w.owned(`/api/connections/${made.id}/url`, "PUT", {
+      url: fake.state.base,
+    });
+    await until("connecting", () => connection().status === "connected");
+    const collected = async (query = "") =>
+      (await w.owned(
+        `/api/projects/${project.id}/operations/logs?limit=500${query}`,
+      )) as { lines: { body: string; gap?: boolean }[] };
+    return { project, fake, port, connection, collected };
+  };
+  const nudge = (c: { id: string }) =>
+    store.put("connections", {
+      ...store.require("connections", c.id),
+      nextLogsAt: new Date(0).toISOString(),
+    });
+  const bodies = async (app: { collected: () => Promise<any> }) =>
+    (await app.collected()).lines.map((l: { body: string }) => l.body);
+
+  // Two unrelated apps: different cursors, one with attributes and one without.
+  const garden = await operable("Garden", [
+    fakeLine(1, {
+      attributes: { job: "digest" },
+      secretField: "not-forwarded",
+    }),
+    fakeLine(2),
+    fakeLine(3),
+  ]);
+  const almanac = await operable("Almanac", [
+    {
+      cursor: "2026-11-03/000001",
+      time: "2026-11-03T12:00:00Z",
+      severityNumber: 17,
+      body: "almanac only",
+    },
+  ]);
+  await until(
+    "lines arriving",
+    async () => (await bodies(garden)).length === 3,
+  );
+  await until(
+    "the other app's",
+    async () => (await bodies(almanac)).length === 1,
+  );
+  assert.deepEqual(await bodies(garden), ["line 1", "line 2", "line 3"]);
+  assert.deepEqual(await bodies(almanac), ["almanac only"]);
+  assert.equal(
+    (await garden.collected("&q=almanac")).lines.length,
+    0,
+    "A search stays within its project",
+  );
+  assert.equal(garden.connection().logs?.failedAt, undefined);
+
+  // A backlog pages through by itself, without waiting between pages.
+  const backlog = Array.from({ length: 1200 }, (_, i) => fakeLine(i + 4));
+  garden.fake.state.lines!.push(...backlog);
+  nudge(garden.connection());
+  const expected = (n: number) =>
+    Array.from({ length: n }, (_, i) => `line ${i + 1}`);
+  const stored = () =>
+    w.data.logs.db
+      .prepare(
+        "SELECT body FROM log_lines WHERE connection_id=? AND gap=0 ORDER BY id",
+      )
+      .all(garden.connection().id)
+      .map((r) => String(r.body));
+  await until("the backlog", () => stored().length === 1203, 60_000);
+  assert.deepEqual(stored(), expected(1203));
+
+  // The runner restarts: it carries on, repeating nothing.
+  runner.kill();
+  await exited(runner);
+  garden.fake.state.lines!.push(fakeLine(1204));
+  store.put("connections", {
+    ...garden.connection(),
+    leaseToken: undefined,
+    leaseExpiresAt: undefined,
+    nextLogsAt: new Date(0).toISOString(),
+  });
+  runner = w.start();
+  await until("after the runner's restart", () => stored().length === 1204);
+  assert.deepEqual(stored(), expected(1204));
+
+  // The application restarts, with the same files: the same again.
+  w.restart();
+  garden.fake.state.lines!.push(fakeLine(1205));
+  nudge(garden.connection());
+  await until(
+    "after the application's restart",
+    () => stored().length === 1205,
+  );
+  assert.deepEqual(stored(), expected(1205));
+
+  // The app crashes, writing its last lines on the way down.
+  await close(garden.fake.server);
+  garden.fake.state.lines!.push(
+    fakeLine(1206, {
+      severityNumber: 21,
+      severityText: "FATAL",
+      body: "line 1206",
+    }),
+  );
+  const logState = async () =>
+    (await w.owned(`/api/projects/${garden.project.id}/operations`))
+      .logs[0] as { state: string; since?: string };
+  await until("the outage being noticed", async () => {
+    nudge(garden.connection());
+    return (await logState()).state === "unavailable";
+  });
+  assert.ok((await logState()).since, "It says since when");
+  assert.equal(
+    stored().length,
+    1205,
+    "Earlier lines stay, and nothing is invented",
+  );
+  assert.equal((await garden.collected()).lines.length, 500);
+  // It comes back at the same address, and its last lines arrive by themselves.
+  await new Promise<void>((done) =>
+    garden.fake.server.listen(garden.port, "127.0.0.1", done),
+  );
+  store.put("connections", {
+    ...garden.connection(),
+    nextDueAt: new Date(0).toISOString(),
+    nextLogsAt: new Date(0).toISOString(),
+  });
+  await until("the last lines", () => stored().length === 1206);
+  assert.deepEqual(stored(), expected(1206));
+  await until(
+    "logs live again",
+    async () => (await logState()).state === "live",
+  );
+
+  // Its store is lost: a gap shows, and new lines carry on after it.
+  garden.fake.state.lines!.splice(
+    0,
+    garden.fake.state.lines!.length,
+    fakeLine(5000),
+  );
+  nudge(garden.connection());
+  await until("the gap", () =>
+    garden
+      .collected("&severity=error")
+      .then((page) => page.lines.some((l) => l.gap)),
+  );
+  await until("the line after it", () => stored().at(-1) === "line 5000");
+
+  // Unnamed fields and signed requests went nowhere near the store.
+  const everything = JSON.stringify(
+    w.data.logs.db.prepare("SELECT * FROM log_lines").all(),
+  );
+  assert.ok(!everything.includes("not-forwarded"));
+  assert.ok(!everything.includes("Bearer"));
+  // The other project noticed none of this.
+  assert.deepEqual(await bodies(almanac), ["almanac only"]);
 });

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { redact } from "./domain-error.ts";
+import { OperationsLogs } from "./operations-logs.ts";
 
 export const sampleRetentionMs = 7 * 24 * 60 * 60_000;
 export const rollupRetentionMs = 400 * 24 * 60 * 60_000;
@@ -23,10 +24,15 @@ const hourOf = (at: string) => `${at.slice(0, 13)}:00:00.000Z`;
 
 export class OperationsData {
   db: DatabaseSync;
+  /** Collected log lines, kept beside these in a file of their own. */
+  logs: OperationsLogs;
   constructor(path = ":memory:") {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    this.logs = new OperationsLogs(
+      path === ":memory:" ? path : path.replace(/\.sqlite$/, "-logs.sqlite"),
+    );
     this.db.exec(
       `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`,
     );
@@ -73,7 +79,8 @@ export class OperationsData {
       }
       this.db.exec("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      // SQLite ends the transaction itself when, say, the disk is full.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -103,6 +110,7 @@ export class OperationsData {
     this.db
       .prepare("DELETE FROM rollups WHERE connection_id=?")
       .run(connectionId);
+    this.logs.forget(connectionId);
   }
   prune(at = Date.now()) {
     this.db
@@ -111,9 +119,11 @@ export class OperationsData {
     this.db
       .prepare("DELETE FROM rollups WHERE hour<?")
       .run(new Date(at - rollupRetentionMs).toISOString());
+    this.logs.sweepSoon();
   }
   close() {
     this.db.close();
+    this.logs.close();
   }
 }
 /** Removes expired observations, at start and hourly. */

@@ -387,6 +387,9 @@ export function createApp(
   app.get("/api/projects/:id/operations", (c) =>
     c.json(operations.overview(owner(c), c.req.param("id"))),
   );
+  app.get("/api/projects/:id/operations/logs", (c) =>
+    c.json(operations.logs(owner(c), c.req.param("id"), c.req.query())),
+  );
   app.post("/api/projects/:id/operations/probes", async (c) =>
     c.json(
       operations.addProbe(owner(c), c.req.param("id"), await c.req.json()),
