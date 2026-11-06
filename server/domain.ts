@@ -1293,6 +1293,7 @@ export class Domain {
         status: "running",
         attempt: e.attempt + 1,
         ...grantLease(),
+        ranAt: now(),
         progress: "Preparing session",
       };
       this.store.put("executions", e);
@@ -1371,11 +1372,15 @@ export class Domain {
   ): Pick<Job, "continuation" | "freshStart"> {
     if (e.kind === "review") return {};
     const self = this.turnOf(e);
-    // Most recently active first: a resumed older turn continued its conversation.
+    // Most recently run first: a resumed older turn continued its conversation.
     const history = this.store
       .list("executions", { sessionId: e.sessionId, newest: true, limit: 500 })
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map((x) => ({ execution: x, turn: this.turnOf(x) }));
+      .map((x) => ({
+        execution: x,
+        turn: this.turnOf(x),
+        ranAt: this.lastRan(x),
+      }))
+      .sort((a, b) => b.ranAt.localeCompare(a.ranAt));
     const abandoned = new Set(
       history
         .filter(({ turn }) => turn.abandoned?.harness === e.harness)
@@ -1400,7 +1405,7 @@ export class Domain {
         },
       };
     };
-    for (const [index, { execution, turn }] of history.entries()) {
+    for (const [index, { execution, turn, ranAt }] of history.entries()) {
       if (retry !== (execution.id === e.id)) continue;
       if (execution.kind === "review" || turn.native?.harness !== e.harness)
         continue;
@@ -1416,7 +1421,7 @@ export class Domain {
           editable: e.editable,
           workspace: this.inWorkspace(s),
           mergedAt: merge?.mergedAt,
-          lastRunAt: execution.updatedAt,
+          lastRunAt: ranAt,
           lastRunEditable: execution.editable,
           contextTokens: size?.closing ?? size?.peakContext ?? 0,
           otherProviderSince: history
@@ -1447,6 +1452,17 @@ export class Domain {
       };
     }
     return none();
+  }
+  /**
+   * When a turn last ran. A record from before `ranAt` goes by its reply, which
+   * only a run saves, since its own update time may be a later re-save.
+   */
+  private lastRan(e: Execution) {
+    return (
+      e.ranAt ??
+      this.store.get("messages", `reply-${e.id}`)?.updatedAt ??
+      e.createdAt
+    );
   }
   /** A turn's saved progress; an unreadable record counts as none. */
   turnOf(e: Execution): TurnState {
@@ -1615,7 +1631,7 @@ export class Domain {
     activity: { kind: ActivityKind; title: string; detail?: string }[] = [],
   ) {
     return this.store.transaction(() => {
-      const e = { ...this.leased(id, token), ...renewLease() };
+      const e = { ...this.leased(id, token), ...renewLease(), ranAt: now() };
       if (progress) e.progress = redact(progress).slice(-2000);
       // Entries are numbered from zero so readers can page with the count they hold.
       for (const a of activity) {
@@ -1706,6 +1722,7 @@ export class Domain {
       this.store.put("executions", {
         ...e,
         status: result.status,
+        ranAt: now(),
         sessionIdNative: result.sessionId,
         actualModel: result.actualModel,
         usage: addUsage(e.usage, result.usage),

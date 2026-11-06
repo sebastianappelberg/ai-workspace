@@ -72,19 +72,37 @@ function setup(workspace = false) {
     });
     return domain.claim()!;
   };
-  /** Moves the session's runs into the past; `put` would stamp them as now. */
+  /** Rewrites a record as it is; `put` would stamp its update time as now. */
+  const rewrite = (
+    kind: "executions" | "messages",
+    record: { id: string; updatedAt: string },
+  ) =>
+    store.db
+      .prepare("UPDATE records SET data=? WHERE kind=? AND id=?")
+      .run(JSON.stringify(record), kind, record.id);
+  /** Moves the session's runs and their replies into the past. */
   const age = (ms: number) => {
-    for (const e of store.all("executions", { sessionId: session.id }))
-      store.db
-        .prepare("UPDATE records SET data=? WHERE kind='executions' AND id=?")
-        .run(
-          JSON.stringify({
-            ...e,
-            updatedAt: new Date(Date.now() - ms).toISOString(),
-          }),
-          e.id,
-        );
+    const at = new Date(Date.now() - ms).toISOString();
+    for (const e of store.all("executions", { sessionId: session.id })) {
+      rewrite("executions", {
+        ...e,
+        updatedAt: at,
+        ...(e.ranAt && { ranAt: at }),
+      });
+      const reply = store.get("messages", `reply-${e.id}`);
+      if (reply) rewrite("messages", { ...reply, updatedAt: at });
+    }
   };
+  /** Turns the session's runs into records saved before they had `ranAt`. */
+  const legacy = () => {
+    for (const e of store.all("executions", { sessionId: session.id })) {
+      const { ranAt, ...old } = e;
+      rewrite("executions", old);
+    }
+  };
+  /** Saves a finished run unchanged, as a data migration does. */
+  const resave = (job: Job) =>
+    store.put("executions", store.require("executions", job.execution.id));
   const merged = () => {
     const d = domain.requestDelivery(session.id, owner, undefined, "draft_pr");
     const review = domain.claim()!;
@@ -124,6 +142,8 @@ function setup(workspace = false) {
     finish,
     next,
     age,
+    legacy,
+    resave,
     merged,
     setHarness,
     summary,
@@ -234,6 +254,69 @@ test("a question on a large conversation after the cache expired starts fresh an
   assert.equal(after.continuation?.nativeId, "new");
   assert.equal(after.freshStart, undefined);
 });
+
+for (const records of ["current", "legacy"] as const) {
+  const prepare = (f: ReturnType<typeof setup>) => {
+    if (records === "legacy") f.legacy();
+  };
+  test(`re-saving an older small turn leaves a large cold conversation cold (${records} records)`, () => {
+    const f = setup();
+    const small = f.domain.claim()!;
+    f.finish(small, "large", 128_000);
+    const large = f.next("Keep going");
+    f.finish(large, "large", 618_000);
+    prepare(f);
+    f.age(37 * 60 * 60_000);
+    f.resave(small);
+    const later = f.next("A question later");
+    assert.equal(later.continuation, undefined);
+    assert.deepEqual(later.freshStart, { reason: "cold" });
+  });
+  test(`re-saving an older turn while the cache is warm resumes with the latest turn's history (${records} records)`, () => {
+    const f = setup();
+    const older = f.domain.claim()!;
+    f.finish(older, "warm", 128_000);
+    const latest = f.next("Keep going");
+    f.finish(latest, "warm", 618_000);
+    prepare(f);
+    f.age(60_000);
+    f.resave(older);
+    const next = f.next("Go on");
+    assert.equal(next.freshStart, undefined);
+    assert.deepEqual(next.continuation, {
+      nativeId: "warm",
+      history: {
+        messageIds: latest.messages.map((m) => m.id),
+        artifactIds: latest.artifacts.map((a) => a.id),
+      },
+    });
+    assert.ok(latest.messages.length > older.messages.length);
+  });
+  test(`an older turn that really ran again is the latest activity (${records} records)`, () => {
+    const f = setup();
+    const older = f.domain.claim()!;
+    f.domain.saveTurn(older.execution.id, older.execution.leaseToken!, {
+      native: { harness: "claude", id: "older" },
+    });
+    f.domain.complete(older.execution.id, older.execution.leaseToken!, {
+      status: "paused",
+      output: "Paused",
+      usage: usage(1000),
+    });
+    f.store.put("sessions", {
+      ...f.store.require("sessions", f.session.id),
+      status: "idle",
+    });
+    f.finish(f.next("Meanwhile"), "later", 1000);
+    f.age(60_000);
+    f.domain.requeue(f.store.require("executions", older.execution.id));
+    const again = f.domain.claim()!;
+    assert.equal(again.execution.id, older.execution.id);
+    f.finish(again, "older", 1000);
+    prepare(f);
+    assert.equal(f.next("Go on").continuation?.nativeId, "older");
+  });
+}
 
 test("the size is where the conversation ended, not its peak, so a compacted one can resume", () => {
   const f = setup();

@@ -266,6 +266,8 @@ export interface Execution extends Entity {
   deliveryId?: string;
   reviewAndFix?: boolean;
   attempt: number;
+  /** When it last ran; unlike `updatedAt`, re-saving the record leaves it. */
+  ranAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
   interruptRequested?: boolean;
