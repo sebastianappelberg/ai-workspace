@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { harnessArgs } from "../server/execution.ts";
 import { executionContextSchema } from "../server/validation.ts";
 import {
+  activityEvents,
   claudeConversation,
   codexConversation,
   codexRolloutUsage,
@@ -146,6 +147,159 @@ test("Codex failure preserves assistant output and its causal error", () => {
   assert.equal(result.output, "Changes saved.");
   assert.equal(result.error, "Connection lost");
   assert.equal(result.failed, true);
+});
+
+// The event order of a real Codex turn that lost its WebSocket and recovered.
+const reconnectText = (attempt: number) =>
+  `Reconnecting... ${attempt}/5 (stream disconnected before completion: websocket closed by server before response.completed)`;
+const reconnects = [
+  { type: "thread.started", thread_id: "native" },
+  { type: "turn.started" },
+  ...[2, 3, 4, 5].map((attempt) => ({
+    type: "error",
+    message: reconnectText(attempt),
+  })),
+];
+const fallback = {
+  type: "item.completed",
+  item: {
+    id: "item_0",
+    type: "error",
+    message: "Falling back from WebSockets to HTTPS transport...",
+  },
+};
+const work = [
+  {
+    type: "item.completed",
+    item: { id: "item_1", type: "agent_message", text: "Checking the parser." },
+  },
+  {
+    type: "item.completed",
+    item: {
+      id: "item_2",
+      type: "command_execution",
+      command: "npm test",
+      exit_code: 0,
+    },
+  },
+  {
+    type: "item.completed",
+    item: { id: "item_3", type: "agent_message", text: "Fixed the parser." },
+  },
+];
+const completedTurn = {
+  type: "turn.completed",
+  usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 },
+};
+
+test("Codex reconnect notices followed by turn.completed neither fail the run nor leave an error", () => {
+  const result = parseProvider(
+    "codex",
+    log(...reconnects, fallback, ...work, completedTurn),
+  );
+  assert.equal(result.failed, false);
+  assert.equal(result.error, undefined);
+  assert.equal(result.limited, false);
+  assert.equal(result.output, "Fixed the parser.");
+  assert.equal(result.nativeId, "native");
+  assert.equal(result.usage?.input, 60);
+});
+
+test("Codex reconnect notices stay visible in the activity log", () => {
+  const entries = [...reconnects, fallback].flatMap((event) =>
+    activityEvents("codex", JSON.stringify(event)),
+  );
+  assert.deepEqual(
+    entries.filter((entry) => entry.kind === "error").map((e) => e.title),
+    [
+      ...[2, 3, 4, 5].map(reconnectText),
+      "Falling back from WebSockets to HTTPS transport...",
+    ],
+  );
+});
+
+test("Codex turn.failed after reconnect notices fails the run with its own error", () => {
+  const failure = {
+    type: "turn.failed",
+    error: { message: "stream disconnected: retries exhausted" },
+  };
+  const result = parseProvider(
+    "codex",
+    log(...reconnects, fallback, ...work, failure),
+  );
+  assert.equal(result.failed, true);
+  assert.equal(result.error, "stream disconnected: retries exhausted");
+  assert.equal(result.output, "Fixed the parser.");
+  // A failed turn is not undone by anything else the same log reports.
+  const later = parseProvider(
+    "codex",
+    log(...reconnects, failure, completedTurn),
+  );
+  assert.equal(later.failed, true);
+  assert.equal(later.error, "stream disconnected: retries exhausted");
+});
+
+test("a Codex run ending on error events fails and keeps the last error's text", () => {
+  for (const events of [
+    reconnects,
+    [...reconnects, fallback, ...work],
+    [...reconnects.slice(0, 2), ...work, ...reconnects.slice(2)],
+  ]) {
+    const result = parseProvider("codex", log(...events));
+    assert.equal(result.failed, true);
+    assert.equal(result.error, reconnectText(5));
+  }
+  // An error after the turn completed is not covered by that completion.
+  const after = parseProvider(
+    "codex",
+    log(...work, completedTurn, { type: "error", message: "Lost the thread" }),
+  );
+  assert.equal(after.failed, true);
+  assert.equal(after.error, "Lost the thread");
+});
+
+test("Codex usage limits count only when the error events are not recovered from", () => {
+  const limit = { type: "error", message: "You've hit your usage limit." };
+  const stopped = parseProvider("codex", log(...reconnects, limit));
+  assert.equal(stopped.failed, true);
+  assert.equal(stopped.limited, true);
+  assert.equal(stopped.error, "You've hit your usage limit.");
+  const recovered = parseProvider(
+    "codex",
+    log(...reconnects, limit, ...work, completedTurn),
+  );
+  assert.equal(recovered.failed, false);
+  assert.equal(recovered.limited, false);
+  assert.equal(recovered.error, undefined);
+});
+
+test("a recovered Codex turn without a reply still fails as having no response", () => {
+  const result = parseProvider("codex", log(...reconnects, completedTurn));
+  assert.equal(result.failed, true);
+  assert.equal(result.error, "Provider returned no response");
+  assert.equal(result.output, "");
+});
+
+test("only the current run's log decides a resumed Codex thread's outcome", () => {
+  // Each run of a thread has its own log, with the same thread_id throughout.
+  const failure = {
+    type: "turn.failed",
+    error: { message: "Connection lost" },
+  };
+  const failedRun = log(...reconnects, failure);
+  const completedRun = log(...reconnects, ...work, completedTurn);
+
+  const earlier = parseProvider("codex", failedRun);
+  const resumed = parseProvider("codex", completedRun);
+  assert.equal(earlier.failed, true);
+  assert.equal(resumed.failed, false);
+  assert.equal(resumed.error, undefined);
+  assert.equal(resumed.nativeId, earlier.nativeId);
+
+  const resumedAgain = parseProvider("codex", failedRun);
+  assert.equal(resumedAgain.failed, true);
+  assert.equal(resumedAgain.error, "Connection lost");
+  assert.equal(resumedAgain.nativeId, resumed.nativeId);
 });
 
 test("live provider events expose native identity before completion for crash recovery", () => {

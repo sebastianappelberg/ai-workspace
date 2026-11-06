@@ -436,7 +436,9 @@ export function parseProvider(
     error = "",
     partial = "",
     messages: string[] = [],
-    completed = false;
+    completed = false,
+    turnFailure = "",
+    notice = "";
   const stray: string[] = [];
   const meter = new UsageMeter(harness);
   const message = (value: unknown): string => {
@@ -455,12 +457,17 @@ export function parseProvider(
         if (e.type === "item.completed" && e.item?.type === "agent_message")
           output = e.item.text;
         if (e.type === "turn.failed" || e.type === "error") {
-          failed = true;
-          error =
+          const text =
             message(e.error) ||
             message(e.message) ||
             "Provider execution failed";
+          if (e.type === "error") notice = text;
+          else turnFailure = text;
         }
+        // Codex also reports `error` for what it recovers from, such as
+        // "Reconnecting... 2/5", so only a run that never completes after one
+        // fails on it. A failed turn stays failed.
+        if (e.type === "turn.completed") notice = "";
       } else {
         nativeId = e.session_id || nativeId;
         actualModel =
@@ -493,6 +500,10 @@ export function parseProvider(
       // Non-JSON output, such as a CLI usage-limit notice, is failure evidence.
       if (line.trim()) stray.push(line);
     }
+  if (turnFailure || notice) {
+    failed = true;
+    error = turnFailure || notice;
+  }
   if (harness === "claude") {
     output ||= [...messages, partial].filter(Boolean).join("\n\n");
     if (!completed) {
