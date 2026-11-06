@@ -8,6 +8,7 @@ TypeScript throughout: a React/Vite UI, a Hono/Node application, a trusted worke
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | Application | SQLite, owner authentication, every permission check, the domain and its state machines, previews                              | Docker, provider credentials                                                              |
 | Worker      | Docker, checkouts and trusted Git, provider credentials, GitHub pushes                                                         | Authority: it acts only on work it claimed, or calls the application has checked          |
+| Runner      | Platform credentials and signing keys, every external call operations make                                                     | Docker, agent or repository code, a database, a listening port                            |
 | Containers  | A session's runtime, backing services and agent runs (agents get their provider's credentials and an expiring tool capability) | Application, worker or delivery credentials, the host Docker socket, other sessions' data |
 
 The two trusted processes talk only through the contract in [`server/protocol.ts`](../server/protocol.ts). Each call has one zod input schema, which the receiver parses, and one result type, which both sides compile against.
@@ -173,6 +174,20 @@ Each owner has one built-in Workspace project (`scope: "workspace"`). Its sessio
 - **Undo:** pending proposals change nothing. Applied reversible actions have the checked owner Undo, including historical actions; execution and destructive data operations do not become reversible. Artifact updates cannot reactivate a consumed approval.
 
 Repository content, logs and other sessions' output remain untrusted data. No source checkout, GitHub credential or host Docker socket is mounted into Workspace. Shared schemas are in `server/protocol.ts`, application policy in `server/workspace.ts`, and trusted source inspection in `server/repository-reader.ts` and `server/files.ts`.
+
+## Project operations
+
+A project's **Operations** tab watches its production, independently of sessions and development environments. A connection is one monitored resource; a project has as many as it needs. `shared/operations.ts` holds what the UI, the application and the runner share, including the debounce and the rules for what the owner may believe about a check.
+
+- **The operations runner** (`server/runner.ts`, `server/runner-core.ts`) holds the credentials and makes every external call. It polls the application for work over HTTP (`/api/runner/*`, with its own token, schema in `server/runner-protocol.ts`) under the same leases as other claimed work, renewing them through a long check, and reports back. Changing a connection's address invalidates work already out, and a contract app must pass the checker again. It has no database, opens no port and runs no agent or repository code. A test fails if its source graph reaches `store.ts`, `domain.ts`, `runtime.ts`, `worker.ts` or `protocol.ts`, so it can move to its own server by changing only its URL and token. Neither the worker's drains nor Docker affect it, and it stops only for the moment the application restarts.
+- **Its vault** is one directory, mode 0700, under its own user. **On one host this isn't a hard boundary:** a session with a container engine runs privileged and in effect has host-level access, so it could reach the vault. The owner accepted this for now. Ordinary agents can't, and never receive a credential or anything secret from a read.
+- **Egress** (`server/runner-egress.ts`): HTTPS only; loopback, private, link-local, CGNAT and metadata addresses refused, checked again when connecting so DNS rebinding can't get through; off-origin redirects refused; timeouts and size caps; no cookies. Only named fields of a response go further.
+- **Connections** live in the main store (`server/project-operations.ts`); **samples and hourly rollups** live in `operations.sqlite` beside it (`server/operations-data.ts`), because they churn and are expendable: 7 days of samples, 400 days of rollups, and losing the file loses only history.
+- **States:** a check changes state after two results in a row, except a first success. It's `stale` after three missed intervals and `blocked` while its connection is. A failing app is checked less often, up to every 15 minutes; a site check keeps its schedule so outages are timed accurately. The owner sees a banner when the runner has been silent for two minutes, so a workbench problem never looks like a site problem. A push goes out for a check going down or recovering, and for a refused signature or a wrong clock.
+
+### Apps: the operations contract
+
+An app on a server the owner runs implements a small contract, [`workbench-ops/1`](operations/contract.md). There's no shared secret: the runner signs short-lived requests (Ed25519) and the app holds only the public key, so setup involves no credential handling. **Make operable**, from the Connections section or Workspace, adds a connection, has the runner make the project's key, then starts a Build session with the contract and its checker attached. The agent implements it in the app's language and checks it against the development environment. Delivery stays the owner's. The connection waits as `awaiting_deploy` and connects by itself once production passes the same checker (`docs/operations/check.mjs`), which also runs hourly and on **Test connection**. Other apps get a site check, which needs no project code.
 
 ## Previews
 

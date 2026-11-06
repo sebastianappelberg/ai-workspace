@@ -34,6 +34,11 @@ import {
   turnNotification,
   turnTag,
 } from "../shared/notifications.ts";
+import {
+  operationsLink,
+  operationsNotification,
+  operationsTag,
+} from "../shared/operations.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -212,6 +217,7 @@ export interface PushMessage {
   tag: string;
   url: string;
   sessionId?: string;
+  projectId?: string;
 }
 export type PushResult =
   | { status: "sent" }
@@ -374,6 +380,33 @@ export function createPush(
     if (body) notify(session, body);
   });
 
+  // A connection that went down, recovered or stopped being trusted does the
+  // same; the debounce in shared/operations.ts has already ruled out blips.
+  store.observe("connections", (before, after) => {
+    const notices = operationsNotification(before, after);
+    if (
+      !notices.length ||
+      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
+        .length
+    )
+      return;
+    const project = store.get("projects", after.projectId);
+    for (const { key, body } of notices)
+      store.put("pushes", {
+        ...entity(),
+        ownerId: after.ownerId,
+        projectId: after.projectId,
+        title: project?.name ?? after.name,
+        body,
+        tag: operationsTag(after.id, key),
+        url: operationsLink(after.projectId),
+        delivered: [],
+        attempts: 0,
+        nextAttemptAt: now(),
+      });
+    wake();
+  });
+
   async function deliver(notice: PushNotice) {
     const message: PushMessage = {
       title: notice.title,
@@ -381,6 +414,7 @@ export function createPush(
       tag: notice.tag,
       url: notice.url,
       sessionId: notice.sessionId,
+      projectId: notice.projectId,
     };
     const delivered = [...notice.delivered];
     let retry = false;

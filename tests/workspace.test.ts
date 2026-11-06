@@ -996,6 +996,59 @@ test("workspace turns search the connected GitHub account's repositories, best m
   assert.equal(owned.status, 200);
   assert.equal(owned.body.length, 3);
 });
+test("the Workspace reads a project's operations and starts making it operable", async () => {
+  const { turn, store, domain } = setup();
+  const project = domain.createProject(owner, "Orchard");
+  const first = turn("Make Orchard operable");
+  const refused = await first.act("make_operable", { projectId: project.id });
+  assert.equal(refused.status, 409, "Adding code needs a repository");
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      {
+        id: "orchard",
+        name: "acme/orchard",
+        remote: "https://github.com/acme/orchard",
+      },
+    ],
+  });
+  const started = await first.act("make_operable", {
+    projectId: project.id,
+    baseUrl: "https://orchard.example/ops",
+    followUp: true,
+  });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.status, "awaiting_key");
+  assert.equal(started.body.undoable, false);
+  const stored = store.require("connections", started.body.connectionId);
+  assert.equal(stored.origin, "agent");
+  assert.equal(stored.pendingSession?.origin?.followUp, true);
+  const read = await first.act("operations", { projectId: project.id });
+  assert.equal(read.status, 200);
+  assert.equal(
+    read.body.untrusted,
+    true,
+    "Production text is marked untrusted",
+  );
+  assert.equal(read.body.connections[0].baseUrl, "https://orchard.example/ops");
+  assert.ok(!JSON.stringify(read.body).includes("lease"));
+  // The Workspace itself has nothing to operate.
+  const own = await first.act("make_operable", {
+    projectId: domain.workspace(owner).id,
+  });
+  assert.equal(own.status, 409);
+  first.finish();
+  // Reads work in a Plan turn; writes don't.
+  const plan = turn("How is production?", "plan");
+  assert.equal(
+    (await plan.act("operations", { projectId: project.id })).status,
+    200,
+  );
+  assert.equal(
+    (await plan.act("make_operable", { projectId: project.id })).status,
+    409,
+  );
+});
 
 test("Workspace configuration needs exact owner Apply, rejects stale/replayed proposals and preserves omitted definition fields", async () => {
   const { turn, project, store, request, approve } = setup();

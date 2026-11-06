@@ -1,0 +1,135 @@
+// What project operations collect: high-churn, expendable observations in a
+// file of their own, so the main database's size, vacuums and migrations stay
+// as they are. Losing this file loses history and nothing else.
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { redact } from "./domain-error.ts";
+
+export const sampleRetentionMs = 7 * 24 * 60 * 60_000;
+export const rollupRetentionMs = 400 * 24 * 60 * 60_000;
+const schemaVersion = 1;
+export interface OperationsSample {
+  connectionId: string;
+  checkId: string;
+  at: string;
+  /** The check's raw result, before any debounce. */
+  status: "ok" | "degraded" | "down";
+  value?: string | number;
+  unit?: string;
+  output?: string;
+}
+const hourOf = (at: string) => `${at.slice(0, 13)}:00:00.000Z`;
+
+export class OperationsData {
+  db: DatabaseSync;
+  constructor(path = ":memory:") {
+    if (path !== ":memory:")
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path);
+    this.db.exec(
+      `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`,
+    );
+    const version = Number(
+      this.db.prepare("PRAGMA user_version").get()!.user_version,
+    );
+    if (version > schemaVersion)
+      throw new Error(
+        `Operations data is version ${version}, newer than this code (version ${schemaVersion}).`,
+      );
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS samples(connection_id TEXT NOT NULL,check_id TEXT NOT NULL,at TEXT NOT NULL,status TEXT NOT NULL,value TEXT,unit TEXT,output TEXT);
+      CREATE INDEX IF NOT EXISTS sample_times ON samples(at);
+      CREATE INDEX IF NOT EXISTS sample_checks ON samples(connection_id,check_id,at);
+      CREATE TABLE IF NOT EXISTS rollups(connection_id TEXT NOT NULL,check_id TEXT NOT NULL,hour TEXT NOT NULL,n INTEGER NOT NULL,ok_n INTEGER NOT NULL,degraded_n INTEGER NOT NULL,down_n INTEGER NOT NULL,PRIMARY KEY(connection_id,check_id,hour));
+      PRAGMA user_version=${schemaVersion};`);
+  }
+  record(samples: OperationsSample[]) {
+    const insert = this.db.prepare("INSERT INTO samples VALUES(?,?,?,?,?,?,?)");
+    const rollup = this.db.prepare(
+      `INSERT INTO rollups VALUES(?,?,?,1,?,?,?) ON CONFLICT(connection_id,check_id,hour) DO UPDATE SET
+       n=n+1,ok_n=ok_n+excluded.ok_n,degraded_n=degraded_n+excluded.degraded_n,down_n=down_n+excluded.down_n`,
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const s of samples) {
+        insert.run(
+          s.connectionId,
+          s.checkId,
+          s.at,
+          s.status,
+          s.value === undefined ? null : String(s.value),
+          s.unit ?? null,
+          s.output === undefined ? null : redact(s.output).slice(0, 500),
+        );
+        rollup.run(
+          s.connectionId,
+          s.checkId,
+          hourOf(s.at),
+          s.status === "ok" ? 1 : 0,
+          s.status === "degraded" ? 1 : 0,
+          s.status === "down" ? 1 : 0,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  /** The share of each check's last 24 hours that passed, by check. */
+  uptime(connectionId: string, at = Date.now()): Record<string, number> {
+    const rows = this.db
+      .prepare(
+        "SELECT check_id, SUM(n) n, SUM(ok_n) ok FROM rollups WHERE connection_id=? AND hour>=? GROUP BY check_id",
+      )
+      .all(connectionId, hourOf(new Date(at - 24 * 3600_000).toISOString()));
+    return Object.fromEntries(
+      rows.map((r) => [String(r.check_id), Number(r.ok) / Number(r.n)]),
+    );
+  }
+  samples(connectionId: string, checkId: string, limit = 100) {
+    return this.db
+      .prepare(
+        "SELECT at,status,value,unit,output FROM samples WHERE connection_id=? AND check_id=? ORDER BY at DESC LIMIT ?",
+      )
+      .all(connectionId, checkId, Math.min(limit, 1000));
+  }
+  /** Forgets a removed connection's history. */
+  forget(connectionId: string) {
+    this.db
+      .prepare("DELETE FROM samples WHERE connection_id=?")
+      .run(connectionId);
+    this.db
+      .prepare("DELETE FROM rollups WHERE connection_id=?")
+      .run(connectionId);
+  }
+  prune(at = Date.now()) {
+    this.db
+      .prepare("DELETE FROM samples WHERE at<?")
+      .run(new Date(at - sampleRetentionMs).toISOString());
+    this.db
+      .prepare("DELETE FROM rollups WHERE hour<?")
+      .run(new Date(at - rollupRetentionMs).toISOString());
+  }
+  close() {
+    this.db.close();
+  }
+}
+/** Removes expired observations, at start and hourly. */
+export function startOperationsRetention(
+  data: OperationsData,
+  intervalMs = 60 * 60_000,
+) {
+  const prune = () => {
+    try {
+      data.prune();
+    } catch (error) {
+      console.error(`Operations retention: ${redact(String(error))}`);
+    }
+  };
+  prune();
+  const timer = setInterval(prune, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}

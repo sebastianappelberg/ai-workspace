@@ -525,6 +525,10 @@ export const appCalls = {
       input: z.unknown().optional(),
     }),
   ),
+  operationsUrl: call<{ ok: boolean }>()(
+    "/executions/:id/operations-url",
+    z.object({ ...leased, url: z.string().min(1).max(500) }),
+  ),
   messages: call<{
     items: {
       id: string;
@@ -849,6 +853,10 @@ export const toolSchema = z.discriminatedUnion("operation", [
   z.object({
     operation: z.literal("resolve_conflicts"),
     paths: z.array(z.string().min(1).max(1000)).min(1).max(1000),
+  }),
+  z.object({
+    operation: z.literal("operations_url"),
+    url: z.string().min(1).max(500),
   }),
   z.object({
     operation: z.literal("workspace"),

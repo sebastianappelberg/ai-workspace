@@ -2,14 +2,16 @@ import { useEffect, useId, useState, type ReactNode } from "react";
 import { Archive, ArchiveRestore, Orbit, Plus } from "lucide-react";
 import type { Project, Session } from "../shared/types.ts";
 import { api, Icon } from "./ui.tsx";
+import { Operations } from "./Operations.tsx";
 
 /**
  * A project's page: everything about one project in one place. Each section is
  * one entry here, so a new one (activity, health, ...) is one more entry.
  */
-export type ProjectTab = "sessions" | "settings" | "diagnostics";
+export type ProjectTab = "sessions" | "operations" | "settings" | "diagnostics";
 const projectTabs: { id: ProjectTab; name: string }[] = [
   { id: "sessions", name: "Sessions" },
+  { id: "operations", name: "Operations" },
   { id: "settings", name: "Settings" },
   { id: "diagnostics", name: "Diagnostics" },
 ];
@@ -37,6 +39,7 @@ const when = (at: string) =>
   });
 
 export function ProjectPage({
+  cursor,
   project,
   tab,
   setTab,
@@ -49,6 +52,8 @@ export function ProjectPage({
   settings,
   nav,
 }: {
+  /** The latest change the workspace knows of, so sections can reload. */
+  cursor: number;
   project: Project;
   tab: ProjectTab;
   setTab: (tab: ProjectTab) => void;
@@ -141,6 +146,9 @@ export function ProjectPage({
             open={open}
             action={action}
           />
+        )}
+        {tab === "operations" && (
+          <Operations project={project} cursor={cursor} open={open} />
         )}
         {/* Settings stay mounted, so edits survive a look at another section. */}
         <div hidden={tab !== "settings"}>{settings}</div>

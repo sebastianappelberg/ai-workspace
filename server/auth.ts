@@ -72,6 +72,8 @@ export interface Config {
   githubClientSecret?: string;
   allowedLogin?: string;
   workerToken?: string;
+  /** Lets the operations runner claim its work, and nothing else. */
+  runnerToken?: string;
   dataDir: string;
   /**
    * Inside a workbench preview, the value of the owner header that the
@@ -190,6 +192,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     githubClientSecret: github.clientSecret,
     allowedLogin: github.login,
     workerToken: env.WORKER_TOKEN,
+    runnerToken: env.RUNNER_TOKEN,
     dataDir,
     previewOwner: env.WORKBENCH_OWNER_TOKEN || undefined,
     publishHost: env.PUBLISH_HOST || undefined,

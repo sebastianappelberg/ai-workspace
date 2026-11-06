@@ -1,0 +1,483 @@
+import { useEffect, useState } from "react";
+import type { Project } from "../shared/types.ts";
+import type {
+  ConnectionStatus,
+  ConnectionView,
+  OperationsHealth,
+  OperationsOverview,
+  OperationsSignal,
+  RunnerState,
+} from "../shared/operations.ts";
+import { api } from "./ui.tsx";
+
+const healthWords: Record<OperationsHealth, string> = {
+  ok: "Production healthy",
+  attention: "Production needs attention",
+  stale: "Production data is stale",
+};
+/** A project's production health beside its name; nothing without connections. */
+export function OperationsDot({ health }: { health?: OperationsHealth }) {
+  if (!health) return null;
+  return (
+    <span
+      className={`operations-dot ${health}`}
+      role="img"
+      aria-label={healthWords[health]}
+      title={healthWords[health]}
+    />
+  );
+}
+const signalWords: Record<OperationsSignal["state"], string> = {
+  ok: "OK",
+  degraded: "Degraded",
+  down: "Down",
+  unknown: "Not checked yet",
+  stale: "Stale",
+  blocked: "Blocked",
+};
+const statusWords: Record<ConnectionStatus, string> = {
+  awaiting_key: "Creating its key",
+  awaiting_deploy: "Waiting for the deploy",
+  connected: "Connected",
+  needs_sign_in: "Signature refused",
+  clock_skew: "App's clock looks wrong",
+  failing: "Failing",
+  paused: "Paused",
+};
+const statusClass: Record<ConnectionStatus, string> = {
+  awaiting_key: "",
+  awaiting_deploy: "",
+  connected: "ok",
+  needs_sign_in: "blocked",
+  clock_skew: "blocked",
+  failing: "down",
+  paused: "",
+};
+function ago(at?: string, moment = Date.now()) {
+  if (!at) return "never";
+  const seconds = Math.max(0, Math.round((moment - Date.parse(at)) / 1000));
+  if (seconds < 90) return `${seconds} s ago`;
+  if (seconds < 90 * 60) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 36 * 3600) return `${Math.round(seconds / 3600)} h ago`;
+  return new Date(at).toLocaleDateString();
+}
+function RunnerBanner({ runner }: { runner: RunnerState }) {
+  if (runner.status === "online") return null;
+  return (
+    <p role="status" className="operations-banner">
+      {runner.status === "never"
+        ? "Monitoring hasn't started: the operations runner has never reported in."
+        : runner.status === "outdated"
+          ? "Monitoring paused: the operations runner and the workbench need the same version."
+          : `Monitoring paused: the operations runner has been offline since ${new Date(runner.seenAt!).toLocaleString()}. This says nothing about your app.`}
+    </p>
+  );
+}
+function Signals({ overview }: { overview: OperationsOverview }) {
+  if (!overview.signals.length)
+    return (
+      <p className="hint">
+        {overview.connections.length
+          ? "Nothing has been observed yet."
+          : "Nothing is monitored yet. Add a site check or make the app operable below."}
+      </p>
+    );
+  return (
+    <ul className="operations-list" aria-label="Production signals">
+      {overview.signals.map((s) => (
+        <li key={`${s.connectionId}:${s.checkId}`}>
+          <div className="operations-row">
+            <strong>{s.label}</strong>
+            <span className={`operations-state ${s.state}`}>
+              {signalWords[s.state]}
+            </span>
+            <small>
+              {s.connectionName} · checked {ago(s.observedAt)}
+              {s.uptime24h !== undefined &&
+                ` · ${(s.uptime24h * 100).toFixed(s.uptime24h === 1 ? 0 : 1)}% in 24 h`}
+            </small>
+          </div>
+          {(s.output || s.value !== undefined) && (
+            <div className="operations-detail">
+              {[
+                s.output,
+                s.value !== undefined &&
+                  `${s.value}${s.unit ? ` ${s.unit}` : ""}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+function ConnectionRow({
+  connection: c,
+  open,
+  act,
+}: {
+  connection: ConnectionView;
+  open: (sessionId: string) => void;
+  act: (path: string, method: string, body?: unknown) => Promise<boolean>;
+}) {
+  const [address, setAddress] = useState(c.baseUrl ?? ""),
+    [editing, setEditing] = useState(false);
+  const contract = c.provider === "ops-contract";
+  return (
+    <li>
+      <div className="operations-row">
+        <strong>{c.name}</strong>
+        <span className={`operations-state ${statusClass[c.status]}`}>
+          {statusWords[c.status]}
+        </span>
+        <small>{contract ? "App contract" : "Site check"}</small>
+        <div className="operations-actions">
+          {c.sessionId && (
+            <button type="button" onClick={() => open(c.sessionId!)}>
+              Open session
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={c.testing || !c.baseUrl || c.status === "paused"}
+            onClick={() => void act(`/connections/${c.id}/test`, "POST")}
+          >
+            {c.testing ? "Testing…" : "Test connection"}
+          </button>
+          <button type="button" onClick={() => setEditing((v) => !v)}>
+            Change address
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void act(`/connections/${c.id}/paused`, "PUT", {
+                paused: c.status !== "paused",
+              })
+            }
+          >
+            {c.status === "paused" ? "Resume" : "Pause"}
+          </button>
+          <button
+            type="button"
+            aria-label={`Remove ${c.name}`}
+            onClick={() => {
+              if (confirm(`Stop monitoring ${c.name} and forget its history?`))
+                void act(`/connections/${c.id}`, "DELETE");
+            }}
+          >
+            Remove
+          </button>
+        </div>
+      </div>
+      <div className="operations-detail">
+        {c.baseUrl || "The session will record the address."}
+        {c.lastSuccessAt && ` · last success ${ago(c.lastSuccessAt)}`}
+        {c.contract?.app &&
+          ` · ${c.contract.app}${c.contract.build ? ` ${c.contract.build}` : ""}, ${c.contract.format ?? "unknown format"}`}
+      </div>
+      {editing && (
+        <form
+          className="operations-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void act(`/connections/${c.id}/url`, "PUT", {
+              url: address,
+            }).then((done) => done && setEditing(false));
+          }}
+        >
+          <input
+            aria-label={`Address of ${c.name}`}
+            value={address}
+            onChange={(event) => setAddress(event.target.value)}
+          />
+          <button type="submit">Save</button>
+        </form>
+      )}
+      {c.status === "awaiting_key" && (
+        <div className="operations-detail">
+          The session starts once the operations runner has made this project's
+          key.
+        </div>
+      )}
+      {c.status === "awaiting_deploy" && (
+        <div className="operations-detail">
+          It connects by itself once production answers correctly.
+        </div>
+      )}
+      {c.lastError && (
+        <div role="alert" className="operations-detail">
+          {c.lastError}
+        </div>
+      )}
+      {c.contract?.conformance === "fail" && !!c.contract.problems?.length && (
+        <ul
+          className="operations-problems"
+          aria-label={`Contract problems of ${c.name}`}
+        >
+          {c.contract.problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      {c.contract?.conformance === "pass" && (
+        <div className="operations-detail">
+          Passed the contract check {ago(c.contract.checkedAt)}.
+        </div>
+      )}
+    </li>
+  );
+}
+function AddProbe({
+  add,
+  cancel,
+}: {
+  add: (body: {
+    url: string;
+    name?: string;
+    expectText?: string;
+  }) => Promise<void>;
+  cancel: () => void;
+}) {
+  const [url, setUrl] = useState(""),
+    [expectText, setExpectText] = useState("");
+  return (
+    <form
+      className="operations-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void add({
+          url,
+          ...(expectText.trim() && { expectText: expectText.trim() }),
+        });
+      }}
+    >
+      <label>
+        Address to check
+        <input
+          autoFocus
+          required
+          placeholder="https://example.com/healthz"
+          value={url}
+          onChange={(event) => setUrl(event.target.value)}
+        />
+      </label>
+      <label>
+        Text a healthy page contains (optional)
+        <input
+          value={expectText}
+          onChange={(event) => setExpectText(event.target.value)}
+        />
+      </label>
+      <div className="operations-buttons">
+        <button type="submit" className="primary">
+          Add site check
+        </button>
+        <button type="button" onClick={cancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+function MakeOperable({
+  project,
+  start,
+  cancel,
+}: {
+  project: Project;
+  start: (body: {
+    baseUrl?: string;
+    repositoryId?: string;
+    requestId: string;
+  }) => Promise<void>;
+  cancel: () => void;
+}) {
+  const [baseUrl, setBaseUrl] = useState(""),
+    [repositoryId, setRepositoryId] = useState(project.repositories[0]?.id),
+    [requestId] = useState(() => crypto.randomUUID());
+  return (
+    <form
+      className="operations-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void start({
+          ...(baseUrl.trim() && { baseUrl: baseUrl.trim() }),
+          repositoryId,
+          requestId,
+        });
+      }}
+    >
+      <p className="hint">
+        For an app on a server you run. A Build session adds a small health
+        endpoint to the app and tests it. You review and deliver it as usual,
+        and once it's live the workbench connects by itself, with no token to
+        handle.
+      </p>
+      <label>
+        Production address of the contract (optional, the session can work it
+        out)
+        <input
+          placeholder="https://example.com/api/ops"
+          value={baseUrl}
+          onChange={(event) => setBaseUrl(event.target.value)}
+        />
+      </label>
+      {project.repositories.length > 1 && (
+        <label>
+          Repository
+          <select
+            value={repositoryId}
+            onChange={(event) => setRepositoryId(event.target.value)}
+          >
+            {project.repositories.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="operations-buttons">
+        <button type="submit" className="primary">
+          Start the session
+        </button>
+        <button type="button" onClick={cancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+/** How often the page refreshes: staleness shows even when nothing else changes. */
+const refreshMs = 10_000;
+export function Operations({
+  project,
+  cursor,
+  open,
+}: {
+  project: Project;
+  /** Moves with every change in the workspace, so a report shows at once. */
+  cursor: number;
+  open: (sessionId: string) => void;
+}) {
+  const [overview, setOverview] = useState<OperationsOverview>(),
+    [error, setError] = useState(""),
+    // Apart from loading, so the next refresh doesn't clear why a change failed.
+    [actionError, setActionError] = useState(""),
+    [adding, setAdding] = useState<"probe" | "operable">();
+  const load = () =>
+    api<OperationsOverview>(`/projects/${project.id}/operations`).then(
+      (value) => {
+        setOverview(value);
+        setError("");
+      },
+      (e) => setError((e as Error).message),
+    );
+  useEffect(() => {
+    setOverview(undefined);
+    void load();
+    const timer = setInterval(() => void load(), refreshMs);
+    return () => clearInterval(timer);
+  }, [project.id]);
+  useEffect(() => void load(), [cursor]);
+  /** Makes a change; a form stays open with what was typed when one fails. */
+  const act = async (path: string, method: string, body?: unknown) => {
+    try {
+      await api(path, method, body);
+      setActionError("");
+      await load();
+      return true;
+    } catch (e) {
+      setActionError((e as Error).message);
+      return false;
+    }
+  };
+  const hasApp = overview?.connections.some(
+    (c) => c.provider === "ops-contract",
+  );
+  return (
+    <div className="operations">
+      {(actionError || error) && (
+        <p role="alert" className="error-text">
+          {actionError || error}
+        </p>
+      )}
+      {!overview ? (
+        !error && <p className="hint">Loading operations…</p>
+      ) : (
+        <>
+          <RunnerBanner runner={overview.runner} />
+          <section aria-label="Overview">
+            <h2>Overview</h2>
+            <Signals overview={overview} />
+          </section>
+          <section aria-label="Connections">
+            <h2>Connections</h2>
+            {!!overview.connections.length && (
+              <ul className="operations-list" aria-label="Connections">
+                {overview.connections.map((c) => (
+                  <ConnectionRow
+                    key={c.id}
+                    connection={c}
+                    open={open}
+                    act={act}
+                  />
+                ))}
+              </ul>
+            )}
+            {adding === "probe" ? (
+              <AddProbe
+                cancel={() => setAdding(undefined)}
+                add={(body) =>
+                  act(
+                    `/projects/${project.id}/operations/probes`,
+                    "POST",
+                    body,
+                  ).then((done) => {
+                    if (done) setAdding(undefined);
+                  })
+                }
+              />
+            ) : adding === "operable" ? (
+              <MakeOperable
+                project={project}
+                cancel={() => setAdding(undefined)}
+                start={(body) =>
+                  act(
+                    `/projects/${project.id}/operations/make-operable`,
+                    "POST",
+                    body,
+                  ).then((done) => {
+                    if (done) setAdding(undefined);
+                  })
+                }
+              />
+            ) : (
+              <div className="operations-add">
+                <button type="button" onClick={() => setAdding("probe")}>
+                  Add site check
+                </button>
+                {!hasApp && (
+                  <button
+                    type="button"
+                    disabled={!project.repositories.length}
+                    title={
+                      project.repositories.length
+                        ? undefined
+                        : "Connect a repository first"
+                    }
+                    onClick={() => setAdding("operable")}
+                  >
+                    Make operable
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

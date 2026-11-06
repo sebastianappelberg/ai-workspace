@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 discovery",
+  "type": "object",
+  "required": ["format", "app", "capabilities"],
+  "properties": {
+    "format": { "type": "string", "const": "workbench-ops/1" },
+    "app": { "type": "string", "maxLength": 200 },
+    "build": { "type": "string", "maxLength": 200 },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "string" },
+      "contains": { "const": "health" }
+    }
+  }
+}

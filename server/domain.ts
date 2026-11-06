@@ -361,6 +361,8 @@ export class Domain {
       /** Set when a Workspace session's agent starts this session. */
       origin?: Origin;
       focus?: { sessionId: string };
+      /** Files for its first turn, with base64 content. */
+      attachments?: { name: string; mime: string; content: string }[];
     },
   ): Session {
     const p = this.project(input.projectId, owner);
@@ -409,7 +411,9 @@ export class Domain {
       this.store.event("session.created", s, p.id, s.id);
       this.message(s.id, owner, {
         content: input.prompt,
-        attachments: [],
+        attachments: (input.attachments ?? []).map(
+          (a) => this.artifact(s, { ...a, kind: "attachment" }).id,
+        ),
         requestId: input.requestId,
         mode: input.mode,
         intent: input.intent,

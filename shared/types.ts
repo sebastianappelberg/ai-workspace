@@ -1,3 +1,4 @@
+import type { Connection } from "./operations.ts";
 export type Provider = "codex" | "claude";
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -639,7 +640,9 @@ export interface PushSubscription extends Entity {
 /** A notification waiting to reach the owner's push subscriptions. */
 export interface PushNotice extends Entity {
   ownerId: string;
-  sessionId: string;
+  /** The session it is about; operations notices are about a project instead. */
+  sessionId?: string;
+  projectId?: string;
   title: string;
   body: string;
   tag: string;
@@ -674,6 +677,7 @@ export interface Tables {
   repositoryCreations: RepositoryCreation;
   pushSubscriptions: PushSubscription;
   pushes: PushNotice;
+  connections: Connection;
   meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */

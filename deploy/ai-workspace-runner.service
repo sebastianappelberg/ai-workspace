@@ -1,0 +1,29 @@
+[Unit]
+Description=AI Workspace operations runner
+After=network-online.target ai-workspace.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workspace-runner
+Group=workspace-runner
+WorkingDirectory=/opt/ai-workspace/current
+EnvironmentFile=/etc/ai-workspace/runner.env
+Environment=HOME=/var/lib/workspace-runner
+ExecStart=/usr/bin/node --import tsx server/runner.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/workspace-runner
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The cloud metadata service and anything else link-local.
+IPAddressDeny=link-local
+
+[Install]
+WantedBy=multi-user.target

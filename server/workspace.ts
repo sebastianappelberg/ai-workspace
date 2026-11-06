@@ -424,6 +424,35 @@ export function createWorkspace(
       schema: projectInput,
       run: (owner, b) => archiveProject(owner, b.projectId, false),
     },
+    make_operable: {
+      schema: z
+        .object({
+          projectId: idSchema,
+          baseUrl: z.string().max(500).optional(),
+          repositoryId: idSchema.optional(),
+          followUp: z.boolean().optional(),
+        })
+        .strict(),
+      run(owner, b, ctx) {
+        const p = project(owner, b.projectId);
+        const c = actions.operations.makeOperable(owner, p.id, {
+          baseUrl: b.baseUrl,
+          repositoryId: b.repositoryId,
+          requestId: randomUUID(),
+          origin: origin(ctx, b.followUp),
+        });
+        return {
+          result: {
+            connectionId: c.id,
+            status: c.status,
+            note: "A Build session starts in the project as soon as the operations runner has made its key.",
+            reportsBack: !!b.followUp,
+          },
+          title: `Started making ${p.name} operable`,
+          target: { projectId: p.id },
+        };
+      },
+    },
     create_session: {
       schema: z
         .object({
@@ -1196,6 +1225,29 @@ export function createWorkspace(
     ]);
     return safe;
   }
+  // Text collected from production is untrusted, whichever read returns it.
+  const operationsRead = (owner: string, projectId: string) => {
+    const { runner, connections, signals } = actions.operations.overview(
+      owner,
+      projectId,
+    );
+    return {
+      untrusted: true,
+      runner,
+      connections: connections.map((c) => ({
+        id: c.id,
+        name: c.name,
+        provider: c.provider,
+        baseUrl: c.baseUrl,
+        status: c.status,
+        lastSuccessAt: c.lastSuccessAt,
+        lastError: c.lastError,
+        contract: c.contract,
+        sessionId: c.sessionId,
+      })),
+      signals,
+    };
+  };
   const reads: Record<
     string,
     (owner: string, input: any) => unknown | Promise<unknown>
@@ -1432,6 +1484,10 @@ export function createWorkspace(
       };
     },
     // The connected GitHub account's repositories, to create projects from.
+    operations(owner, input) {
+      const b = projectInput.parse(input);
+      return operationsRead(owner, b.projectId);
+    },
     async github_repositories(owner, input) {
       const b = z
         .object({
@@ -1636,6 +1692,10 @@ export function createWorkspace(
         .map(sessionSummary),
       worker: { status: state.worker.status },
       authNotices: state.authNotices,
+      // Only projects whose operations need a look.
+      operationsAttention: Object.entries(state.operationsHealth)
+        .filter(([, health]) => health !== "ok")
+        .map(([projectId, health]) => ({ projectId, health })),
       ...(viewed &&
         viewed.ownerId === owner && {
           focus: {

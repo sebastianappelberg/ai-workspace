@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { resolve } from "node:path";
@@ -24,6 +24,8 @@ export interface LocalConfig {
   /** Finite process/thread limit passed to the worker. */
   containerPidsLimit: number;
   workerToken: string;
+  runnerToken: string;
+  runnerDir: string;
   codexAuthFile: string;
   claudeCredentialsFile: string;
   codexModel: string;
@@ -136,6 +138,11 @@ export function loadLocal(
         : Number(env.CONTAINER_PIDS_LIMIT),
     ),
     workerToken: env.WORKER_TOKEN!,
+    // Derived, so an existing .env.local needs no new line.
+    runnerToken:
+      env.RUNNER_TOKEN ||
+      createHash("sha256").update(`runner:${env.WORKER_TOKEN}`).digest("hex"),
+    runnerDir: resolve(home, env.RUNNER_DIR || ".local/runner"),
     codexAuthFile: resolve(
       home,
       env.CODEX_AUTH_FILE || ".local/login/.codex/auth.json",
@@ -166,6 +173,7 @@ export function loadLocal(
     config.loginHome,
     resolve(config.loginHome, ".codex"),
     resolve(config.loginHome, ".claude"),
+    config.runnerDir,
   ])
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   return config;
@@ -200,6 +208,7 @@ export function localEnvironments(
     PUBLISH_HOST: config.publishHost,
     DATA_DIR: config.dataDir,
     WORKER_TOKEN: config.workerToken,
+    RUNNER_TOKEN: config.runnerToken,
     WORKER_URL: `http://127.0.0.1:${config.port + 1}`,
     CODEX_MODEL: config.codexModel,
     CLAUDE_MODEL: config.claudeModel,
@@ -207,6 +216,17 @@ export function localEnvironments(
     ...(parent.WORKBENCH_OWNER_TOKEN
       ? { WORKBENCH_OWNER_TOKEN: parent.WORKBENCH_OWNER_TOKEN }
       : {}),
+  };
+  // The runner gets its own token and directory and none of the others'.
+  const runner: NodeJS.ProcessEnv = {
+    ...base,
+    NODE_ENV: "development",
+    WORKSPACE_URL: `http://127.0.0.1:${config.port}`,
+    RUNNER_TOKEN: config.runnerToken,
+    RUNNER_DIR: config.runnerDir,
+    ...(parent.RUNNER_ALLOW_PRIVATE_ADDRESSES === "true" && {
+      RUNNER_ALLOW_PRIVATE_ADDRESSES: "true",
+    }),
   };
   const worker: NodeJS.ProcessEnv = {
     ...base,
@@ -236,7 +256,7 @@ export function localEnvironments(
     "DOCKER_CERT_PATH",
   ])
     if (parent[name]) worker[name] = parent[name];
-  return { app, worker };
+  return { app, worker, runner };
 }
 
 /** The system command that opens an address in the default browser. */

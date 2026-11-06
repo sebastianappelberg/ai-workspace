@@ -3692,3 +3692,113 @@ button.project-session {
     display: none;
   }
 }
+
+/* A project's Operations section. */
+.operations {
+  display: grid;
+  gap: 18px;
+  max-width: 880px;
+}
+.operations h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.operations-banner {
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-soft);
+}
+.operations-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.operations-list > li {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+}
+.operations-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.operations-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.operations-row > strong {
+  overflow-wrap: anywhere;
+}
+.operations-row small,
+.operations-detail {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.operations-row .operations-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.operations-state {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--surface-muted);
+  color: var(--muted);
+}
+.operations-state.ok {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.operations-state.degraded,
+.operations-state.blocked,
+.operations-state.stale {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.operations-state.down {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.operations-problems {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--danger);
+}
+.operations-form {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.operations-form label {
+  display: grid;
+  gap: 3px;
+}
+.operations-form .operations-buttons,
+.operations-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.operations-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--success);
+}
+.operations-dot.attention {
+  background: var(--danger);
+}
+.operations-dot.stale {
+  background: var(--warn);
+}

@@ -76,6 +76,8 @@ These are declared in a project's environment definition and work the same for e
 
 ## Running the workbench in its own preview
 
+**Operations runner.** The launcher starts `server/runner.ts` as a third process, with its own token (derived from `WORKER_TOKEN` unless `RUNNER_TOKEN` is set) and directory (`.local/runner`, or `RUNNER_DIR`). It watches projects' production from the **Operations** tab. By default it refuses plain HTTP and private addresses; `RUNNER_ALLOW_PRIVATE_ADDRESSES=true` allows them for local testing only.
+
 The workbench is an ordinary project here. Its code honours `HOST` (listen address), `WORKBENCH_HOME` (where `.env.local`, data and logins live), `APP_ORIGIN`, `EXECUTION_DIR`, and `DOCKER_HOST`; `PUBLISH_HOST` and `WORKER_PUBLIC_URL` serve a remote engine. With the container engine allowed for the project, an owner-entered definition such as:
 
 ```json

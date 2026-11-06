@@ -15,13 +15,13 @@ self.addEventListener("push", (event) => {
 });
 // Browsers require every push to show a notification. One about the session
 // a focused window already shows closes again at once.
-async function show({ title, body, tag, url, sessionId }) {
+async function show({ title, body, tag, url, sessionId, projectId }) {
   tag = tag || "workbench";
   await self.registration.showNotification(title || "Workbench", {
     body,
     tag,
     icon: "/icon-192.png",
-    data: { url: url || "/", sessionId },
+    data: { url: url || "/", sessionId, projectId },
   });
   if (sessionId && (await watching(sessionId)))
     for (const n of await self.registration.getNotifications({ tag }))
@@ -56,7 +56,7 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   event.waitUntil(open(event.notification.data || {}));
 });
-async function open({ url = "/", sessionId }) {
+async function open({ url = "/", sessionId, projectId }) {
   const windows = await self.clients.matchAll({
     type: "window",
     includeUncontrolled: true,
@@ -67,5 +67,7 @@ async function open({ url = "/", sessionId }) {
     windows[0];
   if (!client) return self.clients.openWindow(url);
   if (sessionId) client.postMessage({ type: "open-session", sessionId });
+  else if (projectId)
+    client.postMessage({ type: "open-project", projectId, panel: "operations" });
   return client.focus();
 }

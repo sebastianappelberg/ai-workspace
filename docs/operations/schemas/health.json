@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 health",
+  "type": "object",
+  "required": ["status"],
+  "properties": {
+    "status": { "enum": ["pass", "warn", "fail"] },
+    "version": { "type": "string", "maxLength": 200 },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "checks": {
+      "type": "object",
+      "maxProperties": 50,
+      "propertyNames": { "pattern": "^[\\w.:-]{1,64}$" },
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": { "enum": ["pass", "warn", "fail"] },
+            "observedValue": { "type": ["number", "string"] },
+            "observedUnit": { "type": "string", "maxLength": 40 },
+            "output": { "type": "string", "maxLength": 2000 },
+            "time": { "type": "string", "format": "date-time" }
+          }
+        }
+      }
+    }
+  }
+}

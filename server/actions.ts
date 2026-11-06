@@ -16,6 +16,8 @@ import {
   repositoryRetrySchema,
 } from "./protocol.ts";
 import type { GitHubConnection } from "./github.ts";
+import { OperationsData } from "./operations-data.ts";
+import { createProjectOperations } from "./project-operations.ts";
 import {
   canonicalJson,
   idSchema,
@@ -71,7 +73,9 @@ export function createActions(
   domain: Domain,
   gateway: Gateway,
   github?: GitHubConnection,
+  operationsData = new OperationsData(),
 ) {
+  const operations = createProjectOperations(store, domain, operationsData);
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
   function call<K extends WorkerCallName>(
@@ -228,6 +232,7 @@ export function createActions(
       github: github?.status() ?? { status: "disconnected" },
       worker,
       authNotices,
+      operationsHealth: operations.health(owner),
       hostUpdate: store.get("meta", "host:update")
         ? JSON.parse(store.require("meta", "host:update").value)
         : undefined,
@@ -490,6 +495,7 @@ export function createActions(
     }
   }
   return {
+    operations,
     env,
     call,
     proveForProject,

@@ -255,6 +255,7 @@ async function start(develop = false) {
   const database = resolve(config.dataDir, "workbench.sqlite");
   let app: ChildProcess | undefined;
   let worker: ChildProcess | undefined;
+  let runner: ChildProcess | undefined;
   // A launcher started after its own code changed; this one only relays.
   let successor: ChildProcess | undefined;
   let stopping = false;
@@ -302,11 +303,13 @@ async function start(develop = false) {
     if (stopping) return;
     stopping = true;
     workerSupervisor.cancel();
+    runnerSupervisor.cancel();
     if (successor) return;
     console.log(
       "Stopping the worker before closing the workspace; preserving local state…",
     );
     await stopService(worker, "Worker");
+    await stopService(runner, "Operations runner");
     await stopService(app, "Application");
     // An update fetch/install or pending network request must not keep the
     // launcher alive after services stopped. Only children it spawned belong here.
@@ -317,7 +320,7 @@ async function start(develop = false) {
   // npm or the controlling terminal may end the launcher before its async
   // shutdown finishes. Never leave a detached app or worker behind.
   process.once("exit", () => {
-    for (const child of [worker, app, successor])
+    for (const child of [worker, runner, app, successor])
       if (child && child.exitCode === null && child.signalCode === null)
         child.kill("SIGTERM");
   });
@@ -401,6 +404,26 @@ async function start(develop = false) {
     },
   );
   const startWorker = () => workerSupervisor.start();
+  // Monitoring doesn't wait for agent turns: the runner has none, so it just
+  // restarts. Nothing else depends on it, so a crash stays its own problem.
+  const runnerSupervisor = superviseService(
+    () => (runner = spawnService("server/runner.ts", env.runner)),
+    {
+      canRestart: () => !stopping && !updating && running(app),
+      expectedExit: (child) => stopping || replaced.has(child),
+      onCrash: (reason, retryMs) =>
+        console.error(
+          `Operations runner stopped unexpectedly (${reason}). Restarting in ${retryMs / 1000} seconds.`,
+        ),
+    },
+  );
+  const stopRunner = async () => {
+    runnerSupervisor.cancel();
+    if (running(runner)) {
+      replaced.add(runner!);
+      await stopService(runner, "Operations runner");
+    }
+  };
   const healthy = async (child: ChildProcess | undefined, attempts: number) => {
     for (let i = 0; i < attempts && !stopping && running(child); i++) {
       try {
@@ -424,6 +447,7 @@ async function start(develop = false) {
     if (!ready) throw new Error("The local application did not become ready.");
     if (notice) app!.send({ type: "host-update", notice });
     startWorker();
+    runnerSupervisor.start();
   };
   const stopServices = async () => {
     workerSupervisor.cancel();
@@ -434,6 +458,8 @@ async function start(develop = false) {
       );
       await drainChild(worker);
     }
+    // It keeps monitoring while turns finish, and stops just before the app.
+    await stopRunner();
     if (running(app)) {
       replaced.add(app);
       await stopService(app, "Application");
@@ -650,13 +676,19 @@ async function start(develop = false) {
         return files.some((file) => graph.has(file));
       };
       const appChanged = touches("server/index.ts"),
-        workerChanged = touches("server/worker.ts");
-      if (appChanged || workerChanged)
+        workerChanged = touches("server/worker.ts"),
+        runnerChanged = touches("server/runner.ts");
+      if (appChanged || workerChanged || runnerChanged)
         console.log(
           `Changed: ${files.map((file) => relative(root, file)).join(", ")}`,
         );
       if (appChanged) void restartApp();
       if (workerChanged) restartWorker();
+      if (runnerChanged)
+        void serialized(async () => {
+          await stopRunner();
+          if (!stopping && !updating) runnerSupervisor.start();
+        });
     };
     for (const directory of ["server", "shared"])
       watchFiles(

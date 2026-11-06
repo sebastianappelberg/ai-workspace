@@ -321,10 +321,29 @@ if (linked) {
 }
 /** The session the address asked to open, read once at load. */
 export const linkedSession = linked || undefined;
+// An operations notice opens its project's page the same way.
+let projectOpener: ((id: string, panel?: string) => void) | undefined;
+const linkedProjectId = new URLSearchParams(location.search).get("project");
+const linkedPanel = new URLSearchParams(location.search).get("panel");
+if (linkedProjectId) {
+  const url = new URL(location.href);
+  url.searchParams.delete("project");
+  url.searchParams.delete("panel");
+  history.replaceState(history.state, "", url);
+}
+/** The project page the address asked to open, read once at load. */
+export const linkedProject = linkedProjectId
+  ? { id: linkedProjectId, panel: linkedPanel || undefined }
+  : undefined;
+export function onProjectLink(open: (id: string, panel?: string) => void) {
+  projectOpener = open;
+}
 navigator.serviceWorker?.addEventListener("message", (event) => {
   const message = event.data;
   if (message?.type === "focused-session")
     event.ports[0]?.postMessage(windowFocused() ? selected : undefined);
   else if (message?.type === "open-session" && message.sessionId)
     opener?.(message.sessionId);
+  else if (message?.type === "open-project" && message.projectId)
+    projectOpener?.(message.projectId, message.panel);
 });

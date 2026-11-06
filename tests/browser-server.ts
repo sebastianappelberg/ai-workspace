@@ -296,6 +296,7 @@ const config = {
   devAuth: true,
   dataDir: root,
   workerToken: "browser-worker",
+  runnerToken: "browser-runner",
   hostUpdates: true,
   hostRevision: "c0ffee0".padEnd(40, "0"),
 };

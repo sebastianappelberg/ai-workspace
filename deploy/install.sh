@@ -199,6 +199,8 @@ PY
         -t workspace-agent:local "$source_repo/deploy"
 fi
 
+# An older checkout has no runner yet; its own update brings one.
+if declare -F ensure_runner >/dev/null; then ensure_runner || echo 'The operations runner could not be set up; monitoring stays paused.'; fi
 bash "$source_repo/deploy/update.sh" --now
 # update.sh can return early for an already selected revision. Finish a launch
 # interrupted between switching that revision and starting its services.
@@ -210,6 +212,7 @@ for _ in $(seq 1 60); do
 done
 curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null
 systemctl enable --now ai-workspace-worker caddy ai-workspace-update.timer
+if [[ -f /etc/systemd/system/ai-workspace-runner.service ]]; then systemctl enable --now ai-workspace-runner || echo 'The operations runner did not start; monitoring stays paused.'; fi
 
 code_file=/var/lib/ai-workspace/workbench/setup-code
 for _ in $(seq 1 30); do [[ -f $code_file ]] && break; sleep 1; done

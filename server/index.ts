@@ -15,6 +15,7 @@ import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
 import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
 import { ensureSetupCode } from "./setup.ts";
+import { OperationsData, startOperationsRetention } from "./operations-data.ts";
 export const config = readConfig();
 // The installer shows this code to whoever set up the host.
 const setupCodePath = config.setup
@@ -34,10 +35,23 @@ const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 // Each session's own address is served by the workbench, which lets in only
 // its owner and holders of a share link.
 const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
-const app = createApp(store, config, gateway, github, doors.listening),
+// Collected observations live beside the database, not in it.
+const operationsData = new OperationsData(
+  resolve(config.dataDir, "operations.sqlite"),
+);
+const app = createApp(
+    store,
+    config,
+    gateway,
+    github,
+    doors.listening,
+    fetch,
+    operationsData,
+  ),
   domain = new Domain(store);
 const stopLeaseRecovery = startLeaseRecovery(domain),
-  stopEventRetention = startEventRetention(store);
+  stopEventRetention = startEventRetention(store),
+  stopOperationsRetention = startOperationsRetention(operationsData);
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) {
   app.use("/*", serveStatic({ root: "./dist" }));
@@ -77,6 +91,7 @@ async function stop() {
   stopping = true;
   stopLeaseRecovery();
   stopEventRetention();
+  stopOperationsRetention();
   for (const ws of terminals.sockets.clients) ws.close();
   clearInterval(doorTimer);
   doors.close();
@@ -86,6 +101,7 @@ async function stop() {
   await github.stop();
   setTimeout(() => {
     store.close();
+    operationsData.close();
     process.exit(0);
   }, 1000);
 }

@@ -527,7 +527,7 @@ def _up(args, path, receipt):
              " --preview " + shlex.quote(preview_host) + " --repo " + shlex.quote(clone),
              stdin=dns_token + "\n")
     checkpoint(path, receipt, "Checking installed services")
-    host.run("for service in ai-workspace ai-workspace-worker caddy; do "
+    host.run("for service in ai-workspace ai-workspace-worker ai-workspace-runner caddy; do "
              'systemctl is-active --quiet "$service" || exit 1; done; '
              "curl -fsS --max-time 10 http://127.0.0.1:3000/api/health > /dev/null")
     receipt["installed"] = True

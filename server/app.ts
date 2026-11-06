@@ -13,6 +13,12 @@ import {
   sessionPatch,
   settingsPatch,
 } from "./actions.ts";
+import { OperationsData } from "./operations-data.ts";
+import {
+  runnerClaimSchema,
+  runnerRenewSchema,
+  runnerReportSchema,
+} from "./runner-protocol.ts";
 import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { hostStatus, requestHostUpdate } from "./host-update.ts";
@@ -159,6 +165,7 @@ export function createApp(
   /** Whether the door listens on a session address (server/preview.ts). */
   doorOpen: (port: number) => boolean = () => true,
   fetcher: typeof fetch = fetch,
+  operationsData?: OperationsData,
 ) {
   const app = new Hono<{ Variables: { owner: string } }>();
   const domain = new Domain(store);
@@ -239,8 +246,23 @@ export function createApp(
       return c.json({ error: "Worker authorization required" }, 401);
     await next();
   });
+  // The operations runner's own routes: its token reaches nothing else.
+  app.use("/api/runner/*", async (c, next) => {
+    const bearer = c.req.header("Authorization");
+    if (
+      !config.runnerToken ||
+      !bearer ||
+      !secureEqual(bearer, `Bearer ${config.runnerToken}`)
+    )
+      return c.json({ error: "Runner authorization required" }, 401);
+    await next();
+  });
   app.use("/api/*", async (c, next) => {
-    if (c.req.path === "/api/health" || c.req.path.startsWith("/api/worker/"))
+    if (
+      c.req.path === "/api/health" ||
+      c.req.path.startsWith("/api/worker/") ||
+      c.req.path.startsWith("/api/runner/")
+    )
       return next();
     if (config.setup)
       return c.req.path === "/api/setup" || c.req.path.startsWith("/api/setup/")
@@ -270,7 +292,8 @@ export function createApp(
   app.post("/api/auth/renew", (c) => renewOwnerSession(c, store, config));
   const owner = (c: any) => c.get("owner") as string;
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
-  const actions = createActions(store, domain, gateway, github);
+  const actions = createActions(store, domain, gateway, github, operationsData);
+  const { operations } = actions;
   const workspace = createWorkspace(store, domain, actions);
   const { env, call, event } = actions;
   const push = createPush(store, config, fetcher);
@@ -361,6 +384,65 @@ export function createApp(
       }),
     );
   });
+  app.get("/api/projects/:id/operations", (c) =>
+    c.json(operations.overview(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/projects/:id/operations/probes", async (c) =>
+    c.json(
+      operations.addProbe(owner(c), c.req.param("id"), await c.req.json()),
+      201,
+    ),
+  );
+  app.post("/api/projects/:id/operations/make-operable", async (c) =>
+    c.json(
+      operations.makeOperable(owner(c), c.req.param("id"), await c.req.json()),
+      202,
+    ),
+  );
+  app.post("/api/connections/:id/test", (c) =>
+    c.json(operations.test(owner(c), c.req.param("id"))),
+  );
+  app.put("/api/connections/:id/paused", async (c) =>
+    c.json(
+      operations.pause(
+        owner(c),
+        c.req.param("id"),
+        z.object({ paused: z.boolean() }).parse(await c.req.json()).paused,
+      ),
+    ),
+  );
+  app.put("/api/connections/:id/url", async (c) =>
+    c.json(
+      operations.setUrl(
+        owner(c),
+        c.req.param("id"),
+        z.object({ url: z.string().max(500) }).parse(await c.req.json()).url,
+      ),
+    ),
+  );
+  app.delete("/api/connections/:id", (c) => {
+    operations.remove(owner(c), c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  app.post("/api/runner/claim", async (c) =>
+    c.json(operations.claim(runnerClaimSchema.parse(await c.req.json()))),
+  );
+  app.post("/api/runner/connections/:id/renew", async (c) =>
+    c.json(
+      operations.renew(
+        c.req.param("id"),
+        runnerRenewSchema.parse(await c.req.json()).leaseToken,
+      ),
+    ),
+  );
+  app.post("/api/runner/connections/:id/report", async (c) =>
+    c.json(
+      operations.report(
+        c.req.param("id"),
+        runnerReportSchema.parse(await c.req.json()),
+      ),
+    ),
+  );
   app.get("/api/projects/:id/diagnostics", (c) =>
     c.json(domain.diagnostics(c.req.param("id"), owner(c))),
   );
@@ -1248,6 +1330,13 @@ export function createApp(
   worker("workspace", async (b, id) =>
     workspace.run(id, b.leaseToken, b.action, b.input),
   );
+  // The agent making an app operable records where it serves the contract.
+  worker("operationsUrl", (b, id) => {
+    const e = domain.leased(id, b.leaseToken);
+    ensure(e.editable, "Only a writable turn records this", 409);
+    operations.setContractUrl(e.sessionId, e.projectId, b.url);
+    return { ok: true };
+  });
   const previewTargets = (report?: { services: { target: string }[] }) =>
     ensure(
       !report ||

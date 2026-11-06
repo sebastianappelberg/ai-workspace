@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local-only checks: no cloud requests, SSH, Docker, or service mutations."""
+import re
 import contextlib
 import importlib.util
 import io
@@ -650,6 +651,139 @@ install() {
                 again = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
                 self.assertEqual(again.returncode, 0, again.stderr)
 
+
+    def run_ensure_runner(self, folder, script_tail="ensure_runner \"$CONFIG\" \"$DATA\"", env=None):
+        lib = (Path(__file__).resolve().parent.parent / "deploy/lib.sh").read_text()
+        script = ("set -euo pipefail\nid() { return 1; }\nuseradd() { echo created-user >> \"$CONFIG/calls\"; }\n"
+                  "install() { :; }\n" + lib.replace("python3 -c", shlex.quote(sys.executable) + " -c") +
+                  "\n" + script_tail)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=dict(os.environ, CONFIG=str(folder), DATA=str(folder / "data"), **(env or {})))
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Installer runs on a Linux host")
+    def test_ensure_runner_issues_one_token_and_never_rotates_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "app.env").write_text("WORKER_TOKEN=abc\nCUSTOM_SETTING=preserved\n")
+            result = self.run_ensure_runner(folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            app = (folder / "app.env").read_text()
+            self.assertIn("CUSTOM_SETTING=preserved", app)
+            token = re.search(r"^RUNNER_TOKEN=([a-f0-9]{64})$", app, re.M)[1]
+            runner = (folder / "runner.env").read_text()
+            self.assertIn("RUNNER_TOKEN=" + token, runner)
+            self.assertIn("RUNNER_DIR=" + str(folder / "data"), runner)
+            self.assertIn("WORKSPACE_URL=http://127.0.0.1:3000", runner)
+            self.assertNotIn("WORKER_TOKEN", runner, "The runner never sees the worker's credential")
+            self.assertNotIn(token, result.stdout + result.stderr)
+            self.assertEqual((folder / "runner.env").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((folder / "app.env").stat().st_mode & 0o777, 0o600)
+            # A second run, and a lost runner.env, keep the same token.
+            again = self.run_ensure_runner(folder)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual((folder / "app.env").read_text(), app)
+            (folder / "runner.env").unlink()
+            self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
+            self.assertIn("RUNNER_TOKEN=" + token, (folder / "runner.env").read_text())
+            self.assertEqual((folder / "app.env").read_text().count("RUNNER_TOKEN="), 1)
+            # A lost app.env line takes the runner's copy rather than a new one.
+            (folder / "app.env").write_text("WORKER_TOKEN=abc\n")
+            self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
+            self.assertIn("RUNNER_TOKEN=" + token, (folder / "app.env").read_text())
+
+    def deploy_text(self, name):
+        return (Path(__file__).resolve().parent.parent / "deploy" / name).read_text()
+
+    def test_runner_unit_has_no_docker_and_writes_only_its_own_directory(self):
+        unit = self.deploy_text("ai-workspace-runner.service")
+        self.assertIn("User=workspace-runner", unit)
+        self.assertNotIn("docker", unit.lower())
+        self.assertNotIn("SupplementaryGroups", unit)
+        self.assertIn("ReadWritePaths=/var/lib/workspace-runner\n", unit)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("NoNewPrivileges=true", unit)
+        self.assertIn("IPAddressDeny=link-local", unit)
+        self.assertIn("EnvironmentFile=/etc/ai-workspace/runner.env", unit)
+        self.assertNotIn("ai-workspace-runner", self.deploy_text("install.sh").split("usermod -aG docker")[1].split("\n")[0])
+
+    def test_update_keeps_monitoring_through_the_drain_and_restarts_the_runner_last(self):
+        update = self.deploy_text("update.sh")
+        drain = update.index("--signal=SIGUSR2 ai-workspace-worker")
+        stop = update.index("systemctl stop ai-workspace-runner")
+        switched = update.index('switch "$release"\n')
+        ensured = update.index("ensure_runner || log", switched)
+        started = update.index("systemctl start ai-workspace\n", ensured)
+        final = update.rindex("start_runner\n")
+        self.assertLess(drain, stop, "The runner keeps monitoring while turns finish")
+        self.assertLess(stop, switched)
+        self.assertLess(ensured, started, "The application must read the runner's token when it starts")
+        self.assertLess(started, final)
+
+    def test_a_host_updated_by_an_older_script_gets_its_runner_without_a_new_merge(self):
+        update = self.deploy_text("update.sh")
+        repair = update[update.index("if [[ -f $current/deploy/ai-workspace-runner.service"):]
+        repair = repair[:repair.index("\nfi\n")]
+        self.assertIn("ensure_runner", repair)
+        self.assertLess(repair.index("ensure_runner"), repair.index("systemctl restart ai-workspace"),
+                        "The application must read the token it restarts for")
+        self.assertLess(repair.index("healthy"), repair.index("--now ai-workspace-runner"))
+        self.assertLess(update.index("if [[ -f $current/deploy/ai-workspace-runner.service"),
+                        update.index("git_source fetch"), "It can't depend on main having moved")
+        self.assertLess(update.index("healthy() {"), update.index("if [[ -f $current/deploy/ai-workspace-runner.service"))
+
+    def test_a_runner_problem_never_stops_an_update(self):
+        update = self.deploy_text("update.sh")
+        self.assertIn("ensure_runner || log", update)
+        repair = update[update.index("if [[ -f $current/deploy/ai-workspace-runner.service"):]
+        repair = repair[:repair.index("\n    else\n")]
+        self.assertIn("if ensure_runner &&", repair)
+        self.assertIn("systemctl restart ai-workspace || log", repair)
+        self.assertIn("--now ai-workspace-runner || log", repair)
+        start = update[update.index("start_runner() {"):update.index('switch "$release"\n')]
+        self.assertIn("|| log", start)
+        install = self.deploy_text("install.sh")
+        self.assertIn("ensure_runner || echo", install)
+        self.assertIn("enable --now ai-workspace-runner || echo", install)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Installer runs on a Linux host")
+    def test_ensure_runner_fails_without_touching_an_update_that_handles_it(self):
+        # A failure inside the function is reported to its caller's ||, and the
+        # lines after it still run, as they do in update.sh.
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "app.env").write_text("WORKER_TOKEN=abc\n")
+            result = self.run_ensure_runner(
+                folder,
+                'useradd() { return 1; }\ninstall() { return 1; }\n'
+                'ensure_runner "$CONFIG" "$DATA" || echo handled\necho continued',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("continued", result.stdout)
+
+    def test_rollback_to_a_release_without_a_runner_removes_its_unit(self):
+        update = self.deploy_text("update.sh")
+        switch = update[update.index("switch() {"):update.index("start_runner() {")]
+        self.assertIn('if [[ -f $1/deploy/ai-workspace-runner.service ]]', switch)
+        self.assertIn("rm -f /etc/systemd/system/ai-workspace-runner.service", switch)
+        rollback = update[update.index('switch "$previous"'):update.index('rm -f "$state/failed-revision"')]
+        self.assertIn("start_runner", rollback, "A healthy rollback restarts monitoring")
+        self.assertLess(rollback.index("healthy"), rollback.index("start_runner"))
+
+    def test_backup_restore_and_checks_include_the_runner(self):
+        self.assertIn("var/lib/workspace-runner", self.deploy_text("backup.sh"))
+        self.assertIn("/var/lib/workspace-runner/*|", self.deploy_text("backup.sh"),
+                      "A backup must not land inside what it backs up")
+        restore = self.deploy_text("restore.sh")
+        self.assertIn("/var/lib/workspace-runner ", restore)
+        self.assertIn("chown -R workspace-runner:workspace-runner", restore)
+        self.assertIn("ai-workspace-runner.service", restore)
+        self.assertIn("ai-workspace-runner.service", self.deploy_text("rollback.sh"))
+        self.assertIn("systemctl stop ai-workspace-runner", self.deploy_text("checkpoint.sh"))
+        launch_text = (Path(__file__).resolve().parent / "launch.py").read_text()
+        self.assertIn("ai-workspace ai-workspace-worker ai-workspace-runner caddy", launch_text)
+        install = self.deploy_text("install.sh")
+        self.assertIn("ensure_runner", install)
+        self.assertLess(install.index("ensure_runner"), install.index('update.sh" --now'))
 
 
 if __name__ == "__main__":

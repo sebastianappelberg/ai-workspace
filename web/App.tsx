@@ -95,6 +95,8 @@ import {
 import {
   forgetPushDevice,
   linkedSession,
+  linkedProject,
+  onProjectLink,
   pushDevice,
   setFocusedSession,
   setPush,
@@ -117,6 +119,8 @@ import {
   repositorySummary,
   type ProjectTab,
 } from "./Project.tsx";
+import { OperationsDot } from "./Operations.tsx";
+import type { OperationsHealth } from "../shared/operations.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -139,6 +143,8 @@ type State = {
   /** Subscription sign-ins started in Settings, as the worker reports them. */
   logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
+  /** Each project's production health, for those with connections. */
+  operationsHealth: Record<string, OperationsHealth>;
   /** The latest update of the installation's own checkout. */
   hostUpdate?: HostUpdate;
   /** A hosted installation, whose owner can ask it to update now. */
@@ -735,15 +741,26 @@ export default function App() {
     [selected, setSelected] = useState<string | undefined>(
       // A tapped notification opens its session.
       () =>
-        linkedSession || localStorage.getItem("selected-session") || undefined,
+        linkedProject
+          ? undefined
+          : linkedSession ||
+            localStorage.getItem("selected-session") ||
+            undefined,
     ),
     [view, setView] = useState<SessionView>(),
     // The project whose page shows when no session is open.
     [opened, setOpened] = useState<{ id: string; tab: ProjectTab } | undefined>(
       () =>
-        linkedSession || localStorage.getItem("selected-session")
-          ? undefined
-          : projectPlace(currentPlace()),
+        linkedProject
+          ? {
+              id: linkedProject.id,
+              tab: isProjectTab(linkedProject.panel)
+                ? linkedProject.panel
+                : "sessions",
+            }
+          : linkedSession || localStorage.getItem("selected-session")
+            ? undefined
+            : projectPlace(currentPlace()),
     ),
     [error, setError] = useState(""),
     [dialog, setDialog] = useState<
@@ -1235,6 +1252,10 @@ export default function App() {
     setNavOpen(false);
     setComposing(undefined);
   }
+  // A tapped operations notice opens its project in a window already open.
+  onProjectLink((id, panel) =>
+    openProject(id, isProjectTab(panel) ? panel : "sessions"),
+  );
   /** Opens a project's page, on its sessions unless another section is named. */
   function openProject(id: string, tab: ProjectTab = "sessions") {
     clearTimeout(prefetchTimer.current);
@@ -1500,6 +1521,7 @@ export default function App() {
                     <span className="project-initial">{p.name[0]}</span>
                   )}
                   <span className="sidebar-text">{p.name}</span>
+                  <OperationsDot health={state!.operationsHealth?.[p.id]} />
                 </button>
                 <button
                   {...rove(`new:${p.id}`)}
@@ -1644,6 +1666,7 @@ export default function App() {
         ) : !selected && opened ? (
           openedProject ? (
             <ProjectPage
+              cursor={state!.cursor}
               key={openedProject.id}
               project={openedProject}
               tab={opened.tab}
@@ -1811,6 +1834,9 @@ export default function App() {
                         >
                           {p.name}
                         </button>
+                        <OperationsDot
+                          health={state!.operationsHealth?.[p.id]}
+                        />
                       </h3>
                     </div>
                     <Icon icon={ArrowRight} />

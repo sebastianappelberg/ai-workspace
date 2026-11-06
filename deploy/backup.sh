@@ -3,7 +3,7 @@ set -euo pipefail
 [[ $EUID == 0 && $# == 1 && $1 == /* ]] || { echo 'Usage (root): backup.sh /absolute/path/backup.tar.gz' >&2; exit 1; }
 backup_path=$1
 [[ ! -e $backup_path ]] || { echo 'Refusing to overwrite an existing backup.' >&2; exit 1; }
-case "$backup_path" in /var/lib/ai-workspace/*|/var/lib/workspace-executions/*|/var/lib/workspace-worker/*|/etc/ai-workspace/*|/opt/ai-workspace/*) echo 'Store backups outside included directories.' >&2; exit 1;; esac
+case "$backup_path" in /var/lib/ai-workspace/*|/var/lib/workspace-executions/*|/var/lib/workspace-worker/*|/var/lib/workspace-runner/*|/etc/ai-workspace/*|/opt/ai-workspace/*) echo 'Store backups outside included directories.' >&2; exit 1;; esac
 script_dir=$(cd "$(dirname "$0")" && pwd)
 install -d -m 0700 "$(dirname "$backup_path")"
 "$script_dir/checkpoint.sh"
@@ -29,9 +29,13 @@ PYVOL
 else
     printf '[]\n' > /var/lib/ai-workspace/backing-volumes.json
 fi
+# The runner's vault holds production credentials, so copies of this archive
+# need the same care as the host: store them encrypted.
+runner_paths=()
+if [[ -d /var/lib/workspace-runner ]]; then runner_paths=(var/lib/workspace-runner); fi
 tar --acls --xattrs --numeric-owner -C / -czf "$backup_path.partial" \
     etc/ai-workspace etc/caddy var/lib/ai-workspace var/lib/workspace-executions \
-    var/lib/workspace-worker var/lib/workspace-repositories var/lib/caddy opt/ai-workspace "${volume_paths[@]}"
+    var/lib/workspace-worker "${runner_paths[@]}" var/lib/workspace-repositories var/lib/caddy opt/ai-workspace "${volume_paths[@]}"
 gzip -t "$backup_path.partial"
 mv "$backup_path.partial" "$backup_path"
 sha256sum "$backup_path" > "$backup_path.sha256"

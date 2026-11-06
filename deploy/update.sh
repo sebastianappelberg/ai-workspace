@@ -126,6 +126,25 @@ if [[ -z $manual && -e $data/updates-paused ]]; then
     [[ $requested != true ]] || notice skipped "$here" "Updates are paused, so the workbench stays on ${here:0:7}."
     exit 0
 fi
+# The release that introduced the operations runner was delivered by the update
+# script before it, which didn't know about it. This is the first run that does,
+# whether or not main has moved since. The application restarts briefly to read
+# the runner's token; agent turns ride that out, as they do any short restart.
+if [[ -f $current/deploy/ai-workspace-runner.service && ! -f /etc/systemd/system/ai-workspace-runner.service ]]; then
+    log 'Setting up the operations runner.'
+    # shellcheck source=deploy/lib.sh
+    source "$current/deploy/lib.sh"
+    # A problem here costs monitoring only, and never stops the update below.
+    if ensure_runner && install -m 0644 "$current/deploy/ai-workspace-runner.service" /etc/systemd/system/; then
+        systemctl daemon-reload
+        systemctl restart ai-workspace || log 'The application did not restart for the runner.'
+        if healthy; then
+            systemctl enable --quiet --now ai-workspace-runner || log 'The operations runner did not start.'
+        fi
+    else
+        log 'The operations runner could not be set up; monitoring stays paused.'
+    fi
+fi
 if [[ -n $manual ]]; then
     revision=$(git -C "$manual" rev-parse HEAD 2>/dev/null || echo 0000000)
 else
@@ -197,6 +216,8 @@ if systemctl is-active --quiet ai-workspace-worker; then
 fi
 notice running "$revision" "Restarting on $short…"
 # A worker that crashed while draining may be restarting; its turns resume later.
+# The runner kept monitoring meanwhile, and stops just before the application.
+systemctl stop ai-workspace-runner 2>/dev/null || true
 systemctl stop ai-workspace-worker ai-workspace 2>/dev/null || true
 version_before=$(data_version)
 previous=$current
@@ -206,11 +227,27 @@ switch() {
     install -m 0644 "$1/deploy/ai-workspace.service" "$1/deploy/ai-workspace-worker.service" \
         "$1/deploy/caddy.service" "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer" \
         /etc/systemd/system/
+    # A release from before the operations runner has no unit, and no routes for it.
+    if [[ -f $1/deploy/ai-workspace-runner.service ]]; then
+        install -m 0644 "$1/deploy/ai-workspace-runner.service" /etc/systemd/system/
+    else
+        systemctl disable --quiet ai-workspace-runner 2>/dev/null || true
+        rm -f /etc/systemd/system/ai-workspace-runner.service
+    fi
     install -m 0644 "$1/deploy/Caddyfile" /etc/caddy/Caddyfile
     systemctl daemon-reload
     request_unit "$1" || log 'Could not set up the Update now button.'
 }
+# Monitoring is never a reason for an update to fail.
+start_runner() {
+    if [[ -f /etc/systemd/system/ai-workspace-runner.service ]]; then
+        { systemctl enable --quiet ai-workspace-runner && systemctl start ai-workspace-runner; } \
+            || log 'The operations runner did not start; monitoring stays paused.'
+    fi
+}
 switch "$release"
+# Before the application starts, so it reads the runner's credential.
+ensure_runner || log 'The operations runner could not be set up; monitoring stays paused.'
 # The application shows the latest notice from the moment it starts.
 notice updated "$revision" "Workbench updated to $short."
 systemctl start ai-workspace
@@ -231,13 +268,17 @@ if ! healthy; then
         [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
         notice failed "$revision" "Update to $short did not start and was rolled back to ${running_revision:0:7}." health "$state/start.log"
         systemctl start ai-workspace
-        healthy && systemctl start ai-workspace-worker
+        if healthy; then
+            systemctl start ai-workspace-worker
+            start_runner
+        fi
     fi
     exit 1
 fi
 rm -f "$state/failed-revision"
 systemctl enable --quiet ai-workspace ai-workspace-worker caddy ai-workspace-update.timer
 systemctl start ai-workspace-worker
+start_runner
 if [[ $(cat /usr/local/lib/caddy-build 2>/dev/null || true) != "$caddy_before" ]]; then
     systemctl restart caddy
 else

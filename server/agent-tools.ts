@@ -78,6 +78,14 @@ export async function runTool(
           e.id,
         ),
       };
+    case "operations_url":
+      return {
+        body: await app(
+          "operationsUrl",
+          { leaseToken: lease, url: b.url },
+          e.id,
+        ),
+      };
     case "commit_message":
       ensure(e.editable, "Only a writable turn changes code", 409);
       await turn.save({ commitMessage: b.message.replace(/\s+/g, " ") });

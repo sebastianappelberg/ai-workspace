@@ -6452,6 +6452,216 @@ test.describe("keyboard", () => {
   });
 });
 
+test("operations shows a project's production health, with no token anywhere", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const created = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Almanac",
+        repositories: [
+          {
+            id: "almanac",
+            name: "acme/almanac",
+            remote: "https://github.com/acme/almanac",
+          },
+        ],
+      },
+    })
+  ).json();
+  expect(created.id, JSON.stringify(created)).toBeTruthy();
+  const runner = {
+    Authorization: "Bearer browser-runner",
+    "Content-Type": "application/json",
+  };
+  const claim = async () =>
+    (
+      await (
+        await request.post("/api/runner/claim", {
+          headers: runner,
+          data: { protocol: 1, capacity: 4 },
+        })
+      ).json()
+    ).work;
+  const report = (
+    work: { connectionId: string; leaseToken: string; kind: string },
+    body: object,
+  ) =>
+    request.post(`/api/runner/connections/${work.connectionId}/report`, {
+      headers: runner,
+      data: { kind: work.kind, leaseToken: work.leaseToken, ...body },
+    });
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Almanac" })
+    .getByRole("button", { name: "Open Almanac" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const panel = page.getByRole("tabpanel");
+
+  // Nothing monitored yet, and no runner has reported.
+  await expect(panel.getByRole("status")).toContainText(
+    "the operations runner has never reported in",
+  );
+  await expect(panel.getByText("Nothing is monitored yet")).toBeVisible();
+
+  // A bad address says why, and a good one starts monitoring.
+  await panel.getByRole("button", { name: "Add site check" }).click();
+  await panel.getByLabel("Address to check").fill("not an address");
+  await panel.getByRole("button", { name: "Add site check" }).click();
+  await expect(page.getByText(/Enter a full address/).first()).toBeVisible();
+  await panel
+    .getByLabel("Address to check")
+    .fill("https://almanac.example/healthz");
+  await panel.getByRole("button", { name: "Add site check" }).click();
+  const connections = panel.getByRole("list", { name: "Connections" });
+  await expect(connections).toContainText("almanac.example");
+  await expect(panel.getByLabel("Address to check")).toBeHidden();
+
+  // The runner reports: the signal shows what it saw and when.
+  const [work] = await claim();
+  expect(work.kind).toBe("probe");
+  await report(work, {
+    ok: true,
+    status: 200,
+    latencyMs: 42,
+    tlsExpiresAt: new Date(Date.now() + 90 * 86_400_000).toISOString(),
+  });
+  const signals = panel.getByRole("list", { name: "Production signals" });
+  await expect(signals.getByText("Reachable")).toBeVisible();
+  await expect(signals.getByText("OK", { exact: true }).first()).toBeVisible();
+  await expect(signals).toContainText("HTTP 200");
+  await expect(signals).toContainText("42 ms");
+  await expect(signals).toContainText("TLS certificate");
+  await expect(panel.getByRole("status")).toBeHidden();
+  await expect(
+    page.getByRole("img", { name: "Production healthy" }).first(),
+  ).toBeVisible();
+
+  // Make operable starts a session once the runner has the key, with no token.
+  await panel.getByRole("button", { name: "Make operable" }).click();
+  await expect(panel.getByText("no token to handle")).toBeVisible();
+  await panel.getByRole("button", { name: "Start the session" }).click();
+  await expect(connections).toContainText("Creating its key");
+  await expect(
+    panel.getByRole("button", { name: "Make operable" }),
+  ).toBeHidden();
+  const keyWork = (await claim()).find(
+    (w: { kind: string }) => w.kind === "key",
+  );
+  await report(keyWork, { publicKey: "A".repeat(43), keyId: "kid-1" });
+  await expect(connections).toContainText("Waiting for the deploy", {
+    timeout: 15_000,
+  });
+  await expect(
+    connections.getByRole("button", { name: "Open session" }),
+  ).toBeVisible();
+
+  // It records where the app is, and the owner sees exactly what's wrong.
+  const app = connections
+    .getByRole("listitem")
+    .filter({ hasText: "App contract" });
+  await app.getByRole("button", { name: "Change address" }).click();
+  await app
+    .getByLabel("Address of Almanac")
+    .fill("https://almanac.example/ops");
+  await app.getByRole("button", { name: "Save" }).click();
+  await expect(app).toContainText("https://almanac.example/ops");
+  const check = (await claim()).find(
+    (w: { kind: string }) => w.kind === "conformance",
+  );
+  await report(check, {
+    outcome: "ok",
+    reachable: true,
+    problems: [
+      "GET https://almanac.example/ops answered HTTP 200 to an expired token.",
+    ],
+    contract: { format: "workbench-ops/1", app: "almanac" },
+  });
+  await expect(
+    panel.getByRole("list", { name: "Contract problems of Almanac" }),
+  ).toContainText("expired token", { timeout: 15_000 });
+
+  // Fixed and live: it connects with no owner step.
+  await app.getByRole("button", { name: "Test connection" }).click();
+  await expect(app.getByRole("button", { name: "Testing…" })).toBeVisible();
+  const again = (await claim()).find(
+    (w: { kind: string }) => w.kind === "conformance",
+  );
+  await report(again, {
+    outcome: "ok",
+    reachable: true,
+    problems: [],
+    contract: { format: "workbench-ops/1", app: "almanac", build: "b7" },
+  });
+  await expect(app).toContainText("Connected", { timeout: 15_000 });
+  await expect(app).toContainText("Passed the contract check");
+  await expect(app).toContainText("almanac b7");
+  const health = (await claim()).find(
+    (w: { kind: string }) => w.kind === "health",
+  );
+  await report(health, {
+    outcome: "ok",
+    status: "pass",
+    checks: [{ id: "database", status: "pass", value: 3, unit: "ms" }],
+  });
+  await expect(signals.getByText("database")).toBeVisible({ timeout: 15_000 });
+
+  // A refused signature blocks that app's signals and says why.
+  const refused = (
+    await (await request.get(`/api/projects/${created.id}/operations`)).json()
+  ).connections.find(
+    (c: { provider: string }) => c.provider === "ops-contract",
+  );
+  await request.post(`/api/connections/${refused.id}/test`, { headers });
+  const conformance = (await claim()).find(
+    (w: { kind: string }) => w.kind === "conformance",
+  );
+  await report(conformance, {
+    outcome: "unauthorized",
+    reachable: true,
+    problems: [
+      "The app refused a valid token (HTTP 401), so it doesn't trust this key.",
+    ],
+  });
+  await expect(app).toContainText("Signature refused", { timeout: 15_000 });
+  await expect(
+    signals.getByText("Blocked", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: "Production needs attention" }).first(),
+  ).toBeVisible();
+
+  // No private material or lease is ever on the page.
+  const view = await (
+    await request.get(`/api/projects/${created.id}/operations`)
+  ).text();
+  expect(view).not.toContain("leaseToken");
+
+  // Removing asks first, and forgets the connection.
+  page.once("dialog", (dialog) => void dialog.accept());
+  await connections
+    .getByRole("button", { name: "Remove almanac.example" })
+    .click();
+  await expect(connections).not.toContainText("Site check", {
+    timeout: 15_000,
+  });
+
+  // It works on a phone-width screen with nothing cut off.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(
+    app.getByRole("button", { name: "Test connection" }),
+  ).toBeVisible();
+  const overflow = await panel.evaluate(
+    (el) => el.scrollWidth - el.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+});
+
 test("Workspace approval shows stale configuration and cannot replay an applied proposal", async ({
   page,
   request,

@@ -44,6 +44,33 @@ install_gh() {
     mv -f /usr/local/bin/gh.next /usr/local/bin/gh
     rm -rf "$tmp"
 }
+# The operations runner's user, directory and credential, for new and existing
+# hosts. It has no Docker access, and only it can read its directory. A token
+# already issued is never rotated, and the application's copy is the original.
+ensure_runner() {
+    local config=${1:-/etc/ai-workspace} data=${2:-/var/lib/workspace-runner} token
+    id workspace-runner >/dev/null 2>&1 || useradd --system --home-dir "$data" --shell /usr/sbin/nologin workspace-runner
+    install -d -m 0700 -o workspace-runner -g workspace-runner "$data"
+    token=$(sed -n 's/^RUNNER_TOKEN=\([a-f0-9]\{64\}\)$/\1/p' "$config/app.env" | head -1 || true)
+    if [[ -z $token ]]; then
+        token=$(sed -n 's/^RUNNER_TOKEN=\([a-f0-9]\{64\}\)$/\1/p' "$config/runner.env" 2>/dev/null | head -1 || true)
+        [[ -n $token ]] || token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+        printf 'RUNNER_TOKEN=%s\n' "$token" >> "$config/app.env"
+    fi
+    if ! grep -q "^RUNNER_TOKEN=$token\$" "$config/runner.env" 2>/dev/null; then
+        (
+            umask 077
+            cat > "$config/runner.env.next" <<EOF
+NODE_ENV=production
+WORKSPACE_URL=http://127.0.0.1:3000
+RUNNER_TOKEN=$token
+RUNNER_DIR=$data
+EOF
+            mv -f "$config/runner.env.next" "$config/runner.env"
+        )
+    fi
+    chmod 0600 "$config/app.env" "$config/runner.env"
+}
 # Caddy with the Cloudflare DNS module, built from source in a pinned Go
 # container; Go verifies every module against its checksum database.
 build_caddy() {
