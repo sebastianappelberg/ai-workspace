@@ -2948,6 +2948,108 @@ test("divider drags in the pointer direction and compact sidebar preferences sur
   );
 });
 
+test("a project's health dot stays beside its name in every state, at any name length, and collapsed", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  // Health comes from production connections, which the fixture has none of.
+  let health = "attention";
+  let name = "Garden";
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const state = await response.json();
+    const garden = state.projects.find(
+      (p: { name: string }) => p.name === "Garden",
+    );
+    garden.name = name;
+    state.operationsHealth = { [garden.id]: health };
+    await route.fulfill({ response, json: state });
+  });
+  const anyDot = page.locator(".operations-dot");
+  const row = page.locator(".project-label").filter({ has: anyDot });
+  const dot = row.locator(".operations-dot");
+  const label = row.locator("button").first();
+  const plain = page.locator(".project-label").filter({ hasText: "Notebook" });
+  const expectBeside = async (text: Locator) => {
+    const d = (await dot.boundingBox())!;
+    const t = (await text.boundingBox())!;
+    const b = (await label.boundingBox())!;
+    expect(Math.abs(d.y + d.height / 2 - (t.y + t.height / 2))).toBeLessThan(3);
+    expect(d.x).toBeGreaterThanOrEqual(t.x + t.width);
+    // Inside the label, which clips whatever overflows it.
+    expect(d.x + d.width).toBeLessThanOrEqual(b.x + b.width);
+  };
+
+  const backgrounds = new Set<string>();
+  for (const [state, words] of [
+    ["ok", "Production healthy"],
+    ["stale", "Production data is stale"],
+    ["attention", "Production needs attention"],
+  ]) {
+    health = state;
+    await page.goto("/");
+    await expect(dot).toHaveAttribute("aria-label", words);
+    await expectBeside(label.locator(".sidebar-text"));
+    // A dot adds nothing to the height of its project's row.
+    expect((await row.boundingBox())!.height).toBe(
+      (await plain.boundingBox())!.height,
+    );
+    backgrounds.add(
+      await dot.evaluate((el) => getComputedStyle(el).backgroundColor),
+    );
+  }
+  expect(backgrounds.size).toBe(3);
+
+  // The project card shows the same dot beside the same name.
+  const card = page.locator(".project-card").filter({ has: anyDot });
+  const d = (await card.locator(".operations-dot").boundingBox())!;
+  const t = (await card.locator(".project-card-open").boundingBox())!;
+  expect(Math.abs(d.y + d.height / 2 - (t.y + t.height / 2))).toBeLessThan(3);
+
+  // A long name gives way to the dot rather than pushing it out of sight.
+  name = "A production service with a really rather long project name";
+  await page.reload();
+  await expect(dot).toBeVisible();
+  await expect(label.locator(".sidebar-text")).toHaveText(name);
+  await expectBeside(label.locator(".sidebar-text"));
+  expect(
+    await label
+      .locator(".sidebar-text")
+      .evaluate((el) => el.scrollWidth > el.clientWidth),
+  ).toBe(true);
+  // Only the name gives way: the new-session button keeps its size and place.
+  const add = (await row.locator("button").last().boundingBox())!;
+  const plainAdd = (await plain.locator("button").last().boundingBox())!;
+  expect([add.x, add.width]).toEqual([plainAdd.x, plainAdd.width]);
+
+  // So too on its project card, where a phone leaves the name the least room.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const cardName = card.locator(".project-card-open");
+  await expect(cardName).toHaveText(name);
+  expect(await cardName.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
+    true,
+  );
+  const cardDot = (await card.locator(".operations-dot").boundingBox())!;
+  const nameBox = (await cardName.boundingBox())!;
+  const heading = (await card.locator("h3").boundingBox())!;
+  const arrow = (await card.locator("header > .ui-icon").boundingBox())!;
+  expect(cardDot.x).toBeGreaterThanOrEqual(nameBox.x + nameBox.width);
+  // Inside its heading and clear of the arrow.
+  expect(cardDot.x + cardDot.width).toBeLessThanOrEqual(
+    heading.x + heading.width,
+  );
+  expect(cardDot.x + cardDot.width).toBeLessThan(arrow.x);
+  expect(
+    Math.abs(cardDot.y + cardDot.height / 2 - (nameBox.y + nameBox.height / 2)),
+  ).toBeLessThan(3);
+  expect((await card.locator(".project-icon").boundingBox())!.width).toBe(30);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  await expect(label.locator(".project-initial")).toBeVisible();
+  await expectBeside(label.locator(".project-initial"));
+});
+
 test("manual modes persist from session creation, Shift+Tab keeps draft focus, and the session lock wins", async ({
   page,
   request,

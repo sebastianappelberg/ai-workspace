@@ -398,7 +398,19 @@ button.nav-toggle {
   text-overflow: ellipsis;
 }
 .project-label button:last-child {
+  flex-shrink: 0;
   font-size: 16px;
+}
+/* The name gives way on its own, so a long one never clips the health dot. */
+.project-label > button:first-child {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.project-label .sidebar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .session-link {
   width: 100%;
@@ -562,6 +574,7 @@ button.nav-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 11px;
 }
 .project-card header > div {
   display: flex;
@@ -569,12 +582,16 @@ button.nav-toggle {
   gap: 11px;
   min-width: 0;
 }
+/* The name gives way on its own, so a long one never clips the health dot. */
 .project-card h3 {
+  display: flex;
+  align-items: center;
+  min-width: 0;
   margin: 0;
   font-size: 14px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.project-card .project-icon {
+  flex-shrink: 0;
 }
 .project-icon {
   width: 30px;
@@ -603,8 +620,12 @@ button.nav-toggle {
   position: relative;
 }
 .project-card h3 button.project-card-open {
+  min-width: 0;
   font: inherit;
   color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .project-card-open::after {
   content: "";
@@ -3796,9 +3817,11 @@ button.project-session {
   border-radius: 50%;
   background: var(--success);
 }
-.operations-dot.attention {
+/* Prefixed because a bare state name is a page section's class: .attention's
+   bottom margin once lifted a red dot far above its project's name. */
+.operations-dot.health-attention {
   background: var(--danger);
 }
-.operations-dot.stale {
+.operations-dot.health-stale {
   background: var(--warn);
 }

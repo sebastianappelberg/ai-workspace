@@ -20,7 +20,7 @@ export function OperationsDot({ health }: { health?: OperationsHealth }) {
   if (!health) return null;
   return (
     <span
-      className={`operations-dot ${health}`}
+      className={`operations-dot health-${health}`}
       role="img"
       aria-label={healthWords[health]}
       title={healthWords[health]}
