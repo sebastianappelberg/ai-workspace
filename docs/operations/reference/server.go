@@ -1,6 +1,6 @@
 // A reference implementation of the operations contract, using only Go's
 // standard library. Adapt the shape, don't copy the placeholder checks.
-// Run: OPS_PUBLIC_KEYS=<key>[,<key>] OPS_BASE_URL=http://127.0.0.1:8080/ops OPS_LOG_FILE=ops-logs.jsonl PORT=8080 go run server.go
+// Run: OPS_PUBLIC_KEYS=<key>[,<key>] OPS_BASE_URL=http://127.0.0.1:8080/ops OPS_LOG_FILE=ops-logs.jsonl OPS_STATE_FILE=ops-state.json PORT=8080 go run server.go
 package main
 
 import (
@@ -10,8 +10,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -126,7 +128,106 @@ func logPage(query map[string][]string) object {
 	return page
 }
 
-func refusal(header string) (code string) {
+// A queue: decisions the app wants made. Here, two placeholder pairs of
+// possible duplicates. A real app lists what it already asks its admins.
+// Decisions and the answer to each Idempotency-Key are kept in a file, so a key
+// resent after a restart still gets the answer it got the first time.
+type pair struct{ ID, A, B string }
+
+var (
+	pairs   = []pair{{"pair-1", "Lecture on Kant", "Kant lecture"}, {"pair-2", "Spinoza reading group", "Plato reading group"}}
+	actions = []object{{"id": "merge", "label": "Merge", "reversible": false}, {"id": "reject", "label": "Not duplicates", "reversible": false}}
+	stateMu sync.Mutex
+	state   = struct {
+		Decided map[string]string `json:"decided"`
+		Keys    map[string]string `json:"keys"`
+	}{map[string]string{}, map[string]string{}}
+	stateFile = os.Getenv("OPS_STATE_FILE")
+)
+
+func openState() {
+	if stateFile == "" {
+		stateFile = "ops-state.json"
+	}
+	if raw, err := os.ReadFile(stateFile); err == nil {
+		json.Unmarshal(raw, &state)
+	}
+}
+
+func queueItems() []object {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	items := []object{}
+	for _, p := range pairs {
+		if state.Decided[p.ID] != "" {
+			continue
+		}
+		items = append(items, object{
+			"id":     p.ID,
+			"title":  p.A + " / " + p.B,
+			"fields": []object{{"label": "Similarity", "value": "0.9"}},
+			"sections": []object{
+				{"title": "First", "fields": []object{{"label": "Title", "value": p.A}}},
+				{"title": "Second", "fields": []object{{"label": "Title", "value": p.B}}},
+			},
+			"actions": actions,
+		})
+	}
+	return items
+}
+
+func queuePage(query url.Values) object {
+	items := queueItems()
+	limit, err := strconv.Atoi(query.Get("limit"))
+	if err != nil || limit < 1 || limit > 100 {
+		limit = 100
+	}
+	start := 0
+	if after := query.Get("after"); after != "" {
+		for i, item := range items {
+			if item["id"] == after {
+				start = i + 1
+			}
+		}
+	}
+	end := min(start+limit, len(items))
+	page := object{"items": items[start:end]}
+	if end < len(items) {
+		page["next"] = items[end-1]["id"]
+	}
+	return page
+}
+
+// act runs an action once per Idempotency-Key, and answers a repeat the same.
+func act(item, action, key string) string {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	if known := state.Keys[key]; known != "" {
+		return known
+	}
+	result := "conflict"
+	for _, p := range pairs {
+		if p.ID != item {
+			continue
+		}
+		switch state.Decided[item] {
+		case "":
+			result = "done"
+			state.Decided[item] = action
+		case action:
+			result = "already_done"
+		}
+	}
+	state.Keys[key] = result
+	raw, _ := json.Marshal(state)
+	os.WriteFile(stateFile, raw, 0o600)
+	return result
+}
+
+// write names the request a token must be for, when it changes something.
+type write struct{ path, key string }
+
+func refusal(header string, w *write) (code string) {
 	const unauthorized = "unauthorized"
 	token, ok := strings.CutPrefix(header, "Bearer ")
 	if !ok {
@@ -165,8 +266,15 @@ func refusal(header string) (code string) {
 		Aud string  `json:"aud"`
 		Iat float64 `json:"iat"`
 		Exp float64 `json:"exp"`
+		Htm string  `json:"htm"`
+		Htu string  `json:"htu"`
+		Idk string  `json:"idk"`
 	}
 	if json.Unmarshal(rawClaims, &claims) != nil || claims.Aud != base {
+		return unauthorized
+	}
+	// A write must name its method, path and Idempotency-Key.
+	if w != nil && (claims.Htm != "POST" || claims.Htu != w.path || w.key == "" || claims.Idk != w.key) {
 		return unauthorized
 	}
 	now := float64(time.Now().UnixMilli()) / 1000
@@ -195,9 +303,14 @@ func main() {
 	}
 	path := "/" + strings.SplitN(strings.TrimPrefix(strings.TrimPrefix(base, "http://"), "https://"), "/", 2)[1]
 	openLogs()
+	openState()
 	writeLog(9, "INFO", "Started")
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if code := refusal(r.Header.Get("Authorization")); code != "" {
+		var asked *write
+		if r.Method == http.MethodPost {
+			asked = &write{strings.TrimPrefix(r.URL.EscapedPath(), path), r.Header.Get("Idempotency-Key")}
+		}
+		if code := refusal(r.Header.Get("Authorization"), asked); code != "" {
 			body := object{"error": object{"code": code, "message": "A valid signed token is required."}}
 			if code == "clock_skew" {
 				body["serverTime"] = time.Now().UTC().Format(time.RFC3339)
@@ -205,9 +318,28 @@ func main() {
 			reply(w, 401, body)
 			return
 		}
+		if asked != nil {
+			// /queues/{queue}/items/{item}/actions/{action}
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, path), "/")
+			if len(parts) != 7 || parts[1] != "queues" || parts[2] != "duplicates" || parts[3] != "items" || parts[5] != "actions" || (parts[6] != "merge" && parts[6] != "reject") {
+				reply(w, 404, object{"error": object{"code": "not_found", "message": "No such action."}})
+				return
+			}
+			io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
+			reply(w, 200, object{"result": act(parts[4], parts[6], asked.key)})
+			return
+		}
+		if r.Method != http.MethodGet {
+			reply(w, 405, object{"error": object{"code": "method", "message": "Only actions are written."}})
+			return
+		}
 		switch r.URL.Path {
 		case path:
-			reply(w, 200, object{"format": "workbench-ops/1", "app": "reference", "build": "dev", "capabilities": []string{"health", "logs"}})
+			reply(w, 200, object{"format": "workbench-ops/1", "app": "reference", "build": "dev", "capabilities": []string{"health", "logs", "queues"}})
+		case path + "/queues":
+			reply(w, 200, object{"queues": []object{{"id": "duplicates", "title": "Possible duplicates", "open": len(queueItems())}}})
+		case path + "/queues/duplicates":
+			reply(w, 200, queuePage(r.URL.Query()))
 		case path + "/logs":
 			reply(w, 200, logPage(r.URL.Query()))
 		case path + "/health":

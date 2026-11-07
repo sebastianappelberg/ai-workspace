@@ -92,6 +92,7 @@ import {
   ThemeArtifact,
   isThemeArtifact,
 } from "./Appearance.tsx";
+import { PasskeySettings } from "./Passkeys.tsx";
 import {
   forgetPushDevice,
   linkedSession,
@@ -3896,6 +3897,7 @@ function SettingsDialog({
         </section>
         <SystemSettings state={state} />
         <NotificationSettings />
+        <PasskeySettings />
         <AppearanceSettings />
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>

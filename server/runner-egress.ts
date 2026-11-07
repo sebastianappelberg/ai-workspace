@@ -85,9 +85,14 @@ export type EgressResponse = Response & {
   /** When the server's TLS certificate expires, for HTTPS. */
   tlsExpiresAt?: string;
 };
+type Init = {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+};
 function once(
   url: URL,
-  init: { method?: string; headers?: Record<string, string> },
+  init: Init,
   options: EgressOptions,
 ): Promise<{
   status: number;
@@ -103,7 +108,13 @@ function once(
       url,
       {
         method: init.method ?? "GET",
-        headers: { "User-Agent": userAgent, ...init.headers },
+        headers: {
+          "User-Agent": userAgent,
+          ...init.headers,
+          ...(init.body !== undefined && {
+            "Content-Length": String(Buffer.byteLength(init.body)),
+          }),
+        },
         agent: false,
         timeout: timeoutMs,
         ...(!options.allowPrivate && {
@@ -150,15 +161,18 @@ function once(
       request.destroy(new Error(`No answer within ${timeoutMs / 1000} s`)),
     );
     request.on("error", reject);
-    request.end();
+    request.end(init.body);
   });
 }
 const noBody = new Set([101, 204, 205, 304]);
-/** Like `fetch`, for GETs, within the egress rules. Never sends cookies. */
+/**
+ * Like `fetch`, within the egress rules. Never sends cookies. A request with a
+ * body is never redirected: a write goes exactly where it was meant to.
+ */
 export function guardedFetch(options: EgressOptions = {}) {
   return async function fetcher(
     address: string,
-    init: { method?: string; headers?: Record<string, string> } = {},
+    init: Init = {},
   ): Promise<EgressResponse> {
     let url = new URL(address);
     for (let hop = 0; ; hop++) {
@@ -177,7 +191,7 @@ export function guardedFetch(options: EgressOptions = {}) {
           throw new EgressRefused(
             `Redirected off the origin, to ${next.origin}`,
           );
-        if (hop < (options.redirects ?? 0)) {
+        if (hop < (options.redirects ?? 0) && init.body === undefined) {
           url = next;
           continue;
         }

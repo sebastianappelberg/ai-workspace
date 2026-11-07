@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 queues",
+  "type": "object",
+  "required": ["queues"],
+  "properties": {
+    "queues": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "open"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[\\w.:-]{1,64}$" },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "open": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

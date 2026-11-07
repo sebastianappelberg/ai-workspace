@@ -15,7 +15,9 @@ import {
 } from "./actions.ts";
 import { OperationsData } from "./operations-data.ts";
 import {
+  runnerBatchReportSchema,
   runnerClaimSchema,
+  runnerPasskeyReportSchema,
   runnerRenewSchema,
   runnerReportSchema,
 } from "./runner-protocol.ts";
@@ -293,7 +295,7 @@ export function createApp(
   const owner = (c: any) => c.get("owner") as string;
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
   const actions = createActions(store, domain, gateway, github, operationsData);
-  const { operations } = actions;
+  const { operations, batches } = actions;
   const workspace = createWorkspace(store, domain, actions);
   const { env, call, event } = actions;
   const push = createPush(store, config, fetcher);
@@ -402,6 +404,45 @@ export function createApp(
       202,
     ),
   );
+  app.get("/api/projects/:id/operations/queues", (c) =>
+    c.json(
+      operations.queueItems(owner(c), c.req.param("id"), {
+        ...c.req.query(),
+        itemIds: c.req.queries("itemId"),
+      }),
+    ),
+  );
+  app.get("/api/projects/:id/operations/batches", (c) =>
+    c.json(batches.history(owner(c), c.req.param("id"))),
+  );
+  // The owner's own batches; Workspace proposes through its tools.
+  app.post("/api/projects/:id/operations/batches", async (c) =>
+    c.json(
+      batches.propose(owner(c), c.req.param("id"), await c.req.json(), {
+        kind: "owner",
+      }),
+      201,
+    ),
+  );
+  app.get("/api/operations/batches/:id", (c) =>
+    c.json(batches.view(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/operations/batches/:id/apply", async (c) =>
+    c.json(batches.apply(owner(c), c.req.param("id"), await c.req.json())),
+  );
+  app.post("/api/operations/batches/:id/discard", (c) =>
+    c.json(batches.discard(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/connections/:id/queues/refresh", (c) =>
+    c.json(operations.refreshQueues(owner(c), c.req.param("id"))),
+  );
+  app.get("/api/passkeys", (c) => c.json(batches.passkeys(owner(c))));
+  app.post("/api/passkeys", async (c) =>
+    c.json(batches.requestPasskey(owner(c), await c.req.json()), 202),
+  );
+  app.get("/api/passkeys/requests/:id", (c) =>
+    c.json(batches.passkeyRequest(owner(c), c.req.param("id"))),
+  );
   app.post("/api/connections/:id/test", (c) =>
     c.json(operations.test(owner(c), c.req.param("id"))),
   );
@@ -428,7 +469,39 @@ export function createApp(
     return c.json({ ok: true });
   });
   app.post("/api/runner/claim", async (c) =>
-    c.json(operations.claim(runnerClaimSchema.parse(await c.req.json()))),
+    c.json(batches.claim(runnerClaimSchema.parse(await c.req.json()))),
+  );
+  app.post("/api/runner/batches/:id/renew", async (c) =>
+    c.json(
+      batches.renewBatch(
+        c.req.param("id"),
+        runnerRenewSchema.parse(await c.req.json()).leaseToken,
+      ),
+    ),
+  );
+  app.post("/api/runner/batches/:id/report", async (c) =>
+    c.json(
+      batches.reportBatch(
+        c.req.param("id"),
+        runnerBatchReportSchema.parse(await c.req.json()),
+      ),
+    ),
+  );
+  app.post("/api/runner/passkeys/:id/renew", async (c) =>
+    c.json(
+      batches.renewPasskey(
+        c.req.param("id"),
+        runnerRenewSchema.parse(await c.req.json()).leaseToken,
+      ),
+    ),
+  );
+  app.post("/api/runner/passkeys/:id/report", async (c) =>
+    c.json(
+      batches.reportPasskey(
+        c.req.param("id"),
+        runnerPasskeyReportSchema.parse(await c.req.json()),
+      ),
+    ),
   );
   app.post("/api/runner/connections/:id/renew", async (c) =>
     c.json(

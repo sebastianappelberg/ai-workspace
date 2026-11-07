@@ -47,8 +47,11 @@ install_gh() {
 # The operations runner's user, directory and credential, for new and existing
 # hosts. It has no Docker access, and only it can read its directory. A token
 # already issued is never rotated, and the application's copy is the original.
+# The runner also learns the workbench's address here, from the host's own
+# configuration: passkey signatures must come from it, and the application
+# can't tell the runner otherwise.
 ensure_runner() {
-    local config=${1:-/etc/ai-workspace} data=${2:-/var/lib/workspace-runner} token
+    local config=${1:-/etc/ai-workspace} data=${2:-/var/lib/workspace-runner} token origin
     id workspace-runner >/dev/null 2>&1 || useradd --system --home-dir "$data" --shell /usr/sbin/nologin workspace-runner
     install -d -m 0700 -o workspace-runner -g workspace-runner "$data"
     token=$(sed -n 's/^RUNNER_TOKEN=\([a-f0-9]\{64\}\)$/\1/p' "$config/app.env" | head -1 || true)
@@ -57,7 +60,9 @@ ensure_runner() {
         [[ -n $token ]] || token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
         printf 'RUNNER_TOKEN=%s\n' "$token" >> "$config/app.env"
     fi
-    if ! grep -q "^RUNNER_TOKEN=$token\$" "$config/runner.env" 2>/dev/null; then
+    origin=$(sed -n 's/^APP_ORIGIN=\(https:\/\/[A-Za-z0-9.-]*\(:[0-9]*\)\{0,1\}\)$/\1/p' "$config/app.env" | head -1 || true)
+    if ! grep -q "^RUNNER_TOKEN=$token\$" "$config/runner.env" 2>/dev/null \
+        || ! grep -qx "RUNNER_APP_ORIGIN=$origin" "$config/runner.env" 2>/dev/null; then
         (
             umask 077
             cat > "$config/runner.env.next" <<EOF
@@ -65,6 +70,7 @@ NODE_ENV=production
 WORKSPACE_URL=http://127.0.0.1:3000
 RUNNER_TOKEN=$token
 RUNNER_DIR=$data
+RUNNER_APP_ORIGIN=$origin
 EOF
             mv -f "$config/runner.env.next" "$config/runner.env"
         )

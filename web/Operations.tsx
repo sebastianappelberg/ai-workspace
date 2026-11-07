@@ -13,6 +13,7 @@ import type {
 } from "../shared/operations.ts";
 import { logFloors, logLevelName } from "../shared/operations.ts";
 import { api } from "./ui.tsx";
+import { Activity, Queues } from "./OperationsQueues.tsx";
 
 const healthWords: Record<OperationsHealth, string> = {
   ok: "Production healthy",
@@ -287,17 +288,18 @@ function AddProbe({
 }
 function MakeOperable({
   project,
-  addingLogs,
+  adding,
   start,
   cancel,
 }: {
   project: Project;
-  /** For an app already connected: only the logs are new. */
-  addingLogs: boolean;
+  /** For an app already connected: only this is new. */
+  adding?: "logs" | "queues";
   start: (body: {
     baseUrl?: string;
     repositoryId?: string;
     requestId: string;
+    adding?: "logs" | "queues";
   }) => Promise<void>;
   cancel: () => void;
 }) {
@@ -313,10 +315,18 @@ function MakeOperable({
           ...(baseUrl.trim() && { baseUrl: baseUrl.trim() }),
           repositoryId,
           requestId,
+          ...(adding && { adding }),
         });
       }}
     >
-      {addingLogs ? (
+      {adding === "queues" ? (
+        <p className="hint">
+          A Build session adds queues to the app: the decisions it asks its
+          admins to make, such as duplicates to merge, with the actions each
+          allows. You review and deliver it as usual. Nothing is ever applied
+          without your passkey.
+        </p>
+      ) : adding === "logs" ? (
         <p className="hint">
           A Build session adds a small log store and a logs endpoint to the app
           and tests them. You review and deliver it as usual. Once it's live,
@@ -725,8 +735,10 @@ export function Operations({
     [error, setError] = useState(""),
     // Apart from loading, so the next refresh doesn't clear why a change failed.
     [actionError, setActionError] = useState(""),
-    [adding, setAdding] = useState<"probe" | "operable" | "logs">(),
-    [showing, setShowing] = useState<"overview" | "logs">("overview");
+    [adding, setAdding] = useState<"probe" | "operable" | "logs" | "queues">(),
+    [showing, setShowing] = useState<"overview" | "logs" | "queues">(
+      "overview",
+    );
   const load = () =>
     api<OperationsOverview>(`/projects/${project.id}/operations`).then(
       (value) => {
@@ -757,13 +769,24 @@ export function Operations({
   };
   const app = overview?.connections.find((c) => c.provider === "ops-contract");
   // Set up, without logs yet: a session can add them, with no new connection.
-  const canAddLogs =
+  const settled =
     !!app?.publicKey &&
     app.status !== "awaiting_key" &&
-    app.status !== "awaiting_deploy" &&
-    !app.capabilities.includes("logs");
+    app.status !== "awaiting_deploy";
+  const canAddLogs = settled && !app!.capabilities.includes("logs");
+  const canAddQueues =
+    settled && !canAddLogs && !app!.capabilities.includes("queues");
   const hasLogs = !!overview?.logs.length;
-  const shown = hasLogs ? showing : "overview";
+  const hasQueues = !!overview?.queues.length;
+  const views = (["overview", "logs", "queues"] as const).filter(
+    (view) =>
+      view === "overview" ||
+      (view === "logs" && hasLogs) ||
+      (view === "queues" && hasQueues),
+  );
+  const shown = views.includes(showing as never) ? showing : "overview";
+  const waiting =
+    overview?.batches.filter((b) => b.status === "proposed").length ?? 0;
   return (
     <div className="operations">
       {(actionError || error) && (
@@ -776,16 +799,20 @@ export function Operations({
       ) : (
         <>
           <RunnerBanner runner={overview.runner} />
-          {hasLogs && (
+          {views.length > 1 && (
             <nav className="operations-views" aria-label="Operations views">
-              {(["overview", "logs"] as const).map((view) => (
+              {views.map((view) => (
                 <button
                   key={view}
                   type="button"
                   aria-current={shown === view ? "page" : undefined}
                   onClick={() => setShowing(view)}
                 >
-                  {view === "logs" ? "Logs" : "Overview"}
+                  {view === "logs"
+                    ? "Logs"
+                    : view === "queues"
+                      ? `Queues${waiting ? ` (${waiting})` : ""}`
+                      : "Overview"}
                 </button>
               ))}
             </nav>
@@ -793,10 +820,36 @@ export function Operations({
           {shown === "logs" && (
             <Logs project={project} sources={overview.logs} />
           )}
+          {shown === "queues" && (
+            <Queues
+              project={project}
+              sources={overview.queues}
+              batches={overview.batches}
+              open={open}
+              changed={() => void load()}
+            />
+          )}
           <section aria-label="Overview" hidden={shown !== "overview"}>
             <h2>Overview</h2>
+            {!!waiting && (
+              <p role="status" className="operations-banner">
+                {waiting === 1
+                  ? "A batch is waiting for you to apply it."
+                  : `${waiting} batches are waiting for you to apply them.`}{" "}
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => setShowing("queues")}
+                >
+                  Open Queues
+                </button>
+              </p>
+            )}
             <Signals overview={overview} />
           </section>
+          <div hidden={shown !== "overview"}>
+            <Activity activity={overview.activity} />
+          </div>
           <section aria-label="Connections" hidden={shown !== "overview"}>
             <h2>Connections</h2>
             {!!overview.connections.length && (
@@ -824,10 +877,12 @@ export function Operations({
                   })
                 }
               />
-            ) : adding === "operable" || adding === "logs" ? (
+            ) : adding === "operable" ||
+              adding === "logs" ||
+              adding === "queues" ? (
               <MakeOperable
                 project={project}
-                addingLogs={adding === "logs"}
+                adding={adding === "operable" ? undefined : adding}
                 cancel={() => setAdding(undefined)}
                 start={(body) =>
                   act(
@@ -851,6 +906,15 @@ export function Operations({
                     onClick={() => setAdding("logs")}
                   >
                     Add logs
+                  </button>
+                )}
+                {canAddQueues && (
+                  <button
+                    type="button"
+                    disabled={!project.repositories.length}
+                    onClick={() => setAdding("queues")}
+                  >
+                    Add queues
                   </button>
                 )}
                 {!app && (

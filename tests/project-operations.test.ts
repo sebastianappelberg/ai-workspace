@@ -5,7 +5,10 @@ import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
-import { runnerProtocol, type RunnerWork } from "../server/runner-protocol.ts";
+import {
+  runnerProtocol,
+  type ConnectionWork as RunnerWork,
+} from "../server/runner-protocol.ts";
 import {
   observeCheck,
   operationsHealth,
@@ -1476,10 +1479,22 @@ test("an app without logs can gain them through a session, keeping its connectio
   const again = await t.owned(
     `/api/projects/${t.project.id}/operations/make-operable`,
     "POST",
-    { requestId: "add-logs-2" },
+    { requestId: "add-logs-2", adding: "logs" },
   );
   assert.equal(again.status, 409);
   assert.match(again.body.error, /already provides its logs/);
+  // What's missing now is queues, which the same button adds next.
+  const queues = await t.owned(
+    `/api/projects/${t.project.id}/operations/make-operable`,
+    "POST",
+    { requestId: "add-queues" },
+  );
+  assert.equal(queues.status, 202, JSON.stringify(queues.body));
+  assert.equal(queues.body.id, id, "The same connection");
+  const started = t.store.require("connections", id).sessionId!;
+  const [asked] = t.store.list("messages", { sessionId: started });
+  assert.match(asked.content, /Add queues/);
+  assert.match(asked.content, /--writes/);
 });
 
 test("the owner's view shows how logs stand, never their schedule", async () => {

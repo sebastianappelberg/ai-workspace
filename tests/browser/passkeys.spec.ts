@@ -1,0 +1,287 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { test, expect } from "./fixtures.ts";
+import { createPasskeys } from "../../server/runner-passkeys.ts";
+import { runPasskey } from "../../server/runner-core.ts";
+import { runnerProtocol } from "../../server/runner-protocol.ts";
+import { applyStatement } from "../../shared/operations.ts";
+
+// Passkeys bind to a name, never an address, so this worker runs at localhost.
+test.use({ serverHost: "localhost" });
+
+test("operations queues: a passkey from Settings applies decisions, and the runner verifies exactly what it sends", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const runner = {
+    Authorization: "Bearer browser-runner",
+    "Content-Type": "application/json",
+  };
+  // This test plays the runner, with the runner's own passkey checks.
+  const vault = mkdtempSync(resolve(tmpdir(), "browser-passkeys-"));
+  const passkeys = createPasskeys(vault, baseURL);
+  const claimed: any[] = [];
+  const claim = async (match: (w: any) => boolean) => {
+    await expect
+      .poll(
+        async () => {
+          const { work } = await (
+            await request.post("/api/runner/claim", {
+              headers: runner,
+              data: { protocol: runnerProtocol, capacity: 32 },
+            })
+          ).json();
+          claimed.push(...work);
+          return claimed.some(match);
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    return claimed.splice(claimed.findIndex(match), 1)[0];
+  };
+  const report = (path: string, body: object) =>
+    request.post(`/api/runner${path}/report`, { headers: runner, data: body });
+  /** The runner's part in a passkey request: verify, store, report. */
+  const verifyPasskey = async () => {
+    const work = await claim((w) => w.kind === "passkey");
+    const result = runPasskey(work, passkeys);
+    await report(`/passkeys/${work.requestId}`, {
+      ...result,
+      leaseToken: work.leaseToken,
+    });
+    return result;
+  };
+
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2",
+        transport: "internal",
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    });
+
+    // A connected app that offers a queue.
+    const created = await (
+      await request.post("/api/projects", {
+        headers,
+        data: {
+          name: "Agora",
+          repositories: [
+            {
+              id: "agora",
+              name: "acme/agora",
+              remote: "https://github.com/acme/agora",
+            },
+          ],
+        },
+      })
+    ).json();
+    const made = await (
+      await request.post(
+        `/api/projects/${created.id}/operations/make-operable`,
+        {
+          headers,
+          data: { requestId: "agora", baseUrl: "https://agora.example/ops" },
+        },
+      )
+    ).json();
+    const mine = (kind: string) => (w: any) =>
+      w.connectionId === made.id && w.kind === kind;
+    const reportConnection = (work: any, body: object) =>
+      report(`/connections/${work.connectionId}`, {
+        kind: work.kind,
+        leaseToken: work.leaseToken,
+        ...body,
+      });
+    await reportConnection(await claim(mine("key")), {
+      publicKey: "Q".repeat(43),
+      keyId: "kid-q",
+    });
+    await reportConnection(await claim(mine("conformance")), {
+      outcome: "ok",
+      reachable: true,
+      problems: [],
+      contract: {
+        format: "workbench-ops/1",
+        app: "agora",
+        capabilities: ["health", "queues"],
+      },
+    });
+    await reportConnection(await claim(mine("health")), {
+      outcome: "ok",
+      status: "pass",
+    });
+    const pair = (id: string, a: string, b: string) => ({
+      id,
+      title: `${a} / ${b}`,
+      fields: [{ label: "Similarity", value: "0.91" }],
+      sections: [
+        { title: "First", fields: [{ label: "Title", value: a }] },
+        { title: "Second", fields: [{ label: "Title", value: b }] },
+      ],
+      actions: [
+        { id: "merge", label: "Merge", reversible: false },
+        { id: "reject", label: "Not duplicates", reversible: false },
+      ],
+    });
+    await reportConnection(await claim(mine("queues")), {
+      outcome: "ok",
+      queues: [
+        {
+          id: "duplicates",
+          title: "Possible duplicates",
+          open: 3,
+          items: [
+            pair("pair-1", "Kant lecture", "Lecture on Kant"),
+            pair("pair-2", "Spinoza group", "Plato group"),
+            pair("pair-3", '<img src=x onerror="alert(1)">', "Unsure"),
+          ],
+        },
+      ],
+    });
+
+    // Settings: add a passkey, which the runner verifies, then try it.
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = page.getByRole("region", { name: "Passkeys" });
+    await settings.getByRole("button", { name: "Add passkey" }).click();
+    expect((await verifyPasskey()).ok).toBe(true);
+    await expect(settings.getByRole("status")).toContainText(
+      "The runner verified it",
+      {
+        timeout: 15_000,
+      },
+    );
+    await expect(
+      settings
+        .getByRole("list", { name: "Enrolled passkeys" })
+        .getByRole("listitem"),
+    ).toHaveCount(1, { timeout: 15_000 });
+    await settings.getByRole("button", { name: "Try" }).click();
+    expect((await verifyPasskey()).ok).toBe(true);
+    await expect(settings.getByRole("status")).toContainText(
+      "Verified by the runner",
+      {
+        timeout: 15_000,
+      },
+    );
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Close dialog" })
+      .click();
+
+    // The project's queue: choose decisions, review them, apply with the passkey.
+    await page
+      .locator(".project-card", { hasText: "Agora" })
+      .getByRole("button", { name: "Open Agora" })
+      .click();
+    await page.getByRole("tab", { name: "Operations", exact: true }).click();
+    const panel = page.getByRole("tabpanel");
+    await panel
+      .getByRole("navigation", { name: "Operations views" })
+      .getByRole("button", { name: /Queues/ })
+      .click();
+    const queue = panel.getByRole("region", { name: "Possible duplicates" });
+    const items = queue.getByRole("list", {
+      name: "Items in Possible duplicates",
+    });
+    await expect(items.getByRole("listitem")).toHaveCount(3, {
+      timeout: 15_000,
+    });
+    // A planted tag stays text.
+    await expect(items).toContainText('<img src=x onerror="alert(1)">');
+    await items.getByRole("button", { name: "Details" }).first().click();
+    await expect(items.getByLabel("Second").first()).toContainText(
+      "Lecture on Kant",
+    );
+    await queue
+      .getByLabel("Decision for Kant lecture / Lecture on Kant")
+      .selectOption("merge");
+    await queue
+      .getByLabel("Decision for Spinoza group / Plato group")
+      .selectOption("reject");
+    await queue.getByLabel(/Decision for <img/).selectOption("leave");
+    await queue.getByLabel("Reason (optional)").fill("Checked by hand");
+    await queue.getByRole("button", { name: "Review 3 decisions" }).click();
+    const card = panel.getByRole("listitem", {
+      name: "Batch on Possible duplicates",
+    });
+    await expect(card).toContainText("Waiting for Apply");
+    await expect(card).toContainText("2 of these can't be undone");
+    await expect(card).toContainText("Reason: Checked by hand");
+    const apply = card.getByRole("button", { name: "Apply with passkey" });
+    await expect(apply).toBeEnabled({ timeout: 15_000 });
+    await apply.click();
+    await expect(card).toContainText(
+      /Applied, waiting for the runner|Running/,
+      {
+        timeout: 15_000,
+      },
+    );
+
+    // The runner's check: it rebuilds the statement from what it would send.
+    const work = await claim((w) => w.kind === "batch");
+    expect(work.actions.map((a: any) => [a.itemId, a.action])).toEqual([
+      ["pair-1", "merge"],
+      ["pair-2", "reject"],
+    ]);
+    expect(
+      passkeys.approve(
+        work.batchId,
+        applyStatement({
+          batchId: work.batchId,
+          baseUrl: work.baseUrl,
+          queue: work.queue,
+          items: work.actions,
+          expiresAt: work.approval.expiresAt,
+        }),
+        work.approval,
+      ),
+    ).toBe("start");
+    for (const index of work.pending)
+      await report(`/batches/${work.batchId}`, {
+        leaseToken: work.leaseToken,
+        kind: "item",
+        index,
+        status: index === 0 ? "done" : "conflict",
+        ...(index === 1 && { message: "Decided elsewhere" }),
+      });
+    await report(`/batches/${work.batchId}`, {
+      leaseToken: work.leaseToken,
+      kind: "finished",
+      outcome: "ok",
+    });
+    const history = panel.getByRole("region", { name: "Batch history" });
+    await expect(history).toContainText("Partly done", { timeout: 15_000 });
+    await expect(history).toContainText("Conflict: Decided elsewhere");
+    await expect(history).toContainText("Left queued");
+
+    // At phone width the queue and its batch still fit.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(history).toBeVisible();
+    const width = await page.evaluate(
+      () => document.documentElement.scrollWidth,
+    );
+    expect(width).toBeLessThanOrEqual(390);
+
+    // The activity feed on the Overview tells what happened.
+    await panel
+      .getByRole("navigation", { name: "Operations views" })
+      .getByRole("button", { name: "Overview" })
+      .click();
+    await expect(panel.getByRole("region", { name: "Activity" })).toContainText(
+      "Applied a batch on Possible duplicates: 1 done, 1 conflict, 1 left queued",
+    );
+  } finally {
+    rmSync(vault, { recursive: true, force: true });
+  }
+});

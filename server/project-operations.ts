@@ -14,17 +14,24 @@ import {
 import { OperationsData, type OperationsSample } from "./operations-data.ts";
 import {
   addLogsPrompt,
+  addQueuesPrompt,
   makeOperablePrompt,
   operationsKit,
 } from "./operations-kit.ts";
 import {
   runnerProtocol,
+  type ConnectionWork,
   type RunnerClaim,
-  type RunnerClaimResult,
   type RunnerReport,
-  type RunnerWork,
 } from "./runner-protocol.ts";
 import {
+  batchTerminal,
+  batchView,
+  operationsNotification,
+  queueSource,
+  queuesIntervalMs,
+  type OpsActivity,
+  type QueueItem,
   logSeverities,
   logSignal,
   logSource,
@@ -85,6 +92,16 @@ export const makeOperableSchema = z.object({
   baseUrl: contractUrl.optional(),
   repositoryId: z.string().optional(),
   requestId: z.string().min(1).max(100),
+  /** For an app already connected: what to add. Without it, the first missing. */
+  adding: z.enum(["logs", "queues"]).optional(),
+});
+/** What can be asked of a project's queues, by the owner's page and by agents. */
+export const queueQuerySchema = z.object({
+  connectionId: z.string().max(100).optional(),
+  queue: z.string().max(64).optional(),
+  itemIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  offset: z.coerce.number().int().min(0).max(100_000).optional(),
 });
 const logTime = z
   .string()
@@ -129,7 +146,16 @@ const freshLogs = {
 const offered = (capabilities: string[]): Connection["capabilities"] => [
   "health",
   ...(capabilities.includes("logs") ? (["logs"] as const) : []),
+  ...(capabilities.includes("queues") ? (["queues"] as const) : []),
 ];
+const freshQueues = {
+  queues: undefined,
+  queueErrors: 0,
+  nextQueuesAt: undefined,
+  queuesRequestedAt: undefined,
+};
+/** Activity kept per project; older entries go as new ones arrive. */
+const activityKept = 500;
 
 export type ProjectOperations = ReturnType<typeof createProjectOperations>;
 export function createProjectOperations(
@@ -152,6 +178,9 @@ export function createProjectOperations(
     errors: _r,
     logErrors: _f,
     nextLogsAt: _g,
+    queueErrors: _q,
+    nextQueuesAt: _a,
+    queuesRequestedAt: _u,
     testRequestedAt,
     ...c
   }: Connection): ConnectionView => ({ ...c, testing: !!testRequestedAt });
@@ -193,10 +222,26 @@ export function createProjectOperations(
     domain.project(projectId, owner);
     const at = Date.now();
     const connections = store.list("connections", { projectId, limit: 200 });
+    const batches = store.list("opsBatches", {
+      projectId,
+      newest: true,
+      limit: 200,
+    });
     return {
       runner: runnerState(at),
       connections: connections.map(view),
       logs: connections.flatMap((c) => logSource(c, at) ?? []),
+      queues: connections.flatMap((c) => queueSource(c, at) ?? []),
+      // Everything still open, then the latest of what's finished.
+      batches: [
+        ...batches.filter((b) => !batchTerminal.has(b.status)),
+        ...batches.filter((b) => batchTerminal.has(b.status)).slice(0, 20),
+      ].map(batchView),
+      activity: store.list("opsActivity", {
+        projectId,
+        newest: true,
+        limit: 30,
+      }),
       signals: connections.flatMap((c) => {
         const uptime = data.uptime(c.id, at);
         const logs = logSource(c, at);
@@ -231,6 +276,54 @@ export function createProjectOperations(
       connections.map((c) => c.id),
       logsQuerySchema.parse(input),
     );
+  }
+  /** A project's open queue items, from its own connections only. */
+  function queueItems(
+    owner: string,
+    projectId: string,
+    input: z.input<typeof queueQuerySchema>,
+  ) {
+    domain.project(projectId, owner);
+    const q = queueQuerySchema.parse(input);
+    const connections = store
+      .list("connections", { projectId, limit: 200 })
+      .filter((c) => c.capabilities.includes("queues"))
+      .filter((c) => !q.connectionId || c.id === q.connectionId);
+    const items: QueueItem[] = [];
+    let more = false;
+    for (const c of connections)
+      for (const summary of c.queues?.list ?? []) {
+        if (q.queue && summary.id !== q.queue) continue;
+        const page = data.queues.open(c.id, summary.id, {
+          itemIds: q.itemIds,
+          limit: (q.limit ?? 100) + 1,
+          offset: q.offset,
+        });
+        if (page.length > (q.limit ?? 100)) more = true;
+        items.push(
+          ...page
+            .slice(0, q.limit ?? 100)
+            .map(({ open: _o, closedAt: _c, ...item }) => item),
+        );
+      }
+    return { items, more };
+  }
+  /** The owner asks for a fresh look at a connection's queues. */
+  const refreshQueues = (owner: string, id: string) =>
+    update(owner, id, { queuesRequestedAt: now() });
+  /** Records what happened, keeping each project's newest entries. */
+  function activity(
+    entry: Omit<OpsActivity, keyof import("../shared/types.ts").Entity | "at">,
+  ) {
+    const at = now();
+    store.put("opsActivity", { ...entity(), at, ...entry });
+    for (const old of store.list("opsActivity", {
+      projectId: entry.projectId,
+      newest: true,
+      offset: activityKept,
+      limit: 50,
+    }))
+      store.remove("opsActivity", old.id);
   }
   /** Each project's dot, for the project list. */
   function health(owner: string): Record<string, OperationsHealth> {
@@ -275,7 +368,7 @@ export function createProjectOperations(
       return view(c);
     });
   }
-  function startSession(c: Connection, addingLogs = false): Connection {
+  function startSession(c: Connection, adding?: "logs" | "queues"): Connection {
     const pending = c.pendingSession;
     if (!pending) return c;
     const p = store.require("projects", c.projectId);
@@ -283,14 +376,17 @@ export function createProjectOperations(
       const s = domain.createSession(c.ownerId, {
         projectId: c.projectId,
         repositoryId: pending.repositoryId,
-        prompt: addingLogs
-          ? addLogsPrompt({ projectName: p.name, baseUrl: c.baseUrl })
-          : makeOperablePrompt({
-              projectName: p.name,
-              publicKey: c.publicKey!,
-              keyId: c.keyId!,
-              baseUrl: c.baseUrl,
-            }),
+        prompt:
+          adding === "logs"
+            ? addLogsPrompt({ projectName: p.name, baseUrl: c.baseUrl })
+            : adding === "queues"
+              ? addQueuesPrompt({ projectName: p.name, baseUrl: c.baseUrl })
+              : makeOperablePrompt({
+                  projectName: p.name,
+                  publicKey: c.publicKey!,
+                  keyId: c.keyId!,
+                  baseUrl: c.baseUrl,
+                }),
         model: pending.model as Model | undefined,
         mode: "build",
         intent: "edit",
@@ -349,9 +445,20 @@ export function createProjectOperations(
           `${p.name} already has an app connection`,
           409,
         );
+        const adding =
+          b.adding ??
+          (!open.capabilities.includes("logs")
+            ? "logs"
+            : !open.capabilities.includes("queues")
+              ? "queues"
+              : undefined);
         ensure(
-          !open.capabilities.includes("logs"),
-          `${p.name} already provides its logs`,
+          adding && !open.capabilities.includes(adding),
+          adding === "logs"
+            ? `${p.name} already provides its logs`
+            : adding === "queues"
+              ? `${p.name} already offers queues`
+              : `${p.name} already provides its logs and queues`,
           409,
         );
         const next = store.put(
@@ -366,7 +473,7 @@ export function createProjectOperations(
                 ...(input.origin && { origin: input.origin }),
               },
             },
-            true,
+            adding,
           ),
         );
         changed(next);
@@ -417,12 +524,14 @@ export function createProjectOperations(
         ...c,
         ...releasedLease,
         ...freshLogs,
+        ...freshQueues,
         baseUrl: value,
         contract: undefined,
         lastError: undefined,
         nextDueAt: now(),
       });
       data.logs.resetCursor(c.id);
+      data.queues.forget(c.id);
       changed(next);
       return view(next);
     });
@@ -441,9 +550,11 @@ export function createProjectOperations(
       : "awaiting_key";
     // Another address is another log: its cursors mean nothing here.
     data.logs.resetCursor(id);
+    data.queues.forget(id);
     return update(owner, id, {
       ...releasedLease,
       ...freshLogs,
+      ...freshQueues,
       baseUrl: value,
       testRequestedAt: now(),
       nextDueAt: now(),
@@ -490,7 +601,10 @@ export function createProjectOperations(
     data.forget(id);
   }
 
-  function workFor(c: Connection, at: number): RunnerWork["kind"] | undefined {
+  function workFor(
+    c: Connection,
+    at: number,
+  ): ConnectionWork["kind"] | undefined {
     if (c.status === "paused") return;
     if (c.leaseToken && !leaseExpired(c)) return;
     if (c.status === "awaiting_key") return "key";
@@ -508,11 +622,14 @@ export function createProjectOperations(
       return "conformance";
     if (c.status === "awaiting_deploy") return;
     if (due(c.nextDueAt)) return "health";
-    return (c.status === "connected" || c.status === "failing") &&
-      c.capabilities.includes("logs") &&
-      due(c.nextLogsAt)
-      ? "logs"
-      : undefined;
+    if (c.status !== "connected" && c.status !== "failing") return;
+    const queues =
+      c.capabilities.includes("queues") &&
+      (!!c.queuesRequestedAt || due(c.nextQueuesAt));
+    // The owner waiting on a refresh goes first; otherwise logs keep their pace.
+    if (queues && c.queuesRequestedAt) return "queues";
+    if (c.capabilities.includes("logs") && due(c.nextLogsAt)) return "logs";
+    return queues ? "queues" : undefined;
   }
   function seen(claim: RunnerClaim) {
     const stored = store.get("meta", "runner:status")?.value;
@@ -543,7 +660,7 @@ export function createProjectOperations(
     const value = data.logs.cursor(id);
     return value === undefined ? {} : { after: value };
   };
-  function claim(b: RunnerClaim): RunnerClaimResult {
+  function claim(b: RunnerClaim): { work: ConnectionWork[] } {
     store.transaction(() => seen(b));
     ensure(
       b.protocol === runnerProtocol,
@@ -551,7 +668,7 @@ export function createProjectOperations(
       409,
     );
     return store.transaction(() => {
-      const work: RunnerWork[] = [];
+      const work: ConnectionWork[] = [];
       if (b.capacity < 1) return { work };
       const at = Date.now();
       const archived = new Set(
@@ -589,7 +706,14 @@ export function createProjectOperations(
                     keyName: c.projectId,
                     ...cursorOf(c.id),
                   }
-                : { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId },
+                : kind === "queues"
+                  ? { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId }
+                  : {
+                      ...base,
+                      kind,
+                      baseUrl: c.baseUrl!,
+                      keyName: c.projectId,
+                    },
         );
       }
       return { work };
@@ -867,6 +991,47 @@ export function createProjectOperations(
       ),
     };
   }
+  /** A snapshot replaces what's open; a failure keeps what was last seen. */
+  function reportQueues(
+    c: Connection,
+    b: Extract<RunnerReport, { kind: "queues" }>,
+    at: string,
+  ): Partial<Connection> {
+    if (b.outcome === "ok") {
+      const queues = b.queues ?? [];
+      data.queues.replace(c.id, queues, at);
+      return {
+        queues: {
+          okAt: at,
+          list: queues.map((q) => ({
+            id: q.id,
+            title: redact(q.title),
+            open: q.open,
+            collected: q.items.length,
+          })),
+        },
+        queueErrors: 0,
+        queuesRequestedAt: undefined,
+        nextQueuesAt: after(queuesIntervalMs),
+      };
+    }
+    const errors = (c.queueErrors ?? 0) + 1;
+    return {
+      queues: {
+        ...c.queues,
+        failedAt: c.queues?.failedAt ?? at,
+        error: clip(b.message ?? healthFailure[b.outcome] ?? refusedSignature),
+      },
+      queueErrors: errors,
+      queuesRequestedAt: undefined,
+      nextQueuesAt: after(
+        Math.min(
+          maxBackoff * 4,
+          queuesIntervalMs * 2 ** Math.max(0, errors - 1),
+        ),
+      ),
+    };
+  }
   /** Keeps a long check's lease, for the runner that still holds it. */
   function renew(connectionId: string, leaseToken: string) {
     return store.transaction(() => {
@@ -897,6 +1062,8 @@ export function createProjectOperations(
         });
       } else if (b.kind === "logs") {
         next = { ...next, ...reportLogs(c, b, at) };
+      } else if (b.kind === "queues") {
+        next = { ...next, ...reportQueues(c, b, at) };
       } else {
         const { samples: recorded, ...patch } =
           b.kind === "probe"
@@ -917,13 +1084,40 @@ export function createProjectOperations(
         // An app back from an outage has its last lines waiting.
         if (c.status !== "connected" && next.status === "connected")
           next.nextLogsAt = now();
+        // An app that just started offering queues is read at once.
+        if (
+          next.capabilities.includes("queues") &&
+          !c.capabilities.includes("queues")
+        )
+          next.queuesRequestedAt = now();
       }
       store.put("connections", next);
+      // What alerts also goes in the activity feed, worded the same.
+      for (const notice of operationsNotification(c, next)) {
+        const check = next.checks[notice.key];
+        activity({
+          ownerId: next.ownerId,
+          projectId: next.projectId,
+          kind:
+            notice.key === "connection"
+              ? "connection.blocked"
+              : check?.state === "ok"
+                ? "check.recovered"
+                : "check.down",
+          title: notice.body,
+          refs: {
+            connectionId: next.id,
+            ...(check && { checkId: check.id }),
+          },
+        });
+      }
       if (
         c.status !== next.status ||
         logSource(c)?.state !== logSource(next)?.state ||
         operationsHealth([c]) !== operationsHealth([next]) ||
         c.contract?.checkedAt !== next.contract?.checkedAt ||
+        c.queues?.okAt !== next.queues?.okAt ||
+        queueSource(c)?.state !== queueSource(next)?.state ||
         c.testRequestedAt !== next.testRequestedAt ||
         Object.values(next.checks).some(
           (k) => c.checks[k.id]?.state !== k.state,
@@ -938,6 +1132,9 @@ export function createProjectOperations(
   return {
     overview,
     logs,
+    queueItems,
+    refreshQueues,
+    activity,
     health,
     addProbe,
     makeOperable,

@@ -224,6 +224,8 @@ export function localEnvironments(
     WORKSPACE_URL: `http://127.0.0.1:${config.port}`,
     RUNNER_TOKEN: config.runnerToken,
     RUNNER_DIR: config.runnerDir,
+    // The address the owner's browser uses, which passkeys are bound to.
+    RUNNER_APP_ORIGIN: config.origin,
     ...(parent.RUNNER_ALLOW_PRIVATE_ADDRESSES === "true" && {
       RUNNER_ALLOW_PRIVATE_ADDRESSES: "true",
     }),

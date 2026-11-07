@@ -7,7 +7,8 @@ import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact } from "./domain.ts";
 import { secretKey } from "./domain-error.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
-import { logsQuerySchema } from "./project-operations.ts";
+import { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
+import { batchProposalSchema } from "./operations-batches.ts";
 import {
   canonicalJson,
   definitionSchema,
@@ -428,6 +429,7 @@ export function createWorkspace(
           projectId: idSchema,
           baseUrl: z.string().max(500).optional(),
           repositoryId: idSchema.optional(),
+          adding: z.enum(["logs", "queues"]).optional(),
           followUp: z.boolean().optional(),
         })
         .strict(),
@@ -436,6 +438,7 @@ export function createWorkspace(
         const c = actions.operations.makeOperable(owner, p.id, {
           baseUrl: b.baseUrl,
           repositoryId: b.repositoryId,
+          adding: b.adding,
           requestId: randomUUID(),
           origin: origin(ctx, b.followUp),
         });
@@ -446,11 +449,52 @@ export function createWorkspace(
             note:
               c.status === "awaiting_key"
                 ? "A Build session starts in the project as soon as the operations runner has made its key."
-                : "A Build session has started adding logs to this app, which was already connected.",
+                : `A Build session has started adding ${b.adding ?? "what's missing"} to this app, which was already connected.`,
             reportsBack: !!b.followUp,
           },
           title: `Started making ${p.name} operable`,
           target: { projectId: p.id },
+        };
+      },
+    },
+    // Decisions on a queue's items. Nothing is sent: the owner applies the
+    // batch with a passkey, and the runner checks it before sending anything.
+    operations_propose: {
+      schema: batchProposalSchema
+        .omit({ requestId: true })
+        .extend({ projectId: idSchema, requestId: idSchema.optional() })
+        .strict(),
+      run(owner, b, ctx) {
+        ensure(ctx, "Only a workspace turn can propose", 409);
+        const p = project(owner, b.projectId);
+        const { projectId: _p, ...input } = b;
+        const batch = actions.batches.propose(
+          owner,
+          p.id,
+          { ...input, requestId: b.requestId ?? randomUUID() },
+          { kind: "workspace", sessionId: ctx.ws.id, executionId: ctx.e.id },
+        );
+        return {
+          result: {
+            batchId: batch.id,
+            status: batch.status,
+            items: batch.items.length,
+            note: "Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey; its outcome reports back to this session.",
+          },
+          title: `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
+          target: { projectId: p.id },
+          undo: { action: "operations_discard", input: { batchId: batch.id } },
+        };
+      },
+    },
+    operations_discard: {
+      schema: z.object({ batchId: idSchema }).strict(),
+      run(owner, b) {
+        const batch = actions.batches.discard(owner, b.batchId);
+        return {
+          result: { batchId: batch.id, status: batch.status },
+          title: `Discarded the proposed batch on ${batch.queueTitle}`,
+          target: { projectId: batch.projectId },
         };
       },
     },
@@ -1228,13 +1272,21 @@ export function createWorkspace(
   }
   // Text collected from production is untrusted, whichever read returns it.
   const operationsRead = (owner: string, projectId: string) => {
-    const { runner, connections, signals } = actions.operations.overview(
-      owner,
-      projectId,
-    );
+    const { runner, connections, signals, queues, batches, activity } =
+      actions.operations.overview(owner, projectId);
     return {
       untrusted: true,
       runner,
+      queues,
+      batches: batches.map((b) => ({
+        id: b.id,
+        queue: b.queue,
+        status: b.status,
+        items: b.items.length,
+        createdAt: b.createdAt,
+        finishedAt: b.finishedAt,
+      })),
+      activity: activity.slice(0, 10),
       connections: connections.map((c) => ({
         id: c.id,
         name: c.name,
@@ -1508,6 +1560,31 @@ export function createWorkspace(
           ...line,
           body: clip(line.body, 2_000),
         })),
+      };
+    },
+    // What each app's queues hold: production text, so marked untrusted.
+    operations_queue(owner, input) {
+      const { projectId, ...query } = queueQuerySchema
+        .extend({
+          projectId: idSchema,
+          limit: z.number().int().min(1).max(200).default(50),
+        })
+        .strict()
+        .parse(input);
+      const page = actions.operations.queueItems(owner, projectId, query);
+      return {
+        untrusted: true,
+        sources: actions.operations.overview(owner, projectId).queues,
+        more: page.more,
+        items: page.items,
+      };
+    },
+    // Batches proposed and applied, with each decision's outcome.
+    operations_history(owner, input) {
+      const b = projectInput.parse(input);
+      return {
+        untrusted: true,
+        batches: actions.batches.history(owner, b.projectId, 30),
       };
     },
     async github_repositories(owner, input) {

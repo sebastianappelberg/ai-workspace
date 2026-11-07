@@ -24,6 +24,12 @@ const logBodyLength = 8192;
 const logAttributeCount = 20;
 const logAttributeLength = 500;
 const tokenLifetime = 60;
+/** Queues: how many items a page may hold, and how much of each is kept. */
+export const queuePageLimit = 100;
+export const queueItemsKept = 500;
+export const queuesKept = 10;
+const queueId = /^[\w.:-]{1,64}$/;
+const queueItemId = 200;
 const b64 = (value) => Buffer.from(value).toString("base64url");
 
 /** A public key's id: stable, short and not secret. */
@@ -60,6 +66,15 @@ export function signToken(
   )}`;
   return `${body}.${signBytes(null, Buffer.from(body), privateKeyObject(key)).toString("base64url")}`;
 }
+/**
+ * A token for one write: it names the method, the path below the base URL and
+ * the Idempotency-Key, so it can't be used for any other request.
+ */
+export const signWrite = (key, audience, path, idempotencyKey, options = {}) =>
+  signToken(key, audience, {
+    ...options,
+    claims: { htm: "POST", htu: path, idk: idempotencyKey, ...options.claims },
+  });
 const tamper = (token) => {
   const [header, payload, signature] = token.split(".");
   const bytes = Buffer.from(signature, "base64url");
@@ -291,6 +306,316 @@ export function logLines(body, receivedAt = new Date().toISOString()) {
     };
   });
 }
+const isObject = (value) =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+/** Why a list of queues breaks the contract, or an empty list. */
+export function queuesProblems(body) {
+  if (!isObject(body)) return ["GET /queues must answer a JSON object."];
+  if (!Array.isArray(body.queues)) return ['Queues need a "queues" list.'];
+  const problems = [];
+  if (body.queues.length > queuesKept)
+    problems.push(`The app lists more than ${queuesKept} queues.`);
+  for (const queue of body.queues) {
+    if (typeof queue?.id !== "string" || !queueId.test(queue.id))
+      problems.push(
+        'A queue needs an "id" of letters, digits, "_", ".", ":" or "-", up to 64 characters.',
+      );
+    if (typeof queue?.title !== "string" || !queue.title)
+      problems.push('A queue needs a "title".');
+    if (!Number.isInteger(queue?.open) || queue.open < 0)
+      problems.push('A queue needs "open", the number of open items.');
+    if (problems.length) break;
+  }
+  return problems;
+}
+const fieldProblems = (fields, where) => {
+  if (fields === undefined) return [];
+  if (!Array.isArray(fields)) return [`${where} "fields" must be a list.`];
+  return fields.some(
+    (f) => typeof f?.label !== "string" || typeof f?.value !== "string",
+  )
+    ? [`Each of ${where} "fields" needs a "label" and a "value" string.`]
+    : [];
+};
+/** Why a page of a queue's items breaks the contract, or an empty list. */
+export function queuePageProblems(body) {
+  if (!isObject(body)) return ["GET /queues/{id} must answer a JSON object."];
+  if (!Array.isArray(body.items))
+    return ['A queue page needs an "items" list.'];
+  const problems = [];
+  if (body.items.length > queuePageLimit)
+    problems.push(`A queue page answered more than ${queuePageLimit} items.`);
+  if (body.next !== undefined && (typeof body.next !== "string" || !body.next))
+    problems.push('A queue page\'s "next" must be a non-empty string.');
+  for (const item of body.items.slice(0, 20)) {
+    if (
+      typeof item?.id !== "string" ||
+      !item.id ||
+      item.id.length > queueItemId
+    )
+      problems.push(
+        `A queue item needs an "id" string of 1 to ${queueItemId} characters.`,
+      );
+    if (typeof item?.title !== "string")
+      problems.push('A queue item needs a "title".');
+    problems.push(...fieldProblems(item?.fields, "an item's"));
+    if (item?.sections !== undefined)
+      if (!Array.isArray(item.sections))
+        problems.push('An item\'s "sections" must be a list.');
+      else
+        for (const section of item.sections)
+          problems.push(
+            ...(typeof section?.title !== "string"
+              ? ['Each section needs a "title".']
+              : fieldProblems(section.fields ?? [], "a section's")),
+          );
+    if (!Array.isArray(item?.actions))
+      problems.push(
+        'A queue item needs an "actions" list, empty if nothing may be done.',
+      );
+    else if (
+      item.actions.some(
+        (a) =>
+          typeof a?.id !== "string" ||
+          !queueId.test(a.id) ||
+          a.id === "leave" ||
+          typeof a?.label !== "string",
+      )
+    )
+      problems.push(
+        'Each action needs an "id" (letters, digits, "_", ".", ":" or "-", not "leave") and a "label".',
+      );
+    if (problems.length) break;
+  }
+  return problems;
+}
+const text = (value, max) =>
+  typeof value === "string" ? plainText(value).slice(0, max) : undefined;
+const fieldKinds = ["text", "url", "time"];
+const fieldsOf = (list, max) =>
+  (Array.isArray(list) ? list : [])
+    .filter((f) => typeof f?.label === "string" && typeof f?.value === "string")
+    .slice(0, max)
+    .map((f) => ({
+      label: text(f.label, 100),
+      value: text(f.value, 500),
+      ...(fieldKinds.includes(f.kind) && { kind: f.kind }),
+    }));
+/** The queues an app lists, in the shape the workbench records. */
+export function queueList(body) {
+  if (!Array.isArray(body?.queues)) return undefined;
+  return body.queues
+    .filter((q) => typeof q?.id === "string" && queueId.test(q.id))
+    .slice(0, queuesKept)
+    .map((q) => ({
+      id: q.id,
+      title: text(q.title, 200) || q.id,
+      open: Number.isInteger(q.open) && q.open >= 0 ? q.open : 0,
+    }));
+}
+/**
+ * A page's items in the shape the workbench records: named fields only, each
+ * clipped, so nothing else an app returns goes further.
+ */
+export function queueItems(body) {
+  if (!Array.isArray(body?.items)) return undefined;
+  return body.items
+    .filter(
+      (item) =>
+        typeof item?.id === "string" &&
+        item.id.length > 0 &&
+        item.id.length <= queueItemId,
+    )
+    .slice(0, queuePageLimit)
+    .map((item) => ({
+      id: item.id,
+      title: text(item.title, 300) || item.id,
+      ...(typeof item.summary === "string" && {
+        summary: text(item.summary, 1000),
+      }),
+      ...(typeof item.updatedAt === "string" &&
+        !Number.isNaN(Date.parse(item.updatedAt)) && {
+          updatedAt: new Date(item.updatedAt).toISOString(),
+        }),
+      fields: fieldsOf(item.fields, 10),
+      sections: (Array.isArray(item.sections) ? item.sections : [])
+        .filter((section) => typeof section?.title === "string")
+        .slice(0, 4)
+        .map((section) => ({
+          title: text(section.title, 200),
+          fields: fieldsOf(section.fields, 20),
+        })),
+      actions: (Array.isArray(item.actions) ? item.actions : [])
+        .filter(
+          (a) =>
+            typeof a?.id === "string" &&
+            queueId.test(a.id) &&
+            a.id !== "leave" &&
+            typeof a?.label === "string",
+        )
+        .slice(0, 8)
+        .map((a) => ({
+          id: a.id,
+          label: text(a.label, 100) || a.id,
+          reversible: a.reversible === true,
+        })),
+    }));
+}
+export const actionResults = ["done", "already_done", "conflict"];
+/** The path of one action below the base URL, as tokens name it. */
+export const actionPath = (queue, item, action) =>
+  `/queues/${encodeURIComponent(queue)}/items/${encodeURIComponent(item)}/actions/${encodeURIComponent(action)}`;
+/**
+ * Queues: the list, a page's limit and `next`, and refusals on them. Writes
+ * are checked only when asked for, against a development app, because they
+ * change things: the workbench never sends one to production to check it.
+ */
+async function checkQueues(
+  url,
+  request,
+  token,
+  { base, key, writes, fetcher },
+) {
+  const problems = [];
+  const notes = [];
+  try {
+    const listed = await request("/queues", token());
+    if (listed.status !== 200) {
+      problems.push(
+        `GET ${url}/queues answered HTTP ${listed.status} to a valid token.`,
+      );
+      return { problems, notes, paths: [] };
+    }
+    const body = await readJson(listed);
+    const wrong = queuesProblems(body);
+    problems.push(...wrong);
+    if (wrong.length || !body.queues.length) {
+      if (!wrong.length)
+        notes.push("The app lists no queues, so their items weren't checked.");
+      return { problems, notes, paths: [] };
+    }
+    const queue = body.queues[0].id;
+    const path = `/queues/${encodeURIComponent(queue)}`;
+    const page = async (query) => {
+      const response = await request(`${path}?${query}`, token());
+      if (response.status !== 200) {
+        problems.push(
+          `GET ${url}${path}?${query} answered HTTP ${response.status} to a valid token.`,
+        );
+        return;
+      }
+      const value = await readJson(response);
+      const bad = queuePageProblems(value);
+      problems.push(...bad);
+      return bad.length ? undefined : value;
+    };
+    const first = await page("limit=1");
+    if (first) {
+      if (first.items.length > 1)
+        problems.push(
+          `GET ${path} answered more items than its \`limit\` allowed.`,
+        );
+      if (!first.items.length)
+        notes.push(
+          `The queue "${queue}" has no open items, so paging and actions weren't checked.`,
+        );
+      else if (first.next) {
+        const second = await page(
+          `limit=1&after=${encodeURIComponent(first.next)}`,
+        );
+        if (second?.items.some((item) => item.id === first.items[0].id))
+          problems.push(
+            `GET ${path} repeated an item on the page after \`next\`.`,
+          );
+      }
+      const item = first.items[0];
+      const action = item?.actions?.[0]?.id;
+      if (writes && item && action)
+        problems.push(
+          ...(await checkWrite(
+            url,
+            { base, key, fetcher },
+            queue,
+            item.id,
+            action,
+          )),
+        );
+      else if (!writes && action)
+        notes.push(
+          "Actions weren't sent. Run the checker with --writes against a development app to check them.",
+        );
+    }
+    return { problems, notes, paths: ["/queues", path] };
+  } catch (error) {
+    problems.push(
+      `GET ${url}/queues could not be reached: ${error?.message ?? error}`,
+    );
+    return { problems, notes, paths: [] };
+  }
+}
+/** A write must name itself in its token, and the same key must answer the same. */
+async function checkWrite(url, { base, key, fetcher }, queue, item, action) {
+  const problems = [];
+  const path = actionPath(queue, item, action);
+  const post = (token, idempotencyKey) =>
+    fetcher(`${url}${path}`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+        ...(token && { Authorization: `Bearer ${token}` }),
+      },
+      body: JSON.stringify({ reason: "Conformance check" }),
+    });
+  const idempotencyKey = `check-${randomUUID()}`;
+  for (const { what, token } of [
+    {
+      what: "a read token, which doesn't name the write",
+      token: signToken(key, base),
+    },
+    {
+      what: "a token for another action",
+      token: signWrite(
+        key,
+        base,
+        actionPath(queue, item, `${action}-other`),
+        idempotencyKey,
+      ),
+    },
+    {
+      what: "a token for another Idempotency-Key",
+      token: signWrite(key, base, path, `${idempotencyKey}-other`),
+    },
+  ]) {
+    const response = await post(token, idempotencyKey);
+    if (response.status !== 401)
+      problems.push(
+        `POST ${url}${path} answered HTTP ${response.status} to ${what}. It must refuse it with 401.`,
+      );
+  }
+  if (problems.length) return problems;
+  const answers = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await post(
+      signWrite(key, base, path, idempotencyKey),
+      idempotencyKey,
+    );
+    const body = await readJson(response);
+    if (response.status !== 200 || !actionResults.includes(body?.result)) {
+      problems.push(
+        `POST ${url}${path} must answer 200 with "result" "done", "already_done" or "conflict", not HTTP ${response.status}.`,
+      );
+      return problems;
+    }
+    answers.push(body.result);
+  }
+  if (answers[0] !== answers[1])
+    problems.push(
+      `POST ${url}${path} answered "${answers[0]}" and then "${answers[1]}" for the same Idempotency-Key. A repeated key must get the same answer.`,
+    );
+  return problems;
+}
 /** Paging through logs: limits are kept, `after` excludes itself, gaps are told. */
 async function checkLogs(url, request, token) {
   const problems = [];
@@ -349,7 +674,12 @@ async function checkLogs(url, request, token) {
  * workbench can send them through its egress guard. Returns the contract as
  * far as it could be read, and each problem in a sentence.
  */
-export async function checkContract({ base, key, fetcher = fetch }) {
+export async function checkContract({
+  base,
+  key,
+  fetcher = fetch,
+  writes = false,
+}) {
   const problems = [];
   const url = base.replace(/\/+$/, "");
   const request = (path, token) =>
@@ -394,6 +724,16 @@ export async function checkContract({ base, key, fetcher = fetch }) {
   const notes = [];
   const offersLogs =
     Array.isArray(body?.capabilities) && body.capabilities.includes("logs");
+  const offersQueues =
+    Array.isArray(body?.capabilities) && body.capabilities.includes("queues");
+  const queues = offersQueues
+    ? await checkQueues(url, request, () => signToken(key, base), {
+        base,
+        key,
+        writes,
+        fetcher,
+      })
+    : { problems: [], notes: [], paths: [] };
   if (!body || typeof body !== "object") {
     problems.push(`GET ${url} must answer a JSON object.`);
   } else {
@@ -421,7 +761,12 @@ export async function checkContract({ base, key, fetcher = fetch }) {
         .map((c) => c.slice(0, 50));
   }
   // A token the app should refuse, on every endpoint it could leak from.
-  const guarded = ["", "/health", ...(offersLogs ? ["/logs"] : [])];
+  const guarded = [
+    "",
+    "/health",
+    ...(offersLogs ? ["/logs"] : []),
+    ...queues.paths,
+  ];
   for (const { what, token, code } of badTokens(key, base)) {
     for (const path of guarded) {
       let response;
@@ -476,6 +821,8 @@ export async function checkContract({ base, key, fetcher = fetch }) {
     problems.push(...logs.problems);
     notes.push(...logs.notes);
   }
+  problems.push(...queues.problems);
+  notes.push(...queues.notes);
   return {
     reachable: true,
     outcome: "ok",
@@ -497,7 +844,7 @@ const main = async (args) => {
   const at = args.indexOf("--key");
   if (!args[0] || at < 0 || !args[at + 1]) {
     console.error(
-      "Usage:\n  node check.mjs keygen dev-key.json\n  node check.mjs <base URL> --key dev-key.json",
+      "Usage:\n  node check.mjs keygen dev-key.json\n  node check.mjs <base URL> --key dev-key.json [--writes]",
     );
     return 2;
   }
@@ -506,7 +853,12 @@ const main = async (args) => {
     key: { kty: "OKP", crv: "Ed25519", x: key.x },
     format: "jwk",
   });
-  const result = await checkContract({ base: args[0], key });
+  // Writes change the app's data: only ever against a development app.
+  const result = await checkContract({
+    base: args[0],
+    key,
+    writes: args.includes("--writes"),
+  });
   for (const problem of result.problems) console.log(`PROBLEM: ${problem}`);
   for (const note of result.notes ?? []) console.log(`NOTE: ${note}`);
   if (result.problems.length) return 1;

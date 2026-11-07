@@ -691,6 +691,27 @@ install() {
             self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
             self.assertIn("RUNNER_TOKEN=" + token, (folder / "app.env").read_text())
 
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Installer runs on a Linux host")
+    def test_ensure_runner_takes_the_workbench_address_from_the_host_and_follows_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "app.env").write_text("APP_ORIGIN=https://work.example.com\nWORKER_TOKEN=abc\n")
+            self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
+            runner = (folder / "runner.env").read_text()
+            self.assertIn("RUNNER_APP_ORIGIN=https://work.example.com\n", runner)
+            token = re.search(r"^RUNNER_TOKEN=([a-f0-9]{64})$", runner, re.M)[1]
+            # The host moves: the runner follows, and keeps its token.
+            app = (folder / "app.env").read_text().replace("work.example.com", "ops.example.org")
+            (folder / "app.env").write_text(app)
+            self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
+            runner = (folder / "runner.env").read_text()
+            self.assertIn("RUNNER_APP_ORIGIN=https://ops.example.org\n", runner)
+            self.assertIn("RUNNER_TOKEN=" + token, runner)
+            # Anything but a plain HTTPS origin is left out, rather than trusted.
+            (folder / "app.env").write_text(app.replace("https://ops.example.org", "https://ops.example.org/x y"))
+            self.assertEqual(self.run_ensure_runner(folder).returncode, 0)
+            self.assertIn("RUNNER_APP_ORIGIN=\n", (folder / "runner.env").read_text())
+
     def deploy_text(self, name):
         return (Path(__file__).resolve().parent.parent / "deploy" / name).read_text()
 

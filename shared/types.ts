@@ -1,4 +1,9 @@
-import type { Connection } from "./operations.ts";
+import type {
+  Connection,
+  OpsActivity,
+  OpsBatch,
+  PasskeyRequest,
+} from "./operations.ts";
 export type Provider = "codex" | "claude";
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -678,6 +683,9 @@ export interface Tables {
   pushSubscriptions: PushSubscription;
   pushes: PushNotice;
   connections: Connection;
+  opsBatches: OpsBatch;
+  opsActivity: OpsActivity;
+  passkeyRequests: PasskeyRequest;
   meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */

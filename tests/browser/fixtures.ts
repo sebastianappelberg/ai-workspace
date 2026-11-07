@@ -12,11 +12,17 @@ const owner = (origin: string) => ({
 // journeys can run in parallel without sharing state. Tests within a worker
 // share its server, which restores the seeded data before each one, so no
 // journey depends on which others ran before it.
-export const test = base.extend<{ fresh: void }, { serverOrigin: string }>({
+export const test = base.extend<
+  { fresh: void },
+  { serverOrigin: string; serverHost: string }
+>({
+  // Passkeys need a name, not an address, so their journeys use localhost in
+  // a worker of their own.
+  serverHost: ["127.0.0.1", { scope: "worker", option: true }],
   serverOrigin: [
-    async ({}, use, workerInfo) => {
+    async ({ serverHost }, use, workerInfo) => {
       const port = 4300 + workerInfo.parallelIndex * 4;
-      const origin = `http://127.0.0.1:${port}`;
+      const origin = `http://${serverHost}:${port}`;
       const server = spawn(
         process.execPath,
         ["--import", "tsx", "tests/browser-server.ts"],
@@ -24,6 +30,7 @@ export const test = base.extend<{ fresh: void }, { serverOrigin: string }>({
           env: {
             ...process.env,
             BROWSER_PORT: String(port),
+            BROWSER_HOST: serverHost,
             BROWSER_PREVIEW_APP_PORT: String(port + 2),
           },
           stdio: ["ignore", "ignore", "pipe"],

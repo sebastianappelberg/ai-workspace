@@ -34,7 +34,9 @@ import {
   turnNotification,
   turnTag,
 } from "../shared/notifications.ts";
+import { summarize } from "./operations-batches.ts";
 import {
+  batchTerminal,
   operationsLink,
   operationsNotification,
   operationsTag,
@@ -404,6 +406,35 @@ export function createPush(
         attempts: 0,
         nextAttemptAt: now(),
       });
+    wake();
+  });
+
+  // A batch the owner applied tells them once how it went, whoever proposed it.
+  store.observe("opsBatches", (before, after) => {
+    if (
+      before?.status === after.status ||
+      !["done", "partial", "failed"].includes(after.status) ||
+      (before && batchTerminal.has(before.status)) ||
+      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
+        .length
+    )
+      return;
+    const project = store.get("projects", after.projectId);
+    store.put("pushes", {
+      ...entity(),
+      ownerId: after.ownerId,
+      projectId: after.projectId,
+      title: project?.name ?? after.connectionName,
+      body:
+        after.status === "failed" && after.error
+          ? `A batch on ${after.queueTitle} didn't run: ${after.error.slice(0, 150)}`
+          : `Batch on ${after.queueTitle}: ${summarize(after)}.`,
+      tag: operationsTag(after.connectionId, `batch:${after.id}`),
+      url: operationsLink(after.projectId),
+      delivered: [],
+      attempts: 0,
+      nextAttemptAt: now(),
+    });
     wake();
   });
 

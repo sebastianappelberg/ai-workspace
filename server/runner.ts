@@ -12,6 +12,8 @@ const runner = startRunner({
   token,
   directory,
   version: process.env.RUNNER_VERSION,
+  // From the runner's own configuration, never from the application.
+  origin: process.env.RUNNER_APP_ORIGIN || undefined,
   // Only for tests and local development, never on a hosted installation.
   allowPrivate: process.env.RUNNER_ALLOW_PRIVATE_ADDRESSES === "true",
 });

@@ -18,6 +18,7 @@ import {
 import type { GitHubConnection } from "./github.ts";
 import { OperationsData } from "./operations-data.ts";
 import { createProjectOperations } from "./project-operations.ts";
+import { createOperationsBatches } from "./operations-batches.ts";
 import {
   canonicalJson,
   idSchema,
@@ -76,6 +77,12 @@ export function createActions(
   operationsData = new OperationsData(),
 ) {
   const operations = createProjectOperations(store, domain, operationsData);
+  const batches = createOperationsBatches(
+    store,
+    domain,
+    operationsData,
+    operations,
+  );
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
   function call<K extends WorkerCallName>(
@@ -496,6 +503,7 @@ export function createActions(
   }
   return {
     operations,
+    batches,
     env,
     call,
     proveForProject,

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 queue page",
+  "type": "object",
+  "required": ["items"],
+  "$defs": {
+    "field": {
+      "type": "object",
+      "required": ["label", "value"],
+      "properties": {
+        "label": { "type": "string", "maxLength": 100 },
+        "value": { "type": "string", "maxLength": 500 },
+        "kind": { "enum": ["text", "url", "time"] }
+      }
+    }
+  },
+  "properties": {
+    "items": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "actions"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "title": { "type": "string", "maxLength": 300 },
+          "summary": { "type": "string", "maxLength": 1000 },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "fields": {
+            "type": "array",
+            "maxItems": 10,
+            "items": { "$ref": "#/$defs/field" }
+          },
+          "sections": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["title", "fields"],
+              "properties": {
+                "title": { "type": "string", "maxLength": 200 },
+                "fields": {
+                  "type": "array",
+                  "maxItems": 20,
+                  "items": { "$ref": "#/$defs/field" }
+                }
+              }
+            }
+          },
+          "actions": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "required": ["id", "label"],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[\\w.:-]{1,64}$",
+                  "not": { "const": "leave" }
+                },
+                "label": { "type": "string", "maxLength": 100 },
+                "reversible": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "next": { "type": "string", "minLength": 1, "maxLength": 500 }
+  }
+}

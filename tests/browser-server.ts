@@ -291,7 +291,7 @@ const gateway: Gateway = {
   },
 };
 const config = {
-  origin: `http://127.0.0.1:${port}`,
+  origin: `http://${process.env.BROWSER_HOST || "127.0.0.1"}:${port}`,
   previewOrigin: `http://preview.localhost:${port}`,
   devAuth: true,
   dataDir: root,

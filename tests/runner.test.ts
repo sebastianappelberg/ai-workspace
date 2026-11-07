@@ -38,6 +38,7 @@ import {
   checkContract,
   checkName,
   signToken,
+  signWrite,
   contractFormat,
   generateKey,
   healthChecks,
@@ -619,6 +620,7 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
           OPS_PUBLIC_KEYS: key.x,
           OPS_BASE_URL: base,
           OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
+          OPS_STATE_FILE: resolve(directory, "state.json"),
         },
         stdio: "ignore",
       },
@@ -633,11 +635,28 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
       ),
     );
   await answering();
-  const result = await checkContract({ base, key });
+  // Reading only, as the workbench checks production: actions go unsent.
+  const read = await checkContract({ base, key });
+  assert.deepEqual(read.problems, []);
+  assert.deepEqual(read.notes, [
+    "Actions weren't sent. Run the checker with --writes against a development app to check them.",
+  ]);
+  // A development instance, where the checker may act on an item.
+  const result = await checkContract({ base, key, writes: true });
   assert.deepEqual(result.problems, []);
   assert.equal(result.outcome, "ok");
-  assert.deepEqual(result.contract?.capabilities, ["health", "logs"]);
+  assert.deepEqual(result.contract?.capabilities, ["health", "logs", "queues"]);
   assert.equal(result.notes, undefined);
+  const decide = (idempotencyKey: string) =>
+    fetch(`${base}/queues/duplicates/items/pair-2/actions/reject`, {
+      method: "POST",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+        Authorization: `Bearer ${signWrite(key, base, "/queues/duplicates/items/pair-2/actions/reject", idempotencyKey)}`,
+      },
+      body: "{}",
+    }).then((r) => r.json());
+  assert.deepEqual(await decide("k-1"), { result: "done" });
   const page = async (query = "") => {
     const r = await fetch(`${base}/logs${query}`, {
       headers: { Authorization: `Bearer ${signToken(key, base)}` },
@@ -652,6 +671,9 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
   await answering();
   const after = await page(`?after=${before.lines.at(-1).cursor}`);
   assert.equal(after.gap, undefined, "The old cursor still means something");
+  // A key resent after the crash gets the answer it got, and acts no more.
+  assert.deepEqual(await decide("k-1"), { result: "done" });
+  assert.deepEqual(await decide("k-2"), { result: "already_done" });
   assert.ok(after.lines.length, "Its start after the crash is new");
   const all = await page();
   assert.deepEqual(all.lines.slice(0, before.lines.length), before.lines);
@@ -687,6 +709,7 @@ test("the Go reference implementation passes the checker", async (t) => {
         OPS_PUBLIC_KEYS: key.x,
         OPS_BASE_URL: base,
         OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
+        OPS_STATE_FILE: resolve(directory, "state.json"),
       },
       stdio: "ignore",
       detached: true,
@@ -702,9 +725,10 @@ test("the Go reference implementation passes the checker", async (t) => {
       ),
     90_000,
   );
-  const result = await checkContract({ base, key });
+  const result = await checkContract({ base, key, writes: true });
   assert.deepEqual(result.problems, []);
-  assert.deepEqual(result.contract?.capabilities, ["health", "logs"]);
+  assert.deepEqual(result.notes, undefined);
+  assert.deepEqual(result.contract?.capabilities, ["health", "logs", "queues"]);
 });
 
 test("check.mjs runs from the command line, including after being copied", () => {
@@ -1242,8 +1266,8 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     "Unnamed fields went nowhere",
   );
   assert.ok(
-    readdirSync(directory).every((name) => name === "keys"),
-    "The runner keeps nothing but its keys",
+    readdirSync(directory).every((name) => ["keys", "passkeys"].includes(name)),
+    "The runner keeps nothing but its keys and the owner's passkeys",
   );
   // An app that stops trusting the key: the probe keeps going.
   fake.state.faults = { refuseAll: true };

@@ -6587,7 +6587,7 @@ test("operations logs: read, search, follow live and stay honest through an outa
           const { work } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
-              data: { protocol: 2, capacity: 32 },
+              data: { protocol: 3, capacity: 32 },
             })
           ).json();
           claimed.push(...work);
@@ -6833,7 +6833,7 @@ test("operations shows a project's production health, with no token anywhere", a
       await (
         await request.post("/api/runner/claim", {
           headers: runner,
-          data: { protocol: 2, capacity: 4 },
+          data: { protocol: 3, capacity: 4 },
         })
       ).json()
     ).work;

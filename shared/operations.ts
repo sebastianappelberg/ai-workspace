@@ -93,6 +93,12 @@ export interface Connection extends Entity {
   logs?: LogCollection;
   logErrors?: number;
   nextLogsAt?: string;
+  /** Collecting queues, for an app that offers them. Items are with the samples. */
+  queues?: QueueCollection;
+  queueErrors?: number;
+  nextQueuesAt?: string;
+  /** The owner asked for a fresh look, or a batch just changed things. */
+  queuesRequestedAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
@@ -108,6 +114,9 @@ export type ConnectionView = Omit<
   | "testRequestedAt"
   | "logErrors"
   | "nextLogsAt"
+  | "queueErrors"
+  | "nextQueuesAt"
+  | "queuesRequestedAt"
 > & { testing: boolean };
 export interface OperationsSignal {
   connectionId: string;
@@ -135,6 +144,12 @@ export interface OperationsOverview {
   signals: OperationsSignal[];
   /** Where this project's logs come from; empty until an app offers them. */
   logs: LogSource[];
+  /** The queues each app offers; empty until one does. */
+  queues: QueueSource[];
+  /** Batches waiting for Apply or still running, then the latest finished. */
+  batches: OpsBatchView[];
+  /** What happened lately, newest first. */
+  activity: OpsActivity[];
 }
 /** One stored log line. A gap marks lines the app no longer had. */
 export interface LogLine {
@@ -387,3 +402,299 @@ export const operationsTag = (connectionId: string, key: string) =>
 /** Opens a project's operations in the workspace (web/notifications.ts reads it). */
 export const operationsLink = (projectId: string) =>
   `/?project=${encodeURIComponent(projectId)}&panel=operations`;
+
+// Queues: decisions an app asks for, such as duplicates to merge or reject. The
+// app lists what's open and what may be done; the workbench never interprets it.
+export const queuesIntervalMs = 15 * 60_000;
+/** The most items of one queue the workbench keeps; the rest are counted. */
+export const queueItemsKept = 500;
+export interface QueueSummary {
+  id: string;
+  title: string;
+  /** Open items, as the app counts them. */
+  open: number;
+  /** How many of them were collected. */
+  collected: number;
+}
+export interface QueueCollection {
+  okAt?: string;
+  failedAt?: string;
+  error?: string;
+  list?: QueueSummary[];
+}
+export interface QueueField {
+  label: string;
+  value: string;
+  kind?: "text" | "url" | "time";
+}
+export interface QueueSection {
+  title: string;
+  fields: QueueField[];
+}
+export interface QueueAction {
+  id: string;
+  label: string;
+  /** Only the app can say whether it can be undone; unknown counts as no. */
+  reversible: boolean;
+}
+/** One open item, as collected: named fields only, each clipped. */
+export interface QueueItem {
+  connectionId: string;
+  queue: string;
+  id: string;
+  title: string;
+  summary?: string;
+  updatedAt?: string;
+  fields: QueueField[];
+  sections: QueueSection[];
+  actions: QueueAction[];
+  /** When the workbench first and last saw it open. */
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+export interface QueueSource {
+  connectionId: string;
+  name: string;
+  state: "live" | "waiting" | "unavailable" | "stale" | "blocked" | "paused";
+  okAt?: string;
+  since?: string;
+  message?: string;
+  queues: QueueSummary[];
+}
+
+// Batches: decisions on a queue's items that run only once the owner applies
+// them with a passkey. The runner checks the signature over exactly what it
+// sends, so nothing else can approve a write.
+export type BatchItemStatus =
+  "pending" | "left" | "done" | "already_done" | "conflict" | "failed";
+export interface OpsBatchItem {
+  itemId: string;
+  /** As the item was titled when proposed: untrusted text from the app. */
+  title: string;
+  /** One of the item's actions, or "leave" to keep it queued. */
+  action: string;
+  actionLabel?: string;
+  reversible?: boolean;
+  /** Why, in the proposer's words. */
+  reason?: string;
+  status: BatchItemStatus;
+  message?: string;
+  at?: string;
+}
+export type BatchStatus =
+  | "proposed"
+  | "approved"
+  | "running"
+  | "done"
+  | "partial"
+  | "failed"
+  | "discarded"
+  | "expired";
+export interface PasskeyAssertion {
+  credentialId: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+}
+export interface OpsBatch extends Entity {
+  ownerId: string;
+  projectId: string;
+  connectionId: string;
+  connectionName: string;
+  queue: string;
+  queueTitle: string;
+  /** Where its actions go. A batch signed for one address never runs at another. */
+  baseUrl: string;
+  items: OpsBatchItem[];
+  status: BatchStatus;
+  proposedBy:
+    | { kind: "owner" }
+    | { kind: "workspace"; sessionId: string; executionId: string };
+  /** The owner's passkey signature over the batch, and when it expires. */
+  approval?: PasskeyAssertion & { expiresAt: string; approvedAt: string };
+  error?: string;
+  finishedAt?: string;
+  /** Unapplied proposals expire, so an old one can't be applied by mistake. */
+  expiresAt: string;
+  reportedAt?: string;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+}
+export type OpsBatchView = Omit<
+  OpsBatch,
+  "leaseToken" | "leaseExpiresAt" | "approval"
+> & {
+  approvedAt?: string;
+};
+export const batchTerminal = new Set<BatchStatus>([
+  "done",
+  "partial",
+  "failed",
+  "discarded",
+  "expired",
+]);
+/** How long an unapplied proposal stays open. */
+export const batchProposalMs = 7 * 24 * 3600_000;
+/** How long a passkey signature may wait before the runner starts on it. */
+export const approvalLifetimeMs = 10 * 60_000;
+export const batchItemsMax = 100;
+export const idempotencyKey = (batchId: string, index: number) =>
+  `${batchId}:${index}`;
+
+export interface OpsActivity extends Entity {
+  ownerId: string;
+  projectId: string;
+  at: string;
+  kind:
+    | "check.down"
+    | "check.recovered"
+    | "connection.blocked"
+    | "batch.proposed"
+    | "batch.applied"
+    | "batch.partial"
+    | "batch.failed";
+  title: string;
+  refs: {
+    connectionId?: string;
+    checkId?: string;
+    batchId?: string;
+    sessionId?: string;
+  };
+}
+
+/**
+ * What the owner's passkey signs to apply a batch: every action it will send,
+ * where, and until when. The browser hashes this into the challenge, and the
+ * runner rebuilds it from what it's about to run, so any change fails.
+ */
+export function applyStatement(b: {
+  batchId: string;
+  baseUrl: string;
+  queue: string;
+  /** Each item with its place in the batch; "leave" sends nothing and is left out. */
+  items: { index: number; itemId: string; action: string }[];
+  expiresAt: string;
+}) {
+  return JSON.stringify({
+    format: "workbench-apply/1",
+    batch: b.batchId,
+    url: b.baseUrl,
+    queue: b.queue,
+    items: b.items
+      .filter((item) => item.action !== "leave")
+      .map((item) => [item.index, item.itemId, item.action]),
+    expires: b.expiresAt,
+  });
+}
+/** A batch's items as its statement lists them. */
+export const batchActions = (
+  items: Pick<OpsBatchItem, "itemId" | "action">[],
+) =>
+  items.map((item, index) => ({
+    index,
+    itemId: item.itemId,
+    action: item.action,
+  }));
+export type PasskeyPurpose = "register" | "try" | "enroll" | "remove";
+/** What a passkey signs for managing passkeys, built the same way. */
+export function passkeyStatement(p: {
+  purpose: PasskeyPurpose;
+  requestId: string;
+  expiresAt: string;
+  credentialId?: string;
+  publicKey?: string;
+}) {
+  return JSON.stringify({
+    format: "workbench-passkey/1",
+    purpose: p.purpose,
+    request: p.requestId,
+    credential: p.credentialId ?? null,
+    key: p.publicKey ?? null,
+    expires: p.expiresAt,
+  });
+}
+export interface PasskeyView {
+  credentialId: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+export interface PasskeyRegistration {
+  credentialId: string;
+  /** SubjectPublicKeyInfo, base64url, as the browser's getPublicKey() gives it. */
+  publicKey: string;
+  algorithm: number;
+  clientDataJSON: string;
+  authenticatorData: string;
+}
+export interface PasskeyRequest extends Entity {
+  ownerId: string;
+  action: "register" | "try" | "remove";
+  status: "queued" | "verified" | "refused";
+  expiresAt: string;
+  name?: string;
+  /** A new passkey: its public key and the browser's registration. */
+  registration?: PasskeyRegistration;
+  /** The passkey being removed. */
+  credentialId?: string;
+  /** A signature from a passkey already enrolled, where one is needed. */
+  assertion?: PasskeyAssertion;
+  error?: string;
+  verifiedAt?: string;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+}
+
+type QueueFields = Pick<
+  Connection,
+  "id" | "name" | "status" | "queues" | "queueErrors" | "lastError"
+> & { capabilities?: Connection["capabilities"] };
+/** Whether a connection's queues can be trusted to be current, if it has any. */
+export function queueSource(
+  c: QueueFields,
+  at = Date.now(),
+): QueueSource | undefined {
+  if (!c.capabilities?.includes("queues")) return undefined;
+  const state: QueueSource["state"] =
+    c.status === "paused"
+      ? "paused"
+      : c.status === "needs_sign_in" || c.status === "clock_skew"
+        ? "blocked"
+        : c.status !== "connected" && c.status !== "failing"
+          ? "waiting"
+          : (c.queueErrors ?? 0) >= logFailuresShown
+            ? "unavailable"
+            : !c.queues?.okAt
+              ? "waiting"
+              : at - Date.parse(c.queues.okAt) >
+                  queuesIntervalMs * staleIntervals + 5_000
+                ? "stale"
+                : "live";
+  return {
+    connectionId: c.id,
+    name: c.name,
+    state,
+    okAt: c.queues?.okAt,
+    queues: c.queues?.list ?? [],
+    ...(state === "unavailable" && {
+      since: c.queues?.failedAt,
+      message: c.queues?.error,
+    }),
+    ...(state === "blocked" && { message: c.lastError }),
+  };
+}
+/** A batch as owners and agents see it: never its lease or signature. */
+export function batchView({
+  leaseToken: _l,
+  leaseExpiresAt: _e,
+  approval,
+  ...b
+}: OpsBatch): OpsBatchView {
+  return {
+    ...b,
+    // Expired the moment it is, whether or not anything has recorded it yet.
+    ...(b.status === "proposed" &&
+      Date.parse(b.expiresAt) <= Date.now() && { status: "expired" }),
+    ...(approval && { approvedAt: approval.approvedAt }),
+  };
+}
