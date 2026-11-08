@@ -11,6 +11,7 @@ import {
   progressEvent,
   UsageMeter,
 } from "../server/providers.ts";
+import { limitRetry } from "../server/turn.ts";
 import {
   addUsage,
   cacheHitRate,
@@ -130,6 +131,150 @@ test("provider limits remain distinct from other failures and empty responses fa
     assert.equal(result.output, "");
     assert.equal(parseProvider(harness, "").failed, true);
   }
+});
+
+/** Shaped like a real Claude 2.1.319 turn stopped by its five-hour limit on 2026-11-07. */
+const fiveHourNotice = "You've hit your 5-hour limit · resets 11pm (UTC)";
+const rateLimitEvent = (status: string, extra: object = {}) => ({
+  type: "rate_limit_event",
+  rate_limit_info: {
+    status,
+    rateLimitType: "five_hour",
+    resetsAt: 1794092400,
+    overageStatus: "rejected",
+    unifiedWindows: {
+      five_hour: { resetsAt: 1794092400 },
+      // An allowed window resetting later never delays the retry.
+      seven_day: { status: "allowed", resetsAt: 1794500000 },
+    },
+    ...extra,
+  },
+});
+const limitResult = {
+  type: "result",
+  is_error: true,
+  api_error_status: 429,
+  api_error: "usage_limit_reached",
+  terminal_reason: "api_error",
+  result: fiveHourNotice,
+};
+
+test("a Claude usage-limit stop is limited, with the reset its rejected event reported", () => {
+  const stopped = parseProvider(
+    "claude",
+    log(
+      { type: "system", subtype: "init", session_id: "native" },
+      rateLimitEvent("rejected"),
+      text(fiveHourNotice),
+      limitResult,
+    ),
+  );
+  assert.equal(stopped.failed, true);
+  assert.equal(stopped.limited, true);
+  assert.equal(stopped.error, fiveHourNotice);
+  assert.equal(stopped.resetAt, "2026-11-07T23:00:00.000Z");
+  // The paused turn resumes at that reset rather than after the backoff.
+  const now = Date.parse("2026-11-07T19:12:00Z");
+  assert.deepEqual(limitRetry(stopped, now), {
+    retryAt: "2026-11-07T23:00:00.000Z",
+    resetAt: "2026-11-07T23:00:00.000Z",
+  });
+  // Without a known future reset, the 60-minute backoff applies.
+  assert.deepEqual(limitRetry({}, now), {
+    retryAt: "2026-11-07T20:12:00.000Z",
+  });
+  assert.deepEqual(limitRetry(stopped, Date.parse("2026-11-08T00:00:00Z")), {
+    retryAt: "2026-11-08T01:00:00.000Z",
+  });
+
+  // Each structured signal suffices on its own, even when the notice wording
+  // is not recognized.
+  const quiet = { ...limitResult, result: "Stopped." };
+  for (const events of [
+    [
+      rateLimitEvent("rejected"),
+      { ...quiet, api_error_status: 400, api_error: "other" },
+    ],
+    [{ ...quiet, api_error: undefined }],
+    [{ ...quiet, api_error_status: undefined }],
+    [{ ...quiet, api_error_status: undefined, api_error: "rate_limit_error" }],
+  ])
+    assert.equal(parseProvider("claude", log(...events)).limited, true);
+  // A run cut off after its rejection, without a result, is limited too.
+  const cut = parseProvider(
+    "claude",
+    log(rateLimitEvent("rejected"), text("Working on it.")),
+  );
+  assert.equal(cut.limited, true);
+  assert.equal(cut.resetAt, "2026-11-07T23:00:00.000Z");
+
+  // The latest rejected window decides; reset times may be milliseconds or ISO.
+  const weekly = parseProvider(
+    "claude",
+    log(
+      rateLimitEvent("rejected", {
+        resetsAt: 1794092400000,
+        unifiedWindows: {
+          five_hour: { status: "rejected", resetsAt: 1794092400 },
+          seven_day: { status: "rejected", resetsAt: "2026-11-10T08:00:00Z" },
+        },
+      }),
+      limitResult,
+    ),
+  );
+  assert.equal(weekly.resetAt, "2026-11-10T08:00:00.000Z");
+  // A limit known only from its wording has no reset time.
+  const worded = parseProvider(
+    "claude",
+    log({ type: "result", is_error: true, result: fiveHourNotice }),
+  );
+  assert.equal(worded.limited, true);
+  assert.equal(worded.resetAt, undefined);
+});
+
+test("a rate-limit event that does not stop the run is not a limit", () => {
+  for (const events of [
+    // A warning is informational.
+    [
+      rateLimitEvent("allowed_warning"),
+      text("Done."),
+      { type: "result", is_error: false, result: "Done." },
+    ],
+    // Claude continued after a rejection and finished.
+    [
+      rateLimitEvent("rejected"),
+      text("Done."),
+      { type: "result", is_error: false, result: "Done." },
+    ],
+  ]) {
+    const result = parseProvider("claude", log(...events));
+    assert.equal(result.failed, false);
+    assert.equal(result.limited, false);
+    assert.equal(result.resetAt, undefined);
+  }
+  // An unrelated failure after only a warning stays an ordinary failure.
+  const failure = parseProvider(
+    "claude",
+    log(rateLimitEvent("allowed_warning"), text("Partial."), {
+      type: "result",
+      is_error: true,
+      result: "Tool crashed",
+    }),
+  );
+  assert.equal(failure.failed, true);
+  assert.equal(failure.limited, false);
+  // Ordinary failure wording that mentions resets or limits is not a limit.
+  for (const result of [
+    "The counter resets 3 times per run",
+    "Reached the limit of 5 retries",
+    "You hit your target",
+  ])
+    assert.equal(
+      parseProvider("claude", log({ type: "result", is_error: true, result }))
+        .limited,
+      false,
+      result,
+    );
 });
 
 test("Codex failure preserves assistant output and its causal error", () => {

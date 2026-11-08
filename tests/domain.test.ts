@@ -1345,6 +1345,42 @@ test("a provider limit retries at the reported quota reset, else after the backo
   });
   assert.equal(pause().retryAt, backoff);
 });
+test("a provider-reported reset sets the retry, unless the quota snapshot knows a later exhausted window", () => {
+  const { domain, store, session } = setup();
+  const start = Date.now(),
+    at = (h: number) => new Date(start + h * 3_600_000).toISOString();
+  const pause = (options: object) => {
+    const job = domain.claim()!;
+    finish(domain, job, {
+      status: "paused",
+      error: "Provider limit reached; resume after the limit resets",
+      ...options,
+    });
+    const { status, retryAt } = store.require("executions", job.execution.id);
+    assert.equal(status, "paused");
+    assert.equal(store.require("sessions", session.id).status, "paused");
+    domain.resume(session.id, "local-owner");
+    return retryAt;
+  };
+  // The worker sends the reported reset as both retryAt and resetAt.
+  assert.equal(pause({ retryAt: at(4), resetAt: at(4) }), at(4));
+  store.put("quotas", {
+    ...entity("codex"),
+    provider: "codex",
+    buckets: [
+      {
+        id: "codex",
+        windows: [{ usedPercent: 100, windowMinutes: 300, resetsAt: at(2) }],
+      },
+    ],
+  });
+  // An earlier snapshot reset would only hit the limit again.
+  assert.equal(pause({ retryAt: at(4), resetAt: at(4) }), at(4));
+  // A later exhausted window in the snapshot holds the retry longer.
+  assert.equal(pause({ retryAt: at(1), resetAt: at(1) }), at(2));
+  // A reported reset that already passed falls back to the snapshot.
+  assert.equal(pause({ retryAt: at(1), resetAt: at(-1) }), at(2));
+});
 test("a run paused by a provider limit resumes by itself once the limit resets", () => {
   const { domain, store, session } = setup();
   const past = new Date(Date.now() - 60_000).toISOString(),

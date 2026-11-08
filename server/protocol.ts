@@ -260,6 +260,8 @@ const completionSchema = z.object({
   actualModel: z.string().max(200).optional(),
   error: z.string().max(5000).optional(),
   retryAt: z.string().max(100).optional(),
+  /** The provider-reported reset behind a limit pause, when it gave one. */
+  resetAt: z.string().max(100).optional(),
   revision: revision.optional(),
   review: reviewSchema.optional(),
   question: z.boolean().optional(),

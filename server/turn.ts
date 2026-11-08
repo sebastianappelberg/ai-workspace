@@ -702,6 +702,19 @@ export function savedProviderRun(
   };
 }
 
+/** When a limited turn retries: the provider's reported reset, else a
+ * 60-minute backoff. `resetAt` tells the application the time is known, so
+ * it can weigh it against its quota snapshot. */
+export function limitRetry(
+  parsed: Pick<ProviderResult, "resetAt">,
+  now = Date.now(),
+): { retryAt: string; resetAt?: string } {
+  const reset = parsed.resetAt ? Date.parse(parsed.resetAt) : NaN;
+  return reset > now
+    ? { retryAt: parsed.resetAt!, resetAt: parsed.resetAt }
+    : { retryAt: new Date(now + 60 * 60_000).toISOString() };
+}
+
 /** A completed provider run is durable before checks; recovery never repeats it. */
 function saveProvider(
   turn: TurnRecorder,
@@ -996,9 +1009,7 @@ async function checkAndFix(
           : validationFailed
             ? `Validation still fails${rounds ? ` after ${rounds} fix round${rounds > 1 ? "s" : ""}` : ""}: ${failureLine(failures)}.${unsaved?.saved ? " The definition was saved flagged for a later turn to fix." : ""} The agent's reply says what it needs; inspect the test artifact and logs.`
             : undefined,
-      retryAt: parsed.limited
-        ? new Date(Date.now() + 60 * 60_000).toISOString()
-        : undefined,
+      ...(parsed.limited ? limitRetry(parsed) : {}),
       revision,
       review,
       // A turn whose agent could not fix validation asks the owner; other

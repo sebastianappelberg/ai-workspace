@@ -11,6 +11,8 @@ export interface ProviderResult {
   nativeId?: string;
   failed: boolean;
   limited: boolean;
+  /** When a limited run's exhausted window resets, as the provider reported it (ISO). */
+  resetAt?: string;
   actualModel?: string;
   error?: string;
   usage?: TokenUsage;
@@ -438,7 +440,11 @@ export function parseProvider(
     messages: string[] = [],
     completed = false,
     turnFailure = "",
-    notice = "";
+    notice = "",
+    // Claude's structured limit signals: the latest rate_limit_event's
+    // rejection (with its reset) and a result that failed on a usage limit.
+    rejected: { resetAt?: number } | undefined,
+    limitError = false;
   const stray: string[] = [];
   const meter = new UsageMeter(harness);
   const message = (value: unknown): string => {
@@ -482,8 +488,21 @@ export function parseProvider(
           if (text) messages.push(text);
           partial = "";
         }
+        if (e.type === "rate_limit_event" && e.rate_limit_info) {
+          const info = e.rate_limit_info;
+          // Only a rejection stops the run; allowed and allowed_warning
+          // events are informational, and a later allowed event lifts it.
+          rejected =
+            info.status === "rejected"
+              ? { resetAt: rejectedReset(info) }
+              : undefined;
+        }
         if (e.type === "result") {
           completed = true;
+          limitError =
+            !!e.is_error &&
+            (e.api_error_status === 429 ||
+              /usage_limit|rate_limit|quota/i.test(String(e.api_error ?? "")));
           if (e.is_error) {
             failed = true;
             error =
@@ -523,19 +542,64 @@ export function parseProvider(
   const evidence = failed
     ? [error, ...(output ? stray : [log])].join("\n")
     : "";
+  // A rejected rate_limit_event counts only when the run then fails: Claude
+  // may continue on overage or a later window and still succeed.
+  const limited =
+    failed && (!!rejected || limitError || limitNotice.test(evidence));
+  const resetAt =
+    limited && rejected?.resetAt
+      ? new Date(rejected.resetAt).toISOString()
+      : undefined;
   return {
     output,
     nativeId,
     failed,
     ...(error ? { error } : {}),
-    limited:
-      /usage limit|quota exceeded|rate[-_ ]limit|hit your limit|out of.*credits|resets? (at|in)/i.test(
-        evidence,
-      ),
+    limited,
+    ...(resetAt ? { resetAt } : {}),
     actualModel,
     ...(usage ? { usage } : {}),
   };
 }
+/** Provider limit wording, such as "You've hit your 5-hour limit · resets
+ * 11pm (UTC)" or "Usage limit reached; resets at 3pm". Read only from failure
+ * evidence, never from a successful reply. */
+const limitNotice =
+  /usage limit|quota exceeded|rate[-_ ]limit|hit your (\S+ )?limit|out of.*credits|resets? (at|in|\d{1,2}(:\d{2})? ?(am|pm)\b)/i;
+
+/** Epoch milliseconds from a Claude reset time: unix seconds, milliseconds or ISO. */
+function epochMs(value: unknown): number | undefined {
+  const ms =
+    typeof value === "number"
+      ? value < 1e12
+        ? value * 1000
+        : value
+      : typeof value === "string"
+        ? Date.parse(value)
+        : NaN;
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+
+/** The latest reset among a rejected rate_limit_event's exhausted windows:
+ * its own `resetsAt`, the window named by `rateLimitType`, and any
+ * `unifiedWindows` entry that is itself rejected. Windows still allowed are
+ * ignored, so a weekly window at 40% never delays a five-hour retry. */
+function rejectedReset(info: any): number | undefined {
+  const windows =
+    info.unifiedWindows && typeof info.unifiedWindows === "object"
+      ? info.unifiedWindows
+      : {};
+  const resets = [
+    epochMs(info.resetsAt),
+    ...Object.entries(windows).map(([name, w]: [string, any]) =>
+      name === info.rateLimitType || w?.status === "rejected"
+        ? epochMs(w?.resetsAt)
+        : undefined,
+    ),
+  ].filter((t): t is number => t !== undefined);
+  return resets.length ? Math.max(...resets) : undefined;
+}
+
 /** A retry must not replay inference or a tool. Claude must report explicit
  * zero API time and usage, rather than missing metrics. Codex reports a spent
  * refresh token only on stderr; its JSON may then show only errors. */

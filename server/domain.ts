@@ -66,6 +66,27 @@ const ACTIVITY_LIMIT = 5000;
 /** A streaming reply keeps its latest characters up to this length. */
 export const replyLimit = 200_000;
 /** A reply's generation once its text becomes `content`: kept while it only grows. */
+/**
+ * When a run paused by a provider limit retries. Known reset times win over
+ * the worker's backoff: the provider's own reset (`resetAt`, from the event
+ * that rejected the run) and the latest exhausted window in the quota
+ * snapshot. When both are known the later wins, because retrying before every
+ * exhausted window resets only hits the limit again; a stale snapshot whose
+ * reset already passed never counts. Without either, the backoff applies.
+ */
+export function pauseRetryAt(
+  result: { retryAt: string; resetAt?: string },
+  quotaReset: string | undefined,
+  now = Date.now(),
+): string {
+  const known = [result.resetAt, quotaReset].filter(
+    (t): t is string => !!t && Date.parse(t) > now,
+  );
+  return known.length
+    ? known.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a))
+    : result.retryAt;
+}
+
 function replyGeneration(old: Message | undefined, content: string) {
   const generation = old?.replyGeneration ?? 0;
   return old && content.startsWith(old.content) ? generation : generation + 1;
@@ -1702,6 +1723,7 @@ export class Domain {
       actualModel?: string;
       error?: string;
       retryAt?: string;
+      resetAt?: string;
       revision?: string;
       review?: ReviewVerdict;
       question?: boolean;
@@ -1745,12 +1767,12 @@ export class Domain {
           : e.context,
         error: redact(result.error || "").slice(-5000) || undefined,
         ...releasedLease,
-        // A provider limit retries when its exhausted quota window resets;
-        // the worker's backoff applies only when no reset time is known.
         retryAt:
           result.status === "paused" && result.retryAt
-            ? (limitResetAt(this.store.get("quotas", e.harness), e) ??
-              result.retryAt)
+            ? pauseRetryAt(
+                { retryAt: result.retryAt, resetAt: result.resetAt },
+                limitResetAt(this.store.get("quotas", e.harness), e),
+              )
             : undefined,
       });
       const prior = this.store.get("messages", `reply-${id}`);
