@@ -1,7 +1,18 @@
 // A reference implementation of the operations contract, in plain Node with no
 // dependencies. Adapt the shape, don't copy the placeholder checks.
-// Run: OPS_PUBLIC_KEYS=<key>[,<key>] OPS_LOG_FILE=ops-logs.jsonl OPS_STATE_FILE=ops-state.json PORT=8080 node server.ts
-import { createPublicKey, verify } from "node:crypto";
+// Run: OPS_PUBLIC_KEYS=<key>[,<key>] OPS_LOG_FILE=ops-logs.jsonl OPS_STATE_FILE=ops-state.json OPS_SEAL_KEY_FILE=ops-seal-key.json PORT=8080 node server.ts
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  randomBytes,
+  scryptSync,
+  verify,
+} from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -139,7 +150,7 @@ function queuePage(after: string | null, limit: number) {
   };
 }
 /** Runs an action once per Idempotency-Key, and answers a repeat the same. */
-function act(item: string, action: string, key: string, reason?: string) {
+function decide(item: string, action: string, key: string, reason?: string) {
   const known = state.keys[key];
   if (known) return known;
   const pair = pairs.find((p) => p.id === item);
@@ -161,14 +172,410 @@ function act(item: string, action: string, key: string, reason?: string) {
   return answer;
 }
 
+// Operations: what the app's admins can do, with typed input. Here a search,
+// a setting, accounts and API tokens. A real app lists what its admin pages do.
+// Secrets are sealed between the owner's browser and the app: the private
+// sealing key stays in a 0600 file, outside the database and its backups.
+const sealKeyFile = process.env.OPS_SEAL_KEY_FILE || "ops-seal-key.json";
+if (!existsSync(sealKeyFile)) {
+  const { privateKey } = generateKeyPairSync("x25519");
+  const { x, d } = privateKey.export({ format: "jwk" });
+  const kid = `seal-${new Date().toISOString().slice(0, 10)}`;
+  writeFileSync(sealKeyFile, JSON.stringify({ kid, x, d }), { mode: 0o600 });
+}
+const sealKey: { kid: string; x: string; d: string } = JSON.parse(
+  readFileSync(sealKeyFile, "utf8"),
+);
+const b64 = (bytes: Buffer) => bytes.toString("base64url");
+/** Concat KDF for ECDH-ES with A256GCM: one round of SHA-256. */
+function contentKey(shared: Buffer) {
+  const part = (bytes: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  };
+  return createHash("sha256")
+    .update(Buffer.from([0, 0, 0, 1]))
+    .update(shared)
+    .update(part(Buffer.from("A256GCM")))
+    .update(part(Buffer.alloc(0)))
+    .update(part(Buffer.alloc(0)))
+    .update(Buffer.from([0, 0, 1, 0]))
+    .digest();
+}
+const x25519 = (x: string) =>
+  createPublicKey({ key: { kty: "OKP", crv: "X25519", x }, format: "jwk" });
+/** Opens a value sealed to this app's key. Anything else throws. */
+function openSealed(value: unknown): string {
+  const parts = typeof value === "string" ? value.split(".") : [];
+  if (parts.length !== 5 || parts[1] !== "") throw new Error("not sealed");
+  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
+  // Only this algorithm and this key, whatever the value asks for.
+  if (header.alg !== "ECDH-ES" || header.enc !== "A256GCM" || header.zip)
+    throw new Error("wrong algorithm");
+  if (header.kid !== sealKey.kid) throw new Error("unknown key");
+  if (header.epk?.kty !== "OKP" || header.epk?.crv !== "X25519")
+    throw new Error("wrong key type");
+  const shared = diffieHellman({
+    privateKey: createPrivateKey({
+      key: { kty: "OKP", crv: "X25519", x: sealKey.x, d: sealKey.d },
+      format: "jwk",
+    }),
+    publicKey: x25519(header.epk.x),
+  });
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    contentKey(shared),
+    Buffer.from(parts[2], "base64url"),
+  );
+  decipher.setAAD(Buffer.from(parts[0], "ascii"));
+  decipher.setAuthTag(Buffer.from(parts[4], "base64url"));
+  return Buffer.concat([
+    decipher.update(Buffer.from(parts[3], "base64url")),
+    decipher.final(),
+  ]).toString("utf8");
+}
+/** Seals a secret output to the browser's one-time key, sent as `seal`. */
+function sealTo(seal: { x: string }, plaintext: string) {
+  const ephemeral = generateKeyPairSync("x25519");
+  const shared = diffieHellman({
+    privateKey: ephemeral.privateKey,
+    publicKey: x25519(seal.x),
+  });
+  const epk = ephemeral.publicKey.export({ format: "jwk" });
+  const header = b64(
+    Buffer.from(
+      JSON.stringify({
+        alg: "ECDH-ES",
+        enc: "A256GCM",
+        epk: { kty: "OKP", crv: "X25519", x: epk.x },
+      }),
+    ),
+  );
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", contentKey(shared), iv);
+  cipher.setAAD(Buffer.from(header, "ascii"));
+  const text = Buffer.concat([
+    cipher.update(plaintext, "utf8"),
+    cipher.final(),
+  ]);
+  return `${header}..${b64(iv)}.${b64(text)}.${b64(cipher.getAuthTag())}`;
+}
+
+type Field = {
+  type?: "string" | "integer" | "boolean";
+  enum?: string[];
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  minimum?: number;
+  "x-secret"?: boolean;
+  title?: string;
+};
+type Operation = {
+  id: string;
+  title: string;
+  description?: string;
+  kind: "read" | "write";
+  group: string;
+  reversible?: boolean;
+  destructive?: boolean;
+  input: {
+    type: "object";
+    required?: string[];
+    properties: Record<string, Field>;
+  };
+  secretOutputs?: string[];
+};
+const catalogue: Operation[] = [
+  {
+    id: "notes.search",
+    title: "Search notes",
+    kind: "read",
+    group: "Notes",
+    input: {
+      type: "object",
+      properties: {
+        q: { type: "string", maxLength: 100 },
+        page: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    id: "settings.greeting",
+    title: "Set the greeting",
+    description: "The line shown above the front page.",
+    kind: "write",
+    group: "Settings",
+    reversible: true,
+    destructive: false,
+    input: {
+      type: "object",
+      required: ["greeting"],
+      properties: { greeting: { type: "string", maxLength: 80 } },
+    },
+  },
+  {
+    id: "accounts.create",
+    title: "Create an account",
+    kind: "write",
+    group: "Accounts",
+    reversible: false,
+    destructive: false,
+    input: {
+      type: "object",
+      required: ["username", "password", "role"],
+      properties: {
+        username: { type: "string", pattern: "^[a-z0-9_]{3,20}$" },
+        password: { type: "string", "x-secret": true, minLength: 10 },
+        role: { enum: ["member", "moderator", "admin"] },
+      },
+    },
+  },
+  {
+    id: "tokens.mint",
+    title: "Mint an API token for an account",
+    kind: "write",
+    group: "Accounts",
+    reversible: true,
+    destructive: false,
+    input: {
+      type: "object",
+      required: ["account"],
+      properties: {
+        account: { type: "integer", minimum: 1 },
+        name: { type: "string", maxLength: 40 },
+      },
+    },
+    secretOutputs: ["token"],
+  },
+  {
+    id: "accounts.delete",
+    title: "Delete an account",
+    kind: "write",
+    group: "Accounts",
+    reversible: false,
+    destructive: true,
+    input: {
+      type: "object",
+      required: ["account"],
+      properties: { account: { type: "integer", minimum: 1 } },
+    },
+  },
+];
+const notes = Array.from({ length: 25 }, (_, i) => ({
+  id: i + 1,
+  title: `Note ${i + 1}`,
+}));
+type FieldError = { field?: string; message: string };
+/** Checks an input against an operation's own schema, field by field. */
+function inputErrors(op: Operation, input: Record<string, unknown>) {
+  const errors: FieldError[] = [];
+  const fields = op.input.properties;
+  for (const name of Object.keys(input))
+    if (!fields[name]) errors.push({ field: name, message: "Unknown input." });
+  for (const [name, f] of Object.entries(fields)) {
+    const value = input[name];
+    if (value === undefined) {
+      if (op.input.required?.includes(name))
+        errors.push({ field: name, message: "Required." });
+      continue;
+    }
+    const wrong = f.enum
+      ? !f.enum.includes(value as string) && "Isn't one of the choices."
+      : f.type === "integer"
+        ? (!Number.isSafeInteger(value) ||
+            (f.minimum !== undefined && (value as number) < f.minimum)) &&
+          "Must be a whole number in range."
+        : f.type === "string" && f["x-secret"]
+          ? false // Checked once opened.
+          : typeof value !== "string"
+            ? "Must be text."
+            : (f.maxLength !== undefined && value.length > f.maxLength) ||
+                (f.minLength !== undefined && value.length < f.minLength)
+              ? "Has the wrong length."
+              : f.pattern && !new RegExp(f.pattern, "u").test(value)
+                ? "Doesn't have the expected form."
+                : false;
+    if (wrong) errors.push({ field: name, message: wrong });
+  }
+  return errors;
+}
+/** A read's query as its input, typed by its schema: unknown names fail. */
+function readInput(op: Operation, query: URLSearchParams) {
+  const input: Record<string, unknown> = {};
+  for (const [name, value] of query) {
+    const f = op.input.properties[name];
+    input[name] = f?.type === "integer" ? Number(value) : value;
+  }
+  return input;
+}
+function runRead(op: Operation, input: Record<string, unknown>) {
+  const q = String(input.q ?? "").toLowerCase();
+  const page = Number(input.page ?? 1);
+  const found = notes.filter((n) => n.title.toLowerCase().includes(q));
+  const list = found.slice((page - 1) * 10, page * 10);
+  return { notes: list, ...(page * 10 < found.length && { next: page + 1 }) };
+}
+type Answer = {
+  result: "done" | "already_done" | "conflict" | "refused" | "unknown";
+  message: string;
+  output?: Record<string, unknown>;
+  errors?: FieldError[];
+};
+const opState = state as typeof state & {
+  greeting?: string;
+  accounts?: { id: number; username: string; role: string; password: string }[];
+  tokens?: { id: number; account: number; name?: string; hash: string }[];
+  ops?: Record<
+    string,
+    { operation: string; bdh: string; at: string; answer?: Answer }
+  >;
+};
+opState.accounts ??= [];
+opState.tokens ??= [];
+opState.ops ??= {};
+const hashSecret = (value: string) =>
+  scryptSync(value, "reference-salt", 32).toString("base64url");
+/**
+ * Runs one write once per Idempotency-Key. The key is recorded as started
+ * before acting and answered after; here both are saved with the change in
+ * one write of the state file, as a database would in one transaction.
+ */
+function runWrite(
+  op: Operation,
+  key: string,
+  bdh: string,
+  body: { input?: unknown; reason?: unknown; seal?: unknown },
+): Answer {
+  const known = opState.ops![key];
+  if (known && (known.operation !== op.id || known.bdh !== bdh))
+    return {
+      result: "conflict",
+      message: "This key was already used for a different request.",
+    };
+  if (known)
+    return (
+      known.answer ?? {
+        result: "unknown",
+        message: "An earlier attempt was interrupted. Check before retrying.",
+      }
+    );
+  const answer = act(op, body);
+  opState.ops![key] = {
+    operation: op.id,
+    bdh,
+    at: new Date().toISOString(),
+    answer,
+  };
+  saveState();
+  // The trail: what was asked, with each secret replaced, never its value.
+  const input = Object.fromEntries(
+    Object.entries((body.input ?? {}) as Record<string, unknown>).map(
+      ([name, value]) => [
+        name,
+        op.input.properties[name]?.["x-secret"] ? "[secret]" : value,
+      ],
+    ),
+  );
+  log(9, "INFO", `Operation ${op.id} by workbench: ${answer.result}`, {
+    operation: op.id,
+    input: JSON.stringify(input),
+    reason: String(body.reason ?? ""),
+  });
+  return answer;
+}
+function act(
+  op: Operation,
+  body: { input?: unknown; reason?: unknown; seal?: unknown },
+): Answer {
+  const refused = (errors: FieldError[]): Answer => ({
+    result: "refused",
+    message: errors[0]?.message ?? "Refused.",
+    errors,
+  });
+  const input = body.input as Record<string, unknown>;
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return refused([{ message: "The input must be an object." }]);
+  const errors = inputErrors(op, input);
+  // Secret inputs open here, or the request is refused: never plaintext.
+  const secrets: Record<string, string> = {};
+  for (const [name, f] of Object.entries(op.input.properties))
+    if (f["x-secret"] && input[name] !== undefined)
+      try {
+        secrets[name] = openSealed(input[name]);
+        if (f.minLength && [...secrets[name]].length < f.minLength)
+          errors.push({ field: name, message: "Too short." });
+      } catch {
+        errors.push({
+          field: name,
+          message: "Must be sealed to the app's current key.",
+        });
+      }
+  if (errors.length) return refused(errors);
+  if (op.id === "settings.greeting") {
+    if (opState.greeting === input.greeting)
+      return {
+        result: "already_done",
+        message: "The greeting was already that.",
+      };
+    opState.greeting = String(input.greeting);
+    return { result: "done", message: "Greeting changed." };
+  }
+  if (op.id === "accounts.create") {
+    if (opState.accounts!.some((a) => a.username === input.username))
+      return refused([{ field: "username", message: "That name is taken." }]);
+    const id = opState.accounts!.length + 1;
+    opState.accounts!.push({
+      id,
+      username: String(input.username),
+      role: String(input.role),
+      password: hashSecret(secrets.password),
+    });
+    return {
+      result: "done",
+      message: `Account ${input.username} created.`,
+      output: { id },
+    };
+  }
+  if (op.id === "tokens.mint") {
+    const seal = body.seal as { x?: string } | undefined;
+    if (!opState.accounts!.some((a) => a.id === input.account))
+      return refused([{ field: "account", message: "No such account." }]);
+    const token = `ref_${randomBytes(24).toString("base64url")}`;
+    const id = opState.tokens!.length + 1;
+    // Only the token's hash is kept; the answer keeps it sealed.
+    opState.tokens!.push({
+      id,
+      account: input.account as number,
+      ...(typeof input.name === "string" && { name: input.name }),
+      hash: hashSecret(token),
+    });
+    return {
+      result: "done",
+      message: "Token minted.",
+      output: { id, token: sealTo(seal as { x: string }, token) },
+    };
+  }
+  if (op.id === "accounts.delete") {
+    const at = opState.accounts!.findIndex((a) => a.id === input.account);
+    if (at < 0)
+      return { result: "already_done", message: "There's no such account." };
+    opState.accounts!.splice(at, 1);
+    return { result: "done", message: "Account deleted." };
+  }
+  return refused([{ message: "Not implemented." }]);
+}
+
 type Refusal = { code: "unauthorized" | "clock_skew"; message: string };
 /**
- * A write must also name itself: its method, its path below the base URL and
- * its Idempotency-Key, so a token can't be reused for any other request.
+ * A write must also name itself: its method, its path below the base URL, its
+ * Idempotency-Key and the hash of its exact body, so a token can't be reused
+ * for any other request or input.
  */
 function refusal(
   header: string | undefined,
-  write?: { path: string; key: string },
+  write?: { path: string; key: string; bdh: string },
 ): Refusal | undefined {
   const unauthorized: Refusal = {
     code: "unauthorized",
@@ -191,7 +598,8 @@ function refusal(
       (claims.htm !== "POST" ||
         claims.htu !== write.path ||
         !write.key ||
-        claims.idk !== write.key)
+        claims.idk !== write.key ||
+        claims.bdh !== write.bdh)
     )
       return unauthorized;
     const now = Date.now() / 1000;
@@ -213,14 +621,38 @@ createServer((req, res) => {
     });
     res.end(JSON.stringify(body));
   };
+  // A write's body is read first: its token names the hash of these bytes.
+  const chunks: Buffer[] = [];
+  let size = 0;
+  req.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size <= 256 * 1024) chunks.push(chunk);
+  });
+  req.on("end", () => {
+    if (size > 256 * 1024)
+      return json(413, {
+        error: { code: "too_large", message: "The body is over 256 KB." },
+      });
+    handle(req, Buffer.concat(chunks), json);
+  });
+}).listen(port, process.env.HOST || "127.0.0.1", () =>
+  log(9, "INFO", `Listening on ${base}`),
+);
+
+function handle(
+  req: import("node:http").IncomingMessage,
+  raw: Buffer,
+  json: (status: number, body: unknown) => void,
+) {
   const url = new URL(req.url || "/", base);
-  const action = new RegExp(
-    `^${path}(/queues/[^/]+/items/[^/]+/actions/[^/]+)$`,
-  ).exec(url.pathname);
+  const below = url.pathname.startsWith(`${path}/`)
+    ? url.pathname.slice(path.length)
+    : "";
   const key = String(req.headers["idempotency-key"] ?? "");
+  const bdh = createHash("sha256").update(raw).digest("base64url");
   const refused = refusal(
     req.headers.authorization,
-    req.method === "POST" ? { path: action?.[1] ?? "", key } : undefined,
+    req.method === "POST" ? { path: below, key, bdh } : undefined,
   );
   if (refused)
     return json(401, {
@@ -229,6 +661,66 @@ createServer((req, res) => {
         serverTime: new Date().toISOString(),
       }),
     });
+  const operation = /^\/operations\/([^/]+)$/.exec(below);
+  if (operation) {
+    const op = catalogue.find((o) => o.id === operation[1]);
+    if (!op)
+      return json(404, {
+        error: { code: "not_found", message: "No such operation." },
+      });
+    if (req.method === "GET") {
+      if (op.kind !== "read")
+        return json(405, {
+          error: { code: "method", message: "A write is sent with POST." },
+        });
+      const input = readInput(op, url.searchParams);
+      const errors = inputErrors(op, input);
+      if (errors.length)
+        return json(422, {
+          error: {
+            code: "invalid_input",
+            message: errors[0].message,
+            fields: errors,
+          },
+        });
+      return json(200, { output: runRead(op, input) });
+    }
+    if (req.method !== "POST" || op.kind !== "write")
+      return json(405, {
+        error: { code: "method", message: "A read is sent with GET." },
+      });
+    let body: any;
+    try {
+      body = JSON.parse(raw.toString("utf8"));
+    } catch {}
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return json(400, {
+        error: {
+          code: "bad_request",
+          message: "The body isn't a JSON object.",
+        },
+      });
+    const sealed = op.secretOutputs?.length;
+    if (
+      sealed
+        ? body.seal?.kty !== "OKP" ||
+          body.seal?.crv !== "X25519" ||
+          !/^[\w-]{43}$/.test(String(body.seal?.x))
+        : body.seal !== undefined
+    )
+      return json(400, {
+        error: {
+          code: "bad_request",
+          message: sealed
+            ? '"seal" must be a public X25519 key.'
+            : 'This operation takes no "seal".',
+        },
+      });
+    return json(200, runWrite(op, key, bdh, body));
+  }
+  const action = /^(\/queues\/[^/]+\/items\/[^/]+\/actions\/[^/]+)$/.exec(
+    below,
+  );
   if (req.method === "POST" && action) {
     const [, , queue, , item, , name] = action[1]
       .split("/")
@@ -237,29 +729,32 @@ createServer((req, res) => {
       return json(404, {
         error: { code: "not_found", message: "No such action." },
       });
-    let body = "";
-    req.on("data", (chunk) => (body += chunk));
-    req.on("end", () => {
-      let reason: string | undefined;
-      try {
-        reason =
-          String(JSON.parse(body || "{}").reason ?? "").slice(0, 500) ||
-          undefined;
-      } catch {}
-      json(200, { result: act(item, name, key, reason).result });
-    });
-    return;
+    let reason: string | undefined;
+    try {
+      reason =
+        String(JSON.parse(raw.toString() || "{}").reason ?? "").slice(0, 500) ||
+        undefined;
+    } catch {}
+    return json(200, { result: decide(item, name, key, reason).result });
   }
   if (req.method !== "GET")
     return json(405, {
-      error: { code: "method", message: "Only actions are written." },
+      error: {
+        code: "method",
+        message: "Only actions and operations are written.",
+      },
     });
   if (url.pathname === path)
     return json(200, {
       format: "workbench-ops/1",
       app: "reference",
       build: "dev",
-      capabilities: ["health", "logs", "queues"],
+      capabilities: ["health", "logs", "queues", "operations"],
+    });
+  if (url.pathname === `${path}/operations`)
+    return json(200, {
+      sealKey: { kty: "OKP", crv: "X25519", kid: sealKey.kid, x: sealKey.x },
+      operations: catalogue,
     });
   if (url.pathname === `${path}/logs`) {
     const asked = Number(url.searchParams.get("limit"));
@@ -311,6 +806,4 @@ createServer((req, res) => {
     });
   }
   json(404, { error: { code: "not_found", message: "Unknown path." } });
-}).listen(port, process.env.HOST || "127.0.0.1", () =>
-  log(9, "INFO", `Listening on ${base}`),
-);
+}

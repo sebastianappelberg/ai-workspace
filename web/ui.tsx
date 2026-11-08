@@ -22,6 +22,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** Why an input was refused, field by field, when the server says. */
+    readonly fields?: { field?: string; message: string }[],
   ) {
     super(message);
   }
@@ -38,6 +40,10 @@ export async function api<T = any>(
   });
   const value = await r.json();
   if (!r.ok)
-    throw new ApiError(value.error || `Request failed (${r.status})`, r.status);
+    throw new ApiError(
+      value.error || `Request failed (${r.status})`,
+      r.status,
+      Array.isArray(value.fields) ? value.fields : undefined,
+    );
   return value;
 }

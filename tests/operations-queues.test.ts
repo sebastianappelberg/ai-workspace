@@ -21,16 +21,25 @@ import { OperationsData } from "../server/operations-data.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import {
+  bodyHash,
   checkContract,
   generateKey,
+  generateSealKey,
   queueItems,
+  sealThumbprint,
   type ContractKey,
+  type OperationSpec,
 } from "../docs/operations/check.mjs";
+import { open, outputKey, seal } from "../web/seal.ts";
 import {
   applyStatement,
-  batchActions,
+  itemPath,
+  queueActionBody,
+  type OpsActivity,
   type OpsBatch,
 } from "../shared/operations.ts";
+import { operationsHandlers, operationsState } from "./operations-fake.ts";
+import { runnerProtocol } from "../server/runner-protocol.ts";
 import {
   passkeyRequest,
   softwarePasskey,
@@ -79,7 +88,11 @@ function queueApp(key: ContractKey) {
     /** Applies a write, then never answers it: a lost response. */
     hang: undefined as string | undefined,
     hung: [] as ServerResponse[],
+    /** Every write body received, exactly as sent. */
+    bodies: [] as string[],
+    ...operationsState(),
   };
+  const { operation, read } = operationsHandlers(state);
   const publicKey = createPublicKey({
     key: { kty: "OKP", crv: "Ed25519", x: key.x },
     format: "jwk",
@@ -106,7 +119,13 @@ function queueApp(key: ContractKey) {
     if (!(body.exp > now) || !(body.iat <= now + 60)) return { skewed: true };
     return body;
   };
+  // A write's body is read first: its token names the hash of these bytes.
   const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => handle(req, res, Buffer.concat(chunks)));
+  });
+  function handle(req: IncomingMessage, res: ServerResponse, raw: Buffer) {
     const json = (status: number, body: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
@@ -124,9 +143,13 @@ function queueApp(key: ContractKey) {
         token.htm !== "POST" ||
         token.htu !== path ||
         !idempotency ||
-        token.idk !== idempotency
+        token.idk !== idempotency ||
+        token.bdh !== bodyHash(raw)
       )
         return json(401, { error: { code: "unauthorized", message: "No." } });
+      state.bodies.push(raw.toString());
+      if (path.startsWith("/operations/"))
+        return operation(path.slice(12), idempotency, raw, json, res);
       const match =
         /^\/queues\/duplicates\/items\/([^/]+)\/actions\/([^/]+)$/.exec(path);
       if (!match)
@@ -159,7 +182,11 @@ function queueApp(key: ContractKey) {
       return json(200, {
         format: "workbench-ops/1",
         app: "fake",
-        capabilities: ["health", "queues"],
+        capabilities: [
+          "health",
+          "queues",
+          ...(state.operations ? ["operations"] : []),
+        ],
       });
     if (path === "/health") return json(200, { status: "pass" });
     const open = state.items.filter((i) => !i.decided);
@@ -198,8 +225,12 @@ function queueApp(key: ContractKey) {
         ...(from + limit < open.length && { next: page.at(-1)!.id }),
       });
     }
+    if (state.operations && path === "/operations")
+      return json(200, state.catalogue());
+    if (state.operations && path.startsWith("/operations/"))
+      return read(path.slice(12), query, json);
     json(404, { error: { code: "not_found", message: "No." } });
-  });
+  }
   return { server, state };
 }
 
@@ -355,11 +386,18 @@ async function workbench(t: test.TestContext) {
     key: SoftwarePasskey,
     body = vouching(r, key),
   ) => owned(`/api/passkeys/requests/${r.id}/approve`, "POST", body);
-  /** Signs a batch as the owner's browser would, and applies it. */
+  /**
+   * Signs a batch as the owner's browser would, and applies it: each body
+   * built exactly, its hash signed. Operations pass their bodies in.
+   */
   const apply = (
-    b: Pick<OpsBatch, "id" | "baseUrl" | "queue" | "items">,
+    b: Pick<OpsBatch, "id" | "baseUrl" | "queue" | "items" | "kind">,
     key: SoftwarePasskey,
     expiresAt = new Date(Date.now() + 5 * 60_000).toISOString(),
+    bodies = b.items.map((item) =>
+      item.action === "leave" ? "" : queueActionBody(item.reason),
+    ),
+    sealKey?: string,
   ) =>
     owned(`/api/operations/batches/${b.id}/apply`, "POST", {
       expiresAt,
@@ -367,11 +405,23 @@ async function workbench(t: test.TestContext) {
         applyStatement({
           batchId: b.id,
           baseUrl: b.baseUrl,
-          queue: b.queue,
-          items: batchActions(b.items),
+          items: b.items.flatMap((item, index) =>
+            item.action === "leave"
+              ? []
+              : [
+                  {
+                    index,
+                    path: itemPath(b, item),
+                    bdh: bodyHash(bodies[index]),
+                  },
+                ],
+          ),
+          ...(sealKey && { sealKey }),
           expiresAt,
         }),
       ),
+      bodies,
+      ...(sealKey && { sealKey }),
     });
   const propose = (
     items: { itemId: string; action: string; reason?: string }[],
@@ -629,6 +679,17 @@ test("end to end: queues collect, a passkey approves a batch, and each action ha
   // Its end was lost after every action was sent and reported: recovery
   // reports it again, and sends nothing.
   const sentBefore = w.fake.state.posts.length;
+  // As it was before the application recorded the end: bodies and all.
+  const bodies = () =>
+    w.store.put("opsBatchBodies", {
+      ...entity(done.id),
+      ownerId: owner,
+      batchId: done.id,
+      bodies: done.items.map((i) =>
+        i.action === "leave" ? "" : queueActionBody(i.reason),
+      ),
+    });
+  bodies();
   w.store.put("opsBatches", {
     ...done,
     status: "running",
@@ -643,6 +704,7 @@ test("end to end: queues collect, a passkey approves a batch, and each action ha
 
   // A finished batch the application presents again is refused by the runner.
   const posts = w.fake.state.posts.length;
+  bodies();
   w.store.put("opsBatches", {
     ...done,
     status: "approved",
@@ -758,6 +820,12 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
       approvedAt: new Date().toISOString(),
     },
   });
+  w.store.put("opsBatchBodies", {
+    ...entity(b.id),
+    ownerId: owner,
+    batchId: b.id,
+    bodies: ["", queueActionBody("Same")],
+  });
   // While its connection is paused, nothing is sent.
   const connection = w.store.require("connections", w.connection.id);
   w.store.put("connections", {
@@ -765,7 +833,10 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     status: "paused",
     resumeStatus: "connected",
   });
-  const held = await w.runnerCall("/claim", { protocol: 3, capacity: 8 });
+  const held = await w.runnerCall("/claim", {
+    protocol: runnerProtocol,
+    capacity: 8,
+  });
   assert.ok(
     !held.body.work.some((x: { batchId?: string }) => x.batchId === b.id),
   );
@@ -773,14 +844,22 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     ...w.store.require("connections", w.connection.id),
     status: "connected",
   });
-  const claimed = await w.runnerCall("/claim", { protocol: 3, capacity: 8 });
+  const claimed = await w.runnerCall("/claim", {
+    protocol: runnerProtocol,
+    capacity: 8,
+  });
   const work = claimed.body.work.find(
     (x: { batchId?: string }) => x.batchId === b.id,
   );
   assert.ok(work, JSON.stringify(claimed.body));
-  // Only the action is offered to the runner, with its place in the batch.
-  assert.deepEqual(work.actions, [
-    { index: 1, itemId: "pair-2", action: "merge", reason: "Same" },
+  // Only the action is offered to the runner, with its place in the batch and
+  // its exact body.
+  assert.deepEqual(work.requests, [
+    {
+      index: 1,
+      path: "/queues/duplicates/items/pair-2/actions/merge",
+      body: '{"reason":"Same"}',
+    },
   ]);
   assert.deepEqual(work.pending, [1]);
   const report = (body: object) =>
@@ -843,8 +922,279 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
         authenticatorData: "x",
         signature: "x",
       },
+      bodies: ["{}"],
     },
   );
   assert.equal(refused.status, 409);
   assert.match(refused.body.error, /expired/);
+});
+
+test("end to end: operations read, and a passkey applies writes whose secrets only the app and the device can open", async (t) => {
+  const w = await workbench(t);
+  w.fake.state.operations = true;
+  w.store.put("connections", {
+    ...w.store.require("connections", w.connection.id),
+    capabilities: ["health", "queues", "operations"],
+    operationsRequestedAt: new Date().toISOString(),
+  });
+  const phone = softwarePasskey(w.config.origin);
+  w.start();
+  assert.equal((await w.enroll(phone)).status, "verified");
+  const listed = await until("the catalogue", async () => {
+    const r = await w.owned(
+      `/api/projects/${w.project.id}/operations/catalogue`,
+    );
+    return r.body.connections[0]?.operations.length ? r.body : undefined;
+  });
+  const [app] = listed.connections;
+  assert.equal(app.operations.length, 6);
+  assert.match(
+    app.operations.find((o: OperationSpec) => o.id === "odd.shape").unavailable,
+    /oneOf/,
+  );
+  assert.deepEqual(app.sealKey, {
+    kty: "OKP",
+    crv: "X25519",
+    kid: "seal-test",
+    x: w.fake.state.sealKey.x,
+  });
+
+  // Reads run at once, with their input as the query; outputs are kept.
+  const asked = await w.owned(
+    `/api/projects/${w.project.id}/operations/reads`,
+    "POST",
+    { operation: "notes.search", input: { q: "kant", page: 1 } },
+  );
+  assert.equal(asked.status, 202, JSON.stringify(asked.body));
+  const answered = await until("the read", async () => {
+    const r = await w.owned(`/api/operations/reads/${asked.body.id}`);
+    return r.body.status === "done" ? r.body : undefined;
+  });
+  assert.deepEqual(answered.output.notes, ["Note about kant"]);
+  assert.deepEqual(w.fake.state.reads.at(-1), {
+    operation: "notes.search",
+    query: "q=kant&page=1",
+  });
+  const wrong = await w.owned(
+    `/api/projects/${w.project.id}/operations/reads`,
+    "POST",
+    { operation: "notes.search", input: { page: 0 } },
+  );
+  assert.equal(wrong.status, 422);
+  assert.equal(wrong.body.fields[0].field, "page");
+  assert.equal(
+    (
+      await w.owned(`/api/projects/${w.project.id}/operations/reads`, "POST", {
+        operation: "settings.greeting",
+        input: { greeting: "x" },
+      })
+    ).status,
+    409,
+    "A write isn't run as a read",
+  );
+  // The limit counts this connection's reads in the last minute, however
+  // many another connection made after them.
+  const kept = w.store.require("opsReads", asked.body.id);
+  const read = (connectionId: string) =>
+    w.store.put("opsReads", { ...kept, ...entity(), connectionId });
+  for (let n = 0; n < 58; n++) read(w.connection.id);
+  for (let n = 0; n < 70; n++) read("another-connection");
+  const ask = () =>
+    w.owned(`/api/projects/${w.project.id}/operations/reads`, "POST", {
+      operation: "notes.search",
+      input: { q: "kant" },
+    });
+  assert.equal((await ask()).status, 202, "The 60th read in a minute runs");
+  assert.equal((await ask()).status, 429, "The 61st waits");
+  const activity = (await w.owned(`/api/projects/${w.project.id}/operations`))
+    .body.activity;
+  assert.ok(activity.some((a: OpsActivity) => a.kind === "operation.read"));
+
+  // Writes are proposed with their secret fields empty.
+  const propose = (
+    items: { operation: string; input: object; reason?: string }[],
+  ) =>
+    w.owned(`/api/projects/${w.project.id}/operations/batches`, "POST", {
+      requestId: crypto.randomUUID(),
+      items,
+    });
+  assert.equal(
+    (
+      await propose([
+        {
+          operation: "accounts.create",
+          input: { username: "maria", password: "typed-by-an-agent" },
+        },
+      ])
+    ).status,
+    422,
+    "Nobody but the owner, when applying, fills in a secret",
+  );
+  const proposed = await propose([
+    { operation: "settings.greeting", input: { greeting: "Hej" } },
+    {
+      operation: "accounts.create",
+      input: { username: "maria" },
+      reason: "New moderator",
+    },
+    { operation: "tokens.mint", input: { account: 1 } },
+  ]);
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+  const b = proposed.body as OpsBatch;
+  assert.equal(b.kind, "operations");
+  assert.deepEqual(b.items[1].secretFields, ["password", "recovery"]);
+  assert.deepEqual(b.items[1].optionalSecretFields, ["recovery"]);
+  assert.deepEqual(b.items[2].secretOutputs, ["token"]);
+
+  // The owner's browser: seals the password to the app, makes a one-time key
+  // for the token, and builds each body exactly.
+  const device = await outputKey();
+  const password = "correct horse battery";
+  const bodies = [
+    JSON.stringify({ input: { greeting: "Hej" } }),
+    JSON.stringify({
+      input: {
+        username: "maria",
+        password: await seal(app.sealKey, password),
+      },
+      reason: "New moderator",
+    }),
+    JSON.stringify({ input: { account: 1 }, seal: device.seal }),
+  ];
+  const thumbprint = sealThumbprint(app.sealKey);
+  const plaintext = [
+    bodies[0],
+    JSON.stringify({
+      input: { username: "maria", password },
+      reason: "New moderator",
+    }),
+    bodies[2],
+  ];
+  const changed = [
+    JSON.stringify({ input: { greeting: "Hello" } }),
+    ...bodies.slice(1),
+  ];
+  const expires = () => new Date(Date.now() + 5 * 60_000).toISOString();
+  for (const [what, tried, key, status] of [
+    ["a changed input", changed, thumbprint, 400],
+    ["a plaintext secret", plaintext, thumbprint, 422],
+    ["another sealing key", bodies, "y".repeat(43), 409],
+  ] as const) {
+    const r = await w.apply(b, phone, expires(), [...tried], key);
+    assert.equal(r.status, status, `${what}: ${JSON.stringify(r.body)}`);
+  }
+  const applied = await w.apply(b, phone, expires(), bodies, thumbprint);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  const done = await w.finished(b.id);
+  assert.equal(done.status, "done", JSON.stringify(done.items));
+  assert.deepEqual(
+    done.items.map((i) => i.status),
+    ["done", "done", "done"],
+  );
+  // The app got exactly the signed bytes, and only it could open the password.
+  for (const body of bodies) assert.ok(w.fake.state.bodies.includes(body));
+  assert.equal(w.fake.state.greeting, "Hej");
+  assert.equal(w.fake.state.accounts[0].password, password);
+  assert.deepEqual(done.items[1].output, { id: 1 });
+  // The token came back sealed to the device, and is kept apart from the batch.
+  assert.deepEqual(done.items[2].output, { id: 1 });
+  assert.deepEqual(done.items[2].sealedOutputs, ["token"]);
+  assert.equal(w.store.get("opsBatchBodies", b.id), undefined);
+  const everything = JSON.stringify(
+    w.store.all("opsBatches").concat(w.store.all("opsActivity") as never[]),
+  );
+  assert.ok(!everything.includes(password));
+  assert.ok(!everything.includes("tok_1_secret"));
+  const views = JSON.stringify([
+    (await w.owned(`/api/projects/${w.project.id}/operations`)).body,
+    (await w.owned(`/api/projects/${w.project.id}/operations/batches`)).body,
+  ]);
+  assert.ok(!views.includes(password));
+  assert.ok(!views.includes("tok_1_secret"));
+  const sealed = await w.owned(`/api/operations/batches/${b.id}/sealed/2`);
+  assert.equal(sealed.status, 200);
+  assert.ok(!views.includes(sealed.body.values.token));
+  assert.equal(
+    await open(device.privateKey, sealed.body.values.token),
+    "tok_1_secret",
+  );
+  // Shown once: then it's gone.
+  await w.owned(`/api/operations/batches/${b.id}/sealed/2`, "DELETE");
+  assert.equal(
+    (await w.owned(`/api/operations/batches/${b.id}/sealed/2`)).status,
+    404,
+  );
+  assert.equal(w.batch(b.id).items[2].sealedOutputs, undefined);
+
+  // The app's sealing key changed after approval: the runner reads it before
+  // sending, and sends nothing a secret was sealed to the old key in.
+  await w.stop();
+  const again = (
+    await propose([
+      { operation: "accounts.create", input: { username: "olle" } },
+    ])
+  ).body as OpsBatch;
+  const sealedBody = JSON.stringify({
+    input: { username: "olle", password: await seal(app.sealKey, password) },
+  });
+  assert.equal(
+    (await w.apply(again, phone, expires(), [sealedBody], thumbprint)).status,
+    200,
+  );
+  w.fake.state.sealKey = generateSealKey("seal-rotated");
+  const posts = w.fake.state.bodies.length;
+  w.start();
+  const stopped = await w.finished(again.id);
+  assert.equal(stopped.status, "failed");
+  assert.match(stopped.error!, /sealing key changed/);
+  assert.equal(w.fake.state.bodies.length, posts, "Nothing was sent");
+  assert.equal(w.fake.state.accounts.length, 1);
+
+  // An app that answers a secret output in plaintext: it's dropped, not kept.
+  w.fake.state.leakSecret = true;
+  const leaky = (
+    await propose([{ operation: "tokens.mint", input: { account: 1 } }])
+  ).body as OpsBatch;
+  const second = await outputKey();
+  const leakBody = JSON.stringify({
+    input: { account: 1 },
+    seal: second.seal,
+  });
+  assert.equal(
+    (await w.apply(leaky, phone, expires(), [leakBody])).status,
+    200,
+  );
+  const leaked = await w.finished(leaky.id);
+  assert.equal(leaked.items[0].status, "done");
+  assert.match(
+    leaked.items[0].errors![0].message,
+    /unsealed, so it was discarded/,
+  );
+  assert.deepEqual(leaked.items[0].output, { id: 2 });
+  assert.equal(w.store.get("opsSealed", `${leaky.id}:0`), undefined);
+  assert.ok(!JSON.stringify(w.batch(leaky.id)).includes("tok_2_secret"));
+
+  // A long secret output, well under the 1 MB a write's output may hold,
+  // reaches the device whole: the report carries it, and the batch finishes.
+  w.fake.state.leakSecret = false;
+  w.fake.state.tokenLength = 16 * 1024;
+  const long = (
+    await propose([{ operation: "tokens.mint", input: { account: 1 } }])
+  ).body as OpsBatch;
+  const third = await outputKey();
+  const longBody = JSON.stringify({ input: { account: 1 }, seal: third.seal });
+  assert.equal((await w.apply(long, phone, expires(), [longBody])).status, 200);
+  const minted = await w.finished(long.id);
+  assert.equal(minted.status, "done");
+  assert.equal(minted.items[0].status, "done");
+  assert.deepEqual(minted.items[0].sealedOutputs, ["token"]);
+  const longSealed = await w.owned(
+    `/api/operations/batches/${long.id}/sealed/0`,
+  );
+  assert.equal(longSealed.status, 200);
+  assert.ok(longSealed.body.values.token.length > 20_000);
+  assert.equal(
+    await open(third.privateKey, longSealed.body.values.token),
+    "t".repeat(16 * 1024),
+  );
 });

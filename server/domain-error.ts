@@ -4,6 +4,8 @@ export class DomainError extends Error {
   constructor(
     message: string,
     public status = 400,
+    /** Why an input was refused, field by field, for a form to show. */
+    public fields?: { field?: string; message: string }[],
   ) {
     super(message);
   }

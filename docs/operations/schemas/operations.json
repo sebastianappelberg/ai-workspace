@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workbench-ops/1 operations catalogue",
+  "description": "The shape of GET {base}/operations. Each operation's input must also stay inside the schema subset in the contract, which check.mjs checks in full.",
+  "type": "object",
+  "required": ["operations"],
+  "properties": {
+    "sealKey": {
+      "description": "Required when any operation has a secret input.",
+      "type": "object",
+      "required": ["kty", "crv", "kid", "x"],
+      "properties": {
+        "kty": { "const": "OKP" },
+        "crv": { "const": "X25519" },
+        "kid": { "type": "string", "pattern": "^[\\w.:-]{1,64}$" },
+        "x": { "type": "string", "pattern": "^[\\w-]{43}$" }
+      }
+    },
+    "operations": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "kind"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$" },
+          "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "description": { "type": "string", "maxLength": 500 },
+          "kind": { "enum": ["read", "write"] },
+          "group": { "type": "string", "maxLength": 60 },
+          "reversible": { "type": "boolean" },
+          "destructive": { "type": "boolean" },
+          "input": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": { "const": "object" },
+              "required": { "type": "array", "items": { "type": "string" } },
+              "additionalProperties": { "const": false },
+              "properties": {
+                "type": "object",
+                "maxProperties": 50,
+                "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" }
+              }
+            }
+          },
+          "secretOutputs": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" }
+          }
+        },
+        "if": { "properties": { "kind": { "const": "write" } } },
+        "then": { "required": ["reversible", "destructive"] }
+      }
+    }
+  }
+}

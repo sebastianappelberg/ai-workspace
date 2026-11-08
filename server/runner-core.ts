@@ -8,12 +8,15 @@ import { redact } from "./domain-error.ts";
 import { guardedFetch, type EgressOptions } from "./runner-egress.ts";
 import {
   runnerProtocol,
+  sealedOutputsBytes,
   type BatchWork,
   type ConnectionWork,
   type PasskeyWork,
+  type ReadWork,
   type RunnerBatchReport,
   type RunnerClaimResult,
   type RunnerPasskeyReport,
+  type RunnerReadReport,
   type RunnerReport,
   type RunnerWork,
 } from "./runner-protocol.ts";
@@ -24,9 +27,16 @@ import {
   type Passkeys,
 } from "./runner-passkeys.ts";
 import {
-  actionPath,
   actionResults,
+  bodyHash,
+  catalogueBytes,
   checkContract,
+  operationPath,
+  operationResults,
+  outputBytes,
+  readCatalogue,
+  sealedHeader,
+  sealThumbprint,
   healthChecks,
   healthProblems,
   logLines,
@@ -39,7 +49,11 @@ import {
   signWrite,
   type ContractKey,
 } from "../docs/operations/check.mjs";
-import { applyStatement, idempotencyKey } from "../shared/operations.ts";
+import {
+  applyStatement,
+  idempotencyKey,
+  outputKeptBytes,
+} from "../shared/operations.ts";
 
 /** Checks running at once, across all connections. */
 const capacity = 4;
@@ -135,6 +149,7 @@ export async function runWork(
   }
   if (work.kind === "logs") return readLogs(work, key, egress);
   if (work.kind === "queues") return readQueues(work, key, egress);
+  if (work.kind === "catalogue") return readOperations(work, key, egress);
   if (!key)
     return {
       kind: "health",
@@ -379,6 +394,133 @@ async function readQueues(
     return { kind: "queues", outcome: "unreachable", message: clip(error) };
   }
 }
+/** Reads the catalogue, normalised by check.mjs: only what a form can draw. */
+async function readOperations(
+  work: ConnectionWork & { kind: "catalogue" },
+  key: ContractKey | undefined,
+  egress: EgressOptions,
+): Promise<Report> {
+  if (!key) return { kind: "catalogue", outcome: "credential_missing" };
+  try {
+    const answer = await signedGet(
+      `${work.baseUrl.replace(/\/+$/, "")}/operations`,
+      work.baseUrl,
+      key,
+      { ...egress, maxBytes: catalogueBytes },
+    );
+    if (answer.refused)
+      return {
+        kind: "catalogue",
+        outcome: answer.refused.outcome,
+        ...answer.refused.detail,
+      };
+    if (answer.status !== 200)
+      return {
+        kind: "catalogue",
+        outcome: "unreachable",
+        message: `The app answered HTTP ${answer.status} for its operations.`,
+      };
+    const { catalogue, problems } = readCatalogue(answer.body);
+    if (!catalogue)
+      return {
+        kind: "catalogue",
+        outcome: "invalid",
+        message: clip(
+          problems[0] ?? "The catalogue doesn't follow the contract.",
+        ),
+      };
+    return {
+      kind: "catalogue",
+      outcome: "ok",
+      ...(catalogue.sealKey && { sealKey: catalogue.sealKey }),
+      operations: catalogue.operations,
+    };
+  } catch (error) {
+    return { kind: "catalogue", outcome: "unreachable", message: clip(error) };
+  }
+}
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const fieldErrors = (value: unknown) =>
+  Array.isArray(value)
+    ? value
+        .filter((e) => typeof e?.message === "string")
+        .slice(0, 50)
+        .map((e) => ({
+          ...(typeof e.field === "string" && { field: e.field.slice(0, 64) }),
+          message: clip(e.message),
+        }))
+    : undefined;
+/** Runs one read. Its output goes to the application whole, up to 1 MB. */
+export async function runRead(
+  work: ReadWork,
+  vault: Vault,
+  egress: EgressOptions,
+): Promise<Omit<RunnerReadReport, "leaseToken">> {
+  const key = vault.key(work.keyName);
+  if (!key) return { outcome: "credential_missing" };
+  try {
+    const path = `${operationPath(work.operation)}${work.query ? `?${work.query}` : ""}`;
+    const answer = await signedGet(
+      `${work.baseUrl.replace(/\/+$/, "")}${path}`,
+      work.baseUrl,
+      key,
+      { ...egress, maxBytes: outputBytes + 1024 },
+    );
+    if (answer.refused)
+      return { outcome: answer.refused.outcome, ...answer.refused.detail };
+    const message =
+      typeof answer.body?.error?.message === "string"
+        ? clip(answer.body.error.message)
+        : undefined;
+    if (answer.status === 422)
+      return {
+        outcome: "invalid_input",
+        message: message ?? "The app refused the input.",
+        ...(fieldErrors(answer.body?.error?.fields) && {
+          errors: fieldErrors(answer.body.error.fields),
+        }),
+      };
+    if (answer.status === 404)
+      return {
+        outcome: "not_found",
+        message: "The app doesn't offer this operation any more.",
+      };
+    if (answer.status !== 200)
+      return {
+        outcome: "unreachable",
+        message: message ?? `The app answered HTTP ${answer.status}.`,
+      };
+    if (!isObject(answer.body?.output))
+      return {
+        outcome: "invalid",
+        message: 'The app\'s answer has no "output" object.',
+      };
+    return {
+      outcome: "ok",
+      output: answer.body.output,
+      outputBytes: Buffer.byteLength(JSON.stringify(answer.body.output)),
+    };
+  } catch (error) {
+    return { outcome: "unreachable", message: clip(error) };
+  }
+}
+/** An output cut to what's kept: whole top-level properties, while they fit. */
+export function clipOutput(output: Record<string, unknown>, max: number) {
+  const kept: Record<string, unknown> = {};
+  let size = 2;
+  let clipped = false;
+  for (const [name, value] of Object.entries(output)) {
+    const length = Buffer.byteLength(JSON.stringify({ [name]: value })) - 1;
+    if (size + length > max) {
+      clipped = true;
+      continue;
+    }
+    kept[name] = value;
+    size += length;
+  }
+  return { output: kept, clipped };
+}
 /** Enrolls, tries or removes a passkey; the outcome and the owner's list go back. */
 export function runPasskey(
   work: PasskeyWork,
@@ -424,39 +566,50 @@ export function runPasskey(
   }
 }
 type ActionOutcome = {
-  status: "done" | "already_done" | "conflict" | "failed";
+  status:
+    "done" | "already_done" | "conflict" | "refused" | "unknown" | "failed";
   message?: string;
+  errors?: { field?: string; message: string }[];
+  output?: Record<string, unknown>;
+  outputClipped?: boolean;
+  sealed?: Record<string, string>;
   /** The app refused the workbench, so the rest would be refused too. */
   stop?: boolean;
 };
-/** Sends one action, again after a lost answer: the key makes that safe. */
-async function sendAction(
+/**
+ * Sends one request exactly as the owner signed it, again after a lost answer:
+ * the key makes that safe. Secret outputs go on only sealed; anything the app
+ * sent unsealed under a secret's name is dropped.
+ */
+async function sendRequest(
   work: BatchWork,
-  action: BatchWork["actions"][number],
+  request: BatchWork["requests"][number],
   key: ContractKey,
   egress: EgressOptions,
   retryMs: number,
 ): Promise<ActionOutcome> {
-  const path = actionPath(work.queue, action.itemId, action.action);
-  const idempotency = idempotencyKey(work.batchId, action.index);
+  const idempotency = idempotencyKey(work.batchId, request.index);
+  const results: readonly string[] = request.path.startsWith("/operations/")
+    ? operationResults
+    : actionResults;
   let last = "";
   for (let attempt = 0; attempt < actionAttempts; attempt++) {
     if (attempt)
       await new Promise((done) => setTimeout(done, retryMs * attempt));
     try {
-      const response = await guardedFetch(egress)(
-        `${work.baseUrl.replace(/\/+$/, "")}${path}`,
-        {
-          method: "POST",
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotency,
-            Authorization: `Bearer ${signWrite(key, work.baseUrl, path, idempotency)}`,
-          },
-          body: JSON.stringify(action.reason ? { reason: action.reason } : {}),
+      const response = await guardedFetch({
+        ...egress,
+        maxBytes: outputBytes + 64 * 1024,
+      })(`${work.baseUrl.replace(/\/+$/, "")}${request.path}`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotency,
+          Authorization: `Bearer ${signWrite(key, work.baseUrl, request.path, idempotency, request.body)}`,
         },
-      );
+        body: request.body,
+      });
       let body: any;
       try {
         body = JSON.parse(await response.text());
@@ -467,8 +620,12 @@ async function sendAction(
           : typeof body?.error?.message === "string"
             ? clip(body.error.message)
             : undefined;
-      if (response.status === 200 && actionResults.includes(body?.result))
-        return { status: body.result, ...(message && { message }) };
+      if (response.status === 200 && results.includes(body?.result))
+        return {
+          status: body.result,
+          ...(message && { message }),
+          ...answered(request, body),
+        };
       if (response.status === 401 || response.status === 403)
         return {
           status: "failed",
@@ -483,6 +640,7 @@ async function sendAction(
           status: "conflict",
           message: message ?? "The app reported a conflict.",
         };
+      // Nothing was stored for these, and sending them again wouldn't help.
       if (response.status >= 400 && response.status < 500)
         return {
           status: "failed",
@@ -494,6 +652,59 @@ async function sendAction(
     }
   }
   return { status: "failed", message: last || "The app could not be reached." };
+}
+/** An operation's errors, output and sealed outputs, each kept to its limit. */
+function answered(
+  request: BatchWork["requests"][number],
+  body: any,
+): Partial<ActionOutcome> {
+  const errors = fieldErrors(body?.errors);
+  if (!isObject(body?.output)) return errors ? { errors } : {};
+  const secret = new Set(request.secretOutputs ?? []);
+  const sealed: Record<string, string> = {};
+  const plain: Record<string, unknown> = {};
+  const dropped: string[] = [];
+  const tooLarge: string[] = [];
+  let sealedLength = 0;
+  for (const [name, value] of Object.entries(body.output)) {
+    if (!secret.has(name)) plain[name] = value;
+    else if (typeof value !== "string" || !sealedHeader(value))
+      dropped.push(name);
+    // Beyond what a report can carry: said plainly, rather than a report the
+    // application refuses every time.
+    else if (sealedLength + value.length > sealedOutputsBytes)
+      tooLarge.push(name);
+    else {
+      sealed[name] = value;
+      sealedLength += value.length;
+    }
+  }
+  const { output, clipped } = clipOutput(plain, outputKeptBytes);
+  return {
+    ...(errors && { errors }),
+    output,
+    ...(clipped && { outputClipped: true }),
+    ...(Object.keys(sealed).length && { sealed }),
+    ...((dropped.length || tooLarge.length) && {
+      errors: [
+        ...(errors ?? []),
+        ...(dropped.length
+          ? [
+              {
+                message: `The app returned ${dropped.map((d) => `"${d}"`).join(", ")} unsealed, so it was discarded.`,
+              },
+            ]
+          : []),
+        ...(tooLarge.length
+          ? [
+              {
+                message: `The app's sealed ${tooLarge.map((d) => `"${d}"`).join(", ")} went beyond the 1 MB a write's output may hold, so it was discarded.`,
+              },
+            ]
+          : []),
+      ],
+    }),
+  };
 }
 /**
  * Runs a batch the owner applied. The passkey's signature is checked over
@@ -508,11 +719,16 @@ async function runBatch(
   report: (r: Unleased<RunnerBatchReport>) => Promise<void>,
   retryMs: number,
 ) {
+  // Rebuilt from the bytes it would send: a body changed after signing fails.
   const statement = applyStatement({
     batchId: work.batchId,
     baseUrl: work.baseUrl,
-    queue: work.queue,
-    items: work.actions,
+    items: work.requests.map((r) => ({
+      index: r.index,
+      path: r.path,
+      bdh: bodyHash(r.body),
+    })),
+    ...(work.sealKey && { sealKey: work.sealKey }),
     expiresAt: work.approval.expiresAt,
   });
   let state: ReturnType<Passkeys["approve"]>;
@@ -535,22 +751,49 @@ async function runBatch(
   // Its end was lost on the way: report it again, and send nothing.
   if (state === "finished") return report({ kind: "finished", outcome: "ok" });
   const key = vault.key(work.keyName);
+  // Secrets were sealed to the key the owner's browser was shown. Before the
+  // first send, the runner reads the app's key itself: if it changed, the app
+  // couldn't open them, so nothing is sent and the owner types them again.
+  if (state === "start" && work.sealKey && key) {
+    const current = await readOperations(
+      {
+        kind: "catalogue",
+        connectionId: work.connectionId,
+        leaseToken: "",
+        baseUrl: work.baseUrl,
+        keyName: work.keyName,
+      },
+      key,
+      egress,
+    );
+    const thumbprint =
+      current.kind === "catalogue" && current.sealKey
+        ? sealThumbprint(current.sealKey)
+        : undefined;
+    if (thumbprint !== work.sealKey) {
+      passkeys.finish(work.batchId, statement);
+      return report({
+        kind: "finished",
+        outcome: "refused",
+        message:
+          current.kind === "catalogue" && current.outcome !== "ok"
+            ? "The runner couldn't read the app's sealing key, so nothing was sent. Apply it again."
+            : "The app's sealing key changed since you approved this, so nothing was sent. Type the secrets again.",
+      });
+    }
+  }
   let stopped: string | undefined = key
     ? undefined
     : "The runner no longer has this project's key.";
   for (const index of work.pending) {
-    const action = work.actions.find((a) => a.index === index);
-    if (!action) continue;
+    const request = work.requests.find((r) => r.index === index);
+    if (!request) continue;
     const outcome: ActionOutcome = stopped
       ? { status: "failed", message: stopped }
-      : await sendAction(work, action, key!, egress, retryMs);
+      : await sendRequest(work, request, key!, egress, retryMs);
     if (outcome.stop) stopped = outcome.message;
-    await report({
-      kind: "item",
-      index,
-      status: outcome.status,
-      ...(outcome.message && { message: outcome.message }),
-    });
+    const { stop: _stop, ...result } = outcome;
+    await report({ kind: "item", index, ...result });
   }
   passkeys.finish(work.batchId, statement);
   await report({ kind: "finished", outcome: "ok" });
@@ -601,7 +844,9 @@ export function startRunner(config: {
       ? `/passkeys/${encodeURIComponent(work.requestId)}`
       : work.kind === "batch"
         ? `/batches/${encodeURIComponent(work.batchId)}`
-        : `/connections/${encodeURIComponent(work.connectionId)}`;
+        : work.kind === "read"
+          ? `/reads/${encodeURIComponent(work.readId)}`
+          : `/connections/${encodeURIComponent(work.connectionId)}`;
   /** Reports, retrying through a short application restart while the lease holds. */
   async function send(path: string, body: object) {
     for (let attempt = 0; attempt < 12 && !stopped; attempt++) {
@@ -641,7 +886,9 @@ export function startRunner(config: {
       const report =
         work.kind === "passkey"
           ? runPasskey(work, passkeys)
-          : await runWork(work, vault, egress);
+          : work.kind === "read"
+            ? await runRead(work, vault, egress)
+            : await runWork(work, vault, egress);
       await send(path, { ...report, leaseToken: work.leaseToken });
     } catch (error) {
       if (!leaseLost(error)) throw error;

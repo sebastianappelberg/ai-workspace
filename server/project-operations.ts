@@ -14,6 +14,7 @@ import {
 import { OperationsData, type OperationsSample } from "./operations-data.ts";
 import {
   addLogsPrompt,
+  addOperationsPrompt,
   addQueuesPrompt,
   makeOperablePrompt,
   operationsKit,
@@ -27,6 +28,8 @@ import {
 import {
   batchTerminal,
   batchView,
+  catalogueIntervalMs,
+  catalogueSource,
   operationsNotification,
   queueSource,
   queuesIntervalMs,
@@ -40,6 +43,7 @@ import {
   operationsHealth,
   runnerOfflineMs,
   signalState,
+  type Catalogue,
   type CheckState,
   type Connection,
   type ConnectionStatus,
@@ -93,7 +97,7 @@ export const makeOperableSchema = z.object({
   repositoryId: z.string().optional(),
   requestId: z.string().min(1).max(100),
   /** For an app already connected: what to add. Without it, the first missing. */
-  adding: z.enum(["logs", "queues"]).optional(),
+  adding: z.enum(["logs", "queues", "operations"]).optional(),
 });
 /** What can be asked of a project's queues, by the owner's page and by agents. */
 export const queueQuerySchema = z.object({
@@ -147,12 +151,17 @@ const offered = (capabilities: string[]): Connection["capabilities"] => [
   "health",
   ...(capabilities.includes("logs") ? (["logs"] as const) : []),
   ...(capabilities.includes("queues") ? (["queues"] as const) : []),
+  ...(capabilities.includes("operations") ? (["operations"] as const) : []),
 ];
 const freshQueues = {
   queues: undefined,
   queueErrors: 0,
   nextQueuesAt: undefined,
   queuesRequestedAt: undefined,
+  operations: undefined,
+  operationErrors: 0,
+  nextOperationsAt: undefined,
+  operationsRequestedAt: undefined,
 };
 /** Activity kept per project; older entries go as new ones arrive. */
 const activityKept = 500;
@@ -181,6 +190,9 @@ export function createProjectOperations(
     queueErrors: _q,
     nextQueuesAt: _a,
     queuesRequestedAt: _u,
+    operationErrors: _oe,
+    nextOperationsAt: _on,
+    operationsRequestedAt: _or,
     testRequestedAt,
     ...c
   }: Connection): ConnectionView => ({ ...c, testing: !!testRequestedAt });
@@ -232,6 +244,7 @@ export function createProjectOperations(
       connections: connections.map(view),
       logs: connections.flatMap((c) => logSource(c, at) ?? []),
       queues: connections.flatMap((c) => queueSource(c, at) ?? []),
+      catalogues: connections.flatMap((c) => catalogueSource(c, at) ?? []),
       // Everything still open, then the latest of what's finished.
       batches: [
         ...batches.filter((b) => !batchTerminal.has(b.status)),
@@ -308,9 +321,32 @@ export function createProjectOperations(
       }
     return { items, more };
   }
-  /** The owner asks for a fresh look at a connection's queues. */
-  const refreshQueues = (owner: string, id: string) =>
-    update(owner, id, { queuesRequestedAt: now() });
+  /** The owner asks for a fresh look at a connection's queues and operations. */
+  const refreshQueues = (owner: string, id: string) => {
+    const c = owned(id, owner);
+    return update(owner, id, {
+      ...(c.capabilities.includes("queues") && { queuesRequestedAt: now() }),
+      ...(c.capabilities.includes("operations") && {
+        operationsRequestedAt: now(),
+      }),
+    });
+  };
+  /** What a project's apps offer to be done, as last read, by connection. */
+  function catalogues(owner: string, projectId: string) {
+    domain.project(projectId, owner);
+    const at = Date.now();
+    return store
+      .list("connections", { projectId, limit: 200 })
+      .filter((c) => c.capabilities.includes("operations"))
+      .map((c) => {
+        const catalogue = data.catalogues.get(c.id);
+        return {
+          ...catalogueSource(c, at)!,
+          ...(catalogue?.sealKey && { sealKey: catalogue.sealKey }),
+          operations: catalogue?.operations ?? [],
+        };
+      });
+  }
   /** Records what happened, keeping each project's newest entries. */
   function activity(
     entry: Omit<OpsActivity, keyof import("../shared/types.ts").Entity | "at">,
@@ -368,7 +404,10 @@ export function createProjectOperations(
       return view(c);
     });
   }
-  function startSession(c: Connection, adding?: "logs" | "queues"): Connection {
+  function startSession(
+    c: Connection,
+    adding?: "logs" | "queues" | "operations",
+  ): Connection {
     const pending = c.pendingSession;
     if (!pending) return c;
     const p = store.require("projects", c.projectId);
@@ -381,12 +420,17 @@ export function createProjectOperations(
             ? addLogsPrompt({ projectName: p.name, baseUrl: c.baseUrl })
             : adding === "queues"
               ? addQueuesPrompt({ projectName: p.name, baseUrl: c.baseUrl })
-              : makeOperablePrompt({
-                  projectName: p.name,
-                  publicKey: c.publicKey!,
-                  keyId: c.keyId!,
-                  baseUrl: c.baseUrl,
-                }),
+              : adding === "operations"
+                ? addOperationsPrompt({
+                    projectName: p.name,
+                    baseUrl: c.baseUrl,
+                  })
+                : makeOperablePrompt({
+                    projectName: p.name,
+                    publicKey: c.publicKey!,
+                    keyId: c.keyId!,
+                    baseUrl: c.baseUrl,
+                  }),
         model: pending.model as Model | undefined,
         mode: "build",
         intent: "edit",
@@ -451,14 +495,18 @@ export function createProjectOperations(
             ? "logs"
             : !open.capabilities.includes("queues")
               ? "queues"
-              : undefined);
+              : !open.capabilities.includes("operations")
+                ? "operations"
+                : undefined);
         ensure(
           adding && !open.capabilities.includes(adding),
           adding === "logs"
             ? `${p.name} already provides its logs`
             : adding === "queues"
               ? `${p.name} already offers queues`
-              : `${p.name} already provides its logs and queues`,
+              : adding === "operations"
+                ? `${p.name} already offers operations`
+                : `${p.name} already provides its logs, queues and operations`,
           409,
         );
         const next = store.put(
@@ -532,6 +580,7 @@ export function createProjectOperations(
       });
       data.logs.resetCursor(c.id);
       data.queues.forget(c.id);
+      data.catalogues.forget(c.id);
       changed(next);
       return view(next);
     });
@@ -551,6 +600,7 @@ export function createProjectOperations(
     // Another address is another log: its cursors mean nothing here.
     data.logs.resetCursor(id);
     data.queues.forget(id);
+    data.catalogues.forget(id);
     return update(owner, id, {
       ...releasedLease,
       ...freshLogs,
@@ -626,10 +676,14 @@ export function createProjectOperations(
     const queues =
       c.capabilities.includes("queues") &&
       (!!c.queuesRequestedAt || due(c.nextQueuesAt));
+    const catalogue =
+      c.capabilities.includes("operations") &&
+      (!!c.operationsRequestedAt || due(c.nextOperationsAt));
     // The owner waiting on a refresh goes first; otherwise logs keep their pace.
     if (queues && c.queuesRequestedAt) return "queues";
+    if (catalogue && c.operationsRequestedAt) return "catalogue";
     if (c.capabilities.includes("logs") && due(c.nextLogsAt)) return "logs";
-    return queues ? "queues" : undefined;
+    return queues ? "queues" : catalogue ? "catalogue" : undefined;
   }
   function seen(claim: RunnerClaim) {
     const stored = store.get("meta", "runner:status")?.value;
@@ -706,7 +760,7 @@ export function createProjectOperations(
                     keyName: c.projectId,
                     ...cursorOf(c.id),
                   }
-                : kind === "queues"
+                : kind === "queues" || kind === "catalogue"
                   ? { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId }
                   : {
                       ...base,
@@ -1032,6 +1086,47 @@ export function createProjectOperations(
       ),
     };
   }
+  /** A catalogue replaces the last one; a failure keeps what was last read. */
+  function reportCatalogue(
+    c: Connection,
+    b: Extract<RunnerReport, { kind: "catalogue" }>,
+    at: string,
+  ): Partial<Connection> {
+    if (b.outcome === "ok") {
+      const operations = (b.operations ?? []) as Catalogue["operations"];
+      data.catalogues.replace(
+        c.id,
+        { ...(b.sealKey && { sealKey: b.sealKey }), operations },
+        at,
+      );
+      return {
+        operations: {
+          okAt: at,
+          count: operations.length,
+          ...(b.sealKey && { sealKid: b.sealKey.kid }),
+        },
+        operationErrors: 0,
+        operationsRequestedAt: undefined,
+        nextOperationsAt: after(catalogueIntervalMs),
+      };
+    }
+    const errors = (c.operationErrors ?? 0) + 1;
+    return {
+      operations: {
+        ...c.operations,
+        failedAt: c.operations?.failedAt ?? at,
+        error: clip(b.message ?? healthFailure[b.outcome] ?? refusedSignature),
+      },
+      operationErrors: errors,
+      operationsRequestedAt: undefined,
+      nextOperationsAt: after(
+        Math.min(
+          maxBackoff * 4,
+          catalogueIntervalMs * 2 ** Math.max(0, errors - 1),
+        ),
+      ),
+    };
+  }
   /** Keeps a long check's lease, for the runner that still holds it. */
   function renew(connectionId: string, leaseToken: string) {
     return store.transaction(() => {
@@ -1064,6 +1159,8 @@ export function createProjectOperations(
         next = { ...next, ...reportLogs(c, b, at) };
       } else if (b.kind === "queues") {
         next = { ...next, ...reportQueues(c, b, at) };
+      } else if (b.kind === "catalogue") {
+        next = { ...next, ...reportCatalogue(c, b, at) };
       } else {
         const { samples: recorded, ...patch } =
           b.kind === "probe"
@@ -1090,6 +1187,11 @@ export function createProjectOperations(
           !c.capabilities.includes("queues")
         )
           next.queuesRequestedAt = now();
+        if (
+          next.capabilities.includes("operations") &&
+          !c.capabilities.includes("operations")
+        )
+          next.operationsRequestedAt = now();
       }
       store.put("connections", next);
       // What alerts also goes in the activity feed, worded the same.
@@ -1118,6 +1220,8 @@ export function createProjectOperations(
         c.contract?.checkedAt !== next.contract?.checkedAt ||
         c.queues?.okAt !== next.queues?.okAt ||
         queueSource(c)?.state !== queueSource(next)?.state ||
+        c.operations?.okAt !== next.operations?.okAt ||
+        catalogueSource(c)?.state !== catalogueSource(next)?.state ||
         c.testRequestedAt !== next.testRequestedAt ||
         Object.values(next.checks).some(
           (k) => c.checks[k.id]?.state !== k.state,
@@ -1134,6 +1238,7 @@ export function createProjectOperations(
     logs,
     queueItems,
     refreshQueues,
+    catalogues,
     activity,
     health,
     addProbe,

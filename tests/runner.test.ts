@@ -41,6 +41,8 @@ import {
   signWrite,
   contractFormat,
   generateKey,
+  generateSealKey,
+  openValue,
   healthChecks,
   healthProblems,
   healthStatuses,
@@ -621,6 +623,7 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
           OPS_BASE_URL: base,
           OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
           OPS_STATE_FILE: resolve(directory, "state.json"),
+          OPS_SEAL_KEY_FILE: resolve(directory, "seal-key.json"),
         },
         stdio: "ignore",
       },
@@ -640,22 +643,56 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
   assert.deepEqual(read.problems, []);
   assert.deepEqual(read.notes, [
     "Actions weren't sent. Run the checker with --writes against a development app to check them.",
+    "Writes weren't sent. Run the checker with --writes against a development app to check them.",
   ]);
+  // The sealing key's private half stays in its own 0600 file.
+  assert.equal(
+    statSync(resolve(directory, "seal-key.json")).mode & 0o777,
+    0o600,
+  );
   // A development instance, where the checker may act on an item.
   const result = await checkContract({ base, key, writes: true });
   assert.deepEqual(result.problems, []);
   assert.equal(result.outcome, "ok");
-  assert.deepEqual(result.contract?.capabilities, ["health", "logs", "queues"]);
+  assert.deepEqual(result.contract?.capabilities, [
+    "health",
+    "logs",
+    "queues",
+    "operations",
+  ]);
   assert.equal(result.notes, undefined);
   const decide = (idempotencyKey: string) =>
     fetch(`${base}/queues/duplicates/items/pair-2/actions/reject`, {
       method: "POST",
       headers: {
         "Idempotency-Key": idempotencyKey,
-        Authorization: `Bearer ${signWrite(key, base, "/queues/duplicates/items/pair-2/actions/reject", idempotencyKey)}`,
+        Authorization: `Bearer ${signWrite(key, base, "/queues/duplicates/items/pair-2/actions/reject", idempotencyKey, "{}")}`,
       },
       body: "{}",
     }).then((r) => r.json());
+  // An operation's answer is kept with its key through the crash too: the
+  // token it minted comes back the same, still sealed, never in plaintext.
+  const seal = generateSealKey();
+  const mintBody = JSON.stringify({
+    input: { account: 1 },
+    seal: { kty: seal.kty, crv: seal.crv, x: seal.x },
+  });
+  const mint = (idempotencyKey: string, body = mintBody) =>
+    fetch(`${base}/operations/tokens.mint`, {
+      method: "POST",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+        Authorization: `Bearer ${signWrite(key, base, "/operations/tokens.mint", idempotencyKey, body)}`,
+      },
+      body,
+    }).then((r) => r.json());
+  const minted = await mint("m-1");
+  assert.equal(minted.result, "done", JSON.stringify(minted));
+  const token = openValue(seal, minted.output.token);
+  assert.match(token, /^ref_/);
+  assert.ok(
+    !readFileSync(resolve(directory, "state.json"), "utf8").includes(token),
+  );
   assert.deepEqual(await decide("k-1"), { result: "done" });
   const page = async (query = "") => {
     const r = await fetch(`${base}/logs${query}`, {
@@ -674,6 +711,11 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
   // A key resent after the crash gets the answer it got, and acts no more.
   assert.deepEqual(await decide("k-1"), { result: "done" });
   assert.deepEqual(await decide("k-2"), { result: "already_done" });
+  assert.deepEqual(await mint("m-1"), minted);
+  assert.equal(
+    (await mint("m-1", mintBody.replace("1", "2"))).result,
+    "conflict",
+  );
   assert.ok(after.lines.length, "Its start after the crash is new");
   const all = await page();
   assert.deepEqual(all.lines.slice(0, before.lines.length), before.lines);
@@ -710,6 +752,7 @@ test("the Go reference implementation passes the checker", async (t) => {
         OPS_BASE_URL: base,
         OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
         OPS_STATE_FILE: resolve(directory, "state.json"),
+        OPS_SEAL_KEY_FILE: resolve(directory, "seal-key.json"),
       },
       stdio: "ignore",
       detached: true,
@@ -728,7 +771,12 @@ test("the Go reference implementation passes the checker", async (t) => {
   const result = await checkContract({ base, key, writes: true });
   assert.deepEqual(result.problems, []);
   assert.deepEqual(result.notes, undefined);
-  assert.deepEqual(result.contract?.capabilities, ["health", "logs", "queues"]);
+  assert.deepEqual(result.contract?.capabilities, [
+    "health",
+    "logs",
+    "queues",
+    "operations",
+  ]);
 });
 
 test("check.mjs runs from the command line, including after being copied", () => {

@@ -14,6 +14,7 @@ import type {
 import { logFloors, logLevelName } from "../shared/operations.ts";
 import { api } from "./ui.tsx";
 import { Activity, Queues } from "./OperationsQueues.tsx";
+import { Catalogue } from "./OperationsCatalogue.tsx";
 
 const healthWords: Record<OperationsHealth, string> = {
   ok: "Production healthy",
@@ -294,12 +295,12 @@ function MakeOperable({
 }: {
   project: Project;
   /** For an app already connected: only this is new. */
-  adding?: "logs" | "queues";
+  adding?: "logs" | "queues" | "operations";
   start: (body: {
     baseUrl?: string;
     repositoryId?: string;
     requestId: string;
-    adding?: "logs" | "queues";
+    adding?: "logs" | "queues" | "operations";
   }) => Promise<void>;
   cancel: () => void;
 }) {
@@ -319,7 +320,14 @@ function MakeOperable({
         });
       }}
     >
-      {adding === "queues" ? (
+      {adding === "operations" ? (
+        <p className="hint">
+          A Build session adds actions to the app: what its admins can do, such
+          as changing a setting or creating an account, each with a form. Reads
+          run at once; nothing is ever written without your passkey, and secrets
+          you type go sealed to the app alone.
+        </p>
+      ) : adding === "queues" ? (
         <p className="hint">
           A Build session adds queues to the app: the decisions it asks its
           admins to make, such as duplicates to merge, with the actions each
@@ -735,10 +743,12 @@ export function Operations({
     [error, setError] = useState(""),
     // Apart from loading, so the next refresh doesn't clear why a change failed.
     [actionError, setActionError] = useState(""),
-    [adding, setAdding] = useState<"probe" | "operable" | "logs" | "queues">(),
-    [showing, setShowing] = useState<"overview" | "logs" | "queues">(
-      "overview",
-    );
+    [adding, setAdding] = useState<
+      "probe" | "operable" | "logs" | "queues" | "operations"
+    >(),
+    [showing, setShowing] = useState<
+      "overview" | "logs" | "queues" | "actions"
+    >("overview");
   const load = () =>
     api<OperationsOverview>(`/projects/${project.id}/operations`).then(
       (value) => {
@@ -776,17 +786,33 @@ export function Operations({
   const canAddLogs = settled && !app!.capabilities.includes("logs");
   const canAddQueues =
     settled && !canAddLogs && !app!.capabilities.includes("queues");
+  const canAddOperations =
+    settled &&
+    !canAddLogs &&
+    !canAddQueues &&
+    !app!.capabilities.includes("operations");
   const hasLogs = !!overview?.logs.length;
   const hasQueues = !!overview?.queues.length;
-  const views = (["overview", "logs", "queues"] as const).filter(
+  const hasActions = !!overview?.catalogues.length;
+  const views = (["overview", "logs", "queues", "actions"] as const).filter(
     (view) =>
       view === "overview" ||
       (view === "logs" && hasLogs) ||
-      (view === "queues" && hasQueues),
+      (view === "queues" && hasQueues) ||
+      (view === "actions" && hasActions),
   );
   const shown = views.includes(showing as never) ? showing : "overview";
-  const waiting =
-    overview?.batches.filter((b) => b.status === "proposed").length ?? 0;
+  const queueBatches =
+    overview?.batches.filter((b) => b.kind !== "operations") ?? [];
+  const actionBatches =
+    overview?.batches.filter((b) => b.kind === "operations") ?? [];
+  const waitingQueues = queueBatches.filter(
+    (b) => b.status === "proposed",
+  ).length;
+  const waitingActions = actionBatches.filter(
+    (b) => b.status === "proposed",
+  ).length;
+  const waiting = waitingQueues + waitingActions;
   return (
     <div className="operations">
       {(actionError || error) && (
@@ -811,8 +837,10 @@ export function Operations({
                   {view === "logs"
                     ? "Logs"
                     : view === "queues"
-                      ? `Queues${waiting ? ` (${waiting})` : ""}`
-                      : "Overview"}
+                      ? `Queues${waitingQueues ? ` (${waitingQueues})` : ""}`
+                      : view === "actions"
+                        ? `Actions${waitingActions ? ` (${waitingActions})` : ""}`
+                        : "Overview"}
                 </button>
               ))}
             </nav>
@@ -824,7 +852,16 @@ export function Operations({
             <Queues
               project={project}
               sources={overview.queues}
-              batches={overview.batches}
+              batches={queueBatches}
+              open={open}
+              changed={() => void load()}
+            />
+          )}
+          {shown === "actions" && (
+            <Catalogue
+              project={project}
+              sources={overview.catalogues}
+              batches={actionBatches}
               open={open}
               changed={() => void load()}
             />
@@ -836,13 +873,25 @@ export function Operations({
                 {waiting === 1
                   ? "A batch is waiting for you to apply it."
                   : `${waiting} batches are waiting for you to apply them.`}{" "}
-                <button
-                  type="button"
-                  className="link"
-                  onClick={() => setShowing("queues")}
-                >
-                  Open Queues
-                </button>
+                {!!waitingQueues && (
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => setShowing("queues")}
+                  >
+                    Open Queues
+                  </button>
+                )}
+                {!!waitingQueues && !!waitingActions && " · "}
+                {!!waitingActions && (
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => setShowing("actions")}
+                  >
+                    Open Actions
+                  </button>
+                )}
               </p>
             )}
             <Signals overview={overview} />
@@ -879,7 +928,8 @@ export function Operations({
               />
             ) : adding === "operable" ||
               adding === "logs" ||
-              adding === "queues" ? (
+              adding === "queues" ||
+              adding === "operations" ? (
               <MakeOperable
                 project={project}
                 adding={adding === "operable" ? undefined : adding}
@@ -915,6 +965,15 @@ export function Operations({
                     onClick={() => setAdding("queues")}
                   >
                     Add queues
+                  </button>
+                )}
+                {canAddOperations && (
+                  <button
+                    type="button"
+                    disabled={!project.repositories.length}
+                    onClick={() => setAdding("operations")}
+                  >
+                    Add actions
                   </button>
                 )}
                 {!app && (

@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { createPasskeys, PasskeyRefused } from "../server/runner-passkeys.ts";
 import { runPasskey } from "../server/runner-core.ts";
 import { applyStatement } from "../shared/operations.ts";
+import { bodyHash } from "../docs/operations/check.mjs";
 import { passkeyRequest, softwarePasskey } from "./passkey-fixture.ts";
 
 const origin = "https://work.example.com";
@@ -228,32 +229,63 @@ test("a batch approval runs once: a restart resumes it, a replay is refused", (t
   const phone = softwarePasskey(origin);
   enroll(passkeys, phone);
   const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  // Each request by its path and the hash of its exact body; "leave" sends
+  // nothing, so the browser doesn't list it.
+  const request = (index: number, path: string, body: string) => ({
+    index,
+    path,
+    bdh: bodyHash(body),
+  });
+  const merge = request(
+    0,
+    "/queues/duplicates/items/pair-1/actions/merge",
+    '{"reason":"Same"}',
+  );
+  const reject = request(
+    2,
+    "/queues/duplicates/items/pair-3/actions/reject",
+    "{}",
+  );
   const batch = {
     batchId: "batch-1",
     baseUrl: "https://app.example.com/ops",
-    queue: "duplicates",
-    items: [
-      { index: 0, itemId: "pair-1", action: "merge" },
-      { index: 1, itemId: "pair-2", action: "leave" },
-      { index: 2, itemId: "pair-3", action: "reject" },
-    ],
+    items: [merge, reject],
     expiresAt,
   };
   const statement = applyStatement(batch);
-  // "leave" sends nothing, so it isn't signed for.
   assert.ok(!statement.includes("pair-2"));
+  assert.match(statement, /"format":"workbench-apply\/2"/);
   const approval = { ...phone.sign(statement), expiresAt };
-  // Any change to what would run fails the signature.
+  // Any change to what would run fails the signature: another action, another
+  // body for the same action, another address, batch or request.
   for (const changed of [
     {
       ...batch,
-      items: [{ index: 0, itemId: "pair-1", action: "reject" }, batch.items[2]],
+      items: [
+        request(0, "/queues/duplicates/items/pair-1/actions/reject", "{}"),
+        reject,
+      ],
+    },
+    {
+      ...batch,
+      items: [
+        request(
+          0,
+          "/queues/duplicates/items/pair-1/actions/merge",
+          '{"reason":"Changed"}',
+        ),
+        reject,
+      ],
     },
     { ...batch, baseUrl: "https://elsewhere.example.com/ops" },
     { ...batch, batchId: "batch-2" },
+    { ...batch, sealKey: "x".repeat(43) },
     {
       ...batch,
-      items: [...batch.items, { index: 3, itemId: "pair-4", action: "merge" }],
+      items: [
+        ...batch.items,
+        request(3, "/operations/accounts.delete", '{"input":{"account":1}}'),
+      ],
     },
   ])
     refused(
@@ -343,8 +375,13 @@ test("the application can't pick an owner with no passkeys to enroll one of its 
   const statement = applyStatement({
     batchId: "b",
     baseUrl: "https://app.example.com/ops",
-    queue: "q",
-    items: [{ index: 0, itemId: "i", action: "merge" }],
+    items: [
+      {
+        index: 0,
+        path: "/queues/q/items/i/actions/merge",
+        bdh: bodyHash("{}"),
+      },
+    ],
     expiresAt,
   });
   refused(

@@ -5,11 +5,14 @@
 import {
   applyStatement,
   approvalLifetimeMs,
+  itemPath,
   passkeyStatement,
+  type OpsBatchView,
   type PasskeyAssertion,
   type PasskeyPurpose,
   type PasskeyRegistration,
 } from "../shared/operations.ts";
+import { sha256 } from "./seal.ts";
 
 const b64u = (value: ArrayBuffer | Uint8Array) => {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
@@ -69,19 +72,35 @@ export async function preparePasskey(
     requestId,
   };
 }
-/** What applying a batch signs: every action it sends, and where. */
-export async function prepareApply(batch: {
-  id: string;
-  baseUrl: string;
-  queue: string;
-  items: { itemId: string; action: string }[];
-}): Promise<Prepared> {
+/**
+ * What applying a batch signs: every request it sends, by its path and the
+ * hash of its exact body, and where. `bodies` has one per item, "" for one
+ * left queued, which sends nothing and isn't signed.
+ */
+export async function prepareApply(
+  batch: Pick<OpsBatchView, "id" | "baseUrl" | "kind" | "queue" | "items">,
+  bodies: string[],
+  sealKey?: string,
+): Promise<Prepared> {
   const expiresAt = expiry();
+  const items = await Promise.all(
+    batch.items.flatMap((item, index) =>
+      item.action === "leave"
+        ? []
+        : [
+            sha256(bodies[index]).then((bdh) => ({
+              index,
+              path: itemPath(batch, item),
+              bdh,
+            })),
+          ],
+    ),
+  );
   const statement = applyStatement({
     batchId: batch.id,
     baseUrl: batch.baseUrl,
-    queue: batch.queue,
-    items: batch.items.map((item, index) => ({ ...item, index })),
+    items,
+    ...(sealKey && { sealKey }),
     expiresAt,
   });
   return {

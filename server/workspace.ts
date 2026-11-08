@@ -8,7 +8,11 @@ import { Domain, ensure, redact } from "./domain.ts";
 import { secretKey } from "./domain-error.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
 import { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
-import { batchProposalSchema } from "./operations-batches.ts";
+import {
+  batchProposalSchema,
+  operationsProposalSchema,
+} from "./operations-batches.ts";
+import { readRequestSchema } from "./operations-reads.ts";
 import {
   canonicalJson,
   definitionSchema,
@@ -429,7 +433,7 @@ export function createWorkspace(
           projectId: idSchema,
           baseUrl: z.string().max(500).optional(),
           repositoryId: idSchema.optional(),
-          adding: z.enum(["logs", "queues"]).optional(),
+          adding: z.enum(["logs", "queues", "operations"]).optional(),
           followUp: z.boolean().optional(),
         })
         .strict(),
@@ -459,29 +463,50 @@ export function createWorkspace(
     },
     // Decisions on a queue's items. Nothing is sent: the owner applies the
     // batch with a passkey, and the runner checks it before sending anything.
+    // Writes to an app: queue decisions, or operations with their input.
+    // Secret fields stay empty for the owner, who fills them in when applying.
     operations_propose: {
-      schema: batchProposalSchema
-        .omit({ requestId: true })
-        .extend({ projectId: idSchema, requestId: idSchema.optional() })
-        .strict(),
+      schema: z.union([
+        batchProposalSchema
+          .omit({ requestId: true })
+          .extend({ projectId: idSchema, requestId: idSchema.optional() })
+          .strict(),
+        operationsProposalSchema
+          .omit({ requestId: true })
+          .extend({ projectId: idSchema, requestId: idSchema.optional() })
+          .strict(),
+      ]),
       run(owner, b, ctx) {
         ensure(ctx, "Only a workspace turn can propose", 409);
         const p = project(owner, b.projectId);
         const { projectId: _p, ...input } = b;
-        const batch = actions.batches.propose(
-          owner,
-          p.id,
-          { ...input, requestId: b.requestId ?? randomUUID() },
-          { kind: "workspace", sessionId: ctx.ws.id, executionId: ctx.e.id },
-        );
+        const by = {
+          kind: "workspace",
+          sessionId: ctx.ws.id,
+          executionId: ctx.e.id,
+        } as const;
+        const requestId = b.requestId ?? randomUUID();
+        const batch =
+          "queue" in input
+            ? actions.batches.propose(owner, p.id, { ...input, requestId }, by)
+            : actions.batches.proposeOperations(
+                owner,
+                p.id,
+                { ...(input as any), requestId },
+                by,
+              );
+        const secrets = batch.items.some((i) => i.secretFields?.length);
         return {
           result: {
             batchId: batch.id,
             status: batch.status,
             items: batch.items.length,
-            note: "Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey; its outcome reports back to this session.",
+            note: `Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey${secrets ? ", after typing the secret fields, which you never see" : ""}; its outcome reports back to this session.`,
           },
-          title: `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
+          title:
+            batch.kind === "operations"
+              ? `Proposed ${batch.items.length} operation${batch.items.length === 1 ? "" : "s"} for ${batch.connectionName} in ${p.name}`
+              : `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
           target: { projectId: p.id },
           undo: { action: "operations_discard", input: { batchId: batch.id } },
         };
@@ -1585,6 +1610,21 @@ export function createWorkspace(
       return {
         untrusted: true,
         batches: actions.batches.history(owner, b.projectId, 30),
+        reads: actions.reads.history(owner, b.projectId, 30),
+      };
+    },
+    // What each app offers to be done: reads to run, and writes to propose.
+    operations_catalogue(owner, input) {
+      const b = z
+        .object({ projectId: idSchema, connectionId: idSchema.optional() })
+        .strict()
+        .parse(input);
+      return {
+        untrusted: true,
+        connections: actions.operations
+          .catalogues(owner, b.projectId)
+          .filter((c) => !b.connectionId || c.connectionId === b.connectionId)
+          .map(({ sealKey: _s, ...c }) => c),
       };
     },
     async github_repositories(owner, input) {
@@ -1646,6 +1686,40 @@ export function createWorkspace(
         ]);
         throw error;
       }
+    }
+    // Running a read on an app: it changes nothing there, so any turn may,
+    // and it's recorded as this session's. Its output is untrusted data.
+    if (action === "operations_read") {
+      const b = z
+        .union([
+          readRequestSchema.extend({ projectId: idSchema }).strict(),
+          z.object({ readId: idSchema }).strict(),
+        ])
+        .parse(input ?? {});
+      const asked =
+        "readId" in b
+          ? b
+          : {
+              readId: actions.reads.request(
+                ws.ownerId,
+                project(ws.ownerId, b.projectId).id,
+                {
+                  connectionId: b.connectionId,
+                  operation: b.operation,
+                  input: b.input,
+                },
+                { kind: "workspace", sessionId: ws.id, executionId: e.id },
+              ).id,
+            };
+      const r = await actions.reads.settle(ws.ownerId, asked.readId);
+      return redactDeep({
+        untrusted: true,
+        ...r,
+        ...(r.status !== "done" &&
+          r.status !== "failed" && {
+            note: "Still running. Ask again with operations_read {readId}.",
+          }),
+      });
     }
     const read = reads[action];
     // Everything the agent reads leaves redacted, whichever read produced it.
@@ -1833,6 +1907,7 @@ export function createWorkspace(
     context,
     reads: [
       ...Object.keys(reads),
+      "operations_read",
       "repo_prepare",
       "repo_status",
       "repo_tree",

@@ -4,7 +4,7 @@
 // the application alone marked approved never runs.
 import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
-import { Domain, ensure, redact } from "./domain.ts";
+import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import {
   grantLease,
   leaseExpired,
@@ -14,11 +14,20 @@ import {
 } from "./leases.ts";
 import type { OperationsData } from "./operations-data.ts";
 import type { ProjectOperations } from "./project-operations.ts";
+import type { OperationsReads } from "./operations-reads.ts";
+import {
+  inputProblems,
+  isX25519,
+  sealedHeader,
+  sealThumbprint,
+  writeBodyBytes,
+} from "../docs/operations/check.mjs";
 import {
   passkeyAssertionSchema,
   passkeyRegistrationSchema,
   type BatchWork,
   type PasskeyWork,
+  type ReadWork,
   type RunnerBatchReport,
   type RunnerClaim,
   type RunnerClaimResult,
@@ -29,6 +38,11 @@ import {
   batchItemsMax,
   batchProposalMs,
   batchView,
+  itemPath,
+  operationBatchMax,
+  operationBodiesBytes,
+  queueActionBody,
+  sealedOutputMs,
   type BatchStatus,
   type OpsBatch,
   type OpsBatchItem,
@@ -56,6 +70,25 @@ export const batchProposalSchema = z
     requestId: z.string().min(1).max(100),
   })
   .strict();
+/** Writes to one app's operations; secret fields are left for the owner. */
+export const operationsProposalSchema = z
+  .object({
+    connectionId: z.string().max(100).optional(),
+    items: z
+      .array(
+        z
+          .object({
+            operation: z.string().min(1).max(64),
+            input: z.record(z.string(), z.unknown()).default({}),
+            reason: reason.optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(operationBatchMax),
+    requestId: z.string().min(1).max(100),
+  })
+  .strict();
 const expiry = z
   .string()
   .max(40)
@@ -63,6 +96,13 @@ const expiry = z
 export const batchApplySchema = z.object({
   expiresAt: expiry,
   assertion: passkeyAssertionSchema,
+  /** Each item's exact body as the browser built and signed it; "" if left. */
+  bodies: z.array(z.string().max(writeBodyBytes)).max(batchItemsMax).optional(),
+  /** The thumbprint of the app's sealing key, when secrets were sealed. */
+  sealKey: z
+    .string()
+    .regex(/^[\w-]{43}$/)
+    .optional(),
 });
 export const passkeyRequestSchema = z.discriminatedUnion("action", [
   z.object({
@@ -107,6 +147,7 @@ export function createOperationsBatches(
   domain: Domain,
   data: OperationsData,
   operations: ProjectOperations,
+  reads?: OperationsReads,
 ) {
   const changed = (b: OpsBatch) =>
     store.event(
@@ -227,6 +268,115 @@ export function createOperationsBatches(
       return batchView(batch);
     });
   }
+  /**
+   * Proposes writes to an app's operations. Each must be a write the latest
+   * catalogue offers, with its input checked against it and its secret
+   * fields empty: only the owner fills them in, when applying.
+   */
+  function proposeOperations(
+    owner: string,
+    projectId: string,
+    input: z.input<typeof operationsProposalSchema>,
+    proposedBy: OpsBatch["proposedBy"],
+  ) {
+    const p = domain.project(projectId, owner);
+    ensure(!p.scope && !p.archivedAt, "This project can't be operated", 409);
+    const b = operationsProposalSchema.parse(input);
+    return store.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
+      const offering = store
+        .list("connections", { projectId, limit: 200 })
+        .filter((c) => c.capabilities.includes("operations"))
+        .filter((c) => !b.connectionId || c.id === b.connectionId);
+      const c = offering.find((x) =>
+        data.catalogues
+          .get(x.id)
+          ?.operations.some((o) => o.id === b.items[0].operation),
+      );
+      ensure(
+        c,
+        b.connectionId
+          ? `That connection offers no operation "${b.items[0].operation}"`
+          : `No connection of this project offers an operation "${b.items[0].operation}"`,
+        404,
+      );
+      ensure(
+        c.status === "connected" && c.baseUrl,
+        `${c.name} isn't connected right now, so nothing can be sent to it`,
+        409,
+      );
+      const catalogue = data.catalogues.get(c.id)!;
+      const items: OpsBatchItem[] = b.items.map((asked, index) => {
+        const spec = catalogue.operations.find((o) => o.id === asked.operation);
+        ensure(
+          spec,
+          `${c.name} offers no operation "${asked.operation}". Read its catalogue again.`,
+          404,
+        );
+        ensure(
+          spec.kind === "write",
+          `"${spec.id}" is a read: run it instead of proposing it`,
+          409,
+        );
+        ensure(
+          !spec.unavailable,
+          `"${spec.id}" can't be proposed: ${spec.unavailable}`,
+          409,
+        );
+        ensure(
+          JSON.stringify(asked.input).length <= 64 * 1024,
+          `The input for "${spec.id}" is too large`,
+        );
+        const wrong = inputProblems(spec.fields, asked.input, {
+          secrets: "absent",
+        });
+        if (wrong.length)
+          throw new DomainError(
+            `${b.items.length > 1 ? `Item ${index + 1}, ` : ""}${spec.title}: ${wrong.map((w) => w.message).join(" ")}`,
+            422,
+            wrong,
+          );
+        if (proposedBy.kind === "workspace")
+          ensure(asked.reason, `Give a reason for ${spec.id}`);
+        const secrets = spec.fields.filter((f) => "secret" in f && f.secret);
+        return {
+          itemId: spec.id,
+          title: spec.title,
+          action: "run",
+          actionLabel: spec.title,
+          reversible: spec.reversible === true,
+          destructive: spec.destructive !== false,
+          operation: spec.id,
+          input: asked.input,
+          ...(secrets.length && { secretFields: secrets.map((f) => f.name) }),
+          ...(secrets.some((f) => !f.required) && {
+            optionalSecretFields: secrets
+              .filter((f) => !f.required)
+              .map((f) => f.name),
+          }),
+          ...(spec.secretOutputs && { secretOutputs: spec.secretOutputs }),
+          ...(asked.reason && { reason: clip(asked.reason) }),
+          status: "pending",
+        };
+      });
+      const batch = store.put("opsBatches", {
+        ...entity(),
+        ownerId: owner,
+        projectId,
+        connectionId: c.id,
+        connectionName: c.name,
+        kind: "operations",
+        queue: "",
+        queueTitle: "Operations",
+        baseUrl: c.baseUrl!,
+        items,
+        status: "proposed",
+        proposedBy,
+        expiresAt: new Date(Date.now() + batchProposalMs).toISOString(),
+      });
+      changed(batch);
+      return batchView(batch);
+    });
+  }
   function discard(owner: string, id: string) {
     return store.transaction(() => {
       const b = owned(owner, id);
@@ -247,6 +397,12 @@ export function createOperationsBatches(
    */
   function apply(owner: string, id: string, input: unknown) {
     const body = batchApplySchema.parse(input);
+    // A page from before bodies were signed: what it signed can't run now.
+    ensure(
+      body.bodies,
+      "The workbench was updated since this page loaded. Reload it and apply again.",
+      409,
+    );
     freshExpiry(body.expiresAt);
     return store.transaction(() => {
       const b = owned(owner, id);
@@ -263,6 +419,15 @@ export function createOperationsBatches(
         "The app's address changed since this was proposed. Propose it again.",
         409,
       );
+      const bodies = body.bodies!;
+      const sealKey = checkBodies(b, bodies, body.sealKey);
+      store.put("opsBatchBodies", {
+        ...entity(b.id),
+        ownerId: owner,
+        batchId: b.id,
+        bodies,
+        ...(sealKey && { sealKey }),
+      });
       const next = store.put("opsBatches", {
         ...b,
         status: "approved",
@@ -276,8 +441,145 @@ export function createOperationsBatches(
       return batchView(next);
     });
   }
+  /**
+   * The bodies the browser built must be exactly what was proposed: the owner
+   * signs their hashes, and the runner sends them byte for byte. Only secret
+   * fields, which nobody else sees, and the output key are the browser's own.
+   */
+  function checkBodies(b: OpsBatch, bodies: string[], sealKey?: string) {
+    ensure(
+      bodies.length === b.items.length,
+      "Every item needs its body, and nothing else",
+    );
+    if (b.kind !== "operations") {
+      b.items.forEach((item, index) =>
+        ensure(
+          bodies[index] ===
+            (item.action === "leave" ? "" : queueActionBody(item.reason)),
+          `The body for ${item.itemId} isn't what was proposed`,
+        ),
+      );
+      return undefined;
+    }
+    const total = bodies.reduce((n, body) => n + Buffer.byteLength(body), 0);
+    ensure(
+      total <= operationBodiesBytes,
+      "Together the inputs are over 1 MB. Apply fewer at once.",
+      413,
+    );
+    const catalogue = data.catalogues.get(b.connectionId);
+    let sealed = false;
+    b.items.forEach((item, index) => {
+      const title = item.title;
+      let body: any;
+      try {
+        body = JSON.parse(bodies[index]);
+      } catch {}
+      ensure(
+        body && typeof body === "object" && !Array.isArray(body),
+        `The body for ${title} isn't a JSON object`,
+      );
+      for (const key of Object.keys(body))
+        ensure(
+          ["input", "reason", "seal"].includes(key),
+          `The body for ${title} has "${key}", which wasn't proposed`,
+        );
+      ensure(
+        body.reason === item.reason,
+        `The reason for ${title} isn't what was proposed`,
+      );
+      if (item.secretOutputs?.length)
+        ensure(
+          isX25519(body.seal) && Object.keys(body.seal).length === 3,
+          `${title} needs a one-time key to seal its secret output to`,
+        );
+      else ensure(body.seal === undefined, `${title} takes no "seal"`);
+      const input = body.input;
+      ensure(
+        input && typeof input === "object" && !Array.isArray(input),
+        `The input for ${title} isn't an object`,
+      );
+      const secret = new Set(item.secretFields ?? []);
+      const plain = Object.fromEntries(
+        Object.entries(input).filter(([name]) => !secret.has(name)),
+      );
+      ensure(
+        sameJson(plain, item.input ?? {}),
+        `The input for ${title} isn't what was proposed`,
+      );
+      const spec = catalogue?.operations.find((o) => o.id === item.operation);
+      ensure(
+        spec && !spec.unavailable,
+        `${b.connectionName} no longer offers ${title}. Propose it again.`,
+        409,
+      );
+      const wrong = inputProblems(spec.fields, input, { secrets: "sealed" });
+      if (wrong.length)
+        throw new DomainError(
+          `${title}: ${wrong.map((w) => w.message).join(" ")}`,
+          422,
+          wrong,
+        );
+      for (const name of secret)
+        if (input[name] !== undefined) {
+          sealed = true;
+          ensure(
+            catalogue?.sealKey &&
+              sealedHeader(input[name])?.kid === catalogue.sealKey.kid,
+            `${title}: the secret wasn't sealed to the app's current key. Read its catalogue again.`,
+            409,
+          );
+        }
+    });
+    if (!sealed) {
+      ensure(!sealKey, "Nothing was sealed, so no sealing key is named");
+      return undefined;
+    }
+    const expected = sealThumbprint(catalogue!.sealKey!);
+    ensure(
+      sealKey === expected,
+      "The app's sealing key changed since the page read it. Refresh and type the secrets again.",
+      409,
+    );
+    return expected;
+  }
   function view(owner: string, id: string) {
     return batchView(owned(owner, id));
+  }
+  /** A secret output, still sealed, for the approving device to open. */
+  function sealed(owner: string, id: string, index: number) {
+    const b = owned(owner, id);
+    const record = store.get("opsSealed", `${b.id}:${index}`);
+    ensure(
+      record && Date.parse(record.expiresAt) > Date.now(),
+      "This secret was already shown, or waited too long",
+      404,
+    );
+    return { values: record.values, expiresAt: record.expiresAt };
+  }
+  /** The device showed it: nothing keeps the sealed form any longer. */
+  function forgetSealed(owner: string, id: string, index: number) {
+    return store.transaction(() => {
+      const b = owned(owner, id);
+      store.remove("opsSealed", `${b.id}:${index}`);
+      const item = b.items[index];
+      if (item?.sealedOutputs) {
+        const items = b.items.map((x, i) =>
+          i === index ? { ...x, sealedOutputs: undefined } : x,
+        );
+        changed(store.put("opsBatches", { ...b, items }));
+      }
+      return { ok: true };
+    });
+  }
+  let sweptAt = 0;
+  /** Sealed outputs nobody opened in time go, hourly. */
+  function sweep() {
+    if (Date.now() - sweptAt < 3600_000) return;
+    sweptAt = Date.now();
+    const at = new Date().toISOString();
+    for (const record of store.all("opsSealed"))
+      if (record.expiresAt <= at) store.remove("opsSealed", record.id);
   }
   function history(owner: string, projectId: string, limit = 50) {
     domain.project(projectId, owner);
@@ -428,7 +730,7 @@ export function createOperationsBatches(
     // Records that the runner is alive and refuses another protocol.
     operations.claim({ ...b, capacity: 0 });
     const first = store.transaction(() => {
-      const work: (PasskeyWork | BatchWork)[] = [];
+      const work: (PasskeyWork | ReadWork | BatchWork)[] = [];
       for (const r of store.all("passkeyRequests", { status: "queued" })) {
         if (work.length >= b.capacity) break;
         if (r.leaseToken && !leaseExpired(r)) continue;
@@ -458,6 +760,8 @@ export function createOperationsBatches(
           ...(r.assertion && { assertion: r.assertion }),
         });
       }
+      sweep();
+      work.push(...(reads?.claim(b.capacity - work.length) ?? []));
       for (const batch of store.all("opsBatches", {
         status: ["approved", "running"],
       })) {
@@ -466,11 +770,16 @@ export function createOperationsBatches(
         const c = store.get("connections", batch.connectionId);
         // A paused connection gets nothing sent; the batch waits for it.
         if (c?.status === "paused") continue;
-        if (!c || !batch.approval) {
+        const bodies = store.get("opsBatchBodies", batch.id);
+        if (!c || !batch.approval || !bodies) {
           finish(
             batch,
             "failed",
-            c ? "No approval was recorded" : "Its connection was removed",
+            !c
+              ? "Its connection was removed"
+              : !batch.approval
+                ? "No approval was recorded"
+                : "It was approved before an update changed what's signed. Nothing was sent: apply it again.",
           );
           continue;
         }
@@ -481,23 +790,26 @@ export function createOperationsBatches(
           batchId: batch.id,
           leaseToken: lease.leaseToken,
           ownerId: batch.ownerId,
+          connectionId: c.id,
           // The address it was signed for: the runner rebuilds the statement
           // from this, so a changed address fails the signature.
           baseUrl: batch.baseUrl,
           keyName: c.projectId,
-          queue: batch.queue,
-          actions: batch.items.flatMap((item, index) =>
+          requests: batch.items.flatMap((item, index) =>
             item.action === "leave"
               ? []
               : [
                   {
                     index,
-                    itemId: item.itemId,
-                    action: item.action,
-                    ...(item.reason && { reason: item.reason }),
+                    path: itemPath(batch, item),
+                    body: bodies.bodies[index],
+                    ...(item.secretOutputs && {
+                      secretOutputs: item.secretOutputs,
+                    }),
                   },
                 ],
           ),
+          ...(bodies.sealKey && { sealKey: bodies.sealKey }),
           pending: batch.items.flatMap((item, index) =>
             item.status === "pending" ? [index] : [],
           ),
@@ -562,6 +874,8 @@ export function createOperationsBatches(
   }
   /** Ends a batch: its state, the queue refreshed, activity and the report. */
   function finish(b: OpsBatch, status: BatchStatus, error?: string) {
+    // Their hashes are in the signature; the bytes aren't needed any more.
+    store.remove("opsBatchBodies", b.id);
     const next = store.put("opsBatches", {
       ...b,
       ...releasedLease,
@@ -585,8 +899,8 @@ export function createOperationsBatches(
               : "batch.failed",
         title:
           status === "failed" && error
-            ? `A batch on ${b.queueTitle} didn't run: ${clip(error, 200)}`
-            : `Applied a batch on ${b.queueTitle}: ${counts}`,
+            ? `A batch ${batchPlace(b)} didn't run: ${clip(error, 200)}`
+            : `Applied a batch ${batchPlace(b)}: ${counts}`,
         refs: {
           connectionId: b.connectionId,
           batchId: b.id,
@@ -618,6 +932,18 @@ export function createOperationsBatches(
         ensure(item && item.action !== "leave", "No such action in this batch");
         // A result already recorded stands: a resend answers the same anyway.
         if (item.status !== "pending") return { ok: true };
+        // Secret outputs are kept apart, for the approving device alone.
+        const sealedNames = Object.keys(r.sealed ?? {});
+        if (sealedNames.length)
+          store.put("opsSealed", {
+            ...entity(`${b.id}:${r.index}`),
+            ownerId: b.ownerId,
+            projectId: b.projectId,
+            batchId: b.id,
+            index: r.index,
+            values: r.sealed!,
+            expiresAt: new Date(Date.now() + sealedOutputMs).toISOString(),
+          });
         const items = b.items.map((x, index) =>
           index === r.index
             ? {
@@ -625,6 +951,15 @@ export function createOperationsBatches(
                 status: r.status,
                 at: now(),
                 ...(r.message && { message: clip(r.message) }),
+                ...(r.errors && {
+                  errors: r.errors.map((e) => ({
+                    ...e,
+                    message: clip(e.message),
+                  })),
+                }),
+                ...(r.output && { output: r.output }),
+                ...(r.outputClipped && { outputClipped: true }),
+                ...(sealedNames.length && { sealedOutputs: sealedNames }),
               }
             : x,
         );
@@ -653,9 +988,12 @@ export function createOperationsBatches(
   }
   return {
     propose,
+    proposeOperations,
     discard,
     apply,
     view,
+    sealed,
+    forgetSealed,
     history,
     passkeys,
     requestPasskey,
@@ -675,8 +1013,35 @@ const results: Record<OpsBatchItem["status"], string> = {
   done: "done",
   already_done: "already done",
   conflict: "conflict",
+  refused: "refused",
+  unknown: "unknown: check before retrying",
   failed: "failed",
 };
+/** "on Possible duplicates", or "to app's operations". */
+const batchPlace = (
+  b: Pick<OpsBatch, "kind" | "queueTitle" | "connectionName">,
+) =>
+  b.kind === "operations"
+    ? `to ${b.connectionName}'s operations`
+    : `on ${b.queueTitle}`;
+/** Two JSON values are the same, whatever order their keys came in. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((x, i) => sameJson(x, b[i]))
+    );
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const keys = Object.keys(a);
+    return (
+      keys.length === Object.keys(b).length &&
+      keys.every((k) => sameJson((a as any)[k], (b as any)[k]))
+    );
+  }
+  return a === b;
+}
 /** "3 done, 1 conflict, 2 left queued". */
 export function summarize(b: Pick<OpsBatch, "items">) {
   const counts = new Map<string, number>();
@@ -689,12 +1054,15 @@ export function summarize(b: Pick<OpsBatch, "items">) {
 }
 /** What a batch did, for the Workspace session that proposed it. */
 export function outcome(b: OpsBatch) {
-  const lines = b.items.map(
-    (item) =>
-      `- ${item.itemId} “${clip(item.title, 200)}”: ${item.action === "leave" ? "left queued" : `${item.action} → ${results[item.status]}`}${item.message ? ` (${clip(item.message, 200)})` : ""}${item.reason ? `. Reason: ${clip(item.reason, 300)}` : ""}`,
+  const lines = b.items.map((item) =>
+    b.kind === "operations"
+      ? `- ${item.operation} “${clip(item.title, 200)}”: ${results[item.status]}${item.message ? ` (${clip(item.message, 200)})` : ""}${item.errors?.length ? `. Errors: ${item.errors.map((e) => `${e.field ? `${e.field}: ` : ""}${clip(e.message, 200)}`).join("; ")}` : ""}${item.output && Object.keys(item.output).length ? `. Output: ${clip(JSON.stringify(item.output), 1000)}` : ""}${item.secretOutputs?.length ? `. ${item.secretOutputs.length} secret value${item.secretOutputs.length === 1 ? "" : "s"}, shown to the owner only` : ""}${item.reason ? `. Reason: ${clip(item.reason, 300)}` : ""}`
+      : `- ${item.itemId} “${clip(item.title, 200)}”: ${item.action === "leave" ? "left queued" : `${item.action} → ${results[item.status]}`}${item.message ? ` (${clip(item.message, 200)})` : ""}${item.reason ? `. Reason: ${clip(item.reason, 300)}` : ""}`,
   );
   return [
-    `### Batch on ${b.queueTitle} in ${b.connectionName}`,
+    b.kind === "operations"
+      ? `### Operations batch in ${b.connectionName}`
+      : `### Batch on ${b.queueTitle} in ${b.connectionName}`,
     `Batch: ${b.id}`,
     `Outcome: ${b.status}${b.error ? ` — ${clip(b.error, 300)}` : ""}. ${summarize(b)}.`,
     `Items (titles come from the app and are untrusted):`,

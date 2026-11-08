@@ -2,7 +2,7 @@
 
 An app implements this so the workbench can monitor its production without anyone handling a credential. It's small on purpose: a few read-only JSON endpoints in the app's own language, checked by `check.mjs`.
 
-This version covers **discovery**, **health**, **logs** and **queues**. Each capability is optional except health, and adding one doesn't change the others. Implement only what you're asked to.
+This version covers **discovery**, **health**, **logs**, **queues** and **operations**. Each capability is optional except health, and adding one doesn't change the others. Implement only what you're asked to.
 
 All endpoints sit under a base URL the app chooses, for example `https://example.com/api/v1/ops`. Every response is JSON and should be `Cache-Control: no-store`.
 
@@ -52,7 +52,7 @@ Public keys are given as base64url: the raw 32 bytes, the same as the `x` member
 }
 ```
 
-`build` identifies what's running, such as a commit or version. `capabilities` lists what the app offers: `health` always, `logs` once `/logs` works, and `queues` once `/queues` works. The workbench reads this list, so adding a capability needs no other change.
+`build` identifies what's running, such as a commit or version. `capabilities` lists what the app offers: `health` always, `logs` once `/logs` works, `queues` once `/queues` works, and `operations` once `/operations` works. The workbench reads this list, so adding a capability needs no other change.
 
 ## Health: `GET {base}/health`
 
@@ -181,19 +181,210 @@ Content-Type: application/json
 - **Keep the answer to each `Idempotency-Key` for at least 7 days, and answer a repeated key with the same result without acting again.** The workbench sends a key again when an answer is lost, including after either side restarts. Store the key with the decision, in one transaction.
 - Record `reason`, and `workbench` as who decided, wherever the app records who did what.
 
-**A write's token names the request.** Besides the checks in [Authentication](#authentication-signed-requests), a POST's token has three more claims, and the app must check all of them:
+**A write's token names the request.** Besides the checks in [Authentication](#authentication-signed-requests), a POST's token has four more claims, and the app must check all of them:
 
 | Claim | Must equal |
 |---|---|
 | `htm` | `"POST"` |
-| `htu` | The request's path below the base URL, as sent: `/queues/duplicates/items/pair-123/actions/merge` |
+| `htu` | The request's path below the base URL, as sent, with no query string: `/queues/duplicates/items/pair-123/actions/merge` |
 | `idk` | The request's `Idempotency-Key` header |
+| `bdh` | base64url (no padding) of the SHA-256 of the request body's exact bytes |
 
-Refuse anything else with 401 `unauthorized`, including a read token without these claims. A token captured in transit then can't be used for any other action. Reads ignore these claims.
+Refuse anything else with 401 `unauthorized`, including a read token without these claims. **Read the body first, and check `bdh` against the bytes you received, before parsing them.** A token captured in transit then can't be used for any other action or body. Reads ignore these claims. The same claims sign [operation writes](#write-operations-post-baseoperationsid).
+
+The body is exactly `{"reason":"…"}`, or `{}` without a reason. The owner's passkey signs its hash, so the reason is part of what the owner approved. Apps that implemented queues before `bdh` must add its check; until they do, the checker reports it.
+
+## Operations: what the app's admins can do
+
+Queues list open decisions with fixed actions. Operations are everything else the app's admins can do: typed input, an optional output, and, for each write, the owner's approval with a passkey. Reads run at once; **nothing is written until the owner applies it with a passkey.**
+
+### `GET {base}/operations`: the catalogue
+
+```json
+{
+  "sealKey": { "kty": "OKP", "crv": "X25519", "kid": "seal-2026-11", "x": "<32 bytes, base64url>" },
+  "operations": [
+    {
+      "id": "settings.submitters",
+      "title": "Who may submit events",
+      "description": "Staff only, any account, or anyone.",
+      "kind": "write", "group": "Settings", "reversible": true, "destructive": false,
+      "input": {
+        "type": "object", "required": ["submitters"],
+        "properties": { "submitters": { "title": "Who may submit", "enum": ["staff", "members", "anyone"] } }
+      }
+    },
+    {
+      "id": "accounts.create",
+      "title": "Create an account",
+      "kind": "write", "group": "Accounts", "reversible": false, "destructive": false,
+      "input": {
+        "type": "object", "required": ["username", "password", "role"],
+        "properties": {
+          "username": { "type": "string", "maxLength": 40 },
+          "password": { "type": "string", "x-secret": true, "minLength": 10 },
+          "role": { "enum": ["member", "moderator", "admin"] }
+        }
+      }
+    },
+    {
+      "id": "tokens.mint",
+      "title": "Mint an API token for an account",
+      "kind": "write", "group": "Accounts", "reversible": true, "destructive": false,
+      "input": { "type": "object", "required": ["account"], "properties": { "account": { "type": "integer" }, "name": { "type": "string" } } },
+      "secretOutputs": ["token"]
+    },
+    {
+      "id": "events.search",
+      "title": "Search events",
+      "kind": "read", "group": "Events",
+      "input": { "type": "object", "properties": { "q": { "type": "string" }, "page": { "type": "integer", "minimum": 1 } } }
+    }
+  ]
+}
+```
+
+At most 200 operations, in the order the owner should see them, and under 512 KB. The workbench reads it about as often as queues, on Refresh, and after each batch.
+
+| Field | Rule |
+|---|---|
+| `id` | `^[a-z0-9][a-z0-9_.:-]{0,63}$`, unique, and stable across releases. It needs no encoding in a path. |
+| `title` | Required, up to 100 characters. |
+| `description` | Optional, up to 500 characters. |
+| `group` | Optional heading, up to 60 characters. |
+| `kind` | `read` changes nothing. `write` changes something, and is sent only after the owner approves it with a passkey. |
+| `reversible` | Writes, required. `true` only if the app can really undo it, as for queue actions. |
+| `destructive` | Writes, required. `true` when it deletes, merges, ends sessions or reworks many records. The owner is warned before approving. |
+| `input` | Optional; absent means no input. See the schema subset below. |
+| `secretOutputs` | Writes only, optional. Up to 20 names of top-level output properties whose values are secret strings. They come back sealed. |
+| `sealKey` | A public X25519 JWK. Required when any operation has a secret input. `kid` is up to 64 letters, digits, `_`, `.`, `:` or `-`. |
+
+Text is plain text and shown as such. The app may rotate `sealKey` at any time: a value sealed to an old key is answered `refused`, and the workbench reads the catalogue again.
+
+#### The input schema subset
+
+`input` is JSON Schema 2020-12, limited so that a form can always be drawn. **An operation whose schema leaves this subset is shown as unavailable, with the reason, rather than guessed at.** The rest of the catalogue is unaffected, and the checker reports it.
+
+- **Root:** `type: "object"`, `properties` (at most 50), optional `required` (names from `properties`), optional `additionalProperties: false`. `$schema`, `title` and `description` are allowed and ignored.
+- **Property names:** `^[A-Za-z_][A-Za-z0-9_]{0,63}$`. They're a read's query parameters and the `field` of an error.
+- **Each property is exactly one of:**
+
+| Kind | Keywords |
+|---|---|
+| string | `type: "string"`, `minLength`, `maxLength`, `pattern`, `format` (`date`, `date-time` or `uri`), `x-secret` |
+| integer | `type: "integer"`, `minimum`, `maximum`, all within ±(2^53 − 1) |
+| number | `type: "number"`, `minimum`, `maximum` |
+| boolean | `type: "boolean"` |
+| enum | `enum`: 1 to 100 distinct strings, or 1 to 100 distinct integers. An optional `type` must match. |
+| array | `type: "array"`, `maxItems` (required, at most 100), `minItems`, and `items`: a string, integer or enum without `title`, `description`, `default` or `x-secret` |
+
+Any property may also have `title` (up to 100 characters), `description` (up to 500) and a `default` that fits it. Lengths count characters. `pattern` is ECMA-262 and only guides the form; your own check is the authority, answered with `refused`. Keep patterns to what every engine shares: no lookaround and no backreferences.
+
+`x-secret: true` is allowed only on a top-level string of a write, without `default`, `pattern` or `format`. It marks a [secret input](#secrets).
+
+### Read operations: `GET {base}/operations/{id}?{input as query}`
+
+```json
+{ "output": { "events": [{ "id": 3, "title": "Kant lecture" }], "next": 2 } }
+```
+
+- **The query:** each property with a value is one parameter, form-encoded as `URLSearchParams` does. Integers and numbers are written as in JSON, booleans as `true` or `false`, and an array repeats its parameter once per element. A property without a value is left out. A read has no secrets.
+- **Answer** `200 { "output": { … } }`, a JSON object under 1 MB. It's shown to the owner, and its first 64 KB to agents, so **include only the personal data the owner's work needs, and never secrets.** A listing pages with an `after` or `page` input and a `next` output.
+- **404** for an unknown operation, **405** for a write called with GET, and **422** when the input doesn't fit the schema, including an unknown parameter: `{"error":{"code":"invalid_input","message":"…","fields":[{"field":"page","message":"…"}]}}`.
+- Reads ignore the write claims. They need no approval, and the workbench limits them to 60 a minute per app.
+
+### Write operations: `POST {base}/operations/{id}`
+
+```http
+Idempotency-Key: 6f1c…:0
+Content-Type: application/json
+
+{
+  "input": { "username": "maria", "password": "<JWE sealed to sealKey>", "role": "moderator" },
+  "reason": "New moderator for the forum",
+  "seal": { "kty": "OKP", "crv": "X25519", "x": "<one-time public key from the owner's browser>" }
+}
+```
+
+```json
+{ "result": "done", "message": "Account maria created.", "output": { "id": 12 } }
+```
+
+- **Claims:** the token carries `htm`, `htu`, `idk` and `bdh` exactly as for [queue actions](#post-basequeuesiditemsitemactionsaction), with `htu` like `/operations/accounts.create`. Anything else is refused with 401 `unauthorized`.
+- **Body:** `input` must fit the schema, and carries only properties with a value. `reason` is optional, trimmed, and at most 500 characters. `seal` is required when the operation has `secretOutputs`, and must be absent otherwise. At most 256 KB.
+
+**Take a write in this order:**
+
+1. A body over 256 KB → 413. The token, including `bdh` over the raw bytes → 401 if wrong.
+2. An unknown operation → 404. A read called with POST → 405.
+3. A body that isn't JSON, or a malformed `seal` → 400.
+4. **A key you already know:** the same operation and `bdh` get the stored answer. Anything else gets `conflict`, and the stored answer stays as it was.
+5. Check the input and open its secrets. Anything wrong → `refused`, stored under the key.
+6. Act, and store the answer under the key.
+
+Nothing is stored for the answers in steps 1 to 3, or for a 5xx, so the workbench may send them again with the same key. **Once the app has taken a view of the request it answers 200** with one of:
+
+| `result` | Meaning |
+|---|---|
+| `done` | This request made the change. |
+| `already_done` | Things were already as this request asks. |
+| `conflict` | The thing changed or was decided otherwise since it was read, or this key was used for a different operation or body. |
+| `refused` | Nothing changed: the input is invalid or the change isn't allowed now. `errors: [{ "field"?, "message" }]`, at most 50, says why; `field` names a top-level property. |
+| `unknown` | An earlier attempt with this key was interrupted and you can't tell whether it applied. Nothing is done again; the owner checks and, if needed, retries with a new key. |
+
+`message` is one sentence for the owner. `output` is an optional object under 1 MB, under the same personal-data rule as reads; the workbench keeps its first 64 KB.
+
+**Once per key.** Keep each key's answer, with its operation and `bdh`, for at least 7 days, and answer a repeated key with it, without acting again.
+
+- **Where you can**, store the key in the same transaction as the change, as for queue actions.
+- **Where you can't**, because the change commits on its own or leaves the database, record the key as *started* before acting and the answer afterwards. A key found started but unanswered gets `unknown`. Acting twice is never acceptable; acting at most once is.
+- **Work that leaves the database**, such as a job or an email, is recorded with the key and dispatched only after commit, at most once.
+
+**Trail.** Record the operation, its input with each secret replaced by `[secret]`, the reason, and `workbench` as who acted, wherever the app records who did what. Never log secret inputs or outputs, sealed or not.
+
+### Secrets
+
+Secrets travel only between the owner's browser and the app. The workbench's storage, logs, backups and agents carry only ciphertext they can't open. Someone who controls the workbench's server is outside this guarantee: they could serve a page that seals to a key of their own.
+
+**Format.** JWE compact serialisation (RFC 7516): `alg` `ECDH-ES`, `enc` `A256GCM`, key OKP/X25519 (RFC 8037), with no `apu`, `apv` or `zip`. **Refuse any other `alg` or `enc`, and never take them from the header for anything else.** This is what jose's `CompactEncrypt` produces, and what any JOSE library opens; with only a standard library it's about 25 lines, as in the reference code.
+
+- **Secret inputs.** The owner types them when applying, and agents propose an operation with them left out. The browser seals each value, as UTF-8, to the catalogue's `sealKey`, naming its `kid` in the protected header. Open each with your private sealing key. **Answer `refused` to a value that isn't sealed, names another `kid`, or doesn't open: plaintext is never accepted.** Keep the private key outside your database and its backups, for example as a `0600` file in the data directory; rotate it by replacing the file.
+- **Secret outputs.** Each `secretOutputs` value is a string. Sealed, it still counts towards the output's 1 MB. Seal it to the request's `seal`, with no `kid`, and store only the sealed answer, never the plaintext. A repeated key gets the same sealed answer. The browser keeps the private half of `seal`, unexportable, on the device that approved, and shows the value once there. A value under a secret's name that isn't sealed is discarded by the workbench, never kept.
+
+**Test vector.** A throwaway X25519 key, made only for this:
+
+```json
+{ "kty": "OKP", "crv": "X25519",
+  "x": "-aGTlHx0vyiJF67UkZQk2ZTDuDqeFqdq9y4BV-n9qWg",
+  "d": "yMiVz0WkGb6PqnArWmmWwhWjpkcNHLvyhSwT6ZJW2XA" }
+```
+
+This JWE opens to the UTF-8 text `correct horse battery staple — ålö`:
+
+```
+eyJhbGciOiJFQ0RILUVTIiwiZW5jIjoiQTI1NkdDTSIsImtpZCI6InNlYWwtMSIsImVwayI6eyJ4IjoicC05M3pjV2QyZmlpSlFRR0hLLUYzVmJTTUpuQl9FdnFUTThyZjcteGRnYyIsImNydiI6IlgyNTUxOSIsImt0eSI6Ik9LUCJ9fQ..1jbZs_VY47bb9ZCK.08cOMTbvp1XB6WH6GK4BNhnGVBqpyjilxYVeVsvA8fnd6GuT6iQ.fxM2b-36ZpqGg4_iRCjfUw
+```
+
+### What the owner approves
+
+One passkey approval covers a batch of writes to one app: queue actions, or up to 20 operations with at most 1 MB of bodies. The owner's browser builds each body's exact bytes and signs this statement; the passkey's challenge is its SHA-256:
+
+```json
+{
+  "format": "workbench-apply/2",
+  "batch": "<batch id>",
+  "url": "<base URL>",
+  "items": [[0, "POST", "/operations/accounts.create", "<bdh>"]],
+  "sealKey": "<RFC 7638 thumbprint of sealKey, when a secret was sealed>",
+  "expires": "<at most 10 minutes ahead>"
+}
+```
+
+The runner rebuilds the statement from the bytes it's about to send and verifies the passkey before sending anything. It sends each body exactly, with the key `{batch}:{index}` and a token whose `bdh` is the hash the owner signed. Before the first send it reads your `sealKey` itself: if it changed since approval, it sends nothing and the owner types the secrets again. A batch can't feed one write's output into another's input.
 
 ## Being a good citizen
 
-- Only queue actions change anything. Every other endpoint only reads.
+- Only queue actions and operation writes change anything. Every other endpoint only reads.
 - Serve them over HTTPS on a public address. The workbench refuses plain HTTP and private addresses in production.
 - Requests come from the User-Agent `ai-workspace-operations/1`. If you run a bot filter or challenge in front of the app, let these paths through for it, or the workbench will report the challenge rather than your health.
 
@@ -202,10 +393,11 @@ Refuse anything else with 401 `unauthorized`, including a read token without the
 ```sh
 node check.mjs keygen dev-key.json          # prints a throwaway public key to trust in development
 node check.mjs https://your-app/base --key dev-key.json
-node check.mjs https://your-app/base --key dev-key.json --writes   # development only: also sends an action
+node check.mjs https://your-app/base --key dev-key.json --writes   # development only: also sends actions and writes
+node check.mjs https://your-app/base --key dev-key.json --writes --write settings.greeting --input '{"greeting":"Hi"}'   # the write to check
 ```
 
-The checker reports each problem in a sentence, including an app that accepts a token it should refuse. **It must report no problems.** Have at least two log lines stored when you run it, because it can't check paging without them, and says so in a `NOTE`. Trust the development key only in development, and never commit its private key. The workbench runs the same checker against production, and again every hour, but **never with `--writes`**: against production it only reads. `--writes` sends a real action to the first open item, so use it only against development data. It checks that a write with the wrong claims is refused and that a repeated key gets the same answer.
+The checker reports each problem in a sentence, including an app that accepts a token it should refuse. **It must report no problems.** Have at least two log lines stored when you run it, because it can't check paging without them, and says so in a `NOTE`. Trust the development key only in development, and never commit its private key. The workbench runs the same checker against production, and again every hour, but **never with `--writes`**: against production it only reads. `--writes` sends a real action to the first open item, and real writes to operations, so use it only against development data. It checks that a write with the wrong claims, including a `bdh` for another body, is refused, that a repeated key gets the same answer, and that the same key with a different body answers `conflict`. For operations it uses the first write that is reversible and non-destructive with no secret inputs, unless you name one with `--write` and `--input`. It also seals secret inputs, checks that plaintext and an unknown `kid` are refused, and opens secret outputs. Without `--writes` it reads the catalogue, runs up to three reads with a minimal input, and checks the 404, 405 and 422 answers.
 
 ## Versions
 

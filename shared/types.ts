@@ -2,6 +2,9 @@ import type {
   Connection,
   OpsActivity,
   OpsBatch,
+  OpsBatchBodies,
+  OpsRead,
+  OpsSealed,
   PasskeyRequest,
 } from "./operations.ts";
 export type Provider = "codex" | "claude";
@@ -711,6 +714,9 @@ export interface Tables {
   opsBatches: OpsBatch;
   opsActivity: OpsActivity;
   passkeyRequests: PasskeyRequest;
+  opsReads: OpsRead;
+  opsBatchBodies: OpsBatchBodies;
+  opsSealed: OpsSealed;
   meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */

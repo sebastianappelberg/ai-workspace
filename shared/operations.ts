@@ -1,6 +1,11 @@
 // Project operations: what the application, the runner and the UI share. A
 // connection is one monitored resource; a project has as many as it needs.
 import type { Entity } from "./types.ts";
+import type {
+  OperationFieldSpec,
+  OperationSpec,
+} from "../docs/operations/check.mjs";
+export type { OperationFieldSpec, OperationSpec };
 
 /** What a check last concluded, after its debounce. */
 export type CheckState = "ok" | "degraded" | "down" | "unknown";
@@ -63,7 +68,7 @@ export interface Connection extends Entity {
   /** The only origin its requests may reach. */
   baseUrl?: string;
   origin: "discovered" | "owner" | "agent";
-  capabilities: ("health" | "logs" | "queues" | "deployments")[];
+  capabilities: ("health" | "logs" | "queues" | "operations" | "deployments")[];
   status: ConnectionStatus;
   /** What a paused connection returns to. */
   resumeStatus?: ConnectionStatus;
@@ -99,6 +104,11 @@ export interface Connection extends Entity {
   nextQueuesAt?: string;
   /** The owner asked for a fresh look, or a batch just changed things. */
   queuesRequestedAt?: string;
+  /** The catalogue of operations, for an app that offers them. It's with the samples. */
+  operations?: CatalogueCollection;
+  operationErrors?: number;
+  nextOperationsAt?: string;
+  operationsRequestedAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
@@ -117,6 +127,9 @@ export type ConnectionView = Omit<
   | "queueErrors"
   | "nextQueuesAt"
   | "queuesRequestedAt"
+  | "operationErrors"
+  | "nextOperationsAt"
+  | "operationsRequestedAt"
 > & { testing: boolean };
 export interface OperationsSignal {
   connectionId: string;
@@ -146,6 +159,8 @@ export interface OperationsOverview {
   logs: LogSource[];
   /** The queues each app offers; empty until one does. */
   queues: QueueSource[];
+  /** The operations each app offers, as last read; empty until one does. */
+  catalogues: CatalogueSource[];
   /** Batches waiting for Apply or still running, then the latest finished. */
   batches: OpsBatchView[];
   /** What happened lately, newest first. */
@@ -466,7 +481,19 @@ export interface QueueSource {
 // them with a passkey. The runner checks the signature over exactly what it
 // sends, so nothing else can approve a write.
 export type BatchItemStatus =
-  "pending" | "left" | "done" | "already_done" | "conflict" | "failed";
+  | "pending"
+  | "left"
+  | "done"
+  | "already_done"
+  | "conflict"
+  | "refused"
+  | "unknown"
+  | "failed";
+/** Why an app refused an input, field by field. */
+export interface FieldError {
+  field?: string;
+  message: string;
+}
 export interface OpsBatchItem {
   itemId: string;
   /** As the item was titled when proposed: untrusted text from the app. */
@@ -480,6 +507,23 @@ export interface OpsBatchItem {
   status: BatchItemStatus;
   message?: string;
   at?: string;
+  // Operations only: what runs, with what, and what came back.
+  operation?: string;
+  /** The input without secrets, as proposed. */
+  input?: Record<string, unknown>;
+  /** Fields the owner fills in when applying, which nobody else sees. */
+  secretFields?: string[];
+  /** Those of `secretFields` the schema doesn't require: left empty, they aren't sent. */
+  optionalSecretFields?: string[];
+  destructive?: boolean;
+  /** Output properties that come back sealed to the approving device. */
+  secretOutputs?: string[];
+  errors?: FieldError[];
+  /** What the app answered, without secrets, clipped to what's kept. */
+  output?: Record<string, unknown>;
+  outputClipped?: boolean;
+  /** Secret outputs waiting for the approving device to show them. */
+  sealedOutputs?: string[];
 }
 export type BatchStatus =
   | "proposed"
@@ -501,6 +545,9 @@ export interface OpsBatch extends Entity {
   projectId: string;
   connectionId: string;
   connectionName: string;
+  /** Queue actions, or operations; older batches are queue actions. */
+  kind?: "queue" | "operations";
+  /** For operations, empty, and the title is "Operations". */
   queue: string;
   queueTitle: string;
   /** Where its actions go. A batch signed for one address never runs at another. */
@@ -538,8 +585,111 @@ export const batchProposalMs = 7 * 24 * 3600_000;
 /** How long a passkey signature may wait before the runner starts on it. */
 export const approvalLifetimeMs = 10 * 60_000;
 export const batchItemsMax = 100;
+/** Operations carry bodies of up to 256 KB, so a batch of them is smaller. */
+export const operationBatchMax = 20;
+export const operationBodiesBytes = 1024 * 1024;
+/** What of an output is kept and shown to agents: the owner sees it all. */
+export const outputKeptBytes = 64 * 1024;
+/** How long sealed outputs wait for the approving device, and reads are kept. */
+export const sealedOutputMs = 7 * 24 * 3600_000;
+export const readKeptMs = 24 * 3600_000;
+/** Reads an agent or the owner may run on one connection each minute. */
+export const readsPerMinute = 60;
 export const idempotencyKey = (batchId: string, index: number) =>
   `${batchId}:${index}`;
+
+// Operations: what an app's admins can do. The runner reads the catalogue and
+// keeps only operations normalised to fields a form can draw.
+export const catalogueIntervalMs = 15 * 60_000;
+export interface CatalogueCollection {
+  okAt?: string;
+  failedAt?: string;
+  error?: string;
+  count?: number;
+  sealKid?: string;
+}
+export interface SealKey {
+  kty: "OKP";
+  crv: "X25519";
+  kid: string;
+  x: string;
+}
+export interface Catalogue {
+  connectionId: string;
+  sealKey?: SealKey;
+  operations: OperationSpec[];
+  at: string;
+}
+export interface CatalogueSource {
+  connectionId: string;
+  name: string;
+  state: QueueSource["state"];
+  okAt?: string;
+  since?: string;
+  message?: string;
+  count: number;
+}
+/** One read, run on the app for the owner or an agent. Its output is kept briefly. */
+export interface OpsRead extends Entity {
+  ownerId: string;
+  projectId: string;
+  connectionId: string;
+  connectionName: string;
+  operation: string;
+  title: string;
+  input: Record<string, unknown>;
+  requestedBy:
+    | { kind: "owner" }
+    | { kind: "workspace"; sessionId: string; executionId: string };
+  status: "queued" | "running" | "done" | "failed";
+  error?: string;
+  errors?: FieldError[];
+  finishedAt?: string;
+  outputBytes?: number;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+}
+export type OpsReadView = Omit<OpsRead, "leaseToken" | "leaseExpiresAt"> & {
+  output?: Record<string, unknown>;
+  /** For agents, an output longer than they get: its JSON, cut. */
+  outputText?: string;
+  outputClipped?: boolean;
+};
+/** The exact bodies a batch sends, as the owner's browser built and signed them. */
+export interface OpsBatchBodies extends Entity {
+  ownerId: string;
+  batchId: string;
+  /** One per item, "" for an item left queued. */
+  bodies: string[];
+  /** The thumbprint of the app's sealing key the secrets were sealed to. */
+  sealKey?: string;
+}
+/** Secret outputs, sealed to the approving device, until it shows them. */
+export interface OpsSealed extends Entity {
+  ownerId: string;
+  projectId: string;
+  batchId: string;
+  index: number;
+  values: Record<string, string>;
+  expiresAt: string;
+}
+/** The path below the base URL that a batch item is sent to. */
+export const queueActionPath = (queue: string, item: string, action: string) =>
+  `/queues/${encodeURIComponent(queue)}/items/${encodeURIComponent(item)}/actions/${encodeURIComponent(action)}`;
+export const operationPath = (id: string) => `/operations/${id}`;
+export const itemPath = (
+  b: Pick<OpsBatch, "kind" | "queue">,
+  item: Pick<OpsBatchItem, "itemId" | "action" | "operation">,
+) =>
+  b.kind === "operations"
+    ? operationPath(item.operation ?? item.itemId)
+    : queueActionPath(b.queue, item.itemId, item.action);
+/** A queue action's exact body: the browser builds it, the runner sends it. */
+export const queueActionBody = (reason?: string) =>
+  JSON.stringify(reason ? { reason } : {});
+/** What an X25519 key's RFC 7638 thumbprint hashes. */
+export const thumbprintInput = (jwk: { crv: string; kty: string; x: string }) =>
+  JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x });
 
 export interface OpsActivity extends Entity {
   ownerId: string;
@@ -552,49 +702,41 @@ export interface OpsActivity extends Entity {
     | "batch.proposed"
     | "batch.applied"
     | "batch.partial"
-    | "batch.failed";
+    | "batch.failed"
+    | "operation.read";
   title: string;
   refs: {
     connectionId?: string;
     checkId?: string;
     batchId?: string;
     sessionId?: string;
+    readId?: string;
   };
 }
 
 /**
- * What the owner's passkey signs to apply a batch: every action it will send,
- * where, and until when. The browser hashes this into the challenge, and the
- * runner rebuilds it from what it's about to run, so any change fails.
+ * What the owner's passkey signs to apply a batch: every request it will send,
+ * by its path and the hash of its exact body, where, and until when. The
+ * browser hashes this into the challenge, and the runner rebuilds it from the
+ * bodies it's about to send, so any change fails. Items left queued send
+ * nothing and aren't listed. `sealKey` names the key secrets were sealed to.
  */
 export function applyStatement(b: {
   batchId: string;
   baseUrl: string;
-  queue: string;
-  /** Each item with its place in the batch; "leave" sends nothing and is left out. */
-  items: { index: number; itemId: string; action: string }[];
+  items: { index: number; path: string; bdh: string }[];
+  sealKey?: string;
   expiresAt: string;
 }) {
   return JSON.stringify({
-    format: "workbench-apply/1",
+    format: "workbench-apply/2",
     batch: b.batchId,
     url: b.baseUrl,
-    queue: b.queue,
-    items: b.items
-      .filter((item) => item.action !== "leave")
-      .map((item) => [item.index, item.itemId, item.action]),
+    items: b.items.map((item) => [item.index, "POST", item.path, item.bdh]),
+    ...(b.sealKey && { sealKey: b.sealKey }),
     expires: b.expiresAt,
   });
 }
-/** A batch's items as its statement lists them. */
-export const batchActions = (
-  items: Pick<OpsBatchItem, "itemId" | "action">[],
-) =>
-  items.map((item, index) => ({
-    index,
-    itemId: item.itemId,
-    action: item.action,
-  }));
 export type PasskeyPurpose = "register" | "try" | "enroll" | "remove";
 /** What a passkey signs for managing passkeys, built the same way. */
 export function passkeyStatement(p: {
@@ -692,6 +834,43 @@ export function queueSource(
     ...(state === "unavailable" && {
       since: c.queues?.failedAt,
       message: c.queues?.error,
+    }),
+    ...(state === "blocked" && { message: c.lastError }),
+  };
+}
+/** Whether a connection's catalogue can be trusted to be current, if it has one. */
+export function catalogueSource(
+  c: Pick<
+    Connection,
+    "id" | "name" | "status" | "operations" | "operationErrors" | "lastError"
+  > & { capabilities?: Connection["capabilities"] },
+  at = Date.now(),
+): CatalogueSource | undefined {
+  if (!c.capabilities?.includes("operations")) return undefined;
+  const state: CatalogueSource["state"] =
+    c.status === "paused"
+      ? "paused"
+      : c.status === "needs_sign_in" || c.status === "clock_skew"
+        ? "blocked"
+        : c.status !== "connected" && c.status !== "failing"
+          ? "waiting"
+          : (c.operationErrors ?? 0) >= logFailuresShown
+            ? "unavailable"
+            : !c.operations?.okAt
+              ? "waiting"
+              : at - Date.parse(c.operations.okAt) >
+                  catalogueIntervalMs * staleIntervals + 5_000
+                ? "stale"
+                : "live";
+  return {
+    connectionId: c.id,
+    name: c.name,
+    state,
+    okAt: c.operations?.okAt,
+    count: c.operations?.count ?? 0,
+    ...(state === "unavailable" && {
+      since: c.operations?.failedAt,
+      message: c.operations?.error,
     }),
     ...(state === "blocked" && { message: c.lastError }),
   };

@@ -3,11 +3,15 @@
 // wherever Node does, whatever language the app is written in. The workbench
 // runs this same code against production.
 import {
+  createCipheriv,
+  createDecipheriv,
   createHash,
   createPrivateKey,
   createHmac,
   createPublicKey,
+  diffieHellman,
   generateKeyPairSync,
+  randomBytes,
   randomUUID,
   sign as signBytes,
 } from "node:crypto";
@@ -66,15 +70,173 @@ export function signToken(
   )}`;
   return `${body}.${signBytes(null, Buffer.from(body), privateKeyObject(key)).toString("base64url")}`;
 }
+/** A request body's hash as a write's `bdh` claim names it. */
+export const bodyHash = (body) =>
+  createHash("sha256").update(body).digest("base64url");
 /**
- * A token for one write: it names the method, the path below the base URL and
- * the Idempotency-Key, so it can't be used for any other request.
+ * A token for one write: it names the method, the path below the base URL,
+ * the Idempotency-Key and the hash of the exact body, so it can't be used for
+ * any other request or input. Without `body` it has no `bdh`, for tests.
  */
-export const signWrite = (key, audience, path, idempotencyKey, options = {}) =>
+export const signWrite = (
+  key,
+  audience,
+  path,
+  idempotencyKey,
+  body,
+  options = {},
+) =>
   signToken(key, audience, {
     ...options,
-    claims: { htm: "POST", htu: path, idk: idempotencyKey, ...options.claims },
+    claims: {
+      htm: "POST",
+      htu: path,
+      idk: idempotencyKey,
+      ...(body !== undefined && { bdh: bodyHash(body) }),
+      ...options.claims,
+    },
   });
+
+// Secrets: JWE compact serialisation, ECDH-ES with A256GCM on X25519 keys
+// (RFC 7516, 7518 and 8037), with no apu, apv or zip. node:crypto is enough.
+const jweAlg = "ECDH-ES";
+const jweEnc = "A256GCM";
+const sealKid = /^[\w.:-]{1,64}$/;
+const lengthPrefixed = (bytes) => {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(bytes.length);
+  return Buffer.concat([length, bytes]);
+};
+/** Concat KDF (NIST SP 800-56A) for ECDH-ES direct: one round of SHA-256. */
+const contentKey = (shared) =>
+  createHash("sha256")
+    .update(Buffer.from([0, 0, 0, 1]))
+    .update(shared)
+    .update(lengthPrefixed(Buffer.from(jweEnc)))
+    .update(lengthPrefixed(Buffer.alloc(0)))
+    .update(lengthPrefixed(Buffer.alloc(0)))
+    .update(Buffer.from([0, 0, 1, 0]))
+    .digest();
+const x25519Public = (x) =>
+  createPublicKey({ key: { kty: "OKP", crv: "X25519", x }, format: "jwk" });
+/** Whether a value is a public X25519 key: 32 bytes of base64url. */
+export const isX25519 = (jwk) =>
+  isObject(jwk) &&
+  jwk.kty === "OKP" &&
+  jwk.crv === "X25519" &&
+  typeof jwk.x === "string" &&
+  /^[\w-]{43}$/.test(jwk.x) &&
+  Buffer.from(jwk.x, "base64url").length === 32;
+/** A new sealing key: the app keeps `d` outside its database and backups. */
+export function generateSealKey(kid = keyId(randomUUID())) {
+  const { privateKey } = generateKeyPairSync("x25519");
+  const { x, d } = privateKey.export({ format: "jwk" });
+  return { kty: "OKP", crv: "X25519", kid, x, d };
+}
+/** The RFC 7638 thumbprint of a public X25519 key, as a statement names it. */
+export const sealThumbprint = (jwk) =>
+  createHash("sha256")
+    .update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x }))
+    .digest("base64url");
+/** Seals UTF-8 text to a public X25519 key, naming `kid` if given. */
+export function sealValue(publicJwk, plaintext, kid = publicJwk.kid) {
+  const ephemeral = generateKeyPairSync("x25519");
+  const shared = diffieHellman({
+    privateKey: ephemeral.privateKey,
+    publicKey: x25519Public(publicJwk.x),
+  });
+  const epk = ephemeral.publicKey.export({ format: "jwk" });
+  const header = b64(
+    JSON.stringify({
+      alg: jweAlg,
+      enc: jweEnc,
+      ...(kid && { kid }),
+      epk: { kty: "OKP", crv: "X25519", x: epk.x },
+    }),
+  );
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", contentKey(shared), iv);
+  cipher.setAAD(Buffer.from(header, "ascii"));
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.from(plaintext, "utf8")),
+    cipher.final(),
+  ]);
+  return `${header}..${iv.toString("base64url")}.${ciphertext.toString("base64url")}.${cipher.getAuthTag().toString("base64url")}`;
+}
+/**
+ * A sealed value's protected header, if it has the one shape the contract
+ * allows: five parts, no encrypted key, ECDH-ES and A256GCM on X25519, no zip.
+ */
+export function sealedHeader(value) {
+  // Within a write's output, which is under 1 MB.
+  if (typeof value !== "string" || value.length > 1024 * 1024) return undefined;
+  const parts = value.split(".");
+  if (parts.length !== 5 || parts[1] !== "") return undefined;
+  if (!parts.every((part) => /^[\w-]*$/.test(part))) return undefined;
+  let header;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  if (
+    !isObject(header) ||
+    header.alg !== jweAlg ||
+    header.enc !== jweEnc ||
+    header.zip !== undefined ||
+    header.apu !== undefined ||
+    header.apv !== undefined ||
+    (header.kid !== undefined &&
+      (typeof header.kid !== "string" || !sealKid.test(header.kid))) ||
+    !isX25519(header.epk)
+  )
+    return undefined;
+  if (
+    Buffer.from(parts[2], "base64url").length !== 12 ||
+    Buffer.from(parts[4], "base64url").length !== 16
+  )
+    return undefined;
+  return header;
+}
+/**
+ * Opens a sealed value with a private X25519 key. Anything else than the one
+ * allowed shape, a different `kid` when one is expected, or a value that
+ * doesn't decrypt, throws: none of them is ever treated as plaintext.
+ */
+export function openValue(privateJwk, value, { kid } = {}) {
+  const header = sealedHeader(value);
+  if (!header) throw new Error("This isn't a sealed value");
+  if (kid !== undefined && header.kid !== kid)
+    throw new Error("This value was sealed to another key");
+  const [protectedHeader, , iv, ciphertext, tag] = value.split(".");
+  const shared = diffieHellman({
+    privateKey: createPrivateKey({
+      key: {
+        kty: "OKP",
+        crv: "X25519",
+        x: privateJwk.x,
+        d: privateJwk.d,
+      },
+      format: "jwk",
+    }),
+    publicKey: x25519Public(header.epk.x),
+  });
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    contentKey(shared),
+    Buffer.from(iv, "base64url"),
+  );
+  decipher.setAAD(Buffer.from(protectedHeader, "ascii"));
+  decipher.setAuthTag(Buffer.from(tag, "base64url"));
+  try {
+    return Buffer.concat([
+      decipher.update(Buffer.from(ciphertext, "base64url")),
+      decipher.final(),
+    ]).toString("utf8");
+  } catch {
+    throw new Error("The sealed value doesn't open");
+  }
+}
 const tamper = (token) => {
   const [header, payload, signature] = token.split(".");
   const bytes = Buffer.from(signature, "base64url");
@@ -461,6 +623,521 @@ export function queueItems(body) {
         })),
     }));
 }
+// Operations: what an app's admins can do, with typed input. The catalogue's
+// schemas are a subset of JSON Schema that a form can always be drawn from; an
+// operation outside it is kept, marked unavailable, rather than guessed at.
+export const operationsKept = 200;
+export const operationFieldsMax = 50;
+export const catalogueBytes = 512 * 1024;
+export const writeBodyBytes = 256 * 1024;
+export const outputBytes = 1024 * 1024;
+export const operationId = /^[a-z0-9][a-z0-9_.:-]{0,63}$/;
+export const fieldName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+export const operationResults = [
+  "done",
+  "already_done",
+  "conflict",
+  "refused",
+  "unknown",
+];
+/** The path of an operation below the base URL. Its id needs no encoding. */
+export const operationPath = (id) => `/operations/${id}`;
+const fieldFormats = ["date", "date-time", "uri"];
+const enumMax = 100;
+const arrayMax = 100;
+const safeInteger = (value) => Number.isSafeInteger(value);
+const finite = (value) => typeof value === "number" && Number.isFinite(value);
+class Unavailable extends Error {}
+const refuse = (message) => {
+  throw new Unavailable(message);
+};
+const only = (schema, allowed, where) => {
+  for (const keyword of Object.keys(schema))
+    if (!allowed.includes(keyword))
+      refuse(
+        `${where} uses "${keyword.slice(0, 40)}", which isn't in the subset the workbench can draw`,
+      );
+};
+const lengthLimits = (schema, where, out) => {
+  for (const keyword of ["minLength", "maxLength"])
+    if (schema[keyword] !== undefined) {
+      if (!safeInteger(schema[keyword]) || schema[keyword] < 0)
+        refuse(`${where}'s "${keyword}" must be a whole number`);
+      out[keyword] = schema[keyword];
+    }
+  if ((out.minLength ?? 0) > (out.maxLength ?? Infinity))
+    refuse(`${where}'s "minLength" is above its "maxLength"`);
+  if (schema.pattern !== undefined) {
+    if (typeof schema.pattern !== "string" || schema.pattern.length > 500)
+      refuse(`${where}'s "pattern" must be a string`);
+    try {
+      new RegExp(schema.pattern, "u");
+    } catch {
+      refuse(`${where}'s "pattern" isn't a regular expression`);
+    }
+    out.pattern = schema.pattern;
+  }
+  if (schema.format !== undefined) {
+    if (!fieldFormats.includes(schema.format))
+      refuse(`${where}'s "format" must be "date", "date-time" or "uri"`);
+    out.format = schema.format;
+  }
+};
+const numberLimits = (schema, where, integer, out) => {
+  for (const keyword of ["minimum", "maximum"])
+    if (schema[keyword] !== undefined) {
+      if (integer ? !safeInteger(schema[keyword]) : !finite(schema[keyword]))
+        refuse(
+          `${where}'s "${keyword}" must be ${integer ? "a whole number within ±(2^53 − 1)" : "a number"}`,
+        );
+      out[keyword] = schema[keyword];
+    }
+  if ((out.minimum ?? -Infinity) > (out.maximum ?? Infinity))
+    refuse(`${where}'s "minimum" is above its "maximum"`);
+};
+const enumValues = (schema, where) => {
+  const values = schema.enum;
+  if (!Array.isArray(values) || !values.length || values.length > enumMax)
+    refuse(`${where}'s "enum" must list 1 to ${enumMax} values`);
+  const strings = values.every((v) => typeof v === "string" && v.length <= 200);
+  const integers = values.every(safeInteger);
+  if (!strings && !integers)
+    refuse(`${where}'s "enum" must be all strings or all whole numbers`);
+  if (new Set(values).size !== values.length)
+    refuse(`${where}'s "enum" lists a value twice`);
+  if (
+    schema.type !== undefined &&
+    schema.type !== (strings ? "string" : "integer")
+  )
+    refuse(`${where}'s "type" doesn't match its "enum"`);
+  return values;
+};
+/** One value against one normalised field or array item: why not, or nothing. */
+export function valueProblem(field, value) {
+  const kind = field.kind;
+  if (kind === "enum")
+    return field.values.includes(value)
+      ? undefined
+      : "isn't one of the choices";
+  if (kind === "boolean")
+    return typeof value === "boolean" ? undefined : "must be true or false";
+  if (kind === "integer" || kind === "number") {
+    if (kind === "integer" ? !safeInteger(value) : !finite(value))
+      return kind === "integer" ? "must be a whole number" : "must be a number";
+    if (field.minimum !== undefined && value < field.minimum)
+      return `must be at least ${field.minimum}`;
+    if (field.maximum !== undefined && value > field.maximum)
+      return `must be at most ${field.maximum}`;
+    return undefined;
+  }
+  if (kind === "string") {
+    if (typeof value !== "string") return "must be text";
+    const length = [...value].length;
+    if (field.minLength !== undefined && length < field.minLength)
+      return `must be at least ${field.minLength} characters`;
+    if (field.maxLength !== undefined && length > field.maxLength)
+      return `must be at most ${field.maxLength} characters`;
+    if (
+      field.pattern !== undefined &&
+      !new RegExp(field.pattern, "u").test(value)
+    )
+      return "doesn't have the expected form";
+    if (field.format === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value))
+      return "must be a date such as 2026-11-08";
+    if (
+      field.format === "date-time" &&
+      (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(
+        value,
+      ) ||
+        Number.isNaN(Date.parse(value)))
+    )
+      return "must be a date and time with its offset, such as 2026-11-08T12:00:00Z";
+    if (field.format === "uri") {
+      try {
+        new URL(value);
+      } catch {
+        return "must be a full address";
+      }
+    }
+    return undefined;
+  }
+  if (kind === "array") {
+    if (!Array.isArray(value)) return "must be a list";
+    if (value.length > field.maxItems)
+      return `may hold at most ${field.maxItems} values`;
+    if (field.minItems !== undefined && value.length < field.minItems)
+      return `needs at least ${field.minItems} values`;
+    for (const item of value) {
+      const wrong = valueProblem(field.items, item);
+      if (wrong) return `has a value that ${wrong}`;
+    }
+    return undefined;
+  }
+  return "can't be checked";
+}
+function itemOf(schema, where) {
+  if (!isObject(schema)) refuse(`${where}'s "items" must be an object`);
+  if (schema.enum !== undefined) {
+    only(schema, ["enum", "type"], where);
+    return { kind: "enum", values: enumValues(schema, where) };
+  }
+  if (schema.type === "string") {
+    only(
+      schema,
+      ["type", "minLength", "maxLength", "pattern", "format"],
+      where,
+    );
+    const out = { kind: "string" };
+    lengthLimits(schema, where, out);
+    return out;
+  }
+  if (schema.type === "integer") {
+    only(schema, ["type", "minimum", "maximum"], where);
+    const out = { kind: "integer" };
+    numberLimits(schema, where, true, out);
+    return out;
+  }
+  refuse(`${where} must be strings, whole numbers or choices`);
+}
+/** One property as a field to draw, or why it can't be drawn. */
+function fieldOf(name, schema, required, write) {
+  const where = `The property "${name}"`;
+  if (!isObject(schema)) refuse(`${where} must be an object`);
+  const out = { name, required };
+  for (const keyword of ["title", "description"])
+    if (schema[keyword] !== undefined) {
+      if (typeof schema[keyword] !== "string")
+        refuse(`${where}'s "${keyword}" must be text`);
+      out[keyword] = plainText(schema[keyword]).slice(
+        0,
+        keyword === "title" ? 100 : 500,
+      );
+    }
+  const common = ["title", "description", "default"];
+  // A keyword outside the subset is named, whatever else the property is.
+  only(
+    schema,
+    [
+      ...common,
+      "type",
+      "enum",
+      "minLength",
+      "maxLength",
+      "pattern",
+      "format",
+      "x-secret",
+      "minimum",
+      "maximum",
+      "items",
+      "minItems",
+      "maxItems",
+    ],
+    where,
+  );
+  if (schema.enum !== undefined) {
+    only(schema, [...common, "enum", "type"], where);
+    out.kind = "enum";
+    out.values = enumValues(schema, where);
+  } else if (schema.type === "string") {
+    only(
+      schema,
+      [
+        ...common,
+        "type",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "x-secret",
+      ],
+      where,
+    );
+    out.kind = "string";
+    lengthLimits(schema, where, out);
+    if (schema["x-secret"] !== undefined) {
+      if (typeof schema["x-secret"] !== "boolean")
+        refuse(`${where}'s "x-secret" must be true or false`);
+      if (schema["x-secret"]) {
+        if (!write) refuse(`${where} is secret, but reads take no secrets`);
+        if (
+          schema.default !== undefined ||
+          schema.pattern !== undefined ||
+          schema.format !== undefined
+        )
+          refuse(
+            `${where} is secret, so it can't have a default, pattern or format`,
+          );
+        out.secret = true;
+      }
+    }
+  } else if (schema.type === "integer" || schema.type === "number") {
+    only(schema, [...common, "type", "minimum", "maximum"], where);
+    out.kind = schema.type;
+    numberLimits(schema, where, schema.type === "integer", out);
+  } else if (schema.type === "boolean") {
+    only(schema, [...common, "type"], where);
+    out.kind = "boolean";
+  } else if (schema.type === "array") {
+    only(schema, [...common, "type", "items", "minItems", "maxItems"], where);
+    out.kind = "array";
+    if (
+      !safeInteger(schema.maxItems) ||
+      schema.maxItems < 1 ||
+      schema.maxItems > arrayMax
+    )
+      refuse(`${where} needs a "maxItems" of 1 to ${arrayMax}`);
+    out.maxItems = schema.maxItems;
+    if (schema.minItems !== undefined) {
+      if (
+        !safeInteger(schema.minItems) ||
+        schema.minItems < 0 ||
+        schema.minItems > out.maxItems
+      )
+        refuse(
+          `${where}'s "minItems" must be a whole number up to its "maxItems"`,
+        );
+      out.minItems = schema.minItems;
+    }
+    out.items = itemOf(schema.items, `${where}'s items`);
+  } else
+    refuse(
+      `${where} must be a string, integer, number, boolean, enum or array`,
+    );
+  if (schema.default !== undefined) {
+    const wrong = valueProblem(out, schema.default);
+    if (wrong) refuse(`${where}'s default ${wrong}`);
+    out.default = schema.default;
+  }
+  return out;
+}
+/** An operation's input as fields to draw, in the order the app gave them. */
+function inputFields(input, write) {
+  if (input === undefined) return [];
+  if (!isObject(input)) refuse('"input" must be an object schema');
+  only(
+    input,
+    [
+      "$schema",
+      "title",
+      "description",
+      "type",
+      "properties",
+      "required",
+      "additionalProperties",
+    ],
+    '"input"',
+  );
+  if (input.type !== "object") refuse('"input" must have "type": "object"');
+  if (
+    input.additionalProperties !== undefined &&
+    input.additionalProperties !== false
+  )
+    refuse('"input" may only set "additionalProperties" to false');
+  const properties = input.properties ?? {};
+  if (!isObject(properties)) refuse('"input.properties" must be an object');
+  const names = Object.keys(properties);
+  if (names.length > operationFieldsMax)
+    refuse(`"input" has more than ${operationFieldsMax} properties`);
+  for (const name of names)
+    if (!fieldName.test(name))
+      refuse(
+        `The property name "${name.slice(0, 64)}" must be letters, digits and "_", starting with a letter or "_"`,
+      );
+  const required = input.required ?? [];
+  if (
+    !Array.isArray(required) ||
+    required.some(
+      (name) => typeof name !== "string" || !names.includes(name),
+    ) ||
+    new Set(required).size !== required.length
+  )
+    refuse('"input.required" must list properties it has, once each');
+  return names.map((name) =>
+    fieldOf(name, properties[name], required.includes(name), write),
+  );
+}
+/**
+ * Reads an app's catalogue: each operation normalised to fields a form can
+ * draw, and each problem in a sentence. Only named fields go further. An
+ * operation outside the subset is kept with `unavailable` saying why; one
+ * without a usable id, or a repeated id, is dropped.
+ */
+export function readCatalogue(body) {
+  if (!isObject(body))
+    return { problems: ["GET /operations must answer a JSON object."] };
+  if (!Array.isArray(body.operations))
+    return { problems: ['The catalogue needs an "operations" list.'] };
+  const problems = [];
+  if (body.operations.length > operationsKept)
+    problems.push(
+      `The catalogue lists more than ${operationsKept} operations.`,
+    );
+  let sealKey;
+  if (body.sealKey !== undefined) {
+    if (
+      isX25519(body.sealKey) &&
+      typeof body.sealKey.kid === "string" &&
+      sealKid.test(body.sealKey.kid)
+    )
+      sealKey = {
+        kty: "OKP",
+        crv: "X25519",
+        kid: body.sealKey.kid,
+        x: body.sealKey.x,
+      };
+    else
+      problems.push(
+        '"sealKey" must be a public X25519 JWK with "kty", "crv", "kid" (up to 64 letters, digits, "_", ".", ":" or "-") and a 32-byte "x".',
+      );
+  }
+  const seen = new Set();
+  const operations = [];
+  for (const op of body.operations.slice(0, operationsKept)) {
+    if (
+      !isObject(op) ||
+      typeof op.id !== "string" ||
+      !operationId.test(op.id)
+    ) {
+      problems.push(
+        `An operation needs an "id" of lowercase letters, digits, "_", ".", ":" or "-", starting with a letter or digit, up to 64 characters${typeof op?.id === "string" ? `, not "${op.id.slice(0, 64)}"` : ""}.`,
+      );
+      continue;
+    }
+    if (seen.has(op.id)) {
+      problems.push(`The operation "${op.id}" is listed twice.`);
+      continue;
+    }
+    seen.add(op.id);
+    const write = op.kind === "write";
+    const spec = {
+      id: op.id,
+      title: text(op.title, 100) || op.id,
+      ...(typeof op.description === "string" &&
+        op.description && { description: text(op.description, 500) }),
+      kind: write ? "write" : "read",
+      ...(typeof op.group === "string" &&
+        op.group && { group: text(op.group, 60) }),
+      ...(write && {
+        reversible: op.reversible === true,
+        destructive: op.destructive !== false,
+      }),
+      fields: [],
+    };
+    try {
+      if (op.kind !== "read" && op.kind !== "write")
+        refuse('"kind" must be "read" or "write"');
+      if (typeof op.title !== "string" || !op.title)
+        refuse('It needs a "title"');
+      if (op.title.length > 100)
+        refuse('Its "title" is longer than 100 characters');
+      if (
+        op.description !== undefined &&
+        (typeof op.description !== "string" || op.description.length > 500)
+      )
+        refuse('Its "description" must be text of up to 500 characters');
+      if (
+        op.group !== undefined &&
+        (typeof op.group !== "string" || op.group.length > 60)
+      )
+        refuse('Its "group" must be text of up to 60 characters');
+      if (write && typeof op.reversible !== "boolean")
+        refuse('A write needs "reversible": true or false');
+      if (write && typeof op.destructive !== "boolean")
+        refuse('A write needs "destructive": true or false');
+      spec.fields = inputFields(op.input, write);
+      if (op.secretOutputs !== undefined) {
+        if (!write) refuse('A read has no "secretOutputs"');
+        if (
+          !Array.isArray(op.secretOutputs) ||
+          op.secretOutputs.length > 20 ||
+          op.secretOutputs.some(
+            (name) => typeof name !== "string" || !fieldName.test(name),
+          ) ||
+          new Set(op.secretOutputs).size !== op.secretOutputs.length
+        )
+          refuse(
+            '"secretOutputs" must list up to 20 output property names, once each',
+          );
+        if (op.secretOutputs.length) spec.secretOutputs = op.secretOutputs;
+      }
+      if (spec.fields.some((f) => f.secret) && !sealKey)
+        refuse(
+          'It has a secret input, so the catalogue needs a valid "sealKey"',
+        );
+    } catch (error) {
+      if (!(error instanceof Unavailable)) throw error;
+      spec.unavailable = error.message.slice(0, 300);
+      problems.push(`The operation "${op.id}": ${spec.unavailable}.`);
+    }
+    operations.push(spec);
+  }
+  return {
+    problems,
+    catalogue: { ...(sealKey && { sealKey }), operations },
+  };
+}
+/** Why an input doesn't fit an operation's fields, by field: empty if it fits. */
+export function inputProblems(fields, input, { secrets = "required" } = {}) {
+  const problems = [];
+  if (!isObject(input)) return [{ message: "The input must be an object." }];
+  for (const name of Object.keys(input))
+    if (!fields.some((f) => f.name === name))
+      problems.push({
+        field: name,
+        message: `There's no input called "${name}".`,
+      });
+  for (const field of fields) {
+    const value = input[field.name];
+    if (field.secret && secrets === "absent") {
+      if (value !== undefined)
+        problems.push({
+          field: field.name,
+          message: `${field.title ?? field.name} is secret: leave it empty for the owner.`,
+        });
+      continue;
+    }
+    if (value === undefined || value === null || value === "") {
+      if (field.required && !(field.secret && secrets === "absent"))
+        problems.push({
+          field: field.name,
+          message: `${field.title ?? field.name} is required.`,
+        });
+      continue;
+    }
+    if (field.secret && secrets === "sealed") {
+      if (!sealedHeader(value))
+        problems.push({
+          field: field.name,
+          message: `${field.title ?? field.name} must be sealed.`,
+        });
+      continue;
+    }
+    const wrong = valueProblem(field, value);
+    if (wrong)
+      problems.push({
+        field: field.name,
+        message: `${field.title ?? field.name} ${wrong}.`,
+      });
+  }
+  return problems;
+}
+/**
+ * A read's input as its query: one parameter per property with a value,
+ * numbers as in JSON, booleans as true or false, an array repeated.
+ */
+export function operationQuery(input) {
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(input ?? {})) {
+    if (value === undefined || value === null || value === "") continue;
+    for (const item of Array.isArray(value) ? value : [value])
+      query.append(
+        name,
+        typeof item === "string" ? item : JSON.stringify(item),
+      );
+  }
+  return query.toString();
+}
+
 export const actionResults = ["done", "already_done", "conflict"];
 /** The path of one action below the base URL, as tokens name it. */
 export const actionPath = (queue, item, action) =>
@@ -557,6 +1234,7 @@ async function checkQueues(
 async function checkWrite(url, { base, key, fetcher }, queue, item, action) {
   const problems = [];
   const path = actionPath(queue, item, action);
+  const body = JSON.stringify({ reason: "Conformance check" });
   const post = (token, idempotencyKey) =>
     fetcher(`${url}${path}`, {
       method: "POST",
@@ -566,7 +1244,7 @@ async function checkWrite(url, { base, key, fetcher }, queue, item, action) {
         "Idempotency-Key": idempotencyKey,
         ...(token && { Authorization: `Bearer ${token}` }),
       },
-      body: JSON.stringify({ reason: "Conformance check" }),
+      body,
     });
   const idempotencyKey = `check-${randomUUID()}`;
   for (const { what, token } of [
@@ -581,11 +1259,20 @@ async function checkWrite(url, { base, key, fetcher }, queue, item, action) {
         base,
         actionPath(queue, item, `${action}-other`),
         idempotencyKey,
+        body,
       ),
     },
     {
       what: "a token for another Idempotency-Key",
-      token: signWrite(key, base, path, `${idempotencyKey}-other`),
+      token: signWrite(key, base, path, `${idempotencyKey}-other`, body),
+    },
+    {
+      what: 'a token without "bdh"',
+      token: signWrite(key, base, path, idempotencyKey),
+    },
+    {
+      what: 'a token whose "bdh" is for a different body',
+      token: signWrite(key, base, path, idempotencyKey, "{}"),
     },
   ]) {
     const response = await post(token, idempotencyKey);
@@ -598,22 +1285,433 @@ async function checkWrite(url, { base, key, fetcher }, queue, item, action) {
   const answers = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     const response = await post(
-      signWrite(key, base, path, idempotencyKey),
+      signWrite(key, base, path, idempotencyKey, body),
       idempotencyKey,
     );
-    const body = await readJson(response);
-    if (response.status !== 200 || !actionResults.includes(body?.result)) {
+    const answer = await readJson(response);
+    if (response.status !== 200 || !actionResults.includes(answer?.result)) {
       problems.push(
         `POST ${url}${path} must answer 200 with "result" "done", "already_done" or "conflict", not HTTP ${response.status}.`,
       );
       return problems;
     }
-    answers.push(body.result);
+    answers.push(answer.result);
   }
   if (answers[0] !== answers[1])
     problems.push(
       `POST ${url}${path} answered "${answers[0]}" and then "${answers[1]}" for the same Idempotency-Key. A repeated key must get the same answer.`,
     );
+  return problems;
+}
+/** A value that fits a field, as small as it can be, for the checker to send. */
+function minimalValue(field) {
+  if (field.default !== undefined) return field.default;
+  if (field.kind === "enum") return field.values[0];
+  if (field.kind === "boolean") return false;
+  if (field.kind === "integer" || field.kind === "number")
+    return Math.min(Math.max(1, field.minimum ?? 1), field.maximum ?? 1);
+  if (field.kind === "array")
+    return Array.from({ length: field.minItems ?? 0 }, () =>
+      minimalValue(field.items),
+    );
+  if (field.format === "date") return "2026-01-01";
+  if (field.format === "date-time") return "2026-01-01T00:00:00Z";
+  if (field.format === "uri") return "https://example.com/";
+  return "x".repeat(Math.max(field.minLength ?? 1, 1));
+}
+/** The smallest input an operation takes: its required fields, nothing else. */
+export const minimalInput = (fields) =>
+  Object.fromEntries(
+    fields.filter((f) => f.required).map((f) => [f.name, minimalValue(f)]),
+  );
+const unknownOperation = "workbench-check-unknown";
+/**
+ * Operations: the catalogue and the schema subset, then reads with a minimal
+ * input, refusals of unknown operations and wrong methods, and with `writes`,
+ * one write's claims, its key, and secrets both ways.
+ */
+async function checkOperations(url, request, token, options) {
+  const problems = [];
+  const notes = [];
+  const paths = [];
+  let catalogue;
+  try {
+    const listed = await request("/operations", token());
+    if (listed.status !== 200) {
+      problems.push(
+        `GET ${url}/operations answered HTTP ${listed.status} to a valid token.`,
+      );
+      return { problems, notes, paths };
+    }
+    const raw = await listed.text();
+    if (Buffer.byteLength(raw) > catalogueBytes)
+      problems.push(
+        `GET ${url}/operations answered more than ${catalogueBytes / 1024} KB.`,
+      );
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {}
+    const read = readCatalogue(body);
+    problems.push(...read.problems);
+    catalogue = read.catalogue;
+    paths.push("/operations");
+  } catch (error) {
+    problems.push(
+      `GET ${url}/operations could not be reached: ${error?.message ?? error}`,
+    );
+    return { problems, notes, paths };
+  }
+  if (!catalogue) return { problems, notes, paths };
+  const usable = catalogue.operations.filter((op) => !op.unavailable);
+  const reads = usable.filter((op) => op.kind === "read");
+  const writes = usable.filter((op) => op.kind === "write");
+  try {
+    const unknown = await request(operationPath(unknownOperation), token());
+    if (unknown.status !== 404)
+      problems.push(
+        `GET ${url}${operationPath(unknownOperation)} answered HTTP ${unknown.status}. An unknown operation must answer 404.`,
+      );
+    // A few reads, as the workbench would run them: each answers an object.
+    for (const op of reads.slice(0, 3)) {
+      const path = operationPath(op.id);
+      const query = operationQuery(minimalInput(op.fields));
+      const response = await request(
+        `${path}${query ? `?${query}` : ""}`,
+        token(),
+      );
+      const answer = await readJson(response);
+      if (
+        response.status === 422 &&
+        op.fields.some((f) => f.required && f.pattern)
+      )
+        notes.push(
+          `The read "${op.id}" refused the checker's minimal input, which can't follow its "pattern", so its answer wasn't checked.`,
+        );
+      else if (response.status !== 200 || !isObject(answer?.output))
+        problems.push(
+          `GET ${url}${path}${query ? `?${query}` : ""} must answer 200 with an "output" object, not HTTP ${response.status}.`,
+        );
+      if (!paths.includes(path)) paths.push(path);
+    }
+    if (reads[0]) {
+      const op = reads[0];
+      const query = operationQuery({
+        ...minimalInput(op.fields),
+        workbench_check_unknown: "1",
+      });
+      const path = `${operationPath(op.id)}?${query}`;
+      const response = await request(path, token());
+      const answer = await readJson(response);
+      if (response.status !== 422 || answer?.error?.code !== "invalid_input")
+        problems.push(
+          `GET ${url}${path} answered HTTP ${response.status}. An input the schema doesn't allow, such as an unknown parameter, must answer 422 with "error.code" "invalid_input".`,
+        );
+    } else notes.push("The catalogue lists no reads, so none were run.");
+    if (writes[0]) {
+      const path = operationPath(writes[0].id);
+      const response = await request(path, token());
+      if (response.status !== 405)
+        problems.push(
+          `GET ${url}${path} answered HTTP ${response.status}. A write called with GET must answer 405.`,
+        );
+    }
+  } catch (error) {
+    problems.push(
+      `${url}/operations could not be checked: ${error?.message ?? error}`,
+    );
+    return { problems, notes, paths };
+  }
+  if (!writes.length) return { problems, notes, paths };
+  if (!options.writes) {
+    notes.push(
+      "Writes weren't sent. Run the checker with --writes against a development app to check them.",
+    );
+    return { problems, notes, paths };
+  }
+  try {
+    problems.push(
+      ...(await checkOperationWrites(
+        url,
+        options,
+        catalogue,
+        reads,
+        writes,
+        notes,
+      )),
+    );
+  } catch (error) {
+    problems.push(
+      `Writes to ${url}/operations could not be checked: ${error?.message ?? error}`,
+    );
+  }
+  return { problems, notes, paths };
+}
+/** Posts one body to an operation, signed for exactly it unless told otherwise. */
+const postOperation = (url, { base, key, fetcher }) =>
+  async function post(op, body, idempotencyKey, token) {
+    const path = operationPath(op);
+    const response = await fetcher(`${url}${path}`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+        Authorization: `Bearer ${token ?? signWrite(key, base, path, idempotencyKey, body)}`,
+      },
+      body,
+    });
+    return { status: response.status, answer: await readJson(response) };
+  };
+const outputKey = () => {
+  const { privateKey } = generateKeyPairSync("x25519");
+  const { x, d } = privateKey.export({ format: "jwk" });
+  return { kty: "OKP", crv: "X25519", x, d };
+};
+const writeBody = (input, reason, seal) =>
+  JSON.stringify({
+    input,
+    ...(reason && { reason }),
+    ...(seal && { seal: { kty: seal.kty, crv: seal.crv, x: seal.x } }),
+  });
+const validAnswer = (status, answer) =>
+  status === 200 && operationResults.includes(answer?.result);
+async function checkOperationWrites(
+  url,
+  options,
+  catalogue,
+  reads,
+  writes,
+  notes,
+) {
+  const problems = [];
+  const { base, key } = options;
+  const post = postOperation(url, options);
+  const named = options.write?.id;
+  const chosen = named
+    ? writes.find((op) => op.id === named)
+    : writes.find(
+        (op) =>
+          op.reversible && !op.destructive && !op.fields.some((f) => f.secret),
+      );
+  if (named && !chosen) {
+    problems.push(
+      `--write names "${named}", which isn't an available write in the catalogue.`,
+    );
+    return problems;
+  }
+  if (reads[0]) {
+    const path = operationPath(reads[0].id);
+    const body = writeBody({}, "Conformance check");
+    const k = `check-${randomUUID()}`;
+    const { status } = await post(reads[0].id, body, k);
+    if (status !== 405)
+      problems.push(
+        `POST ${url}${path} answered HTTP ${status}. A read called with POST must answer 405.`,
+      );
+  }
+  if (!chosen)
+    notes.push(
+      "No write is both reversible and non-destructive without secret inputs, so the checker didn't send one. Name one with --write <id> --input '{…}'.",
+    );
+  else {
+    const path = operationPath(chosen.id);
+    const input =
+      named && options.write.input
+        ? options.write.input
+        : minimalInput(chosen.fields);
+    const seal = chosen.secretOutputs ? outputKey() : undefined;
+    const body = writeBody(input, "Conformance check", seal);
+    const other = writeBody(input, "Conformance check, changed", seal);
+    const k = `check-${randomUUID()}`;
+    const claims = (claims) =>
+      signToken(key, base, {
+        claims: {
+          htm: "POST",
+          htu: path,
+          idk: k,
+          bdh: bodyHash(body),
+          ...claims,
+        },
+      });
+    for (const { what, token } of [
+      {
+        what: "a read token, which doesn't name the write",
+        token: signToken(key, base),
+      },
+      { what: 'a token without "bdh"', token: signWrite(key, base, path, k) },
+      {
+        what: 'a token whose "bdh" is for a different body',
+        token: signWrite(key, base, path, k, other),
+      },
+      {
+        what: "a token for another operation",
+        token: signWrite(key, base, `${path}-other`, k, body),
+      },
+      {
+        what: "a token for another Idempotency-Key",
+        token: signWrite(key, base, path, `${k}-other`, body),
+      },
+      {
+        what: 'a token whose "htm" isn\'t POST',
+        token: claims({ htm: "PUT" }),
+      },
+    ]) {
+      const { status } = await post(chosen.id, body, k, token);
+      if (status !== 401)
+        problems.push(
+          `POST ${url}${path} answered HTTP ${status} to ${what}. It must refuse it with 401.`,
+        );
+    }
+    if (problems.length) return problems;
+    const answers = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { status, answer } = await post(chosen.id, body, k);
+      if (!validAnswer(status, answer)) {
+        problems.push(
+          `POST ${url}${path} must answer 200 with "result" one of ${operationResults.map((r) => `"${r}"`).join(", ")}, not HTTP ${status}${answer?.result ? ` with "${String(answer.result).slice(0, 40)}"` : ""}.`,
+        );
+        return problems;
+      }
+      answers.push(answer);
+    }
+    if (
+      answers[0].result !== answers[1].result ||
+      JSON.stringify(answers[0].output ?? null) !==
+        JSON.stringify(answers[1].output ?? null)
+    )
+      problems.push(
+        `POST ${url}${path} answered "${answers[0].result}" and then "${answers[1].result}"${answers[0].result === answers[1].result ? " with a different output" : ""} for the same Idempotency-Key and body. A repeated key must get the same answer.`,
+      );
+    const changed = await post(chosen.id, other, k);
+    if (
+      !validAnswer(changed.status, changed.answer) ||
+      changed.answer.result !== "conflict"
+    )
+      problems.push(
+        `POST ${url}${path} answered ${changed.status === 200 ? `"${String(changed.answer?.result).slice(0, 40)}"` : `HTTP ${changed.status}`} to an Idempotency-Key it already answered, sent with a different body. It must answer "conflict".`,
+      );
+    if (answers[0].result === "refused")
+      notes.push(
+        `The write "${chosen.id}" refused the checker's minimal input, so only its claims and key were checked. Name an input it accepts with --input '{…}'.`,
+      );
+    if (seal)
+      problems.push(
+        ...secretOutputProblems(url, chosen, answers[0], seal, notes),
+      );
+  }
+  // Secret inputs: plaintext and an unknown key are refused, and a value
+  // sealed properly isn't refused for being sealed.
+  const secretive = writes.find(
+    (op) => !op.destructive && op.fields.some((f) => f.secret),
+  );
+  if (secretive && catalogue.sealKey) {
+    const path = operationPath(secretive.id);
+    const secrets = secretive.fields.filter((f) => f.secret);
+    const plain = Object.fromEntries(
+      secretive.fields
+        .filter((f) => f.required || f.secret)
+        .map((f) => [
+          f.name,
+          minimalValue({ ...f, minLength: Math.max(f.minLength ?? 0, 12) }),
+        ]),
+    );
+    const seal = secretive.secretOutputs ? outputKey() : undefined;
+    const sealedWith = (kid) =>
+      Object.fromEntries(
+        Object.entries(plain).map(([name, value]) => [
+          name,
+          secrets.some((f) => f.name === name)
+            ? sealValue(catalogue.sealKey, String(value), kid)
+            : value,
+        ]),
+      );
+    for (const { what, input } of [
+      { what: "a secret sent as plaintext", input: plain },
+      {
+        what: "a secret sealed to a key the catalogue doesn't name",
+        input: sealedWith(`${catalogue.sealKey.kid}-unknown`.slice(0, 64)),
+      },
+    ]) {
+      const { status, answer } = await post(
+        secretive.id,
+        writeBody(input, "Conformance check", seal),
+        `check-${randomUUID()}`,
+      );
+      if (!validAnswer(status, answer) || answer.result !== "refused")
+        problems.push(
+          `POST ${url}${path} answered ${status === 200 ? `"${String(answer?.result).slice(0, 40)}"` : `HTTP ${status}`} to ${what}. It must answer "refused".`,
+        );
+    }
+    const { status, answer } = await post(
+      secretive.id,
+      writeBody(sealedWith(catalogue.sealKey.kid), "Conformance check", seal),
+      `check-${randomUUID()}`,
+    );
+    if (!validAnswer(status, answer))
+      problems.push(
+        `POST ${url}${path} must answer 200 with a "result" to a properly sealed secret, not HTTP ${status}.`,
+      );
+    else if (
+      answer.result === "refused" &&
+      (answer.errors ?? []).some((e) =>
+        secrets.some((f) => f.name === e?.field),
+      )
+    )
+      problems.push(
+        `POST ${url}${path} refused a secret sealed to its own "sealKey". Check that it opens ECDH-ES with A256GCM, as in the contract's test vector.`,
+      );
+    else if (seal)
+      problems.push(
+        ...secretOutputProblems(url, secretive, answer, seal, notes),
+      );
+  } else if (writes.some((op) => op.fields.some((f) => f.secret)))
+    notes.push(
+      "Every write with a secret input is destructive, so secret inputs weren't sent.",
+    );
+  // Secret outputs, when the write checked above had none: sent once, opened.
+  const revealing = writes.find(
+    (op) =>
+      op.secretOutputs && !op.destructive && !op.fields.some((f) => f.secret),
+  );
+  if (revealing && revealing !== chosen) {
+    const seal = outputKey();
+    const { status, answer } = await post(
+      revealing.id,
+      writeBody(minimalInput(revealing.fields), "Conformance check", seal),
+      `check-${randomUUID()}`,
+    );
+    if (!validAnswer(status, answer))
+      problems.push(
+        `POST ${url}${operationPath(revealing.id)} must answer 200 with a "result", not HTTP ${status}.`,
+      );
+    else
+      problems.push(
+        ...secretOutputProblems(url, revealing, answer, seal, notes),
+      );
+  }
+  return problems;
+}
+/** Each secret output came back sealed to the checker's key, and opens. */
+function secretOutputProblems(url, op, answer, seal, notes) {
+  if (answer.result !== "done" && answer.result !== "already_done") {
+    notes.push(
+      `The write "${op.id}" answered "${answer.result}", so its secret outputs weren't checked.`,
+    );
+    return [];
+  }
+  const problems = [];
+  for (const name of op.secretOutputs) {
+    const value = answer.output?.[name];
+    if (value === undefined) continue;
+    try {
+      openValue(seal, value);
+    } catch {
+      problems.push(
+        `POST ${url}${operationPath(op.id)} answered its secret output "${name}" ${sealedHeader(value) ? "sealed so it doesn't open with the request's \"seal\"" : "unsealed"}. Seal each secret output to the request's "seal".`,
+      );
+    }
+  }
   return problems;
 }
 /** Paging through logs: limits are kept, `after` excludes itself, gaps are told. */
@@ -679,6 +1777,7 @@ export async function checkContract({
   key,
   fetcher = fetch,
   writes = false,
+  write,
 }) {
   const problems = [];
   const url = base.replace(/\/+$/, "");
@@ -734,6 +1833,18 @@ export async function checkContract({
         fetcher,
       })
     : { problems: [], notes: [], paths: [] };
+  const offersOperations =
+    Array.isArray(body?.capabilities) &&
+    body.capabilities.includes("operations");
+  const operations = offersOperations
+    ? await checkOperations(url, request, () => signToken(key, base), {
+        base,
+        key,
+        writes,
+        write,
+        fetcher,
+      })
+    : { problems: [], notes: [], paths: [] };
   if (!body || typeof body !== "object") {
     problems.push(`GET ${url} must answer a JSON object.`);
   } else {
@@ -766,6 +1877,7 @@ export async function checkContract({
     "/health",
     ...(offersLogs ? ["/logs"] : []),
     ...queues.paths,
+    ...operations.paths,
   ];
   for (const { what, token, code } of badTokens(key, base)) {
     for (const path of guarded) {
@@ -823,6 +1935,8 @@ export async function checkContract({
   }
   problems.push(...queues.problems);
   notes.push(...queues.notes);
+  problems.push(...operations.problems);
+  notes.push(...operations.notes);
   return {
     reachable: true,
     outcome: "ok",
@@ -844,9 +1958,24 @@ const main = async (args) => {
   const at = args.indexOf("--key");
   if (!args[0] || at < 0 || !args[at + 1]) {
     console.error(
-      "Usage:\n  node check.mjs keygen dev-key.json\n  node check.mjs <base URL> --key dev-key.json [--writes]",
+      "Usage:\n  node check.mjs keygen dev-key.json\n  node check.mjs <base URL> --key dev-key.json [--writes [--write <operation> --input '<JSON>']]",
     );
     return 2;
+  }
+  const option = (name) => {
+    const at = args.indexOf(name);
+    return at < 0 ? undefined : args[at + 1];
+  };
+  let write;
+  if (option("--write")) {
+    let input;
+    try {
+      input = option("--input") ? JSON.parse(option("--input")) : undefined;
+    } catch {
+      console.error("--input must be a JSON object");
+      return 2;
+    }
+    write = { id: option("--write"), ...(input && { input }) };
   }
   const key = JSON.parse(readFileSync(args[at + 1], "utf8"));
   createPublicKey({
@@ -858,6 +1987,7 @@ const main = async (args) => {
     base: args[0],
     key,
     writes: args.includes("--writes"),
+    write,
   });
   for (const problem of result.problems) console.log(`PROBLEM: ${problem}`);
   for (const note of result.notes ?? []) console.log(`NOTE: ${note}`);

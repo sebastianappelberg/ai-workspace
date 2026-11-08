@@ -19,11 +19,14 @@ export function signToken(
     at?: number;
   },
 ): string;
+export function bodyHash(body: string | Uint8Array): string;
 export function signWrite(
   key: ContractKey,
   audience: string,
   path: string,
   idempotencyKey: string,
+  /** The exact body, whose hash the token names as `bdh`. */
+  body?: string,
   options?: {
     claims?: Record<string, unknown>;
     header?: Record<string, unknown>;
@@ -87,6 +90,8 @@ export function checkContract(options: {
   ) => Promise<Response>;
   /** Sends actions too: only ever against a development app. */
   writes?: boolean;
+  /** The write to check, instead of the first safe one. */
+  write?: { id: string; input?: Record<string, unknown> };
 }): Promise<{
   reachable: boolean;
   outcome: "ok" | "unauthorized" | "clock_skew" | "unreachable";
@@ -100,3 +105,115 @@ export function checkContract(options: {
   /** What couldn't be checked, without being wrong. */
   notes?: string[];
 }>;
+
+export interface SealPublicKey {
+  kty: "OKP";
+  crv: "X25519";
+  kid?: string;
+  x: string;
+}
+export interface SealPrivateKey extends SealPublicKey {
+  d: string;
+}
+export function isX25519(jwk: unknown): boolean;
+export function generateSealKey(kid?: string): SealPrivateKey & { kid: string };
+export function sealThumbprint(jwk: {
+  kty: string;
+  crv: string;
+  x: string;
+}): string;
+export function sealValue(
+  publicJwk: SealPublicKey,
+  plaintext: string,
+  kid?: string,
+): string;
+export function sealedHeader(
+  value: unknown,
+): { alg: string; enc: string; kid?: string; epk: SealPublicKey } | undefined;
+export function openValue(
+  privateJwk: SealPrivateKey,
+  value: string,
+  options?: { kid?: string },
+): string;
+
+export const operationsKept: number;
+export const operationFieldsMax: number;
+export const catalogueBytes: number;
+export const writeBodyBytes: number;
+export const outputBytes: number;
+export const operationId: RegExp;
+export const fieldName: RegExp;
+export const operationResults: (
+  "done" | "already_done" | "conflict" | "refused" | "unknown"
+)[];
+export function operationPath(id: string): string;
+export type OperationItemSpec =
+  | { kind: "enum"; values: (string | number)[] }
+  | {
+      kind: "string";
+      minLength?: number;
+      maxLength?: number;
+      pattern?: string;
+      format?: "date" | "date-time" | "uri";
+    }
+  | { kind: "integer"; minimum?: number; maximum?: number };
+export type OperationFieldSpec = {
+  name: string;
+  required: boolean;
+  title?: string;
+  description?: string;
+  default?: unknown;
+} & (
+  | { kind: "enum"; values: (string | number)[] }
+  | {
+      kind: "string";
+      minLength?: number;
+      maxLength?: number;
+      pattern?: string;
+      format?: "date" | "date-time" | "uri";
+      secret?: boolean;
+    }
+  | { kind: "integer" | "number"; minimum?: number; maximum?: number }
+  | { kind: "boolean" }
+  | {
+      kind: "array";
+      items: OperationItemSpec;
+      minItems?: number;
+      maxItems: number;
+    }
+);
+export interface OperationSpec {
+  id: string;
+  title: string;
+  description?: string;
+  kind: "read" | "write";
+  group?: string;
+  reversible?: boolean;
+  destructive?: boolean;
+  fields: OperationFieldSpec[];
+  secretOutputs?: string[];
+  /** Why the workbench can't draw it, when it can't. */
+  unavailable?: string;
+}
+export function readCatalogue(body: unknown): {
+  problems: string[];
+  catalogue?: {
+    sealKey?: SealPublicKey & { kid: string };
+    operations: OperationSpec[];
+  };
+};
+export function valueProblem(
+  field: OperationFieldSpec | OperationItemSpec,
+  value: unknown,
+): string | undefined;
+export function inputProblems(
+  fields: OperationFieldSpec[],
+  input: unknown,
+  options?: { secrets?: "required" | "absent" | "sealed" },
+): { field?: string; message: string }[];
+export function operationQuery(
+  input: Record<string, unknown> | undefined,
+): string;
+export function minimalInput(
+  fields: OperationFieldSpec[],
+): Record<string, unknown>;

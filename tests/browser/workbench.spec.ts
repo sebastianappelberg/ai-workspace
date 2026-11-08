@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures.ts";
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
+import { runnerProtocol } from "../../server/runner-protocol.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
 
@@ -6670,7 +6671,7 @@ test("operations logs: read, search, follow live and stay honest through an outa
           const { work } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
-              data: { protocol: 3, capacity: 32 },
+              data: { protocol: runnerProtocol, capacity: 32 },
             })
           ).json();
           claimed.push(...work);
@@ -6916,7 +6917,7 @@ test("operations shows a project's production health, with no token anywhere", a
       await (
         await request.post("/api/runner/claim", {
           headers: runner,
-          data: { protocol: 3, capacity: 4 },
+          data: { protocol: runnerProtocol, capacity: 4 },
         })
       ).json()
     ).work;

@@ -4,7 +4,7 @@
 import { z } from "zod";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 3;
+export const runnerProtocol = 4;
 const check = z.object({
   id: z.string().regex(/^[\w.:-]{1,64}$/),
   status: z.enum(["pass", "warn", "fail"]),
@@ -83,6 +83,50 @@ export const passkeyRegistrationSchema = z.object({
   authenticatorData: b64url(8000),
   transports: passkeyTransportsSchema.optional(),
 });
+const fieldError = z.object({
+  field: z.string().max(64).optional(),
+  message: z.string().max(500),
+});
+// A catalogue's operations as the runner normalised them with check.mjs. The
+// shapes are checked loosely here and in full where they're read.
+const operationField = z
+  .object({
+    name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
+    kind: z.enum(["string", "integer", "number", "boolean", "enum", "array"]),
+    required: z.boolean(),
+    title: z.string().max(100).optional(),
+    description: z.string().max(500).optional(),
+    secret: z.boolean().optional(),
+  })
+  .passthrough();
+const operationSpec = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,63}$/),
+  title: z.string().max(100),
+  description: z.string().max(500).optional(),
+  kind: z.enum(["read", "write"]),
+  group: z.string().max(60).optional(),
+  reversible: z.boolean().optional(),
+  destructive: z.boolean().optional(),
+  fields: z.array(operationField).max(50),
+  secretOutputs: z.array(z.string().max(64)).max(20).optional(),
+  unavailable: z.string().max(300).optional(),
+});
+const sealKey = z.object({
+  kty: z.literal("OKP"),
+  crv: z.literal("X25519"),
+  kid: z.string().regex(/^[\w.:-]{1,64}$/),
+  x: z.string().regex(/^[\w-]{43}$/),
+});
+/**
+ * How much an item's sealed outputs may hold, together: the contract's limit
+ * for a write's whole output, which they're part of.
+ */
+export const sealedOutputsBytes = 1024 * 1024;
+/** A sealed value: JWE compact serialisation, checked in full by its reader. */
+const sealed = z
+  .string()
+  .max(sealedOutputsBytes)
+  .regex(/^[\w-]+\.\.[\w-]+\.[\w-]*\.[\w-]+$/);
 export const runnerOutcome = z.enum([
   "ok",
   "unauthorized",
@@ -136,6 +180,14 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     ...leased,
+    kind: z.literal("catalogue"),
+    outcome: runnerOutcome,
+    message: z.string().max(2000).optional(),
+    sealKey: sealKey.optional(),
+    operations: z.array(operationSpec).max(200).optional(),
+  }),
+  z.object({
+    ...leased,
     kind: z.literal("conformance"),
     outcome: runnerOutcome,
     /** The app answered at all, so its problems are worth reporting. */
@@ -164,6 +216,8 @@ export const batchItemResult = z.enum([
   "done",
   "already_done",
   "conflict",
+  "refused",
+  "unknown",
   "failed",
 ]);
 /** One action's outcome as it happens, then the batch's end. */
@@ -174,6 +228,20 @@ export const runnerBatchReportSchema = z.discriminatedUnion("kind", [
     index: z.number().int().min(0).max(1000),
     status: batchItemResult,
     message: z.string().max(500).optional(),
+    errors: z.array(fieldError).max(50).optional(),
+    /** What the app answered, without secrets, clipped to what's kept. */
+    output: z.record(z.string(), z.unknown()).optional(),
+    outputClipped: z.boolean().optional(),
+    /** Secret outputs as the app sealed them to the approving device. */
+    sealed: z
+      .record(z.string().max(64), sealed)
+      .refine(
+        (values) =>
+          Object.values(values).reduce((n, v) => n + v.length, 0) <=
+          sealedOutputsBytes,
+        `Sealed outputs are limited to ${sealedOutputsBytes} characters together`,
+      )
+      .optional(),
   }),
   z.object({
     ...leased,
@@ -184,6 +252,25 @@ export const runnerBatchReportSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type RunnerBatchReport = z.infer<typeof runnerBatchReportSchema>;
+/** What a read answered: its output, or why there's none. */
+export const runnerReadReportSchema = z.object({
+  ...leased,
+  outcome: z.enum([
+    "ok",
+    "invalid_input",
+    "not_found",
+    "unauthorized",
+    "clock_skew",
+    "unreachable",
+    "invalid",
+    "credential_missing",
+  ]),
+  message: z.string().max(500).optional(),
+  errors: z.array(fieldError).max(50).optional(),
+  output: z.record(z.string(), z.unknown()).optional(),
+  outputBytes: z.number().int().nonnegative().optional(),
+});
+export type RunnerReadReport = z.infer<typeof runnerReadReportSchema>;
 type Assertion = z.infer<typeof passkeyAssertionSchema>;
 export type ConnectionWork = {
   connectionId: string;
@@ -193,6 +280,7 @@ export type ConnectionWork = {
   | { kind: "probe"; url: string; expectText?: string }
   | { kind: "health" | "conformance"; baseUrl: string; keyName: string }
   | { kind: "queues"; baseUrl: string; keyName: string }
+  | { kind: "catalogue"; baseUrl: string; keyName: string }
   | { kind: "logs"; baseUrl: string; keyName: string; after?: string }
 );
 /** Enrolling, trying or removing one of the owner's passkeys. */
@@ -209,22 +297,42 @@ export interface PasskeyWork {
   assertion?: Assertion;
 }
 /**
- * A batch the owner applied. `actions` is everything it sends, which the
- * passkey signed; `pending` the indexes not yet sent, so a restart resumes.
+ * A batch the owner applied. `requests` is everything it sends, with each
+ * body exactly as the owner's browser built it; the passkey signed their
+ * hashes. `pending` is the indexes not yet sent, so a restart resumes.
  */
 export interface BatchWork {
   kind: "batch";
   batchId: string;
   leaseToken: string;
   ownerId: string;
+  connectionId: string;
   baseUrl: string;
   keyName: string;
-  queue: string;
-  actions: { index: number; itemId: string; action: string; reason?: string }[];
+  requests: {
+    index: number;
+    path: string;
+    body: string;
+    /** Output properties the app seals: never passed on as they are. */
+    secretOutputs?: string[];
+  }[];
   pending: number[];
+  /** The thumbprint of the sealing key the owner's secrets were sealed to. */
+  sealKey?: string;
   approval: Assertion & { expiresAt: string };
 }
-export type RunnerWork = ConnectionWork | PasskeyWork | BatchWork;
+/** One read the owner or an agent asked for. */
+export interface ReadWork {
+  kind: "read";
+  readId: string;
+  leaseToken: string;
+  baseUrl: string;
+  keyName: string;
+  operation: string;
+  /** The input as its query, already encoded. */
+  query: string;
+}
+export type RunnerWork = ConnectionWork | PasskeyWork | BatchWork | ReadWork;
 export const runnerClaimSchema = z.object({
   protocol: z.number().int(),
   version: z.string().max(100).optional(),
