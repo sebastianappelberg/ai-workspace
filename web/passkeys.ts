@@ -96,69 +96,92 @@ export const fresh = (p?: Prepared) =>
   !!p && Date.parse(p.expiresAt) - Date.now() > 60_000;
 
 const rpId = () => location.hostname;
+/** A passkey a call may use, and how the browser can reach it if known. */
+export interface Allowed {
+  credentialId: string;
+  transports?: string[];
+}
+const descriptor = (p: Allowed): PublicKeyCredentialDescriptor => ({
+  type: "public-key",
+  id: fromB64u(p.credentialId),
+  ...(p.transports?.length && {
+    transports: p.transports as AuthenticatorTransport[],
+  }),
+});
 /** Creates a passkey for this workbench. Call it straight from a click. */
 export async function createPasskey(
   prepared: Prepared,
   user: { id: string; name: string },
-  exclude: string[],
+  exclude: Allowed[],
 ): Promise<PasskeyRegistration> {
-  const credential = (await navigator.credentials.create({
-    publicKey: {
-      rp: { name: "Workbench", id: rpId() },
-      user: {
-        id: new TextEncoder().encode(user.id).slice(0, 64),
-        name: user.name,
-        displayName: user.name,
-      },
-      challenge: prepared.challenge,
-      pubKeyCredParams: [
-        { type: "public-key", alg: -8 },
-        { type: "public-key", alg: -7 },
-        { type: "public-key", alg: -257 },
-      ],
-      authenticatorSelection: {
-        residentKey: "preferred",
-        userVerification: "required",
-      },
-      attestation: "none",
-      timeout: 120_000,
-      excludeCredentials: exclude.map((id) => ({
-        type: "public-key",
-        id: fromB64u(id),
-      })),
+  const publicKey: PublicKeyCredentialCreationOptions & { hints?: string[] } = {
+    rp: { name: "Workbench", id: rpId() },
+    user: {
+      id: new TextEncoder().encode(user.id).slice(0, 64),
+      name: user.name,
+      displayName: user.name,
     },
+    challenge: prepared.challenge,
+    pubKeyCredParams: [
+      { type: "public-key", alg: -8 },
+      { type: "public-key", alg: -7 },
+      { type: "public-key", alg: -257 },
+    ],
+    authenticatorSelection: {
+      residentKey: "preferred",
+      userVerification: "required",
+    },
+    // A passkey for the device in hand, not a phone or a security key.
+    hints: ["client-device"],
+    attestation: "none",
+    timeout: 120_000,
+    excludeCredentials: exclude.map(descriptor),
+  };
+  const credential = (await navigator.credentials.create({
+    publicKey,
   })) as PublicKeyCredential | null;
   if (!credential) throw new Error("No passkey was created");
   const response = credential.response as AuthenticatorAttestationResponse;
-  const publicKey = response.getPublicKey?.();
-  if (!publicKey)
+  const key = response.getPublicKey?.();
+  if (!key)
     throw new Error(
       "This browser didn't share the passkey's public key, so the workbench can't use it. Try another browser or device.",
     );
+  let transports: string[] = [];
+  try {
+    transports = response.getTransports?.() ?? [];
+  } catch {
+    // Only a hint for later; a passkey works without it.
+  }
   return {
     credentialId: b64u(credential.rawId),
-    publicKey: b64u(publicKey),
+    publicKey: b64u(key),
     algorithm: response.getPublicKeyAlgorithm(),
     clientDataJSON: b64u(response.clientDataJSON),
     authenticatorData: b64u(response.getAuthenticatorData()),
+    ...(transports.length && { transports }),
   };
 }
-/** Signs a prepared challenge with one of the given passkeys. Call it straight from a click. */
+/**
+ * Signs a prepared challenge with one of the given passkeys. Call it straight
+ * from a click. `phone` asks the browser to offer a phone's passkey first,
+ * for one that isn't on this device.
+ */
 export async function signWithPasskey(
   prepared: Prepared,
-  allow: string[],
+  allow: Allowed[],
+  options: { phone?: boolean } = {},
 ): Promise<PasskeyAssertion> {
+  const publicKey: PublicKeyCredentialRequestOptions & { hints?: string[] } = {
+    challenge: prepared.challenge,
+    rpId: rpId(),
+    allowCredentials: allow.map(descriptor),
+    userVerification: "required",
+    timeout: 120_000,
+    ...(options.phone && { hints: ["hybrid"] }),
+  };
   const credential = (await navigator.credentials.get({
-    publicKey: {
-      challenge: prepared.challenge,
-      rpId: rpId(),
-      allowCredentials: allow.map((id) => ({
-        type: "public-key",
-        id: fromB64u(id),
-      })),
-      userVerification: "required",
-      timeout: 120_000,
-    },
+    publicKey,
   })) as PublicKeyCredential | null;
   if (!credential) throw new Error("No passkey was used");
   const response = credential.response as AuthenticatorAssertionResponse;
@@ -168,6 +191,19 @@ export async function signWithPasskey(
     authenticatorData: b64u(response.authenticatorData),
     signature: b64u(response.signature),
   };
+}
+/**
+ * A short code for a new passkey, the same on every device, so the owner can
+ * tell the one they approve is the one they just made.
+ */
+export async function matchCode(key: {
+  credentialId: string;
+  publicKey: string;
+}) {
+  const hash = await digest(`${key.credentialId}.${key.publicKey}`);
+  const n = ((hash[0] << 16) | (hash[1] << 8) | hash[2]) % 1_000_000;
+  const text = String(n).padStart(6, "0");
+  return `${text.slice(0, 3)} ${text.slice(3)}`;
 }
 /** Words for what went wrong, including the owner simply cancelling. */
 export function passkeyError(error: unknown) {

@@ -4,6 +4,7 @@ import { api } from "./ui.tsx";
 import {
   createPasskey,
   fresh,
+  matchCode,
   passkeyError,
   passkeysSupported,
   preparePasskey,
@@ -14,7 +15,10 @@ import {
 type RequestView = Omit<
   PasskeyRequest,
   "leaseToken" | "leaseExpiresAt" | "registration" | "assertion"
->;
+> & {
+  /** A new passkey awaiting approval: what an enrolled one signs for. */
+  newKey?: { credentialId: string; publicKey: string };
+};
 export interface PasskeyState {
   passkeys: PasskeyView[];
   requests: RequestView[];
@@ -41,6 +45,26 @@ const deviceName = () => {
   if (/Windows/.test(agent)) return "Windows";
   return "This device";
 };
+const clock = (at: string) =>
+  new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/** "iPhone", "iPhone or Mac", "iPhone, iPad or Mac". */
+const either = (names: string[]) =>
+  names.length < 2
+    ? (names[0] ?? "")
+    : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+/** A new passkey made here, waiting for one already enrolled to vouch for it. */
+interface Waiting {
+  id: string;
+  name: string;
+  code: string;
+  expiresAt: string;
+  confirm: Prepared;
+}
+/** A new passkey from another device, which one here can approve. */
+interface Incoming {
+  code: string;
+  confirm: Prepared;
+}
 /**
  * The owner's passkeys, which approve changes in production. The runner keeps
  * them and checks every signature; this only asks and shows what it said.
@@ -55,11 +79,10 @@ export function PasskeySettings() {
     [register, setRegister] = useState<Prepared>(),
     [attempt, setAttempt] = useState<Prepared>(),
     [removals, setRemovals] = useState<Record<string, Prepared>>({}),
-    // A second passkey waits for one already enrolled to confirm it.
-    [pending, setPending] = useState<{
-      body: Record<string, unknown>;
-      confirm: Prepared;
-    }>();
+    // A second passkey waits for one already enrolled to confirm it, which
+    // can be done here or on any other device that has one.
+    [waiting, setWaiting] = useState<Waiting>(),
+    [incoming, setIncoming] = useState<Record<string, Incoming>>({});
   const supported = passkeysSupported();
   const load = () =>
     api<PasskeyState>("/passkeys").then(setState, (e: Error) =>
@@ -75,7 +98,15 @@ export function PasskeySettings() {
     ready();
     // Challenges expire; renew them while the page stays open.
     const timer = setInterval(ready, 4 * 60_000);
-    return () => clearInterval(timer);
+    // A passkey added on another device shows up here to approve.
+    const look = setInterval(() => {
+      if (document.visibilityState === "visible")
+        void api<PasskeyState>("/passkeys").then(setState, () => undefined);
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(look);
+    };
   }, []);
   useEffect(() => {
     if (!supported || !state) return;
@@ -90,6 +121,57 @@ export function PasskeySettings() {
     ).then((entries) => setRemovals(Object.fromEntries(entries)));
   }, [state?.passkeys.map((p) => p.credentialId).join()]);
   const known = state?.passkeys ?? [];
+  const others = (state?.requests ?? []).filter(
+    (r) => r.status === "awaiting" && r.newKey && r.id !== waiting?.id,
+  );
+  // What approving each signs is fixed by the request, so it's ready before
+  // the click like every other passkey call.
+  useEffect(() => {
+    if (!supported) return;
+    void Promise.all(
+      others.map(
+        async (r) =>
+          [
+            r.id,
+            {
+              code: await matchCode(r.newKey!),
+              confirm: await preparePasskey("enroll", {
+                requestId: r.id,
+                expiresAt: r.expiresAt,
+                credentialId: r.newKey!.credentialId,
+                publicKey: r.newKey!.publicKey,
+              }),
+            },
+          ] as const,
+      ),
+    ).then((entries) => setIncoming(Object.fromEntries(entries)));
+  }, [others.map((r) => r.id).join()]);
+  // This device's new passkey: wait for whichever device approves it, and
+  // for the runner's verdict.
+  useEffect(() => {
+    if (!waiting) return;
+    let stopped = false;
+    void (async () => {
+      while (!stopped) {
+        const r = await api<RequestView>(
+          `/passkeys/requests/${waiting.id}`,
+        ).catch(() => undefined);
+        if (stopped) return;
+        if (r?.status === "verified" || r?.status === "refused") {
+          setWaiting(undefined);
+          if (r.status === "verified")
+            setNotice(`Passkey added. The runner verified it.`);
+          else setError(r.error ?? "The runner refused it.");
+          void load();
+          return;
+        }
+        await new Promise((done) => setTimeout(done, 2_000));
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+  }, [waiting?.id]);
   const run = async (work: () => Promise<string>) => {
     setBusy(true);
     setError("");
@@ -118,7 +200,7 @@ export function PasskeySettings() {
       const registration = await createPasskey(
         register!,
         { id: "workbench-owner", name: `Workbench (${name})` },
-        known.map((p) => p.credentialId),
+        known,
       );
       const body = {
         action: "register",
@@ -129,38 +211,65 @@ export function PasskeySettings() {
       };
       if (!known.length)
         return submit(body, "Passkey added. The runner verified it.");
-      // A new passkey needs one already enrolled to vouch for it, in a second tap.
-      setPending({
-        body,
+      // A new passkey needs one already enrolled to vouch for it, from this
+      // device or another one.
+      const r = await api<RequestView>("/passkeys", "POST", body);
+      if (r.status !== "awaiting") {
+        const result = await verdict(r.id);
+        if (result.status === "refused")
+          throw new Error(result.error ?? "The runner refused it.");
+        return "Passkey added. The runner verified it.";
+      }
+      setWaiting({
+        id: r.id,
+        name: body.name,
+        expiresAt: r.expiresAt,
+        code: await matchCode(registration),
         confirm: await preparePasskey("enroll", {
-          requestId: register!.requestId,
-          expiresAt: register!.expiresAt,
+          requestId: r.id,
+          expiresAt: r.expiresAt,
           credentialId: registration.credentialId,
           publicKey: registration.publicKey,
         }),
       });
-      return "Now confirm with a passkey you already have.";
+      return "";
     });
-  const confirmPending = () =>
+  /** The way in for a PC that can reach the phone: its QR code, here. */
+  const confirmHere = (w: Waiting) =>
     run(async () => {
-      const assertion = await signWithPasskey(
-        pending!.confirm,
-        known.map((p) => p.credentialId),
-      );
-      setPending(undefined);
-      return submit(
-        { ...pending!.body, assertion },
-        "Passkey added. The runner verified it.",
-      );
+      const assertion = await signWithPasskey(w.confirm, known, {
+        phone: true,
+      });
+      await api(`/passkeys/requests/${w.id}/approve`, "POST", { assertion });
+      return "Approved. Waiting for the runner…";
+    });
+  const cancel = (w: Waiting) =>
+    run(async () => {
+      setWaiting(undefined);
+      await api(`/passkeys/requests/${w.id}/decline`, "POST");
+      return "Cancelled. The new passkey wasn't added.";
+    });
+  const approve = (r: RequestView) =>
+    run(async () => {
+      const ready = incoming[r.id];
+      if (!ready) throw new Error("Getting ready; try again in a moment.");
+      const assertion = await signWithPasskey(ready.confirm, known);
+      await api(`/passkeys/requests/${r.id}/approve`, "POST", { assertion });
+      const result = await verdict(r.id);
+      if (result.status === "refused")
+        throw new Error(result.error ?? "The runner refused it.");
+      return `Added ${r.name ?? "the passkey"}. The runner verified it.`;
+    });
+  const decline = (r: RequestView) =>
+    run(async () => {
+      await api(`/passkeys/requests/${r.id}/decline`, "POST");
+      return `Declined ${r.name ?? "the passkey"}. It wasn't added.`;
     });
   const tryIt = () =>
     run(async () => {
       if (!fresh(attempt))
         throw new Error("Getting ready; try again in a moment.");
-      const assertion = await signWithPasskey(
-        attempt!,
-        known.map((p) => p.credentialId),
-      );
+      const assertion = await signWithPasskey(attempt!, known);
       return submit(
         {
           action: "try",
@@ -176,10 +285,7 @@ export function PasskeySettings() {
       const prepared = removals[p.credentialId];
       if (!fresh(prepared))
         throw new Error("Getting ready; try again in a moment.");
-      const assertion = await signWithPasskey(
-        prepared,
-        known.map((k) => k.credentialId),
-      );
+      const assertion = await signWithPasskey(prepared, known);
       return submit(
         {
           action: "remove",
@@ -237,23 +343,83 @@ export function PasskeySettings() {
               ))}
             </ul>
           )}
-          {pending ? (
-            <div className="operations-buttons">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy}
-                onClick={() => void confirmPending()}
-              >
-                Confirm with an existing passkey
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setPending(undefined)}
-              >
-                Cancel
-              </button>
+          {!!others.length && (
+            <ul
+              className="push-devices passkey-approvals"
+              aria-label="Passkeys waiting for approval"
+            >
+              {others.map((r) => (
+                <li
+                  key={r.id}
+                  className="subscription-row"
+                  aria-label={`${r.name ?? "New passkey"} waiting for approval`}
+                >
+                  <strong>{r.name ?? "New passkey"}</strong>
+                  <span>
+                    Wants to be added
+                    {incoming[r.id] && (
+                      <>
+                        {" "}
+                        · code{" "}
+                        <b className="passkey-code">{incoming[r.id].code}</b>
+                      </>
+                    )}{" "}
+                    · until {clock(r.expiresAt)}
+                  </span>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy || !incoming[r.id]}
+                    onClick={() => void approve(r)}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void decline(r)}
+                  >
+                    Decline
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {waiting ? (
+            <div
+              className="passkey-waiting"
+              role="group"
+              aria-label="Waiting for approval"
+            >
+              <p>
+                <strong>
+                  Approve “{waiting.name}” with a passkey you already have.
+                </strong>{" "}
+                On a device that has one ({either(known.map((p) => p.name))}),
+                open the workbench's Settings → Passkeys and approve it there.
+                Check it shows the code{" "}
+                <b className="passkey-code">{waiting.code}</b>.
+              </p>
+              <p className="hint">
+                Waiting until {clock(waiting.expiresAt)}. This page carries on
+                by itself once it's approved.
+              </p>
+              <div className="operations-buttons">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void confirmHere(waiting)}
+                >
+                  Use a phone's passkey here instead
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void cancel(waiting)}
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           ) : (
             <div className="operations-buttons">

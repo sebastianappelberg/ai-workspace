@@ -49,6 +49,14 @@ const bytes = (value: string, what: string) => {
     throw new PasskeyRefused(`The ${what} isn't base64url`);
   return Buffer.from(value, "base64url");
 };
+/** Only a hint for browsers, so anything odd is dropped rather than refused. */
+const transportsOf = (value: unknown) => {
+  if (!Array.isArray(value)) return undefined;
+  const names = value
+    .filter((t) => typeof t === "string" && /^[a-z][a-z-]{0,19}$/.test(t))
+    .slice(0, 8) as string[];
+  return names.length ? names : undefined;
+};
 /** The challenge a statement becomes, as the browser sends it back. */
 export const challengeOf = (statement: string) =>
   sha256(statement).toString("base64url");
@@ -210,12 +218,15 @@ export function createPasskeys(directory: string, origin?: string) {
     new Date(Date.parse(expiresAt) + 24 * 3600_000).toISOString();
   return {
     list(): PasskeyView[] {
-      return list().map(({ credentialId, name, createdAt, lastUsedAt }) => ({
-        credentialId,
-        name,
-        createdAt,
-        ...(lastUsedAt && { lastUsedAt }),
-      }));
+      return list().map(
+        ({ credentialId, name, createdAt, lastUsedAt, transports }) => ({
+          credentialId,
+          name,
+          createdAt,
+          ...(lastUsedAt && { lastUsedAt }),
+          ...(transports?.length && { transports }),
+        }),
+      );
     },
     /**
      * Enrolls a passkey. The first is accepted on its own; after that, one
@@ -266,6 +277,7 @@ export function createPasskeys(directory: string, origin?: string) {
         );
       }
       spend(`passkey:${r.requestId}`, keep(r.expiresAt));
+      const transports = transportsOf(reg.transports);
       save([
         ...list(),
         {
@@ -274,6 +286,7 @@ export function createPasskeys(directory: string, origin?: string) {
           algorithm: reg.algorithm,
           name: r.name.slice(0, 100) || "Passkey",
           createdAt: new Date().toISOString(),
+          ...(transports && { transports }),
         },
       ]);
     },

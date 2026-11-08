@@ -13,6 +13,7 @@ import {
   passkeysSupported,
   prepareApply,
   signWithPasskey,
+  type Allowed,
   type Prepared,
 } from "./passkeys.ts";
 import type { PasskeyState } from "./Passkeys.tsx";
@@ -84,7 +85,7 @@ export function BatchCard({
   changed,
 }: {
   batch: OpsBatchView;
-  passkeys?: { credentialId: string }[];
+  passkeys?: Allowed[];
   open: (sessionId: string) => void;
   changed: () => void;
 }) {
@@ -107,10 +108,7 @@ export function BatchCard({
     try {
       if (!fresh(prepared))
         throw new Error("Getting ready; try again in a moment.");
-      const assertion = await signWithPasskey(
-        prepared!,
-        (passkeys ?? []).map((p) => p.credentialId),
-      );
+      const assertion = await signWithPasskey(prepared!, passkeys ?? []);
       await api(`/operations/batches/${b.id}/apply`, "POST", {
         expiresAt: prepared!.expiresAt,
         assertion,

@@ -3932,9 +3932,44 @@ button.project-session {
   align-items: end;
   gap: 8px;
 }
+/* A field beside buttons lines up with them: no label margins below it, and
+   the buttons' own height. */
 .operations-buttons label {
   display: grid;
-  gap: 3px;
+  gap: 5px;
+  margin: 0;
+}
+.operations-buttons label input {
+  margin-top: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.passkey-settings > .operations-buttons {
+  margin-top: 14px;
+}
+.passkey-approvals li {
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.passkey-waiting {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+.passkey-waiting p {
+  margin: 0 0 10px;
+  line-height: 1.6;
+}
+.passkey-code {
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
 }
 .operations-batch-items {
   margin: 0;

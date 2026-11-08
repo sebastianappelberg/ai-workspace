@@ -443,6 +443,15 @@ export function createApp(
   app.get("/api/passkeys/requests/:id", (c) =>
     c.json(batches.passkeyRequest(owner(c), c.req.param("id"))),
   );
+  app.post("/api/passkeys/requests/:id/approve", async (c) =>
+    c.json(
+      batches.approvePasskey(owner(c), c.req.param("id"), await c.req.json()),
+      202,
+    ),
+  );
+  app.post("/api/passkeys/requests/:id/decline", (c) =>
+    c.json(batches.declinePasskey(owner(c), c.req.param("id"))),
+  );
   app.post("/api/connections/:id/test", (c) =>
     c.json(operations.test(owner(c), c.req.param("id"))),
   );

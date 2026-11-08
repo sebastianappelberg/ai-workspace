@@ -613,11 +613,18 @@ export function passkeyStatement(p: {
     expires: p.expiresAt,
   });
 }
+/** How a browser can reach a passkey, as WebAuthn names it ("internal", "hybrid", ...). */
+export type PasskeyTransport = string;
 export interface PasskeyView {
   credentialId: string;
   name: string;
   createdAt: string;
   lastUsedAt?: string;
+  /**
+   * How the browser can reach it, as it said when the passkey was made, so
+   * another device's browser offers the right way in. Older passkeys have none.
+   */
+  transports?: PasskeyTransport[];
 }
 export interface PasskeyRegistration {
   credentialId: string;
@@ -626,11 +633,17 @@ export interface PasskeyRegistration {
   algorithm: number;
   clientDataJSON: string;
   authenticatorData: string;
+  transports?: PasskeyTransport[];
 }
 export interface PasskeyRequest extends Entity {
   ownerId: string;
   action: "register" | "try" | "remove";
-  status: "queued" | "verified" | "refused";
+  /**
+   * `awaiting`: a new passkey waits for one already enrolled to vouch for it,
+   * which can happen on any of the owner's devices; only then is it queued for
+   * the runner.
+   */
+  status: "awaiting" | "queued" | "verified" | "refused";
   expiresAt: string;
   name?: string;
   /** A new passkey: its public key and the browser's registration. */

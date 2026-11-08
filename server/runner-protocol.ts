@@ -71,12 +71,17 @@ export const passkeyAssertionSchema = z.object({
   authenticatorData: b64url(4000),
   signature: b64url(2000),
 });
+/** WebAuthn's names for how a passkey is reached: "internal", "hybrid", "usb"... */
+export const passkeyTransportsSchema = z
+  .array(z.string().regex(/^[a-z][a-z-]{0,19}$/))
+  .max(8);
 export const passkeyRegistrationSchema = z.object({
   credentialId: b64url(1400),
   publicKey: b64url(2000),
   algorithm: z.number().int(),
   clientDataJSON: b64url(4000),
   authenticatorData: b64url(8000),
+  transports: passkeyTransportsSchema.optional(),
 });
 export const runnerOutcome = z.enum([
   "ok",
@@ -145,6 +150,7 @@ const passkeyView = z.object({
   name: z.string().max(100),
   createdAt: z.string().max(40),
   lastUsedAt: z.string().max(40).optional(),
+  transports: passkeyTransportsSchema.optional(),
 });
 /** What became of a passkey request, with the owner's passkeys as they now are. */
 export const runnerPasskeyReportSchema = z.object({

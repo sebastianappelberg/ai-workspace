@@ -307,23 +307,54 @@ async function workbench(t: test.TestContext) {
   };
   const batch = (id: string) => store.require("opsBatches", id);
   /** Enrolls a passkey through the application and the runner. */
-  const enroll = async (key: SoftwarePasskey) => {
+  type RequestBody = {
+    id: string;
+    status: string;
+    expiresAt: string;
+    error?: string;
+    newKey?: { credentialId: string; publicKey: string };
+  };
+  const verdict = (id: string) =>
+    until("the runner's verdict", async () => {
+      const v = await owned(`/api/passkeys/requests/${id}`);
+      return v.body.status !== "queued" ? (v.body as RequestBody) : undefined;
+    });
+  const enroll = async (
+    key: SoftwarePasskey,
+    extra: { name?: string; transports?: string[] } = {},
+  ) => {
     const r = passkeyRequest("register");
     const sent = await owned("/api/passkeys", "POST", {
       action: "register",
       requestId: r.requestId,
       expiresAt: r.expiresAt,
-      name: "Phone",
-      registration: key.register(r.statement),
+      name: extra.name ?? "Phone",
+      registration: {
+        ...key.register(r.statement),
+        ...(extra.transports && { transports: extra.transports }),
+      },
     });
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
-    return until("the runner's verdict", async () => {
-      const v = await owned(`/api/passkeys/requests/${r.requestId}`);
-      return v.body.status !== "queued"
-        ? (v.body as { status: string; error?: string })
-        : undefined;
-    });
+    return verdict(r.requestId);
   };
+  /**
+   * What another device does for a passkey awaiting approval: sign for the
+   * id and key the application shows, and send it.
+   */
+  const vouching = (r: RequestBody, key: SoftwarePasskey) => ({
+    assertion: key.sign(
+      passkeyRequest("enroll", {
+        requestId: r.id,
+        expiresAt: r.expiresAt,
+        ...r.newKey,
+      }).statement,
+    ),
+  });
+  const vouch = (
+    r: RequestBody,
+    key: SoftwarePasskey,
+    body = vouching(r, key),
+  ) => owned(`/api/passkeys/requests/${r.id}/approve`, "POST", body);
   /** Signs a batch as the owner's browser would, and applies it. */
   const apply = (
     b: Pick<OpsBatch, "id" | "baseUrl" | "queue" | "items">,
@@ -377,6 +408,9 @@ async function workbench(t: test.TestContext) {
     stop,
     owned,
     enroll,
+    verdict,
+    vouch,
+    vouching,
     apply,
     propose,
     batch,
@@ -485,10 +519,56 @@ test("end to end: queues collect, a passkey approves a batch, and each action ha
     (await w.owned("/api/passkeys")).body.passkeys[0].credentialId,
     phone.credentialId,
   );
-  // A second passkey without the first's confirmation is refused by the runner.
-  const refused = await w.enroll(stranger);
+  // A second passkey waits for one already enrolled to vouch for it, on any
+  // device: the application lists it with the id and key to sign for.
+  const laptop = softwarePasskey(w.config.origin, "ed25519");
+  const waiting = await w.enroll(laptop, {
+    name: "Windows",
+    transports: ["internal", "hybrid"],
+  });
+  assert.equal(waiting.status, "awaiting");
+  const listing = (await w.owned("/api/passkeys")).body;
+  assert.deepEqual(
+    listing.requests.find((r: { id: string }) => r.id === waiting.id)?.newKey,
+    { credentialId: laptop.credentialId, publicKey: laptop.publicKey },
+  );
+  assert.ok(!JSON.stringify(listing).includes("clientDataJSON"));
+  // A voucher that isn't enrolled is refused by the runner, not here.
+  assert.equal((await w.vouch(waiting, stranger)).status, 202);
+  const refused = await w.verdict(waiting.id);
   assert.equal(refused.status, "refused");
-  assert.match(refused.error ?? "", /Confirm with a passkey you already have/);
+  assert.match(refused.error ?? "", /isn't enrolled/);
+  // Once refused, it can't be approved again.
+  assert.equal((await w.vouch(waiting, phone)).status, 409);
+  // Declined from another device, it never reaches the runner.
+  const declined = await w.enroll(laptop, { name: "Windows" });
+  assert.equal(declined.status, "awaiting");
+  await w.owned(`/api/passkeys/requests/${declined.id}/decline`, "POST");
+  assert.equal(
+    (await w.owned(`/api/passkeys/requests/${declined.id}`)).body.status,
+    "refused",
+  );
+  // Approved by the phone, the runner enrolls it, with how to reach it.
+  const approved = await w.enroll(laptop, {
+    name: "Windows",
+    transports: ["internal", "hybrid"],
+  });
+  const approval = w.vouching(approved, phone);
+  assert.equal((await w.vouch(approved, phone, approval)).status, 202);
+  // The same approval sent again, after a lost reply, gets the same answer.
+  assert.equal((await w.vouch(approved, phone, approval)).status, 202);
+  assert.equal((await w.verdict(approved.id)).status, "verified");
+  const enrolled = (await w.owned("/api/passkeys")).body.passkeys;
+  assert.deepEqual(
+    enrolled.map((p: { name: string; transports?: string[] }) => [
+      p.name,
+      p.transports,
+    ]),
+    [
+      ["Phone", undefined],
+      ["Windows", ["internal", "hybrid"]],
+    ],
+  );
   assert.equal(w.fake.state.posts.length, 0, "Nothing was sent yet");
   // An expired signature is refused here, before the runner sees it.
   assert.equal(

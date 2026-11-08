@@ -87,6 +87,9 @@ export const passkeyRequestSchema = z.discriminatedUnion("action", [
     assertion: passkeyAssertionSchema,
   }),
 ]);
+export const passkeyApprovalSchema = z.object({
+  assertion: passkeyAssertionSchema,
+});
 const clip = (value: string, max = 500) => redact(value).slice(0, max);
 /** A signature's expiry: in the future, and not further than the runner allows. */
 function freshExpiry(value: string) {
@@ -289,21 +292,54 @@ export function createOperationsBatches(
     const value = store.get("meta", `passkeys:${owner}`)?.value;
     return value ? JSON.parse(value) : [];
   };
+  /** A new passkey nobody vouched for in time is refused, as the runner would. */
+  function settle(r: PasskeyRequest): PasskeyRequest {
+    if (r.status !== "awaiting" || Date.parse(r.expiresAt) > Date.now())
+      return r;
+    const next = store.put("passkeyRequests", {
+      ...r,
+      status: "refused",
+      error:
+        "No passkey you already have approved it in time, so it wasn't added. Try again.",
+    });
+    store.event("passkeys.updated", { id: r.id, status: next.status });
+    return next;
+  }
   function passkeys(owner: string) {
+    // Those waiting for approval are listed whatever came after, so any of
+    // the owner's devices can find and approve them.
+    const waiting = store
+      .all("passkeyRequests", { ownerId: owner, status: "awaiting" })
+      .map(settle);
+    const recent = store
+      .list("passkeyRequests", { ownerId: owner, newest: true, limit: 5 })
+      .filter((r) => !waiting.some((w) => w.id === r.id));
     return {
       passkeys: passkeyList(owner),
-      requests: store
-        .list("passkeyRequests", { ownerId: owner, newest: true, limit: 5 })
-        .map(passkeyRequestView),
+      requests: [...waiting, ...recent].map(passkeyRequestView),
     };
   }
+  /**
+   * What the owner's browser sees of a request. One awaiting approval shows
+   * the new passkey's id and public key: another device signs over exactly
+   * those to vouch for it.
+   */
   const passkeyRequestView = ({
     leaseToken: _l,
     leaseExpiresAt: _e,
-    registration: _r,
+    registration,
     assertion: _a,
     ...r
-  }: PasskeyRequest) => r;
+  }: PasskeyRequest) => ({
+    ...r,
+    ...(r.status === "awaiting" &&
+      registration && {
+        newKey: {
+          credentialId: registration.credentialId,
+          publicKey: registration.publicKey,
+        },
+      }),
+  });
   function requestPasskey(owner: string, input: unknown) {
     const b = passkeyRequestSchema.parse(input);
     freshExpiry(b.expiresAt);
@@ -313,11 +349,15 @@ export function createOperationsBatches(
         ensure(known.ownerId === owner, "Request not found", 404);
         return passkeyRequestView(known);
       }
+      // A passkey added beside others waits for one of them to vouch for it,
+      // from this device or another. The runner decides either way.
+      const awaiting =
+        b.action === "register" && !b.assertion && passkeyList(owner).length;
       const r = store.put("passkeyRequests", {
         ...entity(b.requestId),
         ownerId: owner,
         action: b.action,
-        status: "queued",
+        status: awaiting ? "awaiting" : "queued",
         expiresAt: b.expiresAt,
         ...(b.action === "register" && {
           name: b.name,
@@ -330,10 +370,54 @@ export function createOperationsBatches(
       return passkeyRequestView(r);
     });
   }
-  function passkeyRequest(owner: string, id: string) {
+  const waitingFor = (owner: string, id: string) => {
     const r = store.get("passkeyRequests", id);
     ensure(r && r.ownerId === owner, "Request not found", 404);
-    return passkeyRequestView(r);
+    return settle(r);
+  };
+  /** An enrolled passkey's signature for a new one, sent on to the runner. */
+  function approvePasskey(owner: string, id: string, input: unknown) {
+    const { assertion } = passkeyApprovalSchema.parse(input);
+    return store.transaction(() => {
+      const r = waitingFor(owner, id);
+      // The same approval sent again, after a lost reply, is the same answer.
+      if (
+        r.status !== "awaiting" &&
+        r.assertion?.signature === assertion.signature
+      )
+        return passkeyRequestView(r);
+      ensure(
+        r.status === "awaiting",
+        r.status === "refused"
+          ? (r.error ?? "This passkey wasn't added.")
+          : "This passkey isn't waiting for approval any more.",
+        409,
+      );
+      const next = store.put("passkeyRequests", {
+        ...r,
+        status: "queued",
+        assertion,
+      });
+      store.event("passkeys.updated", { id: r.id, status: next.status });
+      return passkeyRequestView(next);
+    });
+  }
+  /** The owner turns down a new passkey, from whichever device. */
+  function declinePasskey(owner: string, id: string) {
+    return store.transaction(() => {
+      const r = waitingFor(owner, id);
+      if (r.status !== "awaiting") return passkeyRequestView(r);
+      const next = store.put("passkeyRequests", {
+        ...r,
+        status: "refused",
+        error: "Declined, so it wasn't added.",
+      });
+      store.event("passkeys.updated", { id: r.id, status: next.status });
+      return passkeyRequestView(next);
+    });
+  }
+  function passkeyRequest(owner: string, id: string) {
+    return passkeyRequestView(waitingFor(owner, id));
   }
 
   /**
@@ -575,6 +659,8 @@ export function createOperationsBatches(
     history,
     passkeys,
     requestPasskey,
+    approvePasskey,
+    declinePasskey,
     passkeyRequest,
     claim,
     renewBatch,

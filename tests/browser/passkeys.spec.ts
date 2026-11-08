@@ -12,6 +12,7 @@ test.use({ serverHost: "localhost" });
 
 test("operations queues: a passkey from Settings applies decisions, and the runner verifies exactly what it sends", async ({
   baseURL,
+  browser,
   page,
   request,
 }) => {
@@ -55,8 +56,9 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
     return result;
   };
 
-  try {
-    const cdp = await page.context().newCDPSession(page);
+  /** A device of its own, with a platform passkey authenticator. */
+  const authenticator = async (on: typeof page) => {
+    const cdp = await on.context().newCDPSession(on);
     await cdp.send("WebAuthn.enable");
     await cdp.send("WebAuthn.addVirtualAuthenticator", {
       options: {
@@ -68,6 +70,10 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
         automaticPresenceSimulation: true,
       },
     });
+  };
+
+  try {
+    await authenticator(page);
 
     // A connected app that offers a queue.
     const created = await (
@@ -153,6 +159,15 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
     await page.goto("/");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("region", { name: "Passkeys" });
+    // The name field lines up with the buttons beside it.
+    const field = (await settings.getByLabel("Name").boundingBox())!;
+    const button = (await settings
+      .getByRole("button", { name: "Add passkey" })
+      .boundingBox())!;
+    expect(
+      Math.abs(field.y + field.height - (button.y + button.height)),
+    ).toBeLessThan(1);
+    expect(Math.abs(field.height - button.height)).toBeLessThan(1);
     await settings.getByRole("button", { name: "Add passkey" }).click();
     expect((await verifyPasskey()).ok).toBe(true);
     await expect(settings.getByRole("status")).toContainText(
@@ -174,6 +189,50 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
         timeout: 15_000,
       },
     );
+
+    // Another device, such as a PC that can't reach the phone's passkey: its
+    // new passkey waits, and the phone approves it from its own Settings.
+    const pc = await browser.newContext();
+    try {
+      await pc.addCookies(await page.context().cookies());
+      const desk = await pc.newPage();
+      await authenticator(desk);
+      await desk.goto(`${baseURL}/`);
+      await desk.getByRole("button", { name: "Settings", exact: true }).click();
+      const deskSettings = desk.getByRole("region", { name: "Passkeys" });
+      await deskSettings.getByLabel("Name").fill("Windows");
+      await deskSettings.getByRole("button", { name: "Add passkey" }).click();
+      const waiting = deskSettings.getByRole("group", {
+        name: "Waiting for approval",
+      });
+      await expect(waiting).toContainText("Approve “Windows”", {
+        timeout: 15_000,
+      });
+      const code = (await waiting.locator(".passkey-code").textContent())!;
+      expect(code).toMatch(/^\d{3} \d{3}$/);
+      const asking = settings.getByRole("listitem", {
+        name: "Windows waiting for approval",
+      });
+      await expect(asking).toContainText(code, { timeout: 15_000 });
+      await asking.getByRole("button", { name: "Approve" }).click();
+      expect((await verifyPasskey()).ok).toBe(true);
+      await expect(settings.getByRole("status")).toContainText(
+        "Added Windows. The runner verified it.",
+        { timeout: 15_000 },
+      );
+      await expect(deskSettings.getByRole("status")).toContainText(
+        "Passkey added",
+        { timeout: 15_000 },
+      );
+      await expect(waiting).toHaveCount(0);
+      await expect(
+        settings
+          .getByRole("list", { name: "Enrolled passkeys" })
+          .getByRole("listitem"),
+      ).toHaveCount(2, { timeout: 15_000 });
+    } finally {
+      await pc.close();
+    }
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "Close dialog" })
