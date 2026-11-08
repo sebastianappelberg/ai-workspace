@@ -2,11 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import type {
-  ArtifactVersion,
-  Entity,
-  Tables,
-  Event,
+import {
+  inlineArtifactLimit,
+  testExitCode,
+  type ArtifactVersion,
+  type Entity,
+  type Tables,
+  type Event,
+  type ViewArtifact,
 } from "../shared/types.ts";
 type ListFilter = {
   projectId?: string;
@@ -58,6 +61,30 @@ export function eventData(data: unknown): Record<string, unknown> {
       .map((k) => [k, source[k]]),
   );
 }
+// Every artifact field a metadata read uses, in the artifact_metadata index,
+// so listing a session's artifacts never reads their (possibly large) content.
+const meta = {
+  sessionId: "json_extract(data,'$.sessionId')",
+  kind: "json_extract(data,'$.kind')",
+  artifactId: "json_extract(data,'$.artifactId')",
+  name: "json_extract(data,'$.name')",
+  version: "json_extract(data,'$.version')",
+  executionId: "json_extract(data,'$.executionId')",
+  createdAt: "json_extract(data,'$.createdAt')",
+  mime: "json_extract(data,'$.mime')",
+  contentLength: "length(json_extract(data,'$.content'))",
+};
+const versionColumns = `id, ${meta.kind} kind, ${meta.name} name, ${meta.version} version, ${meta.executionId} executionId, ${meta.createdAt} createdAt`;
+/**
+ * The newest version of each artifact of a session, as `rid` (its rowid) and
+ * `columns`. Materializing the versions first keeps the read on the covering
+ * index; grouping the table directly would read every version's content.
+ */
+const latestHeads = (columns: string, kinds: string) =>
+  `WITH v AS MATERIALIZED (SELECT rowid rid, ${meta.artifactId} artifactId, ${columns} FROM records WHERE kind='artifacts' AND ${meta.sessionId}=? AND ${kinds}) SELECT MAX(rid) latest, v.* FROM v GROUP BY artifactId`;
+const contentKinds = `${meta.kind} NOT IN ('diff','summary')`;
+const withoutNulls = <T>(r: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(r).filter(([, v]) => v !== null)) as T;
 export const now = () => new Date().toISOString();
 export const entity = (id: string = randomUUID()): Entity => ({
   id,
@@ -93,7 +120,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS session_events ON events(session_id,cursor);
       CREATE INDEX IF NOT EXISTS project_events ON events(project_id,cursor);
       CREATE INDEX IF NOT EXISTS event_times ON events(created_at);
-      CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));`);
+      CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));
+      CREATE INDEX IF NOT EXISTS artifact_metadata ON records(kind,${meta.sessionId},${meta.kind},${meta.artifactId},${meta.name},${meta.version},${meta.executionId},${meta.createdAt},${meta.mime},${meta.contentLength},id) WHERE kind='artifacts';`);
   }
   get<K extends keyof Tables>(kind: K, id: string): Tables[K] | undefined {
     const r = this.db
@@ -256,11 +284,37 @@ export class Store {
   latestArtifacts(sessionId: string, limit = 100): Tables["artifacts"][] {
     return this.db
       .prepare(
-        `SELECT data FROM records WHERE rowid IN (SELECT MAX(rowid) FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary') GROUP BY json_extract(data,'$.artifactId')) ORDER BY rowid DESC LIMIT ?`,
+        `SELECT r.data FROM (${latestHeads("id", contentKinds)} ORDER BY latest DESC LIMIT ?) h JOIN records r ON r.rowid=h.rid ORDER BY h.rid`,
       )
       .all(sessionId, limit)
-      .map((r) => JSON.parse(String(r.data)))
-      .reverse();
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  /**
+   * The same artifacts as `latestArtifacts`, with content only for text of
+   * at most `inlineLimit` characters. Images come from the metadata index
+   * alone, so a view stays small and quick however many or large they are.
+   */
+  viewArtifacts(
+    sessionId: string,
+    limit = 100,
+    inlineLimit = inlineArtifactLimit,
+  ): ViewArtifact[] {
+    const text = "h.kind NOT IN ('attachment','screenshot')";
+    return this.db
+      .prepare(
+        `SELECT h.*, CASE WHEN ${text} THEN json_remove(r.data,'$.content') END record, CASE WHEN ${text} AND h.contentLength<=? THEN json_extract(r.data,'$.content') END content, CASE WHEN h.kind='test' THEN substr(json_extract(r.data,'$.content'),1,40) END head FROM (${latestHeads(`${versionColumns}, ${meta.mime} mime, ${meta.contentLength} contentLength`, contentKinds)} ORDER BY latest DESC LIMIT ?) h JOIN records r ON r.rowid=h.rid ORDER BY h.rid`,
+      )
+      .all(inlineLimit, sessionId, limit)
+      .map(({ latest: _, rid: __, record, head, ...r }) => {
+        const exitCode = head == null ? undefined : testExitCode(String(head));
+        return {
+          ...withoutNulls<ViewArtifact>(r),
+          ...(record != null && JSON.parse(String(record))),
+          sessionId,
+          contentLength: Number(r.contentLength ?? 0),
+          ...(exitCode !== undefined && { exitCode }),
+        };
+      });
   }
   /** Latest metadata only, newest first; paged independently of recent content. */
   artifactHeads(
@@ -271,29 +325,19 @@ export class Store {
   ): ArtifactVersion[] {
     return this.db
       .prepare(
-        `SELECT id, json_extract(data,'$.artifactId') artifactId, json_extract(data,'$.kind') kind, json_extract(data,'$.name') name, json_extract(data,'$.version') version, json_extract(data,'$.executionId') executionId, json_extract(data,'$.createdAt') createdAt FROM records WHERE rowid IN (SELECT MAX(rowid) FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? ${kind ? "AND json_extract(data,'$.kind')=?" : "AND json_extract(data,'$.kind') NOT IN ('diff','summary','attachment')"} GROUP BY json_extract(data,'$.artifactId')) ORDER BY rowid DESC LIMIT ? OFFSET ?`,
+        `${latestHeads(versionColumns, kind ? `${meta.kind}=?` : `${meta.kind} NOT IN ('diff','summary','attachment')`)} ORDER BY latest DESC LIMIT ? OFFSET ?`,
       )
       .all(sessionId, ...(kind ? [kind] : []), limit, offset)
-      .map(
-        (r) =>
-          Object.fromEntries(
-            Object.entries(r).filter(([, v]) => v !== null),
-          ) as unknown as ArtifactVersion,
-      );
+      .map(({ latest: _, rid: __, ...r }) => withoutNulls<ArtifactVersion>(r));
   }
   /** Recent exact versions for pickers and historical reply links. */
   artifactIndex(sessionId: string, limit = 500): ArtifactVersion[] {
     return this.db
       .prepare(
-        `SELECT id, json_extract(data,'$.artifactId') artifactId, json_extract(data,'$.kind') kind, json_extract(data,'$.name') name, json_extract(data,'$.version') version, json_extract(data,'$.executionId') executionId, json_extract(data,'$.createdAt') createdAt FROM records WHERE kind='artifacts' AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.kind') NOT IN ('diff','summary','attachment') ORDER BY rowid DESC LIMIT ?`,
+        `SELECT ${versionColumns}, ${meta.artifactId} artifactId FROM records WHERE kind='artifacts' AND ${meta.sessionId}=? AND ${meta.kind} NOT IN ('diff','summary','attachment') ORDER BY rowid DESC LIMIT ?`,
       )
       .all(sessionId, limit)
-      .map(
-        (r) =>
-          Object.fromEntries(
-            Object.entries(r).filter(([, v]) => v !== null),
-          ) as unknown as ArtifactVersion,
-      )
+      .map((r) => withoutNulls<ArtifactVersion>(r))
       .reverse();
   }
   transcript(sessionId: string, messageId: string): Tables["messages"][] {

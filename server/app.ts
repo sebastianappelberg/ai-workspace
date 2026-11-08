@@ -56,7 +56,11 @@ import {
   modelSchema,
   idSchema,
 } from "./validation.ts";
-import type { HarnessLoginState, Session } from "../shared/types.ts";
+import {
+  binaryArtifact,
+  type HarnessLoginState,
+  type Session,
+} from "../shared/types.ts";
 export function previewHost(config: Config, sessionId: string, port: number) {
   const base = new URL(config.previewOrigin!);
   base.hostname = `s-${sessionId}-p-${port}.${base.hostname}`;
@@ -938,6 +942,33 @@ export function createApp(
     domain.session(a.sessionId, owner(c));
     return c.json(a);
   });
+  // One version's content as bytes, so images load on demand rather than in
+  // the session view, and the browser keeps them: a version never changes.
+  // Agent output is untrusted: only raster images render as themselves, and
+  // the response can never run as a page of this origin.
+  app.get("/api/artifacts/:id/content", (c) => {
+    const a = store.get("artifacts", c.req.param("id"));
+    ensure(a, "Artifact not found", 404);
+    domain.session(a.sessionId, owner(c));
+    const image = /^image\/(png|jpeg|webp|gif|avif)$/.test(a.mime);
+    const body = binaryArtifact(a)
+      ? Buffer.from(a.content, "base64")
+      : Buffer.from(a.content, "utf8");
+    return c.body(new Uint8Array(body), 200, {
+      "Content-Type": image
+        ? a.mime
+        : binaryArtifact(a)
+          ? "application/octet-stream"
+          : "text/plain; charset=utf-8",
+      "Content-Length": String(body.length),
+      "Cache-Control": "private, max-age=31536000, immutable",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Content-Type-Options": "nosniff",
+      ...(!image && {
+        "Content-Disposition": "attachment",
+      }),
+    });
+  });
   // The owner applied a Workspace proposal through its own route; this only
   // remembers that, so the proposal shows as applied after a reload.
   app.post("/api/artifacts/:id/applied", (c) => {
@@ -1456,7 +1487,7 @@ export function createApp(
       404,
     );
     const { content: stored, stream, ...metadata } = record;
-    const binary = record.kind === "attachment" || record.kind === "screenshot";
+    const binary = binaryArtifact(record);
     const content = binary ? "" : redact(stored);
     return {
       ...metadata,

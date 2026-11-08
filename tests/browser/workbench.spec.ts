@@ -3988,6 +3988,89 @@ test("artifacts group deliverables and evidence, follow new versions and link fr
   await sameTitle.last().click();
   await expect(panel.locator(".artifact-content")).toContainText("Third plan");
 });
+test("screenshots and long results load when shown, not with the session view", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Screenshot project" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Review the screens",
+        requestId: "screenshot-session",
+      },
+    })
+  ).json();
+  // A 1×1 PNG, padded past a megabyte as a real screenshot would be.
+  const pixel = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const screenshot = Buffer.concat([pixel, Buffer.alloc(1_000_000)]);
+  const step = await request.post("/api/test/review-step", {
+    headers,
+    data: {
+      sessionId: session.id,
+      output: "Here are the screens.",
+      artifacts: [
+        {
+          kind: "screenshot",
+          name: "Overview screen",
+          content: screenshot.toString("base64"),
+          mime: "image/png",
+        },
+        {
+          kind: "document",
+          name: "Long review",
+          content:
+            "# Review\n\n" + "A detail.\n".repeat(3000) + "\nClosing note",
+          mime: "text/markdown",
+        },
+      ],
+    },
+  });
+  expect(step.ok()).toBe(true);
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const shot = view.artifacts.find((a: any) => a.kind === "screenshot");
+  expect(
+    view.artifacts
+      .filter((a: any) => a.kind !== "review")
+      .map((a: any) => [a.name, a.content === undefined]),
+  ).toEqual([
+    ["Overview screen", true],
+    ["Long review", true],
+  ]);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  const panel = page.locator(".artifacts-panel");
+  const deliverables = panel.getByRole("group", { name: "Deliverables" });
+  await deliverables.getByRole("button", { name: "Long review" }).click();
+  await expect(panel.locator(".artifact-content")).toContainText(
+    "Closing note",
+  );
+  await deliverables.getByRole("button", { name: "Overview screen" }).click();
+  const image = panel.getByRole("img", { name: "Overview screen" });
+  await expect(image).toHaveAttribute(
+    "src",
+    `/api/artifacts/${shot.id}/content`,
+  );
+  await expect
+    .poll(() => image.evaluate((i: HTMLImageElement) => i.naturalWidth))
+    .toBe(1);
+});
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,
   page,

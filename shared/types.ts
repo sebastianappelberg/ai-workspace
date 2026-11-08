@@ -441,6 +441,31 @@ export interface Artifact extends Entity {
   /** A Workspace proposal the owner applied. */
   appliedAt?: string;
 }
+/** Attachments and screenshots store their bytes base64-encoded. */
+export const binaryArtifact = (a: Pick<Artifact, "kind">) =>
+  a.kind === "attachment" || a.kind === "screenshot";
+/** Text content up to this length travels in a session view. */
+export const inlineArtifactLimit = 16_384;
+/** The exit code a recorded test run reports first, if it reports one. */
+export function testExitCode(content: string) {
+  const code = /^Exit code: (-?\d+)/.exec(content);
+  return code ? Number(code[1]) : undefined;
+}
+/**
+ * The newest version of an artifact as a session view carries it: content
+ * only for small text, so opening and refreshing a session never resends
+ * images or long documents. Read `/api/artifacts/:id` for the rest, or
+ * `/api/artifacts/:id/content` for the bytes of an image.
+ */
+export type ViewArtifact = ArtifactVersion &
+  Pick<Artifact, "mime"> &
+  // Text artifacts carry the rest of their record; images only the above.
+  Partial<Omit<Artifact, keyof ArtifactVersion | "mime">> & {
+    /** Length of the stored content: base64 characters for binary kinds. */
+    contentLength: number;
+    /** Tests: the exit code the run reports. */
+    exitCode?: number;
+  };
 /** An artifact version without its content, for version pickers and turn links. */
 export type ArtifactVersion = Pick<
   Artifact,
@@ -717,7 +742,7 @@ export interface SessionView {
   messages: Message[];
   messageOffset: number;
   /** The newest version of each artifact and every attachment. */
-  artifacts: Artifact[];
+  artifacts: ViewArtifact[];
   /** Recent artifact versions, without content. */
   artifactIndex: ArtifactVersion[];
   checkpoints: Checkpoint[];

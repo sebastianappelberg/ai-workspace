@@ -2392,7 +2392,7 @@ export class Domain {
       environment: this.store.require("environments", id),
       messages: this.store.recent("messages", id, 100),
       messageOffset: Math.max(0, this.store.count("messages", id) - 100),
-      artifacts: this.store.latestArtifacts(id, 100),
+      artifacts: this.store.viewArtifacts(id, 100),
       artifactIndex: this.store.artifactIndex(id),
       // The latest 500, oldest first, so the newest is always last.
       checkpoints: this.store

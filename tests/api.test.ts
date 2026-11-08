@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Store, entity } from "../server/store.ts";
@@ -2816,6 +2817,151 @@ test("artifact discovery pages past recent contents and reads complete exact ver
     output: "Done",
   });
   assert.equal((await read({ action: "read", id: old.id })).status, 409);
+});
+test("session views stay small with large screenshots, whose content loads on demand", async () => {
+  const { request, domain, store, session } = setup();
+  const image = randomBytes(1_200_000);
+  // Six screenshots of about 1.6 MB each, every one with an older version.
+  const shots = Array.from({ length: 6 }, (_, i) => {
+    const first = domain.artifact(session, {
+      kind: "screenshot",
+      name: `Screen ${i}`,
+      content: randomBytes(1_200_000).toString("base64"),
+      mime: "image/png",
+    });
+    return domain.artifact(session, {
+      kind: "screenshot",
+      name: `Screen ${i}`,
+      content: image.toString("base64"),
+      mime: "image/png",
+      artifactId: first.artifactId,
+    });
+  });
+  const attachment = domain.artifact(session, {
+    kind: "attachment",
+    name: "photo.png",
+    content: randomBytes(1_000_000).toString("base64"),
+    mime: "image/png",
+  });
+  const long = domain.artifact(session, {
+    kind: "document",
+    name: "Long notes",
+    content: "Start\n" + "x".repeat(40_000) + "\nEnd",
+    mime: "text/markdown",
+  });
+  const plan = domain.artifact(session, {
+    kind: "plan",
+    name: "Plan",
+    content: "Small plan",
+    mime: "text/markdown",
+    revision: "a".repeat(40),
+  });
+  const run = domain.artifact(session, {
+    kind: "test",
+    name: "npm test",
+    content: "Exit code: 1\n" + "not ok\n".repeat(10_000),
+    mime: "text/plain",
+  });
+  const response = await request(`/api/sessions/${session.id}`);
+  const body = await response.text();
+  assert.ok(body.length < 30_000, `the view is ${body.length} characters`);
+  const view = JSON.parse(body);
+  // The newest version of each artifact, oldest first, as before.
+  assert.deepEqual(
+    view.artifacts.map((a: any) => a.id),
+    [...shots, attachment, long, plan, run].map((a) => a.id),
+  );
+  const listed = new Map<string, any>(
+    view.artifacts.map((a: any) => [a.id, a]),
+  );
+  for (const shot of shots)
+    assert.deepEqual(listed.get(shot.id), {
+      id: shot.id,
+      artifactId: shot.artifactId,
+      kind: "screenshot",
+      name: shot.name,
+      version: 2,
+      createdAt: shot.createdAt,
+      mime: "image/png",
+      sessionId: session.id,
+      contentLength: shot.content.length,
+    });
+  assert.equal(listed.get(attachment.id).content, undefined);
+  assert.equal(listed.get(attachment.id).name, "photo.png");
+  assert.equal(listed.get(long.id).content, undefined);
+  assert.equal(listed.get(long.id).contentLength, long.content.length);
+  assert.equal(listed.get(long.id).projectId, session.projectId);
+  // Small text stays inline with its whole record; tests report their result.
+  assert.deepEqual(listed.get(plan.id), {
+    ...plan,
+    contentLength: plan.content.length,
+  });
+  assert.equal(listed.get(run.id).content, undefined);
+  assert.equal(listed.get(run.id).exitCode, 1);
+  // Pickers still list every version, without content.
+  assert.equal(
+    view.artifactIndex.filter((v: any) => v.kind === "screenshot").length,
+    12,
+  );
+  assert.ok(view.artifactIndex.every((v: any) => !("content" in v)));
+
+  // Metadata reads come from the covering index, never scanning records or
+  // reading the content of every version.
+  const prepare = store.db.prepare.bind(store.db),
+    plans: string[] = [];
+  store.db.prepare = ((sql: string) => {
+    plans.push(
+      prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(
+          ...sql
+            .split("?")
+            .slice(1)
+            .map(() => session.id),
+        )
+        .map((r) => String(r.detail))
+        .join(" | "),
+    );
+    return prepare(sql);
+  }) as typeof store.db.prepare;
+  store.viewArtifacts(session.id);
+  store.artifactIndex(session.id);
+  store.artifactHeads(session.id);
+  store.db.prepare = prepare;
+  for (const detail of plans) {
+    assert.match(detail, /COVERING INDEX artifact_metadata/);
+    assert.doesNotMatch(detail, /SCAN records/);
+  }
+  // Images stream as bytes the browser may keep; text reads in full.
+  const bytes = await request(`/api/artifacts/${shots[0].id}/content`);
+  assert.equal(bytes.status, 200);
+  assert.equal(bytes.headers.get("content-type"), "image/png");
+  assert.match(bytes.headers.get("cache-control")!, /immutable/);
+  assert.equal(bytes.headers.get("x-content-type-options"), "nosniff");
+  assert.ok(Buffer.from(await bytes.arrayBuffer()).equals(image));
+  const full = await (await request(`/api/artifacts/${long.id}`)).json();
+  assert.equal(full.content, long.content);
+  const text = await request(`/api/artifacts/${long.id}/content`);
+  assert.equal(text.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(text.headers.get("content-disposition"), "attachment");
+  assert.equal(await text.text(), long.content);
+  // Agent output never renders as a page: other image types download.
+  const vector = domain.artifact(session, {
+    kind: "screenshot",
+    name: "Vector",
+    content: Buffer.from("<svg onload='alert(1)'/>").toString("base64"),
+    mime: "image/svg+xml",
+  });
+  const svg = await request(`/api/artifacts/${vector.id}/content`);
+  assert.equal(svg.headers.get("content-type"), "application/octet-stream");
+  assert.equal(svg.headers.get("content-disposition"), "attachment");
+  assert.match(svg.headers.get("content-security-policy")!, /sandbox/);
+  assert.equal((await request(`/api/artifacts/missing/content`)).status, 404);
+  // Turns still receive the images themselves, to write for the agent.
+  const job = domain.claim()!;
+  assert.equal(
+    job.artifacts.find((a) => a.id === shots[0].id)?.content,
+    image.toString("base64"),
+  );
 });
 test("a running turn streams through the live route, and the event stream starts from now", async () => {
   const { store, domain, session, project, request } = setup();

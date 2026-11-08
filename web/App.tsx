@@ -49,6 +49,7 @@ import type {
   Model,
   Artifact,
   ArtifactVersion,
+  ViewArtifact,
   GitHubConnectionState,
   GitHubRepository,
   HarnessLoginState,
@@ -68,7 +69,12 @@ import type {
   Delivery,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
-import { baseBranch, defaultDefinition } from "../shared/types.ts";
+import {
+  baseBranch,
+  binaryArtifact,
+  defaultDefinition,
+  testExitCode,
+} from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
@@ -817,7 +823,7 @@ export default function App() {
     if (known && known.cursor > next.cursor) return known;
     views.current.delete(id);
     views.current.set(id, next);
-    // Views carry artifact content, so only a few stay cached.
+    // Only a few views stay cached; they carry messages and small artifacts.
     for (const old of views.current.keys())
       if (views.current.size > 8 && old !== selectedRef.current)
         views.current.delete(old);
@@ -7178,12 +7184,15 @@ const artifactKey = (a: Pick<Artifact, "artifactId">) => a.artifactId;
 const isDeliverable = (a: Pick<Artifact, "kind">) =>
   ["plan", "document", "screenshot"].includes(a.kind);
 /** The exit code a recorded test run reports, if it reports one. */
-function exitCode(a: Artifact) {
-  const code = a.kind === "test" && /^Exit code: (-?\d+)/.exec(a.content);
-  return code ? Number(code[1]) : undefined;
+function exitCode(a: Pick<ViewArtifact, "kind" | "content" | "exitCode">) {
+  if (a.kind !== "test") return undefined;
+  return (
+    a.exitCode ??
+    (a.content === undefined ? undefined : testExitCode(a.content))
+  );
 }
 /** Deliverables and evidence, newest first. */
-function artifactGroups(listed: Artifact[]) {
+function artifactGroups(listed: ViewArtifact[]) {
   const newest = listed.slice().reverse();
   return (
     [
@@ -7192,7 +7201,11 @@ function artifactGroups(listed: Artifact[]) {
     ] as const
   ).filter(([, items]) => items.length);
 }
-function TestStatus({ artifact }: { artifact: Artifact }) {
+function TestStatus({
+  artifact,
+}: {
+  artifact: Pick<ViewArtifact, "kind" | "content" | "exitCode">;
+}) {
   const code = exitCode(artifact);
   if (code === undefined) return null;
   return code === 0 ? (
@@ -7224,7 +7237,24 @@ function Published({
     </div>
   );
 }
-/** One result with its version picker; older versions load when chosen. */
+/** The bytes of one artifact version; images load from here, not the view. */
+const artifactContentUrl = (id: string) =>
+  `/api/artifacts/${encodeURIComponent(id)}/content`;
+// Recently read versions. Content never changes for a version id, so going
+// back to a result shows it at once; only a few stay, since they may be long.
+const readVersions = new Map<string, Artifact>();
+function rememberVersion(a: Artifact) {
+  readVersions.delete(a.id);
+  readVersions.set(a.id, a);
+  for (const id of readVersions.keys())
+    if (readVersions.size > 12) readVersions.delete(id);
+  return a;
+}
+/**
+ * One result with its version picker. The view carries only small text, so
+ * other content (long documents, older versions) loads when shown, and images
+ * load straight from their content URL.
+ */
 function ArtifactView({
   latest,
   versions,
@@ -7233,7 +7263,7 @@ function ArtifactView({
   state,
   action,
 }: {
-  latest: Artifact;
+  latest: ViewArtifact;
   versions: ArtifactVersion[];
   versionId?: string;
   pick: (id: string) => void;
@@ -7246,27 +7276,41 @@ function ArtifactView({
     versions.some((v) => v.id === versionId)
       ? versionId
       : latest.id;
-  const [older, setOlder] = useState<Artifact | null>();
+  const shown = versions.find((v) => v.id === chosen) ?? latest;
+  const image = binaryArtifact(shown);
+  const inline =
+    chosen === latest.id && latest.content !== undefined
+      ? (latest as Artifact)
+      : undefined;
+  const [read, setRead] = useState<Artifact | null>();
   useEffect(() => {
-    if (chosen === latest.id) return setOlder(undefined);
+    if (image || inline) return setRead(undefined);
     let current = true;
-    setOlder(undefined);
-    api<Artifact>(`/artifacts/${chosen}`).then(
-      (a) => current && setOlder(a),
-      () => current && setOlder(null),
-    );
+    const known = readVersions.get(chosen);
+    setRead(known);
+    if (!known)
+      api<Artifact>(`/artifacts/${chosen}`).then(
+        (a) => current && setRead(rememberVersion(a)),
+        () => current && setRead(null),
+      );
     return () => {
       current = false;
     };
-  }, [chosen, latest.id]);
-  const artifact = chosen === latest.id ? latest : older;
+  }, [chosen, image, !!inline]);
+  // The latest version's record can change (a proposal gets applied), so the
+  // view's copy of it wins over what was read; only its content is taken.
+  const artifact: Artifact | null | undefined =
+    inline ??
+    (read && chosen === latest.id
+      ? { ...read, ...latest, content: read.content }
+      : read);
   const listedVersions = versions.some((v) => v.id === latest.id)
     ? versions
     : [...versions, latest];
   return (
     <div className="artifact-content">
       <header className="artifact-header">
-        <h3>{artifact?.name ?? latest.name}</h3>
+        <h3>{artifact?.name ?? shown.name}</h3>
         {listedVersions.length > 1 ? (
           <select
             aria-label="Version"
@@ -7289,9 +7333,15 @@ function ArtifactView({
             v{latest.version} · {shortDate(latest.createdAt)}
           </small>
         )}
-        {artifact && <TestStatus artifact={artifact} />}
+        {chosen === latest.id ? (
+          <TestStatus artifact={latest} />
+        ) : (
+          artifact && <TestStatus artifact={artifact} />
+        )}
       </header>
-      {artifact === undefined ? (
+      {image ? (
+        <img key={chosen} alt={shown.name} src={artifactContentUrl(chosen)} />
+      ) : artifact === undefined ? (
         <p className="artifact-note">Loading this version…</p>
       ) : artifact === null ? (
         <p className="artifact-note">This version couldn’t be loaded.</p>
@@ -7315,11 +7365,8 @@ function ArtifactBody({
   state: State;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
-  return artifact.kind === "screenshot" ? (
-    <img
-      alt={artifact.name}
-      src={`data:${artifact.mime};base64,${artifact.content}`}
-    />
+  return binaryArtifact(artifact) ? (
+    <img alt={artifact.name} src={artifactContentUrl(artifact.id)} />
   ) : artifact.kind === "review" ? (
     <Review content={artifact.content} />
   ) : isThemeArtifact(artifact) ? (
