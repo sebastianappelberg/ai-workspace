@@ -120,6 +120,7 @@ import {
   type Place,
 } from "./places.ts";
 import { api, ApiError, Icon } from "./ui.tsx";
+import { createRefresher, type Parts } from "./refresh.ts";
 import {
   ProjectPage,
   isProjectTab,
@@ -824,9 +825,6 @@ export default function App() {
     backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
     selectedRef = useRef(selected),
-    refreshing = useRef(false),
-    // What the next refresh reloads; requests made while one runs accumulate.
-    due = useRef({ state: false, view: false }),
     following = useRef<{ busy: boolean; next?: [string, string] }>({
       busy: false,
     }),
@@ -863,9 +861,13 @@ export default function App() {
     }
     return request;
   }
-  function sessionLoadFailed(id: string, error: Error) {
+  /**
+   * Handles a failed load of a session's view that needs no error: one the
+   * owner already left, or one that no longer exists.
+   */
+  function sessionGone(id: string, error: Error) {
     // An older request must never undo navigation to another session.
-    if (selectedRef.current !== id) return;
+    if (selectedRef.current !== id) return true;
     if (error instanceof ApiError && error.status === 404) {
       views.current.delete(id);
       localStorage.setItem(
@@ -877,9 +879,12 @@ export default function App() {
       if (currentPlace()?.session === id) replacePlace({});
       setSelected(undefined);
       setView(undefined);
-      return;
+      return true;
     }
-    setError(error.message);
+    return false;
+  }
+  function sessionLoadFailed(id: string, error: Error) {
+    if (!sessionGone(id, error)) setError(error.message);
   }
   // Pausing on a session that isn't cached loads it before the click.
   const prefetch = (id: string) => ({
@@ -893,40 +898,38 @@ export default function App() {
     },
     onPointerLeave: () => clearTimeout(prefetchTimer.current),
   });
-  /** Reloads the workbench state and the open session's view, or one of them. */
-  async function refresh(parts = { state: true, view: true }) {
-    due.current = {
-      state: due.current.state || parts.state,
-      view: due.current.view || parts.view,
-    };
-    if (refreshing.current) return;
-    refreshing.current = true;
-    try {
-      while (due.current.state || due.current.view) {
-        const want = due.current;
-        due.current = { state: false, view: false };
-        // The open session's view loads alongside the state, not after it.
-        const id = selectedRef.current,
-          viewing =
-            id && want.view ? api<SessionView>(`/sessions/${id}`) : undefined;
-        viewing?.catch(() => {});
-        if (want.state) {
-          const next = await api<State>("/state");
-          setState(next);
-          watchTurns.current(next.sessions, next.merges);
-          cursor.current = Math.max(cursor.current, next.cursor);
-        }
-        if (id && viewing)
-          await viewing.then(remember, (error) => sessionLoadFailed(id, error));
-      }
-    } catch (e) {
-      setError(String((e as Error).message));
-    } finally {
-      refreshing.current = false;
-      if (due.current.state || due.current.view)
-        void refresh({ state: false, view: false });
+  /** Reloads the parts a refresh asks for, the open session's view alongside the state. */
+  async function loadParts(want: Parts) {
+    const id = selectedRef.current,
+      viewing =
+        id && want.view ? api<SessionView>(`/sessions/${id}`) : undefined;
+    viewing?.catch(() => {});
+    if (want.state) {
+      const next = await api<State>("/state");
+      setState(next);
+      watchTurns.current(next.sessions, next.merges);
+      cursor.current = Math.max(cursor.current, next.cursor);
     }
+    if (id && viewing)
+      await viewing.then(remember, (error) => {
+        if (!sessionGone(id, error)) throw error;
+      });
   }
+  const latestLoad = useRef(loadParts);
+  latestLoad.current = loadParts;
+  const refresher = useRef<ReturnType<typeof createRefresher>>(undefined);
+  refresher.current ??= createRefresher({
+    load: (want) => latestLoad.current(want),
+    setError,
+    setConnected,
+  });
+  /**
+   * Reloads the workbench state and the open session's view, or one of them.
+   * Background refreshes, which the owner didn't ask for, show an unreachable
+   * workbench as disconnected rather than as an error.
+   */
+  const refresh = (parts?: Parts, options?: { background?: boolean }) =>
+    refresher.current!(parts, options);
   /**
    * Follows a running turn of the open session: its progress and the part of
    * its streaming reply this view lacks, without reloading the whole view.
@@ -1049,32 +1052,55 @@ export default function App() {
       timer = setTimeout(() => {
         const next = { ...parts };
         parts.state = parts.view = false;
-        void refresh(next);
+        void refresh(next, { background: true });
       }, 70);
+    };
+    // A stream the proxy refused while the workbench restarted stays closed,
+    // so it reopens, a little later each time, where the state left off.
+    let retries = 0,
+      reopening: ReturnType<typeof setTimeout> | undefined,
+      opened = false;
+    const open = () => {
+      reopening = undefined;
+      if (closed) return;
+      stream?.close();
+      const next = new EventSource(
+        cursor.current ? `/api/events?after=${cursor.current}` : "/api/events",
+      );
+      stream = next;
+      next.onopen = () => {
+        retries = 0;
+        setConnected(true);
+        // A reopened stream may have missed what happened meanwhile.
+        if (opened) void refresh(undefined, { background: true });
+        opened = true;
+      };
+      next.onerror = () => {
+        setConnected(false);
+        if (next.readyState === EventSource.CLOSED && !reopening)
+          reopening = setTimeout(
+            open,
+            Math.min(30_000, 2_000 * 2 ** retries++),
+          );
+      };
+      next.addEventListener("update", update);
     };
     // The stream starts where the first state left off, so it never replays
     // history the state already shows.
-    void refresh().then(() => {
-      if (closed) return;
-      stream = new EventSource(
-        cursor.current ? `/api/events?after=${cursor.current}` : "/api/events",
-      );
-      stream.onopen = () => setConnected(true);
-      stream.onerror = () => setConnected(false);
-      stream.addEventListener("update", update);
-    });
+    void refresh().then(open);
     // A safety net while the stream is quiet or disconnected.
     const heartbeat = setInterval(() => {
       if (
         stream?.readyState !== EventSource.OPEN ||
         Date.now() - lastEvent > 20_000
       )
-        void refresh();
+        void refresh(undefined, { background: true });
     }, 20_000);
     return () => {
       closed = true;
       stream?.close();
       clearTimeout(timer);
+      clearTimeout(reopening);
       clearInterval(heartbeat);
     };
   }, []);
