@@ -426,12 +426,14 @@ export function Catalogue({
                 <small>
                   {c.operations.length} actions · read {ago(c.okAt)}
                 </small>
-                <button
-                  type="button"
-                  onClick={() => void refresh(c.connectionId)}
-                >
-                  Refresh
-                </button>
+                <div className="operations-actions">
+                  <button
+                    type="button"
+                    onClick={() => void refresh(c.connectionId)}
+                  >
+                    Refresh
+                  </button>
+                </div>
               </div>
               {!shown.length && (
                 <p className="hint">
@@ -461,23 +463,25 @@ export function Catalogue({
                               {op.kind === "write" && !op.reversible && (
                                 <small>Can't be undone</small>
                               )}
-                              {op.unavailable ? (
-                                <small className="hint">
-                                  Can't be shown: {op.unavailable}
-                                </small>
-                              ) : (
-                                <button
-                                  type="button"
-                                  aria-expanded={opened === key}
-                                  onClick={() =>
-                                    setOpened((v) =>
-                                      v === key ? undefined : key,
-                                    )
-                                  }
-                                >
-                                  {opened === key ? "Close" : "Open"}
-                                </button>
-                              )}
+                              <div className="operations-actions">
+                                {op.unavailable ? (
+                                  <small className="hint">
+                                    Can't be shown: {op.unavailable}
+                                  </small>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    aria-expanded={opened === key}
+                                    onClick={() =>
+                                      setOpened((v) =>
+                                        v === key ? undefined : key,
+                                      )
+                                    }
+                                  >
+                                    {opened === key ? "Close" : "Open"}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             {opened === key && !op.unavailable && (
                               <OperationForm
@@ -520,16 +524,18 @@ export function Catalogue({
                               )
                               .join(" · ")}
                           </small>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBasket((all) =>
-                                all.filter((x) => x.key !== b.key),
-                              )
-                            }
-                          >
-                            Remove
-                          </button>
+                          <div className="operations-actions">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBasket((all) =>
+                                  all.filter((x) => x.key !== b.key),
+                                )
+                              }
+                            >
+                              Remove
+                            </button>
+                          </div>
                         </div>
                       </li>
                     ))}

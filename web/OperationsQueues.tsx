@@ -49,25 +49,27 @@ function ItemRow({
     <li>
       <div className="operations-row">
         <strong>{item.title}</strong>
-        <select
-          aria-label={`Decision for ${item.title}`}
-          value={choice}
-          onChange={(event) => choose(event.target.value)}
-        >
-          <option value="">No decision</option>
-          <option value="leave">Leave queued</option>
-          {item.actions.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.label}
-              {a.reversible ? "" : " (can't be undone)"}
-            </option>
-          ))}
-        </select>
-        {!!item.sections.length && (
-          <button type="button" onClick={() => setDetails((v) => !v)}>
-            {details ? "Hide details" : "Details"}
-          </button>
-        )}
+        <div className="operations-actions">
+          {!!item.sections.length && (
+            <button type="button" onClick={() => setDetails((v) => !v)}>
+              {details ? "Hide details" : "Details"}
+            </button>
+          )}
+          <select
+            aria-label={`Decision for ${item.title}`}
+            value={choice}
+            onChange={(event) => choose(event.target.value)}
+          >
+            <option value="">No decision</option>
+            <option value="leave">Leave queued</option>
+            {item.actions.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label}
+                {a.reversible ? "" : " (can't be undone)"}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
       {(item.summary || !!item.fields.length) && (
         <div className="operations-detail">
@@ -223,12 +225,14 @@ export function Queues({
                     `, ${queue.collected} shown`}{" "}
                   · {source.name} · collected {ago(source.okAt)}
                 </small>
-                <button
-                  type="button"
-                  onClick={() => void refresh(source.connectionId)}
-                >
-                  Refresh
-                </button>
+                <div className="operations-actions">
+                  <button
+                    type="button"
+                    onClick={() => void refresh(source.connectionId)}
+                  >
+                    Refresh
+                  </button>
+                </div>
               </div>
               {items === undefined ? (
                 <p className="hint">Loading…</p>
@@ -313,7 +317,7 @@ export function Activity({ activity }: { activity: OpsActivity[] }) {
           <li key={a.id}>
             <div className="operations-row">
               <span>{a.title}</span>
-              <small>
+              <small className="operations-actions">
                 <time dateTime={a.at} title={new Date(a.at).toLocaleString()}>
                   {ago(a.at)}
                 </time>

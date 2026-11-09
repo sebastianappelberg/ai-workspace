@@ -137,12 +137,14 @@ function SecretOutputs({
           <div key={name} className="operations-row">
             <strong>{name}</strong>
             <code>{value}</code>
-            <button
-              type="button"
-              onClick={() => void navigator.clipboard?.writeText(value)}
-            >
-              Copy
-            </button>
+            <div className="operations-actions">
+              <button
+                type="button"
+                onClick={() => void navigator.clipboard?.writeText(value)}
+              >
+                Copy
+              </button>
+            </div>
           </div>
         ))}
         <button
@@ -332,29 +334,31 @@ export function BatchCard({
             ? `${sent.length} ${sent.length === 1 ? "action" : "actions"} for ${b.connectionName}`
             : `${sent.length} ${sent.length === 1 ? "decision" : "decisions"} on ${b.queueTitle}`}
         </strong>
-        <span className={`operations-state ${batchClass[b.status] ?? ""}`}>
-          {batchWords[b.status]}
-        </span>
-        <small>
-          {b.proposedBy.kind === "workspace" ? (
-            <>
-              Proposed by{" "}
-              <button
-                type="button"
-                className="link"
-                onClick={() =>
-                  b.proposedBy.kind === "workspace" &&
-                  open(b.proposedBy.sessionId)
-                }
-              >
-                Workspace
-              </button>
-            </>
-          ) : (
-            "Proposed by you"
-          )}{" "}
-          · {ago(b.createdAt)}
-        </small>
+        <div className="operations-actions">
+          <small>
+            {b.proposedBy.kind === "workspace" ? (
+              <>
+                Proposed by{" "}
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() =>
+                    b.proposedBy.kind === "workspace" &&
+                    open(b.proposedBy.sessionId)
+                  }
+                >
+                  Workspace
+                </button>
+              </>
+            ) : (
+              "Proposed by you"
+            )}{" "}
+            · {ago(b.createdAt)}
+          </small>
+          <span className={`operations-state ${batchClass[b.status] ?? ""}`}>
+            {batchWords[b.status]}
+          </span>
+        </div>
       </div>
       <ol className="operations-batch-items">
         {b.items.map((item, index) => (
@@ -376,10 +380,12 @@ export function BatchCard({
               )}
               {!proposed && (
                 <small
-                  className={troubled.has(item.status) ? "error-text" : ""}
+                  className={`operations-actions${troubled.has(item.status) ? " error-text" : ""}`}
                 >
-                  {itemWords[item.status]}
-                  {item.message && `: ${item.message}`}
+                  <span>
+                    {itemWords[item.status]}
+                    {item.message && `: ${item.message}`}
+                  </span>
                 </small>
               )}
             </div>

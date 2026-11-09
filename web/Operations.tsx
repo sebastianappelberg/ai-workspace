@@ -94,14 +94,16 @@ function Signals({ overview }: { overview: OperationsOverview }) {
         <li key={`${s.connectionId}:${s.checkId}`}>
           <div className="operations-row">
             <strong>{s.label}</strong>
-            <span className={`operations-state ${s.state}`}>
-              {signalWords[s.state]}
-            </span>
-            <small>
-              {s.connectionName} · checked {ago(s.observedAt)}
-              {s.uptime24h !== undefined &&
-                ` · ${(s.uptime24h * 100).toFixed(s.uptime24h === 1 ? 0 : 1)}% in 24 h`}
-            </small>
+            <div className="operations-actions">
+              <small>
+                {s.connectionName} · checked {ago(s.observedAt)}
+                {s.uptime24h !== undefined &&
+                  ` · ${(s.uptime24h * 100).toFixed(s.uptime24h === 1 ? 0 : 1)}% in 24 h`}
+              </small>
+              <span className={`operations-state ${s.state}`}>
+                {signalWords[s.state]}
+              </span>
+            </div>
           </div>
           {(s.output || s.value !== undefined) && (
             <div className="operations-detail">
@@ -135,9 +137,6 @@ function ConnectionRow({
     <li>
       <div className="operations-row">
         <strong>{c.name}</strong>
-        <span className={`operations-state ${statusClass[c.status]}`}>
-          {statusWords[c.status]}
-        </span>
         <small>{contract ? "App contract" : "Site check"}</small>
         <div className="operations-actions">
           {c.sessionId && (
@@ -175,6 +174,9 @@ function ConnectionRow({
           >
             Remove
           </button>
+          <span className={`operations-state ${statusClass[c.status]}`}>
+            {statusWords[c.status]}
+          </span>
         </div>
       </div>
       <div className="operations-detail">
@@ -826,7 +828,10 @@ export function Operations({
         <>
           <RunnerBanner runner={overview.runner} />
           {views.length > 1 && (
-            <nav className="operations-views" aria-label="Operations views">
+            <nav
+              className="operations-views segmented"
+              aria-label="Operations views"
+            >
               {views.map((view) => (
                 <button
                   key={view}

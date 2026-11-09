@@ -3189,7 +3189,8 @@ dialog .inline + details {
 .segmented button + button {
   border-left: 1px solid var(--line-strong);
 }
-.segmented button[aria-pressed="true"] {
+.segmented button[aria-pressed="true"],
+.segmented button[aria-current="page"] {
   background: var(--accent);
   color: var(--on-accent);
 }
@@ -3726,7 +3727,6 @@ button.project-session {
 .operations {
   display: grid;
   gap: 18px;
-  max-width: 880px;
 }
 .operations h2 {
   margin: 0 0 8px;
@@ -3767,16 +3767,31 @@ button.project-session {
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+/* A row's controls, times and status end on the row's right edge, so they
+   line up from row to row whatever the text before them. */
 .operations-row .operations-actions {
   margin-left: auto;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+}
+.operations-actions select {
+  width: auto;
+  max-width: 100%;
+}
+/* A field in a row takes the room its buttons leave. */
+.operations-row > input {
+  flex: 1 1 200px;
+  width: auto;
+  min-width: 0;
 }
 .operations-state {
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 12px;
+  white-space: nowrap;
   background: var(--surface-muted);
   color: var(--muted);
 }
@@ -3816,14 +3831,24 @@ button.project-session {
   flex-wrap: wrap;
   gap: 8px;
 }
-.operations-views {
-  display: flex;
-  gap: 6px;
+/* Room between a list and the buttons or form under it. */
+.operations-list + :is(.operations-add, .operations-form) {
+  margin-top: 10px;
 }
-.operations-views button[aria-current="page"] {
-  background: var(--surface-selected);
-  border-color: var(--line-strong);
-  font-weight: 600;
+/* Status in the status column: a common width, so short and long states line
+   up at the right edge. */
+.operations-actions > .operations-state:last-child {
+  min-width: 9ch;
+  text-align: center;
+}
+.operations-views.segmented {
+  justify-self: start;
+  max-width: 100%;
+  margin-top: 0;
+  overflow-x: auto;
+}
+.operations-views.segmented button {
+  white-space: nowrap;
 }
 .operations-logs {
   display: grid;
@@ -3934,6 +3959,10 @@ button.project-session {
   margin: 0;
   font-size: 13px;
 }
+/* "Waiting" and "History" headings sit a little above their lists. */
+:is(.operations-queues, .operations-catalogue) > section > h3 {
+  margin-bottom: 8px;
+}
 .operations-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -4021,11 +4050,6 @@ button.link {
   text-decoration: underline;
   cursor: pointer;
   font: inherit;
-}
-.operations-queue .operations-row select {
-  width: auto;
-  max-width: 100%;
-  margin-left: auto;
 }
 /* Actions: an app's operations, each with a form drawn from its schema. */
 .operations-catalogue {
