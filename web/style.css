@@ -2634,7 +2634,6 @@ dialog .inline + details {
     z-index: 20;
     width: min(300px, 85vw);
     padding: 20px 16px max(16px, env(safe-area-inset-bottom));
-    overflow-y: auto;
     transform: translateX(-100%);
     visibility: hidden;
     transition:
@@ -2653,6 +2652,14 @@ dialog .inline + details {
   .sidebar:focus {
     outline: none;
   }
+  /* Only the session list scrolls in the drawer, and never hands the scroll
+     on: Safari otherwise scrolls the conversation behind it. */
+  .sidebar nav {
+    overscroll-behavior: contain;
+  }
+  .nav-open :is(.main, .conversation-scroll, .panel-content) {
+    overflow: hidden;
+  }
   /* A swipe moves the drawer with the finger until it settles. */
   .sidebar.dragging {
     visibility: visible;
@@ -2668,6 +2675,7 @@ dialog .inline + details {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
+    touch-action: none;
     transition:
       opacity 0.2s ease,
       visibility 0s linear 0.2s;

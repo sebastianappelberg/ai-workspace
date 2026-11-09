@@ -1739,6 +1739,15 @@ test("narrow screen tabs and keyboard switcher keep both workbench panels usable
   await expect(
     page.getByRole("heading", { name: "Think through a writing tool" }),
   ).toBeVisible();
+  // Workbench at the top of the drawer goes home and closes the drawer, even
+  // from the home page itself.
+  const home = page.getByRole("heading", { name: "Workbench", level: 1 });
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole("button", { name: "Open menu", exact: true }).click();
+    await page.getByRole("button", { name: "Workbench", exact: true }).click();
+    await expect(nav).toBeHidden();
+    await expect(home).toBeVisible();
+  }
 });
 
 test("model dropdowns persist choices and keep provider and effort selections valid", async ({
@@ -2606,6 +2615,149 @@ test.describe("phone new session", () => {
     const wide = (await page.locator(".wide-fixture").boundingBox())!;
     await swipe([wide.x + 40, wide.y + 100], [wide.x + 300, wide.y + 100]);
     await expect(nav).toBeHidden();
+  });
+
+  test("dragging in the open drawer scrolls its list, never the page behind it", async ({
+    page,
+  }) => {
+    // Short enough that the session list overflows the drawer.
+    await page.setViewportSize({ width: 390, height: 420 });
+    await page.goto("/");
+    await openLauncher(page);
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    await expect(
+      page.getByRole("heading", { name: "Explore a better garden planner" }),
+    ).toBeVisible();
+    const conversation = page.locator(".conversation-scroll");
+    // Long enough to scroll, and scrolled partway so it could go either way.
+    const reading = await conversation.evaluate((el) => {
+      const tall = document.createElement("div");
+      tall.style.height = "3000px";
+      el.append(tall);
+      el.scrollTop = 1000;
+      return el.scrollTop;
+    });
+    expect(reading).toBe(1000);
+    await page.getByRole("button", { name: "Open menu" }).tap();
+    const list = page.getByRole("navigation", {
+      name: "Projects and sessions",
+    });
+    await expect(list).toBeVisible();
+    await expect(page.locator(".nav-backdrop")).toHaveClass(/open/);
+    // Behind the open drawer the page takes no focus, and nothing in it scrolls.
+    await expect(page.locator("main")).toHaveAttribute("inert");
+    await expect(conversation).toHaveCSS("overflow-y", "hidden");
+    expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(
+      true,
+    );
+    // The drawer itself never scrolls: its list is the one scroll area.
+    expect(
+      await page
+        .locator(".sidebar")
+        .evaluate((el) => el.scrollHeight <= el.clientHeight),
+    ).toBe(true);
+    const cdp = await page.context().newCDPSession(page);
+    // Whether the page cancelled a drag's moves, so the browser scrolled nothing.
+    await page.evaluate(() =>
+      addEventListener("touchmove", (e) => {
+        if (e.defaultPrevented) document.body.dataset.held = "";
+      }),
+    );
+    // A finger drag straight up or down, left to settle any fling. It tells
+    // whether the page held the drag still.
+    const drag = async (x: number, y: number, distance: number) => {
+      await page.evaluate(() => delete document.body.dataset.held);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x, y }],
+      });
+      for (let i = 1; i <= 10; i++)
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ x, y: y + (distance * i) / 10 }],
+        });
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+      await page.waitForTimeout(400);
+      return page.evaluate(() => "held" in document.body.dataset);
+    };
+    // Measure once the drawer has slid fully in.
+    await expect
+      .poll(async () => (await page.locator(".sidebar").boundingBox())?.x)
+      .toBe(0);
+    const box = (await list.boundingBox())!;
+    // At its top the list can't follow a drag down, so that is held still.
+    expect(await drag(box.x + 60, box.y + 20, 200)).toBe(true);
+    // Up on the list scrolls the list to its end, and on past the end the
+    // drag is held instead of moving the page behind.
+    const end = (el: Element) =>
+      el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    expect(await drag(box.x + 60, box.y + box.height - 20, -200)).toBe(false);
+    expect(await list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    expect(await list.evaluate(end)).toBe(true);
+    expect(await drag(box.x + 60, box.y + box.height - 20, -200)).toBe(true);
+    expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
+    // Down on the list scrolls it back.
+    expect(await drag(box.x + 60, box.y + 20, 200)).toBe(false);
+    expect(await list.evaluate((el) => el.scrollTop)).toBe(0);
+    // Anywhere else, on the drawer's heading and footer or on the dimmed page
+    // beside it, the drag is held still.
+    const heading = (await page.locator(".sidebar-heading").boundingBox())!;
+    const footer = (await page.locator(".sidebar footer").boundingBox())!;
+    const elsewhere = async () => {
+      expect(
+        await drag(heading.x + 60, heading.y + heading.height / 2, 150),
+      ).toBe(true);
+      expect(await drag(footer.x + 60, footer.y + 10, -100)).toBe(true);
+      expect(await drag(370, 300, -150)).toBe(true);
+      expect(await drag(370, 100, 150)).toBe(true);
+    };
+    await elsewhere();
+    expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
+    await expect(list).toBeVisible();
+    // Closed, the page is usable again and scrolls on from where it was.
+    await page.locator(".nav-backdrop").tap({ position: { x: 370, y: 200 } });
+    await expect(list).toBeHidden();
+    await expect(page.locator("main")).not.toHaveAttribute("inert");
+    await expect(conversation).toHaveCSS("overflow-y", "auto");
+    expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
+    expect(await drag(200, 300, -150)).toBe(false);
+    expect(await conversation.evaluate((el) => el.scrollTop)).toBeGreaterThan(
+      reading,
+    );
+    // The home page, which scrolls as a whole, holds still behind the drawer
+    // the same way.
+    await page.getByRole("button", { name: "Open menu" }).tap();
+    await page.getByRole("button", { name: "Workbench", exact: true }).tap();
+    await expect(
+      page.getByRole("heading", { name: "Workbench", level: 1 }),
+    ).toBeVisible();
+    const main = page.locator("main");
+    expect(await main.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(
+      true,
+    );
+    await page.getByRole("button", { name: "Open menu" }).tap();
+    await expect
+      .poll(async () => (await page.locator(".sidebar").boundingBox())?.x)
+      .toBe(0);
+    await expect(main).toHaveCSS("overflow-y", "hidden");
+    await elsewhere();
+    expect(await main.evaluate((el) => el.scrollTop)).toBe(0);
+    // On a taller screen the list fits without scrolling, so a drag on it
+    // either way is held too.
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(
+      await list.evaluate((el) => el.scrollHeight <= el.clientHeight),
+    ).toBe(true);
+    const fits = (await list.boundingBox())!;
+    expect(await drag(fits.x + 60, fits.y + fits.height / 2, -150)).toBe(true);
+    expect(await drag(fits.x + 60, fits.y + fits.height / 2, 150)).toBe(true);
+    expect(await main.evaluate((el) => el.scrollTop)).toBe(0);
   });
 });
 

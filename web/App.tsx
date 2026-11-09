@@ -670,6 +670,20 @@ function useDrawerSwipe(
     let swipe:
       | { x: number; y: number; at: number; dx: number; dragging: boolean }
       | undefined;
+    // Open, only its session list scrolls. Safari moves the page behind the
+    // drawer for a drag anywhere else, or one the list can't follow, being
+    // too short or already at that end, so such a drag scrolls nothing.
+    let held: { y: number; list?: HTMLElement } | undefined;
+    const holds = (e: TouchEvent) => {
+      if (!held || !e.cancelable) return false;
+      const list = held.list;
+      if (!list) return true;
+      const dy = e.touches[0].clientY - held.y;
+      if (dy > 0) return list.scrollTop <= 0;
+      if (dy < 0)
+        return list.scrollTop + list.clientHeight >= list.scrollHeight - 1;
+      return false;
+    };
     const width = () => node.getBoundingClientRect().width;
     const offset = (dx: number) =>
       Math.min(0, Math.max(-width(), open ? dx : dx - width()));
@@ -682,6 +696,13 @@ function useDrawerSwipe(
     };
     const start = (e: TouchEvent) => {
       swipe = undefined;
+      const list = node.querySelector("nav");
+      held = open
+        ? {
+            y: e.touches[0].clientY,
+            list: list?.contains(e.target as Node) ? list : undefined,
+          }
+        : undefined;
       if (e.touches.length !== 1 || ownsSwipe(e.target)) return;
       if (String(getSelection() || "")) return;
       // Closed, it opens from the page; open, it closes from itself or the backdrop.
@@ -701,6 +722,7 @@ function useDrawerSwipe(
       };
     };
     const move = (e: TouchEvent) => {
+      if (holds(e)) e.preventDefault();
       if (!swipe) return;
       const t = e.touches[0],
         dx = t.clientX - swipe.x,
@@ -1425,7 +1447,10 @@ export default function App() {
         ];
       });
   return (
-    <div className="workspace" ref={workspaceNode}>
+    <div
+      className={`workspace ${compact && navOpen ? "nav-open" : ""}`}
+      ref={workspaceNode}
+    >
       <aside
         ref={sidebar}
         tabIndex={compact ? -1 : undefined}
@@ -1439,6 +1464,7 @@ export default function App() {
               setSelected(undefined);
               setOpened(undefined);
               setComposing(undefined);
+              setNavOpen(false);
             }}
           >
             <span className="sidebar-text">Workbench</span>
@@ -1606,7 +1632,9 @@ export default function App() {
           onClick={() => setNavOpen(false)}
         />
       )}
-      <main className="main">
+      {/* Behind the open drawer the page takes no focus or touch: Safari would
+          otherwise scroll the conversation for a drag in the drawer. */}
+      <main className="main" inert={compact && navOpen}>
         {error && (
           <div role="alert" className="error-banner">
             <span>{error}</span>
