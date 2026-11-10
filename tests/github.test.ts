@@ -9,6 +9,7 @@ import {
   lastPage,
   type GitHubRunner,
 } from "../server/github.ts";
+import { remoteGitError } from "../server/git-credentials.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -288,4 +289,80 @@ test("the last page is read from GitHub's Link header wherever page sits", () =>
   assert.equal(lastPage(`<${url(3)}>; rel="lastly"`), undefined);
   assert.equal(lastPage(null), undefined);
   assert.equal(lastPage('<not a url>; rel="last"'), undefined);
+});
+test("GitHub login requests the workflow scope and the status names a credential that lacks it", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "workbench-github-"));
+  const store = new Store();
+  const logins: string[][] = [];
+  let scopes: string | undefined = "gist, read:org, repo";
+  const fetcher = async (input: RequestInfo | URL) =>
+    Response.json(String(input).endsWith("/user") ? { login: "owner" } : [], {
+      headers: scopes === undefined ? {} : { "x-oauth-scopes": scopes },
+    });
+  const github = createGitHubConnection(
+    store,
+    directory,
+    async (args) => {
+      if (args[1] === "login") logins.push(args);
+      return args[1] === "login" ? "" : "synthetic-private-credential";
+    },
+    fetcher,
+  );
+  const settle = async (done: () => boolean) => {
+    for (let i = 0; i < 1000 && !done(); i++)
+      await new Promise((r) => setImmediate(r));
+    assert.ok(done());
+  };
+  try {
+    github.connect();
+    await settle(() => github.status().status === "connected");
+    const [args] = logins;
+    assert.deepEqual(
+      args.slice(args.indexOf("--scopes"), args.indexOf("--scopes") + 2),
+      ["--scopes", "workflow"],
+    );
+    assert.deepEqual(github.status().missingScopes, ["workflow"]);
+    assert.equal(github.status().login, "owner", "the connection still works");
+    assert.equal(await github.token(), "synthetic-private-credential");
+
+    // A connection saved before the scope was requested, as stored then, is
+    // checked from the repository listing's headers.
+    const saved = JSON.parse(store.get("meta", "github:status")!.value);
+    delete saved.missingScopes;
+    store.put("meta", {
+      ...store.get("meta", "github:status")!,
+      value: JSON.stringify(saved),
+    });
+    assert.equal(github.status().missingScopes, undefined);
+    github.refreshRepositories();
+    await settle(() => !!github.status().missingScopes);
+    assert.deepEqual(github.status().missingScopes, ["workflow"]);
+
+    // An unreported scope list changes nothing; a reconnect that grants it clears it.
+    scopes = undefined;
+    github.refreshRepositories();
+    await settle(() => !!github.status().repositoriesAt);
+    assert.deepEqual(github.status().missingScopes, ["workflow"]);
+    scopes = "gist, read:org, repo, workflow";
+    await github.disconnect();
+    github.connect();
+    await settle(() => github.status().status === "connected");
+    assert.equal(github.status().missingScopes, undefined);
+  } finally {
+    await github.stop();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+test("a push GitHub refuses for lacking the workflow scope says to reconnect, keeping GitHub's text", () => {
+  const stderr =
+    "To https://github.com/owner/app\n ! [remote rejected] abc123 -> master (refusing to allow an OAuth App to create or update workflow `.github/workflows/release.yml` without `workflow` scope)\nerror: failed to push some refs";
+  const message = remoteGitError({ stdout: "", stderr }, "gho_secret");
+  assert.match(
+    message,
+    /^GitHub refused .*Reconnect GitHub in Settings.*retry\./,
+  );
+  assert.ok(message.endsWith(stderr), "GitHub's original error follows");
+  const other = " ! [rejected] abc -> main (fetch first)";
+  assert.equal(remoteGitError({ stdout: "", stderr: other }), other);
 });

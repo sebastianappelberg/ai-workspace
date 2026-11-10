@@ -36,6 +36,16 @@ const runGitHub: GitHubRunner = (args, env, signal, onOutput) =>
   });
 
 const REPOSITORY_PAGES = 10;
+/** OAuth scopes delivery needs beyond the GitHub CLI's defaults. */
+const REQUIRED_SCOPES = ["workflow"];
+
+// The required scopes an `X-OAuth-Scopes` header lacks; undefined when GitHub
+// did not report scopes (a token type without them), so nothing is assumed.
+export function missingScopes(header: string | null): string[] | undefined {
+  if (header === null) return undefined;
+  const granted = header.split(",").map((s) => s.trim());
+  return REQUIRED_SCOPES.filter((s) => !granted.includes(s));
+}
 const REPOSITORY_STALE_MS = 5 * 60_000;
 
 // The page number of a GitHub `Link` header's rel="last" URL, wherever the
@@ -106,6 +116,16 @@ export function createGitHubConnection(
     const value = store.get("meta", "github:credential")?.value;
     return value && /^[a-f0-9-]{36}$/.test(value) ? value : undefined;
   };
+  // Records which required scopes the saved credential lacks, so the settings
+  // ask for a reconnect while the connection keeps working for everything else.
+  const noteScopes = (id: string, header: string | null) => {
+    const missing = missingScopes(header);
+    const current = status();
+    if (!missing || storedId() !== id || current.status !== "connected") return;
+    if ((current.missingScopes || []).join() === missing.join()) return;
+    const { missingScopes: _, ...rest } = current;
+    save(missing.length ? { ...rest, missingScopes: missing } : rest);
+  };
   const status = (): GitHubConnectionState => {
     const record = store.get("meta", "github:status");
     const value: GitHubConnectionState = record
@@ -150,7 +170,7 @@ export function createGitHubConnection(
         pending?: Promise<GitHubRepository[]>;
       }
     | undefined;
-  const page = async (secret: string, n: number) => {
+  const page = async (secret: string, n: number, id?: string) => {
     const response = await fetcher(
       `https://api.github.com/user/repos?sort=pushed&per_page=100&page=${n}&affiliation=owner,collaborator,organization_member`,
       {
@@ -165,6 +185,7 @@ export function createGitHubConnection(
       throw new Error(
         `GitHub did not list repositories (HTTP ${response.status}).`,
       );
+    if (id) noteScopes(id, response.headers.get("x-oauth-scopes"));
     const last = lastPage(response.headers.get("link"));
     const batch = (await response.json()) as {
       full_name?: string;
@@ -193,11 +214,12 @@ export function createGitHubConnection(
     };
   };
   // The first page tells how many follow; those are fetched together.
-  const load = async () => {
+  const load = async (id: string) => {
     const secret = await token();
     if (!secret)
       throw new Error("Connect GitHub in Settings to list your repositories.");
-    const first = await page(secret, 1);
+    // Connections made before `workflow` was requested learn of it here.
+    const first = await page(secret, 1, id);
     const rest = await Promise.all(
       Array.from(
         { length: Math.min(first.last, REPOSITORY_PAGES) - 1 },
@@ -214,7 +236,7 @@ export function createGitHubConnection(
       );
     if (listing?.id !== id) listing = { id };
     const entry = listing;
-    entry.pending ??= load()
+    entry.pending ??= load(id)
       .then((value) => {
         if (listing === entry) {
           entry.value = value;
@@ -282,6 +304,10 @@ export function createGitHubConnection(
               "--web",
               "--skip-ssh-key",
               "--insecure-storage",
+              // Pushing files under .github/workflows/ needs `workflow`; gh
+              // adds it to its default scopes.
+              "--scopes",
+              "workflow",
             ],
             githubEnvironment(directory),
             task.controller.signal,
@@ -322,7 +348,14 @@ export function createGitHubConnection(
               ...entity("github:credential"),
               value: task.id,
             });
-            save({ status: "connected", login: profile.login });
+            const missing = missingScopes(
+              response.headers.get("x-oauth-scopes"),
+            );
+            save({
+              status: "connected",
+              login: profile.login,
+              ...(missing?.length ? { missingScopes: missing } : {}),
+            });
           });
           warm();
         } catch (error) {

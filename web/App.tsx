@@ -3781,7 +3781,9 @@ function SettingsDialog({
       : githubPending === "cancel"
         ? "Cancelling connection…"
         : state.github.status === "connected"
-          ? `Connected as ${state.github.login}`
+          ? state.github.missingScopes?.includes("workflow")
+            ? `Connected as ${state.github.login}. Reconnect GitHub (Disconnect, then Connect) to allow pushing changes to workflow files under .github/workflows/.`
+            : `Connected as ${state.github.login}`
           : state.github.status === "verifying"
             ? "Verifying GitHub connection…"
             : state.github.status === "awaiting_authorization"

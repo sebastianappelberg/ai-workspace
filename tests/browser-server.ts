@@ -672,6 +672,14 @@ app.post("/api/test/github", async (c) => {
   if (step === "authorized") authorizeGithub?.();
   if (step === "verified")
     verifyGithub?.(Response.json({ login: "fixture-owner" }));
+  // A credential granted before Connect GitHub asked for `workflow`.
+  if (step === "verified-without-workflow")
+    verifyGithub?.(
+      Response.json(
+        { login: "fixture-owner" },
+        { headers: { "x-oauth-scopes": "gist, read:org, repo" } },
+      ),
+    );
   return c.json({ ok: true });
 });
 app.get("/api/test/setup-code", (c) =>

@@ -625,6 +625,8 @@ export interface GitHubConnectionState {
   message?: string;
   /** When the connected account's repository list was last loaded. */
   repositoriesAt?: string;
+  /** Scopes the saved credential lacks (such as `workflow`); reconnect to grant them. */
+  missingScopes?: string[];
 }
 /** A repository the connected GitHub account can reach, offered when adding projects. */
 export interface GitHubRepository {

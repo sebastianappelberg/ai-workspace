@@ -43,10 +43,17 @@ export const remoteGit = (
     ],
     { env: hostGitEnvironment(home, token) },
   );
+export const workflowScopeHint =
+  "GitHub refused to push a change to a workflow file because the connected GitHub access lacks the workflow permission. Reconnect GitHub in Settings (Disconnect GitHub, then Connect GitHub) and retry.";
 export const remoteGitError = (
   result: { stdout: string; stderr: string },
   token?: string,
-) =>
-  redact(
+) => {
+  const text = redact(
     (result.stderr || result.stdout).split(token || "\0").join("[redacted]"),
   );
+  // GitHub's wording for an OAuth token without the `workflow` scope.
+  return /without [`'"]?workflow[`'"]? scope/.test(text)
+    ? `${workflowScopeHint}\n\n${text}`
+    : text;
+};

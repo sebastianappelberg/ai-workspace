@@ -1152,6 +1152,45 @@ test("GitHub connection gives immediate feedback, selects the code, and streams 
     releaseConnect();
   }
 });
+test("a GitHub connection without the workflow permission asks the owner to reconnect", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const advance = async (step: string) => {
+    const response = await request.post("/api/test/github", {
+      headers: { origin: baseURL! },
+      data: { step },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Connect GitHub" }).click();
+  await expect(
+    dialog.getByRole("button", { name: "Cancel connection" }),
+  ).toBeVisible();
+  await advance("code");
+  await expect(dialog.getByLabel("GitHub authorization code")).toHaveValue(
+    "ABCD-1234",
+    { timeout: 3000 },
+  );
+  await advance("authorized");
+  await expect(dialog.getByRole("status")).toHaveText(
+    "Verifying GitHub connection…",
+    { timeout: 3000 },
+  );
+  await advance("verified-without-workflow");
+  await expect(dialog.getByRole("status")).toHaveText(
+    "Connected as fixture-owner. Reconnect GitHub (Disconnect, then Connect) to allow pushing changes to workflow files under .github/workflows/.",
+    { timeout: 3000 },
+  );
+  // The connection still works for everything else.
+  await expect(
+    dialog.getByRole("button", { name: "Disconnect GitHub" }),
+  ).toBeVisible();
+});
 test("a connected GitHub account's repositories create a project from the keyboard", async ({
   baseURL,
   page,
