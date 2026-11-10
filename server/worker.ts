@@ -29,7 +29,13 @@ import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";
 import { workerShutdownDeadlineMs } from "./child-process.ts";
 import { workerTerminalUpgrade } from "./terminal-socket.ts";
-import { publish, observe, updateDescription } from "./delivery.ts";
+import {
+  publish,
+  observe,
+  updateDescription,
+  type FeedbackCache,
+} from "./delivery.ts";
+import { ciDue, ciWatch, followCi, repoPath } from "./ci.ts";
 import { publishMain } from "./main-delivery.ts";
 import { harnessCatalogs, updateAgentImage } from "./harnesses.ts";
 import { generateTitle } from "./titles.ts";
@@ -49,7 +55,7 @@ import {
   type EnvironmentDeps,
 } from "./worker-environment.ts";
 import { z } from "zod";
-import type { HarnessModel, Job } from "../shared/types.ts";
+import type { CiReport, HarnessModel, Job } from "../shared/types.ts";
 
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -483,6 +489,36 @@ async function maintenance() {
       .finally(() => (engineMaintenance = undefined));
   }
 }
+/**
+ * Follows GitHub Actions on the commit a main merge pushed, at a modest pace,
+ * until every run finished or the watch timed out. A reading that fails is
+ * recorded and retried; it never changes the merged delivery's status.
+ */
+async function followMerge(target: DeliveryTarget) {
+  const { delivery: d, project: p, session: s } = target;
+  if (!d.ci || !ciDue(d.ci)) return;
+  const remote = p.repositories.find((r) => r.id === s.repositoryId)?.remote;
+  let report: CiReport;
+  try {
+    const secret = await githubToken();
+    ensure(secret, "Connect GitHub to follow CI after the merge");
+    ensure(remote, "The session's repository is no longer configured");
+    report = await followCi(repoPath(remote), d.ci, secret);
+  } catch (error) {
+    const at = new Date().toISOString();
+    const expired =
+      Date.now() - Date.parse(d.ci.startedAt) >= ciWatch.timeoutMs;
+    report = {
+      ...d.ci,
+      checkedAt: at,
+      error: redact(String(error)).slice(-1000),
+      ...(expired && { status: "timed_out" as const, completedAt: at }),
+    };
+  }
+  await app("deliveryCi", { report }, d.id).catch((error) =>
+    console.error(`CI report: ${redact(String(error))}`),
+  );
+}
 /** Publishes reviewed deliveries and follows published pull requests. */
 async function deliveries() {
   for (const target of await app("deliveries")) {
@@ -490,8 +526,11 @@ async function deliveries() {
     await deliver(target);
   }
 }
+// Failure feedback already read per PR head (server/delivery.ts).
+const feedbackCache: FeedbackCache = new Map();
 async function deliver(target: DeliveryTarget) {
   const { delivery: d } = target;
+  if (d.ciWatching && d.status === "merged") return followMerge(target);
   let lease: string | undefined;
   try {
     const secret = await githubToken();
@@ -547,7 +586,7 @@ async function deliver(target: DeliveryTarget) {
         clearInterval(renew);
       }
     } else if (d.prNumber) {
-      const result = await observe(target, secret);
+      const result = await observe(target, secret, fetch, feedbackCache);
       if ("feedback" in result)
         await app(
           "deliveryFeedback",

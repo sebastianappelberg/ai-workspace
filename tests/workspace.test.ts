@@ -2187,3 +2187,50 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   assert.equal(batch.items[0].reversible, false);
   build.finish("Proposed.");
 });
+test("workspace session reads show the CI result after a session's merge, marked untrusted", async () => {
+  const { store, project, target, turn } = setup();
+  store.put("deliveries", {
+    ...entity(),
+    projectId: project.id,
+    sessionId: target.id,
+    requestedBy: owner,
+    mode: "merge_main",
+    status: "merged",
+    findings: [],
+    repairs: 0,
+    maxRepairs: 1,
+    ci: {
+      revision: "a".repeat(40),
+      status: "failed",
+      startedAt: "2026-11-10T18:00:00Z",
+      completedAt: "2026-11-10T18:05:00Z",
+      runs: [
+        {
+          name: "Release",
+          url: "https://github.com/o/r/actions/runs/2",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+      failures: [
+        {
+          workflow: "Release",
+          job: "release",
+          steps: ["Publish to npm"],
+          url: "https://github.com/o/r/actions/runs/2",
+          annotations: ["failure: Process completed with exit code 1."],
+          log: "npm error code ENEEDAUTH",
+        },
+      ],
+    },
+  });
+  const { act } = turn("Why did CI fail?", "plan");
+  for (const action of ["session", "session_diagnostics"]) {
+    const read = await act(action, { sessionId: target.id });
+    assert.equal(read.status, 200);
+    assert.equal(read.body.ci.untrustedCiOutput, true);
+    assert.equal(read.body.ci.status, "failed");
+    assert.deepEqual(read.body.ci.failures[0].steps, ["Publish to npm"]);
+    assert.match(read.body.ci.failures[0].log, /ENEEDAUTH/);
+  }
+});

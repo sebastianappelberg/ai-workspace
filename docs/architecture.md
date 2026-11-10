@@ -48,7 +48,7 @@ Turns, environment/repository-read operations, repository creation and publicati
 | Repository creation   | `claim`, ahead of turns                          | Fails with saved progress on the project; the owner retries or explicitly attaches an uncertain remote.                            |
 | Delivery publication  | `deliveries/:id/claim`                           | Blocks the delivery, which asks the owner to check GitHub before retrying.                                                         |
 
-The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs.
+The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests and CI after a main merge) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs.
 
 ### Turns
 
@@ -133,6 +133,14 @@ Publication needs the lease, the reviewed revision and an unchanged checkout:
 - **After a merge:** the session archives, unless its latest summary declared `remaining` work or an owner message is already queued. Either way the owner gets a push linking to the session. Archiving puts the environment to sleep and releases what setup can rebuild; sending from an archived session restores it, and only the owner's message box does this, so a Workspace agent restores first. A session that continues starts a [new conversation](agent-interface.md#fresh-starts). A direct main merge moves the session's base to the merged commit; a merged pull request leaves it on its old base.
 
 GitHub checks and the owner's change requests feed bounded repair turns. External PR head changes block the delivery.
+
+### CI on delivered work
+
+GitHub calls about CI happen only on the worker, with the connected GitHub token; session containers never hold a GitHub credential. [`server/ci.ts`](../server/ci.ts) reads GitHub Actions for a repository and commit: every workflow run on that SHA, up to three pages of 100, which all decide the outcome, while a report lists at most 10, failed and unfinished first. For each failed job (at most 5), including jobs that already failed in a workflow still running, it reads the workflow, job and failed step names, the run URL, the job's check-run annotations (where `::error::` lines end up) and the last 200 lines of its log. The logs endpoint redirects to a signed URL, which is fetched without the Authorization header, and only HTTPS redirects are followed. Log tails lose timestamps and terminal colors, common secret formats are redacted, and the failures are kept within about 20 KB by shortening the longest logs first.
+
+- **Draft PR:** when a check fails, the feedback that starts the repair holds each failing check's own output plus these Actions details, since an Actions check's own output is usually empty. If Actions can't be read, the checks' output is still sent. The worker reuses what it read for the same failing head for 10 minutes, so a busy session doesn't make it reread logs on every pass.
+- **Main merge:** once the merge is pushed, the delivery stores `ci` as `pending` for the pushed commit and is flagged `ciWatching`. The worker reads its workflow runs about once a minute, starting 30 seconds after the push, until every run has finished (`passed` or `failed`, with the failures). Jobs that fail meanwhile are shown while it is still pending and kept as read rather than fetched again. It is only `passed` when every run on the commit was read; if GitHub reports more runs than are read and none read failed, it settles as `incomplete`. It stops early as `none` when no run appeared within 3 minutes, and as `timed_out` after 30 minutes, keeping any failures already found. A failed reading is recorded in `ci.error` and following continues; it never changes the merged delivery. Readings go through `deliveries/:id/ci`, which only accepts the commit and watch the delivery follows.
+- A CI result never starts a turn or reverts anything. The session bar shows it, a failure sends one push, the session's next turn gets it as `context.ci` (marked `untrustedCiOutput`), and the Workspace's `session` and `session_diagnostics` reads include it.
 
 ## Sessions, writers and checkpoints
 

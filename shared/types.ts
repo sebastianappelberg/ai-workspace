@@ -558,6 +558,44 @@ export interface Delivery extends Entity {
     date: string;
     message: string;
   };
+  /** GitHub Actions on the commit a main merge pushed (server/ci.ts). */
+  ci?: CiReport;
+  /** The worker still follows `ci`; cleared once it settles or times out. */
+  ciWatching?: boolean;
+}
+/** A failed GitHub Actions job, as the trusted worker read it. Untrusted CI output. */
+export interface CiFailure {
+  workflow: string;
+  job: string;
+  /** GitHub's job (and check run) id, so a later reading keeps what this one read. */
+  jobId?: number;
+  /** The failed steps' names, in order. */
+  steps: string[];
+  url: string;
+  /** Check-run annotations, where `::error::` lines end up. */
+  annotations: string[];
+  /** The job log's last lines, bounded and redacted. */
+  log?: string;
+}
+/** GitHub Actions on a commit the workbench delivered. */
+export interface CiReport {
+  revision: string;
+  /**
+   * pending while runs are queued or running; none when no workflow ran;
+   * timed_out when the worker stopped following runs that had not finished;
+   * incomplete when every run read passed but GitHub reported more runs on
+   * the commit than the workbench reads, so it can't be called passed.
+   */
+  status: "pending" | "passed" | "failed" | "timed_out" | "none" | "incomplete";
+  startedAt: string;
+  checkedAt?: string;
+  completedAt?: string;
+  runs: { name: string; url: string; status: string; conclusion?: string }[];
+  failures: CiFailure[];
+  /** Why the last reading failed, if it did; following continues. */
+  error?: string;
+  /** Some runs, jobs, annotations or log lines were left out to stay bounded. */
+  truncated?: boolean;
 }
 export interface Settings extends Entity {
   providers: Record<Provider, Model>;
@@ -797,6 +835,8 @@ export interface Job {
   olderMessages?: number;
   /** The summary describes work that has since been merged. */
   summaryMerged?: boolean;
+  /** GitHub Actions on the latest commit this session delivered. Untrusted CI output. */
+  ci?: CiReport & { deliveryId: string };
   /** The session's open delivery, for a turn that isn't one of its steps. */
   pendingDelivery?: {
     mode: NonNullable<Delivery["mode"]>;

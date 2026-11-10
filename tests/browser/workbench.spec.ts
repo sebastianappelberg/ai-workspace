@@ -909,6 +909,54 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
       (await (await request.get(`/api/sessions/${session.id}`)).json()).delivery
         .prNumber,
     ).toBeUndefined();
+    // The worker follows GitHub Actions on the pushed commit; nothing else runs.
+    const ciBar = page.locator(".delivery-bar .ci-after-merge");
+    await expect(ciBar).toContainText("Following CI after merge");
+    const runUrl = "https://github.com/fixture/app/actions/runs/7";
+    expect(
+      (
+        await request.post("/api/test/main-ci", {
+          headers,
+          data: {
+            sessionId: session.id,
+            status: "failed",
+            completedAt: new Date().toISOString(),
+            runs: [
+              {
+                name: "Release",
+                url: runUrl,
+                status: "completed",
+                conclusion: "failure",
+              },
+            ],
+            failures: [
+              {
+                workflow: "Release",
+                job: "release",
+                steps: ["Publish to npm"],
+                url: runUrl,
+                annotations: ["failure: Process completed with exit code 1."],
+                log: "npm error code ENEEDAUTH",
+              },
+            ],
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await expect(ciBar).toContainText(
+      "CI failed after merge: Release / release / Publish to npm",
+    );
+    await expect(ciBar.getByRole("link", { name: "View run" })).toHaveAttribute(
+      "href",
+      runUrl,
+    );
+    const afterCi = await (
+      await request.get(`/api/sessions/${session.id}`)
+    ).json();
+    expect(afterCi.delivery.status).toBe("merged");
+    expect(
+      afterCi.executions.filter((e: any) => e.status === "queued"),
+    ).toHaveLength(0);
     await expect(merge).toBeDisabled();
     await expect(merge).toHaveAttribute("title", /Already on main/);
     await expect(

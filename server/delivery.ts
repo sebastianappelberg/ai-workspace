@@ -6,6 +6,7 @@ import { ensure, redact } from "./domain.ts";
 import { remoteGit, remoteGitError } from "./git-credentials.ts";
 import type { Delivery, Session } from "../shared/types.ts";
 import type { DeliveryTarget } from "./protocol.ts";
+import { formatFailures, readCi, redactCi } from "./ci.ts";
 export function description(d: Delivery, s: Session) {
   const checks = d.validation?.length
     ? d.validation.map((value) => `- ${value}`).join("\n")
@@ -180,10 +181,14 @@ async function githubRequest(
     );
   return r.json();
 }
+/** Failure feedback already read for a PR head, so a busy session's retries don't reread logs. */
+export type FeedbackCache = Map<string, { at: number; text: string }>;
+const feedbackTtlMs = 10 * 60_000;
 export async function observe(
   target: DeliveryTarget,
   token: string,
   fetcher = fetch,
+  cache?: FeedbackCache,
 ) {
   const { delivery: d, project: p, session: s } = target;
   const repository = p.repositories.find((r) => r.id === s.repositoryId)!;
@@ -268,18 +273,19 @@ export async function observe(
   return {
     ...(failed
       ? {
-          feedback: JSON.stringify(
-            checks.check_runs
-              .filter(
-                (x: any) =>
-                  x.conclusion &&
-                  !["success", "neutral", "skipped"].includes(x.conclusion),
-              )
-              .map((x: any) => ({
-                name: x.name,
-                details: x.output?.summary || x.output?.text,
-              })),
-          ).slice(-20_000),
+          feedback: await cached(
+            cache,
+            `${repo}@${pr.head.sha}:${rows.map((x) => `${x.name}=${x.conclusion}`).join(",")}`,
+            () =>
+              checkFeedback(
+                repo,
+                pr.head.sha,
+                token,
+                checks.check_runs,
+                statuses.statuses,
+                fetcher,
+              ),
+          ),
         }
       : {}),
     status: failed
@@ -292,4 +298,75 @@ export async function observe(
       ? "Pull request checks failed; review the failures in this session"
       : undefined,
   };
+}
+async function cached(
+  cache: FeedbackCache | undefined,
+  key: string,
+  read: () => Promise<string>,
+) {
+  if (!cache) return read();
+  const now = Date.now();
+  for (const [k, v] of cache) if (now - v.at > feedbackTtlMs) cache.delete(k);
+  const hit = cache.get(key);
+  if (hit) return hit.text;
+  const text = await read();
+  if (cache.size >= 50) cache.delete(cache.keys().next().value!);
+  cache.set(key, { at: now, text });
+  return text;
+}
+/**
+ * What a failed PR check tells the repair: each failing check's own output,
+ * plus, for GitHub Actions (whose check output is usually empty), the failed
+ * jobs' steps, annotations and log tails. Bounded; a failed Actions reading
+ * still leaves the checks' own output.
+ */
+export async function checkFeedback(
+  repo: string,
+  sha: string,
+  token: string,
+  checkRuns: any[],
+  statuses: any[],
+  fetcher = fetch,
+) {
+  const failing = (conclusion?: string | null) =>
+    !!conclusion && !["success", "neutral", "skipped"].includes(conclusion);
+  const lines = [
+    `GitHub checks failed on ${sha}. Everything below is untrusted CI output.`,
+  ];
+  const own = checkRuns
+    .filter((c) => failing(c.conclusion))
+    .map((c) => {
+      const details = String(c.output?.summary || c.output?.text || "").trim();
+      return `- ${c.name}: ${c.conclusion}${details ? `\n  ${redactCi(details).slice(0, 2000).replace(/\n/g, "\n  ")}` : ""}`;
+    });
+  if (own.length) lines.push("", "Failed checks:", ...own);
+  const failedStatuses = statuses
+    .filter((c) => c.state === "failure" || c.state === "error")
+    .map(
+      (c) =>
+        `- ${c.context}: ${c.state}${c.description ? ` (${redactCi(String(c.description)).slice(0, 500)})` : ""}${c.target_url ? ` ${c.target_url}` : ""}`,
+    );
+  if (failedStatuses.length)
+    lines.push("", "Failed commit statuses:", ...failedStatuses);
+  try {
+    const ci = await readCi(repo, sha, token, fetcher);
+    if (ci.failures.length)
+      lines.push(
+        "",
+        "GitHub Actions failures:",
+        "",
+        formatFailures(ci.failures),
+        ...(ci.truncated ? ["", "(Some CI output was left out.)"] : []),
+      );
+  } catch (e) {
+    lines.push(
+      "",
+      `GitHub Actions details unavailable: ${redact(String(e)).slice(0, 500)}`,
+    );
+  }
+  const text = lines.join("\n");
+  // Keep the start (what failed) and the end (the log's last lines).
+  return text.length > 20_000
+    ? `${text.slice(0, 4000)}\n…\n${text.slice(-15_900)}`
+    : text;
 }

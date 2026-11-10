@@ -35,6 +35,7 @@ import {
   turnTag,
 } from "../shared/notifications.ts";
 import { summarize } from "./operations-batches.ts";
+import { ciHeadline } from "../shared/ci.ts";
 import {
   batchTerminal,
   operationsLink,
@@ -369,6 +370,17 @@ export function createPush(
   // Observers run once the transaction committed, so a delivery and a turn
   // that ended together read each other's final state and only one speaks.
   store.observe("deliveries", (before, after) => {
+    // CI failing on a merged commit is news even though the merge itself is done.
+    if (
+      after.ci &&
+      before?.ci?.status !== after.ci.status &&
+      (after.ci.status === "failed" ||
+        (after.ci.status === "timed_out" && after.ci.failures.length))
+    )
+      return notify(
+        store.require("sessions", after.sessionId),
+        ciHeadline(after.ci).slice(0, 200),
+      );
     if (before?.status === after.status) return;
     const session = store.require("sessions", after.sessionId);
     // A merge usually archives its session, which turn notices leave out, and

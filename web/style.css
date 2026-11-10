@@ -1998,6 +1998,14 @@ div.archived-bar {
 .delivery-bar a {
   gap: 4px;
 }
+.delivery-bar .ci-after-merge {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.delivery-bar .ci-after-merge.failed small {
+  color: var(--danger);
+}
 .delivery-bar .ui-icon {
   width: 12px;
   height: 12px;

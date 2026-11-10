@@ -402,6 +402,49 @@ const checksSchema = z
     }),
   )
   .max(500);
+/** A CI reading as the worker reports it: bounded like server/ci.ts keeps it. */
+const ciText = (max: number) => z.string().max(max);
+export const ciReportSchema = z
+  .object({
+    revision,
+    status: z.enum([
+      "pending",
+      "passed",
+      "failed",
+      "timed_out",
+      "none",
+      "incomplete",
+    ]),
+    startedAt: z.string().max(100),
+    checkedAt: z.string().max(100).optional(),
+    completedAt: z.string().max(100).optional(),
+    runs: z
+      .array(
+        z.object({
+          name: ciText(500),
+          url: ciText(2000),
+          status: ciText(100),
+          conclusion: ciText(100).optional(),
+        }),
+      )
+      .max(20),
+    failures: z
+      .array(
+        z.object({
+          workflow: ciText(500),
+          job: ciText(500),
+          jobId: z.number().int().nonnegative().optional(),
+          steps: z.array(ciText(500)).max(20),
+          url: ciText(2000),
+          annotations: z.array(ciText(1000)).max(20),
+          log: ciText(25_000).optional(),
+        }),
+      )
+      .max(10),
+    error: ciText(2000).optional(),
+    truncated: z.boolean().optional(),
+  })
+  .strict();
 export const savedDataSchema = z.object({
   snapshot: z.string().regex(/^[a-z0-9]{1,40}$/),
   volumes: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/)).max(16),
@@ -713,6 +756,11 @@ export const appCalls = {
   deliverySquash: call<{ ok: boolean }>()(
     "/deliveries/:id/squash",
     z.object({ ...leased, squash: squashSchema }),
+  ),
+  /** A reading of GitHub Actions on the commit a main merge pushed. */
+  deliveryCi: call<{ ok: boolean }>()(
+    "/deliveries/:id/ci",
+    z.object({ report: ciReportSchema }),
   ),
   deliveryUpdate: call<Delivery>()(
     "/deliveries/:id",

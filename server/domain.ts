@@ -23,6 +23,7 @@ import type {
   Origin,
   TokenUsage,
   ExecutionContext,
+  CiReport,
 } from "../shared/types.ts";
 import {
   baseBranch,
@@ -31,6 +32,7 @@ import {
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
+import { pendingCi } from "./ci.ts";
 import { freshReason } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
@@ -921,6 +923,7 @@ export class Domain {
         status: ["ready", "draft", "checks", "owner_review"],
       }),
       ...this.store.all("deliveries", { flag: "descriptionUpdateRequested" }),
+      ...this.store.all("deliveries", { flag: "ciWatching" }),
     ])
       targets.set(d.id, d);
     return [...targets.values()].map((d) => this.deliveryTarget(d, ownerLogin));
@@ -953,6 +956,48 @@ export class Domain {
       subject: subject.replace(/\s+/g, " ").trim().slice(0, 100),
       body: redact(summary || d.summary || "").slice(0, 20_000),
     };
+  }
+  /**
+   * A reading of GitHub Actions on the commit a main merge pushed. It is
+   * recorded for the owner and the session's next turn; it never starts a
+   * turn or changes the merge.
+   */
+  recordCi(id: string, report: CiReport) {
+    return this.store.transaction(() => {
+      const d = this.store.require("deliveries", id);
+      ensure(
+        d.mode === "merge_main" &&
+          d.status === "merged" &&
+          d.ciWatching &&
+          d.ci?.revision === report.revision &&
+          d.ci.startedAt === report.startedAt,
+        "Delivery is no longer following CI",
+        409,
+      );
+      const value = this.store.put("deliveries", {
+        ...d,
+        ci: report,
+        ciWatching: report.status === "pending",
+      });
+      const shown = (c?: CiReport) =>
+        JSON.stringify([c?.status, c?.runs, c?.failures, c?.error]);
+      if (shown(d.ci) !== shown(report))
+        this.store.event(
+          "delivery.updated",
+          this.publicDelivery(value),
+          d.projectId,
+          d.sessionId,
+        );
+      return { ok: true as const };
+    });
+  }
+  /** The latest CI result on work this session delivered, for its agent. */
+  latestCi(sessionId: string) {
+    const d = this.store
+      .all("deliveries", { sessionId })
+      .filter((x) => x.ci)
+      .sort((a, b) => b.ci!.startedAt.localeCompare(a.ci!.startedAt))[0];
+    return d && { deliveryId: d.id, ...d.ci! };
   }
   /** The worker takes the session's writer to publish a reviewed delivery. */
   claimDelivery(id: string, ownerLogin?: string) {
@@ -1062,6 +1107,14 @@ export class Domain {
               ...releasedLease,
               ...(b.status === "merged" &&
                 d.status !== "merged" && { mergedAt: now() }),
+              // Follow GitHub Actions on the commit the merge pushed.
+              ...(b.status === "merged" &&
+                d.status !== "merged" &&
+                d.mode === "merge_main" &&
+                b.revision && {
+                  ci: pendingCi(b.revision, now()),
+                  ciWatching: true,
+                }),
             }
           : {
               ...d,
@@ -1352,6 +1405,7 @@ export class Domain {
         : 0;
       const summary = this.store.latestArtifact(s.id, "summary");
       const mergedAt = this.lastMerge(s.id)?.mergedAt;
+      const ci = this.latestCi(s.id);
       return {
         execution: e,
         session: s,
@@ -1369,6 +1423,7 @@ export class Domain {
           ? this.store.require("deliveries", e.deliveryId)
           : undefined,
         ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
+        ...(ci && { ci }),
         ...conversation,
       };
     }

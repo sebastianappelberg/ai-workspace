@@ -585,6 +585,23 @@ app.post("/api/test/expire-lease", async (c) => {
   }
   return c.json({ id: execution.id, kind: execution.kind });
 });
+// Like the worker following GitHub Actions on the commit a main merge pushed.
+app.post("/api/test/main-ci", async (c) => {
+  const { sessionId, ...report } = await c.req.json();
+  const view = domain.view(sessionId, "local-owner");
+  if (!view.delivery?.ci) return c.json({ error: "Not following CI" }, 409);
+  return app.request(
+    `${config.origin}/api/worker/deliveries/${view.delivery.id}/ci`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ report: { ...view.delivery.ci, ...report } }),
+    },
+  );
+});
 app.post("/api/test/main-push", async (c) => {
   const { sessionId } = await c.req.json();
   const view = domain.view(sessionId, "local-owner");

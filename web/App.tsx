@@ -69,6 +69,7 @@ import type {
   Delivery,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
+import { ciHeadline } from "../shared/ci.ts";
 import {
   baseBranch,
   binaryArtifact,
@@ -6277,10 +6278,37 @@ function Workbench({
                   {c.name}: {c.conclusion || c.status}
                 </small>
               ))}
+              {view.delivery.ci && <CiAfterMerge ci={view.delivery.ci} />}
             </div>
           )}
         </section>
       </div>
+    </div>
+  );
+}
+/** GitHub Actions on the commit a main merge pushed; the owner decides what follows. */
+function CiAfterMerge({ ci }: { ci: NonNullable<Delivery["ci"]> }) {
+  const failed = ci.status === "failed" || ci.failures.length > 0;
+  const links = failed
+    ? [...new Map(ci.failures.map((f) => [f.url, f])).values()]
+        .filter((f) => f.url)
+        .slice(0, 3)
+    : [];
+  const pendingRun = ci.status !== "passed" && !failed ? ci.runs[0] : undefined;
+  return (
+    <div className={`ci-after-merge${failed ? " failed" : ""}`} role="status">
+      <small>{ciHeadline(ci)}</small>
+      {links.map((f) => (
+        <a key={f.url} href={f.url} target="_blank" rel="noreferrer">
+          {links.length > 1 ? `${f.workflow} run` : "View run"}{" "}
+          <Icon icon={ArrowUpRight} />
+        </a>
+      ))}
+      {pendingRun?.url && (
+        <a href={pendingRun.url} target="_blank" rel="noreferrer">
+          View run <Icon icon={ArrowUpRight} />
+        </a>
+      )}
     </div>
   );
 }

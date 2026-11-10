@@ -49,6 +49,12 @@ const clip = (value: string, max: number) =>
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
     : value;
 /**
+ * GitHub Actions on the latest commit a session delivered, as read tools show
+ * it. Already bounded and redacted by the worker; still untrusted CI output.
+ */
+const ciView = (ci?: ReturnType<Domain["latestCi"]>) =>
+  ci ? { ci: { untrustedCiOutput: true, ...ci } } : {};
+/**
  * Redacts, and optionally clips, every string in a JSON value. A string under
  * a key that names a credential is withheld entirely.
  */
@@ -1421,6 +1427,7 @@ export function createWorkspace(
           findings: d.findings,
           checks: d.checks,
         },
+        ...ciView(domain.latestCi(s.id)),
         executions: v.executions.slice(-10).map((x) => ({
           id: x.id,
           kind: x.kind,
@@ -1455,8 +1462,13 @@ export function createWorkspace(
         summary: v.summary && clip(v.summary.content, 8000),
       };
     },
-    session_diagnostics: (owner, input) =>
-      domain.sessionDiagnostics(sessionInput.parse(input).sessionId, owner),
+    session_diagnostics(owner, input) {
+      const id = sessionInput.parse(input).sessionId;
+      return {
+        ...domain.sessionDiagnostics(id, owner),
+        ...ciView(domain.latestCi(id)),
+      };
+    },
     messages(owner, input) {
       const b = z
         .object({

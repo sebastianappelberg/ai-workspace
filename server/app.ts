@@ -1865,6 +1865,7 @@ export function createApp(
   worker("deliverySquash", (b, id) =>
     domain.recordSquash(id, b.leaseToken, b.squash),
   );
+  worker("deliveryCi", (b, id) => domain.recordCi(id, b.report));
   worker("deliveryUpdate", (b, id) => domain.updateDelivery(id, b));
   // Updates of the installation itself (server/index.ts relays them).
   const hostNotice = createHostNotices(store, domain, workspace.ask, () =>
