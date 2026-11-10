@@ -530,6 +530,8 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
   assert.match(prompt, /"operation":"workspace"/);
   assert.match(prompt, /followUp:true/);
   assert.match(prompt, /operations_logs \{projectId/);
+  assert.match(prompt, /create_project \{[^}]*newRepository\?:\{name/);
+  assert.match(prompt, /normally get a new private GitHub repository/);
   assert.doesNotMatch(prompt, /operation summary/);
   const plan = promptFor({
     ...job,
@@ -1290,6 +1292,102 @@ test("project creation, settings and unlocking have no mutation before owner App
     store.require("projects", project.id).allowContainerEngine,
     undefined,
   );
+});
+test("a Workspace project proposal can create a GitHub repository through the owner's creation path", async () => {
+  let connection: GitHubConnectionState = { status: "disconnected" };
+  const github = { status: () => connection } as unknown as GitHubConnection;
+  const { turn, store, request } = setup(github);
+  const { act } = turn("Create Reasons, Anyway with a repository");
+  const projects = () => store.all("projects").length;
+  const count = projects();
+  const combined = await act("create_project", {
+    name: "Reasons, Anyway",
+    repositories: [{ remote: "acme/reasons" }],
+    newRepository: { name: "reasons-anyway" },
+  });
+  assert.equal(combined.status, 400);
+  assert.match(JSON.stringify(combined.body), /cannot also select existing/);
+  const invalid = await act("create_project", {
+    name: "Reasons, Anyway",
+    newRepository: { name: "not a name" },
+  });
+  assert.equal(invalid.status, 400);
+  const proposal = await act("create_project", {
+    name: "Reasons, Anyway",
+    instructions: "Essays",
+    newRepository: { name: "reasons-anyway", description: "Essays" },
+  });
+  assert.equal(proposal.status, 200);
+  assert.equal(proposal.body.status, "proposed");
+  assert.equal(projects(), count);
+  const view = await request(`/api/artifacts/${proposal.body.id}/proposal`);
+  assert.equal(view.body.status, "pending");
+  assert.match(view.body.title, /new private GitHub repository reasons-anyway/);
+  assert.match(view.body.warning, /creates the private repository/);
+  assert.deepEqual(view.body.after.newRepository, {
+    name: "reasons-anyway",
+    description: "Essays",
+    private: true,
+  });
+  const apply = (requestId: string) =>
+    request(`/api/artifacts/${proposal.body.id}/apply`, "POST", {
+      requestId,
+      expectedVersionId: proposal.body.id,
+    });
+  // Without GitHub nothing is created and the proposal stays applicable.
+  const refused = await apply("apply-disconnected");
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /Connect GitHub in Settings/);
+  assert.equal(projects(), count);
+  assert.equal(store.list("repositoryCreations").length, 0);
+  connection = { status: "connected", login: "fixture-owner" };
+  const applied = await apply("apply-connected");
+  assert.equal(applied.status, 200);
+  assert.equal(applied.body.repositoryCreation, "queued");
+  const p = store.require("projects", applied.body.projectId);
+  assert.equal(p.name, "Reasons, Anyway");
+  assert.equal(p.instructions, "Essays");
+  assert.deepEqual(p.repositories, []);
+  assert.deepEqual(
+    (({ owner, name, description, private: hidden, status }) => ({
+      owner,
+      name,
+      description,
+      private: hidden,
+      status,
+    }))(p.repositoryCreation!),
+    {
+      owner: "fixture-owner",
+      name: "reasons-anyway",
+      description: "Essays",
+      private: true,
+      status: "queued",
+    },
+  );
+  // A retried Apply returns the same project; a new one is refused.
+  const retried = await apply("apply-connected");
+  assert.equal(retried.status, 200);
+  assert.equal(retried.body.projectId, p.id);
+  assert.equal((await apply("apply-again")).status, 409);
+  assert.equal(projects(), count + 1);
+  assert.equal(store.list("repositoryCreations").length, 1);
+  // The project was keyed by the proposal version, the way the dialog keys it.
+  const replay = await request("/api/projects", "POST", {
+    name: "Reasons, Anyway",
+    instructions: "Essays",
+    documents: [],
+    repositories: [],
+    definition: p.definition,
+    newRepository: {
+      name: "reasons-anyway",
+      description: "Essays",
+      private: true,
+    },
+    requestId: `workspace-proposal-${proposal.body.id}`,
+  });
+  assert.equal(replay.body.id, p.id);
+  assert.equal(projects(), count + 1);
+  assert.equal(store.list("repositoryCreations").length, 1);
 });
 test("only latest registered Workspace artifacts execute; Plan proposals are allowed but agent approval is not", async () => {
   const { turn, project, store, request } = setup();

@@ -4,7 +4,8 @@ export const workspaceLimits = { writes: 10, sessions: 5 };
 export const proposalMime = "application/vnd.workbench.action+json";
 export const proposalFormat = "workbench-action/2";
 export const proposalActions = {
-  create_project: "{name,instructions?,documents?,repositories?,definition?}",
+  create_project:
+    "{name,instructions?,documents?,repositories?,definition?,newRepository?:{name,description?,private?} (creates a GitHub repository on the connected account, private unless private:false; not with repositories)}",
   update_project:
     "{projectId,name?,instructions?,documents?,repositories?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
   update_settings:

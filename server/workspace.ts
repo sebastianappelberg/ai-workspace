@@ -30,6 +30,7 @@ import {
   proposalApplySchema,
   repositoryPrepareSchema,
   codeToolSchema,
+  newRepositorySchema,
   type RepositoryReadSnapshot,
 } from "./protocol.ts";
 import { matchRepositories } from "../shared/repositories.ts";
@@ -353,7 +354,7 @@ export function createWorkspace(
     string,
     {
       schema: z.ZodType<any>;
-      run: (owner: string, input: any, ctx?: Context) => Outcome;
+      run: (owner: string, input: any, ctx?: Context, key?: string) => Outcome;
     }
   > = {
     create_project: {
@@ -364,24 +365,40 @@ export function createWorkspace(
           documents: z.array(documentInput).max(100).optional(),
           repositories: z.array(repositoryInput).max(30).optional(),
           definition: definitionSchema.optional(),
+          newRepository: newRepositorySchema.optional(),
         })
-        .strict(),
-      run(owner, b) {
-        const p = domain.createProject(owner, b.name);
-        const { name: _, ...rest } = b;
-        if (Object.keys(rest).length)
-          actions.updateProject(owner, p.id, {
-            ...rest,
-            ...(b.documents && {
-              documents: b.documents.map((d: any) => document(p, d)),
-            }),
-            ...(b.repositories && {
-              repositories: b.repositories.map((r: any) => repository(p, r)),
-            }),
-          });
+        .strict()
+        .refine(
+          (b) => !b.newRepository || !b.repositories?.length,
+          "Creating a repository cannot also select existing repositories",
+        ),
+      // Applied the way the owner's dialog creates a project, so a new
+      // repository is queued by the same path with the same checks. The
+      // proposal version keys the request, so a retried apply is idempotent.
+      run(owner, b, _ctx, key) {
+        const p = actions.createProject(owner, {
+          ...b,
+          ...(key && { requestId: `workspace-proposal-${key}` }),
+          ...(b.documents && {
+            documents: b.documents.map((d: any) =>
+              document({ documents: [] } as unknown as Project, d),
+            ),
+          }),
+          ...(b.repositories && {
+            repositories: b.repositories.map((r: any) =>
+              repository(undefined, r),
+            ),
+          }),
+        });
+        const repo = p.repositoryCreation;
         return {
-          result: { projectId: p.id },
-          title: `Created project ${p.name}`,
+          result: {
+            projectId: p.id,
+            ...(repo && { repositoryCreation: repo.status }),
+          },
+          title: repo
+            ? `Created project ${p.name} and requested GitHub repository ${repo.owner}/${repo.name}`
+            : `Created project ${p.name}`,
           target: { projectId: p.id },
           undo: { action: "archive_project", input: { projectId: p.id } },
           applied: { kind: "project", id: p.id, fields: { archived: false } },
@@ -970,11 +987,20 @@ export function createWorkspace(
     const sessionLabel = targetSession
       ? `“${targetSession.title}” in ${domain.project(targetSession.projectId, owner).name}`
       : "";
+    const newRepository =
+      p.action === "create_project"
+        ? (p.input.newRepository as
+            { name: string; private: boolean } | undefined)
+        : undefined;
     const title =
       p.action === "allow_container_engine"
         ? `${p.input.allow ? "Allow" : "Stop allowing"} a container engine in ${target}’s sessions`
         : p.action === "create_project"
-          ? `Create project ${p.input.name}`
+          ? `Create project ${p.input.name}${
+              newRepository
+                ? ` with a new ${newRepository.private ? "private" : "public"} GitHub repository ${newRepository.name}`
+                : ""
+            }`
           : targetSession
             ? `${p.action.replaceAll("_", " ")} — ${sessionLabel}`
             : target
@@ -993,7 +1019,9 @@ export function createWorkspace(
           ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
           : p.action === "reset_session_data"
             ? "Its databases and file volumes are replaced. Code and checkpoints are kept."
-            : undefined,
+            : newRepository
+              ? `Applying creates the ${newRepository.private ? "private" : "public"} repository ${newRepository.name} on the connected GitHub account${newRepository.private ? "" : ", visible to everyone"}.`
+              : undefined,
       before,
       after: p.input,
       status: consumed
@@ -1043,6 +1071,8 @@ export function createWorkspace(
           out = writes[p.action].run(
             owner,
             writes[p.action].schema.parse(p.input),
+            undefined,
+            id,
           );
         else if (
           p.action === "allow_container_engine" ||
