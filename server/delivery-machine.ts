@@ -49,6 +49,9 @@ const repair = (content: string): NextStep => ({
   content,
   intent: "edit",
 });
+/** Repairs fix a defect everywhere it recurs, so the next review round needn't find it again. */
+const siblings =
+  "If the same defect exists in sibling code paths, fix it there too, within scope.";
 /**
  * The repair a delivery runs for blocking review findings: the automatic one
  * after a failed review, and the one a retry starts with for findings the
@@ -57,7 +60,7 @@ const repair = (content: string): NextStep => ({
  */
 export function repairFindings(findings: string[], carried = false): NextStep {
   return repair(
-    `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope:\n${findings.join("\n")}`,
+    `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope. ${siblings}\n${findings.join("\n")}`,
   );
 }
 
@@ -350,7 +353,7 @@ export function afterReviewFixStep(step: StepOutcome): NextStep | undefined {
     step.review.findings.length
   )
     return repair(
-      `Fix only these blocking review findings within the existing scope. Leave non-blocking observations and owner decisions unchanged:\n${step.review.findings.join("\n")}`,
+      `Fix only these blocking review findings within the existing scope. Leave non-blocking observations and owner decisions unchanged. ${siblings}\n${step.review.findings.join("\n")}`,
     );
   if (step.kind === "repair")
     return review(

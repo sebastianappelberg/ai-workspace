@@ -12,6 +12,7 @@ export const freshStartLabels: Record<FreshReason, string> = {
   cold: "cache expired",
   build: "for the build",
   recovered: "after a failure",
+  repair: "for the repair",
 };
 /** The quiet activity line for a new conversation in a continuing session. */
 export const freshStartLine = (reason: FreshReason) =>
@@ -22,6 +23,7 @@ export const freshStartLine = (reason: FreshReason) =>
       cold: "because the cache expired on a long one",
       build: "for the build",
       recovered: "after a failure",
+      repair: "for the repair, from the findings and the change",
     }[reason]
   }; history and plan carried over`;
 

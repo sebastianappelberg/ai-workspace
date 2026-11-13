@@ -33,7 +33,7 @@ import {
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
 import { pendingCi } from "./ci.ts";
-import { freshReason } from "./fresh-start.ts";
+import { freshReason, fullContext } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
 import { createOperations, type Operations } from "./operations.ts";
@@ -1440,7 +1440,8 @@ export class Domain {
    * How a turn's native conversation starts: a retry resumes its own; a new
    * turn resumes the session's latest conversation on the same provider, with
    * the messages and artifacts that conversation was already given, unless
-   * `freshReason` starts a new one. Reviews always start fresh, and a
+   * `freshReason` starts a new one. Reviews always start fresh, a repair does
+   * when the conversation it would resume reached `fullContext`, and a
    * conversation once abandoned is never resumed again. A new conversation in
    * a session with earlier turns says why, so its agent knows to rebuild from
    * the session's durable state. The rules hold no state of their own, so a
@@ -1491,10 +1492,15 @@ export class Domain {
         continue;
       if (abandoned.has(turn.native.id)) return none();
       const nativeId = turn.native.id;
+      const size = history.find(
+        (x) => x.turn.native?.id === nativeId && x.execution.usage,
+      )?.execution.usage;
+      const contextTokens = size?.closing ?? size?.peakContext ?? 0;
+      // A repair needs the findings and the change, not the whole session:
+      // above the size a fresh rebuild costs, it starts from those instead.
+      if (!retry && e.kind === "repair" && contextTokens >= fullContext)
+        return { freshStart: { reason: "repair" } };
       if (!retry && e.kind === "turn") {
-        const size = history.find(
-          (x) => x.turn.native?.id === nativeId && x.execution.usage,
-        )?.execution.usage;
         const merge = this.lastMerge(s.id);
         const reason = freshReason({
           harness: e.harness,
@@ -1503,7 +1509,7 @@ export class Domain {
           mergedAt: merge?.mergedAt,
           lastRunAt: ranAt,
           lastRunEditable: execution.editable,
-          contextTokens: size?.closing ?? size?.peakContext ?? 0,
+          contextTokens,
           otherProviderSince: history
             .slice(0, index)
             .some(

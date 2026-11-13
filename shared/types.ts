@@ -360,7 +360,7 @@ export interface TokenUsage {
 }
 /** Why a turn began a new native conversation in a continuing session. */
 export type FreshReason =
-  "merged" | "provider" | "cold" | "build" | "recovered";
+  "merged" | "provider" | "cold" | "build" | "recovered" | "repair";
 export interface ExecutionContext {
   /** Size of /context/context.json. */
   bytes: number;

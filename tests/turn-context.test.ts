@@ -130,6 +130,12 @@ test("commit subjects describe the request and PR reviews produce reusable summa
   j.execution.kind = "review";
   assert.match(promptFor(j), /self-contained/);
   assert.match(promptFor(j), /"validation"/);
+  assert.match(
+    promptFor(j),
+    /report every blocking defect you find, not only the first/,
+  );
+  j.execution.kind = "turn";
+  assert.doesNotMatch(promptFor(j), /not only the first/);
 });
 test("the running change summary is always in context and only writable turns are asked to update it", () => {
   const j = job();

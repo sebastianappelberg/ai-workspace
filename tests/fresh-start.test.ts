@@ -362,8 +362,8 @@ test("returning to a provider after another worked starts fresh", () => {
   assert.equal(f.next("Stay").continuation?.nativeId, "claude-two");
 });
 
-test("repairs, integrations and retries always keep their conversation", () => {
-  for (const kind of ["repair", "integration"] as const) {
+test("integrations and retries always keep their conversation", () => {
+  for (const kind of ["integration"] as const) {
     const f = setup();
     f.finish(f.domain.claim()!, "own", 600_000);
     const later = f.next("Later");
@@ -401,6 +401,91 @@ test("repairs, integrations and retries always keep their conversation", () => {
   assert.equal(retry.execution.id, turn.execution.id);
   assert.deepEqual(retry.continuation, { nativeId: "fresh" });
   assert.equal(retry.freshStart, undefined);
+});
+
+/** A session whose conversation ended at `closing`, then a review that failed. */
+function failedReview(closing: number) {
+  const f = setup();
+  f.finish(f.domain.claim()!, "own", closing);
+  f.domain.requestDelivery(f.session.id, owner, undefined, "draft_pr");
+  const review = f.domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.continuation, undefined);
+  f.domain.complete(review.execution.id, review.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Reviewed",
+    revision: "a".repeat(40),
+    review: { passed: false, findings: ["file.ts:1: the bug"] },
+  });
+  const repair = f.domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  return { ...f, review, repair };
+}
+test("a repair resumes its conversation below the full size and starts fresh from the findings at it", () => {
+  const below = failedReview(fullContext - 1).repair;
+  assert.equal(below.continuation?.nativeId, "own");
+  assert.equal(below.freshStart, undefined);
+  assert.doesNotMatch(promptFor(below), /no memory of earlier turns/);
+
+  const f = failedReview(fullContext);
+  const { repair, review } = f;
+  assert.equal(repair.continuation, undefined);
+  assert.deepEqual(repair.freshStart, { reason: "repair" });
+  // The reason is saved with the turn, so its record says why it began anew.
+  assert.equal(
+    f.domain.turnOf(f.store.require("executions", repair.execution.id))
+      .freshStart?.reason,
+    "repair",
+  );
+  // Linked to its delivery and the review whose findings it repairs.
+  assert.equal(repair.execution.deliveryId, review.execution.deliveryId);
+  assert.equal(repair.execution.parentExecutionId, review.execution.id);
+  // The same full context a review gets, with the findings as the latest message.
+  const supplied = contextFor(repair, {}, {});
+  assert.deepEqual(supplied.freshStart, { reason: "repair" });
+  assert.deepEqual(
+    supplied.messages.map((m) => m.content),
+    f.store
+      .transcript(f.session.id, repair.execution.messageId)
+      .map((m) => m.content),
+  );
+  assert.match(supplied.messages.at(-1)!.content, /file\.ts:1: the bug/);
+  const prompt = promptFor(repair);
+  assert.match(
+    prompt,
+    /This repair starts a new conversation because the one it would continue had reached 200k tokens/,
+  );
+  assert.match(prompt, /environment\.baseRevision/);
+  assert.match(freshStartLine("repair"), /for the repair/);
+});
+
+test("a retry of a fresh repair resumes its own conversation, however large", () => {
+  const f = failedReview(600_000);
+  const { repair } = f;
+  assert.equal(repair.freshStart?.reason, "repair");
+  f.domain.saveTurn(repair.execution.id, repair.execution.leaseToken!, {
+    native: { harness: "claude", id: "repair-fresh" },
+  });
+  f.domain.complete(repair.execution.id, repair.execution.leaseToken!, {
+    status: "paused",
+    output: "",
+    usage: usage(600_000),
+  });
+  f.domain.resume(f.session.id, owner);
+  const retry = f.domain.claim()!;
+  assert.equal(retry.execution.id, repair.execution.id);
+  assert.ok(retry.execution.attempt > 1);
+  assert.deepEqual(retry.continuation, { nativeId: "repair-fresh" });
+  assert.equal(retry.freshStart, undefined);
+});
+
+test("a normal turn on a large warm conversation still resumes", () => {
+  const f = setup();
+  f.finish(f.domain.claim()!, "own", 600_000);
+  const turn = f.next("More");
+  assert.equal(turn.execution.kind, "turn");
+  assert.equal(turn.continuation?.nativeId, "own");
+  assert.equal(turn.freshStart, undefined);
 });
 
 test("a fresh turn that dies before saving its identity decides fresh again", () => {

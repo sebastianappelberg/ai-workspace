@@ -329,6 +329,7 @@ export const freshReasonSchema = z.enum([
   "cold",
   "build",
   "recovered",
+  "repair",
 ]);
 export const executionContextSchema = z.object({
   bytes: tokens,

@@ -374,9 +374,11 @@ test("a retry without open findings integrates or reviews as before", () => {
 
 test("a review-and-fix cycle repairs once and verifies once", () => {
   const findings = { passed: false, findings: ["file:1: bug"] };
-  assert.equal(
-    afterReviewFixStep(step({ review: findings, revision: a }))?.kind,
-    "repair",
+  const fix = afterReviewFixStep(step({ review: findings, revision: a }));
+  assert.equal(fix?.kind, "repair");
+  assert.match(
+    fix!.content,
+    /^Fix only these blocking review findings.*If the same defect exists in sibling code paths, fix it there too, within scope\.\nfile:1: bug$/s,
   );
   assert.equal(afterReviewFixStep(step({ kind: "repair" }))?.kind, "review");
   assert.equal(
@@ -568,4 +570,16 @@ test("findings after the automatic retry say so, and the owner's retry marks it 
     retryDelivery(delivery({ status: "blocked" }), "main").delivery.autoRetry,
     undefined,
   );
+});
+
+test("every repair of review findings also fixes the same defect in sibling code paths", () => {
+  const sibling =
+    "If the same defect exists in sibling code paths, fix it there too, within scope.";
+  for (const carried of [false, true]) {
+    const { content } = repairFindings(["file:1: bug", "file:2: bug"], carried);
+    assert.ok(
+      content.includes(`within the owner's requested scope. ${sibling}\n`),
+    );
+    assert.ok(content.endsWith("\nfile:1: bug\nfile:2: bug"));
+  }
 });
