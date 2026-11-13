@@ -3,7 +3,11 @@
 // newest are kept per connection, and a build log only for the latest builds.
 import type { DatabaseSync } from "node:sqlite";
 import { redact } from "./domain-error.ts";
-import type { BuildLog, Deployment } from "../shared/platforms.ts";
+import {
+  buildDeploymentId,
+  type BuildLog,
+  type Deployment,
+} from "../shared/platforms.ts";
 
 export const deploymentsKept = 100;
 export const buildLogsKept = 20;
@@ -37,6 +41,29 @@ export class OperationsDeployments {
             ...(d.message !== undefined && { message: redact(d.message) }),
           }),
         );
+      // A Worker's build and the deployment it makes have different ids.
+      // Once the deployment represents it, remove the earlier build-only row
+      // so its last queued/building state doesn't remain in history.
+      const removeBuild = this.db.prepare(
+        `DELETE FROM deployments WHERE connection_id=? AND deployment_id=? AND deployment_id<>?
+         AND json_extract(data,'$.build')=?`,
+      );
+      for (const d of deployments)
+        if (
+          d.environment === "production" &&
+          (d.status === "live" || d.status === "superseded")
+        )
+          for (const build of new Set([
+            d.build,
+            ...(d.versions ?? []).map((v) => v.build),
+          ]))
+            if (build)
+              removeBuild.run(
+                connectionId,
+                buildDeploymentId(build),
+                d.id,
+                build,
+              );
       // Only the deployment listed as live is; one listed before it isn't now.
       const live = deployments.find(
         (d) => d.environment === "production" && d.status === "live",

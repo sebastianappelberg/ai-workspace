@@ -247,45 +247,57 @@ interface DeploymentsState {
 function LogView({ project, d }: { project: Project; d: DeploymentView }) {
   const [log, setLog] = useState<BuildLog & { error?: string }>(),
     [waiting, setWaiting] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [retry, setRetry] = useState(0);
   const path = `/projects/${project.id}/operations/deployments/${d.connectionId}/${encodeURIComponent(d.id)}/log`;
   useEffect(() => {
     let stop = false;
+    setError("");
+    setWaiting(true);
     (async () => {
       try {
         let r = await api<{ log?: typeof log; requested: boolean }>(path);
-        // A log the platform hadn't finished sending is shown and asked again.
-        if (r.log?.incomplete && !r.requested) {
-          setLog(r.log);
+        if (stop) return;
+        // Errors are retryable. An incomplete log is fetched again too; wait
+        // for the request to finish even while an older cached result exists.
+        if (
+          (!r.log || r.log.error || r.log.incomplete || retry > 0) &&
+          !r.requested
+        ) {
           await api(path, "POST");
-          return;
+          r = { ...r, requested: true };
         }
-        if (!r.log && !r.requested) await api(path, "POST");
-        setWaiting(!r.log);
-        for (let n = 0; !r.log && n < 60 && !stop; n++) {
+        for (let n = 0; (r.requested || !r.log) && n < 60 && !stop; n++) {
           await new Promise((done) => setTimeout(done, 2000));
+          if (stop) return;
           r = await api(path);
         }
         if (stop) return;
-        setWaiting(false);
-        if (r.log) setLog(r.log);
+        if (r.log && !r.requested) setLog(r.log);
         else setError("The log hasn't arrived yet. Try again in a moment.");
       } catch (e) {
-        setError((e as Error).message);
+        if (!stop) setError((e as Error).message);
+      } finally {
+        if (!stop) setWaiting(false);
       }
     })();
     return () => {
       stop = true;
     };
-  }, [path]);
-  if (error)
+  }, [path, retry]);
+  const problem = error || log?.error;
+  if (!waiting && problem)
     return (
-      <p role="alert" className="error-text">
-        {error}
-      </p>
+      <div>
+        <p role="alert" className="error-text">
+          {problem}
+        </p>
+        <button type="button" onClick={() => setRetry((n) => n + 1)}>
+          Retry build log
+        </button>
+      </div>
     );
   if (waiting || !log) return <p className="hint">Fetching the build log…</p>;
-  if (log.error) return <p className="hint">{log.error}</p>;
   return (
     <div className="operations-log-lines" aria-label={`Build log of ${d.id}`}>
       {log.incomplete ? (

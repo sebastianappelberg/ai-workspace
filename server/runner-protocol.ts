@@ -130,6 +130,7 @@ export const deploymentSchema = z.object({
           .string()
           .regex(/^[0-9a-f]{7,64}$/i)
           .optional(),
+        build: name.optional(),
       }),
     )
     .max(10)

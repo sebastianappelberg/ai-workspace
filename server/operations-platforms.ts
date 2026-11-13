@@ -958,10 +958,11 @@ export function createPlatformOperations(
           .filter((d) => d.environment === "production")
           .sort((x, y) => y.createdOn.localeCompare(x.createdOn))
           .find((d) => d.status !== "queued" && d.status !== "building");
+        const log = failed && data.deployments.log(c.id, failed.id);
         if (
           failed?.status === "failed" &&
           failed.build &&
-          !data.deployments.log(c.id, failed.id) &&
+          (!log || log.error) &&
           !(next.logRequests ?? []).includes(failed.id)
         )
           next.logRequests = [...(next.logRequests ?? []), failed.id].slice(-5);

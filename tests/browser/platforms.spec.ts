@@ -251,6 +251,20 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
     kind: "build-log",
     leaseToken: log.leaseToken,
     deploymentId: "dep-new",
+    outcome: "unreachable",
+    message: "Temporary upstream timeout",
+  });
+  await expect(failed).toContainText("Temporary upstream timeout", {
+    timeout: 15_000,
+  });
+  await failed.getByRole("button", { name: "Retry build log" }).click();
+  const retry = await claim((w) => w.kind === "build-log");
+  expect(retry.deploymentId).toBe("dep-new");
+  await expect(failed).toContainText("Fetching the build log…");
+  await report(`/connections/${retry.connectionId}`, {
+    kind: "build-log",
+    leaseToken: retry.leaseToken,
+    deploymentId: "dep-new",
     outcome: "ok",
     lines: [
       {
@@ -267,6 +281,33 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
       timeout: 20_000,
     },
   );
+
+  // Reopening a cached error also requests a fresh log, without treating the
+  // old cached result as the answer to the new request.
+  await failed.getByRole("button", { name: "Hide build log" }).click();
+  const logPath = `/api/projects/${created.id}/operations/deployments/${log.connectionId}/dep-new/log`;
+  expect((await request.post(logPath, { headers })).status()).toBe(202);
+  const refresh = await claim((w) => w.kind === "build-log");
+  await report(`/connections/${refresh.connectionId}`, {
+    kind: "build-log",
+    leaseToken: refresh.leaseToken,
+    deploymentId: "dep-new",
+    outcome: "unreachable",
+    message: "Another temporary timeout",
+  });
+  await failed.getByRole("button", { name: "Build log" }).click();
+  const reopened = await claim((w) => w.kind === "build-log");
+  await expect(failed).toContainText("Fetching the build log…");
+  await report(`/connections/${reopened.connectionId}`, {
+    kind: "build-log",
+    leaseToken: reopened.leaseToken,
+    deploymentId: "dep-new",
+    outcome: "ok",
+    lines: [{ line: "Fresh build log after reopening" }],
+  });
+  await expect(lines).toContainText("Fresh build log after reopening", {
+    timeout: 15_000,
+  });
 
   // At phone width, nothing runs off the side.
   await page.setViewportSize({ width: 390, height: 844 });

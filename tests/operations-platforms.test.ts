@@ -293,8 +293,8 @@ test("the runner collects Pages and Workers deployments, domains and build logs"
     "The commit of the version with most traffic",
   );
   assert.deepEqual(live.versions, [
-    { id: "v2", percentage: 90, commit: commits.api2 },
-    { id: "v1", percentage: 10, commit: commits.api1 },
+    { id: "v2", percentage: 90, commit: commits.api2, build: "b2" },
+    { id: "v1", percentage: 10, commit: commits.api1, build: "b1" },
   ]);
   assert.equal(
     worker.deployments.find((d: any) => d.id === "wd-1").status,
@@ -1028,6 +1028,105 @@ test("a backlog of queued production builds still fits one report", async (t) =>
   assert.equal(listed.find((d) => d.build === "b3")?.status, "failed");
   assert.equal(listed.find((d) => d.id === "wd-2")?.status, "live");
   assert.ok(listed.some((d) => d.status === "queued"));
+});
+
+for (const percentage of [100, 10])
+  test(`a Worker build deployed at ${percentage}% leaves no stale active entry`, async (t) => {
+    const w = await workbench(t);
+    const build = w.cf.workerBuilds["tag-api"][0];
+    const failed = { ...build, build_uuid: "older-failure" };
+    build.status = "queued";
+    build.build_outcome = null;
+    w.cf.workerBuilds["tag-api"].splice(1, 0, failed);
+    const { api } = await connectAll(w);
+    const [worker] = platformOf(w, api.id);
+    const list = async () =>
+      (await w.owned(`/api/projects/${api.id}/operations/deployments`)).body
+        .deployments as DeploymentView[];
+    const queued = (await list()).find((d) => d.id === "build-b3")!;
+    assert.equal(queued.status, "queued");
+    // Matching ids on another connection never take part in reconciliation.
+    w.data.deployments.record("other-connection", [queued]);
+    build.status = "running";
+    w.due();
+    await w.pump();
+    assert.equal(
+      (await list()).find((d) => d.id === "build-b3")?.status,
+      "building",
+    );
+    build.status = "stopped";
+    build.build_outcome = "success";
+    w.cf.buildsByVersion.v3 = build;
+    w.cf.workerDeployments.api.unshift({
+      id: "wd-3",
+      created_on: new Date().toISOString(),
+      source: "workersci",
+      versions: [
+        { version_id: "v3", percentage },
+        ...(percentage < 100
+          ? [{ version_id: "v2", percentage: 100 - percentage }]
+          : []),
+      ],
+    });
+    w.due();
+    await w.pump();
+    const deployed = await list();
+    assert.deepEqual(
+      deployed
+        .filter(
+          (d) => d.build === "b3" || d.versions?.some((v) => v.build === "b3"),
+        )
+        .map((d) => [d.id, d.status]),
+      [["wd-3", "live"]],
+    );
+    assert.equal(w.data.deployments.get(worker.id, "build-b3"), undefined);
+    assert.equal(
+      w.data.deployments.get("other-connection", "build-b3")?.status,
+      "queued",
+    );
+    assert.equal(
+      deployed.find((d) => d.id === "build-older-failure")?.status,
+      "failed",
+      "An unrelated failure remains in history",
+    );
+  });
+
+test("a failed build log is retried by the next deployment collection", async (t) => {
+  const w = await workbench(t);
+  const { site } = await connectAll(w);
+  const [pages] = platformOf(w, site.id);
+  const path = `/api/projects/${site.id}/operations/deployments/${pages.id}/dep-new/log`;
+  assert.equal((await w.owned(path, "POST")).status, 202);
+  const claimed = await w.runner("/claim", {
+    protocol: runnerProtocol,
+    capacity: 8,
+  });
+  const log = claimed.body.work.find((x: RunnerWork) => x.kind === "build-log");
+  assert.ok(log);
+  assert.equal(
+    (
+      await w.runner(`/connections/${pages.id}/report`, {
+        kind: "build-log",
+        leaseToken: log.leaseToken,
+        deploymentId: "dep-new",
+        outcome: "unreachable",
+        message: "Temporary upstream timeout",
+      })
+    ).status,
+    200,
+  );
+  const failed = (await w.owned(path)).body;
+  assert.equal(failed.requested, false);
+  assert.equal(failed.log.error, "Temporary upstream timeout");
+  w.due();
+  const work = await w.pump();
+  assert.equal(work.filter((kind) => kind === "build-log").length, 1);
+  const retried = (await w.owned(path)).body;
+  assert.equal(retried.log.error, undefined);
+  assert.equal(retried.log.lines.length, 2);
+  assert.equal(retried.requested, false);
+  w.due();
+  assert.ok(!(await w.pump()).includes("build-log"), "A good log stays cached");
 });
 
 test("what's live stays known however much history comes after it", async (t) => {

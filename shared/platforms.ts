@@ -126,6 +126,9 @@ export const deploymentActive = new Set<DeploymentStatus>([
   "building",
   "deploying",
 ]);
+/** A build not yet represented by a platform deployment has its own row. */
+export const buildDeploymentId = (build: string) =>
+  `build-${build}`.slice(0, 200);
 export interface Deployment {
   id: string;
   environment: "production" | "preview";
@@ -141,7 +144,13 @@ export interface Deployment {
   /** How it got there: a build, or a client such as wrangler. */
   source?: string;
   /** A Worker's versions and their share of traffic, when split. */
-  versions?: { id: string; percentage: number; commit?: string }[];
+  versions?: {
+    id: string;
+    percentage: number;
+    commit?: string;
+    /** The build represented by this version, even at a minority of traffic. */
+    build?: string;
+  }[];
   /** A build that the platform can return a log for. */
   build?: string;
 }

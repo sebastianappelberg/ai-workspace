@@ -9,11 +9,12 @@ import type {
   PlatformResourceReport,
   ResourceAddress,
 } from "./runner-protocol.ts";
-import type {
-  Deployment,
-  DeploymentStatus,
-  PlatformArea,
-  PlatformDomain,
+import {
+  buildDeploymentId,
+  type Deployment,
+  type DeploymentStatus,
+  type PlatformArea,
+  type PlatformDomain,
 } from "../shared/platforms.ts";
 
 export class PlatformError extends Error {
@@ -624,14 +625,14 @@ export const cloudflare: Platform = {
       const split = (d?.versions ?? []).flatMap((v: any) => {
         const vid = nameOf(v?.version_id);
         if (!vid || typeof v?.percentage !== "number") return [];
-        const commit = hash(
-          byVersion.get(vid)?.build_trigger_metadata?.commit_hash,
-        );
+        const built = byVersion.get(vid);
+        const commit = hash(built?.build_trigger_metadata?.commit_hash);
         return [
           {
             id: vid,
             percentage: Math.max(0, Math.min(100, v.percentage)),
             ...(commit && { commit }),
+            ...(nameOf(built?.build_uuid) && { build: built.build_uuid }),
           },
         ];
       });
@@ -680,7 +681,7 @@ export const cloudflare: Platform = {
       // A production build that succeeded shows as the deployment it made.
       if (status === "live" && environment === "production") continue;
       deployments.push({
-        id: `build-${uuid}`.slice(0, 200),
+        id: buildDeploymentId(uuid),
         environment,
         status,
         stage:

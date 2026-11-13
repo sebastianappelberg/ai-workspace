@@ -234,3 +234,65 @@ test("a session's own address lets in its owner and share-link visitors only", a
     app.close();
   }
 });
+
+test("preview doors route sessions beyond the first 100 environments", async () => {
+  const domain = new Domain(new Store()),
+    store = domain.store,
+    project = domain.createProject("local-owner", "Many sessions");
+  for (let n = 0; n < 100; n++)
+    domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: `Earlier session ${n}`,
+      requestId: `earlier-${n}`,
+    });
+  const session = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Open the latest session",
+    requestId: "latest",
+  });
+  const app = createServer((_req, res) => res.end("Latest session"));
+  await new Promise<void>((done) => app.listen(0, "127.0.0.1", done));
+  const port = await freePort();
+  const host = `s-${session.id.toLowerCase()}.localhost:${port}`;
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    status: "ready",
+    services: [
+      {
+        port: 5173,
+        target: `http://127.0.0.1:${(app.address() as AddressInfo).port}`,
+        url: `http://${host}`,
+      },
+    ],
+  });
+  const doors = previewDoors(store, config);
+  try {
+    doors.reconcile();
+    await new Promise((done) => setTimeout(done, 100));
+    assert.equal(
+      (await get(port, "/", { host, "sec-fetch-mode": "navigate" })).status,
+      302,
+    );
+    const grant = previewGrant(store, session.id, 5173, "owner", 60_000);
+    const response = await get(port, "/", {
+      host,
+      cookie: `workbench_door_${port}=${grant}`,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body, "Latest session");
+    const other = previewGrant(store, "other-session", 5173, "owner", 60_000);
+    assert.equal(
+      (
+        await get(port, "/", {
+          host,
+          cookie: `workbench_door_${port}=${other}`,
+        })
+      ).status,
+      401,
+    );
+  } finally {
+    doors.close();
+    app.close();
+    store.db.close();
+  }
+});

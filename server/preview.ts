@@ -174,7 +174,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
   const touched = new Map<string, number>();
   function entry(listening: number, hostname: string) {
     const found = store
-      .list("environments")
+      .all("environments")
       .flatMap((env) =>
         (env.services ?? [])
           .filter(
