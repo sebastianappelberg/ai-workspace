@@ -14,6 +14,7 @@ import {
 } from "./leases.ts";
 import type { OperationsData } from "./operations-data.ts";
 import type { ProjectOperations } from "./project-operations.ts";
+import type { PlatformOperations } from "./operations-platforms.ts";
 import type { OperationsReads } from "./operations-reads.ts";
 import {
   inputProblems,
@@ -148,6 +149,7 @@ export function createOperationsBatches(
   data: OperationsData,
   operations: ProjectOperations,
   reads?: OperationsReads,
+  platforms?: Pick<PlatformOperations, "claim">,
 ) {
   const changed = (b: OpsBatch) =>
     store.event(
@@ -824,11 +826,14 @@ export function createOperationsBatches(
       }
       return work;
     });
+    // Platform tokens and their resources, then routine checks.
+    const platform =
+      platforms?.claim({ ...b, capacity: b.capacity - first.length }) ?? [];
     const rest = operations.claim({
       ...b,
-      capacity: b.capacity - first.length,
+      capacity: b.capacity - first.length - platform.length,
     });
-    return { work: [...first, ...rest.work] };
+    return { work: [...first, ...platform, ...rest.work] };
   }
   function renewBatch(id: string, leaseToken: string) {
     return store.transaction(() => {

@@ -1333,11 +1333,20 @@ export function createWorkspace(
   }
   // Text collected from production is untrusted, whichever read returns it.
   const operationsRead = (owner: string, projectId: string) => {
-    const { runner, connections, signals, queues, batches, activity } =
-      actions.operations.overview(owner, projectId);
+    const {
+      runner,
+      connections,
+      signals,
+      queues,
+      batches,
+      activity,
+      production,
+    } = actions.operations.overview(owner, projectId);
     return {
       untrusted: true,
       runner,
+      // Where it's served, by what, and what's live: the platforms' own text.
+      ...(production && { production }),
       queues,
       batches: batches.map((b) => ({
         id: b.id,
@@ -1352,6 +1361,7 @@ export function createWorkspace(
         id: c.id,
         name: c.name,
         provider: c.provider,
+        ...(c.resourceType && { resourceType: c.resourceType }),
         baseUrl: c.baseUrl,
         status: c.status,
         lastSuccessAt: c.lastSuccessAt,
@@ -1644,6 +1654,84 @@ export function createWorkspace(
         sources: actions.operations.overview(owner, projectId).queues,
         more: page.more,
         items: page.items,
+      };
+    },
+    // Platforms the owner connected, and what each token was seen to read.
+    operations_accounts(owner, input) {
+      z.object({})
+        .strict()
+        .parse(input ?? {});
+      const { accounts, resources } = actions.platforms.accounts(owner);
+      return {
+        untrusted: true,
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          platform: a.platform,
+          name: a.name,
+          status: a.status,
+          accounts: a.accounts.map((x) => x.name),
+          proven: a.proven,
+          missing: a.missing,
+          checkedAt: a.checkedAt,
+          lastError: a.lastError,
+        })),
+        resources,
+      };
+    },
+    // A project's deployments on its platforms, with a build's log on request.
+    operations_deployments(owner, input) {
+      const b = z
+        .object({
+          projectId: idSchema,
+          limit: z.number().int().min(1).max(100).default(20),
+          includeLog: z.boolean().optional(),
+          deploymentId: z.string().max(200).optional(),
+        })
+        .strict()
+        .parse(input);
+      const { sources, deployments } = actions.platforms.deployments(
+        owner,
+        b.projectId,
+        { limit: b.limit },
+      );
+      // The newest failed production build's log, or the one named.
+      const wanted =
+        b.includeLog &&
+        (deployments.find((d) => d.id === b.deploymentId) ??
+          deployments.find(
+            (d) => d.environment === "production" && d.status === "failed",
+          ));
+      const log =
+        wanted && wanted.hasLog
+          ? actions.platforms.buildLog(
+              owner,
+              b.projectId,
+              wanted.connectionId,
+              wanted.id,
+            ).log
+          : undefined;
+      return {
+        untrusted: true,
+        sources,
+        deployments,
+        ...(wanted && {
+          log: log
+            ? {
+                deploymentId: wanted.id,
+                error: log.error,
+                truncated: log.truncated,
+                ...(log.incomplete && { incomplete: true }),
+                lines: log.lines.slice(-400).map((l) => ({
+                  ...l,
+                  line: clip(l.line, 1_000),
+                })),
+              }
+            : {
+                deploymentId: wanted.id,
+                missing:
+                  "No log has been collected for it yet; the owner can fetch it from Deployments.",
+              },
+        }),
       };
     },
     // Batches proposed and applied, with each decision's outcome.

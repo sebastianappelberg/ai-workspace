@@ -3843,6 +3843,26 @@ button.project-session {
 .operations-list + :is(.operations-add, .operations-form) {
   margin-top: 10px;
 }
+.operations-primary {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.operations-production,
+.operations-deployments {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.operations-production code,
+.operations-deployments code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.account-settings h4 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+}
 /* Status in the status column: a common width, so short and long states line
    up at the right edge. */
 .operations-actions > .operations-state:last-child {

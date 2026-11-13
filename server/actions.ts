@@ -19,6 +19,7 @@ import type { GitHubConnection } from "./github.ts";
 import { OperationsData } from "./operations-data.ts";
 import { createProjectOperations } from "./project-operations.ts";
 import { createOperationsBatches } from "./operations-batches.ts";
+import { createPlatformOperations } from "./operations-platforms.ts";
 import { createOperationsReads } from "./operations-reads.ts";
 import {
   canonicalJson,
@@ -84,12 +85,26 @@ export function createActions(
     operationsData,
     operations,
   );
+  const platforms = createPlatformOperations(
+    store,
+    domain,
+    operationsData,
+    operations,
+  );
+  operations.usePlatforms(platforms.reportConnection);
+  // Overview also says where the project is served and what's live there.
+  const overview = operations.overview;
+  operations.overview = (owner, projectId) => {
+    const production = platforms.production(owner, projectId);
+    return { ...overview(owner, projectId), ...(production && { production }) };
+  };
   const batches = createOperationsBatches(
     store,
     domain,
     operationsData,
     operations,
     reads,
+    platforms,
   );
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
@@ -511,6 +526,7 @@ export function createActions(
   }
   return {
     operations,
+    platforms,
     batches,
     reads,
     env,

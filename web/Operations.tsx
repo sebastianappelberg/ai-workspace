@@ -14,6 +14,12 @@ import type {
 import { logFloors, logLevelName } from "../shared/operations.ts";
 import { api } from "./ui.tsx";
 import { Activity, Queues } from "./OperationsQueues.tsx";
+import { Deployments, ProductionCard } from "./OperationsDeployments.tsx";
+import {
+  areaNames,
+  platformNames,
+  resourceNames,
+} from "../shared/platforms.ts";
 import { Catalogue } from "./OperationsCatalogue.tsx";
 
 const healthWords: Record<OperationsHealth, string> = {
@@ -133,27 +139,39 @@ function ConnectionRow({
   const [address, setAddress] = useState(c.baseUrl ?? ""),
     [editing, setEditing] = useState(false);
   const contract = c.provider === "ops-contract";
+  const platform = !!c.platform;
   return (
     <li>
       <div className="operations-row">
         <strong>{c.name}</strong>
-        <small>{contract ? "App contract" : "Site check"}</small>
+        <small>
+          {platform
+            ? `${platformNames[c.provider] ?? c.provider} ${resourceNames[c.resourceType ?? ""] ?? c.resourceType}`
+            : contract
+              ? "App contract"
+              : "Site check"}
+          {c.origin === "discovered" && " · found by itself"}
+        </small>
         <div className="operations-actions">
           {c.sessionId && (
             <button type="button" onClick={() => open(c.sessionId!)}>
               Open session
             </button>
           )}
-          <button
-            type="button"
-            disabled={c.testing || !c.baseUrl || c.status === "paused"}
-            onClick={() => void act(`/connections/${c.id}/test`, "POST")}
-          >
-            {c.testing ? "Testing…" : "Test connection"}
-          </button>
-          <button type="button" onClick={() => setEditing((v) => !v)}>
-            Change address
-          </button>
+          {!platform && (
+            <>
+              <button
+                type="button"
+                disabled={c.testing || !c.baseUrl || c.status === "paused"}
+                onClick={() => void act(`/connections/${c.id}/test`, "POST")}
+              >
+                {c.testing ? "Testing…" : "Test connection"}
+              </button>
+              <button type="button" onClick={() => setEditing((v) => !v)}>
+                Change address
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -180,7 +198,11 @@ function ConnectionRow({
         </div>
       </div>
       <div className="operations-detail">
-        {c.baseUrl || "The session will record the address."}
+        {platform
+          ? [c.platform!.repository, `checked ${ago(c.platform!.okAt)}`]
+              .filter(Boolean)
+              .join(" · ")
+          : c.baseUrl || "The session will record the address."}
         {c.lastSuccessAt && ` · last success ${ago(c.lastSuccessAt)}`}
         {c.contract?.app &&
           ` · ${c.contract.app}${c.contract.build ? ` ${c.contract.build}` : ""}, ${c.contract.format ?? "unknown format"}`}
@@ -217,6 +239,13 @@ function ConnectionRow({
       {c.lastError && (
         <div role="alert" className="operations-detail">
           {c.lastError}
+        </div>
+      )}
+      {!!c.platform?.missing?.length && (
+        <div className="operations-detail">
+          The token can't read{" "}
+          {c.platform.missing.map((m) => areaNames[m]).join(", ")}, so that part
+          is missing.
         </div>
       )}
       {c.contract?.conformance === "fail" && !!c.contract.problems?.length && (
@@ -749,7 +778,7 @@ export function Operations({
       "probe" | "operable" | "logs" | "queues" | "operations"
     >(),
     [showing, setShowing] = useState<
-      "overview" | "logs" | "queues" | "actions"
+      "overview" | "deployments" | "logs" | "queues" | "actions"
     >("overview");
   const load = () =>
     api<OperationsOverview>(`/projects/${project.id}/operations`).then(
@@ -795,14 +824,21 @@ export function Operations({
     !app!.capabilities.includes("operations");
   const hasLogs = !!overview?.logs.length;
   const hasQueues = !!overview?.queues.length;
+  const hasDeployments = !!overview?.connections.some((c) =>
+    c.capabilities.includes("deployments"),
+  );
   const hasActions = !!overview?.catalogues.length;
-  const views = (["overview", "logs", "queues", "actions"] as const).filter(
+  const views = (
+    ["overview", "deployments", "logs", "queues", "actions"] as const
+  ).filter(
     (view) =>
       view === "overview" ||
+      (view === "deployments" && hasDeployments) ||
       (view === "logs" && hasLogs) ||
       (view === "queues" && hasQueues) ||
       (view === "actions" && hasActions),
   );
+  const primary = overview?.production?.primaryHost;
   const shown = views.includes(showing as never) ? showing : "overview";
   const queueBatches =
     overview?.batches.filter((b) => b.kind !== "operations") ?? [];
@@ -827,6 +863,13 @@ export function Operations({
       ) : (
         <>
           <RunnerBanner runner={overview.runner} />
+          {primary && (
+            <p className="operations-primary">
+              <a href={`https://${primary}/`} target="_blank" rel="noreferrer">
+                {primary}
+              </a>
+            </p>
+          )}
           {views.length > 1 && (
             <nav
               className="operations-views segmented"
@@ -841,17 +884,22 @@ export function Operations({
                 >
                   {view === "logs"
                     ? "Logs"
-                    : view === "queues"
-                      ? `Queues${waitingQueues ? ` (${waitingQueues})` : ""}`
-                      : view === "actions"
-                        ? `Actions${waitingActions ? ` (${waitingActions})` : ""}`
-                        : "Overview"}
+                    : view === "deployments"
+                      ? "Deployments"
+                      : view === "queues"
+                        ? `Queues${waitingQueues ? ` (${waitingQueues})` : ""}`
+                        : view === "actions"
+                          ? `Actions${waitingActions ? ` (${waitingActions})` : ""}`
+                          : "Overview"}
                 </button>
               ))}
             </nav>
           )}
           {shown === "logs" && (
             <Logs project={project} sources={overview.logs} />
+          )}
+          {shown === "deployments" && (
+            <Deployments project={project} cursor={cursor} open={open} />
           )}
           {shown === "queues" && (
             <Queues
@@ -870,6 +918,16 @@ export function Operations({
               open={open}
               changed={() => void load()}
             />
+          )}
+          {overview.production && (
+            <div hidden={shown !== "overview"}>
+              <ProductionCard
+                project={project}
+                summary={overview.production}
+                open={open}
+                changed={() => void load()}
+              />
+            </div>
           )}
           <section aria-label="Overview" hidden={shown !== "overview"}>
             <h2>Overview</h2>

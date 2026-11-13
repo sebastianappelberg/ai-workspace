@@ -16,6 +16,10 @@ const runner = startRunner({
   origin: process.env.RUNNER_APP_ORIGIN || undefined,
   // Only for tests and local development, never on a hosted installation.
   allowPrivate: process.env.RUNNER_ALLOW_PRIVATE_ADDRESSES === "true",
+  // A stand-in for Cloudflare's API, honoured only beside allow-private.
+  ...(process.env.RUNNER_CLOUDFLARE_API && {
+    apiBases: { cloudflare: process.env.RUNNER_CLOUDFLARE_API },
+  }),
 });
 const stop = () => void runner.stop().then(() => process.exit(0));
 process.on("SIGTERM", stop);

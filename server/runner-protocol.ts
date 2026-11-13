@@ -2,9 +2,10 @@
 // imports this and no application code, so it can move to its own server: the
 // only thing they share is this schema, spoken over HTTP.
 import { z } from "zod";
+import type { SealedSecret } from "../shared/platforms.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 4;
+export const runnerProtocol = 5;
 const check = z.object({
   id: z.string().regex(/^[\w.:-]{1,64}$/),
   status: z.enum(["pass", "warn", "fail"]),
@@ -83,6 +84,85 @@ export const passkeyRegistrationSchema = z.object({
   authenticatorData: b64url(8000),
   transports: passkeyTransportsSchema.optional(),
 });
+const text = (max: number) => z.string().max(max);
+const name = z.string().min(1).max(200);
+export const platformArea = z.enum(["pages", "workers", "builds"]);
+export const platformDomainSchema = z.object({
+  host: z
+    .string()
+    .min(1)
+    .max(253)
+    .regex(/^[a-z0-9.*-]+$/),
+  kind: z.enum(["custom", "platform"]),
+  status: text(40).optional(),
+  message: text(500).optional(),
+  zone: text(253).optional(),
+});
+const deploymentStatus = z.enum([
+  "queued",
+  "building",
+  "deploying",
+  "live",
+  "failed",
+  "canceled",
+  "superseded",
+]);
+export const deploymentSchema = z.object({
+  id: name,
+  environment: z.enum(["production", "preview"]),
+  status: deploymentStatus,
+  stage: text(100).optional(),
+  branch: text(200).optional(),
+  commit: z
+    .string()
+    .regex(/^[0-9a-f]{7,64}$/i)
+    .optional(),
+  message: text(500).optional(),
+  url: text(500).optional(),
+  createdOn: text(40),
+  source: text(100).optional(),
+  versions: z
+    .array(
+      z.object({
+        id: name,
+        percentage: z.number().min(0).max(100),
+        commit: z
+          .string()
+          .regex(/^[0-9a-f]{7,64}$/i)
+          .optional(),
+      }),
+    )
+    .max(10)
+    .optional(),
+  build: name.optional(),
+});
+export const platformResourceSchema = z.object({
+  type: z.enum(["pages-project", "worker"]),
+  externalAccountId: z.string().min(1).max(64),
+  externalAccountName: text(200).optional(),
+  name,
+  tag: text(64).optional(),
+  repository: z.object({ provider: text(40), owner: name, name }).optional(),
+  productionBranch: text(200).optional(),
+  domains: z.array(platformDomainSchema).max(50),
+  details: z.object({
+    framework: text(100).optional(),
+    usesFunctions: z.boolean().optional(),
+    hasAssets: z.boolean().optional(),
+    deployedFrom: text(100).optional(),
+    modifiedOn: text(40).optional(),
+  }),
+});
+export type PlatformResourceReport = z.infer<typeof platformResourceSchema>;
+/** What a platform answered, from a resource's point of view. */
+export const platformOutcome = z.enum([
+  "ok",
+  "unauthorized",
+  "unreachable",
+  "invalid",
+  "credential_missing",
+  "not_found",
+]);
 const fieldError = z.object({
   field: z.string().max(64).optional(),
   message: z.string().max(500),
@@ -180,6 +260,31 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     ...leased,
+    kind: z.literal("deployments"),
+    outcome: platformOutcome,
+    message: text(2000).optional(),
+    deployments: z.array(deploymentSchema).max(50).optional(),
+    /** The deployment serving production, where the platform says. */
+    live: name.optional(),
+    domains: z.array(platformDomainSchema).max(50).optional(),
+    /** Areas the token was refused, such as builds. */
+    missing: z.array(platformArea).max(3).optional(),
+  }),
+  z.object({
+    ...leased,
+    kind: z.literal("build-log"),
+    deploymentId: name,
+    outcome: platformOutcome,
+    message: text(2000).optional(),
+    lines: z
+      .array(z.object({ ts: text(40).optional(), line: text(2000) }))
+      .max(2000)
+      .optional(),
+    truncated: z.boolean().optional(),
+    incomplete: z.boolean().optional(),
+  }),
+  z.object({
+    ...leased,
     kind: z.literal("catalogue"),
     outcome: runnerOutcome,
     message: z.string().max(2000).optional(),
@@ -252,6 +357,36 @@ export const runnerBatchReportSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type RunnerBatchReport = z.infer<typeof runnerBatchReportSchema>;
+/** A token stored, replaced or forgotten. */
+export const runnerAccountRequestReportSchema = z.object({
+  ...leased,
+  ok: z.boolean(),
+  error: text(500).optional(),
+  accounts: z
+    .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
+    .max(50)
+    .optional(),
+});
+export type RunnerAccountRequestReport = z.infer<
+  typeof runnerAccountRequestReportSchema
+>;
+/** Everything one token can see, with named fields only. */
+export const runnerDiscoveryReportSchema = z.object({
+  ...leased,
+  /** The token it used, so a report about a replaced one is ignored. */
+  credentialVersion: z.number().int().min(0),
+  outcome: platformOutcome,
+  message: text(2000).optional(),
+  accounts: z
+    .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
+    .max(50),
+  proven: z.array(platformArea).max(3),
+  missing: z.array(platformArea).max(3),
+  resources: z.array(platformResourceSchema).max(500),
+  /** Areas listed in full, whose resources not listed are gone. */
+  complete: z.array(platformArea).max(3),
+});
+export type RunnerDiscoveryReport = z.infer<typeof runnerDiscoveryReportSchema>;
 /** What a read answered: its output, or why there's none. */
 export const runnerReadReportSchema = z.object({
   ...leased,
@@ -282,7 +417,43 @@ export type ConnectionWork = {
   | { kind: "queues"; baseUrl: string; keyName: string }
   | { kind: "catalogue"; baseUrl: string; keyName: string }
   | { kind: "logs"; baseUrl: string; keyName: string; after?: string }
+  | ({ kind: "deployments" } & ResourceAddress)
+  | ({
+      kind: "build-log";
+      deploymentId: string;
+      build?: string;
+    } & ResourceAddress)
 );
+/** Which token, and which one resource it may name. */
+export interface ResourceAddress {
+  platform: string;
+  accountId: string;
+  resourceType: string;
+  externalAccountId: string;
+  name: string;
+  tag?: string;
+  productionBranch?: string;
+}
+/** Storing, replacing or forgetting a platform token. */
+export interface AccountWork {
+  kind: "account";
+  requestId: string;
+  leaseToken: string;
+  accountId: string;
+  platform: string;
+  action: "add" | "remove";
+  credentialVersion: number;
+  sealed?: SealedSecret;
+}
+/** Listing what a token can see. */
+export interface DiscoverWork {
+  kind: "discover";
+  accountId: string;
+  leaseToken: string;
+  platform: string;
+  /** The application's credential version when it asked. */
+  credentialVersion: number;
+}
 /** Enrolling, trying or removing one of the owner's passkeys. */
 export interface PasskeyWork {
   kind: "passkey";
@@ -332,12 +503,27 @@ export interface ReadWork {
   /** The input as its query, already encoded. */
   query: string;
 }
-export type RunnerWork = ConnectionWork | PasskeyWork | BatchWork | ReadWork;
+export type RunnerWork =
+  | ConnectionWork
+  | PasskeyWork
+  | BatchWork
+  | ReadWork
+  | AccountWork
+  | DiscoverWork;
 export const runnerClaimSchema = z.object({
   protocol: z.number().int(),
   version: z.string().max(100).optional(),
   /** How many checks it can start now. */
   capacity: z.number().int().min(0).max(32),
+  /** The public half of the key tokens are sealed to; not a secret. */
+  intakeKey: z
+    .object({
+      kty: z.literal("EC"),
+      crv: z.literal("P-256"),
+      x: z.string().regex(/^[\w-]{43}$/),
+      y: z.string().regex(/^[\w-]{43}$/),
+    })
+    .optional(),
 });
 export type RunnerClaim = z.infer<typeof runnerClaimSchema>;
 /** Keeps the lease of work still running. */

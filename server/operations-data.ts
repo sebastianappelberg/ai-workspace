@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import { redact } from "./domain-error.ts";
 import { OperationsLogs } from "./operations-logs.ts";
 import { OperationsQueues } from "./operations-queues.ts";
+import { OperationsDeployments } from "./operations-deployments.ts";
 import { OperationsCatalogues } from "./operations-catalogues.ts";
 
 export const sampleRetentionMs = 7 * 24 * 60 * 60_000;
@@ -30,6 +31,8 @@ export class OperationsData {
   logs: OperationsLogs;
   /** Queue items, in this file: few, and replaced with each snapshot. */
   queues: OperationsQueues;
+  /** Platform deployments and build logs, in this file too. */
+  deployments: OperationsDeployments;
   /** Catalogues of operations, and what reads answered, in this file too. */
   catalogues: OperationsCatalogues;
   constructor(path = ":memory:") {
@@ -56,6 +59,7 @@ export class OperationsData {
       CREATE TABLE IF NOT EXISTS rollups(connection_id TEXT NOT NULL,check_id TEXT NOT NULL,hour TEXT NOT NULL,n INTEGER NOT NULL,ok_n INTEGER NOT NULL,degraded_n INTEGER NOT NULL,down_n INTEGER NOT NULL,PRIMARY KEY(connection_id,check_id,hour));
       PRAGMA user_version=${schemaVersion};`);
     this.queues = new OperationsQueues(this.db);
+    this.deployments = new OperationsDeployments(this.db);
     this.catalogues = new OperationsCatalogues(this.db);
   }
   record(samples: OperationsSample[]) {
@@ -120,6 +124,7 @@ export class OperationsData {
       .run(connectionId);
     this.logs.forget(connectionId);
     this.queues.forget(connectionId);
+    this.deployments.forget(connectionId);
     this.catalogues.forget(connectionId);
   }
   prune(at = Date.now()) {

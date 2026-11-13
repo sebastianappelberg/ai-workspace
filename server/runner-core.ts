@@ -8,6 +8,10 @@ import { redact } from "./domain-error.ts";
 import { guardedFetch, type EgressOptions } from "./runner-egress.ts";
 import {
   runnerProtocol,
+  type AccountWork,
+  type DiscoverWork,
+  type RunnerAccountRequestReport,
+  type RunnerDiscoveryReport,
   sealedOutputsBytes,
   type BatchWork,
   type ConnectionWork,
@@ -54,6 +58,13 @@ import {
   idempotencyKey,
   outputKeptBytes,
 } from "../shared/operations.ts";
+import { openSecret } from "../shared/seal.ts";
+import {
+  PlatformError,
+  platformApi,
+  platforms as knownPlatforms,
+  type Platform,
+} from "./runner-platforms.ts";
 
 /** Checks running at once, across all connections. */
 const capacity = 4;
@@ -116,6 +127,8 @@ export async function runWork(
       return { kind: "probe", ok: false, message: clip(error) };
     }
   }
+  if (work.kind === "deployments" || work.kind === "build-log")
+    return runPlatformWork(work, vault, egress, {});
   const key = vault.key(work.keyName);
   if (work.kind === "conformance") {
     if (!key)
@@ -392,6 +405,224 @@ async function readQueues(
     return { kind: "queues", outcome: "ok", queues: out };
   } catch (error) {
     return { kind: "queues", outcome: "unreachable", message: clip(error) };
+  }
+}
+/** Where each platform's API is, and which platforms this runner knows. */
+export interface PlatformConfig {
+  platforms?: Record<string, Platform>;
+  /** Only for tests and local development, beside allow-private. */
+  apiBases?: Record<string, string>;
+}
+const platformOf = (id: string, config: PlatformConfig) =>
+  config.platforms?.[id] ?? knownPlatforms[id];
+/** The token's own value never goes back, even if a platform echoed it. */
+function scrubbed<T>(report: T, token?: string): T {
+  if (!token || token.length < 8) return report;
+  const text = JSON.stringify(report);
+  return text.includes(token)
+    ? JSON.parse(text.split(token).join("[redacted]"))
+    : report;
+}
+const platformFailure = (error: unknown) => {
+  if (error instanceof PlatformError)
+    return { outcome: error.outcome, message: clip(error.message, 2000) };
+  return { outcome: "unreachable" as const, message: clip(error, 2000) };
+};
+/** One platform resource's deployments, or one build's log. */
+export async function runPlatformWork(
+  work: Extract<ConnectionWork, { kind: "deployments" | "build-log" }>,
+  vault: Vault,
+  egress: EgressOptions,
+  config: PlatformConfig,
+): Promise<Report> {
+  const platform = platformOf(work.platform, config);
+  const stored = vault.account(work.accountId);
+  const missing = {
+    outcome: "credential_missing" as const,
+    message: "The runner doesn't have this account's token.",
+  };
+  if (!platform || !stored)
+    return work.kind === "deployments"
+      ? { kind: "deployments", ...missing }
+      : { kind: "build-log", deploymentId: work.deploymentId, ...missing };
+  const api = platformApi(
+    platform,
+    stored.token,
+    egress,
+    egress.allowPrivate ? config.apiBases?.[platform.id] : undefined,
+  );
+  try {
+    if (work.kind === "deployments") {
+      const collected = await platform.collect(api, work);
+      return scrubbed(
+        {
+          kind: "deployments",
+          outcome: "ok",
+          deployments: collected.deployments,
+          ...(collected.live && { live: collected.live }),
+          ...(collected.domains && { domains: collected.domains }),
+          ...(collected.missing.length && { missing: collected.missing }),
+        },
+        stored.token,
+      );
+    }
+    const log = await platform.buildLog(
+      api,
+      work,
+      work.deploymentId,
+      work.build,
+    );
+    return scrubbed(
+      {
+        kind: "build-log",
+        deploymentId: work.deploymentId,
+        outcome: "ok",
+        lines: log.lines,
+        ...(log.truncated && { truncated: true }),
+        ...(log.incomplete && { incomplete: true }),
+      },
+      stored.token,
+    );
+  } catch (error) {
+    const failure = scrubbed(platformFailure(error), stored.token);
+    return work.kind === "deployments"
+      ? { kind: "deployments", ...failure }
+      : { kind: "build-log", deploymentId: work.deploymentId, ...failure };
+  }
+}
+/** Each vault's account changes still running, by account. */
+const accountQueues = new WeakMap<Vault, Map<string, Promise<unknown>>>();
+/**
+ * Stores a sealed token once the platform accepts it, or forgets one. One
+ * account's changes run one after another, in the order they arrive.
+ */
+export function runAccount(
+  work: AccountWork,
+  vault: Vault,
+  egress: EgressOptions,
+  config: PlatformConfig,
+): Promise<Omit<RunnerAccountRequestReport, "leaseToken">> {
+  let queues = accountQueues.get(vault);
+  if (!queues) accountQueues.set(vault, (queues = new Map()));
+  const before = queues.get(work.accountId) ?? Promise.resolve();
+  const run = before.then(() => changeAccount(work, vault, egress, config));
+  const settled = run.catch(() => {});
+  queues.set(work.accountId, settled);
+  settled.then(() => {
+    if (queues.get(work.accountId) === settled) queues.delete(work.accountId);
+  });
+  return run;
+}
+async function changeAccount(
+  work: AccountWork,
+  vault: Vault,
+  egress: EgressOptions,
+  config: PlatformConfig,
+): Promise<Omit<RunnerAccountRequestReport, "leaseToken">> {
+  const platform = platformOf(work.platform, config);
+  if (work.action === "remove") {
+    vault.forgetAccount(work.accountId);
+    return { ok: true };
+  }
+  if (!platform)
+    return { ok: false, error: `This runner doesn't know ${work.platform}.` };
+  if (!work.sealed) return { ok: false, error: "No token was sent." };
+  let token: string;
+  try {
+    token = (
+      await openSecret(
+        (await vault.intake()).privateJwk,
+        work.sealed,
+        work.requestId,
+        work.platform,
+      )
+    ).trim();
+  } catch {
+    return {
+      ok: false,
+      error:
+        "The runner couldn't open the token: it was sealed for another request or changed on the way. Paste it again.",
+    };
+  }
+  if (!/^[!-~]{8,1000}$/.test(token))
+    return { ok: false, error: "That doesn't look like a token." };
+  try {
+    const accounts = await platform.verify(
+      platformApi(
+        platform,
+        token,
+        egress,
+        egress.allowPrivate ? config.apiBases?.[platform.id] : undefined,
+      ),
+    );
+    const kept = vault.storeAccount(work.accountId, {
+      platform: platform.id,
+      token,
+      version: work.credentialVersion,
+      storedAt: new Date().toISOString(),
+    });
+    if (!kept)
+      return {
+        ok: false,
+        error:
+          "A newer token or a disconnect came first, so this one wasn't kept.",
+      };
+    return { ok: true, accounts };
+  } catch (error) {
+    const failure = scrubbed(platformFailure(error), token);
+    return {
+      ok: false,
+      error:
+        failure.outcome === "unauthorized"
+          ? `The platform didn't accept this token: ${failure.message}`
+          : failure.message,
+    };
+  }
+}
+/** Everything a stored token can see. */
+export async function runDiscovery(
+  work: DiscoverWork,
+  vault: Vault,
+  egress: EgressOptions,
+  config: PlatformConfig,
+): Promise<Omit<RunnerDiscoveryReport, "leaseToken">> {
+  const platform = platformOf(work.platform, config);
+  const stored = vault.account(work.accountId);
+  const none = {
+    accounts: [],
+    proven: [],
+    missing: [],
+    resources: [],
+    complete: [],
+  };
+  // Nothing kept: about the token the application asked about, so it
+  // isn't taken for a report on one since replaced.
+  if (!platform || !stored)
+    return {
+      credentialVersion: stored?.version ?? work.credentialVersion ?? 0,
+      outcome: "credential_missing",
+      message: "The runner doesn't have this account's token.",
+      ...none,
+    };
+  try {
+    const found = await platform.discover(
+      platformApi(
+        platform,
+        stored.token,
+        egress,
+        egress.allowPrivate ? config.apiBases?.[platform.id] : undefined,
+      ),
+    );
+    return scrubbed(
+      { credentialVersion: stored.version, outcome: "ok", ...found },
+      stored.token,
+    );
+  } catch (error) {
+    return {
+      credentialVersion: stored.version,
+      ...scrubbed(platformFailure(error), stored.token),
+      ...none,
+    };
   }
 }
 /** Reads the catalogue, normalised by check.mjs: only what a form can draw. */
@@ -799,18 +1030,20 @@ async function runBatch(
   await report({ kind: "finished", outcome: "ok" });
 }
 
-export function startRunner(config: {
-  url: string;
-  token: string;
-  directory: string;
-  version?: string;
-  /** The workbench's own address, which passkey signatures must come from. */
-  origin?: string;
-  allowPrivate?: boolean;
-  pollMs?: number;
-  renewMs?: number;
-  retryMs?: number;
-}) {
+export function startRunner(
+  config: {
+    url: string;
+    token: string;
+    directory: string;
+    version?: string;
+    /** The workbench's own address, which passkey signatures must come from. */
+    origin?: string;
+    allowPrivate?: boolean;
+    pollMs?: number;
+    renewMs?: number;
+    retryMs?: number;
+  } & PlatformConfig,
+) {
   const vault = createVault(config.directory);
   const passkeys = createPasskeys(config.directory, config.origin);
   const egress: EgressOptions = { allowPrivate: config.allowPrivate };
@@ -844,9 +1077,13 @@ export function startRunner(config: {
       ? `/passkeys/${encodeURIComponent(work.requestId)}`
       : work.kind === "batch"
         ? `/batches/${encodeURIComponent(work.batchId)}`
-        : work.kind === "read"
-          ? `/reads/${encodeURIComponent(work.readId)}`
-          : `/connections/${encodeURIComponent(work.connectionId)}`;
+        : work.kind === "account"
+          ? `/account-requests/${encodeURIComponent(work.requestId)}`
+          : work.kind === "discover"
+            ? `/accounts/${encodeURIComponent(work.accountId)}`
+            : work.kind === "read"
+              ? `/reads/${encodeURIComponent(work.readId)}`
+              : `/connections/${encodeURIComponent(work.connectionId)}`;
   /** Reports, retrying through a short application restart while the lease holds. */
   async function send(path: string, body: object) {
     for (let attempt = 0; attempt < 12 && !stopped; attempt++) {
@@ -886,9 +1123,15 @@ export function startRunner(config: {
       const report =
         work.kind === "passkey"
           ? runPasskey(work, passkeys)
-          : work.kind === "read"
-            ? await runRead(work, vault, egress)
-            : await runWork(work, vault, egress);
+          : work.kind === "account"
+            ? await runAccount(work, vault, egress, config)
+            : work.kind === "discover"
+              ? await runDiscovery(work, vault, egress, config)
+              : work.kind === "deployments" || work.kind === "build-log"
+                ? await runPlatformWork(work, vault, egress, config)
+                : work.kind === "read"
+                  ? await runRead(work, vault, egress)
+                  : await runWork(work, vault, egress);
       await send(path, { ...report, leaseToken: work.leaseToken });
     } catch (error) {
       if (!leaseLost(error)) throw error;
@@ -903,6 +1146,7 @@ export function startRunner(config: {
           protocol: runnerProtocol,
           version: config.version,
           capacity: capacity - running.size,
+          intakeKey: (await vault.intake()).publicKey,
         })) as RunnerClaimResult;
         lastProblem = "";
         for (const item of work) {

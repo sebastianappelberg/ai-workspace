@@ -377,6 +377,7 @@ export function createProjectOperations(
     owner: string,
     projectId: string,
     input: z.input<typeof probeSchema>,
+    origin: Connection["origin"] = "owner",
   ) {
     operable(owner, projectId);
     const b = probeSchema.parse(input);
@@ -388,7 +389,7 @@ export function createProjectOperations(
         name: b.name || new URL(b.url).host,
         provider: "probe",
         baseUrl: b.url,
-        origin: "owner",
+        origin,
         capabilities: ["health"],
         status: "connected",
         ...(b.expectText && { expectText: b.expectText }),
@@ -646,6 +647,14 @@ export function createProjectOperations(
     const c = owned(id, owner);
     store.transaction(() => {
       store.remove("connections", id);
+      // A platform resource stays out of this project until linked again.
+      if (c.platform)
+        store.put("opsDismissals", {
+          ...entity(`${c.projectId}:${c.platform.resourceId}`),
+          ownerId: c.ownerId,
+          projectId: c.projectId,
+          resourceId: c.platform.resourceId,
+        });
       store.event("operations.updated", { id }, c.projectId);
     });
     data.forget(id);
@@ -654,7 +663,7 @@ export function createProjectOperations(
   function workFor(
     c: Connection,
     at: number,
-  ): ConnectionWork["kind"] | undefined {
+  ): Exclude<ConnectionWork["kind"], "deployments" | "build-log"> | undefined {
     if (c.status === "paused") return;
     if (c.leaseToken && !leaseExpired(c)) return;
     if (c.status === "awaiting_key") return "key";
@@ -1138,7 +1147,18 @@ export function createProjectOperations(
       return { ok: true };
     });
   }
+  /** Platform resources' reports go to server/operations-platforms.ts. */
+  let platformReport:
+    | ((
+        connectionId: string,
+        b: Extract<RunnerReport, { kind: "deployments" | "build-log" }>,
+      ) => { ok: boolean })
+    | undefined;
   function report(connectionId: string, b: RunnerReport) {
+    if (b.kind === "deployments" || b.kind === "build-log") {
+      ensure(platformReport, "This workbench can't take platform reports", 409);
+      return platformReport(connectionId, b);
+    }
     let samples: OperationsSample[] = [];
     const result = store.transaction(() => {
       const c = store.get("connections", connectionId);
@@ -1251,5 +1271,8 @@ export function createProjectOperations(
     claim,
     renew,
     report,
+    usePlatforms(handle: NonNullable<typeof platformReport>) {
+      platformReport = handle;
+    },
   };
 }

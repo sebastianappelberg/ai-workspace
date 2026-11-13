@@ -421,6 +421,36 @@ export function createPush(
     wake();
   });
 
+  // A platform token that stopped working tells the owner once, for every
+  // site it watched, not once per site.
+  store.observe("providerAccounts", (before, after) => {
+    if (
+      after.status !== "needs_sign_in" ||
+      !before ||
+      before.status === "needs_sign_in" ||
+      before.status === "connecting" ||
+      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
+        .length
+    )
+      return;
+    const watched = store
+      .all("connections", { ownerId: after.ownerId })
+      .filter((c) => c.accountId === after.id);
+    store.put("pushes", {
+      ...entity(),
+      ownerId: after.ownerId,
+      ...(watched[0] && { projectId: watched[0].projectId }),
+      title: after.name,
+      body: `${after.name} no longer accepts the workbench's token${watched.length ? `, so ${watched.length === 1 ? "1 site isn't" : `${watched.length} sites aren't`} being watched` : ""}. Replace it in Settings → Accounts.`,
+      tag: `account:${after.id}`,
+      url: watched[0] ? operationsLink(watched[0].projectId) : "/",
+      delivered: [],
+      attempts: 0,
+      nextAttemptAt: now(),
+    });
+    wake();
+  });
+
   // A batch the owner applied tells them once how it went, whoever proposed it.
   store.observe("opsBatches", (before, after) => {
     if (

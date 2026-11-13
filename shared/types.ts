@@ -7,6 +7,12 @@ import type {
   OpsSealed,
   PasskeyRequest,
 } from "./operations.ts";
+import type {
+  AccountRequest,
+  OpsDismissal,
+  PlatformResource,
+  ProviderAccount,
+} from "./platforms.ts";
 export type Provider = "codex" | "claude";
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -754,6 +760,10 @@ export interface Tables {
   opsBatches: OpsBatch;
   opsActivity: OpsActivity;
   passkeyRequests: PasskeyRequest;
+  providerAccounts: ProviderAccount;
+  accountRequests: AccountRequest;
+  platformResources: PlatformResource;
+  opsDismissals: OpsDismissal;
   opsReads: OpsRead;
   opsBatchBodies: OpsBatchBodies;
   opsSealed: OpsSealed;

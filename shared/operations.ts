@@ -2,6 +2,11 @@
 // connection is one monitored resource; a project has as many as it needs.
 import type { Entity } from "./types.ts";
 import type {
+  PlatformArea,
+  PlatformDomain,
+  ProductionSummary,
+} from "./platforms.ts";
+import type {
   OperationFieldSpec,
   OperationSpec,
 } from "../docs/operations/check.mjs";
@@ -104,6 +109,12 @@ export interface Connection extends Entity {
   nextQueuesAt?: string;
   /** The owner asked for a fresh look, or a batch just changed things. */
   queuesRequestedAt?: string;
+  /** A platform resource, such as a Pages project: what was last collected. */
+  platform?: PlatformState;
+  nextDeploymentsAt?: string;
+  deployErrors?: number;
+  /** Deployments whose build log is wanted: failed in production, or asked for. */
+  logRequests?: string[];
   /** The catalogue of operations, for an app that offers them. It's with the samples. */
   operations?: CatalogueCollection;
   operationErrors?: number;
@@ -111,6 +122,26 @@ export interface Connection extends Entity {
   operationsRequestedAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
+}
+export interface PlatformState {
+  /** The `platformResources` record it follows. */
+  resourceId: string;
+  externalAccountId: string;
+  name: string;
+  tag?: string;
+  /** Where production builds come from, if known. */
+  productionBranch?: string;
+  repository?: string;
+  domains: PlatformDomain[];
+  /** The deployment serving production, as last seen. */
+  live?: string;
+  /** A deployment is on its way, so it's looked at more often. */
+  active?: boolean;
+  /** What the token was refused while collecting, such as builds. */
+  missing?: PlatformArea[];
+  okAt?: string;
+  failedAt?: string;
+  error?: string;
 }
 /** A connection as owners and agents see it: never its lease or schedule. */
 export type ConnectionView = Omit<
@@ -127,6 +158,8 @@ export type ConnectionView = Omit<
   | "queueErrors"
   | "nextQueuesAt"
   | "queuesRequestedAt"
+  | "nextDeploymentsAt"
+  | "deployErrors"
   | "operationErrors"
   | "nextOperationsAt"
   | "operationsRequestedAt"
@@ -165,6 +198,8 @@ export interface OperationsOverview {
   batches: OpsBatchView[];
   /** What happened lately, newest first. */
   activity: OpsActivity[];
+  /** Domains, hosting and what's live, once anything serves the project. */
+  production?: ProductionSummary;
 }
 /** One stored log line. A gap marks lines the app no longer had. */
 export interface LogLine {
@@ -382,7 +417,9 @@ export function operationsNotification(
   if (after.status === "paused") return notices;
   if (
     before?.status !== after.status &&
-    (after.status === "needs_sign_in" || after.status === "clock_skew")
+    (after.status === "needs_sign_in" || after.status === "clock_skew") &&
+    // A platform account's token tells the owner once, for all its resources.
+    !after.accountId
   )
     notices.push({
       key: "connection",
@@ -393,6 +430,15 @@ export function operationsNotification(
     });
   for (const check of Object.values(after.checks)) {
     const was = before?.checks[check.id]?.state;
+    // A platform's facts count from first sight: a build already failing is news.
+    const platform =
+      was === check.state
+        ? null
+        : platformNotice(after, check, was ?? "unknown");
+    if (platform !== undefined) {
+      if (platform) notices.push({ key: check.id, body: platform });
+      continue;
+    }
     if (was === check.state || !was) continue;
     if (check.state === "down")
       notices.push({
@@ -411,6 +457,26 @@ export function operationsNotification(
       });
   }
   return notices;
+}
+/** Platform facts in their own words; `undefined` for any other check. */
+function platformNotice(
+  c: Connection,
+  check: OperationsCheck,
+  was: CheckState,
+): string | null | undefined {
+  if (check.id === "production")
+    return check.state === "degraded" || check.state === "down"
+      ? `${c.name}: ${check.output || "the latest production build failed"}.`
+      : check.state === "ok" && (was === "degraded" || was === "down")
+        ? `A production deployment is live again on ${c.name}.`
+        : null;
+  if (check.id.startsWith("domain:"))
+    return check.state === "degraded" || check.state === "down"
+      ? `${check.label} has a problem on ${c.name}${check.output ? `: ${check.output}` : ""}.`
+      : check.state === "ok" && (was === "degraded" || was === "down")
+        ? `${check.label} recovered on ${c.name}.`
+        : null;
+  return undefined;
 }
 export const operationsTag = (connectionId: string, key: string) =>
   `ops:${connectionId}:${key}`;
@@ -703,6 +769,11 @@ export interface OpsActivity extends Entity {
     | "batch.applied"
     | "batch.partial"
     | "batch.failed"
+    | "connection.discovered"
+    | "deployment.failed"
+    | "deployment.recovered"
+    | "domain.problem"
+    | "domain.recovered"
     | "operation.read";
   title: string;
   refs: {

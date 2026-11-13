@@ -1314,8 +1314,10 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     "Unnamed fields went nowhere",
   );
   assert.ok(
-    readdirSync(directory).every((name) => ["keys", "passkeys"].includes(name)),
-    "The runner keeps nothing but its keys and the owner's passkeys",
+    readdirSync(directory).every((name) =>
+      ["keys", "passkeys", "intake.json"].includes(name),
+    ),
+    "The runner keeps nothing but its keys, its intake key and the owner's passkeys",
   );
   // An app that stops trusting the key: the probe keeps going.
   fake.state.faults = { refuseAll: true };
