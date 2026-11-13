@@ -181,6 +181,12 @@ test("turn notifications follow busy sessions that stop where the owner is neede
     turnNotification("working", { status: "idle", archivedAt: "now" }),
     undefined,
   );
+  for (const status of ["idle", "question", "blocked", "paused"] as const)
+    assert.equal(
+      turnNotification("working", { status, reportTurn: true }),
+      undefined,
+      "a report-back turn retells what already alerted the owner",
+    );
 });
 
 test("a delivery's step leaves the alert to the delivery, unless it needs the owner", () => {
@@ -442,6 +448,65 @@ test("a turn that stops pushes to the owner's devices, and nothing else does", a
   });
   await settle();
   assert.equal(sent.length, 1);
+});
+
+test("a report-back turn pushes nothing, while the owner's turns around it still do", async () => {
+  const { domain, store, session, request, sent, subscription } = setup();
+  const opening = domain.claim()!;
+  domain.complete(opening.execution.id, opening.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  assert.equal(
+    (await request("/api/push/subscriptions", "POST", subscription)).status,
+    200,
+  );
+  const run = async (outcome: "succeeded" | "failed", question = false) => {
+    const turn = domain.claim()!;
+    domain.complete(turn.execution.id, turn.execution.leaseToken!, {
+      status: outcome,
+      output: "Summary",
+      ...(question && { question: true }),
+    });
+    await settle();
+    return sent.splice(0).map((p) => p.message.body);
+  };
+  const report = () =>
+    domain.reportToWorkspace(
+      "local-owner",
+      { sessionId: session.id },
+      "### Another session\nOutcome: the turn finished",
+    );
+  // Whether it summarizes, asks or fails, the reported sessions already spoke.
+  for (const [outcome, question] of [
+    ["succeeded", false],
+    ["succeeded", true],
+    ["failed", false],
+  ] as const) {
+    report();
+    assert.equal(store.require("sessions", session.id).reportTurn, true);
+    assert.deepEqual(await run(outcome, question), []);
+  }
+  // The owner's turns before and after a report still notify.
+  domain.message(session.id, "local-owner", {
+    content: "Continue",
+    attachments: [],
+    requestId: "owner-turn",
+  });
+  report();
+  assert.equal(
+    store.require("sessions", session.id).reportTurn,
+    undefined,
+    "the turn that runs next decides",
+  );
+  assert.deepEqual(await run("succeeded"), ["Turn finished"]);
+  domain.message(session.id, "local-owner", {
+    content: "And again",
+    attachments: [],
+    requestId: "owner-turn-2",
+  });
+  assert.deepEqual(await run("succeeded"), [], "the report between is quiet");
+  assert.deepEqual(await run("succeeded"), ["Turn finished"]);
 });
 
 test("a device showing the session in a focused window gets no push about it", async (t) => {

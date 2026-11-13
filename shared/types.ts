@@ -168,6 +168,12 @@ export interface Session extends Entity {
   origin?: Origin;
   /** Workspace sessions: follow-ups requested before this were cancelled. */
   followUpsCancelledAt?: string;
+  /**
+   * The session's latest turn, queued or claimed, reports other sessions'
+   * outcomes back to it. Those outcomes already alerted the owner, so its end
+   * alerts nobody.
+   */
+  reportTurn?: boolean;
   /** Tokens spent naming the session. */
   titleUsage?: TokenUsage;
 }

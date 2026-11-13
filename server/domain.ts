@@ -753,6 +753,8 @@ export class Domain {
       s.writer !== "owner" &&
       s.writer !== "handoff"
     ) {
+      // The first queued turn runs next; later ones wait behind it.
+      if (s.status !== "queued") s.reportTurn = m.followUp || undefined;
       s.status = "queued";
       this.store.put("sessions", s);
     }
@@ -1381,6 +1383,8 @@ export class Domain {
         status: "working",
         writer: "agent",
         activeExecutionId: e.id,
+        reportTurn:
+          this.store.get("messages", e.messageId)?.followUp || undefined,
       });
       this.store.event(
         "execution.started",

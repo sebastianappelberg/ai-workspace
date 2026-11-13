@@ -39,15 +39,19 @@ const published = new Set<Delivery["status"]>([
 /**
  * What to tell the owner when a session moved from `was` to its current
  * status, or nothing: only a busy session that stopped where it needs them,
- * unless its delivery's own notification covers this turn.
+ * unless its delivery's own notification or the reported sessions' own
+ * notifications cover this turn.
  */
 export function turnNotification(
   was: SessionStatus | undefined,
-  s: Pick<Session, "status" | "archivedAt"> & {
+  s: Pick<Session, "status" | "archivedAt" | "reportTurn"> & {
     delivery?: Pick<DeliverySignal, "status" | "ownsLastTurn">;
   },
 ): string | undefined {
   if (!busy.has(was) || s.archivedAt) return;
+  // A report-back turn retells outcomes that alerted the owner as they
+  // happened, whether it summarizes them, asks about them or fails.
+  if (s.reportTurn) return;
   if (
     s.delivery?.ownsLastTurn &&
     speaksForTurn.has(s.delivery.status) &&
