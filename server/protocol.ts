@@ -27,6 +27,7 @@ import type {
   Delivery,
   EnvironmentDefinition,
   Environment,
+  FollowJob,
   Job,
   Message,
   Operation,
@@ -245,6 +246,68 @@ export function environmentReport(state: {
   };
 }
 
+/** A checkpoint the worker recorded, with the base it was taken on. */
+const checkpointReportSchema = z.object({
+  revision: z.string().max(100),
+  label: z.string().max(200),
+  baseRevision: revision.optional(),
+  update: z
+    .object({
+      branch: branchNameSchema,
+      from: revision,
+      to: revision,
+      commits: z.number().int().nonnegative(),
+      kind: z.enum(["before", "after"]),
+    })
+    .optional(),
+});
+/** What following the default branch did at a safe point (server/follow-main.ts). */
+export const followReportSchema = z.object({
+  repositoryId: z.string().min(1).max(200),
+  branch: branchNameSchema,
+  status: z.enum([
+    "current",
+    "behind",
+    "conflicted",
+    "deferred",
+    "held",
+    "failed",
+    "unreachable",
+    "rewritten",
+  ]),
+  seenRevision: revision.optional(),
+  revision: revision.optional(),
+  moved: z
+    .object({
+      from: revision,
+      to: revision,
+      commits: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /** The turn's agent was told about seenRevision. */
+  reported: z.boolean().optional(),
+  /** The base the agent last knew, when the application records none yet. */
+  baseline: revision.optional(),
+  /** The session's base when the turn's agent was told about seenRevision. */
+  knownBase: revision.optional(),
+  conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
+  heldBy: z.enum(["delivery", "draft_pr"]).optional(),
+  error: z.string().max(2000).optional(),
+  at: z.string().max(100),
+  /** The session adopted the project's definition. */
+  definition: z
+    .object({
+      basis: z.string().regex(/^[a-f0-9]{64}$/),
+      changed: z.array(z.string().max(100)).max(50),
+      removedVolumes: z
+        .array(z.string().regex(/^[a-z][a-z0-9-]{0,30}$/))
+        .max(16),
+    })
+    .optional(),
+  checkpoints: z.array(checkpointReportSchema).max(10).optional(),
+});
+export type FollowReport = z.infer<typeof followReportSchema>;
+
 const reviewSchema = z.object({
   passed: z.boolean(),
   findings: z.array(z.string().min(1).max(5000)).max(100),
@@ -297,6 +360,52 @@ const attemptSchema = z.object({
  * What a turn has done so far, saved as it happens so that a worker restart,
  * a resume or a retry continues it instead of redoing or forgetting it.
  */
+/** What a turn's context said about main (MainContext), kept for a recovered attempt. */
+const pathList = z.array(z.string().max(1000)).max(1000);
+const mainContextSchema = z
+  .object({
+    branch: branchNameSchema,
+    revision: revision.optional(),
+    since: revision.optional(),
+    commits: z.number().int().min(0),
+    adopted: z.number().int().min(0).optional(),
+    described: z.number().int().min(0).optional(),
+    untrustedCommitSubjects: z.array(z.string().max(300)).max(50).optional(),
+    areas: z
+      .array(
+        z.object({
+          path: z.string().max(1000),
+          files: z.number().int().min(0),
+        }),
+      )
+      .max(50)
+      .optional(),
+    status: z.enum([
+      "updated",
+      "current",
+      "behind",
+      "conflicted",
+      "deferred",
+      "held",
+      "failed",
+      "unreachable",
+      "rewritten",
+    ]),
+    conflictPaths: pathList.optional(),
+    heldBy: z.enum(["delivery", "draft_pr"]).optional(),
+    error: z.string().max(4000).optional(),
+    checkedAt: z.string().max(100).optional(),
+    definition: z
+      .object({
+        adopted: z.boolean().optional(),
+        changed: z.array(z.string().max(200)).max(100).optional(),
+        removedVolumes: z.array(z.string().max(200)).max(100).optional(),
+        projectChanged: z.array(z.string().max(200)).max(100).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
 export const turnStateSchema = z
   .object({
     /** A successful provider run; recovery never asks the model again. */
@@ -327,12 +436,35 @@ export const turnStateSchema = z
         revision: z.string().max(200).optional(),
       })
       .optional(),
+    /**
+     * The turn's safe point (following main) finished: a recovered attempt
+     * never starts a fresh update, since model work may have begun.
+     */
+    followed: z.boolean().optional(),
+    /** What that safe point told the agent (context.main), restored on recovery. */
+    main: mainContextSchema.optional(),
     fixRounds: z.number().int().min(0).max(10).optional(),
     commitMessage: z.string().min(1).max(120).optional(),
     summary: z.string().min(1).max(20_000).optional(),
     /** Saved with the summary; empty when the latest summary declares none. */
     remaining: z.string().max(500).optional(),
     attempts: z.array(attemptSchema).max(30).optional(),
+    /**
+     * Following main moved the code at the start of this turn: saved before
+     * the merge or rebase starts, so a resumed attempt knows a pending merge
+     * is its own and resolve_conflicts may finish it.
+     */
+    update: z
+      .object({
+        kind: z.enum(["merge", "rebase"]),
+        mainRevision: revision,
+        branch: branchNameSchema,
+        before: revision,
+        oldBase: revision,
+        status: z.enum(["merging", "conflicted", "done", "failed"]),
+        conflicts: z.array(z.string().max(1000)).max(1000).optional(),
+      })
+      .optional(),
     /** The finished result, replayed if its report to the application was lost. */
     result: completionSchema.optional(),
   })
@@ -356,6 +488,8 @@ export interface OperationJob {
   session: Session;
   project: Project;
   environment: Environment;
+  /** Whether this wake follows the default branch (server/follow-machine.ts). */
+  follow?: FollowJob;
 }
 export type Work =
   | { kind: "turn"; job: Job }
@@ -616,8 +750,16 @@ export const appCalls = {
     "/executions/:id/evidence",
     z.object({
       ...leased,
-      checkpoint: z
-        .object({ revision: z.string().max(100), label: z.string().max(200) })
+      checkpoint: checkpointReportSchema.optional(),
+      /** Following main at the start of the turn. */
+      follow: followReportSchema.optional(),
+      /**
+       * The turn's finished safe point (what it told the agent), saved in the
+       * transaction that applies `follow`, so the baseline never moves
+       * without the notice that described it.
+       */
+      turn: turnStateSchema
+        .pick({ followed: true, main: true, update: true })
         .optional(),
       artifact: artifactWriteSchema.optional(),
       systemArtifact: systemArtifactSchema.optional(),
@@ -660,6 +802,8 @@ export const appCalls = {
       ...leased,
       status: z.enum(["succeeded", "failed"]),
       environment: environmentReportSchema.optional(),
+      /** Following main when the operation woke the environment. */
+      follow: followReportSchema.optional(),
       result: z.unknown().optional(),
       error: z.string().max(5000).optional(),
     }),
@@ -831,11 +975,15 @@ export const workerCalls = {
   ),
   diff: call<{ content: string; revision?: string }>()("diff", empty),
   logs: call<{ name: string; content: string }[]>()("logs", empty),
-  checkpoint: call<{ revision: string; label: string }>()(
-    "checkpoint",
-    z.object({ label: z.string().min(1).max(200) }),
+  checkpoint: call<{
+    revision: string;
+    label: string;
+    baseRevision?: string;
+  }>()("checkpoint", z.object({ label: z.string().min(1).max(200) })),
+  restore: call<EnvironmentReport>()(
+    "restore",
+    z.object({ revision, baseRevision: revision.optional() }),
   ),
-  restore: call<EnvironmentReport>()("restore", z.object({ revision })),
   command: call<{ code: number; output: string }>()(
     "command",
     z.object({ script: z.string().min(1).max(20_000) }),

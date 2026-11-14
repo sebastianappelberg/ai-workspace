@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { dataVersion, migrate, migrations } from "../server/migrations.ts";
+import { definitionHash } from "../server/follow-machine.ts";
 import { createApp } from "../server/app.ts";
 import {
   localOwnerCookie,
@@ -545,7 +546,7 @@ test("Workspace migration keeps legacy proposals inert and carries origin into q
     }),
     appliedAt: "2026-01-01T00:00:00Z",
   });
-  store.db.exec(`PRAGMA user_version=${migrations.length - 1}`);
+  store.db.exec("PRAGMA user_version=9");
   migrate(store);
   assert.equal(
     store.require("executions", parent.id).workspaceOrigin?.sessionId,
@@ -566,5 +567,59 @@ test("Workspace migration keeps legacy proposals inert and carries origin into q
     "2026-01-01T00:00:00Z",
   );
   assert.equal(store.all("proposals").length, 0);
+  store.close();
+});
+
+test("existing sessions follow the project's definition unless they tuned their own", () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const project = domain.createProject("owner", "Project");
+  const make = (requestId: string) =>
+    domain.createSession("owner", {
+      projectId: project.id,
+      prompt: "Start",
+      requestId,
+    });
+  const same = make("same"),
+    stale = make("stale"),
+    tuned = make("tuned"),
+    owned = make("owned");
+  const p = store.require("projects", project.id);
+  const old = p.definition;
+  const current = { ...old, setup: "npm ci" };
+  store.put("projects", { ...p, definition: current });
+  for (const s of [same, stale, tuned, owned]) {
+    const { definitionBasis: _, ...legacy } = store.require(
+      "environments",
+      s.id,
+    );
+    store.put("environments", {
+      ...legacy,
+      definition:
+        s === same ? current : s === stale ? old : { ...old, test: "x" },
+    });
+  }
+  const e = store.all("executions", { sessionId: tuned.id })[0];
+  store.put("executions", {
+    ...e,
+    turn: { attempts: [{ definition: old, proof: { passed: false } }] } as any,
+  });
+  store.put("environments", {
+    ...store.require("environments", owned.id),
+    validation: { status: "failed", by: "owner", at: "2026-01-01T00:00:00Z" },
+  });
+  store.db.exec("PRAGMA user_version=10");
+  migrate(store);
+  const env = (s: { id: string }) => store.require("environments", s.id);
+  const basis = definitionHash(current);
+  assert.equal(env(same).definitionBasis, basis);
+  assert.equal(env(same).localDefinition, undefined);
+  // A stale copy adopts the project's definition at the next safe point.
+  assert.equal(env(stale).definitionBasis, "");
+  assert.equal(env(stale).localDefinition, undefined);
+  assert.equal(env(tuned).definitionBasis, basis);
+  assert.equal(env(tuned).localDefinition?.by, "agent");
+  assert.equal(env(owned).localDefinition?.by, "owner");
+  assert.equal(dataVersion(store), migrations.length);
   store.close();
 });

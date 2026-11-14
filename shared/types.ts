@@ -242,6 +242,42 @@ export interface StartupTiming {
   workspaceMs?: number;
   previewMs?: number;
 }
+/**
+ * How a session follows its repository's default branch (server/follow-machine.ts).
+ * The application records what the worker reported at the last safe point.
+ */
+export interface Upstream {
+  repositoryId: string;
+  /** The resolved default branch (main, master, ...). */
+  branch: string;
+  /** The default-branch commit the session is based on. */
+  revision?: string;
+  /** The latest default-branch commit the worker observed. */
+  seenRevision?: string;
+  /** The default-branch commit the agent was last told about. */
+  reportedRevision?: string;
+  /** The session's base when the agent was last told (it may not have taken reportedRevision). */
+  reportedBase?: string;
+  checkedAt?: string;
+  status: UpstreamStatus;
+  heldBy?: "delivery" | "draft_pr";
+  conflictPaths?: string[];
+  /** Redacted. */
+  error?: string;
+  /** Consecutive failures to update to `failedRevision`. */
+  failures?: number;
+  failedRevision?: string;
+  lastUpdate?: { from: string; to: string; commits: number; at: string };
+}
+export type UpstreamStatus =
+  | "current"
+  | "behind"
+  | "conflicted"
+  | "deferred"
+  | "held"
+  | "failed"
+  | "unreachable"
+  | "rewritten";
 export interface Environment extends Entity {
   projectId: string;
   sessionId: string;
@@ -260,6 +296,12 @@ export interface Environment extends Entity {
   startup?: StartupTiming;
   /** The owner's latest save of this session's definition to the project. */
   validation?: DefinitionValidation;
+  /** Following the repository's default branch; absent until the first safe point. */
+  upstream?: Upstream;
+  /** Hash of the project definition this session last adopted (`definitionHash`). */
+  definitionBasis?: string;
+  /** The session tuned its own definition, which is not the project's. */
+  localDefinition?: { by: "owner" | "agent"; at: string };
   /** The latest environment operation the owner requested, and how it went. */
   operation?: {
     id: string;
@@ -498,6 +540,17 @@ interface Checkpoint extends Entity {
   revision: string;
   label: string;
   executionId?: string;
+  /** The session's base revision at this checkpoint; restoring it restores the base. */
+  baseRevision?: string;
+  /** The session followed its default branch here. */
+  update?: CheckpointUpdate;
+}
+export interface CheckpointUpdate {
+  branch: string;
+  from: string;
+  to: string;
+  commits: number;
+  kind: "before" | "after";
 }
 export interface ReviewVerdict {
   passed: boolean;
@@ -860,11 +913,56 @@ export interface Job {
   summaryMerged?: boolean;
   /** GitHub Actions on the latest commit this session delivered. Untrusted CI output. */
   ci?: CiReport & { deliveryId: string };
+  /** Whether and how this turn follows the default branch (server/follow-machine.ts). */
+  follow?: FollowJob;
+  /** Worker-side: what following the default branch found, for the agent's context. */
+  main?: MainContext;
   /** The session's open delivery, for a turn that isn't one of its steps. */
   pendingDelivery?: {
     mode: NonNullable<Delivery["mode"]>;
     status: Delivery["status"];
     error?: string;
+  };
+}
+/** The application's decision, made when it claims a turn or a wake. */
+export interface FollowJob {
+  /**
+   * follow: move the code; hold: only observe main; skip: nothing to follow;
+   * resolve: only finish the update a Build turn left conflicted (a draft
+   * PR's resolving step), without reading the remote.
+   */
+  code: "follow" | "hold" | "skip" | "resolve";
+  /** resolve: leave conflicts for this turn's agent; defer: only probe. */
+  conflicts: "resolve" | "defer";
+  heldBy?: Upstream["heldBy"];
+  reason?: string;
+  /** The project's definition, for a session without its own tuning to adopt. */
+  adopt?: { definition: EnvironmentDefinition; basis: string };
+  /** Locally tuned: the project's definition changed in these fields. */
+  projectChanged?: string[];
+}
+/** `context.main`: how the default branch moved since the agent last heard. */
+export interface MainContext {
+  branch: string;
+  revision?: string;
+  since?: string;
+  commits: number;
+  /** How many of `commits` the session's code already holds (a wake adopted them). */
+  adopted?: number;
+  /** How many of `commits` an earlier turn already mentioned, before the session took them. */
+  described?: number;
+  untrustedCommitSubjects?: string[];
+  areas?: { path: string; files: number }[];
+  status: UpstreamStatus | "updated";
+  conflictPaths?: string[];
+  heldBy?: Upstream["heldBy"];
+  error?: string;
+  checkedAt?: string;
+  definition?: {
+    adopted?: boolean;
+    changed?: string[];
+    removedVolumes?: string[];
+    projectChanged?: string[];
   };
 }
 export const defaultDefinition = (): EnvironmentDefinition => ({

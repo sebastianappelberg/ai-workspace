@@ -472,6 +472,7 @@ app.post("/api/test/review-step", async (c) => {
     revision,
     checkpoints,
     artifacts,
+    upstream,
   } = await c.req.json();
   const session = domain.session(sessionId, "local-owner");
   const execution = store
@@ -493,6 +494,11 @@ app.post("/api/test/review-step", async (c) => {
     domain.heartbeat(execution.id, "fixture-review-lease", "Testing", reply);
   for (const checkpoint of checkpoints ?? [])
     domain.checkpoint(session, { ...checkpoint, executionId: execution.id });
+  if (upstream)
+    store.put("environments", {
+      ...store.require("environments", sessionId),
+      upstream,
+    });
   for (const artifact of artifacts ?? [])
     domain.artifact(session, { ...artifact, executionId: execution.id });
   domain.complete(execution.id, "fixture-review-lease", {

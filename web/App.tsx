@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -5201,6 +5202,7 @@ function Workbench({
             <StatusDot session={headerStatus} state={state} />
             {status}
           </span>
+          {!isWorkspace && <MainChip environment={view.environment} />}
           {!isWorkspace && (
             <DeliveryActions
               path={path}
@@ -5386,106 +5388,123 @@ function Workbench({
                 Load earlier messages
               </button>
             )}
-            {messages.map((m) => {
+            {messages.map((m, index) => {
               const execution = view.executions.find(
                 (execution) => execution.id === m.executionId,
               );
+              const updates = mainUpdates(
+                view.checkpoints,
+                messages[index - 1]?.createdAt,
+                m.createdAt,
+              );
               return (
-                <article
-                  className={`message ${m.role}${m.role === "user" && !m.origin && !m.followUp ? " own" : ""}`}
-                  key={m.id}
-                >
-                  <div className="message-label">
-                    <span>
-                      {m.origin
-                        ? "Workspace"
-                        : m.followUp
-                          ? "Report back"
-                          : m.role === "user"
-                            ? "You"
-                            : m.role === "assistant"
-                              ? (execution?.harness ?? s.model.harness) ===
-                                "codex"
-                                ? "Codex"
-                                : "Claude"
-                              : "Session"}
-                    </span>
-                    {m.origin && (
-                      <button
-                        type="button"
-                        className="text-button origin-link"
-                        onClick={() => open(m.origin!.sessionId)}
-                      >
-                        from “
-                        {state.sessions.find(
-                          (x) => x.id === m.origin!.sessionId,
-                        )?.title || "a workspace session"}
-                        ”
-                      </button>
-                    )}
-                    {m.focus && (
-                      <button
-                        type="button"
-                        className="text-button origin-link"
-                        onClick={() => open(m.focus!.sessionId)}
-                      >
-                        while viewing “
-                        {state.sessions.find((x) => x.id === m.focus!.sessionId)
-                          ?.title || "a session"}
-                        ”
-                      </button>
-                    )}
-                    {m.role === "assistant" && execution?.actualModel && (
-                      <small
-                        className="message-model"
-                        title="Model used for this response"
-                      >
-                        {modelDisplayName(execution.actualModel)}
-                      </small>
-                    )}
-                    {m.state === "queued" && <small>Queued</small>}
-                    {m.state === "streaming" && (
-                      <span className="streaming-dot" />
-                    )}
-                  </div>
-                  <div className="message-content">
-                    {m.role === "assistant" && execution?.kind === "review" ? (
-                      <Review content={m.content} />
-                    ) : (
-                      <Markdown content={m.content} />
-                    )}
-                  </div>
-                  {m.attachments.length > 0 && (
-                    <div className="message-attachments">
-                      {m.attachments.map((id) => (
-                        <span key={id}>
-                          ⌕{" "}
-                          {view.artifacts.find((a) => a.id === id)?.name ||
-                            "Attachment"}
-                        </span>
-                      ))}
+                <Fragment key={m.id}>
+                  {updates.map((cp) => (
+                    <MainUpdateLine key={cp.id} checkpoint={cp} />
+                  ))}
+                  <article
+                    className={`message ${m.role}${m.role === "user" && !m.origin && !m.followUp ? " own" : ""}`}
+                    key={m.id}
+                  >
+                    <div className="message-label">
+                      <span>
+                        {m.origin
+                          ? "Workspace"
+                          : m.followUp
+                            ? "Report back"
+                            : m.role === "user"
+                              ? "You"
+                              : m.role === "assistant"
+                                ? (execution?.harness ?? s.model.harness) ===
+                                  "codex"
+                                  ? "Codex"
+                                  : "Claude"
+                                : "Session"}
+                      </span>
+                      {m.origin && (
+                        <button
+                          type="button"
+                          className="text-button origin-link"
+                          onClick={() => open(m.origin!.sessionId)}
+                        >
+                          from “
+                          {state.sessions.find(
+                            (x) => x.id === m.origin!.sessionId,
+                          )?.title || "a workspace session"}
+                          ”
+                        </button>
+                      )}
+                      {m.focus && (
+                        <button
+                          type="button"
+                          className="text-button origin-link"
+                          onClick={() => open(m.focus!.sessionId)}
+                        >
+                          while viewing “
+                          {state.sessions.find(
+                            (x) => x.id === m.focus!.sessionId,
+                          )?.title || "a session"}
+                          ”
+                        </button>
+                      )}
+                      {m.role === "assistant" && execution?.actualModel && (
+                        <small
+                          className="message-model"
+                          title="Model used for this response"
+                        >
+                          {modelDisplayName(execution.actualModel)}
+                        </small>
+                      )}
+                      {m.state === "queued" && <small>Queued</small>}
+                      {m.state === "streaming" && (
+                        <span className="streaming-dot" />
+                      )}
                     </div>
-                  )}
-                  {m.role === "assistant" && m.executionId && (
-                    <Published
-                      versions={(view.artifactIndex ?? []).filter(
-                        (v) => v.executionId === m.executionId,
+                    <div className="message-content">
+                      {m.role === "assistant" &&
+                      execution?.kind === "review" ? (
+                        <Review content={m.content} />
+                      ) : (
+                        <Markdown content={m.content} />
                       )}
-                      show={show}
-                    />
-                  )}
-                  {m.role === "assistant" && m.executionId && (
-                    <WorkspaceActions
-                      actions={actions.filter(
-                        (a) => a.executionId === m.executionId,
-                      )}
-                      open={open}
-                      action={action}
-                    />
-                  )}
-                </article>
+                    </div>
+                    {m.attachments.length > 0 && (
+                      <div className="message-attachments">
+                        {m.attachments.map((id) => (
+                          <span key={id}>
+                            ⌕{" "}
+                            {view.artifacts.find((a) => a.id === id)?.name ||
+                              "Attachment"}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.role === "assistant" && m.executionId && (
+                      <Published
+                        versions={(view.artifactIndex ?? []).filter(
+                          (v) => v.executionId === m.executionId,
+                        )}
+                        show={show}
+                      />
+                    )}
+                    {m.role === "assistant" && m.executionId && (
+                      <WorkspaceActions
+                        actions={actions.filter(
+                          (a) => a.executionId === m.executionId,
+                        )}
+                        open={open}
+                        action={action}
+                      />
+                    )}
+                  </article>
+                </Fragment>
               );
             })}
+            {mainUpdates(view.checkpoints, messages.at(-1)?.createdAt).map(
+              (cp) => (
+                <MainUpdateLine key={cp.id} checkpoint={cp} />
+              ),
+            )}
             <WorkspaceActions
               actions={actions.filter((a) => !replied.has(a.executionId))}
               open={open}
@@ -6023,6 +6042,11 @@ function Workbench({
                     <>
                       <details>
                         <summary>Session environment</summary>
+                        <p className="hint">
+                          {e.localDefinition
+                            ? `Own definition · tuned in this session by the ${e.localDefinition.by}. It keeps it when the project’s changes.`
+                            : "Uses the project’s definition, and follows it when the project’s changes."}
+                        </p>
                         <EnvironmentForm
                           path={path}
                           definition={e.definition}
@@ -6859,6 +6883,109 @@ function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
     </div>
   );
 }
+type ViewCheckpoint = SessionView["checkpoints"][number];
+/** Checkpoints where the session followed its default branch, between two times. */
+function mainUpdates(
+  checkpoints: ViewCheckpoint[],
+  after?: string,
+  before?: string,
+) {
+  return checkpoints.filter(
+    (cp) =>
+      cp.update?.kind === "after" &&
+      (!after || cp.createdAt > after) &&
+      (!before || cp.createdAt <= before),
+  );
+}
+/** A quiet timeline line: not a message, so it never queues or notifies. */
+function MainUpdateLine({ checkpoint }: { checkpoint: ViewCheckpoint }) {
+  const u = checkpoint.update!;
+  return (
+    <p className="main-update" role="note">
+      {checkpoint.label.startsWith("Rebased")
+        ? checkpoint.label
+        : `Updated to ${u.branch} ${u.to.slice(0, 7)} · +${u.commits} commit${u.commits === 1 ? "" : "s"}`}
+      <small>
+        {new Date(checkpoint.createdAt).toLocaleString(undefined, {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        })}
+      </small>
+    </p>
+  );
+}
+/** How the session stands with its default branch. There is nothing to press. */
+function mainStatus(environment: SessionView["environment"]) {
+  const u = environment.upstream;
+  if (!u) return undefined;
+  const b = u.branch;
+  const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
+  switch (u.status) {
+    case "current": {
+      const at = u.lastUpdate?.at;
+      const minutes = at
+        ? Math.round((Date.now() - Date.parse(at)) / 60_000)
+        : NaN;
+      return {
+        tone: "muted",
+        text:
+          u.lastUpdate && minutes < 60
+            ? `Updated to ${b} ${minutes < 1 ? "just now" : `${minutes} min ago`} (+${u.lastUpdate.commits})`
+            : `Up to date with ${b}${u.revision ? ` · ${u.revision.slice(0, 7)}` : ""}`,
+      };
+    }
+    case "conflicted":
+    case "deferred":
+      return {
+        tone: "warn",
+        text: `${b} conflicts in ${files(u.conflictPaths?.length ?? 0)} · resolved at the start of the next Build turn`,
+      };
+    case "held":
+      return {
+        tone: "muted",
+        text:
+          u.heldBy === "draft_pr"
+            ? `Not following ${b} while the draft PR is open`
+            : `Not following ${b} during the delivery`,
+      };
+    case "unreachable":
+      return {
+        tone: "warn",
+        text: /token|auth|credential|403|401/i.test(u.error ?? "")
+          ? `Connect GitHub to keep sessions current`
+          : `Couldn’t check ${b}: GitHub unreachable`,
+      };
+    case "failed":
+      return { tone: "warn", text: `Updating to ${b} failed` };
+    case "rewritten":
+      return {
+        tone: "warn",
+        text: `${b} was rewritten · this session’s changes are moved onto it at the start of the next Build turn`,
+      };
+    default:
+      return { tone: "muted", text: `Following ${b}` };
+  }
+}
+function MainChip({
+  environment,
+}: {
+  environment: SessionView["environment"];
+}) {
+  const status = mainStatus(environment);
+  if (!status) return null;
+  return (
+    <span
+      className={`main-chip ${status.tone}`}
+      title={[status.text, environment.upstream?.error]
+        .filter(Boolean)
+        .join("\n")}
+    >
+      {status.text}
+    </span>
+  );
+}
 function ChangeSummary({ view }: { view: SessionView }) {
   const summary = view.summary;
   if (!summary)
@@ -7540,6 +7667,7 @@ function Changes({
             <div key={cp.id}>
               <span title={cp.label}>
                 {cp.label}
+                {cp.update && <em className="checkpoint-tag">main</em>}
                 <small>
                   {new Date(cp.createdAt).toLocaleString(undefined, {
                     month: "short",

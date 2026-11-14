@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DomainError, ensure } from "./domain-error.ts";
 import {
-  hostGitEnvironment,
+  localGitEnvironment,
   remoteGit,
   remoteGitError,
 } from "./git-credentials.ts";
@@ -70,7 +70,7 @@ async function git(
           ...args,
         ],
         {
-          env: { ...hostGitEnvironment(gitDir), GIT_OPTIONAL_LOCKS: "0" },
+          env: { ...localGitEnvironment(gitDir), GIT_OPTIONAL_LOCKS: "0" },
           stdio: ["ignore", "pipe", "pipe"],
         },
       );

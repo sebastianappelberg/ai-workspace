@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { command, type WorkerConfig } from "./execution.ts";
-import type { Runtime, RuntimeState } from "./runtime.ts";
+import type { FollowUpdate, Runtime, RuntimeState } from "./runtime.ts";
 import type { AppCall } from "./app-client.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
 import {
@@ -37,6 +37,7 @@ import {
   type CheckFailure,
 } from "./environment-proof.ts";
 import { integrateMain, reusableMainReview } from "./main-delivery.ts";
+import { followLine, followMain, recoveryFollow } from "./follow-main.ts";
 import {
   agentContainer,
   runHarness,
@@ -54,6 +55,8 @@ import { addUsage, freshStartLine } from "../shared/usage.ts";
 import type {
   DefinitionValidation,
   ExecutionContext,
+  FollowJob,
+  MainContext,
   Job,
   Project,
   TokenUsage,
@@ -94,6 +97,16 @@ class TurnRecorder {
     const saved = this.saving.then(() =>
       this.app("turn", { leaseToken: e.leaseToken!, turn: patch }, e.id),
     );
+    this.saving = saved.catch(() => {});
+    return saved.then(() => {});
+  }
+  /**
+   * Saves `patch` through another call that commits it in its own
+   * transaction (the follow evidence), in order with the other saves.
+   */
+  saveWith(patch: TurnState, send: () => Promise<unknown>): Promise<void> {
+    this.state = { ...this.state, ...patch };
+    const saved = this.saving.then(send);
     this.saving = saved.catch(() => {});
     return saved.then(() => {});
   }
@@ -303,6 +316,93 @@ async function runTurn(
     const token = await deps.githubToken();
     // Turns that only read code need the checkout, not a running application.
     const light = withoutRuntime(job);
+    // A safe point: the session follows its default branch before the agent
+    // starts, and the turn's context says what moved (server/follow-main.ts).
+    const unfinished = recoveryFollow(runtime, job.session, job.follow);
+    const safePoint =
+      turnFollow(job.follow, turn.state) ??
+      (unfinished && { follow: unfinished });
+    if (safePoint) {
+      const { resume: own, follow } = safePoint;
+      const resumed = !!own;
+      const target = {
+        session: job.session,
+        project: job.project,
+        environment: job.environment,
+        follow,
+      };
+      const followed = await followMain(runtime, target, token, {
+        point: "turn",
+        intent: (update) =>
+          turn.save({ update: { ...update, status: "merging" } }),
+        // An attempt interrupted mid-update resumes it before any new plan.
+        ...(own && { resume: own }),
+      });
+      job.environment = target.environment;
+      const r = followed.report;
+      // A conflicted update belongs to this turn, also one an earlier
+      // turn left: resolve_conflicts finishes it.
+      const current =
+        followed.update && r
+          ? {
+              ...followed.update,
+              branch: r.branch,
+              status: "merging" as const,
+            }
+          : turn.state.update;
+      // Held, deferred, unreachable or rewritten outcomes keep an
+      // unfinished update owned for the next attempt, unless it was
+      // settled locally first.
+      const status = !r
+        ? undefined
+        : r.status === "conflicted"
+          ? "conflicted"
+          : r.status === "failed"
+            ? // A failed local recovery is retried by the next attempt.
+              resumed && !followed.recovered
+              ? undefined
+              : "failed"
+            : r.status === "current" || followed.recovered
+              ? "done"
+              : undefined;
+      // What this safe point tells the agent. Its follow report moves the
+      // agent's baseline, so the notice is saved in the same transaction: a
+      // recovered attempt tells the agent the same instead of following again.
+      job.main = turnMain(
+        job.follow,
+        safePoint,
+        turn.state.main,
+        followed.main,
+      );
+      const finished: TurnState = {
+        followed: true,
+        ...(job.main && {
+          main: {
+            ...job.main,
+            ...(job.main.conflictPaths && {
+              conflictPaths: job.main.conflictPaths.slice(0, 1000),
+            }),
+          },
+        }),
+        ...(current &&
+          current.status !== "done" &&
+          status && {
+            update: {
+              ...current,
+              status,
+              conflicts: r?.conflictPaths?.slice(0, 1000),
+            },
+          }),
+      };
+      if (r) {
+        await turn.saveWith(finished, () =>
+          evidence({ follow: r, turn: finished }),
+        );
+        const line = followLine(r);
+        if (line) progress(line, r.status === "failed" ? "error" : "event");
+      } else await turn.save(finished);
+    } else
+      job.main = turnMain(job.follow, undefined, turn.state.main, job.main);
     let { state, error: environmentError } = light
       ? {
           state: await runtime.checkout(
@@ -680,6 +780,55 @@ async function runTurn(
  * reuse it: the same provider, and for a review or integration the exact
  * revision it was run against.
  */
+/**
+ * The turn's safe point: how it follows main, and the update it resumes.
+ * Once the safe point finished, or model work began, a recovered attempt
+ * only finishes this turn's own pending update, locally (`resolve`), and
+ * otherwise doesn't follow at all: following a newer main then could leave
+ * conflicts no agent run is left to resolve.
+ */
+export function turnFollow(
+  follow: Job["follow"],
+  state: TurnState,
+): { follow: FollowJob; resume?: FollowUpdate } | undefined {
+  if (!follow || follow.code === "skip") return;
+  const own = state.update;
+  const resume =
+    own && (own.status === "merging" || own.status === "conflicted")
+      ? own
+      : undefined;
+  const begun = !!(state.followed || state.provider || state.native);
+  if (!begun) return { follow, ...(resume && { resume }) };
+  if (!resume) return;
+  return { follow: { ...follow, code: "resolve" }, resume };
+}
+
+/**
+ * context.main for the turn: what this attempt's safe point found, or, for a
+ * recovered attempt that didn't follow again, what the first one told the
+ * agent (its follow report already moved the agent's baseline). Finishing
+ * the turn's own update locally only changes the status.
+ */
+export function turnMain(
+  follow: Job["follow"],
+  safePoint: ReturnType<typeof turnFollow>,
+  told: MainContext | undefined,
+  fresh: MainContext | undefined,
+): MainContext | undefined {
+  if (!told || !follow || follow.code === "skip") return fresh;
+  if (!safePoint) return told;
+  if (safePoint.follow.code !== "resolve" || follow.code === "resolve")
+    return fresh;
+  if (!fresh) return told;
+  const { conflictPaths: _c, error: _e, heldBy: _h, ...movement } = told;
+  return {
+    ...movement,
+    status: fresh.status,
+    ...(fresh.conflictPaths?.length && { conflictPaths: fresh.conflictPaths }),
+    ...(fresh.error && { error: fresh.error }),
+  };
+}
+
 export function savedProviderRun(
   state: TurnState,
   e: { harness: "codex" | "claude"; kind: Job["execution"]["kind"] },
@@ -847,7 +996,7 @@ async function checkAndFix(
       e.editable &&
       changed &&
       state.definition.refresh &&
-      !(await runtime.mergeHead(id)) &&
+      !(await runtime.merging(id)) &&
       state.status === "ready" &&
       !stopped()
     ) {

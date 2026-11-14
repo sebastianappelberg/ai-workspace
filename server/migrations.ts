@@ -4,6 +4,7 @@
 import { existsSync, rmSync } from "node:fs";
 import { eventData, eventRetentionMs, type Store } from "./store.ts";
 import { canonicalJson } from "./validation.ts";
+import { definitionHash } from "./follow-machine.ts";
 
 export type Migration = (store: Store) => void;
 export const migrations: Migration[] = [
@@ -247,6 +248,54 @@ export const migrations: Migration[] = [
           ...d,
           workspaceOrigin: latest.workspaceOrigin,
         });
+    }
+  },
+  // 11. Sessions follow their project's environment definition unless they
+  // tuned their own. A copy that differs only because the project moved on
+  // (a stale copy from when the session was created) adopts the project's at
+  // the next safe point; one this session tuned keeps it, marked as local.
+  (store) => {
+    for (let offset = 0; ; offset += 500) {
+      const rows = store.list("environments", { limit: 500, offset });
+      for (const environment of rows) {
+        if (environment.definitionBasis !== undefined) continue;
+        const p = store.get("projects", environment.projectId);
+        if (!p || p.scope === "workspace") continue;
+        const basis = definitionHash(p.definition);
+        if (
+          canonicalJson(environment.definition) === canonicalJson(p.definition)
+        ) {
+          store.put("environments", { ...environment, definitionBasis: basis });
+          continue;
+        }
+        const attempted = store
+          .all("executions", { sessionId: environment.sessionId })
+          .some(
+            (e) =>
+              (e.turn as { attempts?: unknown[] } | undefined)?.attempts
+                ?.length,
+          );
+        const savedHere = p.tuned?.sessionId === environment.sessionId;
+        const tuned = attempted || !!environment.validation || savedHere;
+        store.put("environments", {
+          ...environment,
+          ...(tuned
+            ? {
+                definitionBasis: basis,
+                localDefinition: {
+                  by:
+                    environment.validation?.by === "owner" ||
+                    (savedHere && p.tuned?.by === "owner")
+                      ? "owner"
+                      : "agent",
+                  at: environment.updatedAt,
+                },
+              }
+            : // Never adopted: the next safe point adopts the project's.
+              { definitionBasis: "" }),
+        });
+      }
+      if (rows.length < 500) break;
     }
   },
 ];

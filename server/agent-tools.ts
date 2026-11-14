@@ -56,17 +56,64 @@ export async function runTool(
         ),
       };
     case "resolve_conflicts": {
+      // A Build turn, or a draft PR's resolving step, that owns a conflicted
+      // update to main (saved in its turn state when it started).
+      const update =
+        (e.kind === "turn" ||
+          (e.kind === "repair" && job.follow?.code === "resolve")) &&
+        turn.state.update?.status === "conflicted"
+          ? turn.state.update
+          : undefined;
       ensure(
-        e.kind === "integration" &&
-          job.delivery?.mode === "merge_main" &&
+        (update ||
+          (e.kind === "integration" && job.delivery?.mode === "merge_main")) &&
           e.editable &&
           !state.session.readOnly &&
           state.session.writer === "agent" &&
           state.session.activeExecutionId === e.id,
-        "Only the active main integration can resolve conflicts",
+        "Only the active main integration, or a Build turn updating to main, can resolve conflicts",
         409,
       );
-      return { body: await runtime.resolveMergeConflicts(s.id, b.paths) };
+      const resolved = await runtime.resolveMergeConflicts(s.id, b.paths);
+      if (!update || resolved.conflicts.length) return { body: resolved };
+      // The update lands as its own checkpoint, apart from the owner's
+      // request; changed dependencies rerun setup.
+      const landed = await runtime.finishUpdate(
+        s.id,
+        update.branch,
+        update,
+        update.conflicts ?? b.paths,
+      );
+      if (landed) {
+        await app(
+          "evidence",
+          {
+            leaseToken: lease,
+            environment: environmentReport(runtime.state(s.id)!),
+            follow: {
+              repositoryId: s.repositoryId ?? "",
+              branch: update.branch,
+              status: "current",
+              seenRevision: landed.baseRevision,
+              revision: landed.baseRevision,
+              moved: {
+                from: update.oldBase,
+                to: landed.baseRevision,
+                commits: landed.update.commits,
+              },
+              reported: true,
+              at: new Date().toISOString(),
+              checkpoints: [landed],
+            },
+          },
+          e.id,
+        );
+        await turn.save({
+          update: { ...update, status: "done", conflicts: [] },
+        });
+        record({ kind: "event", title: landed.label });
+      }
+      return { body: { ...resolved, ...(landed && { committed: landed }) } };
     }
     // Workspace sessions read and act on the owner's other projects; the
     // application checks the lease, the action and the turn's permissions.

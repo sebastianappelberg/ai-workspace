@@ -14,6 +14,7 @@ import {
   fstatSync,
   readSync,
   statfsSync,
+  statSync,
   constants,
 } from "node:fs";
 import { cp, rm } from "node:fs/promises";
@@ -43,10 +44,12 @@ import type {
   Project,
   PreviewState,
   StartupTiming,
+  CheckpointUpdate,
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
+import { gitPlan, type GitFacts, type GitPlan } from "./follow-machine.ts";
 import {
-  hostGitEnvironment,
+  localGitEnvironment,
   remoteGit,
   remoteGitError,
 } from "./git-credentials.ts";
@@ -164,6 +167,68 @@ export const projectVolume = (
   snapshot: string,
   name: string,
 ) => `workbench-project-${idSchema.parse(projectId)}-${snapshot}-data-${name}`;
+/** What following the default branch did at one safe point. */
+export interface FollowResult {
+  plan: GitPlan;
+  status: "current" | "conflicted" | "deferred" | "rewritten";
+  /** The base before, and the main commit followed. */
+  from: string;
+  to: string;
+  /** Main commits new to the session. */
+  commits: number;
+  moved?: boolean;
+  /** A rebase onto a rewritten main left these conflicts. */
+  rebasing?: boolean;
+  conflicts: string[];
+  /**
+   * The update left conflicted in the checkout, also one an earlier turn
+   * started: the active turn saves it so resolve_conflicts can finish it.
+   */
+  pending?: FollowUpdate;
+  checkpoints: {
+    revision: string;
+    label: string;
+    baseRevision?: string;
+    update?: CheckpointUpdate;
+  }[];
+}
+/** An update to main that moves the checkout, as a turn saves it (TurnState.update). */
+export interface FollowUpdate {
+  kind: "merge" | "rebase";
+  mainRevision: string;
+  /** HEAD before the update; for a rebase, also kept under refs/workbench/followed/*. */
+  before: string;
+  /** The session's base before the update. */
+  oldBase: string;
+}
+/** "Updated to main a1b2c3d (+7 commits)". */
+export const followLabel = (branch: string, main: string, commits: number) =>
+  `Updated to ${branch} ${main.slice(0, 7)} (+${commits} commit${commits === 1 ? "" : "s"})`;
+/** "Rebased onto rewritten main a1b2c3d". */
+export const rebaseLabel = (branch: string, main: string) =>
+  `Rebased onto rewritten ${branch} ${main.slice(0, 7)}`;
+/** Manifests and lockfiles whose change means installed dependencies are stale. */
+const dependencyFiles =
+  /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile(\.lock)?|go\.(mod|sum)|Cargo\.(toml|lock)|Gemfile(\.lock)?|composer\.(json|lock)|mix\.lock|pom\.xml|build\.gradle(\.kts)?)$/;
+/** Whether changed paths make the session's setup stale. */
+export function dependencyChange(
+  definition: EnvironmentDefinition,
+  changed: string[],
+) {
+  if (!definition.setup) return false;
+  const inputs = definition.setupCache?.inputs ?? [];
+  return changed.some((p) => inputs.includes(p) || dependencyFiles.test(p));
+}
+/**
+ * Flags for every host-side diff that reads the session's work tree: no
+ * external diff or textconv drivers, and no look inside nested repositories,
+ * whose session-controlled config (clean filters) would run on the host.
+ */
+export const safeDiff = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--ignore-submodules=dirty",
+];
 export class Runtime {
   private transferStop = new AbortController();
   cancelTransfers() {
@@ -269,6 +334,11 @@ export class Runtime {
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        // Never descend into nested repositories (fetches, checkouts, resets).
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "fetch.recurseSubmodules=false",
         // Windows files carry no executable bit; as Git's own Windows default,
         // keep recorded modes instead of committing every script as 100644.
         ...(process.platform === "win32" ? ["-c", "core.filemode=false"] : []),
@@ -278,7 +348,13 @@ export class Runtime {
         "user.email=workspace@localhost",
         ...args,
       ],
-      { input, env: hostGitEnvironment(this.directory(id)) },
+      {
+        input,
+        env: localGitEnvironment(
+          this.directory(id),
+          gitSubcommand(args) === "fetch",
+        ),
+      },
     );
   }
   mirror(remote: string) {
@@ -445,7 +521,7 @@ export class Runtime {
       ) {
         if (!existsSync(resolve(repo, "README.md")))
           writeFileSync(resolve(repo, "README.md"), "# Session workspace\n");
-        await this.git(id, ["add", "--all"]);
+        await this.stageAll(id);
         await this.git(id, [
           "commit",
           "--allow-empty",
@@ -533,8 +609,14 @@ export class Runtime {
     phase: PreparePhase = () => {},
     { fullPreviewWait = false, deferPreview = false } = {},
   ) {
+    // A ready runtime whose compiled preview was built from another tree
+    // (following main moved the code, for example) rebuilds it below.
+    let stalePreview = false;
     const prepared = await this.lock(session.id, async () => {
       const id = session.id;
+      // An update an interruption cut short makes setup stale before it runs.
+      if (this.state(id)?.baseRevision)
+        await this.settleUpdate(id).catch(() => {});
       let state = this.state(id);
       if (state?.status === "ready") {
         const alive = await this.run("docker", [
@@ -550,10 +632,22 @@ export class Runtime {
         ) {
           const cache = await this.setupCache(id, project.id, state.definition);
           const done = resolve(this.directory(id), "setup.done");
+          // Following main changed dependency files: setup runs again.
           const setupChanged =
-            cache &&
-            (!existsSync(done) || readFileSync(done, "utf8") !== cache);
+            (!!state.definition.setup &&
+              existsSync(resolve(this.directory(id), "setup.stale"))) ||
+            (cache &&
+              (!existsSync(done) || readFileSync(done, "utf8") !== cache));
           if (!setupChanged) {
+            const d = state.definition;
+            const tree =
+              d.refresh && d.refreshOnPrepare !== false && state.previewTree
+                ? await this.workTree(id)
+                : undefined;
+            if (tree && tree !== state.previewTree) {
+              stalePreview = true;
+              return state;
+            }
             if (state.preview?.status === "starting")
               this.resumePreviewCheck(id);
             return state;
@@ -853,9 +947,12 @@ export class Runtime {
         await engineData;
         const cache = await this.setupCache(id, project.id, definition);
         const done = resolve(this.directory(id), "setup.done");
+        const stale = resolve(this.directory(id), "setup.stale");
         if (
           definition.setup &&
-          (!existsSync(done) || (cache && readFileSync(done, "utf8") !== cache))
+          (!existsSync(done) ||
+            existsSync(stale) ||
+            (cache && readFileSync(done, "utf8") !== cache))
         ) {
           phase("Running setup", definition.setup);
           // An older watching process must not race replacement dependencies.
@@ -888,6 +985,7 @@ export class Runtime {
           }
           if (restored) phase("Reused installed dependencies");
           writeFileSync(done, cache || "done");
+          rmSync(stale, { force: true });
         }
         const seeding = resolve(this.directory(id), "seed.pending");
         if (existsSync(seeding) && definition.seed) {
@@ -948,8 +1046,8 @@ export class Runtime {
           status: state.services.length ? "starting" : "none",
           attempt: randomUUID(),
         };
-        if (!(await this.mergeHead(id))) {
-          await this.git(id, ["add", "--all"]);
+        if (!(await this.merging(id))) {
+          await this.stageAll(id);
           state.previewTree = await this.git(id, ["write-tree"]);
         }
         state.status = "ready";
@@ -990,6 +1088,10 @@ export class Runtime {
         throw error;
       }
     });
+    if (stalePreview) {
+      phase("Rebuilding the preview", prepared.definition.refresh);
+      return this.refreshPreview(session.id);
+    }
     if (!deferPreview && prepared.preview?.status === "starting")
       return this.waitForPreview(session.id);
     return prepared;
@@ -2555,11 +2657,11 @@ export class Runtime {
       if (alive.code || alive.stdout.trim() !== "true")
         return this.save(id, { ...state, status: "sleeping", services: [] });
       ensure(
-        !(await this.mergeHead(id)),
+        !(await this.merging(id)),
         "Resolve merge conflicts before rebuilding the preview",
         409,
       );
-      await this.git(id, ["add", "--all"]);
+      await this.stageAll(id);
       const tree = await this.git(id, ["write-tree"]);
       if (!force && state.previewTree === tree) {
         this.resumePreviewCheck(id);
@@ -2846,46 +2948,106 @@ export class Runtime {
     );
   }
   async checkpoint(id: string, label: string, message?: string) {
-    return this.lock(id, async () => {
-      const merging = await this.mergeHead(id);
-      if ((await this.mergeConflicts(id)).length)
-        return {
-          revision: await this.git(id, ["rev-parse", "HEAD"]),
-          label: "Merge conflicts awaiting resolution",
-        };
-      await this.git(id, ["add", "--all"]);
-      const paths = (
-        await this.git(id, ["diff", "--cached", "--name-only", "-z"])
+    return this.lock(id, () => this.checkpointLocked(id, label, message));
+  }
+  /** `checkpoint` for callers already holding the session lock. */
+  private async checkpointLocked(id: string, label: string, message?: string) {
+    const merging = await this.mergeHead(id);
+    if ((await this.mergeConflicts(id)).length)
+      return {
+        revision: await this.git(id, ["rev-parse", "HEAD"]),
+        label: "Merge conflicts awaiting resolution",
+        baseRevision: this.state(id)?.baseRevision,
+      };
+    await this.stageAll(id);
+    const paths = (
+      await this.git(id, ["diff", "--cached", "--name-only", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    // A new commit is labelled by what changed; otherwise the caller's label
+    // describes the moment, such as the start of the session.
+    if (paths.length || merging) {
+      label = (
+        message ||
+        (paths.length === 1
+          ? `Update ${paths[0]}`
+          : `Update ${paths.length} files`)
       )
-        .split("\0")
-        .filter(Boolean);
-      // A new commit is labelled by what changed; otherwise the caller's label
-      // describes the moment, such as the start of the session.
-      if (paths.length || merging) {
-        label = (
-          message ||
-          (paths.length === 1
-            ? `Update ${paths[0]}`
-            : `Update ${paths.length} files`)
-        )
-          .replace(/[\r\n]/g, " ")
-          .slice(0, 120);
-        await this.git(id, ["commit", "-m", label]);
-      }
-      const revision = await this.git(id, ["rev-parse", "HEAD"]);
-      const state = this.state(id)!;
-      this.save(id, { ...state, revision });
-      return { revision, label };
-    });
+        .replace(/[\r\n]/g, " ")
+        .slice(0, 120);
+      await this.git(id, ["commit", "-m", label]);
+    }
+    const revision = await this.git(id, ["rev-parse", "HEAD"]);
+    const state = this.state(id)!;
+    this.save(id, { ...state, revision });
+    return { revision, label, baseRevision: state.baseRevision };
+  }
+  /**
+   * A merge awaiting resolution: MERGE_HEAD, or unmerged index entries
+   * without it (a rewritten-main replay's conflicts). Staging everything
+   * then would record conflict markers as resolved.
+   */
+  async merging(id: string) {
+    return (
+      !!(await this.mergeHead(id)) || (await this.mergeConflicts(id)).length > 0
+    );
   }
   async revision(id: string) {
-    if (await this.mergeHead(id)) return undefined;
-    await this.git(id, ["add", "--all"]);
+    if (await this.merging(id)) return undefined;
+    await this.stageAll(id);
     const tree = await this.git(id, ["write-tree"]);
     const head = await this.git(id, ["rev-parse", "HEAD^{tree}"]);
     return tree === head
       ? await this.git(id, ["rev-parse", "HEAD"])
       : undefined;
+  }
+  /**
+   * `git add --all` for host-side snapshots, without looking inside nested
+   * repositories: Git checks a dirty gitlink by running status in it, which
+   * would run its session-controlled config (clean filters) on the host.
+   * Recorded gitlinks are left out of the add and updated to their nested
+   * HEAD, read from its files without running Git in it.
+   */
+  private async stageAll(id: string) {
+    const links = [
+      ...new Set(
+        (await this.git(id, ["ls-files", "--stage", "-z"]))
+          .split("\0")
+          .filter((e) => e.startsWith("160000 "))
+          .map((e) => e.slice(e.indexOf("\t") + 1)),
+      ),
+    ];
+    await this.git(id, [
+      "add",
+      "--all",
+      "--",
+      ".",
+      ...links.map((p) => `:(exclude,literal)${p}`),
+    ]);
+    for (const path of links) {
+      const where = resolve(this.repo(id), path);
+      const nested = resolve(where, ".git");
+      if (!existsSync(where)) {
+        await this.git(id, ["update-index", "--force-remove", "--", path]);
+        continue;
+      }
+      if (!existsSync(nested)) {
+        // No longer a nested repository: its files are staged as usual.
+        await this.git(id, ["--literal-pathspecs", "add", "--all", "--", path]);
+        continue;
+      }
+      // Read from files only: any Git command in the nested repository
+      // could run its session-controlled config, such as a partial clone's
+      // lazy fetch through remote.origin.uploadpack.
+      const revision = nestedHead(nested);
+      if (revision)
+        await this.git(id, [
+          "update-index",
+          "--cacheinfo",
+          `160000,${revision},${path}`,
+        ]);
+    }
   }
   async mergeHead(id: string): Promise<string | undefined> {
     const path = resolve(this.directory(id), "git", "MERGE_HEAD");
@@ -2893,45 +3055,667 @@ export class Runtime {
   }
   async mergeConflicts(id: string) {
     return (
-      await this.git(id, ["diff", "--name-only", "--diff-filter=U", "-z"])
+      await this.git(id, [
+        "diff",
+        ...safeDiff,
+        "--name-only",
+        "--diff-filter=U",
+        "-z",
+      ])
     )
       .split("\0")
       .filter(Boolean);
   }
   async mergeMain(id: string, revision: string) {
     ensure(/^[a-f0-9]{40,64}$/.test(revision), "Invalid main revision");
+    return this.lock(id, () => this.mergeLocked(id, revision));
+  }
+  private async mergeLocked(id: string, revision: string) {
+    const pending = await this.mergeHead(id);
+    if (pending)
+      return {
+        mainRevision: pending,
+        conflicts: await this.mergeConflicts(id),
+      };
+    // A rewritten-main replay awaiting resolution (no MERGE_HEAD): its
+    // conflicts are resolved first, on the main it reset to (HEAD); the
+    // merge of `revision` follows once they are.
+    const replay = await this.mergeConflicts(id);
+    if (replay.length) {
+      const head = await this.git(id, ["rev-parse", "HEAD"]);
+      const state = this.state(id)!;
+      if (state.baseRevision !== head)
+        this.save(id, { ...state, baseRevision: head });
+      return { mainRevision: head, conflicts: replay };
+    }
+    ensure(
+      await this.revision(id),
+      "Checkpoint changes before integrating main",
+      409,
+    );
+    const result = await this.gitResult(id, [
+      "-c",
+      "commit.gpgSign=false",
+      "merge",
+      "--no-ff",
+      "--no-commit",
+      revision,
+    ]);
+    const conflicts = await this.mergeConflicts(id);
+    if (result.code !== 0 && !conflicts.length) {
+      // A failure without conflicts leaves nothing half-merged behind.
+      if (await this.mergeHead(id))
+        await this.gitResult(id, ["merge", "--abort"]);
+      throw new Error(redact(result.stderr || result.stdout));
+    }
+    return { mainRevision: revision, conflicts };
+  }
+  /** Whether merging `revision` into HEAD would conflict, without touching the checkout. */
+  async probeMerge(id: string, revision: string) {
+    const r = await this.gitResult(id, [
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "--no-messages",
+      "HEAD",
+      revision,
+    ]);
+    if (r.code > 1) throw new Error(redact(r.stderr || r.stdout));
+    // Output: the tree, then one conflicted path per line until a blank line.
+    const [, ...rest] = r.stdout.split("\n");
+    const end = rest.indexOf("");
+    const conflicts = [
+      ...new Set((end < 0 ? rest : rest.slice(0, end)).filter(Boolean)),
+    ];
+    return { clean: r.code === 0, conflicts };
+  }
+  private async ancestor(id: string, ancestor: string, descendant: string) {
+    return (
+      (
+        await this.gitResult(id, [
+          "merge-base",
+          "--is-ancestor",
+          ancestor,
+          descendant,
+        ])
+      ).code === 0
+    );
+  }
+  /** Paths with unmerged entries, also after a rebase that left conflicts. */
+  private async unmerged(id: string) {
+    return this.mergeConflicts(id);
+  }
+  /**
+   * Moves the session onto the default branch's commit `main`, under the
+   * session lock held once (it is not reentrant). The pure gitPlan decides
+   * how from the facts read here. Nothing is pushed or delivered. Each move
+   * is checkpointed so it can be undone; earlier history stays reachable
+   * under refs/workbench/followed/*.
+   */
+  async follow(
+    id: string,
+    input: {
+      main: string;
+      branch: string;
+      conflicts: "resolve" | "defer";
+      /** Called with the plan before the checkout changes, to save the turn's intent. */
+      intent?: (
+        plan: GitPlan,
+        before: string,
+        base: string,
+      ) => Promise<unknown>;
+      /**
+       * The update this turn saved before an interruption (status merging):
+       * a half-applied one is rolled back to its `before` head and base
+       * first, so the fresh plan below starts from the session's own work.
+       */
+      resume?: FollowUpdate;
+      /** Only finish a pending update; never start one (a draft PR's resolving step). */
+      only?: "continue";
+    },
+  ): Promise<FollowResult> {
+    ensure(/^[a-f0-9]{40,64}$/.test(input.main), "Invalid main revision");
     return this.lock(id, async () => {
-      const pending = await this.mergeHead(id);
-      if (pending)
-        return {
-          mainRevision: pending,
-          conflicts: await this.mergeConflicts(id),
-        };
-      ensure(
-        await this.revision(id),
-        "Checkpoint changes before integrating main",
-        409,
-      );
-      const result = await this.gitResult(id, [
+      // An update an interruption cut short still invalidates setup.
+      await this.settleUpdate(id);
+      try {
+        const result = await this.followLocked(id, {
+          ...input,
+          // The runtime's own record of an update an interruption cut
+          // short, whichever execution started it.
+          resume: this.savedUpdate(id) ?? input.resume,
+        });
+        if (!result.pending) this.forgetUpdate(id);
+        return result;
+      } finally {
+        await this.settleUpdate(id);
+      }
+    });
+  }
+  private async followLocked(
+    id: string,
+    input: Parameters<Runtime["follow"]>[1],
+  ): Promise<FollowResult> {
+    {
+      ensure(this.state(id)?.baseRevision, "The session has no checkout yet");
+      const checkpoints: FollowResult["checkpoints"] = [];
+      let pendingHead = await this.mergeHead(id);
+      let pendingConflicts = await this.unmerged(id);
+      const resumed = input.resume
+        ? await this.resumeUpdate(
+            id,
+            input.resume,
+            !!pendingHead || pendingConflicts.length > 0,
+          )
+        : undefined;
+      if (resumed?.landed) {
+        const u = input.resume!;
+        const commits =
+          u.kind === "merge"
+            ? await this.count(id, u.oldBase, u.mainRevision)
+            : 0;
+        checkpoints.push({
+          revision: resumed.landed,
+          label:
+            u.kind === "merge"
+              ? followLabel(input.branch, u.mainRevision, commits)
+              : rebaseLabel(input.branch, u.mainRevision),
+          baseRevision: u.mainRevision,
+          update: {
+            branch: input.branch,
+            from: u.oldBase,
+            to: u.mainRevision,
+            commits,
+            kind: "after",
+          },
+        });
+      }
+      if (resumed?.rolledBack) {
+        pendingHead = await this.mergeHead(id);
+        pendingConflicts = await this.unmerged(id);
+      }
+      const state = this.state(id)!;
+      const M = input.main;
+      const base = state.baseRevision!;
+      // A rebase whose replay finished before the interruption lands now.
+      const pending =
+        !!pendingHead || pendingConflicts.length > 0 || !!resumed?.replayed;
+      if (!pending && !(await this.revision(id)))
+        checkpoints.push(
+          await this.checkpointLocked(id, "Before updating to main"),
+        );
+      const head = await this.git(id, ["rev-parse", "HEAD"]);
+      const [headTree, baseTree] = (
+        await this.git(id, ["rev-parse", `${head}^{tree}`, `${base}^{tree}`])
+      ).split("\n");
+      const facts: GitFacts = {
+        pendingMerge: pending,
+        mainContained: await this.ancestor(id, M, head),
+        headIsAncestor: await this.ancestor(id, head, M),
+        baseIsAncestor: await this.ancestor(id, base, M),
+        ownChanges: headTree !== baseTree,
+        conflicts: input.conflicts,
+      };
+      let plan = gitPlan(facts);
+      let probed: string[] = [];
+      if (plan === "probe") {
+        const probe = await this.probeMerge(id, M);
+        probed = probe.conflicts;
+        plan = gitPlan({ ...facts, mergeClean: probe.clean });
+      }
+      const commits = facts.baseIsAncestor
+        ? Number(await this.git(id, ["rev-list", "--count", `${base}..${M}`]))
+        : 0;
+      const label = followLabel(input.branch, M, commits);
+      const update = (kind: "before" | "after") => ({
+        branch: input.branch,
+        from: base,
+        to: M,
+        commits,
+        kind,
+      });
+      const result = (
+        status: FollowResult["status"],
+        extra: Partial<FollowResult> = {},
+      ): FollowResult => ({
+        plan,
+        status,
+        from: base,
+        to: M,
+        commits,
+        checkpoints,
+        conflicts: [],
+        ...extra,
+      });
+      /** The code now holds M: the base follows, and changed dependencies rerun setup. */
+      const landed = async (moved: boolean) => {
+        const revision = await this.git(id, ["rev-parse", "HEAD"]);
+        this.save(id, { ...this.state(id)!, revision, baseRevision: M });
+        if (moved) {
+          await this.invalidateSetup(id, head);
+          checkpoints.push({
+            revision,
+            label,
+            baseRevision: M,
+            update: update("after"),
+          });
+        }
+        return revision;
+      };
+      const keep = () =>
+        this.git(id, [
+          "update-ref",
+          `refs/workbench/followed/${head.slice(0, 12)}`,
+          head,
+        ]);
+      if (input.only === "continue" && plan !== "continue")
+        return result("current");
+      switch (plan) {
+        case "continue": {
+          // The update pending in the checkout, also one an earlier turn
+          // started. A rebase leaves conflicts without MERGE_HEAD on the
+          // rewritten main it reset to, which is HEAD; an interruption may
+          // have come before it saved that main as the base.
+          const target = pendingHead ?? head;
+          const own =
+            input.resume &&
+            input.resume.mainRevision === target &&
+            input.resume;
+          const pendingUpdate: FollowUpdate = {
+            kind: pendingHead ? "merge" : "rebase",
+            mainRevision: target,
+            before: own ? own.before : head,
+            oldBase: own ? own.oldBase : base,
+          };
+          if (!pendingHead && base !== target) {
+            this.save(id, { ...this.state(id)!, baseRevision: target });
+          }
+          if (pendingConflicts.length)
+            return result("conflicted", {
+              to: pendingUpdate.mainRevision,
+              conflicts: pendingConflicts,
+              pending: pendingUpdate,
+              ...(!pendingHead && { rebasing: true }),
+            });
+          // Every conflict was resolved: the pending update lands now.
+          const landed = await this.landUpdate(
+            id,
+            input.branch,
+            pendingUpdate,
+            [],
+          );
+          checkpoints.push(landed);
+          return result("current", {
+            from: pendingUpdate.oldBase,
+            to: pendingUpdate.mainRevision,
+            commits: landed.update.commits,
+            moved: true,
+          });
+        }
+        case "none":
+          // Main is already part of the session (an earlier merge or
+          // publication); the base only ever moves forward along main. A
+          // checkout exactly at M is based on M whatever came before.
+          if (base !== M && (facts.baseIsAncestor || head === M))
+            await landed(false);
+          return result("current");
+        case "rewritten":
+          return result("rewritten");
+        case "deferred":
+          return result("deferred", { conflicts: probed });
+      }
+      await input.intent?.(plan, head, base);
+      this.markUpdate(id, head);
+      if (plan === "merge" || plan === "rebase")
+        this.saveUpdate(id, {
+          kind: plan,
+          mainRevision: M,
+          before: head,
+          oldBase: base,
+        });
+      if (plan === "fast-forward") {
+        await this.git(id, ["merge", "--ff-only", M]);
+        await landed(true);
+        return result("current", { moved: true });
+      }
+      if (plan === "reset") {
+        await keep();
+        await this.git(id, ["reset", "--keep", M]);
+        await landed(true);
+        return result("current", { moved: true });
+      }
+      checkpoints.push({
+        revision: head,
+        label: "Before updating to main",
+        baseRevision: base,
+        update: update("before"),
+      });
+      const pendingUpdate = (kind: FollowUpdate["kind"]): FollowUpdate => ({
+        kind,
+        mainRevision: M,
+        before: head,
+        oldBase: base,
+      });
+      if (plan === "merge") {
+        const { conflicts } = await this.mergeLocked(id, M);
+        if (conflicts.length) {
+          // The files on disk moved even though the merge waits.
+          await this.invalidateSetup(id, head);
+          return result("conflicted", {
+            conflicts,
+            pending: pendingUpdate("merge"),
+          });
+        }
+        await this.git(id, [
+          "-c",
+          "commit.gpgSign=false",
+          "commit",
+          "-m",
+          label,
+        ]);
+        await landed(true);
+        return result("current", { moved: true });
+      }
+      // rebase: main was rewritten under the session's own changes, which
+      // are reapplied on top of the new main.
+      // The session's net change as one commit on its old base, replayed on
+      // the new main with Git's three-way merge (old base as merge base).
+      const squash = await this.git(id, [
         "-c",
         "commit.gpgSign=false",
-        "merge",
-        "--no-ff",
-        "--no-commit",
-        revision,
+        "commit-tree",
+        `${head}^{tree}`,
+        "-p",
+        base,
+        "-m",
+        "Session changes",
       ]);
-      const conflicts = await this.mergeConflicts(id);
-      ensure(
-        result.code === 0 || conflicts.length,
-        redact(result.stderr || result.stdout),
-      );
-      return { mainRevision: revision, conflicts };
+      await keep();
+      await this.git(id, ["reset", "--hard", M]);
+      const applied = await this.gitResult(id, [
+        "cherry-pick",
+        "--no-commit",
+        squash,
+      ]);
+      const conflicts = await this.unmerged(id);
+      if (applied.code !== 0 && !conflicts.length) {
+        await this.gitResult(id, ["cherry-pick", "--abort"]);
+        await this.git(id, ["reset", "--hard", head]);
+        throw new Error(
+          redact(
+            applied.stderr || "The session's changes could not be reapplied",
+          ),
+        );
+      }
+      const rebased = rebaseLabel(input.branch, M);
+      this.save(id, { ...this.state(id)!, baseRevision: M });
+      await this.invalidateSetup(id, head);
+      if (conflicts.length)
+        return result("conflicted", {
+          conflicts,
+          rebasing: true,
+          pending: pendingUpdate("rebase"),
+        });
+      await this.commitUpdate(id, rebased);
+      const revision = await this.git(id, ["rev-parse", "HEAD"]);
+      this.save(id, { ...this.state(id)!, revision, baseRevision: M });
+      checkpoints.push({
+        revision,
+        label: rebased,
+        baseRevision: M,
+        update: update("after"),
+      });
+      return result("current", { moved: true });
+    }
+  }
+  /**
+   * The base the agent last knew, for a repository whose application record
+   * has no baseline yet (upstream.reportedRevision). Following main records it
+   * before anything moves the checkout, so an update interrupted before its
+   * report reached the application is still described from there.
+   */
+  followBaseline(id: string, repositoryId: string): string | undefined {
+    const file = resolve(this.directory(id), "follow.baseline.json");
+    if (!existsSync(file)) return;
+    try {
+      const b = JSON.parse(readFileSync(file, "utf8")) as {
+        repositoryId?: string;
+        revision?: string;
+      };
+      if (
+        b.repositoryId === repositoryId &&
+        typeof b.revision === "string" &&
+        /^[a-f0-9]{40,64}$/.test(b.revision)
+      )
+        return b.revision;
+    } catch {
+      /* An unreadable record is treated as absent. */
+    }
+  }
+  keepFollowBaseline(id: string, repositoryId: string, revision: string) {
+    const file = resolve(this.directory(id), "follow.baseline.json");
+    writeFileSync(`${file}.tmp`, JSON.stringify({ repositoryId, revision }));
+    renameSync(`${file}.tmp`, file);
+  }
+  forgetFollowBaseline(id: string) {
+    rmSync(resolve(this.directory(id), "follow.baseline.json"), {
+      force: true,
+    });
+  }
+  /**
+   * The merge or rebase this session's runtime started and has not finished,
+   * saved before the checkout changed, so any later execution (a new turn or
+   * a wake, not only the one that started it) resumes it before a new plan.
+   */
+  savedUpdate(id: string): FollowUpdate | undefined {
+    const file = resolve(this.directory(id), "follow.update.json");
+    if (!existsSync(file)) return;
+    try {
+      const u = JSON.parse(readFileSync(file, "utf8")) as FollowUpdate;
+      const sha = /^[a-f0-9]{40,64}$/;
+      if (
+        (u.kind === "merge" || u.kind === "rebase") &&
+        [u.mainRevision, u.before, u.oldBase].every((r) => sha.test(r))
+      )
+        return {
+          kind: u.kind,
+          mainRevision: u.mainRevision,
+          before: u.before,
+          oldBase: u.oldBase,
+        };
+    } catch {
+      /* An unreadable record is treated as absent. */
+    }
+  }
+  private saveUpdate(id: string, u: FollowUpdate) {
+    const file = resolve(this.directory(id), "follow.update.json");
+    writeFileSync(`${file}.tmp`, JSON.stringify(u));
+    renameSync(`${file}.tmp`, file);
+  }
+  private forgetUpdate(id: string) {
+    rmSync(resolve(this.directory(id), "follow.update.json"), { force: true });
+  }
+  /**
+   * Records, before an update moves files, the checkout setup last saw
+   * (`from`), so its invalidation survives an interruption. An earlier
+   * unsettled record is kept: no setup ran since, so it is still what setup saw.
+   */
+  private markUpdate(id: string, from: string) {
+    const marker = resolve(this.directory(id), "setup.update");
+    if (!existsSync(marker)) writeFileSync(marker, from);
+  }
+  /** Applies a recorded update's setup invalidation, then forgets the record. */
+  private async settleUpdate(id: string) {
+    const marker = resolve(this.directory(id), "setup.update");
+    if (!existsSync(marker)) return;
+    const from = readFileSync(marker, "utf8").trim();
+    try {
+      await this.invalidateSetup(id, from);
+    } catch {
+      // The recorded commit is unreadable: rerunning setup is the safe side.
+      if (this.state(id)?.definition?.setup)
+        writeFileSync(resolve(this.directory(id), "setup.stale"), "");
+    }
+    rmSync(marker, { force: true });
+  }
+  /**
+   * Commits a landing update. A merge always commits (it records main as a
+   * parent); a replay whose changes main already holds, or whose conflicts
+   * were all resolved to main's side, changes nothing: it lands on main
+   * itself, with no commit.
+   */
+  private async commitUpdate(id: string, label: string) {
+    if (!(await this.mergeHead(id))) {
+      await this.stageAll(id);
+      if (
+        (await this.gitResult(id, ["diff", "--cached", "--quiet"])).code === 0
+      )
+        return;
+    }
+    await this.git(id, ["-c", "commit.gpgSign=false", "commit", "-m", label]);
+  }
+  private async count(id: string, from: string, to: string) {
+    if (!(await this.ancestor(id, from, to))) return 0;
+    return Number(
+      await this.git(id, ["rev-list", "--count", `${from}..${to}`]),
+    );
+  }
+  /**
+   * Marks setup stale when dependency manifests on disk differ from `from`
+   * (the checkout setup last saw before an update), so preparation reruns
+   * it. Extra paths count as changed too: conflicted files setup may have
+   * read with markers in them.
+   */
+  private async invalidateSetup(
+    id: string,
+    from: string,
+    extra: string[] = [],
+  ) {
+    const definition = this.state(id)?.definition;
+    if (!definition) return;
+    const changed = (
+      await this.git(id, ["diff", ...safeDiff, "--name-only", "-z", from, "--"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    if (dependencyChange(definition, [...changed, ...extra]))
+      writeFileSync(resolve(this.directory(id), "setup.stale"), "");
+  }
+  /**
+   * Resumes an update this turn saved before an interruption, when nothing
+   * is pending in the checkout to continue:
+   * - a merge or rebase that already committed has landed (its base is
+   *   saved if it wasn't yet);
+   * - a rebase stopped after resetting to the new main: if its replay
+   *   finished (the new base is saved), it lands; otherwise the checkout
+   *   goes back to the session's own head, kept under
+   *   refs/workbench/followed/*, and its old base, for a fresh plan.
+   * Any other HEAD is left alone: work after the update is never undone.
+   */
+  private async resumeUpdate(id: string, u: FollowUpdate, pending: boolean) {
+    if (pending) return;
+    const head = await this.git(id, ["rev-parse", "HEAD"]);
+    if (head === u.before) return;
+    const state = this.state(id)!;
+    const parents = (
+      await this.git(id, ["rev-list", "--parents", "-n", "1", head])
+    ).split(" ");
+    const committed =
+      u.kind === "merge"
+        ? parents[1] === u.before && parents[2] === u.mainRevision
+        : parents.length === 2 &&
+          parents[1] === u.mainRevision &&
+          state.baseRevision === u.mainRevision;
+    if (committed) {
+      if (state.baseRevision !== u.mainRevision) {
+        this.save(id, {
+          ...state,
+          revision: head,
+          baseRevision: u.mainRevision,
+        });
+        await this.invalidateSetup(id, u.before);
+      }
+      return { landed: head };
+    }
+    if (u.kind !== "rebase" || head !== u.mainRevision) return;
+    if (state.baseRevision === u.mainRevision) return { replayed: true };
+    const kept = await this.gitResult(id, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `refs/workbench/followed/${u.before.slice(0, 12)}^{commit}`,
+    ]);
+    const target = kept.code === 0 ? kept.stdout.trim() : u.before;
+    this.markUpdate(id, head);
+    await this.gitResult(id, ["cherry-pick", "--quit"]);
+    await this.git(id, ["reset", "--hard", target]);
+    this.save(id, { ...state, revision: target, baseRevision: u.oldBase });
+    // Setup may have rerun on the half-applied tree.
+    await this.invalidateSetup(id, u.mainRevision);
+    return { rolledBack: true };
+  }
+  /** Commits a pending update whose conflicts are resolved, as its own checkpoint. */
+  private async landUpdate(
+    id: string,
+    branch: string,
+    u: FollowUpdate,
+    resolved: string[],
+  ) {
+    const merged = (await this.mergeHead(id)) ?? u.mainRevision;
+    const commits =
+      u.kind === "merge" ? await this.count(id, u.oldBase, merged) : 0;
+    const label =
+      u.kind === "merge"
+        ? followLabel(branch, merged, commits)
+        : rebaseLabel(branch, merged);
+    await this.stageAll(id);
+    // Setup may have run on the conflicted tree: everything the update
+    // changes, and every resolved file, counts.
+    const head = await this.git(id, ["rev-parse", "HEAD"]);
+    await this.invalidateSetup(id, head, resolved);
+    if (u.before !== head) await this.invalidateSetup(id, u.before);
+    await this.commitUpdate(id, label);
+    const revision = await this.git(id, ["rev-parse", "HEAD"]);
+    this.save(id, { ...this.state(id)!, revision, baseRevision: merged });
+    this.forgetUpdate(id);
+    return {
+      revision,
+      label,
+      baseRevision: merged,
+      update: {
+        branch,
+        from: u.oldBase,
+        to: merged,
+        commits,
+        kind: "after" as const,
+      },
+    };
+  }
+  /**
+   * Lands an update whose conflicts the agent resolved (resolve_conflicts):
+   * the merge, or a rebase's reapplied changes, commit as their own
+   * checkpoint, and changed dependencies rerun setup.
+   */
+  async finishUpdate(
+    id: string,
+    branch: string,
+    update: FollowUpdate,
+    resolved: string[],
+  ) {
+    return this.lock(id, async () => {
+      if ((await this.unmerged(id)).length) return undefined;
+      return this.landUpdate(id, branch, update, resolved);
     });
   }
   async resolveMergeConflicts(id: string, paths: string[]) {
     return this.lock(id, async () => {
-      ensure(await this.mergeHead(id), "No merge is awaiting resolution", 409);
       const conflicts = await this.mergeConflicts(id);
+      // A rebase onto a rewritten main leaves conflicts without MERGE_HEAD.
+      ensure(
+        (await this.mergeHead(id)) || conflicts.length,
+        "No merge is awaiting resolution",
+        409,
+      );
       ensure(
         paths.length && paths.every((p) => conflicts.includes(p)),
         "Select unresolved conflict paths",
@@ -2968,10 +3752,8 @@ export class Runtime {
     const s = this.state(id)!;
     const committed = await this.git(id, [
       "diff",
-      "--no-ext-diff",
-      "--no-textconv",
       // Keep nested session-controlled config out of host-side dirty checks.
-      "--ignore-submodules=dirty",
+      ...safeDiff,
       s.baseRevision,
       "--",
       ".",
@@ -2995,13 +3777,31 @@ export class Runtime {
       revision: s.revision,
     };
   }
-  async restore(id: string, revision: string) {
+  /**
+   * Restores a checkpoint and the base it was taken on, so undoing an update
+   * to main does not show main's changes reversed. An older checkpoint without
+   * a recorded base keeps the current one when it is part of the restored
+   * code, and otherwise takes their common ancestor.
+   */
+  async restore(id: string, revision: string, baseRevision?: string) {
     ensure(/^[a-f0-9]{40,64}$/.test(revision), "Invalid checkpoint revision");
+    ensure(
+      !baseRevision || /^[a-f0-9]{40,64}$/.test(baseRevision),
+      "Invalid base revision",
+    );
     return this.lock(id, async () => {
+      if (await this.mergeHead(id))
+        await this.gitResult(id, ["merge", "--abort"]);
       await this.git(id, ["reset", "--hard", revision]);
       await this.git(id, ["clean", "-fd"]);
       const state = this.state(id)!;
-      return this.save(id, { ...state, revision });
+      let base = state.baseRevision;
+      if (baseRevision) base = baseRevision;
+      else if (base && !(await this.ancestor(id, base, revision))) {
+        const common = await this.gitResult(id, ["merge-base", revision, base]);
+        if (!common.code && common.stdout.trim()) base = common.stdout.trim();
+      }
+      return this.save(id, { ...state, revision, baseRevision: base });
     });
   }
   /**
@@ -3105,8 +3905,8 @@ export class Runtime {
    * nothing during a merge.
    */
   async workTree(id: string) {
-    if (await this.mergeHead(id)) return;
-    await this.git(id, ["add", "--all"]);
+    if (await this.merging(id)) return;
+    await this.stageAll(id);
     return this.git(id, ["write-tree"]);
   }
   /** What a test run depends on: the definition, the code and installed setup. */
@@ -3238,4 +4038,72 @@ export class Runtime {
       return this.state(id);
     });
   }
+}
+
+/**
+ * The commit a nested repository's HEAD names, read from its files alone:
+ * a `.git` file's gitdir, a worktree's commondir, loose and packed refs.
+ * No Git command runs, so none of that repository's config does either.
+ * Unreadable or unusual layouts (such as reftable) give undefined.
+ */
+export function nestedHead(dotGit: string): string | undefined {
+  const oid = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+  const text = (path: string) => {
+    try {
+      const stat = statSync(path);
+      return stat.isFile() && stat.size < 1 << 16
+        ? readFileSync(path, "utf8")
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  let gitDir = dotGit;
+  try {
+    if (statSync(dotGit).isFile()) {
+      const link = /^gitdir: *(.+?)\r?$/m.exec(text(dotGit) ?? "")?.[1];
+      if (!link) return undefined;
+      gitDir = resolve(dirname(dotGit), link);
+    }
+  } catch {
+    return undefined;
+  }
+  const common = text(resolve(gitDir, "commondir"))?.trim();
+  const commonDir = common ? resolve(gitDir, common) : gitDir;
+  const packed = () => {
+    const refs = new Map<string, string>();
+    for (const line of (text(resolve(commonDir, "packed-refs")) ?? "").split(
+      "\n",
+    )) {
+      const [value, name] = line.trim().split(" ");
+      if (name && oid.test(value)) refs.set(name, value);
+    }
+    return refs;
+  };
+  let value = text(resolve(gitDir, "HEAD"))?.trim();
+  for (let depth = 0; value && depth < 5; depth++) {
+    if (oid.test(value)) return value;
+    const ref = /^ref: *(refs\/\S+)$/.exec(value)?.[1];
+    if (!ref || ref.split("/").some((part) => part === ".." || part === "."))
+      return undefined;
+    value = (
+      text(resolve(gitDir, ref)) ??
+      text(resolve(commonDir, ref)) ??
+      packed().get(ref)
+    )?.trim();
+  }
+  return undefined;
+}
+
+/** The Git subcommand in `args`, past global options such as `-c name=value`. */
+export function gitSubcommand(args: string[]) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-c" || a === "-C" || a === "--git-dir" || a === "--work-tree") {
+      i++;
+      continue;
+    }
+    if (!a.startsWith("-")) return a;
+  }
+  return undefined;
 }

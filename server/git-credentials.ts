@@ -23,6 +23,21 @@ export const hostGitEnvironment = (home: string, token?: string) => ({
   GIT_TERMINAL_PROMPT: "0",
   ...(token === undefined ? {} : { DELIVERY_TOKEN: token }),
 });
+/**
+ * Host-side Git on a session's (or a read's) local repository. Merges,
+ * probes and replays of gitlinks open nested repositories the session
+ * controls: a partial clone among them would lazily fetch a missing commit
+ * through its own remote.origin.uploadpack, a transport, or an ssh command.
+ * No object is fetched lazily, and no transport may run, except the local
+ * one an explicit `fetch` (`allowFetch`) needs, with submodule recursion off.
+ */
+export const localGitEnvironment = (home: string, allowFetch = false) => ({
+  ...hostGitEnvironment(home),
+  // Git 2.44+: never fetch missing objects on demand.
+  GIT_NO_LAZY_FETCH: "1",
+  // Every Git: overrides any protocol.*.allow config, nested ones included.
+  GIT_ALLOW_PROTOCOL: allowFetch ? "file" : "none",
+});
 // Remote Git on the host with the delivery token: no hooks, no redirects, no
 // prompts. Callers decide what a failure means; remoteGitError explains it.
 export const remoteGit = (

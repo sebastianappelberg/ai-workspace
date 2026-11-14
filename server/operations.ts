@@ -216,11 +216,17 @@ export function createOperations(store: Store, domain: Domain) {
         op.projectId,
         op.sessionId,
       );
+      // Waking the environment is a safe point to follow the default branch.
+      const follow =
+        op.kind === "prepare" || op.kind === "reset-data"
+          ? domain.followFor(s, "wake")
+          : undefined;
       return {
         operation: claimed,
         session: s,
         project: store.require("projects", op.projectId),
         environment: env(op.sessionId),
+        ...(follow && { follow }),
       };
     }
   }
@@ -415,6 +421,7 @@ export function createOperations(store: Store, domain: Domain) {
         },
       });
       store.event("project.updated", { id: p.id }, p.id);
+      domain.markDefinition(s, definition, "owner");
       return;
     }
     const session = store.require("sessions", s.id);

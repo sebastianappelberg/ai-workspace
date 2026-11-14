@@ -49,6 +49,7 @@ import {
   type Output,
   type Parsed,
   repositoryRetrySchema,
+  turnStateSchema,
 } from "./protocol.ts";
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
@@ -829,17 +830,22 @@ export function createApp(
     domain.project(s.projectId, owner(c));
     const r = await call(s, "configure", { definition: b.definition });
     const value = store.transaction(() => {
-      const value = store.put("environments", {
+      store.put("environments", {
         ...env(s),
         ...r,
         definition: b.definition,
       });
+      domain.markDefinition(s, b.definition, "owner");
       domain.invalidate(s);
       event(s, "environment.configured", { id: s.id });
-      return value;
+      return env(s);
     });
     if (!b.saveProject) return c.json(value);
-    if (b.flag) return c.json(actions.flagForProject(s, b.flag.reason));
+    if (b.flag) {
+      const flagged = actions.flagForProject(s, b.flag.reason);
+      domain.markDefinition(s, b.definition, "owner");
+      return c.json(flagged);
+    }
     // The project changes only once the definition proves itself.
     actions.proveForProject(s);
     return c.json(env(s), 202);
@@ -1054,9 +1060,16 @@ export function createApp(
     const cp = store.get("checkpoints", c.req.param("checkpoint"));
     ensure(cp?.sessionId === s.id, "Checkpoint not found", 404);
     await call(s, "checkpoint", { label: "Before restoring code" });
-    const r = await call(s, "restore", { revision: cp.revision });
+    const r = await call(s, "restore", {
+      revision: cp.revision,
+      ...(cp.baseRevision && { baseRevision: cp.baseRevision }),
+    });
     store.transaction(() => {
-      store.put("environments", { ...env(s), revision: r.revision });
+      store.put("environments", {
+        ...env(s),
+        revision: r.revision,
+        ...(r.baseRevision && { baseRevision: r.baseRevision }),
+      });
       domain.invalidate(s);
       event(s, "checkpoint.restored", { id: cp.id });
     });
@@ -1681,6 +1694,7 @@ export function createApp(
       }
       // A clone's branch only fills in an unknown one; a merge asks the remote.
       if (b.defaultBranch) learnDefaultBranch(s, b.defaultBranch, false);
+      if (b.follow) learnDefaultBranch(s, b.follow.branch, true);
       if (b.environment) {
         store.put("environments", {
           ...env(s),
@@ -1707,6 +1721,19 @@ export function createApp(
           checkpointId: cp.id,
         });
       }
+      // The turn's notice commits with the baseline its follow report moves.
+      if (b.turn) {
+        const current = store.require("executions", e.id);
+        store.put("executions", {
+          ...current,
+          turn: turnStateSchema.parse({
+            ...domain.turnOf(current),
+            ...b.turn,
+          }),
+        });
+      }
+      // After the environment report, so the base the follow moved stays.
+      if (b.follow) domain.applyFollow(s, b.follow, e.id);
       if (b.systemArtifact) {
         const { stream, ...content } = b.systemArtifact;
         domain.systemArtifact(s, stream, { ...content, executionId: e.id });
@@ -1769,6 +1796,7 @@ export function createApp(
         },
       });
       store.event("project.updated", { id: p.id }, p.id);
+      domain.markDefinition(s, b.definition, "agent");
       // The session's save status follows, replacing an owner's failed save.
       const environment = store.get("environments", s.id);
       if (environment && value.tuned?.validation)
@@ -1784,13 +1812,22 @@ export function createApp(
   );
   worker("operationComplete", (b, id) => {
     previewTargets(b.environment);
-    const { leaseToken, ...outcome } = b;
+    const { leaseToken, follow, ...outcome } = b;
     if (
       outcome.status === "succeeded" &&
       store.get("operations", id)?.kind === "save-data"
     )
       outcome.result = savedDataSchema.parse(outcome.result);
-    return domain.operations.complete(id, leaseToken, outcome);
+    return store.transaction(() => {
+      const result = domain.operations.complete(id, leaseToken, outcome);
+      const op = store.get("operations", id);
+      const s = op && store.get("sessions", op.sessionId);
+      if (follow && s) {
+        learnDefaultBranch(s, follow.branch, true);
+        domain.applyFollow(s, follow);
+      }
+      return result;
+    });
   });
   // A merged session's data replaces the default only while the owner opts in.
   worker("projectData", (saved, id) =>

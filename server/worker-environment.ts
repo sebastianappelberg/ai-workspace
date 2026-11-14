@@ -6,8 +6,10 @@
 import { saveProjectData } from "./data-snapshots.ts";
 import { DomainError, redact } from "./domain-error.ts";
 import { proveDefinition, proveUnchanged } from "./environment-proof.ts";
+import { followMain, recoveryFollow } from "./follow-main.ts";
 import {
   environmentReport,
+  type FollowReport,
   operationInputs,
   workerCalls,
   type OperationJob,
@@ -56,10 +58,25 @@ const handlers: Handlers = {
     return environmentReport(await runtime.configure(session.id, definition));
   },
   async prepareManual({ runtime, githubToken }, target) {
-    const { state, error } = await runtime.prepareManual(
-      target,
-      await githubToken(),
+    const token = await githubToken();
+    // Manual control is granted only after this returns. An update an
+    // interruption left unfinished is recovered now, before the owner
+    // edits: under manual control nothing may reset the checkout.
+    const recovery = recoveryFollow(
+      runtime,
+      { ...target.session, writer: null },
+      undefined,
     );
+    if (recovery)
+      await followMain(runtime, { ...target, follow: recovery }, token, {
+        point: "wake",
+      });
+    if (runtime.savedUpdate(target.session.id))
+      throw new DomainError(
+        "An interrupted update to main could not be finished; retry manual control",
+        409,
+      );
+    const { state, error } = await runtime.prepareManual(target, token);
     return { ...environmentReport(state), error };
   },
   files: ({ runtime }, { session }, { includeIgnored }) =>
@@ -73,8 +90,10 @@ const handlers: Handlers = {
   logs: ({ runtime }, { session }) => runtime.logs(session.id),
   checkpoint: ({ runtime }, { session }, { label }) =>
     runtime.checkpoint(session.id, label),
-  restore: async ({ runtime }, { session }, { revision }) =>
-    environmentReport(await runtime.restore(session.id, revision)),
+  restore: async ({ runtime }, { session }, { revision, baseRevision }) =>
+    environmentReport(
+      await runtime.restore(session.id, revision, baseRevision),
+    ),
   command: ({ runtime }, { session }, { script }) =>
     runtime.exec(session.id, script),
   async interrupt({ interruptSession }, { session }) {
@@ -131,6 +150,7 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
     20_000,
   );
   let outcome: OperationOutcome;
+  let follow: FollowReport | undefined;
   try {
     outcome = await perform();
   } catch (error) {
@@ -145,7 +165,7 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
   }
   await app(
     "operationComplete",
-    { leaseToken: lease, ...outcome },
+    { leaseToken: lease, ...outcome, ...(follow && { follow }) },
     op.id,
   ).catch((error) =>
     console.error(
@@ -153,6 +173,20 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
     ),
   );
 
+  /** A wake follows the default branch first; conflicts wait for a Build turn. */
+  async function wake(token: string | undefined) {
+    const policy =
+      job.follow && job.follow.code !== "skip"
+        ? job.follow
+        : recoveryFollow(runtime, job.session, job.follow);
+    if (!policy) return;
+    const target = { ...job, follow: policy };
+    const followed = await followMain(runtime, target, token, {
+      point: "wake",
+    });
+    job.environment = target.environment;
+    follow = followed.report;
+  }
   async function perform(): Promise<OperationOutcome> {
     const token = await deps.githubToken();
     switch (op.kind) {
@@ -162,6 +196,7 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
           result: await prepareRepositoryRead(runtime, op.input, token, op.id),
         };
       case "prepare": {
+        await wake(token);
         const { state, error } = await runtime.prepareChecked(job, token);
         return error
           ? { status: "failed", error, environment: environmentReport(state) }
@@ -209,6 +244,7 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
         await terminals.close(id);
         await runtime.sleep(id);
         await runtime.resetData(id);
+        await wake(token);
         const { state, error } = await runtime.prepareChecked(job, token);
         return error
           ? { status: "failed", error, environment: environmentReport(state) }

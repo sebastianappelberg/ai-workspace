@@ -4166,3 +4166,48 @@ button.link {
   overflow-wrap: anywhere;
   user-select: all;
 }
+/* How the session stands with its default branch; it follows by itself. */
+.main-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  max-width: 280px;
+  padding: 0 9px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  background: var(--surface);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.main-chip.warn {
+  border-color: var(--warn);
+  color: var(--ink);
+  background: var(--warn-soft);
+}
+@media (max-width: 900px) {
+  .main-chip {
+    display: none;
+  }
+}
+/* A quiet timeline line where the session followed its default branch. */
+.main-update {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  margin: 4px 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+.checkpoint-tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: normal;
+}

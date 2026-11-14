@@ -5,6 +5,8 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Store, entity } from "../server/store.ts";
+import { definitionHash } from "../server/follow-machine.ts";
+import { turnFollow, turnMain } from "../server/turn.ts";
 import { Domain, DomainError } from "../server/domain.ts";
 import {
   createApp,
@@ -3043,4 +3045,284 @@ test("an authentication failure shows a notice until a later success, however ma
   await pause();
   run("succeeded");
   assert.deepEqual(await notices(), []);
+});
+test("a turn's update notice commits with the follow report that moves the agent's baseline", async () => {
+  const { request, domain, store, project, session } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const job = domain.claim()!;
+  const a = "a".repeat(40),
+    b = "b".repeat(40);
+  const main = {
+    branch: "main",
+    revision: b,
+    since: a,
+    commits: 1,
+    untrustedCommitSubjects: ["Change server"],
+    areas: [{ path: "server/", files: 1 }],
+    status: "updated" as const,
+  };
+  const follow = {
+    repositoryId: "repo",
+    branch: "main",
+    status: "current",
+    seenRevision: b,
+    revision: b,
+    moved: { from: a, to: b, commits: 1 },
+    reported: true,
+    at: "2026-11-13T00:00:00.000Z",
+  };
+  const send = (turn: object) =>
+    request(
+      `/api/worker/executions/${job.execution.id}/evidence`,
+      "POST",
+      { leaseToken: job.execution.leaseToken, follow, turn },
+      { Authorization: "Bearer worker-test-secret" },
+    );
+  // A notice the store can't keep is refused with the report, which then
+  // leaves the baseline where it was.
+  assert.equal((await send({ followed: true, main: { bad: 1 } })).status, 400);
+  assert.equal(
+    store.require("environments", session.id).upstream?.reportedRevision,
+    undefined,
+  );
+  assert.equal((await send({ followed: true, main })).status, 200);
+  assert.equal(
+    store.require("environments", session.id).upstream?.reportedRevision,
+    b,
+  );
+  // The worker's response is lost here: the recovered attempt, from what was
+  // stored, doesn't follow again and tells the agent the same.
+  const saved = domain.turnOf(store.require("executions", job.execution.id));
+  assert.equal(saved.followed, true);
+  assert.equal(turnFollow(job.follow, saved), undefined);
+  assert.deepEqual(
+    turnMain(job.follow, undefined, saved.main, undefined),
+    main,
+  );
+});
+test("claims carry the follow policy, and a follow report records upstream, the update checkpoints and invalidates reviews", async () => {
+  const { request, domain, store, project, session } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const job = domain.claim()!;
+  // The opening message is a Plan turn: it follows, deferring conflicts.
+  assert.deepEqual(job.follow, { code: "follow", conflicts: "defer" });
+  const a = "a".repeat(40),
+    b = "b".repeat(40);
+  store.put("deliveries", {
+    ...entity(),
+    projectId: project.id,
+    sessionId: session.id,
+    requestedBy: "local-owner",
+    mode: "merge_main",
+    status: "blocked",
+    reviewedRevision: a,
+    findings: [],
+    repairs: 0,
+    maxRepairs: 1,
+  });
+  const r = await request(
+    `/api/worker/executions/${job.execution.id}/evidence`,
+    "POST",
+    {
+      leaseToken: job.execution.leaseToken,
+      follow: {
+        repositoryId: "repo",
+        branch: "trunk",
+        status: "current",
+        seenRevision: b,
+        revision: b,
+        moved: { from: a, to: b, commits: 3 },
+        reported: true,
+        at: "2026-11-13T00:00:00.000Z",
+        checkpoints: [
+          {
+            revision: b,
+            label: "Updated to trunk bbbbbbb (+3 commits)",
+            baseRevision: b,
+            update: {
+              branch: "trunk",
+              from: a,
+              to: b,
+              commits: 3,
+              kind: "after",
+            },
+          },
+        ],
+      },
+    },
+    { Authorization: "Bearer worker-test-secret" },
+  );
+  assert.equal(r.status, 200);
+  const environment = store.require("environments", session.id);
+  assert.equal(environment.upstream?.status, "current");
+  assert.equal(environment.upstream?.reportedRevision, b);
+  assert.equal(environment.upstream?.lastUpdate?.commits, 3);
+  assert.equal(environment.baseRevision, b);
+  const cp = store.recent("checkpoints", session.id, 1)[0];
+  assert.equal(cp.update?.kind, "after");
+  assert.equal(cp.baseRevision, b);
+  // The repository learned its default branch from the remote.
+  assert.equal(
+    store.require("projects", project.id).repositories[0].defaultBranch,
+    "trunk",
+  );
+  // Moved code means the reviewed delivery no longer matches.
+  const d = store.all("deliveries", { sessionId: session.id })[0];
+  assert.equal(d.reviewedRevision, undefined);
+});
+test("a draft PR's resolving step that ends without a question but leaves conflicts stays blocked, without an automatic retry", async () => {
+  const { domain, store, project, session } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const j = domain.claim()!;
+  domain.complete(j.execution.id, j.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    upstream: {
+      repositoryId: "repo",
+      branch: "main",
+      status: "conflicted",
+      conflictPaths: ["code.txt"],
+    },
+  });
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const step = domain.claim()!;
+  assert.equal(step.follow?.code, "resolve");
+  domain.complete(step.execution.id, step.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Left them",
+  });
+  const delivery = store.require("deliveries", d.id);
+  assert.equal(delivery.status, "blocked");
+  assert.equal(delivery.autoRetry, undefined);
+  assert.match(delivery.error!, /Conflicts from updating to main remain/);
+  assert.equal(
+    store.all("executions", { sessionId: session.id, status: "queued" }).length,
+    0,
+  );
+});
+test("an owner's own definition marks the session as tuned; returning to the project's clears it", async () => {
+  const { request, store, project, session } = setup();
+  const patch = (definition: object) =>
+    request(`/api/sessions/${session.id}/environment`, "PATCH", { definition });
+  const own = {
+    ...store.require("projects", project.id).definition,
+    test: "x",
+  };
+  assert.equal((await patch(own)).status, 200);
+  assert.equal(
+    store.require("environments", session.id).localDefinition?.by,
+    "owner",
+  );
+  assert.equal(
+    (await patch(store.require("projects", project.id).definition)).status,
+    200,
+  );
+  const environment = store.require("environments", session.id);
+  assert.equal(environment.localDefinition, undefined);
+  assert.equal(
+    environment.definitionBasis,
+    definitionHash(store.require("projects", project.id).definition),
+  );
+});
+test("a draft PR with a conflicted update to main resolves it in a scoped step before its review", async () => {
+  const { domain, store, project, session } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    repositoryId: "repo",
+  });
+  const j = domain.claim()!;
+  domain.complete(j.execution.id, j.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const conflicted = (paths?: string[]) =>
+    store.put("environments", {
+      ...store.require("environments", session.id),
+      upstream: paths
+        ? {
+            repositoryId: "repo",
+            branch: "main",
+            status: "conflicted",
+            conflictPaths: paths,
+          }
+        : { repositoryId: "repo", branch: "main", status: "current" },
+    });
+  conflicted(["code.txt"]);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  assert.equal(d.status, "repairing");
+  const step = domain.claim()!;
+  assert.equal(step.execution.kind, "repair");
+  assert.equal(step.follow?.code, "resolve");
+  assert.match(
+    step.messages.at(-1)!.content,
+    /resolve the merge conflicts left by updating this session to main \(code\.txt\)/,
+  );
+  // Conflicts left unresolved stop the delivery instead of reviewing.
+  domain.complete(step.execution.id, step.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Needs a decision",
+    question: true,
+  });
+  let delivery = store.require("deliveries", d.id);
+  assert.equal(delivery.status, "blocked");
+  assert.match(
+    delivery.error!,
+    /Conflicts from updating to main remain.*code\.txt/,
+  );
+  assert.equal(
+    store.all("executions", { sessionId: session.id, status: "queued" }).length,
+    0,
+  );
+  // A retry runs the resolving step again; once resolved, the review follows.
+  domain.retryDeliveryReview(session.id, "local-owner", "retry-1");
+  const again = domain.claim()!;
+  assert.equal(again.execution.kind, "repair");
+  assert.equal(again.follow?.code, "resolve");
+  conflicted();
+  domain.complete(again.execution.id, again.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Resolved",
+    revision: "c".repeat(40),
+  });
+  delivery = store.require("deliveries", d.id);
+  assert.equal(delivery.status, "reviewing");
+  const review = domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  assert.equal(review.follow?.code, "skip");
 });

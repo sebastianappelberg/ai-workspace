@@ -589,7 +589,12 @@ test("checkpoints are labelled by the commit they create, or by the moment when 
       services: [],
     });
     const start = await r.checkpoint("session", "Session start", "Unused");
-    assert.deepEqual(start, { revision: base, label: "Session start" });
+    // The base the checkpoint was taken on travels with it, so restoring brings it back.
+    assert.deepEqual(start, {
+      revision: base,
+      label: "Session start",
+      baseRevision: base,
+    });
     writeFileSync(resolve(r.repo("session"), "a.txt"), "a");
     const named = await r.checkpoint("session", "After changes", "Add a\nfile");
     assert.equal(named.label, "Add a file");
@@ -2604,5 +2609,76 @@ test("new runtimes and backing services share the worker pids limit", async () =
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("a ready runtime whose preview was built from another tree rebuilds it on preparation", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-stale-preview-"));
+  try {
+    const scripts: string[] = [];
+    let tree = "old-tree";
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "test" },
+      async (cmd, args) => {
+        if (cmd === "docker" && args[0] === "exec" && args[2] === "sh")
+          scripts.push(args[4]);
+        if (cmd === "git")
+          return {
+            code: 0,
+            stdout: args.includes("write-tree")
+              ? tree
+              : args.includes("diff")
+                ? ""
+                : "rev",
+            stderr: "",
+          };
+        return { code: 0, stdout: "true", stderr: "" };
+      },
+    );
+    const definition = {
+      ...defaultDefinition(),
+      start: "",
+      refresh: "build",
+      ports: [],
+    };
+    mkdirSync(r.repo("session"), { recursive: true });
+    mkdirSync(resolve(r.directory("session"), "logs"), { recursive: true });
+    writeFileSync(resolve(r.directory("session"), "setup.done"), "done");
+    r.save("session", {
+      definition,
+      baseRevision: "base",
+      revision: "base",
+      branch: "workbench/session",
+      services: [],
+      generation: 1,
+      status: "ready",
+      previewTree: "old-tree",
+    });
+    const target = {
+      session: { id: "session" } as any,
+      environment: { definition, branch: "workbench/session" } as any,
+      project: { repositories: [] } as any,
+    };
+    // Unchanged tree: the ready runtime is reused as it is.
+    assert.equal((await r.prepareChecked(target)).state.status, "ready");
+    assert.deepEqual(scripts, []);
+    // Following main moved the code: the next preparation rebuilds once.
+    tree = "new-tree";
+    const rebuilt = await r.prepareChecked(target);
+    assert.equal(rebuilt.state.status, "ready", rebuilt.error);
+    assert.deepEqual(scripts, ["build"]);
+    assert.equal(r.state("session")?.previewTree, "new-tree");
+    await r.prepareChecked(target);
+    assert.deepEqual(scripts, ["build"]);
+    // A watching start command (refreshOnPrepare false) needs no rebuild.
+    r.save("session", {
+      ...r.state("session")!,
+      definition: { ...definition, refreshOnPrepare: false },
+    });
+    tree = "newer-tree";
+    await r.prepareChecked(target);
+    assert.deepEqual(scripts, ["build"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

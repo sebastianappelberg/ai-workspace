@@ -117,6 +117,94 @@ test("conflicts can be edited inside the runtime while only the trusted host can
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("an update to main leaves conflicts editable in the runtime, and only the trusted host lands the update", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-follow-boundary-"));
+  const r = new Runtime({ root, repositoryRoot: root, image }),
+    id = "follow-boundary-" + Date.now();
+  const definition = { ...defaultDefinition(), image, ports: [] };
+  const project = {
+    ...entity("follow-project"),
+    ownerId: "owner",
+    name: "Follow",
+    instructions: "",
+    documents: [],
+    repositories: [],
+    definition,
+    lastInteractionAt: new Date().toISOString(),
+  };
+  try {
+    const initial = await r.initialize(id, project);
+    r.save(id, {
+      definition,
+      baseRevision: initial,
+      revision: initial,
+      branch: "workbench/" + id,
+      services: [],
+      generation: 0,
+      status: "new",
+    });
+    writeFileSync(resolve(r.repo(id), "code.txt"), "base\n");
+    const base = await r.checkpoint(id, "Base");
+    r.save(id, { ...r.state(id)!, baseRevision: base.revision });
+    await r.git(id, ["checkout", "-b", "upstream", base.revision]);
+    writeFileSync(resolve(r.repo(id), "code.txt"), "upstream\n");
+    const main = await r.checkpoint(id, "Upstream");
+    await r.git(id, ["checkout", "workbench/" + id]);
+    writeFileSync(resolve(r.repo(id), "code.txt"), "session\n");
+    await r.checkpoint(id, "Session");
+    await r.prepare(
+      {
+        ...entity(id),
+        projectId: project.id,
+        ownerId: "owner",
+        title: "Follow main",
+        model: {
+          harness: "codex" as const,
+          model: "fixture",
+          effort: "high" as const,
+        },
+        readOnly: false,
+        writer: null,
+        status: "idle" as const,
+        lastInteractionAt: new Date().toISOString(),
+        panelRevision: 0,
+        contextDocumentIds: [],
+      },
+      {
+        ...entity(id),
+        ...r.state(id)!,
+        projectId: project.id,
+        sessionId: id,
+        lastUsedAt: new Date().toISOString(),
+      },
+      project,
+    );
+    const followed = await r.follow(id, {
+      main: main.revision,
+      branch: "main",
+      conflicts: "resolve",
+    });
+    assert.equal(followed.status, "conflicted");
+    assert.deepEqual(followed.conflicts, ["code.txt"]);
+    const edit = await r.exec(id, "printf 'both\\n' > code.txt");
+    assert.equal(edit.code, 0, edit.output);
+    const stage = await r.exec(
+      id,
+      "git -c safe.directory=/repo -C /repo add code.txt",
+    );
+    assert.notEqual(stage.code, 0);
+    await r.resolveMergeConflicts(id, ["code.txt"]);
+    const landed = await r.finishUpdate(id, "main", followed.pending!, [
+      "code.txt",
+    ]);
+    assert.equal(landed?.baseRevision, main.revision);
+    assert.equal(r.state(id)!.baseRevision, main.revision);
+    assert.equal(await r.mergeHead(id), undefined);
+  } finally {
+    await cleanup(r, [id]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("installed Claude reports model versions through initialization without inference or credentials", async () => {
   const result = await command(
     "docker",

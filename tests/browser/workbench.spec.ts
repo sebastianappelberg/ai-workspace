@@ -7645,3 +7645,68 @@ test("Workspace approval shows exact commands and changed credentials before App
   expect(applied.setup).toBe(setup);
   expect(applied.variables.API_TOKEN).toBe(proposedToken);
 });
+test("a session that follows main shows where it stands, a quiet timeline line and tagged checkpoints", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Following project" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Keep up with main",
+        requestId: "follows-main-session",
+      },
+    })
+  ).json();
+  const from = "1".repeat(40),
+    to = "2".repeat(40);
+  const response = await request.post("/api/test/review-step", {
+    headers,
+    data: {
+      sessionId: session.id,
+      checkpoints: [
+        {
+          revision: to,
+          label: "Updated to main 2222222 (+7 commits)",
+          baseRevision: to,
+          update: { branch: "main", from, to, commits: 7, kind: "after" },
+        },
+      ],
+      revision: to,
+      upstream: {
+        repositoryId: "repo",
+        branch: "main",
+        status: "conflicted",
+        conflictPaths: ["a.ts", "b.ts"],
+        revision: from,
+        seenRevision: to,
+      },
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await expect(page.locator(".main-chip")).toHaveText(
+    "main conflicts in 2 files · resolved at the start of the next Build turn",
+  );
+  await expect(
+    page
+      .getByRole("note")
+      .filter({ hasText: "Updated to main 2222222 · +7 commits" }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  await page.getByText(/Code checkpoints/).click();
+  await expect(page.locator(".checkpoints .checkpoint-tag")).toHaveText("main");
+});

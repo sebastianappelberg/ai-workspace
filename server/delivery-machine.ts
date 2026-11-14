@@ -25,6 +25,8 @@ export interface StepOutcome {
    * already checked by the domain to belong to the session and to have passed.
    */
   reusableReview?: { executionId: string; verdict: ReviewVerdict };
+  /** An update to main still waits on these conflicts after the step. */
+  updateConflicts?: string[];
 }
 /** The step to queue next, as a system message in the session. */
 export interface NextStep {
@@ -63,6 +65,28 @@ export function repairFindings(findings: string[], carried = false): NextStep {
     `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope. ${siblings}\n${findings.join("\n")}`,
   );
 }
+
+/**
+ * A draft PR is reviewed on resolved code: while an automatic update to
+ * main waits on conflicts, a scoped repair step resolves only those first
+ * (FollowJob code "resolve"), and the review follows as after any repair.
+ */
+export function resolvesUpdateFirst(
+  d: Pick<Delivery, "mode">,
+  kind: Execution["kind"],
+  upstream: { status: string; conflictPaths?: string[] } | undefined,
+) {
+  return (
+    (d.mode ?? "draft_pr") === "draft_pr" &&
+    kind === "review" &&
+    upstream?.status === "conflicted"
+  );
+}
+export const resolveUpdate = (branch: string, paths: string[] = []) =>
+  `Before the draft PR's independent review, resolve the merge conflicts left by updating this session to ${branch}${paths.length ? ` (${paths.join(", ")})` : ""}. Resolve only those, as context.main describes, and change nothing else; the review then runs on the resolved code.`;
+/** Why the resolving step stopped a draft PR. */
+export const updateConflictsRemain =
+  "Conflicts from updating to main remain. Reply in Build mode to resolve them, then retry the draft PR.";
 
 /** Why a delivery stopped when files changed after its review. */
 export const filesChangedAfterReview =
@@ -142,7 +166,9 @@ export function automaticRetry(
     d.prNumber ||
     step.status === "paused" ||
     step.question ||
-    d.conflictPaths?.length
+    d.conflictPaths?.length ||
+    // Retrying would review code whose update to main is still conflicted.
+    step.updateConflicts?.length
   )
     return;
   const retry = retryDelivery(d, branch);
@@ -195,6 +221,20 @@ export function afterStep(
           "The repair needs your decision. Reply in Build mode to continue the merge.",
       },
       question: true,
+    };
+  // A draft PR is never reviewed with an update to main still conflicted.
+  if (
+    step.kind === "repair" &&
+    d.mode !== "merge_main" &&
+    step.updateConflicts?.length
+  )
+    return {
+      // Not conflictPaths: those are a main merge's, which can't be cancelled.
+      delivery: {
+        ...d,
+        status: "blocked",
+        error: `${updateConflictsRemain} (${step.updateConflicts.slice(0, 20).join(", ")})`,
+      },
     };
   // The findings are handled; the review that follows records its own.
   if (step.kind === "repair")

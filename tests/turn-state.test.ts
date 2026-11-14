@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
-import { savedProviderRun } from "../server/turn.ts";
+import { savedProviderRun, turnFollow, turnMain } from "../server/turn.ts";
 import type { TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
 import { configured, model } from "./fixtures.ts";
@@ -253,5 +253,110 @@ test("a finished model run is reused only by the same provider, and for reviews 
   assert.equal(
     savedProviderRun({}, { harness: "claude", kind: "turn" }, "a".repeat(40)),
     undefined,
+  );
+});
+
+test("a recovered turn never follows a newer main once its safe point finished or model work began", () => {
+  const follow = { code: "follow" as const, conflicts: "resolve" as const };
+  const sha = (c: string) => c.repeat(40);
+  const update = (status: "merging" | "conflicted" | "done") => ({
+    kind: "merge" as const,
+    mainRevision: sha("a"),
+    branch: "main",
+    before: sha("b"),
+    oldBase: sha("c"),
+    status,
+  });
+  const provider = {
+    harness: "claude" as const,
+    revision: sha("d"),
+    output: "Done",
+  };
+  // A first attempt, and one interrupted mid-update before the model ran.
+  assert.deepEqual(turnFollow(follow, {}), { follow });
+  assert.deepEqual(turnFollow(follow, { update: update("merging") }), {
+    follow,
+    resume: update("merging"),
+  });
+  assert.equal(turnFollow({ ...follow, code: "skip" }, {}), undefined);
+  assert.equal(turnFollow(undefined, {}), undefined);
+  // After the safe point, or once the model started or finished: no fresh update.
+  for (const begun of [
+    { followed: true },
+    { provider },
+    { native: { harness: "claude" as const, id: "native" } },
+  ] satisfies TurnState[]) {
+    assert.equal(turnFollow(follow, begun), undefined);
+    assert.equal(
+      turnFollow(follow, { ...begun, update: update("done") }),
+      undefined,
+    );
+    // Its own pending update is only finished, locally, never replanned.
+    assert.deepEqual(
+      turnFollow(follow, { ...begun, update: update("conflicted") }),
+      {
+        follow: { ...follow, code: "resolve" },
+        resume: update("conflicted"),
+      },
+    );
+  }
+  // The store keeps the marker for the next attempt.
+  const f = setup();
+  const job = f.domain.claim()!;
+  f.save(job, { followed: true });
+  assert.equal(
+    f.domain.turnOf(f.store.require("executions", job.execution.id)).followed,
+    true,
+  );
+});
+
+test("a recovered turn tells the agent what its first safe point found, without following again", () => {
+  const follow = { code: "follow" as const, conflicts: "resolve" as const };
+  const told = {
+    branch: "main",
+    revision: "a".repeat(40),
+    since: "b".repeat(40),
+    commits: 2,
+    untrustedCommitSubjects: ["Add a", "Add b"],
+    areas: [{ path: "server/", files: 2 }],
+    status: "updated" as const,
+  };
+  // The first attempt's own findings.
+  assert.equal(turnMain(follow, { follow }, undefined, told), told);
+  // A recovered attempt that doesn't follow again keeps what was said.
+  assert.equal(turnMain(follow, undefined, told, undefined), told);
+  // One that only finishes its own update keeps the movement, with the new status.
+  const conflicted = {
+    branch: "main",
+    commits: 0,
+    status: "conflicted" as const,
+    conflictPaths: ["code.txt"],
+  };
+  assert.deepEqual(
+    turnMain(
+      follow,
+      { follow: { ...follow, code: "resolve" }, resume: undefined },
+      { ...told, status: "conflicted", conflictPaths: ["code.txt", "x"] },
+      conflicted,
+    ),
+    { ...told, status: "conflicted", conflictPaths: ["code.txt"] },
+  );
+  // Nothing saved, or a session that doesn't follow: the fresh result.
+  assert.equal(turnMain(follow, undefined, undefined, undefined), undefined);
+  assert.equal(
+    turnMain({ ...follow, code: "skip" }, undefined, told, undefined),
+    undefined,
+  );
+  // The store keeps it, for the recovered attempt.
+  const f = setup();
+  const job = f.domain.claim()!;
+  f.save(job, { followed: true, main: told });
+  assert.deepEqual(
+    f.domain.turnOf(f.store.require("executions", job.execution.id)).main,
+    told,
+  );
+  assert.throws(
+    () => f.save(job, { main: { ...told, extra: 1 } } as TurnState),
+    /unrecognized/i,
   );
 });

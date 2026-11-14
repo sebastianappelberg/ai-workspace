@@ -24,6 +24,7 @@ import type {
   TokenUsage,
   ExecutionContext,
   CiReport,
+  CheckpointUpdate,
 } from "../shared/types.ts";
 import {
   baseBranch,
@@ -51,15 +52,19 @@ import {
   afterStep,
   automaticRetry,
   filesChangedAfterReview,
+  resolveUpdate,
+  resolvesUpdateFirst,
   retryDelivery,
   descriptionOnly,
   publicationRefusal,
   type PublicationUpdate,
   type Retry,
 } from "./delivery-machine.ts";
+import { afterFollow, definitionHash, followPolicy } from "./follow-machine.ts";
 import {
   turnStateSchema,
   type DeliveryTarget,
+  type FollowReport,
   type TurnState,
   type Work,
 } from "./protocol.ts";
@@ -426,6 +431,7 @@ export class Domain {
         sessionId: s.id,
         status: "new",
         definition: p.definition,
+        definitionBasis: definitionHash(p.definition),
         branch: `workbench/${s.id}`,
         services: [],
         lastUsedAt: now(),
@@ -855,6 +861,9 @@ export class Domain {
             intent: mode === "merge_main" ? "merge" : "deliver",
             ...(origin && { origin }),
           });
+      // A draft PR waits for a conflicted update to main to be resolved.
+      const upstream = this.store.require("environments", id).upstream;
+      const resolveFirst = resolvesUpdateFirst({ mode }, "review", upstream);
       const d = this.store.put("deliveries", {
         ...entity(),
         projectId: s.projectId,
@@ -862,12 +871,34 @@ export class Domain {
         requestedBy: owner,
         workspaceOrigin: origin ?? m.origin,
         mode,
-        status: mode === "merge_main" ? "integrating" : "reviewing",
+        status:
+          mode === "merge_main"
+            ? "integrating"
+            : resolveFirst
+              ? "repairing"
+              : "reviewing",
         findings: [],
         repairs: 0,
         maxRepairs: 1,
       });
-      this.enqueue(s, m, mode === "merge_main" ? "integration" : "review", d);
+      if (resolveFirst)
+        this.enqueue(
+          s,
+          this.systemMessage(
+            s,
+            resolveUpdate(branch, upstream?.conflictPaths),
+            "edit",
+          ),
+          "repair",
+          d,
+        );
+      else
+        this.enqueue(s, m, mode === "merge_main" ? "integration" : "review", d);
+      if (resolveFirst)
+        this.store.put("messages", {
+          ...this.store.require("messages", m.id),
+          state: "complete",
+        });
       this.touch(s);
       this.store.event("delivery.requested", d, s.projectId, id);
       return d;
@@ -1235,10 +1266,19 @@ export class Domain {
         "Wait for the PR summary update before retrying delivery",
         409,
       );
-      const retry = retryDelivery(
+      const branch = baseBranch(
+        this.store.require("projects", s.projectId),
+        s,
         d,
-        baseBranch(this.store.require("projects", s.projectId), s, d),
       );
+      let retry = retryDelivery(d, branch);
+      const upstream = this.store.require("environments", id).upstream;
+      if (resolvesUpdateFirst(d, retry.kind, upstream))
+        retry = {
+          kind: "repair",
+          delivery: { ...retry.delivery, status: "repairing" },
+          content: `Retry the requested draft PR. ${resolveUpdate(branch, upstream?.conflictPaths)}`,
+        };
       const value = this.store.put("deliveries", {
         ...retry.delivery,
         workspaceOrigin: origin,
@@ -1427,6 +1467,7 @@ export class Domain {
           ? this.store.require("deliveries", e.deliveryId)
           : undefined,
         ...(!e.deliveryId && pendingDelivery(this.openDelivery(s.id))),
+        follow: this.followFor(s, "turn", e),
         ...(ci && { ci }),
         ...conversation,
       };
@@ -1567,6 +1608,14 @@ export class Domain {
         ...e,
         turn: turnStateSchema.parse({ ...this.turnOf(e), ...turn }),
       });
+      // An agent's definition attempt tunes the session unless it is the project's.
+      const last = turn.attempts?.at(-1);
+      if (last && e.editable)
+        this.markDefinition(
+          this.store.require("sessions", e.sessionId),
+          last.definition,
+          "agent",
+        );
       return { ok: true as const };
     });
   }
@@ -1915,6 +1964,12 @@ export class Domain {
         mainRevision: result.mainRevision,
         conflictPaths: result.conflictPaths,
         reusableReview: this.reusableReview(s, result.reusedReviewId),
+        ...(e.kind === "repair" &&
+          this.store.require("environments", s.id).upstream?.status ===
+            "conflicted" && {
+            updateConflicts: this.store.require("environments", s.id).upstream
+              ?.conflictPaths ?? ["(unknown)"],
+          }),
       };
       if (e.deliveryId) {
         const t = afterStep(
@@ -2119,7 +2174,13 @@ export class Domain {
   // latest checkpoint already marks would only repeat it in the history.
   checkpoint(
     s: Session,
-    input: { revision: string; label: string; executionId?: string },
+    input: {
+      revision: string;
+      label: string;
+      executionId?: string;
+      baseRevision?: string;
+      update?: CheckpointUpdate;
+    },
   ) {
     return this.store.transaction(() => {
       const latest = this.store.recent("checkpoints", s.id, 1)[0];
@@ -2431,6 +2492,65 @@ export class Domain {
       this.store.event("delivery.updated", value, d.projectId, d.sessionId);
     }
     return true;
+  }
+  /** Whether a safe point follows the default branch (server/follow-machine.ts). */
+  followFor(s: Session, point: "turn" | "wake", e?: Execution) {
+    return followPolicy({
+      point,
+      execution: e,
+      session: s,
+      project: this.store.require("projects", s.projectId),
+      delivery: this.openDelivery(s.id),
+      environment: this.store.require("environments", s.id),
+    });
+  }
+  /**
+   * Records what following the default branch did: the session's upstream,
+   * an adopted definition, and the update's checkpoints. Code that moved
+   * invalidates reviewed deliveries, as an editable claim does.
+   */
+  applyFollow(s: Session, report: FollowReport, executionId?: string) {
+    return this.store.transaction(() => {
+      const environment = this.store.require("environments", s.id);
+      const { upstream, invalidate } = afterFollow(
+        environment.upstream,
+        report,
+      );
+      this.store.put("environments", {
+        ...this.store.require("environments", s.id),
+        upstream,
+        ...(report.definition && {
+          definitionBasis: report.definition.basis,
+          localDefinition: undefined,
+        }),
+        ...(report.moved && { baseRevision: report.moved.to }),
+      });
+      for (const cp of report.checkpoints ?? [])
+        this.checkpoint(s, { ...cp, ...(executionId && { executionId }) });
+      if (invalidate) this.invalidate(s);
+      this.store.event(
+        "environment.updated",
+        { id: s.id, upstream: upstream.status },
+        s.projectId,
+        s.id,
+      );
+    });
+  }
+  /** The session tuned its own definition, unless it is the project's again. */
+  markDefinition(s: Session, definition: unknown, by: "owner" | "agent") {
+    const p = this.store.require("projects", s.projectId);
+    const environment = this.store.get("environments", s.id);
+    if (!environment) return;
+    const own = canonicalJson(definition) !== canonicalJson(p.definition);
+    this.store.put("environments", {
+      ...environment,
+      ...(own
+        ? { localDefinition: { by, at: now() } }
+        : {
+            localDefinition: undefined,
+            definitionBasis: definitionHash(p.definition),
+          }),
+    });
   }
   invalidate(s: Session) {
     const ds = this.store.all("deliveries", { sessionId: s.id });
