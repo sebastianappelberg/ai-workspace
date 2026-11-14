@@ -911,8 +911,29 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     ).toBeUndefined();
     // The worker follows GitHub Actions on the pushed commit; nothing else runs.
     const ciBar = page.locator(".delivery-bar .ci-after-merge");
-    await expect(ciBar).toContainText("Following CI after merge");
+    // Before any run is seen it is only looking, not following anything.
+    await expect(ciBar).toContainText(
+      "Checking for GitHub Actions runs after merge",
+    );
+    await expect(ciBar).not.toContainText("Following CI");
     const runUrl = "https://github.com/fixture/app/actions/runs/7";
+    expect(
+      (
+        await request.post("/api/test/main-ci", {
+          headers,
+          data: {
+            sessionId: session.id,
+            workflows: "present",
+            runs: [{ name: "Release", url: runUrl, status: "in_progress" }],
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await expect(ciBar).toContainText("Following CI after merge");
+    await expect(ciBar.getByRole("link", { name: "View run" })).toHaveAttribute(
+      "href",
+      runUrl,
+    );
     expect(
       (
         await request.post("/api/test/main-ci", {

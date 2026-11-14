@@ -443,6 +443,7 @@ export const ciReportSchema = z
       .max(10),
     error: ciText(2000).optional(),
     truncated: z.boolean().optional(),
+    workflows: z.enum(["none", "present"]).optional(),
   })
   .strict();
 export const savedDataSchema = z.object({

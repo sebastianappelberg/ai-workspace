@@ -28,7 +28,11 @@ export const ciWatch = {
   pollMs: 60_000,
   /** Before the first reading, so the push's workflows have been created. */
   settleMs: 30_000,
-  /** No workflow run appeared this long after the push: the repository runs none. */
+  /**
+   * No workflow run appeared this long after the push, though the repository
+   * has workflows: none of them ran on it. A repository without any settles
+   * as none at its first reading instead (see `workflowPresence`).
+   */
   noRunsMs: 3 * 60_000,
   /** Runs still unfinished this long after the push are no longer followed. */
   timeoutMs: 30 * 60_000,
@@ -398,6 +402,56 @@ export async function readCi(
   };
 }
 
+const workflowFile = /\.ya?ml$/i;
+/**
+ * Whether GitHub Actions has any workflow that could run on a commit:
+ * "none" only when the repository has no active workflow (dynamic ones such
+ * as Pages builds or CodeQL default setup included) and the commit itself
+ * carries no workflow file, so a workflow this very push adds, which GitHub
+ * may not have registered yet, still counts. Anything GitHub does not answer
+ * plainly counts as present, so following falls back to waiting for runs.
+ */
+export async function workflowPresence(
+  repo: string,
+  sha: string,
+  token: string,
+  fetcher: Fetcher = fetch,
+): Promise<"none" | "present"> {
+  const listed = await github(
+    `/repos/${repo}/actions/workflows?per_page=100`,
+    token,
+    fetcher,
+  );
+  const workflows: any[] = Array.isArray(listed?.workflows)
+    ? listed.workflows
+    : [];
+  if (
+    !Array.isArray(listed?.workflows) ||
+    workflows.length < (Number(listed?.total_count) || 0) ||
+    workflows.some((w) => w?.state === "active")
+  )
+    return "present";
+  const r = await fetcher(
+    `${api}/repos/${repo}/contents/.github/workflows?ref=${encodeURIComponent(sha)}`,
+    { headers: headers(token), signal: AbortSignal.timeout(30_000) },
+  );
+  if (r.status === 404) {
+    await r.body?.cancel().catch(() => {});
+    return "none";
+  }
+  if (!r.ok)
+    throw new Error(
+      `GitHub returned ${r.status} for the commit's workflow files: ${redact(await r.text()).slice(-500)}`,
+    );
+  const files = await r.json();
+  return Array.isArray(files) &&
+    !files.some(
+      (f: any) => f?.type !== "dir" && workflowFile.test(String(f?.name)),
+    )
+    ? "none"
+    : "present";
+}
+
 /** A new CI report for a commit just pushed to the default branch. */
 export const pendingCi = (revision: string, at: string): CiReport => ({
   revision,
@@ -419,9 +473,12 @@ const publicRun = ({ id: _, ...run }: Run) => run;
  * run read has finished, keeping failed jobs found meanwhile, then settles:
  * failed when anything failed; passed only when every run on the commit was
  * read and passed; incomplete when GitHub reported more runs than are read
- * and none read failed. No run after `noRunsMs` settles as none, and
- * unfinished runs after `timeoutMs` as timed_out with whatever already
- * failed. A failed reading keeps following.
+ * and none read failed. While no run has appeared, it checks whether the
+ * repository has any workflow at all: with none, it settles as none at once
+ * (`workflows: "none"`); otherwise, or when that can't be told, it keeps
+ * looking for delayed runs and settles as none after `noRunsMs`. Unfinished
+ * runs after `timeoutMs` settle as timed_out with whatever already failed. A
+ * failed reading keeps following.
  */
 export async function followCi(
   repo: string,
@@ -441,10 +498,18 @@ export async function followCi(
       checkedAt: at,
       error: undefined,
     };
-    if (!listed.runs.length)
-      return elapsed >= ciWatch.noRunsMs
-        ? { ...base, status: "none", completedAt: at }
-        : base;
+    if (!listed.runs.length) {
+      // Asked once per report until answered; a failed check just waits on.
+      const workflows =
+        ci.workflows ??
+        (await workflowPresence(repo, ci.revision, token, fetcher).catch(
+          () => undefined,
+        ));
+      const read = { ...base, ...(workflows && { workflows }) };
+      return workflows === "none" || elapsed >= ciWatch.noRunsMs
+        ? { ...read, status: "none", completedAt: at }
+        : read;
+    }
     const details = await runFailures(
       repo,
       listed.runs,

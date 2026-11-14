@@ -41,6 +41,10 @@ function github(
     annotations?: Record<number, any[]>;
     log?: string;
     pr?: { checks: any[] };
+    /** The repository's Actions workflows; by default one active CI workflow. */
+    workflows?: any[] | Response;
+    /** `.github/workflows` at the commit; absent answers 404. */
+    workflowFiles?: any[];
   } = {},
 ) {
   const calls: Call[] = [];
@@ -62,6 +66,25 @@ function github(
         total_count: options.runs?.length ?? 0,
         workflow_runs: options.runs ?? [],
       });
+    }
+    if (path === `/repos/${repo}/actions/workflows`) {
+      const w = options.workflows ?? [
+        {
+          id: 1,
+          name: "CI",
+          path: ".github/workflows/ci.yml",
+          state: "active",
+        },
+      ];
+      return w instanceof Response
+        ? w.clone()
+        : Response.json({ total_count: w.length, workflows: w });
+    }
+    if (path === `/repos/${repo}/contents/.github/workflows`) {
+      assert.equal(url.searchParams.get("ref"), sha);
+      return options.workflowFiles
+        ? Response.json(options.workflowFiles)
+        : new Response('{"message":"Not Found"}', { status: 404 });
     }
     if ((m = /\/actions\/runs\/(\d+)\/jobs$/.exec(path)))
       return Response.json({ jobs: options.jobs?.[Number(m[1])] ?? [] });
@@ -504,15 +527,28 @@ test("after a merge, CI stops being followed after the time limit, and no runs s
   );
   assert.equal(stuck.status, "timed_out");
   assert.match(ciHeadline(stuck), /still running 30 minutes after merge/);
+  // A repository with a workflow: no run yet may be one GitHub creates late.
   const quiet = github();
+  const looking = await followCi(repo, started, "t", quiet.fetcher, at(60_000));
+  assert.equal(looking.status, "pending");
+  assert.equal(looking.workflows, "present");
   assert.equal(
-    (await followCi(repo, started, "t", quiet.fetcher, at(60_000))).status,
-    "pending",
+    ciHeadline(looking),
+    "Checking for GitHub Actions runs after merge",
   );
+  const none = await followCi(
+    repo,
+    looking,
+    "t",
+    quiet.fetcher,
+    at(ciWatch.noRunsMs),
+  );
+  assert.equal(none.status, "none");
+  assert.equal(ciHeadline(none), "No GitHub Actions ran after merge");
   assert.equal(
-    (await followCi(repo, started, "t", quiet.fetcher, at(ciWatch.noRunsMs)))
-      .status,
-    "none",
+    quiet.calls.filter((c) => c.url.includes("/actions/workflows")).length,
+    1,
+    "workflows are checked once",
   );
   // A failed reading is recorded and following continues until the limit.
   const down = (async () =>
@@ -520,10 +556,165 @@ test("after a merge, CI stops being followed after the time limit, and no runs s
   const retry = await followCi(repo, started, "t", down, at(60_000));
   assert.equal(retry.status, "pending");
   assert.match(retry.error!, /502/);
-  assert.equal(
-    (await followCi(repo, started, "t", down, at(ciWatch.timeoutMs))).status,
-    "timed_out",
+  const unread = await followCi(
+    repo,
+    started,
+    "t",
+    down,
+    at(ciWatch.timeoutMs),
   );
+  assert.equal(unread.status, "timed_out");
+  assert.equal(
+    ciHeadline(unread),
+    "No GitHub Actions run could be read within 30 minutes after merge; no longer following it",
+    "no run was seen, so none is called running",
+  );
+});
+
+const workflowChecks = (calls: { url: string }[]) =>
+  calls.filter((c) => /\/actions\/workflows|\/contents\//.test(c.url)).length;
+
+test("a repository with no GitHub Actions workflow settles as none at the first reading", async () => {
+  assert.equal(
+    ciHeadline(started),
+    "Checking for GitHub Actions runs after merge",
+    "nothing is called running before a run is seen",
+  );
+  const { fetcher, calls } = github({ workflows: [] });
+  const none = await followCi(
+    repo,
+    started,
+    "t",
+    fetcher,
+    at(ciWatch.settleMs),
+  );
+  assert.equal(none.status, "none");
+  assert.equal(none.workflows, "none");
+  assert.ok(none.completedAt);
+  assert.deepEqual(none.runs, []);
+  assert.equal(ciDue(none, at(ciWatch.settleMs + ciWatch.pollMs)), false);
+  assert.equal(
+    ciHeadline(none),
+    "No GitHub Actions workflows in this repository; no CI to follow after merge",
+  );
+  assert.ok(calls.some((c) => c.url.includes("/actions/runs?")));
+  assert.equal(workflowChecks(calls), 2);
+  // Disabled or deleted workflows, and files that aren't workflows, run nothing.
+  const retired = await followCi(
+    repo,
+    started,
+    "t",
+    github({
+      workflows: [
+        { id: 1, path: ".github/workflows/old.yml", state: "deleted" },
+        { id: 2, path: ".github/workflows/ci.yml", state: "disabled_manually" },
+      ],
+      workflowFiles: [
+        { name: "README.md", type: "file" },
+        { name: "archive", type: "dir" },
+      ],
+    }).fetcher,
+    at(ciWatch.settleMs),
+  );
+  assert.equal(retired.status, "none");
+  assert.equal(retired.workflows, "none");
+});
+
+test("runs GitHub creates late are still found and followed", async () => {
+  const cases = {
+    "an active workflow": github({ runs: [] }),
+    "a workflow file this push adds, not yet registered": github({
+      workflows: [],
+      workflowFiles: [{ name: "ci.yaml", type: "file" }],
+    }),
+    "a dynamic workflow such as a Pages build": github({
+      workflows: [
+        {
+          id: 3,
+          path: "dynamic/pages/pages-build-deployment",
+          state: "active",
+        },
+      ],
+    }),
+    "more workflows than one page lists": (() => {
+      const w = Response.json({
+        total_count: 150,
+        workflows: Array.from({ length: 100 }, (_, i) => ({
+          id: i,
+          state: "disabled_inactivity",
+        })),
+      });
+      return github({ workflows: w });
+    })(),
+  };
+  for (const [label, { fetcher, calls }] of Object.entries(cases)) {
+    const waiting = await followCi(repo, started, "t", fetcher, at(60_000));
+    assert.equal(waiting.status, "pending", label);
+    assert.equal(waiting.workflows, "present", label);
+    assert.equal(
+      ciHeadline(waiting),
+      "Checking for GitHub Actions runs after merge",
+      label,
+    );
+    const before = workflowChecks(calls);
+    // A second empty reading still waits; one empty answer proves nothing.
+    const again = await followCi(repo, waiting, "t", fetcher, at(120_000));
+    assert.equal(again.status, "pending", label);
+    assert.equal(workflowChecks(calls), before, `${label}: checked once`);
+  }
+  // The delayed run appears, is followed while it runs, then passes.
+  const waiting = await followCi(
+    repo,
+    started,
+    "t",
+    github().fetcher,
+    at(60_000),
+  );
+  const { fetcher, calls } = github({ runs: [run(9, "CI", "in_progress")] });
+  const running = await followCi(repo, waiting, "t", fetcher, at(150_000));
+  assert.equal(running.status, "pending");
+  assert.equal(ciHeadline(running), "Following CI after merge");
+  assert.equal(running.runs[0].name, "CI");
+  assert.equal(workflowChecks(calls), 0);
+  const passed = await followCi(
+    repo,
+    running,
+    "t",
+    github({ runs: [run(9, "CI", "completed", "success")] }).fetcher,
+    at(210_000),
+  );
+  assert.equal(passed.status, "passed");
+  assert.equal(passed.workflows, "present");
+});
+
+test("when the workflow check fails, following falls back to waiting for runs", async () => {
+  const { fetcher, calls } = github({
+    workflows: new Response('{"message":"Resource not accessible"}', {
+      status: 403,
+    }),
+  });
+  const first = await followCi(repo, started, "t", fetcher, at(60_000));
+  assert.equal(first.status, "pending");
+  assert.equal(first.workflows, undefined);
+  assert.equal(first.error, undefined, "the runs reading itself succeeded");
+  const later = await followCi(repo, first, "t", fetcher, at(120_000));
+  assert.equal(later.status, "pending");
+  assert.equal(workflowChecks(calls), 2, "asked again at the next reading");
+  const none = await followCi(repo, later, "t", fetcher, at(ciWatch.noRunsMs));
+  assert.equal(none.status, "none");
+  assert.equal(ciHeadline(none), "No GitHub Actions ran after merge");
+  // A failed read of the commit's workflow files counts the same way.
+  const files = github({
+    workflows: [],
+    workflowFiles: undefined,
+  });
+  const broken = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).includes("/contents/")
+      ? new Response("busy", { status: 502 })
+      : files.fetcher(input, init)) as typeof fetch;
+  const unsure = await followCi(repo, started, "t", broken, at(60_000));
+  assert.equal(unsure.status, "pending");
+  assert.equal(unsure.workflows, undefined);
 });
 
 function draftTarget() {

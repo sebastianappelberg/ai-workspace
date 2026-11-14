@@ -593,7 +593,8 @@ export interface CiFailure {
 export interface CiReport {
   revision: string;
   /**
-   * pending while runs are queued or running; none when no workflow ran;
+   * pending while looking for runs or while they are queued or running; none
+   * when no workflow ran (or the repository has none, see `workflows`);
    * timed_out when the worker stopped following runs that had not finished;
    * incomplete when every run read passed but GitHub reported more runs on
    * the commit than the workbench reads, so it can't be called passed.
@@ -608,6 +609,12 @@ export interface CiReport {
   error?: string;
   /** Some runs, jobs, annotations or log lines were left out to stay bounded. */
   truncated?: boolean;
+  /**
+   * Whether the repository has a GitHub Actions workflow that could run on
+   * the commit, once checked: none means no active workflow and no workflow
+   * file in the commit, so there was nothing to follow.
+   */
+  workflows?: "none" | "present";
 }
 export interface Settings extends Entity {
   providers: Record<Provider, Model>;
