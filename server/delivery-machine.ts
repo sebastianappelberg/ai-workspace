@@ -51,7 +51,7 @@ const repair = (content: string): NextStep => ({
 });
 /** Repairs fix a defect everywhere it recurs, so the next review round needn't find it again. */
 const siblings =
-  "If the same defect exists in sibling code paths, fix it there too, within scope.";
+  "Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it.";
 /**
  * The repair a delivery runs for blocking review findings: the automatic one
  * after a failed review, and the one a retry starts with for findings the

@@ -378,7 +378,7 @@ test("a review-and-fix cycle repairs once and verifies once", () => {
   assert.equal(fix?.kind, "repair");
   assert.match(
     fix!.content,
-    /^Fix only these blocking review findings.*If the same defect exists in sibling code paths, fix it there too, within scope\.\nfile:1: bug$/s,
+    /^Fix only these blocking review findings.*Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it\.\nfile:1: bug$/s,
   );
   assert.equal(afterReviewFixStep(step({ kind: "repair" }))?.kind, "review");
   assert.equal(
@@ -574,7 +574,7 @@ test("findings after the automatic retry say so, and the owner's retry marks it 
 
 test("every repair of review findings also fixes the same defect in sibling code paths", () => {
   const sibling =
-    "If the same defect exists in sibling code paths, fix it there too, within scope.";
+    "Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it.";
   for (const carried of [false, true]) {
     const { content } = repairFindings(["file:1: bug", "file:2: bug"], carried);
     assert.ok(
