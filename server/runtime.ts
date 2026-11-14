@@ -3066,9 +3066,51 @@ export class Runtime {
       .split("\0")
       .filter(Boolean);
   }
-  async mergeMain(id: string, revision: string) {
+  /**
+   * A main integration's merge of `revision`. An update to main that
+   * following started and hasn't landed (its runtime record matches the
+   * checkout) comes first: while its conflicts remain they are returned, and
+   * `revision` waits; once they are resolved it lands as its own checkpoint
+   * (`landed`) and `revision` is merged after it. A merge the integration
+   * itself started continues.
+   */
+  async mergeMain(id: string, revision: string, branch = "main") {
     ensure(/^[a-f0-9]{40,64}$/.test(revision), "Invalid main revision");
-    return this.lock(id, () => this.mergeLocked(id, revision));
+    return this.lock(id, async () => {
+      const update = await this.pendingFollowLocked(id);
+      if (!update) return this.mergeLocked(id, revision);
+      const conflicts = await this.unmerged(id);
+      if (conflicts.length)
+        return { mainRevision: revision, conflicts, update };
+      // A replay cut short before it applied the session's changes is
+      // recovered by the next safe point (recoveryFollow), never landed.
+      ensure(
+        update.kind === "merge" ||
+          this.state(id)?.baseRevision === update.mainRevision,
+        "An interrupted update to main must be recovered before integrating",
+        409,
+      );
+      const landed = await this.landUpdate(id, branch, update, []);
+      return { ...(await this.mergeLocked(id, revision)), landed };
+    });
+  }
+  /**
+   * The update to main pending in the checkout that following started (its
+   * runtime record, follow.update.json), not a main integration's own merge:
+   * a merge whose MERGE_HEAD is the update's main, or a replay on the
+   * rewritten main it reset to.
+   */
+  async pendingFollow(id: string) {
+    return this.lock(id, () => this.pendingFollowLocked(id));
+  }
+  private async pendingFollowLocked(id: string) {
+    const u = this.savedUpdate(id);
+    if (!u) return;
+    const pending = await this.mergeHead(id);
+    if (u.kind === "merge") return pending === u.mainRevision ? u : undefined;
+    if (pending) return;
+    const head = await this.git(id, ["rev-parse", "HEAD"]);
+    return head === u.mainRevision ? u : undefined;
   }
   private async mergeLocked(id: string, revision: string) {
     const pending = await this.mergeHead(id);

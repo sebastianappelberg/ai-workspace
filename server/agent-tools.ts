@@ -13,6 +13,7 @@ import {
   type Proof,
 } from "./environment-proof.ts";
 import { environmentReport, type ToolRequest } from "./protocol.ts";
+import { landedReport } from "./follow-main.ts";
 import { saveProjectDefinition, type ActiveTurn } from "./turn.ts";
 
 const firstLine = (text: string) => text.trim().split("\n", 1)[0].slice(0, 300);
@@ -56,17 +57,20 @@ export async function runTool(
         ),
       };
     case "resolve_conflicts": {
-      // A Build turn, or a draft PR's resolving step, that owns a conflicted
-      // update to main (saved in its turn state when it started).
+      const integration =
+        e.kind === "integration" && job.delivery?.mode === "merge_main";
+      // A Build turn, a draft PR's resolving step, or a main integration
+      // that owns a conflicted update to main (saved in its turn state when
+      // its safe point found it).
       const update =
         (e.kind === "turn" ||
-          (e.kind === "repair" && job.follow?.code === "resolve")) &&
+          (e.kind === "repair" && job.follow?.code === "resolve") ||
+          integration) &&
         turn.state.update?.status === "conflicted"
           ? turn.state.update
           : undefined;
       ensure(
-        (update ||
-          (e.kind === "integration" && job.delivery?.mode === "merge_main")) &&
+        (update || integration) &&
           e.editable &&
           !state.session.readOnly &&
           state.session.writer === "agent" &&
@@ -84,36 +88,57 @@ export async function runTool(
         update,
         update.conflicts ?? b.paths,
       );
-      if (landed) {
-        await app(
-          "evidence",
-          {
-            leaseToken: lease,
-            environment: environmentReport(runtime.state(s.id)!),
-            follow: {
-              repositoryId: s.repositoryId ?? "",
-              branch: update.branch,
-              status: "current",
-              seenRevision: landed.baseRevision,
-              revision: landed.baseRevision,
-              moved: {
-                from: update.oldBase,
-                to: landed.baseRevision,
-                commits: landed.update.commits,
-              },
-              reported: true,
-              at: new Date().toISOString(),
-              checkpoints: [landed],
-            },
+      if (!landed) return { body: resolved };
+      await app(
+        "evidence",
+        {
+          leaseToken: lease,
+          environment: environmentReport(runtime.state(s.id)!),
+          follow: landedReport(s.repositoryId ?? "", landed),
+        },
+        e.id,
+      );
+      await turn.save({
+        update: { ...update, status: "done", conflicts: [] },
+      });
+      record({ kind: "event", title: landed.label });
+      const main = job.delivery?.mainRevision;
+      if (!integration || !main)
+        return { body: { ...resolved, committed: landed } };
+      // The integration's own merge of the main it read follows the update.
+      const branch = job.delivery!.baseBranch ?? update.branch;
+      const merged = await runtime.mergeMain(s.id, main, branch);
+      job.delivery = { ...job.delivery!, conflictPaths: merged.conflicts };
+      await app(
+        "evidence",
+        {
+          leaseToken: lease,
+          integration: {
+            mainRevision: merged.mainRevision,
+            conflictPaths: merged.conflicts,
+            ...(job.delivery!.baseBranch && {
+              baseBranch: job.delivery!.baseBranch,
+            }),
           },
-          e.id,
-        );
-        await turn.save({
-          update: { ...update, status: "done", conflicts: [] },
-        });
-        record({ kind: "event", title: landed.label });
-      }
-      return { body: { ...resolved, ...(landed && { committed: landed }) } };
+        },
+        e.id,
+      );
+      record({
+        kind: "event",
+        title: merged.conflicts.length
+          ? `Merging ${branch} ${main.slice(0, 7)} conflicts in ${merged.conflicts.length} file${merged.conflicts.length === 1 ? "" : "s"}`
+          : `Merged ${branch} ${main.slice(0, 7)}`,
+      });
+      return {
+        body: {
+          conflicts: merged.conflicts,
+          committed: landed,
+          integrated: {
+            mainRevision: merged.mainRevision,
+            conflicts: merged.conflicts,
+          },
+        },
+      };
     }
     // Workspace sessions read and act on the owner's other projects; the
     // application checks the lease, the action and the turn's permissions.

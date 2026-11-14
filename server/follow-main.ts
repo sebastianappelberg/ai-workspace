@@ -552,6 +552,32 @@ export function recoveryFollow(
   return { code: "resolve", conflicts: follow?.conflicts ?? "resolve" };
 }
 
+/**
+ * The follow report for a pending update that landed once its conflicts were
+ * resolved (resolve_conflicts, or a main integration finishing it first): it
+ * records the update's checkpoint and moves the base, as a safe point would.
+ */
+export function landedReport(
+  repositoryId: string,
+  landed: NonNullable<Awaited<ReturnType<Runtime["finishUpdate"]>>>,
+): FollowReport {
+  return {
+    repositoryId,
+    branch: landed.update.branch,
+    status: "current",
+    seenRevision: landed.baseRevision,
+    revision: landed.baseRevision,
+    moved: {
+      from: landed.update.from,
+      to: landed.baseRevision,
+      commits: landed.update.commits,
+    },
+    reported: true,
+    at: new Date().toISOString(),
+    checkpoints: [landed],
+  };
+}
+
 /** One quiet activity line for what a safe point did, if anything worth saying. */
 export function followLine(r: FollowReport) {
   const sha = r.seenRevision?.slice(0, 7) ?? "";

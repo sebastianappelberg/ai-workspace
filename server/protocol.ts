@@ -952,7 +952,11 @@ export const workerCalls = {
     "configure",
     z.object({ definition: definitionSchema }),
   ),
-  prepareManual: call<EnvironmentReport>()("prepare-manual", empty),
+  /** With the report of an unfinished update it recovered first, if any. */
+  prepareManual: call<EnvironmentReport & { follow?: FollowReport }>()(
+    "prepare-manual",
+    empty,
+  ),
   files: call<string[]>()(
     "files",
     z.object({ includeIgnored: z.boolean().optional() }),

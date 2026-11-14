@@ -37,7 +37,12 @@ import {
   type CheckFailure,
 } from "./environment-proof.ts";
 import { integrateMain, reusableMainReview } from "./main-delivery.ts";
-import { followLine, followMain, recoveryFollow } from "./follow-main.ts";
+import {
+  followLine,
+  followMain,
+  landedReport,
+  recoveryFollow,
+} from "./follow-main.ts";
 import {
   agentContainer,
   runHarness,
@@ -463,6 +468,21 @@ async function runTurn(
         mainRevision: integration.mainRevision,
         conflictPaths: integration.conflicts,
       };
+      // An update following left resolved but unlanded landed first, as
+      // its own checkpoint.
+      if ("landed" in integration && integration.landed) {
+        await evidence({
+          follow: landedReport(
+            job.session.repositoryId ?? "",
+            integration.landed,
+          ),
+        });
+        if (turn.state.update)
+          await turn.save({
+            update: { ...turn.state.update, status: "done", conflicts: [] },
+          });
+        record({ kind: "event", title: integration.landed.label });
+      }
       await evidence({
         integration: {
           baseBranch: integration.baseBranch,

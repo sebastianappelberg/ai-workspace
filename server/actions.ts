@@ -153,7 +153,10 @@ export function createActions(
       event(s, "environment.preparing", { id: s.id });
     });
     try {
-      return recordEnvironment(s, await call(s, "prepareManual"));
+      const { follow, ...report } = await call(s, "prepareManual");
+      const recorded = recordEnvironment(s, report);
+      if (follow) domain.applyFollow(s, follow);
+      return recorded;
     } catch (e) {
       store.transaction(() => {
         store.put("environments", {

@@ -145,11 +145,15 @@ export async function integrateMain(
   );
   const repo = repository(target);
   const id = target.session.id;
-  const pending = await runtime.mergeHead(id);
+  // An update to main that following left pending is not this
+  // integration's merge: it is finished first (mergeMain), and the main
+  // read now is merged after it.
+  const update = await runtime.pendingFollow(id);
+  const pending = update ? undefined : await runtime.mergeHead(id);
   // A merge awaiting resolution continues with the branch it started from.
   if (pending && target.delivery.baseBranch)
     return {
-      ...(await runtime.mergeMain(id, pending)),
+      ...(await runtime.mergeMain(id, pending, target.delivery.baseBranch)),
       baseBranch: target.delivery.baseBranch,
     };
   const head = await remoteHead(
@@ -170,7 +174,7 @@ export async function integrateMain(
       head.revision,
     ));
   return {
-    ...(await runtime.mergeMain(id, mainRevision)),
+    ...(await runtime.mergeMain(id, mainRevision, head.branch)),
     baseBranch: head.branch,
   };
 }

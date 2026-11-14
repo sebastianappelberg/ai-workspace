@@ -23,9 +23,22 @@ import {
   followMain,
   recoveryFollow,
 } from "../server/follow-main.ts";
-import { forgetRemoteHeads, remoteHead } from "../server/main-delivery.ts";
+import {
+  forgetRemoteHeads,
+  integrateMain,
+  remoteHead,
+} from "../server/main-delivery.ts";
+import { runTool } from "../server/agent-tools.ts";
+import { crashDuringUpdate, type CrashPoint } from "./update-crash.ts";
+import { Store, entity } from "../server/store.ts";
+import { createApp } from "../server/app.ts";
+import { Domain } from "../server/domain.ts";
+import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import type { Gateway } from "../server/gateway.ts";
+import { config, configured } from "./fixtures.ts";
+import type { ActiveTurn } from "../server/turn.ts";
+import type { AppCall } from "../server/app-client.ts";
 import { afterFollow, definitionHash } from "../server/follow-machine.ts";
-import { entity } from "../server/store.ts";
 import { turnStateSchema } from "../server/protocol.ts";
 import { mainHint } from "../server/turn-context.ts";
 import { operate, type EnvironmentDeps } from "../server/worker-environment.ts";
@@ -623,6 +636,188 @@ test("a draft PR's resolving step finishes the pending update without reading th
   }
 });
 
+/**
+ * A main integration that finds an update to main following left conflicted
+ * (a merge, or a rewritten-main replay), with main moved on since.
+ */
+async function pendingUpdateIntegration(kind: "merge" | "rebase") {
+  const f = await fixture();
+  let M1: string;
+  if (kind === "merge") {
+    await f.edit("code.txt", "ours\n");
+    await f.upstream("package.json", '{"name":"next"}\n', "Dependencies");
+    M1 = await f.upstream("code.txt", "theirs\n", "Theirs");
+  } else {
+    await f.upstream("old.txt", "rewritten away\n");
+    await f.follow();
+    await f.edit("code.txt", "ours\n");
+    await f.git(["reset", "--hard", "HEAD~1"]);
+    writeFileSync(resolve(f.source, "code.txt"), "theirs\n");
+    writeFileSync(resolve(f.source, "package.json"), '{"name":"next"}\n');
+    await f.git(["add", "."]);
+    await f.git(["commit", "-m", "Rewritten"]);
+    await f.git(["push", "--force", f.remote, "main"]);
+    forgetRemoteHeads();
+    M1 = await f.git(["rev-parse", "HEAD"]);
+  }
+  // A Build turn's safe point leaves the update conflicted; nothing resolves it.
+  const followed = await f.follow();
+  assert.equal(followed.report?.status, "conflicted");
+  assert.equal(followed.update?.kind, kind);
+  const M2 = await f.upstream("later.txt", "later\n", "Later");
+  return { f, M1, M2, followed };
+}
+
+test("a main integration finishes an update following left conflicted, then merges the main it read", async () => {
+  for (const kind of ["merge", "rebase"] as const) {
+    const { f, M1, M2, followed } = await pendingUpdateIntegration(kind);
+    try {
+      const session = { ...f.session, activeExecutionId: "integration" };
+      const delivery = {
+        ...entity("delivery"),
+        projectId: f.project.id,
+        sessionId: "session",
+        requestedBy: "owner",
+        mode: "merge_main" as const,
+        status: "integrating" as const,
+        findings: [],
+        repairs: 0,
+        maxRepairs: 1,
+      };
+      const integration = await integrateMain(
+        f.runtime,
+        {
+          project: f.project,
+          session,
+          environment: f.environment(),
+          delivery,
+        },
+        "",
+      );
+      // The integration's target is the main it read, not the update's.
+      assert.equal(integration.mainRevision, M2, kind);
+      assert.deepEqual(integration.conflicts, ["code.txt"], kind);
+      // The update's record and its "Before" checkpoint are untouched.
+      assert.equal(f.runtime.savedUpdate("session")?.mainRevision, M1);
+      // The agent resolves the update's conflicts through its tool.
+      const stale = resolve(f.runtime.directory("session"), "setup.stale");
+      rmSync(stale, { force: true });
+      writeFileSync(resolve(f.runtime.repo("session"), "code.txt"), "both\n");
+      const calls: any[] = [];
+      const saved: any[] = [];
+      const recorded: any[] = [];
+      const app = (async (name: string, body: any) => {
+        calls.push({ name, body });
+        return name === "context" ? { session } : { ok: true };
+      }) as unknown as AppCall;
+      const state = {
+        update: {
+          ...followed.update!,
+          branch: "main",
+          status: "conflicted" as const,
+          conflicts: ["code.txt"],
+        },
+      };
+      const job = {
+        execution: {
+          id: "integration",
+          kind: "integration",
+          editable: true,
+          leaseToken: "lease",
+        },
+        session,
+        delivery: {
+          ...delivery,
+          baseBranch: integration.baseBranch,
+          mainRevision: integration.mainRevision,
+          conflictPaths: integration.conflicts,
+        },
+      } as unknown as Job;
+      const result = await runTool(
+        f.runtime,
+        app,
+        {
+          job,
+          turn: {
+            state,
+            save: async (patch: object) => {
+              saved.push(patch);
+              Object.assign(state, patch);
+            },
+          },
+          record: (entry: object) => recorded.push(entry),
+        } as unknown as ActiveTurn,
+        { operation: "resolve_conflicts", paths: ["code.txt"] },
+      );
+      const body = result.body as any;
+      // The update landed as its own checkpoint, with its label and base.
+      const label =
+        kind === "merge"
+          ? `Updated to main ${M1.slice(0, 7)} (+2 commits)`
+          : `Rebased onto rewritten main ${M1.slice(0, 7)}`;
+      assert.equal(body.committed?.label, label, kind);
+      assert.equal(body.committed?.baseRevision, M1);
+      assert.equal(f.runtime.savedUpdate("session"), undefined);
+      const follow = calls.find((c) => c.body.follow)?.body.follow;
+      assert.equal(follow?.checkpoints?.[0]?.label, label);
+      assert.equal(follow?.moved?.to, M1);
+      assert.equal(saved.at(-1)?.update?.status, "done");
+      assert.ok(recorded.some((r) => r.title === label));
+      // Its dependency change reruns setup.
+      assert.ok(existsSync(stale), `${kind}: setup was not invalidated`);
+      // Then the main the integration read is merged.
+      assert.deepEqual(body.integrated, { mainRevision: M2, conflicts: [] });
+      assert.equal(await f.runtime.mergeHead("session"), M2);
+      const reported = calls.find((c) => c.body.integration)?.body.integration;
+      assert.equal(reported?.mainRevision, M2);
+      assert.deepEqual(reported?.conflictPaths, []);
+      const done = await f.runtime.checkpoint("session", "After changes");
+      for (const main of [M1, M2])
+        assert.equal(
+          (
+            await f.runtime.gitResult("session", [
+              "merge-base",
+              "--is-ancestor",
+              main,
+              done.revision,
+            ])
+          ).code,
+          0,
+          `${kind}: ${main} missing`,
+        );
+      assert.equal(f.read("code.txt"), "both\n");
+      assert.equal(f.read("later.txt"), "later\n");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a main integration lands an update whose conflicts were resolved before merging main", async () => {
+  const { f, M1, M2 } = await pendingUpdateIntegration("merge");
+  try {
+    writeFileSync(resolve(f.runtime.repo("session"), "code.txt"), "both\n");
+    await f.runtime.resolveMergeConflicts("session", ["code.txt"]);
+    await f.runtime.git("session", ["fetch", f.remote, "main"]);
+    const merged = await f.runtime.mergeMain("session", M2);
+    assert.equal(merged.mainRevision, M2);
+    assert.deepEqual(merged.conflicts, []);
+    const landed = "landed" in merged ? merged.landed : undefined;
+    assert.equal(
+      landed?.label,
+      `Updated to main ${M1.slice(0, 7)} (+2 commits)`,
+    );
+    assert.equal(landed?.baseRevision, M1);
+    assert.equal(await f.runtime.mergeHead("session"), M2);
+    // An integration's own merge pending continues; it is no update.
+    assert.equal(await f.runtime.pendingFollow("session"), undefined);
+    const again = await f.runtime.mergeMain("session", M2);
+    assert.deepEqual(again, { mainRevision: M2, conflicts: [] });
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 /** A session whose changes conflict with a rewritten main, left mid-replay. */
 async function conflictedReplay() {
   const f = await fixture();
@@ -654,7 +849,9 @@ test("replay conflicts without MERGE_HEAD are never staged or committed as resol
     assert.equal(await f.runtime.workTree("session"), undefined);
     // A main integration resolves the replay first instead of refusing.
     const merged = await f.runtime.mergeMain("session", M);
-    assert.deepEqual(merged, { mainRevision: M, conflicts: ["code.txt"] });
+    assert.equal(merged.mainRevision, M);
+    assert.deepEqual(merged.conflicts, ["code.txt"]);
+    assert.equal("update" in merged && merged.update?.kind, "rebase");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
@@ -1536,6 +1733,138 @@ test("probes, merges and replays over a nested repository never run its upload-p
   }
 });
 
+test("a conflicted gitlink over a changed nested repository is never opened while its update is resolved or lands", async () => {
+  for (const step of ["merge", "replay"] as const) {
+    const f = await fixture();
+    try {
+      const { marker, M } = await nestedConflict(f);
+      const repo = f.runtime.repo("session");
+      const sub = resolve(repo, "sub");
+      if (step === "replay") {
+        // Main rewritten under the session's own gitlink change.
+        await f.git(["reset", "--hard", "HEAD~1"]);
+        await f.git([
+          "update-index",
+          "--cacheinfo",
+          `160000,${"4".repeat(40)},sub`,
+        ]);
+        await f.git(["commit", "-m", "Sub 4"]);
+        await f.git(["push", "--force", f.remote, "main"]);
+        forgetRemoteHeads();
+      } else assert.ok(M);
+      // The conflicted path is a changed nested repository: at a commit it
+      // has, other than the one recorded, and dirty under a clean filter,
+      // which its status would run.
+      const own = (
+        await command("git", ["rev-list", "--all", "--max-count=1"], {
+          cwd: sub,
+        })
+      ).stdout.trim();
+      writeFileSync(resolve(sub, ".git", "refs", "heads", "main"), `${own}\n`);
+      const filtered = resolve(f.root, "nested-filter-ran");
+      await f.git(
+        [
+          "config",
+          "filter.probe.clean",
+          `touch ${JSON.stringify(filtered)}; cat`,
+        ],
+        sub,
+      );
+      writeFileSync(resolve(sub, ".gitattributes"), "* filter=probe\n");
+      // Same size as committed, so Git must hash (filter) it to compare.
+      writeFileSync(resolve(sub, "file.txt"), "NESTED\n");
+      // The probe is real: Git's own status in it runs the filter.
+      await command("git", ["status", "--porcelain"], { cwd: sub });
+      assert.ok(existsSync(filtered), "fixture filter should run unprotected");
+      rmSync(filtered, { force: true });
+      rmSync(marker, { force: true });
+      // An unconflicted edit to land alongside the update.
+      writeFileSync(resolve(repo, "own.txt"), "own\n");
+      await f.runtime.checkpoint("session", "Change", "Own change");
+      writeFileSync(resolve(repo, "code.txt"), "dirty\n");
+      const first = await f.follow({}, "turn");
+      assert.equal(first.report?.status, "conflicted", step);
+      assert.ok(first.update, step);
+      assert.ok(
+        (await f.runtime.mergeConflicts("session")).includes("sub"),
+        step,
+      );
+      const opened = () =>
+        [marker, filtered].filter((m) => existsSync(m)).join(", ");
+      // While the conflict waits: checkpoints, preview trees, validation,
+      // probes, a later safe point, and a main integration.
+      const cp = await f.runtime.checkpoint("session", "Before turn");
+      assert.equal(cp.label, "Merge conflicts awaiting resolution");
+      assert.equal(await f.runtime.revision("session"), undefined);
+      assert.equal(await f.runtime.workTree("session"), undefined);
+      const key = await (
+        f.runtime as unknown as {
+          validationKey(id: string, d: unknown): Promise<string | undefined>;
+        }
+      ).validationKey("session", f.runtime.state("session")!.definition);
+      assert.equal(key, undefined);
+      await f.runtime.diff("session");
+      await f.runtime.merging("session");
+      await f.follow({}, "turn");
+      const integrated = await f.runtime.mergeMain(
+        "session",
+        f.runtime.savedUpdate("session")!.mainRevision,
+      );
+      assert.ok(integrated.conflicts.includes("sub"), step);
+      // resolve_conflicts refuses to stage a nested repository, and the
+      // update can't land around it.
+      await assert.rejects(
+        f.runtime.resolveMergeConflicts("session", ["sub"]),
+        /regular/,
+      );
+      assert.equal(
+        await f.runtime.finishUpdate("session", "main", first.update!, []),
+        undefined,
+      );
+      assert.equal(opened(), "", `${step}: while conflicted, ran ${opened()}`);
+      // Resolved without the nested repository: the update lands, while
+      // another changed nested repository stays in the checkout.
+      const other = resolve(repo, "other");
+      mkdirSync(other);
+      await f.git(["init", "-b", "main"], other);
+      writeFileSync(resolve(other, "file.txt"), "one\n");
+      await f.git(["add", "."], other);
+      await f.git(["commit", "-m", "Other"], other);
+      await f.git(
+        [
+          "config",
+          "filter.probe.clean",
+          `touch ${JSON.stringify(filtered)}; cat`,
+        ],
+        other,
+      );
+      writeFileSync(resolve(other, ".gitattributes"), "* filter=probe\n");
+      writeFileSync(resolve(other, "file.txt"), "changed\n");
+      rmSync(sub, { recursive: true, force: true });
+      const conflicts = await f.runtime.mergeConflicts("session");
+      writeFileSync(resolve(repo, "code.txt"), "resolved\n");
+      const resolved = await f.runtime.resolveMergeConflicts(
+        "session",
+        conflicts,
+      );
+      assert.deepEqual(resolved.conflicts, [], step);
+      const landed = await f.runtime.finishUpdate(
+        "session",
+        "main",
+        first.update!,
+        conflicts,
+      );
+      assert.ok(landed, step);
+      await f.runtime.checkpoint("session", "After changes");
+      await f.follow({}, "turn");
+      assert.equal(opened(), "", `${step}: landing ran ${opened()}`);
+      assert.equal(f.read("own.txt"), "own\n");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("only an explicit fetch may use a local transport", () => {
   assert.equal(gitSubcommand(["-c", "a=b", "fetch", "x"]), "fetch");
   assert.equal(gitSubcommand(["--git-dir", "fetch", "merge"]), "merge");
@@ -1608,6 +1937,251 @@ test("taking manual control recovers an interrupted replay first, and nothing re
     assert.equal(f.read("feature.txt"), "mine\n");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The session's own work, and main moved under it: merged (conflicting in
+ * code.txt) or force-pushed (rewritten), changing a dependency manifest.
+ */
+async function updateUnderWork(
+  f: Awaited<ReturnType<typeof fixture>>,
+  kind: CrashPoint,
+) {
+  if (kind === "replay") {
+    await f.upstream("old.txt", "rewritten away\n");
+    await f.follow();
+  }
+  writeFileSync(resolve(f.runtime.repo("session"), "feature.txt"), "mine\n");
+  const own = await f.edit("code.txt", "ours\n");
+  if (kind === "merge") {
+    await f.upstream("package.json", '{"name":"next"}\n', "Dependencies");
+    await f.upstream("code.txt", "theirs\n", "Theirs");
+  } else {
+    await f.git(["reset", "--hard", "HEAD~1"]);
+    writeFileSync(resolve(f.source, "package.json"), '{"name":"next"}\n');
+    await f.git(["add", "."]);
+    await f.git(["commit", "-m", "Rewritten"]);
+    await f.git(["push", "--force", f.remote, "main"]);
+    forgetRemoteHeads();
+  }
+  return own.revision;
+}
+
+test("a worker killed mid-update leaves it for the next wake to recover, with the session's work and setup intact", async () => {
+  for (const at of ["merge", "replay"] as const) {
+    const f = await fixture();
+    try {
+      const own = await updateUnderWork(f, at);
+      const oldBase = f.runtime.state("session")!.baseRevision!;
+      const crashed = await crashDuringUpdate({
+        config: f.runtime.config,
+        target: {
+          session: f.session,
+          project: f.project,
+          environment: f.environment(),
+          follow: { code: "follow", conflicts: "resolve" },
+        },
+        at,
+      });
+      assert.equal(crashed.signal, "SIGKILL", crashed.output);
+      const dir = f.runtime.directory("session");
+      assert.equal(
+        f.runtime.savedUpdate("session")?.kind,
+        at === "merge" ? "merge" : "rebase",
+      );
+      assert.ok(existsSync(resolve(dir, "setup.update")), at);
+      assert.equal(existsSync(resolve(dir, "setup.stale")), false, at);
+      if (at === "replay")
+        assert.equal(
+          existsSync(resolve(f.runtime.repo("session"), "feature.txt")),
+          false,
+        );
+      // A restarted worker's wake, which only follows clean merges.
+      const restarted = new Runtime(f.runtime.config);
+      const woke = await followMain(
+        restarted,
+        {
+          session: f.session,
+          project: f.project,
+          environment: f.environment(),
+          follow: { code: "follow", conflicts: "defer" },
+        },
+        "",
+        { point: "wake" },
+      );
+      // The session's own work is in the checkout either way.
+      assert.equal(f.read("feature.txt"), "mine\n", at);
+      if (at === "merge") {
+        // The conflicted merge stays for the next Build turn to resolve.
+        assert.equal(
+          woke.report?.status,
+          "conflicted",
+          JSON.stringify(woke.report),
+        );
+        assert.deepEqual(woke.report?.conflictPaths, ["code.txt"]);
+        assert.match(f.read("code.txt"), /ours/);
+        assert.equal(await f.head(), own);
+        assert.ok(await restarted.mergeHead("session"));
+        assert.ok(restarted.savedUpdate("session"));
+      } else {
+        // The half-done replay is rolled back to the session's own head
+        // and base; a wake never replays, so main stays rewritten.
+        assert.equal(
+          woke.report?.status,
+          "rewritten",
+          JSON.stringify(woke.report),
+        );
+        assert.equal(await f.head(), own);
+        assert.equal(restarted.state("session")!.baseRevision, oldBase);
+        assert.equal(f.read("code.txt"), "ours\n");
+        assert.equal(restarted.savedUpdate("session"), undefined);
+      }
+      // Setup moved with the files it may have seen: it reruns.
+      assert.ok(
+        existsSync(resolve(dir, "setup.stale")),
+        `${at}: setup not stale`,
+      );
+      assert.equal(existsSync(resolve(dir, "setup.update")), false, at);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+/**
+ * The application and the worker's environment calls around a fixture
+ * session, joined the way WorkerGateway joins them over HTTP, so the owner's
+ * POST /control runs the real interrupt, prepareManual and checkpoint path.
+ * Only the runtime container start is replaced (it needs Docker).
+ */
+function controlApp(
+  f: Awaited<ReturnType<typeof fixture>>,
+  runtime = new Runtime(f.runtime.config),
+) {
+  const store = configured(new Domain(new Store()).store);
+  store.put("projects", { ...f.project, ownerId: "local-owner" });
+  store.put("sessions", {
+    ...f.session,
+    ownerId: "local-owner",
+    writer: null,
+    status: "idle",
+  });
+  store.put("environments", f.environment());
+  runtime.prepareManual = async (target) => ({
+    state: runtime.state(target.session.id)!,
+  });
+  const deps = {
+    runtime,
+    terminals: { close: async () => {} },
+    app: async () => ({}),
+    githubToken: async () => undefined,
+    interruptSession: async () => {},
+  } as unknown as EnvironmentDeps;
+  const gateway: Gateway = {
+    call: (operation, session, environment, input, project) =>
+      operate(
+        deps,
+        operation,
+        { session, environment, project: project! },
+        input,
+      ),
+  };
+  const app = createApp(store, config, gateway);
+  const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
+  const control = () =>
+    app.request(config.origin + "/api/sessions/session/control", {
+      method: "POST",
+      headers: { origin: config.origin, cookie },
+    });
+  return { store, runtime, control };
+}
+
+test("taking manual control through the application recovers an unfinished update first, or refuses with 409", async () => {
+  for (const at of ["merge", "replay"] as const) {
+    const f = await fixture();
+    try {
+      const own = await updateUnderWork(f, at);
+      const crashed = await crashDuringUpdate({
+        config: f.runtime.config,
+        target: {
+          session: f.session,
+          project: f.project,
+          environment: f.environment(),
+          follow: { code: "follow", conflicts: "resolve" },
+        },
+        at,
+      });
+      assert.equal(crashed.signal, "SIGKILL", crashed.output);
+      const c = controlApp(f);
+      if (at === "replay") {
+        // Recovery can't finish (its reset fails): control is refused,
+        // and nothing else moved.
+        const original = c.runtime.gitResult;
+        c.runtime.gitResult = function (this: Runtime, id, args, input) {
+          if (args[0] === "reset" && args[1] === "--hard")
+            return Promise.resolve({ code: 1, stdout: "", stderr: "injected" });
+          return original.call(this, id, args, input);
+        } as Runtime["gitResult"];
+        const refused = await c.control();
+        assert.equal(refused.status, 409, await refused.clone().text());
+        assert.match(
+          (await refused.json()).error,
+          /interrupted update to main could not be finished/,
+        );
+        assert.notEqual(c.store.require("sessions", "session").writer, "owner");
+        assert.ok(c.runtime.savedUpdate("session"));
+        assert.equal(
+          existsSync(resolve(f.runtime.repo("session"), "feature.txt")),
+          false,
+        );
+        c.runtime.gitResult = original;
+      }
+      const granted = await c.control();
+      assert.equal(granted.status, 200, await granted.clone().text());
+      assert.equal((await granted.json()).writer, "owner");
+      // The owner edits the session's own work, never a half-applied update.
+      assert.equal(f.read("feature.txt"), "mine\n", at);
+      const environment = c.store.require("environments", "session");
+      assert.equal(environment.upstream?.repositoryId, "repo", at);
+      const labels = c.store
+        .all("checkpoints", { sessionId: "session" })
+        .map((cp) => cp.label);
+      assert.ok(
+        labels.includes(
+          at === "merge"
+            ? "Merge conflicts awaiting resolution"
+            : "Before manual editing",
+        ),
+        labels.join(", "),
+      );
+      if (at === "merge") {
+        // A merge waiting on its conflicts is stable: the owner may edit
+        // them, and the next Build turn still owns the update.
+        assert.match(f.read("code.txt"), /ours/);
+        assert.deepEqual(await c.runtime.mergeConflicts("session"), [
+          "code.txt",
+        ]);
+        assert.ok(c.runtime.savedUpdate("session"));
+        assert.equal(environment.upstream?.status, "conflicted");
+        assert.equal(await f.head(), own);
+      } else {
+        assert.equal(c.runtime.savedUpdate("session"), undefined);
+        assert.equal(await f.head(), own);
+        assert.equal(f.read("code.txt"), "ours\n");
+      }
+      // Under manual control a wake never finishes or resets anything.
+      assert.equal(
+        recoveryFollow(
+          c.runtime,
+          c.store.require("sessions", "session"),
+          undefined,
+        ),
+        undefined,
+      );
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
   }
 });
 

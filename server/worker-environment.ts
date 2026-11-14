@@ -67,17 +67,29 @@ const handlers: Handlers = {
       { ...target.session, writer: null },
       undefined,
     );
-    if (recovery)
-      await followMain(runtime, { ...target, follow: recovery }, token, {
-        point: "wake",
-      });
-    if (runtime.savedUpdate(target.session.id))
+    const follow = recovery
+      ? (
+          await followMain(runtime, { ...target, follow: recovery }, token, {
+            point: "wake",
+          })
+        ).report
+      : undefined;
+    // An update still waiting on its conflicts is stable: nothing finishing
+    // it later resets the checkout, so the owner may edit (and resolve)
+    // them. Anything else left over could not be settled.
+    const id = target.session.id;
+    if (
+      runtime.savedUpdate(id) &&
+      !((await runtime.pendingFollow(id)) && (await runtime.merging(id)))
+    )
       throw new DomainError(
         "An interrupted update to main could not be finished; retry manual control",
         409,
       );
     const { state, error } = await runtime.prepareManual(target, token);
-    return { ...environmentReport(state), error };
+    // What the recovery did (a landed update's checkpoint, the moved base)
+    // is recorded like any safe point's report.
+    return { ...environmentReport(state), error, ...(follow && { follow }) };
   },
   files: ({ runtime }, { session }, { includeIgnored }) =>
     runtime.files(session.id, includeIgnored ?? false),
