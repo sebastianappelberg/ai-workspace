@@ -499,6 +499,13 @@ button.nav-toggle {
   margin: auto;
   padding: 48px 58px;
 }
+/* The centered overview and project pages scroll in .main; keeping the
+   scrollbar's space when it is absent stops the column shifting sideways as
+   a tab's content grows past the window. Sessions scroll in their own panels,
+   so their pages reserve nothing. */
+.main:has(> .overview) {
+  scrollbar-gutter: stable;
+}
 .overview-header {
   margin-bottom: 32px;
 }
