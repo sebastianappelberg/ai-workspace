@@ -3,7 +3,7 @@
 // presents its token with every write, so a stopped or replaced worker can
 // neither keep the work forever nor change it after someone else took over.
 import { randomBytes } from "node:crypto";
-import { ensure } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
 
 export interface Leased {
   leaseToken?: string;

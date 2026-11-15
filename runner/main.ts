@@ -1,5 +1,5 @@
-// Starts the operations runner (server/runner-core.ts).
-import { startRunner } from "./runner-core.ts";
+// Starts the operations runner (runner/core.ts).
+import { startRunner } from "./core.ts";
 
 const token = process.env.RUNNER_TOKEN;
 const directory = process.env.RUNNER_DIR;

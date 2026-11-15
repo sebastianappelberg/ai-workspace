@@ -4,7 +4,8 @@
 // a call and holds the session for an operation; the worker acts on the
 // records it was sent.
 import { saveProjectData } from "./data-snapshots.ts";
-import { DomainError, redact } from "./domain-error.ts";
+import { DomainError } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import { proveDefinition, proveUnchanged } from "./environment-proof.ts";
 import { followMain, recoveryFollow } from "./follow-main.ts";
 import {

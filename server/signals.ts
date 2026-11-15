@@ -13,7 +13,10 @@ import type {
   Tables,
 } from "../shared/types.ts";
 import { signalSchema, type Signal } from "../shared/signals.ts";
-import { batchTerminal, operationsNotification } from "../shared/operations.ts";
+import {
+  batchTerminal,
+  operationsNotification,
+} from "../contract/operations.ts";
 import {
   deliveryNotification,
   mergedNotice,
@@ -21,8 +24,9 @@ import {
 } from "../shared/notifications.ts";
 import { ciHeadline } from "../shared/ci.ts";
 import { filesChangedAfterReview } from "./delivery-machine.ts";
-import { summarize } from "./operations-batches.ts";
-import { ensure, redact } from "./domain-error.ts";
+import { linkedProjects, summarize } from "./connections/index.ts";
+import { ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 
 /** What the session list and alerts read of a session's open delivery. */
 export function deliverySignal(
@@ -248,40 +252,52 @@ export const deliverySignals: Derivation<"deliveries"> = (
 };
 
 /**
- * A connection went down, recovered or stopped being trusted. The debounce in
- * shared/operations.ts has already ruled out blips.
+ * A resource went down, recovered or stopped being trusted: one signal for
+ * each project linked to it, so each project's automations may react. The
+ * debounce in contract/operations.ts has already ruled out blips.
  */
-export const connectionSignals: Derivation<"connections"> = (before, after) =>
-  operationsNotification(before, after).map(({ key, body }) => {
+export const resourceSignals: Derivation<"resources"> = (
+  before,
+  after,
+  view,
+) => {
+  const notices = operationsNotification(before, after);
+  if (!notices.length) return [];
+  const projects = linkedProjects(view, after.id);
+  return notices.flatMap(({ key, body }) => {
     const check = after.checks[key];
-    return {
-      kind:
-        key === "connection"
-          ? "ops.connection_blocked"
-          : check?.state === "ok"
-            ? "ops.check_recovered"
-            : key === "production"
-              ? "ops.production_failed"
-              : "ops.check_down",
-      ownerId: after.ownerId,
-      projectId: after.projectId,
-      dedupeKey: `ops:${after.id}:${key}:${check?.state ?? after.status}:${after.updatedAt}`,
-      summary: body.slice(0, 2000),
-      facts: {
-        connectionId: after.id,
-        key,
-        ...(check
-          ? { checkId: check.id, state: check.state }
-          : { state: after.status }),
-      },
-    } satisfies Signal;
+    return projects.map(
+      (projectId) =>
+        ({
+          kind:
+            key === "sign-in"
+              ? "ops.connection_blocked"
+              : check?.state === "ok"
+                ? "ops.check_recovered"
+                : key === "production"
+                  ? "ops.production_failed"
+                  : "ops.check_down",
+          ownerId: after.ownerId,
+          projectId,
+          dedupeKey: `ops:${after.id}:${projectId}:${key}:${check?.state ?? after.status}:${after.updatedAt}`,
+          summary: body.slice(0, 2000),
+          facts: {
+            resourceId: after.id,
+            key,
+            ...(check
+              ? { checkId: check.id, state: check.state }
+              : { state: after.status }),
+          },
+        }) satisfies Signal,
+    );
   });
+};
 
 /**
  * A platform token that stopped working is one signal for every site it
  * watched, not one per site.
  */
-export const accountSignals: Derivation<"providerAccounts"> = (
+export const connectionSignals: Derivation<"connections"> = (
   before,
   after,
   view,
@@ -294,16 +310,17 @@ export const accountSignals: Derivation<"providerAccounts"> = (
   )
     return [];
   const watched = view
-    .all("connections", { ownerId: after.ownerId })
-    .filter((c) => c.accountId === after.id);
+    .all("resources", { ownerId: after.ownerId })
+    .filter((r) => r.connectionId === after.id)
+    .flatMap((r) => linkedProjects(view, r.id).slice(0, 1));
   return [
     {
       kind: "account.needs_sign_in",
       ownerId: after.ownerId,
-      ...(watched[0] && { projectId: watched[0].projectId }),
+      ...(watched[0] && { projectId: watched[0] }),
       dedupeKey: `account:${after.id}:${after.updatedAt}`,
-      summary: `${after.name} no longer accepts the workbench's token${watched.length ? `, so ${watched.length === 1 ? "1 site isn't" : `${watched.length} sites aren't`} being watched` : ""}. Replace it in Settings → Accounts.`,
-      facts: { accountId: after.id, watched: watched.length },
+      summary: `${after.name} no longer accepts the workbench's token${watched.length ? `, so ${watched.length === 1 ? "1 site isn't" : `${watched.length} sites aren't`} being watched` : ""}. Replace it in Settings → Connections.`,
+      facts: { connectionId: after.id, watched: watched.length },
     },
   ];
 };
@@ -330,7 +347,7 @@ export const batchSignals: Derivation<"opsBatches"> = (before, after) => {
           : `Batch on ${after.queueTitle}: ${summarize(after)}.`,
       facts: {
         batchId: after.id,
-        connectionId: after.connectionId,
+        resourceId: after.resourceId,
         status: after.status,
       },
     },
@@ -340,8 +357,8 @@ export const batchSignals: Derivation<"opsBatches"> = (before, after) => {
 const derivations: { [K in keyof Tables]?: Derivation<K> } = {
   sessions: sessionSignals,
   deliveries: deliverySignals,
+  resources: resourceSignals,
   connections: connectionSignals,
-  providerAccounts: accountSignals,
   opsBatches: batchSignals,
 };
 

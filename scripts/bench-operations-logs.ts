@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { OperationsLogs } from "../server/operations-logs.ts";
+import { OperationsLogs } from "../server/connections/index.ts";
 
 const total = Number(process.argv[2] ?? 1_000_000);
 const directory = mkdtempSync(resolve(tmpdir(), "ops-logs-bench-"));

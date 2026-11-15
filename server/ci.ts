@@ -2,7 +2,7 @@
 // trusted worker with the connected GitHub token. Session containers never
 // see that token: they get the bounded, redacted result this module returns.
 // Everything read here (names, annotations, logs) is untrusted CI output.
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import type { CiFailure, CiReport } from "../shared/types.ts";
 import { ciFailureTitle } from "../shared/ci.ts";
 

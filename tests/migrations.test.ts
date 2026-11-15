@@ -627,6 +627,264 @@ test("existing sessions follow the project's definition unless they tuned their 
   store.close();
 });
 
+test("accounts, platform resources and per-project connections become connections, resources and project links", () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const owner = "owner-1";
+  const site = domain.createProject(owner, "Site");
+  const docs = domain.createProject(owner, "Docs");
+  const app = domain.createProject(owner, "App");
+  const old = (kind: string, value: Record<string, unknown>) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(kind, String(value.id), JSON.stringify(value));
+  const at = "2026-01-01T00:00:00.000Z";
+  const later = "2026-01-02T00:00:00.000Z";
+  old("providerAccounts", {
+    id: "acct",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    platform: "cloudflare",
+    name: "Cloudflare",
+    status: "connected",
+    accounts: [{ id: "cf1", name: "Acme" }],
+    proven: ["pages"],
+    missing: [],
+    credentialVersion: 2,
+    leaseToken: "held",
+  });
+  old("accountRequests", {
+    id: "req",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    accountId: "acct",
+    platform: "cloudflare",
+    action: "add",
+    status: "done",
+    credentialVersion: 2,
+  });
+  const resource = {
+    id: "res-pages",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    accountId: "acct",
+    platform: "cloudflare",
+    type: "pages-project",
+    externalAccountId: "cf1",
+    externalAccountName: "Acme",
+    name: "site",
+    repository: { provider: "github", owner: "Acme", name: "Site" },
+    domains: [{ host: "site.example", kind: "custom", status: "active" }],
+    details: { framework: "astro" },
+    seenAt: at,
+  };
+  old("platformResources", resource);
+  old("platformResources", { ...resource, id: "res-loose", name: "loose" });
+  const watcher = (id: string, projectId: string, createdAt: string) => ({
+    id,
+    createdAt,
+    updatedAt: createdAt,
+    ownerId: owner,
+    projectId,
+    name: "site",
+    provider: "cloudflare",
+    resourceType: "pages-project",
+    resourceId: "site",
+    accountId: "acct",
+    origin: projectId === site.id ? "discovered" : "owner",
+    capabilities: ["deployments"],
+    status: "connected",
+    checks: { production: { id: "production", state: "ok" } },
+    platform: {
+      resourceId: "res-pages",
+      externalAccountId: "cf1",
+      name: "site",
+      repository: "acme/site",
+      domains: [{ host: "site.example", kind: "custom", status: "active" }],
+      live: "dep-1",
+      okAt: at,
+    },
+    nextDeploymentsAt: at,
+    leaseToken: "held",
+  });
+  // The same Pages project watched by two projects: collected once from now.
+  old("connections", watcher("watch-site", site.id, at));
+  old("connections", watcher("watch-docs", docs.id, later));
+  old("connections", {
+    id: "probe",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: site.id,
+    name: "site.example",
+    provider: "probe",
+    baseUrl: "https://site.example/",
+    origin: "discovered",
+    capabilities: ["health"],
+    status: "connected",
+    checks: {},
+  });
+  old("connections", {
+    id: "contract",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: app.id,
+    name: "App",
+    provider: "ops-contract",
+    baseUrl: "https://app.example/ops",
+    origin: "agent",
+    capabilities: ["health", "queues"],
+    status: "connected",
+    publicKey: "pub",
+    keyId: "kid",
+    checks: {},
+  });
+  old("opsDismissals", {
+    id: `${app.id}:res-loose`,
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: app.id,
+    resourceId: "res-loose",
+  });
+  old("opsBatches", {
+    id: "batch",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: app.id,
+    connectionId: "contract",
+    status: "proposed",
+    items: [],
+  });
+  old("opsActivity", {
+    id: "act",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: docs.id,
+    at,
+    kind: "connection.discovered",
+    title: "Linked",
+    refs: { connectionId: "watch-docs" },
+  });
+  old("automations", {
+    id: "auto",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    projectId: docs.id,
+    name: "Docs down",
+    trigger: { kind: "ops.check_down", filter: { connectionId: "watch-docs" } },
+  });
+  old("runs", {
+    id: "run",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: owner,
+    automationId: "auto",
+    signal: {
+      kind: "account.needs_sign_in",
+      ownerId: owner,
+      dedupeKey: "k",
+      facts: { accountId: "acct", watched: 1 },
+    },
+  });
+  store.db.exec("PRAGMA user_version=13");
+  migrate(store);
+  assert.equal(dataVersion(store), migrations.length);
+  const kinds = store.db
+    .prepare("SELECT DISTINCT kind FROM records")
+    .all()
+    .map((r) => r.kind);
+  for (const gone of [
+    "providerAccounts",
+    "accountRequests",
+    "platformResources",
+    "opsDismissals",
+  ])
+    assert.ok(!kinds.includes(gone), gone);
+
+  const cf = store.require("connections", "acct");
+  assert.equal(cf.adapter, "cloudflare");
+  assert.equal(cf.credentialVersion, 2);
+  assert.equal(cf.leaseToken, undefined, "No lease survives the change");
+  assert.equal(store.require("credentialRequests", "req").connectionId, "acct");
+
+  const pages = store.require("resources", "res-pages");
+  assert.equal(pages.connectionId, "acct");
+  assert.equal(pages.type, "pages-project");
+  assert.equal(pages.checks.production.state, "ok", "What was collected stays");
+  assert.equal(pages.platform?.live, "dep-1");
+  assert.equal(pages.platform?.repository, "acme/site");
+  assert.deepEqual(pages.platform?.details, { framework: "astro" });
+  assert.equal(store.get("resources", "watch-site"), undefined);
+  assert.equal(store.get("resources", "watch-docs"), undefined);
+  assert.equal(
+    store.require("projectLinks", `${site.id}:res-pages`).origin,
+    "discovered",
+  );
+  assert.equal(
+    store.require("projectLinks", `${docs.id}:res-pages`).origin,
+    "owner",
+  );
+  // Its oldest watcher's history moves to it; the duplicate's goes.
+  assert.deepEqual(
+    JSON.parse(store.require("meta", "operations:rekey").value),
+    {
+      "watch-site": "res-pages",
+      "watch-docs": null,
+    },
+  );
+  assert.equal(
+    store.require("resources", "res-loose").platform?.okAt,
+    undefined,
+  );
+  assert.equal(
+    store.require("projectLinks", `${app.id}:res-loose`).dismissed,
+    true,
+    "A removed resource stays out of the project",
+  );
+
+  const probe = store.require("resources", "probe");
+  assert.equal(probe.adapter, "site");
+  assert.equal(probe.connectionId, `site:${owner}`);
+  assert.equal(store.require("connections", `site:${owner}`).adapter, "site");
+  assert.equal(
+    store.require("projectLinks", `${site.id}:probe`).origin,
+    "discovered",
+  );
+
+  const contract = store.require("resources", "contract");
+  assert.equal(contract.adapter, "ops-app");
+  assert.equal(contract.type, "app");
+  const key = store.require("connections", contract.connectionId);
+  assert.equal(key.keyName, app.id, "Deployed apps keep trusting the same key");
+  assert.equal(key.publicKey, "pub");
+  assert.ok(!("publicKey" in contract) && !("projectId" in contract));
+  assert.equal(
+    store.require("projectLinks", `${app.id}:contract`).origin,
+    "agent",
+  );
+
+  assert.equal(store.require("opsBatches", "batch").resourceId, "contract");
+  const activity = store.require("opsActivity", "act");
+  assert.equal(activity.kind, "resource.linked");
+  assert.equal(activity.refs.resourceId, "res-pages");
+  // Automations and runs name resources and connections.
+  assert.deepEqual(store.require("automations", "auto").trigger.filter, {
+    resourceId: "res-pages",
+  });
+  assert.deepEqual(store.require("runs", "run").signal.facts, {
+    connectionId: "acct",
+    watched: 1,
+  });
+  store.close();
+});
 test("migrations 12 and 13 give every origin its kind and make fixing failed updates an automation", () => {
   const store = new Store();
   const put = (kind: string, record: any) =>
@@ -705,7 +963,8 @@ test("migrations 12 and 13 give every origin its kind and make fixing failed upd
     },
   });
   store.db.exec("PRAGMA user_version=11");
-  migrate(store);
+  // Through 13: step 14 replaces these per-project connections.
+  migrate(store, undefined, migrations.slice(0, 13));
   const raw = (kind: string, id: string) =>
     JSON.parse(
       String(

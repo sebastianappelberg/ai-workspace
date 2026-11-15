@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
 import type { Project } from "../shared/types.ts";
-import type { SignalState } from "../shared/operations.ts";
+import type { SignalState } from "../contract/operations.ts";
 import {
   areaNames,
   platformNames,
   resourceNames,
   type BuildLog,
-  type DeploymentStatus,
   type DeploymentView,
   type DomainRow,
-  type PlatformArea,
   type ProductionSummary,
-} from "../shared/platforms.ts";
+} from "../contract/platforms.ts";
+import {
+  type DeploymentStatus,
+  type PlatformArea,
+} from "../contract/platforms.ts";
 import { api } from "./ui.tsx";
 
 function ago(at?: string, moment = Date.now()) {
@@ -59,7 +61,7 @@ const domainClass = (status?: string) =>
 const servedWords = (kind: string) =>
   kind === "app"
     ? "App"
-    : kind === "probe"
+    : kind === "site"
       ? "Site check only"
       : (resourceNames[kind] ?? kind);
 const short = (commit?: string) => commit?.slice(0, 7);
@@ -146,7 +148,7 @@ export function ProductionCard({
                   d.servedBy.length
                     ? `Served by ${d.servedBy
                         .map((s) =>
-                          `${servedWords(s.kind)} ${s.kind === "probe" ? "" : s.name}`.trim(),
+                          `${servedWords(s.kind)} ${s.kind === "site" ? "" : s.name}`.trim(),
                         )
                         .join(", ")}`
                     : undefined,
@@ -168,7 +170,7 @@ export function ProductionCard({
       {!!summary.hosting.length && (
         <ul className="operations-list" aria-label="Hosting">
           {summary.hosting.map((h) => (
-            <li key={h.connectionId}>
+            <li key={h.resourceId}>
               <div className="operations-row">
                 <strong>{h.name}</strong>
                 <small>
@@ -233,7 +235,7 @@ export function ProductionCard({
 
 interface DeploymentsState {
   sources: {
-    connectionId: string;
+    resourceId: string;
     name: string;
     type?: string;
     status: string;
@@ -249,7 +251,7 @@ function LogView({ project, d }: { project: Project; d: DeploymentView }) {
     [waiting, setWaiting] = useState(false),
     [error, setError] = useState(""),
     [retry, setRetry] = useState(0);
-  const path = `/projects/${project.id}/operations/deployments/${d.connectionId}/${encodeURIComponent(d.id)}/log`;
+  const path = `/projects/${project.id}/operations/deployments/${d.resourceId}/${encodeURIComponent(d.id)}/log`;
   useEffect(() => {
     let stop = false;
     setError("");
@@ -361,7 +363,7 @@ export function Deployments({
         </p>
       )}
       {state?.sources.map((s) => (
-        <p key={s.connectionId} className="operations-detail">
+        <p key={s.resourceId} className="operations-detail">
           {s.name}: {s.okAt ? `checked ${ago(s.okAt)}` : "not checked yet"}
           {s.state === "stale" && " · stale"}
           {s.error && ` · ${s.error}`}
@@ -390,7 +392,7 @@ export function Deployments({
       {!!list.length && (
         <ul className="operations-list" aria-label="Deployment list">
           {list.map((d) => {
-            const key = `${d.connectionId}:${d.id}`;
+            const key = `${d.resourceId}:${d.id}`;
             return (
               <li key={key}>
                 <div className="operations-row">
@@ -402,7 +404,7 @@ export function Deployments({
                   </span>
                   <small>
                     {d.environment === "production" ? "Production" : "Preview"}{" "}
-                    · {d.connectionName} · {ago(d.createdOn)}
+                    · {d.resourceName} · {ago(d.createdOn)}
                   </small>
                   <div className="operations-actions">
                     <Commit d={d} open={open} />

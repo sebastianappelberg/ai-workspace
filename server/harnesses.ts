@@ -1,14 +1,10 @@
 // Keeps the agent image on the newest harness releases and reports what they offer.
 // A new image replaces the current one only after the adapter flags still parse.
+import type { Entity } from "../contract/records.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type {
-  Effort,
-  Entity,
-  HarnessCatalog,
-  HarnessModel,
-} from "../shared/types.ts";
+import type { Effort, HarnessCatalog, HarnessModel } from "../shared/types.ts";
 import { modelDisplayName, efforts } from "../shared/models.ts";
 import {
   command,

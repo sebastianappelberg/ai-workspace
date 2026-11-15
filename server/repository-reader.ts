@@ -2,13 +2,13 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
-import { DomainError, ensure } from "./domain-error.ts";
+import { DomainError, ensure } from "../contract/errors.ts";
 import {
   localGitEnvironment,
   remoteGit,
   remoteGitError,
 } from "./git-credentials.ts";
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import { canonicalJson } from "./validation.ts";
 import {
   codeQuerySchema,

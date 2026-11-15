@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AutomationView, Project, RunView } from "../shared/types.ts";
 import type {
-  ConnectionStatus,
-  ConnectionView,
+  ResourceStatus,
+  ResourceView,
   LogLine,
   LogSeverity,
   LogSource,
@@ -10,8 +10,8 @@ import type {
   OperationsOverview,
   OperationsSignal,
   RunnerState,
-} from "../shared/operations.ts";
-import { logFloors, logLevelName } from "../shared/operations.ts";
+} from "../contract/operations.ts";
+import { logFloors, logLevelName } from "../contract/operations.ts";
 import { api } from "./ui.tsx";
 import { Activity, Queues } from "./OperationsQueues.tsx";
 import { Deployments, ProductionCard } from "./OperationsDeployments.tsx";
@@ -19,7 +19,7 @@ import {
   areaNames,
   platformNames,
   resourceNames,
-} from "../shared/platforms.ts";
+} from "../contract/platforms.ts";
 import { Catalogue } from "./OperationsCatalogue.tsx";
 import { Automations } from "./Automations.tsx";
 
@@ -28,7 +28,7 @@ const healthWords: Record<OperationsHealth, string> = {
   attention: "Production needs attention",
   stale: "Production data is stale",
 };
-/** A project's production health beside its name; nothing without connections. */
+/** A project's production health beside its name; nothing without resources. */
 export function OperationsDot({ health }: { health?: OperationsHealth }) {
   if (!health) return null;
   return (
@@ -48,7 +48,7 @@ const signalWords: Record<OperationsSignal["state"], string> = {
   stale: "Stale",
   blocked: "Blocked",
 };
-const statusWords: Record<ConnectionStatus, string> = {
+const statusWords: Record<ResourceStatus, string> = {
   awaiting_key: "Creating its key",
   awaiting_deploy: "Waiting for the deploy",
   connected: "Connected",
@@ -57,7 +57,7 @@ const statusWords: Record<ConnectionStatus, string> = {
   failing: "Failing",
   paused: "Paused",
 };
-const statusClass: Record<ConnectionStatus, string> = {
+const statusClass: Record<ResourceStatus, string> = {
   awaiting_key: "",
   awaiting_deploy: "",
   connected: "ok",
@@ -90,7 +90,7 @@ function Signals({ overview }: { overview: OperationsOverview }) {
   if (!overview.signals.length)
     return (
       <p className="hint">
-        {overview.connections.length
+        {overview.resources.length
           ? "Nothing has been observed yet."
           : "Nothing is monitored yet. Add a site check or make the app operable below."}
       </p>
@@ -98,12 +98,12 @@ function Signals({ overview }: { overview: OperationsOverview }) {
   return (
     <ul className="operations-list" aria-label="Production signals">
       {overview.signals.map((s) => (
-        <li key={`${s.connectionId}:${s.checkId}`}>
+        <li key={`${s.resourceId}:${s.checkId}`}>
           <div className="operations-row">
             <strong>{s.label}</strong>
             <div className="operations-actions">
               <small>
-                {s.connectionName} · checked {ago(s.observedAt)}
+                {s.resourceName} · checked {ago(s.observedAt)}
                 {s.uptime24h !== undefined &&
                   ` · ${(s.uptime24h * 100).toFixed(s.uptime24h === 1 ? 0 : 1)}% in 24 h`}
               </small>
@@ -128,18 +128,20 @@ function Signals({ overview }: { overview: OperationsOverview }) {
     </ul>
   );
 }
-function ConnectionRow({
-  connection: c,
+function ResourceRow({
+  resource: c,
+  projectId,
   open,
   act,
 }: {
-  connection: ConnectionView;
+  resource: ResourceView;
+  projectId: string;
   open: (sessionId: string) => void;
   act: (path: string, method: string, body?: unknown) => Promise<boolean>;
 }) {
   const [address, setAddress] = useState(c.baseUrl ?? ""),
     [editing, setEditing] = useState(false);
-  const contract = c.provider === "ops-contract";
+  const contract = c.adapter === "ops-app";
   const platform = !!c.platform;
   return (
     <li>
@@ -147,7 +149,7 @@ function ConnectionRow({
         <strong>{c.name}</strong>
         <small>
           {platform
-            ? `${platformNames[c.provider] ?? c.provider} ${resourceNames[c.resourceType ?? ""] ?? c.resourceType}`
+            ? `${platformNames[c.adapter] ?? c.adapter} ${resourceNames[c.type] ?? c.type}`
             : contract
               ? "App contract"
               : "Site check"}
@@ -164,9 +166,9 @@ function ConnectionRow({
               <button
                 type="button"
                 disabled={c.testing || !c.baseUrl || c.status === "paused"}
-                onClick={() => void act(`/connections/${c.id}/test`, "POST")}
+                onClick={() => void act(`/resources/${c.id}/test`, "POST")}
               >
-                {c.testing ? "Testing…" : "Test connection"}
+                {c.testing ? "Checking…" : "Check now"}
               </button>
               <button type="button" onClick={() => setEditing((v) => !v)}>
                 Change address
@@ -176,7 +178,7 @@ function ConnectionRow({
           <button
             type="button"
             onClick={() =>
-              void act(`/connections/${c.id}/paused`, "PUT", {
+              void act(`/resources/${c.id}/paused`, "PUT", {
                 paused: c.status !== "paused",
               })
             }
@@ -188,7 +190,10 @@ function ConnectionRow({
             aria-label={`Remove ${c.name}`}
             onClick={() => {
               if (confirm(`Stop monitoring ${c.name} and forget its history?`))
-                void act(`/connections/${c.id}`, "DELETE");
+                void act(
+                  `/projects/${projectId}/operations/resources/${c.id}`,
+                  "DELETE",
+                );
             }}
           >
             Remove
@@ -213,7 +218,7 @@ function ConnectionRow({
           className="operations-row"
           onSubmit={(event) => {
             event.preventDefault();
-            void act(`/connections/${c.id}/url`, "PUT", {
+            void act(`/resources/${c.id}/url`, "PUT", {
               url: address,
             }).then((done) => done && setEditing(false));
           }}
@@ -370,8 +375,7 @@ function MakeOperable({
         <p className="hint">
           A Build session adds a small log store and a logs endpoint to the app
           and tests them. You review and deliver it as usual. Once it's live,
-          collecting starts within the hour, or at once if you press Test
-          connection.
+          collecting starts within the hour, or at once if you press Check now.
         </p>
       ) : (
         <>
@@ -494,7 +498,7 @@ function logNotice(source: LogSource) {
     case "stale":
       return `Logs from ${source.name} were last collected ${ago(source.okAt)}.`;
     case "blocked":
-      return `Logs from ${source.name} wait on the connection: ${source.message ?? "see Connections"}.`;
+      return `Logs from ${source.name} wait on signing in: ${source.message ?? "see Resources"}.`;
     case "paused":
       return `${source.name} is paused, so its logs aren't being collected.`;
     case "waiting":
@@ -634,7 +638,7 @@ function Logs({
   };
   const notices = sources.flatMap((source) => {
     const text = logNotice(source);
-    return text ? [{ id: source.connectionId, text }] : [];
+    return text ? [{ id: source.resourceId, text }] : [];
   });
   return (
     <section className="operations-logs" aria-label="Production logs">
@@ -834,12 +838,10 @@ export function Operations({
       return false;
     }
   };
-  const app = overview?.connections.find((c) => c.provider === "ops-contract");
-  // Set up, without logs yet: a session can add them, with no new connection.
+  const app = overview?.resources.find((c) => c.adapter === "ops-app");
+  // Set up, without logs yet: a session can add them, with no new resource.
   const settled =
-    !!app?.publicKey &&
-    app.status !== "awaiting_key" &&
-    app.status !== "awaiting_deploy";
+    !!app && app.status !== "awaiting_key" && app.status !== "awaiting_deploy";
   const canAddLogs = settled && !app!.capabilities.includes("logs");
   const canAddQueues =
     settled && !canAddLogs && !app!.capabilities.includes("queues");
@@ -850,7 +852,7 @@ export function Operations({
     !app!.capabilities.includes("operations");
   const hasLogs = !!overview?.logs.length;
   const hasQueues = !!overview?.queues.length;
-  const hasDeployments = !!overview?.connections.some((c) =>
+  const hasDeployments = !!overview?.resources.some((c) =>
     c.capabilities.includes("deployments"),
   );
   const hasActions = !!overview?.catalogues.length;
@@ -995,14 +997,15 @@ export function Operations({
               open={open}
             />
           </div>
-          <section aria-label="Connections" hidden={shown !== "overview"}>
-            <h2>Connections</h2>
-            {!!overview.connections.length && (
-              <ul className="operations-list" aria-label="Connections">
-                {overview.connections.map((c) => (
-                  <ConnectionRow
+          <section aria-label="Resources" hidden={shown !== "overview"}>
+            <h2>Resources</h2>
+            {!!overview.resources.length && (
+              <ul className="operations-list" aria-label="Resources">
+                {overview.resources.map((c) => (
+                  <ResourceRow
                     key={c.id}
-                    connection={c}
+                    resource={c}
+                    projectId={project.id}
                     open={open}
                     act={act}
                   />

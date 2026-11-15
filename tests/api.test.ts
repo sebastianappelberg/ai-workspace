@@ -3432,7 +3432,7 @@ test("an external signal from the worker raises once per key and starts matching
         projectId: project.id,
         dedupeKey: "probe:down:1",
         summary: "Reachable is down on Shop.",
-        facts: { connectionId: "c", key: "reachable", checkId: "reachable" },
+        facts: { resourceId: "c", key: "reachable", checkId: "reachable" },
       },
     };
     const first = await signal(body);

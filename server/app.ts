@@ -13,17 +13,12 @@ import {
   sessionPatch,
   settingsPatch,
 } from "./actions.ts";
-import { OperationsData } from "./operations-data.ts";
+import { OperationsData } from "./connections/index.ts";
 import {
-  runnerBatchReportSchema,
   runnerClaimSchema,
-  runnerPasskeyReportSchema,
-  runnerAccountRequestReportSchema,
-  runnerDiscoveryReportSchema,
-  runnerReadReportSchema,
+  runnerJobReportSchema,
   runnerRenewSchema,
-  runnerReportSchema,
-} from "./runner-protocol.ts";
+} from "../contract/runner-protocol.ts";
 import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { effectiveOrigin, may } from "./authority.ts";
@@ -316,7 +311,7 @@ export function createApp(
   const owner = (c: any) => c.get("owner") as string;
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
   const actions = createActions(store, domain, gateway, github, operationsData);
-  const { operations, batches, reads, platforms } = actions;
+  const { operations, batches, reads, platforms, jobs } = actions;
   const workspace = createWorkspace(store, domain, actions);
   const { env, call, event } = actions;
   const push = createPush(store, config, fetcher);
@@ -449,7 +444,7 @@ export function createApp(
     );
   });
   app.get("/api/projects/:id/operations/catalogue", (c) =>
-    c.json({ connections: operations.catalogues(owner(c), c.req.param("id")) }),
+    c.json({ resources: operations.catalogues(owner(c), c.req.param("id")) }),
   );
   app.post("/api/projects/:id/operations/reads", async (c) =>
     c.json(
@@ -486,24 +481,24 @@ export function createApp(
   app.post("/api/operations/batches/:id/discard", (c) =>
     c.json(batches.discard(owner(c), c.req.param("id"))),
   );
-  app.post("/api/connections/:id/queues/refresh", (c) =>
+  app.post("/api/resources/:id/queues/refresh", (c) =>
     c.json(operations.refreshQueues(owner(c), c.req.param("id"))),
   );
-  // Hosting platforms: tokens arrive sealed for the runner, never readable here.
-  app.get("/api/accounts", (c) => c.json(platforms.accounts(owner(c))));
-  app.post("/api/accounts", async (c) =>
-    c.json(platforms.addAccount(owner(c), await c.req.json()), 202),
+  // Connections: tokens arrive sealed for the runner, never readable here.
+  app.get("/api/connections", (c) => c.json(platforms.connections(owner(c))));
+  app.post("/api/connections", async (c) =>
+    c.json(platforms.addConnection(owner(c), await c.req.json()), 202),
   );
-  app.get("/api/accounts/requests/:id", (c) =>
-    c.json(platforms.accountRequest(owner(c), c.req.param("id"))),
+  app.get("/api/connections/requests/:id", (c) =>
+    c.json(platforms.credentialRequest(owner(c), c.req.param("id"))),
   );
-  app.post("/api/accounts/:id/refresh", (c) =>
+  app.post("/api/connections/:id/refresh", (c) =>
     c.json(platforms.refresh(owner(c), c.req.param("id"))),
   );
-  app.delete("/api/accounts/:id", (c) =>
-    c.json(platforms.removeAccount(owner(c), c.req.param("id")), 202),
+  app.delete("/api/connections/:id", (c) =>
+    c.json(platforms.removeConnection(owner(c), c.req.param("id")), 202),
   );
-  app.post("/api/platform-resources/:id/link", async (c) =>
+  app.post("/api/resources/:id/link", async (c) =>
     c.json(
       platforms.link(owner(c), c.req.param("id"), await c.req.json()),
       201,
@@ -558,10 +553,10 @@ export function createApp(
   app.post("/api/passkeys/requests/:id/decline", (c) =>
     c.json(batches.declinePasskey(owner(c), c.req.param("id"))),
   );
-  app.post("/api/connections/:id/test", (c) =>
+  app.post("/api/resources/:id/test", (c) =>
     c.json(operations.test(owner(c), c.req.param("id"))),
   );
-  app.put("/api/connections/:id/paused", async (c) =>
+  app.put("/api/resources/:id/paused", async (c) =>
     c.json(
       operations.pause(
         owner(c),
@@ -570,7 +565,7 @@ export function createApp(
       ),
     ),
   );
-  app.put("/api/connections/:id/url", async (c) =>
+  app.put("/api/resources/:id/url", async (c) =>
     c.json(
       operations.setUrl(
         owner(c),
@@ -579,106 +574,33 @@ export function createApp(
       ),
     ),
   );
-  app.delete("/api/connections/:id", (c) => {
-    operations.remove(owner(c), c.req.param("id"));
+  app.delete("/api/projects/:id/operations/resources/:resourceId", (c) => {
+    operations.unlink(owner(c), c.req.param("id"), c.req.param("resourceId"));
     return c.json({ ok: true });
   });
+  // The runner's jobs: it waits on a claim until one is ready, then keeps
+  // each one's lease and reports its output.
   app.post("/api/runner/claim", async (c) =>
-    c.json(batches.claim(runnerClaimSchema.parse(await c.req.json()))),
-  );
-  app.post("/api/runner/batches/:id/renew", async (c) =>
     c.json(
-      batches.renewBatch(
+      await jobs.claimWaiting(
+        runnerClaimSchema.parse(await c.req.json()),
+        c.req.raw.signal,
+      ),
+    ),
+  );
+  app.post("/api/runner/jobs/:id/renew", async (c) =>
+    c.json(
+      jobs.renew(
         c.req.param("id"),
         runnerRenewSchema.parse(await c.req.json()).leaseToken,
       ),
     ),
   );
-  app.post("/api/runner/batches/:id/report", async (c) =>
+  app.post("/api/runner/jobs/:id/report", async (c) =>
     c.json(
-      batches.reportBatch(
+      jobs.report(
         c.req.param("id"),
-        runnerBatchReportSchema.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.post("/api/runner/reads/:id/renew", async (c) =>
-    c.json(
-      reads.renew(
-        c.req.param("id"),
-        runnerRenewSchema.parse(await c.req.json()).leaseToken,
-      ),
-    ),
-  );
-  app.post("/api/runner/reads/:id/report", async (c) =>
-    c.json(
-      reads.report(
-        c.req.param("id"),
-        runnerReadReportSchema.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.post("/api/runner/passkeys/:id/renew", async (c) =>
-    c.json(
-      batches.renewPasskey(
-        c.req.param("id"),
-        runnerRenewSchema.parse(await c.req.json()).leaseToken,
-      ),
-    ),
-  );
-  app.post("/api/runner/passkeys/:id/report", async (c) =>
-    c.json(
-      batches.reportPasskey(
-        c.req.param("id"),
-        runnerPasskeyReportSchema.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.post("/api/runner/account-requests/:id/renew", async (c) =>
-    c.json(
-      platforms.renewRequest(
-        c.req.param("id"),
-        runnerRenewSchema.parse(await c.req.json()).leaseToken,
-      ),
-    ),
-  );
-  app.post("/api/runner/account-requests/:id/report", async (c) =>
-    c.json(
-      platforms.reportRequest(
-        c.req.param("id"),
-        runnerAccountRequestReportSchema.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.post("/api/runner/accounts/:id/renew", async (c) =>
-    c.json(
-      platforms.renewAccount(
-        c.req.param("id"),
-        runnerRenewSchema.parse(await c.req.json()).leaseToken,
-      ),
-    ),
-  );
-  app.post("/api/runner/accounts/:id/report", async (c) =>
-    c.json(
-      platforms.reportDiscovery(
-        c.req.param("id"),
-        runnerDiscoveryReportSchema.parse(await c.req.json()),
-      ),
-    ),
-  );
-  app.post("/api/runner/connections/:id/renew", async (c) =>
-    c.json(
-      operations.renew(
-        c.req.param("id"),
-        runnerRenewSchema.parse(await c.req.json()).leaseToken,
-      ),
-    ),
-  );
-  app.post("/api/runner/connections/:id/report", async (c) =>
-    c.json(
-      operations.report(
-        c.req.param("id"),
-        runnerReportSchema.parse(await c.req.json()),
+        runnerJobReportSchema.parse(await c.req.json()),
       ),
     ),
   );

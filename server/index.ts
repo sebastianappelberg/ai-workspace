@@ -15,7 +15,10 @@ import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
 import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
 import { ensureSetupCode } from "./setup.ts";
-import { OperationsData, startOperationsRetention } from "./operations-data.ts";
+import {
+  OperationsData,
+  startOperationsRetention,
+} from "./connections/index.ts";
 export const config = readConfig();
 // The installer shows this code to whoever set up the host.
 const setupCodePath = config.setup
@@ -39,6 +42,12 @@ const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
 const operationsData = new OperationsData(
   resolve(config.dataDir, "operations.sqlite"),
 );
+// History collected before resources were shared moves to its resource once.
+const rekey = store.get("meta", "operations:rekey");
+if (rekey) {
+  operationsData.rekey(JSON.parse(rekey.value));
+  store.remove("meta", rekey.id);
+}
 const app = createApp(
     store,
     config,

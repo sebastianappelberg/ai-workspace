@@ -2,7 +2,7 @@
 // work is about. It is redacted and bounded once, kept apart from the
 // message's own content, and fenced wherever it is shown to an agent.
 import type { UntrustedPart } from "../shared/signals.ts";
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 
 /** How much of one part's text is kept: its end, where failures usually are. */
 export const untrustedTextLimit = 6000;

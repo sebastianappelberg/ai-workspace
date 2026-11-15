@@ -1,6 +1,6 @@
 import { test, expect } from "./fixtures.ts";
-import { runnerProtocol } from "../../server/runner-protocol.ts";
-import { createIntakeKey, openSecret } from "../../shared/seal.ts";
+import { runnerProtocol } from "../../contract/runner-protocol.ts";
+import { createIntakeKey, openSecret } from "../../contract/seal.ts";
 
 // Sealing a token needs WebCrypto, which needs a secure context: localhost.
 test.use({ serverHost: "localhost" });
@@ -22,7 +22,7 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
     await expect
       .poll(
         async () => {
-          const { work } = await (
+          const { jobs } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
               data: {
@@ -32,7 +32,7 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
               },
             })
           ).json();
-          claimed.push(...work);
+          claimed.push(...jobs);
           return claimed.some(match);
         },
         { timeout: 15_000 },
@@ -40,10 +40,11 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
       .toBe(true);
     return claimed.splice(claimed.findIndex(match), 1)[0];
   };
-  const report = async (path: string, body: object) => {
-    const r = await request.post(`/api/runner${path}/report`, {
+  /** Reports a job's output, as the runner does. */
+  const report = async (job: any, output: object) => {
+    const r = await request.post(`/api/runner/jobs/${job.id}/report`, {
       headers: runner,
-      data: body,
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
     });
     expect(r.status(), await r.text()).toBe(200);
   };
@@ -75,8 +76,8 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
 
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const accounts = page.getByRole("region", { name: "Accounts" });
-  const form = accounts.getByRole("form", { name: "Add Cloudflare" });
+  const connections = page.getByRole("region", { name: "Connections" });
+  const form = connections.getByRole("form", { name: "Add Cloudflare" });
   await expect(
     form.getByRole("link", { name: /Open Cloudflare with these permissions/ }),
   ).toHaveAttribute("href", /dash\.cloudflare\.com\/profile\/api-tokens/);
@@ -86,28 +87,26 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   await expect(form.getByLabel("API token")).toHaveValue("");
 
   // The runner's part: it alone can open what the browser sent.
-  const add = await claim((w) => w.kind === "account");
+  const add = await claim((w) => w.operation === "connect");
   expect(JSON.stringify(add)).not.toContain(token);
   expect(
     await openSecret(
       intake.privateJwk,
-      add.sealed,
-      add.requestId,
+      add.input.sealed,
+      add.input.requestId,
       "cloudflare",
     ),
   ).toBe(token);
-  await report(`/account-requests/${add.requestId}`, {
-    leaseToken: add.leaseToken,
+  await report(add, {
     ok: true,
     accounts: [{ id: "acc1", name: "Acme" }],
   });
-  const list = accounts.getByRole("list", { name: "Connected accounts" });
+  const list = connections.getByRole("list", { name: "Your connections" });
   await expect(list).toContainText("Connected", { timeout: 15_000 });
   await expect(list).toContainText("Acme");
 
-  const discover = await claim((w) => w.kind === "discover");
-  await report(`/accounts/${discover.accountId}`, {
-    leaseToken: discover.leaseToken,
+  const discover = await claim((w) => w.operation === "resources");
+  await report(discover, {
     credentialVersion: 1,
     outcome: "ok",
     accounts: [{ id: "acc1", name: "Acme" }],
@@ -144,7 +143,9 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   await expect(list).toContainText("Can't read Workers builds", {
     timeout: 15_000,
   });
-  const resources = accounts.getByRole("list", { name: "Platform resources" });
+  const resources = connections.getByRole("list", {
+    name: "Platform resources",
+  });
   await expect(
     resources.getByRole("listitem").filter({ hasText: "almanac-site" }),
   ).toContainText("In Almanac Site");
@@ -153,11 +154,9 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   ).toContainText("names no repository");
 
   // Its deployments, with a failed build whose commit message carries markup.
-  const deployments = await claim((w) => w.kind === "deployments");
+  const deployments = await claim((w) => w.operation === "deployments");
   const now = Date.now();
-  await report(`/connections/${deployments.connectionId}`, {
-    kind: "deployments",
-    leaseToken: deployments.leaseToken,
+  await report(deployments, {
     outcome: "ok",
     live: "dep-live",
     deployments: [
@@ -245,11 +244,9 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   await expect(failed).toContainText('<img src=x onerror="alert(1)">');
   await expect(failed).toContainText("Production");
   await failed.getByRole("button", { name: "Build log" }).click();
-  const log = await claim((w) => w.kind === "build-log");
-  expect(log.deploymentId).toBe("dep-new");
-  await report(`/connections/${log.connectionId}`, {
-    kind: "build-log",
-    leaseToken: log.leaseToken,
+  const log = await claim((w) => w.operation === "build-log");
+  expect(log.input.deploymentId).toBe("dep-new");
+  await report(log, {
     deploymentId: "dep-new",
     outcome: "unreachable",
     message: "Temporary upstream timeout",
@@ -258,12 +255,10 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
     timeout: 15_000,
   });
   await failed.getByRole("button", { name: "Retry build log" }).click();
-  const retry = await claim((w) => w.kind === "build-log");
-  expect(retry.deploymentId).toBe("dep-new");
+  const retry = await claim((w) => w.operation === "build-log");
+  expect(retry.input.deploymentId).toBe("dep-new");
   await expect(failed).toContainText("Fetching the build log…");
-  await report(`/connections/${retry.connectionId}`, {
-    kind: "build-log",
-    leaseToken: retry.leaseToken,
+  await report(retry, {
     deploymentId: "dep-new",
     outcome: "ok",
     lines: [
@@ -285,22 +280,18 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   // Reopening a cached error also requests a fresh log, without treating the
   // old cached result as the answer to the new request.
   await failed.getByRole("button", { name: "Hide build log" }).click();
-  const logPath = `/api/projects/${created.id}/operations/deployments/${log.connectionId}/dep-new/log`;
+  const logPath = `/api/projects/${created.id}/operations/deployments/${log.id.replace(/^resource:/, "")}/dep-new/log`;
   expect((await request.post(logPath, { headers })).status()).toBe(202);
-  const refresh = await claim((w) => w.kind === "build-log");
-  await report(`/connections/${refresh.connectionId}`, {
-    kind: "build-log",
-    leaseToken: refresh.leaseToken,
+  const refresh = await claim((w) => w.operation === "build-log");
+  await report(refresh, {
     deploymentId: "dep-new",
     outcome: "unreachable",
     message: "Another temporary timeout",
   });
   await failed.getByRole("button", { name: "Build log" }).click();
-  const reopened = await claim((w) => w.kind === "build-log");
+  const reopened = await claim((w) => w.operation === "build-log");
   await expect(failed).toContainText("Fetching the build log…");
-  await report(`/connections/${reopened.connectionId}`, {
-    kind: "build-log",
-    leaseToken: reopened.leaseToken,
+  await report(reopened, {
     deploymentId: "dep-new",
     outcome: "ok",
     lines: [{ line: "Fresh build log after reopening" }],

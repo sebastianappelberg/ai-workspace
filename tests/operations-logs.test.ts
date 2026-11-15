@@ -8,7 +8,7 @@ import {
   OperationsLogs,
   logRetentionMs,
   type CollectedLine,
-} from "../server/operations-logs.ts";
+} from "../server/connections/logs.ts";
 
 const garden = "11111111-aaaa-4aaa-8aaa-111111111111",
   almanac = "22222222-bbbb-4bbb-8bbb-222222222222";

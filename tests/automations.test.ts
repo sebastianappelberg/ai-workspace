@@ -420,7 +420,7 @@ test("limits, the pause and filters decide which signals start runs", () => {
         projectId: f.project.id,
         dedupeKey: `down:${checkId}`,
         summary: `${checkId} is down`,
-        facts: { connectionId: "c", key: checkId, checkId, state: "down" },
+        facts: { resourceId: "c", key: checkId, checkId, state: "down" },
       }),
     );
   down("tls");
@@ -473,7 +473,7 @@ test("limits count every active run and today's, however much history follows", 
         ownerId: owner,
         projectId: f.project.id,
         dedupeKey: key,
-        facts: { connectionId: "c", key: "reachable", state: "down" },
+        facts: { resourceId: "c", key: "reachable", state: "down" },
       }),
     );
   down("down:0");

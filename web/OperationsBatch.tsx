@@ -4,7 +4,7 @@ import {
   type OpsBatchItem,
   type OpsBatchView,
   type SealKey,
-} from "../shared/operations.ts";
+} from "../contract/operations.ts";
 import { api } from "./ui.tsx";
 import {
   fresh,
@@ -324,14 +324,14 @@ export function BatchCard({
       className="operations-batch"
       aria-label={
         operations
-          ? `Actions for ${b.connectionName}`
+          ? `Actions for ${b.resourceName}`
           : `Batch on ${b.queueTitle}`
       }
     >
       <div className="operations-row">
         <strong>
           {operations
-            ? `${sent.length} ${sent.length === 1 ? "action" : "actions"} for ${b.connectionName}`
+            ? `${sent.length} ${sent.length === 1 ? "action" : "actions"} for ${b.resourceName}`
             : `${sent.length} ${sent.length === 1 ? "decision" : "decisions"} on ${b.queueTitle}`}
         </strong>
         <div className="operations-actions">
@@ -495,7 +495,7 @@ export function BatchCard({
           )}
           <p className="hint">
             {irreversible ? `${irreversible} of these can't be undone. ` : ""}
-            Applying sends them to {b.connectionName}
+            Applying sends them to {b.resourceName}
             {operations
               ? ", once each. Secret fields are sealed in this browser first: only the app can open them."
               : ". Items decided elsewhere since report “already done” or “conflict” and change nothing."}

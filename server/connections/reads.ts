@@ -2,31 +2,34 @@
 // against the catalogue and queues the read; the runner sends it and reports
 // what came back. Reads change nothing, so they need no approval, but they're
 // limited per connection and each one is recorded in the activity feed.
+import { keyNameOf, projectResources } from "./links.ts";
 import { z } from "zod";
-import { Store, entity, now } from "./store.ts";
-import { Domain, DomainError, ensure, redact } from "./domain.ts";
+import { DomainError, ensure } from "../../contract/errors.ts";
+import { redact } from "../../contract/redact.ts";
+import { entity, now, projectOf, type Ports } from "./ports.ts";
 import {
   grantLease,
   leaseExpired,
   releasedLease,
   renewLease,
   requireLease,
-} from "./leases.ts";
-import type { OperationsData } from "./operations-data.ts";
+} from "../leases.ts";
+import type { OperationsData } from "./data.ts";
+import { jobId, type Leased } from "./jobs.ts";
 import type { ProjectOperations } from "./project-operations.ts";
-import type { ReadWork, RunnerReadReport } from "./runner-protocol.ts";
-import { inputProblems, operationQuery } from "../docs/operations/check.mjs";
+import type { JobOf } from "../../contract/runner-protocol.ts";
+import { inputProblems, operationQuery } from "../../docs/operations/check.mjs";
+import { outputKeptBytes } from "../../contract/runner-protocol.ts";
 import {
-  outputKeptBytes,
   readKeptMs,
   readsPerMinute,
   type OpsRead,
   type OpsReadView,
-} from "../shared/operations.ts";
+} from "../../contract/operations.ts";
 
 export const readRequestSchema = z
   .object({
-    connectionId: z.string().max(100).optional(),
+    resourceId: z.string().max(100).optional(),
     operation: z.string().min(1).max(64),
     input: z.record(z.string(), z.unknown()).default({}),
   })
@@ -43,23 +46,23 @@ const failures: Record<string, string> = {
 
 export type OperationsReads = ReturnType<typeof createOperationsReads>;
 export function createOperationsReads(
-  store: Store,
-  domain: Domain,
+  ports: Ports,
   data: OperationsData,
   operations: ProjectOperations,
 ) {
+  const { storage, events, projects } = ports;
   const changed = (r: OpsRead) =>
-    store.event("operations.read", { id: r.id, status: r.status }, r.projectId);
+    events.event(
+      "operations.read",
+      { id: r.id, status: r.status },
+      r.projectId,
+    );
   /** The connection offering an operation, and the operation as last read. */
-  function find(
-    projectId: string,
-    connectionId: string | undefined,
-    id: string,
-  ) {
-    const offering = store
-      .list("connections", { projectId, limit: 200 })
+  function find(projectId: string, resourceId: string | undefined, id: string) {
+    const offering = projectResources(storage, projectId)
+      .map((x) => x.resource)
       .filter((c) => c.capabilities.includes("operations"))
-      .filter((c) => !connectionId || c.id === connectionId);
+      .filter((c) => !resourceId || c.id === resourceId);
     for (const c of offering) {
       const spec = data.catalogues
         .get(c.id)
@@ -67,7 +70,7 @@ export function createOperationsReads(
       if (spec) return { c, spec };
     }
     throw new DomainError(
-      connectionId
+      resourceId
         ? `That connection offers no operation "${id}"`
         : `No connection of this project offers an operation "${id}"`,
       404,
@@ -80,11 +83,11 @@ export function createOperationsReads(
     input: z.input<typeof readRequestSchema>,
     requestedBy: OpsRead["requestedBy"],
   ) {
-    const p = domain.project(projectId, owner);
-    ensure(!p.scope && !p.archivedAt, "This project can't be operated", 409);
+    const p = projectOf(projects, owner, projectId);
+    ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
     const b = readRequestSchema.parse(input);
-    return store.transaction(() => {
-      const { c, spec } = find(projectId, b.connectionId, b.operation);
+    return storage.transaction(() => {
+      const { c, spec } = find(projectId, b.resourceId, b.operation);
       ensure(
         spec.kind === "read",
         `"${spec.id}" is a write: propose it instead`,
@@ -112,14 +115,14 @@ export function createOperationsReads(
       // other connections' reads never push its own out of the count.
       let recent = 0;
       for (let offset = 0; recent < readsPerMinute; offset += 500) {
-        const page = store.list("opsReads", {
+        const page = storage.list("opsReads", {
           projectId,
           newest: true,
           limit: 500,
           offset,
         });
         const within = page.filter((r) => r.createdAt > minuteAgo);
-        recent += within.filter((r) => r.connectionId === c.id).length;
+        recent += within.filter((r) => r.resourceId === c.id).length;
         if (within.length < page.length || page.length < 500) break;
       }
       ensure(
@@ -127,12 +130,12 @@ export function createOperationsReads(
         `${c.name} was read ${readsPerMinute} times in the last minute. Wait a moment.`,
         429,
       );
-      const r = store.put("opsReads", {
+      const r = storage.put("opsReads", {
         ...entity(),
         ownerId: owner,
         projectId,
-        connectionId: c.id,
-        connectionName: c.name,
+        resourceId: c.id,
+        resourceName: c.name,
         operation: spec.id,
         title: spec.title,
         input: b.input,
@@ -145,7 +148,7 @@ export function createOperationsReads(
         kind: "operation.read",
         title: `${requestedBy.kind === "workspace" ? "Workspace read" : "Read"} “${spec.title}” on ${c.name}`,
         refs: {
-          connectionId: c.id,
+          resourceId: c.id,
           readId: r.id,
           ...(requestedBy.kind === "workspace" && {
             sessionId: requestedBy.sessionId,
@@ -175,7 +178,7 @@ export function createOperationsReads(
         } as OpsReadView);
   }
   const owned = (owner: string, id: string) => {
-    const r = store.get("opsReads", id);
+    const r = storage.get("opsReads", id);
     ensure(r && r.ownerId === owner, "Read not found", 404);
     return r;
   };
@@ -200,41 +203,46 @@ export function createOperationsReads(
     if (Date.now() - prunedAt < 3600_000) return;
     prunedAt = Date.now();
     const cutoff = new Date(Date.now() - readKeptMs).toISOString();
-    for (const r of store.all("opsReads"))
-      if (r.createdAt < cutoff) store.remove("opsReads", r.id);
+    for (const r of storage.all("opsReads"))
+      if (r.createdAt < cutoff) storage.remove("opsReads", r.id);
   }
   /** Reads waiting for the runner, leased so each runs once. */
-  function claim(capacity: number): ReadWork[] {
+  function claim(capacity: number): JobOf<"read">[] {
     prune();
-    const work: ReadWork[] = [];
-    for (const r of store.all("opsReads", { status: ["queued", "running"] })) {
+    const work: JobOf<"read">[] = [];
+    for (const r of storage.all("opsReads", {
+      status: ["queued", "running"],
+    })) {
       if (work.length >= capacity) break;
       if (r.leaseToken && !leaseExpired(r)) continue;
-      const c = store.get("connections", r.connectionId);
+      const c = storage.get("resources", r.resourceId);
       if (!c?.baseUrl || c.status === "paused") {
         finish(r, {
           status: "failed",
-          error: c ? `${c.name} is paused` : "Its connection was removed",
+          error: c ? `${c.name} is paused` : "Its resource was removed",
         });
         continue;
       }
       // A read the runner took and lost is run again: reads change nothing.
       const lease = grantLease();
-      store.put("opsReads", { ...r, ...lease, status: "running" });
+      storage.put("opsReads", { ...r, ...lease, status: "running" });
       work.push({
-        kind: "read",
-        readId: r.id,
+        id: jobId("read", r.id),
         leaseToken: lease.leaseToken,
-        baseUrl: c.baseUrl,
-        keyName: c.projectId,
-        operation: r.operation,
-        query: operationQuery(r.input),
+        adapter: "ops-app",
+        operation: "read",
+        credential: keyNameOf(storage, c) ?? "",
+        input: {
+          baseUrl: c.baseUrl,
+          operation: r.operation,
+          query: operationQuery(r.input),
+        },
       });
     }
     return work;
   }
   function finish(r: OpsRead, patch: Partial<OpsRead>) {
-    const next = store.put("opsReads", {
+    const next = storage.put("opsReads", {
       ...r,
       ...releasedLease,
       ...patch,
@@ -244,21 +252,21 @@ export function createOperationsReads(
     return next;
   }
   function renew(id: string, leaseToken: string) {
-    return store.transaction(() => {
-      const r = store.get("opsReads", id);
+    return storage.transaction(() => {
+      const r = storage.get("opsReads", id);
       if (!r) return { ok: true };
       requireLease(r, leaseToken, "Read");
-      store.put("opsReads", { ...r, ...renewLease() });
+      storage.put("opsReads", { ...r, ...renewLease() });
       return { ok: true };
     });
   }
-  function report(id: string, b: RunnerReadReport) {
-    return store.transaction(() => {
-      const r = store.get("opsReads", id);
+  function report(id: string, b: Leased<"read">) {
+    return storage.transaction(() => {
+      const r = storage.get("opsReads", id);
       if (!r) return { ok: true };
       requireLease(r, b.leaseToken, "Read");
       if (b.outcome === "ok" && b.output) {
-        data.catalogues.saveOutput(r.id, r.connectionId, b.output, now());
+        data.catalogues.saveOutput(r.id, r.resourceId, b.output, now());
         finish(r, { status: "done", outputBytes: b.outputBytes });
       } else
         finish(r, {
@@ -272,8 +280,8 @@ export function createOperationsReads(
     });
   }
   function history(owner: string, projectId: string, limit = 30) {
-    domain.project(projectId, owner);
-    return store
+    projectOf(projects, owner, projectId);
+    return storage
       .list("opsReads", { projectId, newest: true, limit })
       .map((r) => view(r, 0))
       .map(({ output: _o, ...r }) => r);

@@ -1,5 +1,5 @@
 import type { Session, Environment, Project } from "../shared/types.ts";
-import { DomainError } from "./domain-error.ts";
+import { DomainError } from "../contract/errors.ts";
 /**
  * Short environment calls to the worker (server/protocol.ts workerCalls). The
  * worker acts on the records sent with each call; the application has already

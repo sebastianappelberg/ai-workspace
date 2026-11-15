@@ -3,7 +3,7 @@
 // tool changes about the turn is saved in the turn's state at once.
 import type { Runtime } from "./runtime.ts";
 import type { AppCall } from "./app-client.ts";
-import { ensure } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
 import {
   flaggable,
   proofRefusal,

@@ -1,27 +1,9 @@
-import type {
-  Connection,
-  OpsActivity,
-  OpsBatch,
-  OpsBatchBodies,
-  OpsRead,
-  OpsSealed,
-  PasskeyRequest,
-} from "./operations.ts";
+import type { Entity } from "../contract/records.ts";
+import type { ConnectionTables } from "../contract/connections.ts";
 import type { Signal, TriggerKind, UntrustedPart } from "./signals.ts";
-import type {
-  AccountRequest,
-  OpsDismissal,
-  PlatformResource,
-  ProviderAccount,
-} from "./platforms.ts";
 export type Provider = "codex" | "claude";
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
-export interface Entity {
-  id: string;
-  createdAt: string;
-  updatedAt: string;
-}
 export interface Model {
   harness: Provider;
   model: string;
@@ -914,7 +896,8 @@ export type PushDevice = Pick<
   PushSubscription,
   "id" | "label" | "createdAt" | "lastSentAt" | "lastError"
 >;
-export interface Tables {
+/** The application's records, and the connections module's, which it stores. */
+export interface Tables extends ConnectionTables {
   proposals: WorkspaceProposal;
   documentRevisions: DocumentRevision;
   projects: Project;
@@ -934,20 +917,8 @@ export interface Tables {
   repositoryCreations: RepositoryCreation;
   pushSubscriptions: PushSubscription;
   pushes: PushNotice;
-  connections: Connection;
-  opsBatches: OpsBatch;
-  opsActivity: OpsActivity;
-  passkeyRequests: PasskeyRequest;
-  providerAccounts: ProviderAccount;
-  accountRequests: AccountRequest;
-  platformResources: PlatformResource;
-  opsDismissals: OpsDismissal;
-  opsReads: OpsRead;
-  opsBatchBodies: OpsBatchBodies;
-  opsSealed: OpsSealed;
   automations: Automation;
   runs: AutomationRun;
-  meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */
 interface WorkspaceProposal extends Entity {

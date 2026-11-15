@@ -4,17 +4,18 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { redact } from "./domain-error.ts";
-import { OperationsLogs } from "./operations-logs.ts";
-import { OperationsQueues } from "./operations-queues.ts";
-import { OperationsDeployments } from "./operations-deployments.ts";
-import { OperationsCatalogues } from "./operations-catalogues.ts";
+import { redact } from "../../contract/redact.ts";
+import { restoreColumn } from "./schema.ts";
+import { OperationsLogs } from "./logs.ts";
+import { OperationsQueues } from "./queues.ts";
+import { OperationsDeployments } from "./deployments.ts";
+import { OperationsCatalogues } from "./catalogues.ts";
 
 export const sampleRetentionMs = 7 * 24 * 60 * 60_000;
 export const rollupRetentionMs = 400 * 24 * 60 * 60_000;
 const schemaVersion = 1;
 export interface OperationsSample {
-  connectionId: string;
+  resourceId: string;
   checkId: string;
   at: string;
   /** The check's raw result, before any debounce. */
@@ -52,6 +53,7 @@ export class OperationsData {
       throw new Error(
         `Operations data is version ${version}, newer than this code (version ${schemaVersion}).`,
       );
+    restoreColumn(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS samples(connection_id TEXT NOT NULL,check_id TEXT NOT NULL,at TEXT NOT NULL,status TEXT NOT NULL,value TEXT,unit TEXT,output TEXT);
       CREATE INDEX IF NOT EXISTS sample_times ON samples(at);
@@ -72,7 +74,7 @@ export class OperationsData {
     try {
       for (const s of samples) {
         insert.run(
-          s.connectionId,
+          s.resourceId,
           s.checkId,
           s.at,
           s.status,
@@ -81,7 +83,7 @@ export class OperationsData {
           s.output === undefined ? null : redact(s.output).slice(0, 500),
         );
         rollup.run(
-          s.connectionId,
+          s.resourceId,
           s.checkId,
           hourOf(s.at),
           s.status === "ok" ? 1 : 0,
@@ -97,35 +99,74 @@ export class OperationsData {
     }
   }
   /** The share of each check's last 24 hours that passed, by check. */
-  uptime(connectionId: string, at = Date.now()): Record<string, number> {
+  uptime(resourceId: string, at = Date.now()): Record<string, number> {
     const rows = this.db
       .prepare(
         "SELECT check_id, SUM(n) n, SUM(ok_n) ok FROM rollups WHERE connection_id=? AND hour>=? GROUP BY check_id",
       )
-      .all(connectionId, hourOf(new Date(at - 24 * 3600_000).toISOString()));
+      .all(resourceId, hourOf(new Date(at - 24 * 3600_000).toISOString()));
     return Object.fromEntries(
       rows.map((r) => [String(r.check_id), Number(r.ok) / Number(r.n)]),
     );
   }
-  samples(connectionId: string, checkId: string, limit = 100) {
+  samples(resourceId: string, checkId: string, limit = 100) {
     return this.db
       .prepare(
         "SELECT at,status,value,unit,output FROM samples WHERE connection_id=? AND check_id=? ORDER BY at DESC LIMIT ?",
       )
-      .all(connectionId, checkId, Math.min(limit, 1000));
+      .all(resourceId, checkId, Math.min(limit, 1000));
   }
-  /** Forgets a removed connection's history. */
-  forget(connectionId: string) {
+  /**
+   * Moves what was collected under one id to another, once, as the data
+   * migration that made resources shared asks; `null` forgets it.
+   */
+  rekey(map: Record<string, string | null>) {
+    const tables = [
+      "samples",
+      "rollups",
+      "deployments",
+      "build_logs",
+      "queue_items",
+      "operation_catalogues",
+      "operation_outputs",
+    ];
+    for (const [from, to] of Object.entries(map)) {
+      if (to === from) continue;
+      if (!to) {
+        this.forget(from);
+        continue;
+      }
+      this.db.exec("BEGIN");
+      try {
+        for (const table of tables) {
+          this.db
+            .prepare(
+              `UPDATE OR IGNORE ${table} SET connection_id=? WHERE connection_id=?`,
+            )
+            .run(to, from);
+          this.db
+            .prepare(`DELETE FROM ${table} WHERE connection_id=?`)
+            .run(from);
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
+  }
+  /** Forgets a removed resource's history. */
+  forget(resourceId: string) {
     this.db
       .prepare("DELETE FROM samples WHERE connection_id=?")
-      .run(connectionId);
+      .run(resourceId);
     this.db
       .prepare("DELETE FROM rollups WHERE connection_id=?")
-      .run(connectionId);
-    this.logs.forget(connectionId);
-    this.queues.forget(connectionId);
-    this.deployments.forget(connectionId);
-    this.catalogues.forget(connectionId);
+      .run(resourceId);
+    this.logs.forget(resourceId);
+    this.queues.forget(resourceId);
+    this.deployments.forget(resourceId);
+    this.catalogues.forget(resourceId);
   }
   prune(at = Date.now()) {
     this.db

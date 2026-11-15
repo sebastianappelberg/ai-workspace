@@ -2,7 +2,18 @@
 // encrypts to the runner's intake key (ECDH P-256, HKDF-SHA-256, AES-GCM), and
 // the application only ever stores the result. The same code runs in browsers
 // and in Node, through WebCrypto.
-import { sealContext, sealInfo, type SealedSecret } from "./platforms.ts";
+/** A token as only the runner can read it (ECDH P-256, HKDF, AES-GCM). */
+export interface SealedSecret {
+  /** The browser's one-off public key. */
+  epk: { kty: "EC"; crv: "P-256"; x: string; y: string };
+  iv: string;
+  /** Ciphertext with its tag, base64url. */
+  data: string;
+}
+export const sealInfo = "workbench-intake/1";
+/** Binds a sealed token to its one request, so it can't be moved to another. */
+export const sealContext = (requestId: string, platform: string) =>
+  `${sealInfo}|${requestId}|${platform}`;
 
 export type IntakeKey = { kty: "EC"; crv: "P-256"; x: string; y: string };
 const curve = { name: "ECDH", namedCurve: "P-256" } as const;

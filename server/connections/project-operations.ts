@@ -1,31 +1,37 @@
-// Project operations in the application: connections, what the runner should
-// check next, and what its reports mean. The application decides; the runner
+// Project operations in the application: the resources projects watch, what
+// the runner should check next, and what its reports mean. The application decides; the runner
 // holds the credentials and makes the calls.
-import { signals } from "./signals.ts";
 import { z } from "zod";
-import { Store, entity, now } from "./store.ts";
-import { Domain, DomainError, ensure, redact } from "./domain.ts";
+import { DomainError, ensure } from "../../contract/errors.ts";
+import type { HostOrigin } from "../../contract/records.ts";
+import { redact } from "../../contract/redact.ts";
+import { entity, now, projectOf, type Ports } from "./ports.ts";
 import {
   grantLease,
   leaseExpired,
   releasedLease,
   renewLease,
   requireLease,
-} from "./leases.ts";
-import { OperationsData, type OperationsSample } from "./operations-data.ts";
+} from "../leases.ts";
+import { OperationsData, type OperationsSample } from "./data.ts";
 import {
   addLogsPrompt,
   addOperationsPrompt,
   addQueuesPrompt,
   makeOperablePrompt,
   operationsKit,
-} from "./operations-kit.ts";
+} from "./kit.ts";
 import {
   runnerProtocol,
-  type ConnectionWork,
+  type Job,
   type RunnerClaim,
-  type RunnerReport,
-} from "./runner-protocol.ts";
+} from "../../contract/runner-protocol.ts";
+import {
+  jobId,
+  type Report,
+  type ResourceOperation,
+  type CheckOperation,
+} from "./jobs.ts";
 import {
   batchTerminal,
   batchView,
@@ -40,20 +46,31 @@ import {
   logSource,
   logsIntervalMs,
   observeCheck,
+  operationsNotification,
   operationsHealth,
   runnerOfflineMs,
   signalState,
   type Catalogue,
   type CheckState,
-  type Connection,
-  type ConnectionStatus,
-  type ConnectionView,
+  type Resource,
+  type ResourceStatus,
+  type ResourceView,
   type OperationsCheck,
   type OperationsHealth,
   type OperationsOverview,
   type RunnerState,
-} from "../shared/operations.ts";
-import type { Model, Origin } from "../shared/types.ts";
+} from "../../contract/operations.ts";
+import { linkId, type ProjectLink } from "../../contract/connections.ts";
+import {
+  appConnection,
+  keyNameOf,
+  linkResource,
+  linkedProjects,
+  projectResources,
+  resourceChanged,
+  resourcesInUse,
+  siteConnection,
+} from "./links.ts";
 
 const probeInterval = 60_000,
   healthInterval = 60_000,
@@ -65,7 +82,7 @@ const probeInterval = 60_000,
   // Saved at most this often, so a claim every few seconds doesn't churn.
   runnerSeenEvery = 15_000;
 
-/** An HTTP(S) URL with no credentials or fragment: what connections may name. */
+/** An HTTP(S) URL with no credentials or fragment: what resources may name. */
 export const connectionUrl = z
   .string()
   .trim()
@@ -101,7 +118,7 @@ export const makeOperableSchema = z.object({
 });
 /** What can be asked of a project's queues, by the owner's page and by agents. */
 export const queueQuerySchema = z.object({
-  connectionId: z.string().max(100).optional(),
+  resourceId: z.string().max(100).optional(),
   queue: z.string().max(64).optional(),
   itemIds: z.array(z.string().min(1).max(200)).max(100).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -147,7 +164,7 @@ const freshLogs = {
   nextLogsAt: undefined,
 };
 /** What a contract's discovery offers that the workbench can use. */
-const offered = (capabilities: string[]): Connection["capabilities"] => [
+const offered = (capabilities: string[]): Resource["capabilities"] => [
   "health",
   ...(capabilities.includes("logs") ? (["logs"] as const) : []),
   ...(capabilities.includes("queues") ? (["queues"] as const) : []),
@@ -167,48 +184,61 @@ const freshQueues = {
 const activityKept = 500;
 
 export type ProjectOperations = ReturnType<typeof createProjectOperations>;
-export function createProjectOperations(
-  store: Store,
-  domain: Domain,
-  data: OperationsData,
-) {
-  const changed = (c: Connection) =>
-    store.event(
-      "operations.updated",
-      { id: c.id, status: c.status },
-      c.projectId,
+export function createProjectOperations(ports: Ports, data: OperationsData) {
+  const { storage, events, projects, sessions } = ports;
+  const changed = (c: Resource) => resourceChanged(storage, events, c);
+  /** A project's own resources: nothing it doesn't link to is ever asked for. */
+  const resourcesOf = (projectId: string) =>
+    projectResources(storage, projectId).map((x) => x.resource);
+  const view = (
+    {
+      leaseToken: _l,
+      leaseExpiresAt: _e,
+      pendingSession: _p,
+      nextDueAt: _n,
+      nextConformanceAt: _c,
+      errors: _r,
+      logErrors: _f,
+      nextLogsAt: _g,
+      queueErrors: _q,
+      nextQueuesAt: _a,
+      queuesRequestedAt: _u,
+      operationErrors: _oe,
+      nextOperationsAt: _on,
+      operationsRequestedAt: _or,
+      testRequestedAt,
+      ...c
+    }: Resource,
+    origin?: ProjectLink["origin"],
+  ): ResourceView => ({
+    ...c,
+    testing: !!testRequestedAt,
+    origin: origin ?? firstOrigin(c.id),
+  });
+  const firstOrigin = (id: string) => {
+    const projectId = linkedProjects(storage, id)[0];
+    return (
+      (projectId &&
+        storage.get("projectLinks", linkId(projectId, id))?.origin) ||
+      "owner"
     );
-  const view = ({
-    leaseToken: _l,
-    leaseExpiresAt: _e,
-    pendingSession: _p,
-    nextDueAt: _n,
-    nextConformanceAt: _c,
-    errors: _r,
-    logErrors: _f,
-    nextLogsAt: _g,
-    queueErrors: _q,
-    nextQueuesAt: _a,
-    queuesRequestedAt: _u,
-    operationErrors: _oe,
-    nextOperationsAt: _on,
-    operationsRequestedAt: _or,
-    testRequestedAt,
-    ...c
-  }: Connection): ConnectionView => ({ ...c, testing: !!testRequestedAt });
+  };
+  /** A resource as one project sees it. */
+  const viewIn = (c: Resource, projectId: string) =>
+    view(c, storage.get("projectLinks", linkId(projectId, c.id))?.origin);
   const owned = (id: string, owner: string) => {
-    const c = store.get("connections", id);
-    ensure(c && c.ownerId === owner, "Connection not found", 404);
+    const c = storage.get("resources", id);
+    ensure(c && c.ownerId === owner, "Resource not found", 404);
     return c;
   };
   const operable = (owner: string, projectId: string) => {
-    const p = domain.project(projectId, owner);
-    ensure(!p.scope, "The Workspace has no production to operate", 409);
-    ensure(!p.archivedAt, "Restore this project first", 409);
+    const p = projectOf(projects, owner, projectId);
+    ensure(!p.workspace, "The Workspace has no production to operate", 409);
+    ensure(!p.archived, "Restore this project first", 409);
     return p;
   };
   function runnerState(at = Date.now()): RunnerState {
-    const value = store.get("meta", "runner:status")?.value;
+    const value = storage.get("meta", "runner:status")?.value;
     if (!value) return { status: "never" };
     const r = JSON.parse(value) as {
       seenAt: string;
@@ -231,37 +261,38 @@ export function createProjectOperations(
     };
   }
   function overview(owner: string, projectId: string): OperationsOverview {
-    domain.project(projectId, owner);
+    projectOf(projects, owner, projectId);
     const at = Date.now();
-    const connections = store.list("connections", { projectId, limit: 200 });
-    const batches = store.list("opsBatches", {
+    const linked = projectResources(storage, projectId);
+    const resources = linked.map((x) => x.resource);
+    const batches = storage.list("opsBatches", {
       projectId,
       newest: true,
       limit: 200,
     });
     return {
       runner: runnerState(at),
-      connections: connections.map(view),
-      logs: connections.flatMap((c) => logSource(c, at) ?? []),
-      queues: connections.flatMap((c) => queueSource(c, at) ?? []),
-      catalogues: connections.flatMap((c) => catalogueSource(c, at) ?? []),
+      resources: linked.map((x) => view(x.resource, x.link.origin)),
+      logs: resources.flatMap((c) => logSource(c, at) ?? []),
+      queues: resources.flatMap((c) => queueSource(c, at) ?? []),
+      catalogues: resources.flatMap((c) => catalogueSource(c, at) ?? []),
       // Everything still open, then the latest of what's finished.
       batches: [
         ...batches.filter((b) => !batchTerminal.has(b.status)),
         ...batches.filter((b) => batchTerminal.has(b.status)).slice(0, 20),
       ].map(batchView),
-      activity: store.list("opsActivity", {
+      activity: storage.list("opsActivity", {
         projectId,
         newest: true,
         limit: 30,
       }),
-      signals: connections.flatMap((c) => {
+      signals: resources.flatMap((c) => {
         const uptime = data.uptime(c.id, at);
         const logs = logSource(c, at);
         return [
           ...Object.values(c.checks).map((k) => ({
-            connectionId: c.id,
-            connectionName: c.name,
+            resourceId: c.id,
+            resourceName: c.name,
             checkId: k.id,
             label: k.label,
             state: signalState(c, k, at),
@@ -277,34 +308,32 @@ export function createProjectOperations(
       }),
     };
   }
-  /** A project's production lines. Only its own connections are ever asked for. */
+  /** A project's production lines, from its own resources only. */
   function logs(
     owner: string,
     projectId: string,
     input: z.input<typeof logsQuerySchema>,
   ) {
-    domain.project(projectId, owner);
-    const connections = store.list("connections", { projectId, limit: 200 });
+    projectOf(projects, owner, projectId);
     return data.logs.query(
-      connections.map((c) => c.id),
+      resourcesOf(projectId).map((c) => c.id),
       logsQuerySchema.parse(input),
     );
   }
-  /** A project's open queue items, from its own connections only. */
+  /** A project's open queue items, from its own resources only. */
   function queueItems(
     owner: string,
     projectId: string,
     input: z.input<typeof queueQuerySchema>,
   ) {
-    domain.project(projectId, owner);
+    projectOf(projects, owner, projectId);
     const q = queueQuerySchema.parse(input);
-    const connections = store
-      .list("connections", { projectId, limit: 200 })
+    const resources = resourcesOf(projectId)
       .filter((c) => c.capabilities.includes("queues"))
-      .filter((c) => !q.connectionId || c.id === q.connectionId);
+      .filter((c) => !q.resourceId || c.id === q.resourceId);
     const items: QueueItem[] = [];
     let more = false;
-    for (const c of connections)
+    for (const c of resources)
       for (const summary of c.queues?.list ?? []) {
         if (q.queue && summary.id !== q.queue) continue;
         const page = data.queues.open(c.id, summary.id, {
@@ -321,7 +350,7 @@ export function createProjectOperations(
       }
     return { items, more };
   }
-  /** The owner asks for a fresh look at a connection's queues and operations. */
+  /** The owner asks for a fresh look at a resource's queues and operations. */
   const refreshQueues = (owner: string, id: string) => {
     const c = owned(id, owner);
     return update(owner, id, {
@@ -331,12 +360,11 @@ export function createProjectOperations(
       }),
     });
   };
-  /** What a project's apps offer to be done, as last read, by connection. */
+  /** What a project's apps offer to be done, as last read, by resource. */
   function catalogues(owner: string, projectId: string) {
-    domain.project(projectId, owner);
+    projectOf(projects, owner, projectId);
     const at = Date.now();
-    return store
-      .list("connections", { projectId, limit: 200 })
+    return resourcesOf(projectId)
       .filter((c) => c.capabilities.includes("operations"))
       .map((c) => {
         const catalogue = data.catalogues.get(c.id);
@@ -349,58 +377,64 @@ export function createProjectOperations(
   }
   /** Records what happened, keeping each project's newest entries. */
   function activity(
-    entry: Omit<OpsActivity, keyof import("../shared/types.ts").Entity | "at">,
+    entry: Omit<
+      OpsActivity,
+      keyof import("../../contract/records.ts").Entity | "at"
+    >,
   ) {
     const at = now();
-    store.put("opsActivity", { ...entity(), at, ...entry });
-    for (const old of store.list("opsActivity", {
+    storage.put("opsActivity", { ...entity(), at, ...entry });
+    for (const old of storage.list("opsActivity", {
       projectId: entry.projectId,
       newest: true,
       offset: activityKept,
       limit: 50,
     }))
-      store.remove("opsActivity", old.id);
+      storage.remove("opsActivity", old.id);
   }
-  // Activity: what alerts about a connection also goes in the feed, worded
-  // the same, whichever change raised it.
-  signals(store).subscribe("activity", (signal) => {
-    if (
-      signal.kind !== "ops.check_down" &&
-      signal.kind !== "ops.check_recovered" &&
-      signal.kind !== "ops.connection_blocked" &&
-      signal.kind !== "ops.production_failed"
-    )
-      return;
-    const c = store.get("connections", signal.facts.connectionId);
-    if (!c || !signal.summary) return;
-    const { key, checkId } = signal.facts;
-    const ok = signal.kind === "ops.check_recovered";
-    activity({
-      ownerId: c.ownerId,
-      projectId: c.projectId,
-      kind:
-        key === "connection"
-          ? "connection.blocked"
-          : key === "production"
-            ? ok
-              ? "deployment.recovered"
-              : "deployment.failed"
-            : key.startsWith("domain:")
-              ? ok
-                ? "domain.recovered"
-                : "domain.problem"
-              : ok
-                ? "check.recovered"
-                : "check.down",
-      title: signal.summary,
-      refs: { connectionId: c.id, ...(checkId && { checkId }) },
-    });
-  });
+  /**
+   * Activity: what alerts about a resource also goes in each linked project's
+   * feed, worded the same, whichever change raised it.
+   */
+  function alerted(before: Resource | undefined, after: Resource) {
+    const projects = linkedProjects(storage, after.id);
+    for (const { key, body } of operationsNotification(before, after)) {
+      const check = after.checks[key];
+      const ok = check?.state === "ok";
+      for (const projectId of projects)
+        activity({
+          ownerId: after.ownerId,
+          projectId,
+          kind:
+            key === "sign-in"
+              ? "resource.blocked"
+              : key === "production"
+                ? ok
+                  ? "deployment.recovered"
+                  : "deployment.failed"
+                : key.startsWith("domain:")
+                  ? ok
+                    ? "domain.recovered"
+                    : "domain.problem"
+                  : ok
+                    ? "check.recovered"
+                    : "check.down",
+          title: body,
+          refs: { resourceId: after.id, ...(check && { checkId: check.id }) },
+        });
+    }
+  }
   /** Each project's dot, for the project list. */
   function health(owner: string): Record<string, OperationsHealth> {
-    const byProject = new Map<string, Connection[]>();
-    for (const c of store.all("connections", { ownerId: owner }))
-      byProject.set(c.projectId, [...(byProject.get(c.projectId) ?? []), c]);
+    const byProject = new Map<string, Resource[]>();
+    const resources = new Map(
+      storage.all("resources", { ownerId: owner }).map((r) => [r.id, r]),
+    );
+    for (const l of storage.all("projectLinks", { ownerId: owner })) {
+      const c = resources.get(l.resourceId);
+      if (!c || l.dismissed) continue;
+      byProject.set(l.projectId, [...(byProject.get(l.projectId) ?? []), c]);
+    }
     return Object.fromEntries(
       [...byProject].flatMap(([id, list]) => {
         const value = operationsHealth(list);
@@ -412,19 +446,33 @@ export function createProjectOperations(
     owner: string,
     projectId: string,
     input: z.input<typeof probeSchema>,
-    origin: Connection["origin"] = "owner",
+    origin: ProjectLink["origin"] = "owner",
   ) {
     operable(owner, projectId);
     const b = probeSchema.parse(input);
-    return store.transaction(() => {
-      const c = store.put("connections", {
+    return storage.transaction(() => {
+      // The same check for another project is the same resource, checked once.
+      const same = storage
+        .all("resources", { ownerId: owner })
+        .find(
+          (r) =>
+            r.adapter === "site" &&
+            r.baseUrl === b.url &&
+            (r.expectText ?? "") === (b.expectText ?? ""),
+        );
+      if (same) {
+        const link = linkResource(storage, same, projectId, origin);
+        changed(same);
+        return view(same, link.origin);
+      }
+      const c = storage.put("resources", {
         ...entity(),
         ownerId: owner,
-        projectId,
+        connectionId: siteConnection(storage, owner).id,
+        adapter: "site",
+        type: "site",
         name: b.name || new URL(b.url).host,
-        provider: "probe",
         baseUrl: b.url,
-        origin,
         capabilities: ["health"],
         status: "connected",
         ...(b.expectText && { expectText: b.expectText }),
@@ -436,20 +484,26 @@ export function createProjectOperations(
         },
         nextDueAt: now(),
       });
+      linkResource(storage, c, projectId, origin);
       changed(c);
-      return view(c);
+      return view(c, origin);
     });
   }
+  /** Starts the session an app's resource is waiting for, in its project. */
   function startSession(
-    c: Connection,
+    c: Resource,
     adding?: "logs" | "queues" | "operations",
-  ): Connection {
+  ): Resource {
     const pending = c.pendingSession;
     if (!pending) return c;
-    const p = store.require("projects", c.projectId);
+    const projectId = linkedProjects(storage, c.id)[0];
+    const key = storage.get("connections", c.connectionId);
+    if (!projectId || !key) return { ...c, pendingSession: undefined };
+    const p = projects.get(c.ownerId, projectId);
+    if (!p) return { ...c, pendingSession: undefined };
     try {
-      const s = domain.createSession(c.ownerId, {
-        projectId: c.projectId,
+      const s = sessions.start(c.ownerId, {
+        projectId,
         repositoryId: pending.repositoryId,
         prompt:
           adding === "logs"
@@ -463,16 +517,14 @@ export function createProjectOperations(
                   })
                 : makeOperablePrompt({
                     projectName: p.name,
-                    publicKey: c.publicKey!,
-                    keyId: c.keyId!,
+                    publicKey: key.publicKey!,
+                    keyId: key.keyId!,
                     baseUrl: c.baseUrl,
                   }),
-        model: pending.model as Model | undefined,
-        mode: "build",
-        intent: "edit",
+        model: pending.model,
         requestId: pending.requestId,
         attachments: operationsKit(),
-        ...(pending.origin && { origin: pending.origin as Origin }),
+        ...(pending.origin && { origin: pending.origin }),
       });
       return { ...c, sessionId: s.id, pendingSession: undefined };
     } catch (error) {
@@ -494,8 +546,8 @@ export function createProjectOperations(
     owner: string,
     projectId: string,
     input: z.input<typeof makeOperableSchema> & {
-      model?: Model;
-      origin?: Origin;
+      model?: unknown;
+      origin?: HostOrigin;
     },
   ) {
     const p = operable(owner, projectId);
@@ -512,14 +564,12 @@ export function createProjectOperations(
       repositoryId && p.repositories.some((r) => r.id === repositoryId),
       "Select a repository",
     );
-    return store.dedupe(`make-operable:${projectId}`, b.requestId, () => {
-      const open = store
-        .list("connections", { projectId, limit: 200 })
-        .find((c) => c.provider === "ops-contract");
+    return storage.dedupe(`make-operable:${projectId}`, b.requestId, () => {
+      const open = resourcesOf(projectId).find((c) => c.adapter === "ops-app");
       if (open) {
         // Still being set up: its session is working on the contract already.
         ensure(
-          open.publicKey &&
+          storage.get("connections", open.connectionId)?.publicKey &&
             open.status !== "awaiting_key" &&
             open.status !== "awaiting_deploy",
           `${p.name} already has an app connection`,
@@ -545,15 +595,15 @@ export function createProjectOperations(
                 : `${p.name} already provides its logs, queues and operations`,
           409,
         );
-        const next = store.put(
-          "connections",
+        const next = storage.put(
+          "resources",
           startSession(
             {
               ...open,
               pendingSession: {
                 requestId: b.requestId,
                 repositoryId,
-                ...(input.model && { model: input.model }),
+                ...(input.model !== undefined && { model: input.model }),
                 ...(input.origin && { origin: input.origin }),
               },
             },
@@ -561,38 +611,38 @@ export function createProjectOperations(
           ),
         );
         changed(next);
-        return view(next);
+        return viewIn(next, projectId);
       }
-      const created: Connection = {
+      const origin = input.origin ? "agent" : "owner";
+      const created: Resource = {
         ...entity(),
         ownerId: owner,
-        projectId,
+        connectionId: appConnection(storage, owner, projectId, p.name).id,
+        adapter: "ops-app",
+        type: "app",
         name: p.name,
-        provider: "ops-contract",
         ...(b.baseUrl && { baseUrl: b.baseUrl }),
-        origin: input.origin ? "agent" : "owner",
         capabilities: ["health"],
         status: "awaiting_key",
         checks: {},
         pendingSession: {
           requestId: b.requestId,
           repositoryId,
-          ...(input.model && { model: input.model }),
+          ...(input.model !== undefined && { model: input.model }),
           ...(input.origin && { origin: input.origin }),
         },
       };
-      const c = store.put("connections", created);
+      const c = storage.put("resources", created);
+      linkResource(storage, c, projectId, origin);
       changed(c);
-      return view(c);
+      return view(c, origin);
     });
   }
   /** The agent making an app operable records where it serves the contract. */
   function setContractUrl(sessionId: string, projectId: string, url: string) {
     const value = contractUrl.parse(url);
-    return store.transaction(() => {
-      const c = store
-        .list("connections", { projectId, limit: 200 })
-        .find((x) => x.provider === "ops-contract");
+    return storage.transaction(() => {
+      const c = resourcesOf(projectId).find((x) => x.adapter === "ops-app");
       ensure(
         c && c.sessionId === sessionId,
         "Only the session making this app operable records its address",
@@ -604,7 +654,7 @@ export function createProjectOperations(
         409,
       );
       // As when the owner changes it: work already out was for the old address.
-      const next = store.put("connections", {
+      const next = storage.put("resources", {
         ...c,
         ...releasedLease,
         ...freshLogs,
@@ -618,19 +668,20 @@ export function createProjectOperations(
       data.queues.forget(c.id);
       data.catalogues.forget(c.id);
       changed(next);
-      return view(next);
+      return viewIn(next, projectId);
     });
   }
-  /** The owner changes where a connection points, and it's checked again. */
+  /** The owner changes where a resource points, and it's checked again. */
   function setUrl(owner: string, id: string, url: string) {
     const c = owned(id, owner);
     const value =
-      c.provider === "ops-contract"
+      c.adapter === "ops-app"
         ? contractUrl.parse(url)
         : connectionUrl.parse(url);
     // Work already out was for the old address: its report no longer counts,
     // and a new address earns "connected" by passing the checker itself.
-    const unproven: ConnectionStatus = c.publicKey
+    const unproven: ResourceStatus = storage.get("connections", c.connectionId)
+      ?.publicKey
       ? "awaiting_deploy"
       : "awaiting_key";
     // Another address is another log: its cursors mean nothing here.
@@ -645,7 +696,7 @@ export function createProjectOperations(
       testRequestedAt: now(),
       nextDueAt: now(),
       errors: 0,
-      ...(c.provider === "ops-contract" && {
+      ...(c.adapter === "ops-app" && {
         contract: undefined,
         lastError: undefined,
         ...(c.status === "paused"
@@ -654,9 +705,9 @@ export function createProjectOperations(
       }),
     });
   }
-  function update(owner: string, id: string, patch: Partial<Connection>) {
-    return store.transaction(() => {
-      const next = store.put("connections", { ...owned(id, owner), ...patch });
+  function update(owner: string, id: string, patch: Partial<Resource>) {
+    return storage.transaction(() => {
+      const next = storage.put("resources", { ...owned(id, owner), ...patch });
       changed(next);
       return view(next);
     });
@@ -678,35 +729,37 @@ export function createProjectOperations(
           },
     );
   }
-  function remove(owner: string, id: string) {
+  /**
+   * Takes a resource out of a project. A platform's resource stays on its
+   * connection, out of this project until the owner links it again; anything
+   * else goes once no project uses it, with what was collected about it.
+   */
+  function unlink(owner: string, projectId: string, id: string) {
+    projectOf(projects, owner, projectId);
     const c = owned(id, owner);
-    store.transaction(() => {
-      store.remove("connections", id);
-      // A platform resource stays out of this project until linked again.
-      if (c.platform)
-        store.put("opsDismissals", {
-          ...entity(`${c.projectId}:${c.platform.resourceId}`),
-          ownerId: c.ownerId,
-          projectId: c.projectId,
-          resourceId: c.platform.resourceId,
-        });
-      store.event("operations.updated", { id }, c.projectId);
+    const key = linkId(projectId, id);
+    const link = storage.get("projectLinks", key);
+    ensure(link && !link.dismissed, "Resource not found", 404);
+    const gone = storage.transaction(() => {
+      if (c.platform) storage.put("projectLinks", { ...link, dismissed: true });
+      else storage.remove("projectLinks", key);
+      events.event("operations.updated", { id }, projectId);
+      if (c.platform || linkedProjects(storage, id).length) return false;
+      storage.remove("resources", id);
+      return true;
     });
-    data.forget(id);
+    if (gone) data.forget(id);
   }
 
-  function workFor(
-    c: Connection,
-    at: number,
-  ): Exclude<ConnectionWork["kind"], "deployments" | "build-log"> | undefined {
+  function workFor(c: Resource, at: number): CheckOperation | undefined {
     if (c.status === "paused") return;
     if (c.leaseToken && !leaseExpired(c)) return;
     if (c.status === "awaiting_key") return "key";
     if (!c.baseUrl) return;
     const due = (value?: string) => !value || Date.parse(value) <= at;
-    if (c.provider === "probe")
+    if (c.adapter === "site")
       return due(c.nextDueAt) || c.testRequestedAt ? "probe" : undefined;
-    if (c.provider !== "ops-contract") return;
+    if (c.adapter !== "ops-app") return;
     if (
       c.testRequestedAt ||
       (c.status === "awaiting_deploy"
@@ -730,7 +783,7 @@ export function createProjectOperations(
     return queues ? "queues" : catalogue ? "catalogue" : undefined;
   }
   function seen(claim: RunnerClaim) {
-    const stored = store.get("meta", "runner:status")?.value;
+    const stored = storage.get("meta", "runner:status")?.value;
     const last = stored ? JSON.parse(stored) : undefined;
     const fresh =
       last &&
@@ -738,7 +791,7 @@ export function createProjectOperations(
       last.version === claim.version &&
       Date.now() - Date.parse(last.seenAt) < runnerSeenEvery;
     if (fresh) return;
-    store.put("meta", {
+    storage.put("meta", {
       ...entity("runner:status"),
       value: JSON.stringify({
         seenAt: now(),
@@ -752,69 +805,65 @@ export function createProjectOperations(
       last.protocol !== claim.protocol ||
       Date.now() - Date.parse(last.seenAt) > runnerOfflineMs
     )
-      store.event("operations.runner", { status: "online" });
+      events.event("operations.runner", { status: "online" });
   }
   const cursorOf = (id: string) => {
     const value = data.logs.cursor(id);
     return value === undefined ? {} : { after: value };
   };
-  function claim(b: RunnerClaim): { work: ConnectionWork[] } {
-    store.transaction(() => seen(b));
+  function claim(b: RunnerClaim): Job[] {
+    storage.transaction(() => seen(b));
     ensure(
       b.protocol === runnerProtocol,
       "The operations runner and the workbench need the same version",
       409,
     );
-    return store.transaction(() => {
-      const work: ConnectionWork[] = [];
-      if (b.capacity < 1) return { work };
+    return storage.transaction(() => {
+      const work: Job[] = [];
+      if (b.capacity < 1) return work;
       const at = Date.now();
-      const archived = new Set(
-        store.list("projects", { archived: true, limit: 500 }).map((p) => p.id),
-      );
-      const due = store
-        .all("connections")
-        .filter((c) => !archived.has(c.projectId))
+      const used = resourcesInUse(storage, projects);
+      const due = storage
+        .all("resources")
+        .filter((c) => used.has(c.id))
         .sort((a, b) => (a.nextDueAt ?? "").localeCompare(b.nextDueAt ?? ""));
       for (const c of due) {
         if (work.length >= b.capacity) break;
         const kind = workFor(c, at);
         if (!kind) continue;
+        const keyName = keyNameOf(storage, c);
+        if (kind !== "probe" && !keyName) continue;
         const lease = grantLease();
-        store.put("connections", { ...c, ...lease });
+        storage.put("resources", { ...c, ...lease });
         const base = {
-          connectionId: c.id,
+          id: jobId("resource", c.id),
           leaseToken: lease.leaseToken,
         };
+        const app = { ...base, adapter: "ops-app", credential: keyName! };
+        const baseUrl = c.baseUrl!;
         work.push(
           kind === "key"
-            ? { ...base, kind, keyName: c.projectId }
+            ? { ...app, operation: kind, input: {} }
             : kind === "probe"
               ? {
                   ...base,
-                  kind,
-                  url: c.baseUrl!,
-                  ...(c.expectText && { expectText: c.expectText }),
+                  adapter: "site",
+                  operation: kind,
+                  input: {
+                    url: baseUrl,
+                    ...(c.expectText && { expectText: c.expectText }),
+                  },
                 }
               : kind === "logs"
                 ? {
-                    ...base,
-                    kind,
-                    baseUrl: c.baseUrl!,
-                    keyName: c.projectId,
-                    ...cursorOf(c.id),
+                    ...app,
+                    operation: kind,
+                    input: { baseUrl, ...cursorOf(c.id) },
                   }
-                : kind === "queues" || kind === "catalogue"
-                  ? { ...base, kind, baseUrl: c.baseUrl!, keyName: c.projectId }
-                  : {
-                      ...base,
-                      kind,
-                      baseUrl: c.baseUrl!,
-                      keyName: c.projectId,
-                    },
+                : { ...app, operation: kind, input: { baseUrl } },
         );
       }
-      return { work };
+      return work;
     });
   }
 
@@ -828,7 +877,7 @@ export function createProjectOperations(
     unit?: string;
   };
   /** Applies observations to a connection and records their samples. */
-  function apply(c: Connection, observations: Observation[], at: string) {
+  function apply(c: Resource, observations: Observation[], at: string) {
     const checks = { ...c.checks };
     const samples: OperationsSample[] = [];
     for (const o of observations) {
@@ -843,7 +892,7 @@ export function createProjectOperations(
         { output, value: o.value, unit: o.unit },
       );
       samples.push({
-        connectionId: c.id,
+        resourceId: c.id,
         checkId: o.id,
         at,
         status: o.state,
@@ -857,10 +906,10 @@ export function createProjectOperations(
   const backoff = (errors: number) =>
     Math.min(maxBackoff, healthInterval * 2 ** Math.max(0, errors - 1));
   function reportProbe(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "probe" }>,
+    c: Resource,
+    b: Report<"probe">,
     at: string,
-  ): Partial<Connection> & { samples: OperationsSample[] } {
+  ): Partial<Resource> & { samples: OperationsSample[] } {
     const observations: Observation[] = [
       {
         id: "reachable",
@@ -899,10 +948,10 @@ export function createProjectOperations(
     };
   }
   function reportHealth(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "health" }>,
+    c: Resource,
+    b: Report<"health">,
     at: string,
-  ): Partial<Connection> & { samples: OperationsSample[] } {
+  ): Partial<Resource> & { samples: OperationsSample[] } {
     if (b.outcome === "ok" && b.status) {
       const observations: Observation[] = [
         {
@@ -986,10 +1035,10 @@ export function createProjectOperations(
     };
   }
   function reportConformance(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "conformance" }>,
+    c: Resource,
+    b: Report<"conformance">,
     at: string,
-  ): Partial<Connection> & { samples: OperationsSample[] } {
+  ): Partial<Resource> & { samples: OperationsSample[] } {
     const nextConformanceAt = after(conformanceInterval);
     const passed = b.outcome === "ok" && !b.problems.length;
     const contract = {
@@ -1064,10 +1113,10 @@ export function createProjectOperations(
    * health decides whether the app is down, and only health alerts.
    */
   function reportLogs(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "logs" }>,
+    c: Resource,
+    b: Report<"logs">,
     at: string,
-  ): Partial<Connection> {
+  ): Partial<Resource> {
     if (b.outcome === "ok") {
       data.logs.add(c.id, { lines: b.lines ?? [], gap: b.gap }, at);
       return {
@@ -1091,10 +1140,10 @@ export function createProjectOperations(
   }
   /** A snapshot replaces what's open; a failure keeps what was last seen. */
   function reportQueues(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "queues" }>,
+    c: Resource,
+    b: Report<"queues">,
     at: string,
-  ): Partial<Connection> {
+  ): Partial<Resource> {
     if (b.outcome === "ok") {
       const queues = b.queues ?? [];
       data.queues.replace(c.id, queues, at);
@@ -1132,10 +1181,10 @@ export function createProjectOperations(
   }
   /** A catalogue replaces the last one; a failure keeps what was last read. */
   function reportCatalogue(
-    c: Connection,
-    b: Extract<RunnerReport, { kind: "catalogue" }>,
+    c: Resource,
+    b: Report<"catalogue">,
     at: string,
-  ): Partial<Connection> {
+  ): Partial<Resource> {
     if (b.outcome === "ok") {
       const operations = (b.operations ?? []) as Catalogue["operations"];
       data.catalogues.replace(
@@ -1172,42 +1221,48 @@ export function createProjectOperations(
     };
   }
   /** Keeps a long check's lease, for the runner that still holds it. */
-  function renew(connectionId: string, leaseToken: string) {
-    return store.transaction(() => {
-      const c = store.get("connections", connectionId);
+  function renew(resourceId: string, leaseToken: string) {
+    return storage.transaction(() => {
+      const c = storage.get("resources", resourceId);
       // Removed while the runner worked on it: nothing left to hold.
       if (!c) return { ok: true };
-      requireLease(c, leaseToken, "Connection");
-      store.put("connections", { ...c, ...renewLease() });
+      requireLease(c, leaseToken, "Resource");
+      storage.put("resources", { ...c, ...renewLease() });
       return { ok: true };
     });
   }
-  /** Platform resources' reports go to server/operations-platforms.ts. */
+  /** Platform resources' reports go to server/connections/platforms.ts. */
   let platformReport:
     | ((
-        connectionId: string,
-        b: Extract<RunnerReport, { kind: "deployments" | "build-log" }>,
+        resourceId: string,
+        b: Report<"deployments" | "build-log">,
       ) => { ok: boolean })
     | undefined;
-  function report(connectionId: string, b: RunnerReport) {
+  function report(resourceId: string, b: Report<ResourceOperation>) {
     if (b.kind === "deployments" || b.kind === "build-log") {
       ensure(platformReport, "This workbench can't take platform reports", 409);
-      return platformReport(connectionId, b);
+      return platformReport(resourceId, b);
     }
     let samples: OperationsSample[] = [];
-    const result = store.transaction(() => {
-      const c = store.get("connections", connectionId);
+    const result = storage.transaction(() => {
+      const c = storage.get("resources", resourceId);
       // Removed while the runner worked on it: nothing left to update.
       if (!c) return { ok: true };
-      requireLease(c, b.leaseToken, "Connection");
+      requireLease(c, b.leaseToken, "Resource");
       const at = now();
-      let next: Connection = { ...c, ...releasedLease };
+      let next: Resource = { ...c, ...releasedLease };
       if (b.kind === "key") {
+        // The key is the connection's: every app it signs for trusts it.
+        const key = storage.get("connections", c.connectionId);
+        if (key)
+          storage.put("connections", {
+            ...key,
+            publicKey: b.publicKey,
+            keyId: b.keyId,
+          });
         next = startSession({
           ...next,
           status: "awaiting_deploy",
-          publicKey: b.publicKey,
-          keyId: b.keyId,
           nextDueAt: now(),
         });
       } else if (b.kind === "logs") {
@@ -1248,7 +1303,8 @@ export function createProjectOperations(
         )
           next.operationsRequestedAt = now();
       }
-      store.put("connections", next);
+      storage.put("resources", next);
+      alerted(c, next);
       if (
         c.status !== next.status ||
         logSource(c)?.state !== logSource(next)?.state ||
@@ -1276,6 +1332,7 @@ export function createProjectOperations(
     refreshQueues,
     catalogues,
     activity,
+    alerted,
     health,
     addProbe,
     makeOperable,
@@ -1283,7 +1340,7 @@ export function createProjectOperations(
     setUrl,
     test,
     pause,
-    remove,
+    unlink,
     claim,
     renew,
     report,

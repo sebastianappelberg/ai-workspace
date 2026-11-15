@@ -2,7 +2,7 @@
 // compact serialisation, ECDH-ES with A256GCM on X25519 (RFC 7516, 7518, 8037),
 // no apu, apv or zip. The workbench's servers only ever carry the ciphertext.
 // Nothing here touches the page, so it runs in Node's WebCrypto for tests too.
-import { thumbprintInput, type SealKey } from "../shared/operations.ts";
+import { thumbprintInput, type SealKey } from "../contract/operations.ts";
 
 const encoder = new TextEncoder();
 export const b64u = (value: ArrayBuffer | Uint8Array) => {

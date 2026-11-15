@@ -1,3 +1,4 @@
+import type { Entity } from "../contract/records.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -6,7 +7,6 @@ import {
   inlineArtifactLimit,
   testExitCode,
   type ArtifactVersion,
-  type Entity,
   type Tables,
   type Event,
   type ViewArtifact,

@@ -5,19 +5,18 @@ import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
-import {
-  runnerProtocol,
-  type ConnectionWork as RunnerWork,
-} from "../server/runner-protocol.ts";
+import { runnerProtocol, type Job } from "../contract/runner-protocol.ts";
 import {
   observeCheck,
   operationsHealth,
   operationsNotification,
   signalState,
-  type Connection,
+  type Resource,
   type OperationsCheck,
-} from "../shared/operations.ts";
+} from "../contract/operations.ts";
 
+/** The resource a job is about. */
+const resourceOf = (job: Job) => job.id.replace(/^resource:/, "");
 const config: Config = {
   origin: "http://localhost:3080",
   previewOrigin: "http://preview.localhost:3080",
@@ -73,16 +72,16 @@ function setup() {
       },
       body,
     );
-  const claim = async (capacity = 4): Promise<RunnerWork[]> => {
+  const claim = async (capacity = 4): Promise<Job[]> => {
     const r = await runner("/claim", { protocol: runnerProtocol, capacity });
     assert.equal(r.status, 200, JSON.stringify(r.body));
-    return r.body.work;
+    return r.body.jobs;
   };
-  const report = (work: RunnerWork, body: object) =>
-    runner(`/connections/${work.connectionId}/report`, {
-      kind: work.kind,
-      leaseToken: work.leaseToken,
-      ...body,
+  const report = (job: Job, output: object) =>
+    runner(`/jobs/${job.id}/report`, {
+      leaseToken: job.leaseToken,
+      operation: job.operation,
+      output,
     });
   const project = domain.createProject(owner, "Garden");
   store.put("projects", {
@@ -93,8 +92,8 @@ function setup() {
   });
   /** Makes everything due now, in place of waiting out its interval. */
   const due = () => {
-    for (const c of store.all("connections"))
-      store.put("connections", {
+    for (const c of store.all("resources"))
+      store.put("resources", {
         ...c,
         nextDueAt: new Date(0).toISOString(),
       });
@@ -116,7 +115,7 @@ const addProbe = async (
 const reportProbe = async (t: ReturnType<typeof setup>, ok: boolean) => {
   t.due();
   const [work] = await t.claim();
-  assert.equal(work.kind, "probe");
+  assert.equal(work.operation, "probe");
   const r = await t.report(work, {
     ok,
     ...(ok ? { status: 200, latencyMs: 12 } : { message: "refused" }),
@@ -134,7 +133,7 @@ async function connected(t: ReturnType<typeof setup>) {
   const [key] = await t.claim();
   await t.report(key, { publicKey, keyId: "kid-1" });
   const [check] = await t.claim();
-  assert.equal(check.kind, "conformance");
+  assert.equal(check.operation, "conformance");
   await t.report(check, {
     outcome: "ok",
     reachable: true,
@@ -196,8 +195,7 @@ test("a site goes down after two failures, recovers after one success from down 
     label: "Phone",
   });
   const c = await addProbe(t);
-  const state = () =>
-    t.store.require("connections", c.id).checks.reachable.state;
+  const state = () => t.store.require("resources", c.id).checks.reachable.state;
   const pushes = () => t.store.all("pushes").map((p) => p.body);
   await reportProbe(t, true);
   assert.equal(state(), "ok");
@@ -234,8 +232,8 @@ test("checks go stale, and the owner is told when the runner stops reporting", a
   );
   // Silence: nothing has reported for ten minutes.
   const stale = new Date(Date.now() - 10 * 60_000).toISOString();
-  const stored = t.store.require("connections", c.id);
-  t.store.put("connections", {
+  const stored = t.store.require("resources", c.id);
+  t.store.put("resources", {
     ...stored,
     checks: {
       ...stored.checks,
@@ -251,7 +249,7 @@ test("checks go stale, and the owner is told when the runner stops reporting", a
   assert.equal(after.runner.seenAt, stale);
   assert.equal(after.signals[0].state, "stale");
   assert.equal(
-    t.store.require("connections", c.id).checks.reachable.state,
+    t.store.require("resources", c.id).checks.reachable.state,
     "ok",
     "Staleness says nothing about the site",
   );
@@ -278,22 +276,21 @@ test("a lease fences reports, and claiming respects capacity and expiry", async 
   assert.equal(first.length, 1);
   const second = await t.claim(4);
   assert.equal(second.length, 1, "The leased one isn't handed out twice");
-  const stale = await t.runner(`/connections/${first[0].connectionId}/report`, {
-    kind: "probe",
-    leaseToken: "not-the-lease",
-    ok: true,
-  });
+  const stale = await t.report(
+    { ...first[0], leaseToken: "not-the-lease" },
+    { ok: true },
+  );
   assert.equal(stale.status, 409);
   // An expired lease frees the connection for the next claim.
-  const c = t.store.require("connections", first[0].connectionId);
-  t.store.put("connections", {
+  const c = t.store.require("resources", resourceOf(first[0]));
+  t.store.put("resources", {
     ...c,
     leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
   });
   const again = await t.claim(4);
   assert.deepEqual(
-    again.map((w) => w.connectionId),
-    [first[0].connectionId],
+    again.map((w) => resourceOf(w)),
+    [resourceOf(first[0])],
   );
   const late = await t.report(first[0], { ok: true });
   assert.equal(late.status, 409, "The first runner lost it");
@@ -307,11 +304,16 @@ test("the owner's view never shows leases or schedules, and a removed connection
   const text = JSON.stringify(view);
   assert.ok(!text.includes("leaseToken") && !text.includes("nextDueAt"));
   assert.equal(
-    (await t.owned(`/api/connections/${c.id}`, "DELETE")).status,
+    (
+      await t.owned(
+        `/api/projects/${t.project.id}/operations/resources/${c.id}`,
+        "DELETE",
+      )
+    ).status,
     200,
   );
   const gone = (await t.owned(`/api/projects/${t.project.id}/operations`)).body;
-  assert.deepEqual(gone.connections, []);
+  assert.deepEqual(gone.resources, []);
   assert.deepEqual(await t.claim(), []);
 });
 
@@ -351,14 +353,18 @@ test("make operable waits for the key, then starts a Build session holding the k
   );
   assert.equal(retried.body.id, made.body.id);
   const [work] = await t.claim();
-  assert.equal(work.kind, "key");
+  assert.equal(work.operation, "key");
   assert.equal(
     (await t.report(work, { publicKey, keyId: "kid-1" })).status,
     200,
   );
-  const c = t.store.require("connections", made.body.id);
+  const c = t.store.require("resources", made.body.id);
   assert.equal(c.status, "awaiting_deploy");
-  assert.equal(c.publicKey, publicKey);
+  assert.equal(
+    t.store.require("connections", c.connectionId).publicKey,
+    publicKey,
+    "The key is the project's app connection's",
+  );
   const s = t.store.require("sessions", c.sessionId!);
   assert.equal(s.projectId, t.project.id);
   const message = t.store
@@ -408,7 +414,7 @@ test("a session that can no longer start says why instead of retrying", async ()
     (await t.report(work, { publicKey, keyId: "kid-1" })).status,
     200,
   );
-  const c = t.store.require("connections", made.body.id);
+  const c = t.store.require("resources", made.body.id);
   assert.equal(c.status, "awaiting_deploy");
   assert.equal(c.sessionId, undefined);
   assert.match(c.lastError!, /couldn't start/);
@@ -438,9 +444,9 @@ test("an app connects by itself once it answers correctly, and not before", asyn
   const id = made.body.id;
   // Not deployed yet.
   const [first] = await t.claim();
-  assert.equal(first.kind, "conformance");
+  assert.equal(first.operation, "conformance");
   assert.equal(
-    (first as { baseUrl: string }).baseUrl,
+    (first.input as { baseUrl: string }).baseUrl,
     "https://example.com/ops",
     "Tokens name the address exactly, so its slash is normalized",
   );
@@ -449,7 +455,7 @@ test("an app connects by itself once it answers correctly, and not before", asyn
     reachable: false,
     problems: ["answered HTTP 404"],
   });
-  assert.equal(t.store.require("connections", id).status, "awaiting_deploy");
+  assert.equal(t.store.require("resources", id).status, "awaiting_deploy");
   assert.deepEqual(await t.claim(), [], "It waits before checking again");
   // Deployed, but accepting a token it should refuse.
   t.due();
@@ -460,7 +466,7 @@ test("an app connects by itself once it answers correctly, and not before", asyn
     problems: ["answered HTTP 200 to an expired token"],
     contract: { format: "workbench-ops/1" },
   });
-  let c = t.store.require("connections", id);
+  let c = t.store.require("resources", id);
   assert.equal(c.status, "awaiting_deploy");
   assert.deepEqual(c.contract?.problems, [
     "answered HTTP 200 to an expired token",
@@ -474,14 +480,14 @@ test("an app connects by itself once it answers correctly, and not before", asyn
     problems: [],
     contract: { format: "workbench-ops/1", app: "garden", build: "b2" },
   });
-  c = t.store.require("connections", id);
+  c = t.store.require("resources", id);
   assert.equal(c.status, "connected");
   assert.equal(c.contract?.conformance, "pass");
   assert.equal(c.contract?.problems, undefined);
   const [health] = await t.claim();
-  assert.equal(health.kind, "health");
+  assert.equal(health.operation, "health");
   await t.report(health, healthy);
-  c = t.store.require("connections", id);
+  c = t.store.require("resources", id);
   assert.equal(c.checks.service.state, "ok");
   assert.equal(c.checks["app:database"].state, "ok");
   assert.equal(c.checks["app:database"].value, 3);
@@ -503,11 +509,11 @@ test("a refused signature and a wrong clock are separate states, each alerting o
   const nextHealth = async (body: object) => {
     t.due();
     const work = await t.claim();
-    const health = work.find((w) => w.kind === "health")!;
+    const health = work.find((w) => w.operation === "health")!;
     for (const other of work)
       if (other !== health) await t.report(other, { ok: true, status: 200 });
     await t.report(health, body);
-    return t.store.require("connections", id);
+    return t.store.require("resources", id);
   };
   const healthyState = await nextHealth(healthy);
   assert.equal(healthyState.status, "connected");
@@ -536,7 +542,7 @@ test("a refused signature and a wrong clock are separate states, each alerting o
   c = await nextHealth(healthy);
   assert.equal(c.status, "connected", "It recovers by itself");
   assert.equal(c.lastError, undefined);
-  assert.ok(t.store.get("connections", probe.id));
+  assert.ok(t.store.get("resources", probe.id));
 });
 
 test("a failing app backs off, and a contract failure after a deploy shows its problems", async () => {
@@ -545,7 +551,7 @@ test("a failing app backs off, and a contract failure after a deploy shows its p
   const [first] = await t.claim();
   await t.report(first, healthy);
   const gap = () =>
-    Date.parse(t.store.require("connections", id).nextDueAt!) - Date.now();
+    Date.parse(t.store.require("resources", id).nextDueAt!) - Date.now();
   t.due();
   await t.report((await t.claim())[0], {
     outcome: "unreachable",
@@ -559,33 +565,33 @@ test("a failing app backs off, and a contract failure after a deploy shows its p
   });
   const twice = gap();
   assert.ok(twice > once * 1.5, `Backed off: ${once} then ${twice}`);
-  let c = t.store.require("connections", id);
+  let c = t.store.require("resources", id);
   assert.equal(c.status, "failing");
   assert.equal(c.checks.service.state, "down");
   t.due();
   await t.report((await t.claim())[0], healthy);
-  c = t.store.require("connections", id);
+  c = t.store.require("resources", id);
   assert.equal(c.status, "connected");
   assert.equal(c.checks.service.state, "down", "Recovery needs two successes");
   // The hourly check finds the deploy broke the contract.
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     nextConformanceAt: new Date(0).toISOString(),
   });
   const [conformance] = await t.claim();
-  assert.equal(conformance.kind, "conformance");
+  assert.equal(conformance.operation, "conformance");
   await t.report(conformance, {
     outcome: "ok",
     reachable: true,
     problems: ["Discovery needs an app name."],
   });
-  c = t.store.require("connections", id);
+  c = t.store.require("resources", id);
   assert.equal(c.status, "failing");
   assert.match(c.lastError!, /Contract problems: Discovery/);
   // Answering health doesn't hide that it still breaks the contract.
   t.due();
   await t.report((await t.claim())[0], healthy);
-  assert.equal(t.store.require("connections", id).status, "failing");
+  assert.equal(t.store.require("resources", id).status, "failing");
 });
 
 test("Test connection runs the check now, and pausing stops all work", async () => {
@@ -594,22 +600,22 @@ test("Test connection runs the check now, and pausing stops all work", async () 
   const [health] = await t.claim();
   await t.report(health, healthy);
   assert.deepEqual(await t.claim(), []);
-  const tested = await t.owned(`/api/connections/${id}/test`, "POST");
+  const tested = await t.owned(`/api/resources/${id}/test`, "POST");
   assert.equal(tested.body.testing, true);
   const [now] = await t.claim();
-  assert.equal(now.kind, "conformance");
+  assert.equal(now.operation, "conformance");
   await t.report(now, { outcome: "ok", reachable: true, problems: [] });
   assert.equal(
     (await t.owned(`/api/projects/${t.project.id}/operations`)).body
-      .connections[0].testing,
+      .resources[0].testing,
     false,
   );
-  await t.owned(`/api/connections/${id}/paused`, "PUT", { paused: true });
+  await t.owned(`/api/resources/${id}/paused`, "PUT", { paused: true });
   t.due();
   assert.deepEqual(await t.claim(), []);
-  await t.owned(`/api/connections/${id}/paused`, "PUT", { paused: false });
-  assert.equal(t.store.require("connections", id).status, "connected");
-  assert.equal((await t.claim())[0].kind, "health");
+  await t.owned(`/api/resources/${id}/paused`, "PUT", { paused: false });
+  assert.equal(t.store.require("resources", id).status, "connected");
+  assert.equal((await t.claim())[0].operation, "health");
 });
 
 test("a lost vault is told apart from a site failure", async () => {
@@ -617,7 +623,7 @@ test("a lost vault is told apart from a site failure", async () => {
   const id = await connected(t);
   const [health] = await t.claim();
   await t.report(health, { outcome: "credential_missing" });
-  const c = t.store.require("connections", id);
+  const c = t.store.require("resources", id);
   assert.equal(c.status, "needs_sign_in");
   assert.match(c.lastError!, /no longer has this project's key/);
   assert.equal(c.checks.service, undefined, "No false outage");
@@ -649,7 +655,7 @@ test("a check's debounce and signals follow the plan's rules", () => {
   // A change of mind restarts the count.
   const flip = observeCheck(observeCheck(once, "degraded", at), "down", at);
   assert.equal(flip.state, "unknown");
-  const connection = (status: Connection["status"]) => ({
+  const connection = (status: Resource["status"]) => ({
     status,
     provider: "ops-contract",
   });
@@ -669,7 +675,7 @@ test("a check's debounce and signals follow the plan's rules", () => {
     }),
     "stale",
   );
-  const c = (status: Connection["status"], checks = {}) => ({
+  const c = (status: Resource["status"], checks = {}) => ({
     status,
     provider: "probe",
     checks,
@@ -696,7 +702,7 @@ test("a check's debounce and signals follow the plan's rules", () => {
     ]),
     "stale",
   );
-  const named = { name: "Site" } as Connection;
+  const named = { name: "Site" } as Resource;
   assert.deepEqual(
     operationsNotification(
       {
@@ -724,7 +730,7 @@ test("a session's tool records the address only for the session making it operab
   );
   const [key] = await t.claim();
   await t.report(key, { publicKey, keyId: "kid-1" });
-  const c = t.store.require("connections", made.body.id);
+  const c = t.store.require("resources", made.body.id);
   const worker = (path: string, body: unknown) =>
     t.send(
       `/api/worker${path}`,
@@ -744,7 +750,7 @@ test("a session's tool records the address only for the session making it operab
   });
   assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
   assert.equal(
-    t.store.require("connections", c.id).baseUrl,
+    t.store.require("resources", c.id).baseUrl,
     "https://example.com/ops",
   );
   // Another session of the project can't redirect it.
@@ -772,11 +778,11 @@ test("a new address has to pass the checker itself, whatever work was already ou
   const id = await connected(t);
   const [health] = await t.claim();
   await t.report(health, healthy);
-  await t.owned(`/api/connections/${id}/test`, "POST");
+  await t.owned(`/api/resources/${id}/test`, "POST");
   const [old] = await t.claim();
-  assert.equal(old.kind, "conformance");
+  assert.equal(old.operation, "conformance");
   // The owner points it elsewhere while the check of the old address runs.
-  const moved = await t.owned(`/api/connections/${id}/url`, "PUT", {
+  const moved = await t.owned(`/api/resources/${id}/url`, "PUT", {
     url: "https://new.example/ops/",
   });
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
@@ -789,11 +795,11 @@ test("a new address has to pass the checker itself, whatever work was already ou
     contract: { format: "workbench-ops/1", app: "garden" },
   });
   assert.equal(late.status, 409, "The old address's result no longer counts");
-  assert.equal(t.store.require("connections", id).status, "awaiting_deploy");
+  assert.equal(t.store.require("resources", id).status, "awaiting_deploy");
   const [next] = await t.claim();
-  assert.equal(next.kind, "conformance");
+  assert.equal(next.operation, "conformance");
   assert.equal(
-    (next as { baseUrl: string }).baseUrl,
+    (next.input as { baseUrl: string }).baseUrl,
     "https://new.example/ops",
   );
   await t.report(next, {
@@ -802,35 +808,35 @@ test("a new address has to pass the checker itself, whatever work was already ou
     problems: [],
     contract: { format: "workbench-ops/1", app: "garden" },
   });
-  assert.equal(t.store.require("connections", id).status, "connected");
+  assert.equal(t.store.require("resources", id).status, "connected");
 });
 
 test("a new address set while paused still has to pass the checker after resuming", async () => {
   const t = setup();
   const id = await connected(t);
-  await t.owned(`/api/connections/${id}/paused`, "PUT", { paused: true });
-  const moved = await t.owned(`/api/connections/${id}/url`, "PUT", {
+  await t.owned(`/api/resources/${id}/paused`, "PUT", { paused: true });
+  const moved = await t.owned(`/api/resources/${id}/url`, "PUT", {
     url: "https://new.example/ops",
   });
   assert.equal(moved.body.status, "paused");
   assert.deepEqual(await t.claim(), [], "Paused means no work");
-  const resumed = await t.owned(`/api/connections/${id}/paused`, "PUT", {
+  const resumed = await t.owned(`/api/resources/${id}/paused`, "PUT", {
     paused: false,
   });
   assert.equal(resumed.body.status, "awaiting_deploy");
-  assert.equal((await t.claim())[0].kind, "conformance");
+  assert.equal((await t.claim())[0].operation, "conformance");
 });
 
 test("a site check's new address also ignores a report for the old one", async () => {
   const t = setup();
   const c = await addProbe(t, "https://old.example/");
   const [old] = await t.claim();
-  await t.owned(`/api/connections/${c.id}/url`, "PUT", {
+  await t.owned(`/api/resources/${c.id}/url`, "PUT", {
     url: "https://new.example/",
   });
   assert.equal((await t.report(old, { ok: true, status: 200 })).status, 409);
   const [next] = await t.claim();
-  assert.equal((next as { url: string }).url, "https://new.example/");
+  assert.equal((next.input as { url: string }).url, "https://new.example/");
 });
 
 test("a long check keeps its lease by renewing, only while it holds it", async () => {
@@ -838,29 +844,32 @@ test("a long check keeps its lease by renewing, only while it holds it", async (
   const c = await addProbe(t);
   const [work] = await t.claim();
   const renew = (leaseToken: string) =>
-    t.runner(`/connections/${work.connectionId}/renew`, { leaseToken });
-  const before = t.store.require("connections", c.id);
-  t.store.put("connections", {
+    t.runner(`/jobs/${work.id}/renew`, { leaseToken });
+  const before = t.store.require("resources", c.id);
+  t.store.put("resources", {
     ...before,
     leaseExpiresAt: new Date(Date.now() + 1000).toISOString(),
   });
   assert.equal((await renew(work.leaseToken)).status, 200);
   assert.ok(
-    Date.parse(t.store.require("connections", c.id).leaseExpiresAt!) >
+    Date.parse(t.store.require("resources", c.id).leaseExpiresAt!) >
       Date.now() + 60_000,
   );
   assert.equal((await renew("not-the-lease")).status, 409);
   // Past its lease, it can't take it back.
-  t.store.put("connections", {
-    ...t.store.require("connections", c.id),
+  t.store.put("resources", {
+    ...t.store.require("resources", c.id),
     leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
   });
   assert.equal((await renew(work.leaseToken)).status, 409);
   // A removed connection has nothing left to renew, and that isn't an error.
   const other = await addProbe(t, "https://other.example/");
-  const held = (await t.claim()).find((w) => w.connectionId === other.id)!;
-  await t.owned(`/api/connections/${other.id}`, "DELETE");
-  const gone = await t.runner(`/connections/${other.id}/renew`, {
+  const held = (await t.claim()).find((w) => resourceOf(w) === other.id)!;
+  await t.owned(
+    `/api/projects/${t.project.id}/operations/resources/${other.id}`,
+    "DELETE",
+  );
+  const gone = await t.runner(`/jobs/${held.id}/renew`, {
     leaseToken: held.leaseToken,
   });
   assert.equal(gone.status, 200);
@@ -886,7 +895,7 @@ test("a new address from the session also has to pass the checker itself", async
   const e = turn.job.execution;
   // A check of the old address is running when the session corrects it.
   const [old] = await t.claim();
-  assert.equal(old.kind, "conformance");
+  assert.equal(old.operation, "conformance");
   await t.report(old, {
     outcome: "ok",
     reachable: true,
@@ -895,13 +904,13 @@ test("a new address from the session also has to pass the checker itself", async
   });
   t.due();
   const [running] = await t.claim();
-  assert.equal(running.kind, "conformance");
+  assert.equal(running.operation, "conformance");
   const recorded = await worker(`/executions/${e.id}/operations-url`, {
     leaseToken: e.leaseToken,
     url: "https://new.example/ops",
   });
   assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
-  const moved = t.store.require("connections", made.body.id);
+  const moved = t.store.require("resources", made.body.id);
   assert.equal(moved.contract, undefined, "The old address's result is gone");
   const late = await t.report(running, {
     outcome: "ok",
@@ -911,13 +920,13 @@ test("a new address from the session also has to pass the checker itself", async
   });
   assert.equal(late.status, 409, "The old address's report no longer counts");
   assert.equal(
-    t.store.require("connections", made.body.id).status,
+    t.store.require("resources", made.body.id).status,
     "awaiting_deploy",
   );
   const [next] = await t.claim();
-  assert.equal(next.kind, "conformance");
+  assert.equal(next.operation, "conformance");
   assert.equal(
-    (next as { baseUrl: string }).baseUrl,
+    (next.input as { baseUrl: string }).baseUrl,
     "https://new.example/ops",
   );
 });
@@ -933,18 +942,18 @@ test("a connection in trouble needs attention even when its only check looks fin
     (await t.owned("/api/state")).body.operationsHealth[t.project.id];
   assert.equal(await dot(), "ok");
   // The hourly check finds the contract broken, while health still answers.
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     nextConformanceAt: new Date(0).toISOString(),
   });
   const [conformance] = await t.claim();
-  assert.equal(conformance.kind, "conformance");
+  assert.equal(conformance.operation, "conformance");
   await t.report(conformance, {
     outcome: "ok",
     reachable: true,
     problems: ["Discovery needs an app name."],
   });
-  const c = t.store.require("connections", id);
+  const c = t.store.require("resources", id);
   assert.equal(c.status, "failing");
   assert.equal(c.checks.service.state, "ok");
   assert.equal(await dot(), "attention");
@@ -957,18 +966,14 @@ test("a connection in trouble needs attention even when its only check looks fin
   };
   for (const status of ["failing", "needs_sign_in", "clock_skew"] as const)
     assert.equal(
-      operationsHealth([
-        { status, provider: "ops-contract", checks: { x: fresh } },
-      ]),
+      operationsHealth([{ status, checks: { x: fresh } }]),
       "attention",
       status,
     );
   // Waiting for a deploy or paused still needs nothing from the owner.
   for (const status of ["awaiting_deploy", "paused"] as const)
     assert.equal(
-      operationsHealth([
-        { status, provider: "ops-contract", checks: { x: fresh } },
-      ]),
+      operationsHealth([{ status, checks: { x: fresh } }]),
       undefined,
       status,
     );
@@ -980,12 +985,12 @@ async function connectedWithLogs(
   capabilities = ["health", "logs"],
 ) {
   const id = await connected(t);
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     testRequestedAt: new Date().toISOString(),
   });
   const [check] = await t.claim();
-  assert.equal(check.kind, "conformance");
+  assert.equal(check.operation, "conformance");
   await t.report(check, {
     outcome: "ok",
     reachable: true,
@@ -998,13 +1003,13 @@ async function connectedWithLogs(
     },
   });
   const [health] = await t.claim();
-  assert.equal(health.kind, "health");
+  assert.equal(health.operation, "health");
   await t.report(health, healthy);
   return id;
 }
 const logsDue = (t: ReturnType<typeof setup>, id: string) =>
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     nextLogsAt: new Date(0).toISOString(),
   });
 const logLine = (n: number, extra: object = {}) => ({
@@ -1035,7 +1040,7 @@ test("logs are collected only from an app that offers them, resuming from the cu
   assert.deepEqual(await t.claim(), [], "No logs asked of an app without them");
   assert.deepEqual((await overviewOf(t)).logs, []);
   // A deploy adds them: the hourly check, or Test connection, notices.
-  await t.owned(`/api/connections/${without}/test`, "POST");
+  await t.owned(`/api/resources/${without}/test`, "POST");
   const [check] = await t.claim();
   await t.report(check, {
     outcome: "ok",
@@ -1043,16 +1048,20 @@ test("logs are collected only from an app that offers them, resuming from the cu
     problems: [],
     contract: { app: "garden", capabilities: ["health", "logs", "invented"] },
   });
-  assert.deepEqual(t.store.require("connections", without).capabilities, [
+  assert.deepEqual(t.store.require("resources", without).capabilities, [
     "health",
     "logs",
   ]);
   const [checked] = await t.claim();
-  assert.equal(checked.kind, "health", "Test connection also checks health");
+  assert.equal(
+    checked.operation,
+    "health",
+    "Test connection also checks health",
+  );
   await t.report(checked, healthy);
   const [first] = await t.claim();
-  assert.equal(first.kind, "logs");
-  assert.ok(first.kind === "logs" && first.after === undefined);
+  assert.equal(first.operation, "logs");
+  assert.ok(first.operation === "logs" && first.input.after === undefined);
   assert.deepEqual(await t.claim(), [], "One piece of work per connection");
   assert.equal(
     (
@@ -1071,18 +1080,18 @@ test("logs are collected only from an app that offers them, resuming from the cu
   assert.deepEqual(await t.claim(), []);
   logsDue(t, without);
   const [next] = await t.claim();
-  assert.ok(next.kind === "logs" && next.after === "2");
+  assert.ok(next.operation === "logs" && next.input.after === "2");
   // An app with more waiting is asked again straight away.
   await t.report(next, { outcome: "ok", lines: [logLine(3)], more: true });
   const [more] = await t.claim();
-  assert.ok(more.kind === "logs" && more.after === "3");
+  assert.ok(more.operation === "logs" && more.input.after === "3");
   await t.report(more, { outcome: "ok", lines: [] });
   assert.equal((await logsOf(t)).lines.length, 3);
   // Health stays first: logs never make it wait.
   t.due();
   logsDue(t, without);
   const [first_] = await t.claim();
-  assert.equal(first_.kind, "health");
+  assert.equal(first_.operation, "health");
 });
 
 test("a lost report repeats nothing and skips nothing, and a stale one is refused", async () => {
@@ -1097,12 +1106,12 @@ test("a lost report repeats nothing and skips nothing, and a stale one is refuse
   // An expired claim: whoever held it can't move the cursor any more.
   logsDue(t, id);
   const [held] = await t.claim();
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     leaseExpiresAt: new Date(0).toISOString(),
   });
   const [newer] = await t.claim();
-  assert.ok(newer.kind === "logs" && newer.after === "1");
+  assert.ok(newer.operation === "logs" && newer.input.after === "1");
   assert.equal(
     (await t.report(held, { outcome: "ok", lines: [logLine(99)] })).status,
     409,
@@ -1141,7 +1150,7 @@ test("while an app is down logs say since when, earlier lines stay, and only hea
   const fail = async () => {
     logsDue(t, id);
     const [w] = await t.claim();
-    assert.equal(w.kind, "logs");
+    assert.equal(w.operation, "logs");
     await t.report(w, {
       outcome: "unreachable",
       message: "connect ECONNREFUSED",
@@ -1149,8 +1158,8 @@ test("while an app is down logs say since when, earlier lines stay, and only hea
   };
   await fail();
   assert.equal((await source()).state, "live");
-  const failedAt = t.store.require("connections", id).logs!.failedAt!;
-  const spaced = t.store.require("connections", id).nextLogsAt!;
+  const failedAt = t.store.require("resources", id).logs!.failedAt!;
+  const spaced = t.store.require("resources", id).nextLogsAt!;
   await fail();
   const down = await source();
   assert.equal(down.state, "unavailable");
@@ -1158,7 +1167,7 @@ test("while an app is down logs say since when, earlier lines stay, and only hea
   assert.match(down.message, /ECONNREFUSED/);
   assert.equal((await signal()).state, "down");
   assert.ok(
-    t.store.require("connections", id).nextLogsAt! > spaced,
+    t.store.require("resources", id).nextLogsAt! > spaced,
     "Failures space out",
   );
   assert.deepEqual(
@@ -1178,22 +1187,22 @@ test("while an app is down logs say since when, earlier lines stay, and only hea
 
   // Health sees the app back: its last lines are fetched at once, whatever the
   // backoff had reached.
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     status: "failing",
     nextDueAt: new Date(0).toISOString(),
   });
   const [health] = await t.claim();
-  assert.equal(health.kind, "health");
+  assert.equal(health.operation, "health");
   await t.report(health, healthy);
   const [resumed] = await t.claim();
-  assert.ok(resumed.kind === "logs" && resumed.after === "1");
+  assert.ok(resumed.operation === "logs" && resumed.input.after === "1");
   await t.report(resumed, {
     outcome: "ok",
     lines: [logLine(2, { severity: 21, body: "fatal: out of memory" })],
   });
   assert.equal((await source()).state, "live");
-  assert.equal(t.store.require("connections", id).logs?.failedAt, undefined);
+  assert.equal(t.store.require("resources", id).logs?.failedAt, undefined);
   assert.equal(
     (await logsOf(t)).lines.at(-1).body,
     "fatal: out of memory",
@@ -1208,8 +1217,8 @@ test("logs show why they aren't current: refused, a wrong clock, paused or stale
   const [work] = await t.claim();
   await t.report(work, { outcome: "ok", lines: [] });
   // The runner went away: nothing claims that they're current.
-  t.store.put("connections", {
-    ...t.store.require("connections", id),
+  t.store.put("resources", {
+    ...t.store.require("resources", id),
     logs: { okAt: new Date(Date.now() - 5 * 60_000).toISOString() },
   });
   assert.equal((await overviewOf(t)).logs[0].state, "stale");
@@ -1222,14 +1231,14 @@ test("logs show why they aren't current: refused, a wrong clock, paused or stale
     ["clock_skew", "blocked"],
     ["paused", "paused"],
   ] as const) {
-    t.store.put("connections", {
-      ...t.store.require("connections", id),
+    t.store.put("resources", {
+      ...t.store.require("resources", id),
       status,
     });
     assert.equal((await overviewOf(t)).logs[0].state, state);
     logsDue(t, id);
     assert.ok(
-      !(await t.claim()).some((w) => w.kind === "logs"),
+      !(await t.claim()).some((w) => w.operation === "logs"),
       `No logs asked for while ${status}`,
     );
   }
@@ -1240,7 +1249,7 @@ test("a refused page is reported the same way, without changing the connection",
   const id = await connectedWithLogs(t);
   const [work] = await t.claim();
   await t.report(work, { outcome: "invalid", message: "Not the contract." });
-  const c = t.store.require("connections", id);
+  const c = t.store.require("resources", id);
   assert.equal(c.status, "connected", "Health decides about the connection");
   assert.equal(c.logs?.error, "Not the contract.");
   assert.equal(c.lastError, undefined);
@@ -1248,7 +1257,7 @@ test("a refused page is reported the same way, without changing the connection",
   const [unauthorized] = await t.claim();
   await t.report(unauthorized, { outcome: "unauthorized" });
   assert.match(
-    t.store.require("connections", id).logs!.error!,
+    t.store.require("resources", id).logs!.error!,
     /refused the workbench/,
   );
 });
@@ -1270,8 +1279,8 @@ test("a gap arrives as a marker, and a new address starts from a new cursor", as
   // Another address is another log, and a page for the old one no longer counts.
   logsDue(t, id);
   const [old] = await t.claim();
-  assert.equal(old.kind, "logs");
-  const moved = await t.owned(`/api/connections/${id}/url`, "PUT", {
+  assert.equal(old.operation, "logs");
+  const moved = await t.owned(`/api/resources/${id}/url`, "PUT", {
     url: "https://other.example/ops",
   });
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
@@ -1289,9 +1298,9 @@ test("a gap arrives as a marker, and a new address starts from a new cursor", as
   const [health] = await t.claim();
   await t.report(health, healthy);
   const [fresh] = await t.claim();
-  assert.ok(fresh.kind === "logs" && fresh.after === undefined);
+  assert.ok(fresh.operation === "logs" && fresh.input.after === undefined);
   assert.equal(
-    t.store.require("connections", id).logs,
+    t.store.require("resources", id).logs,
     undefined,
     "What was known about the old address went with it",
   );
@@ -1329,7 +1338,7 @@ test("each project reads only its own logs, and a removed connection's are gone"
   const [health] = await t.claim();
   await t.report(health, { outcome: "ok", status: "warn" });
   const [almanac] = await t.claim();
-  assert.equal(almanac.kind, "logs");
+  assert.equal(almanac.operation, "logs");
   await t.report(almanac, {
     outcome: "ok",
     lines: [
@@ -1382,8 +1391,11 @@ test("each project reads only its own logs, and a removed connection's are gone"
     ).status,
     401,
   );
-  // Removing a connection forgets its logs for good.
-  await t.owned(`/api/connections/${id}`, "DELETE");
+  // Removing a resource forgets its logs for good.
+  await t.owned(
+    `/api/projects/${t.project.id}/operations/resources/${id}`,
+    "DELETE",
+  );
   assert.deepEqual((await logsOf(t)).lines, []);
   assert.equal((await logsOf(t, "", other.id)).lines.length, 1);
 });
@@ -1431,7 +1443,7 @@ test("development logs never reach a project's logs", async () => {
 test("an app without logs can gain them through a session, keeping its connection", async () => {
   const t = setup();
   const id = await connectedWithLogs(t, ["health"]);
-  const before = t.store.require("connections", id);
+  const before = t.store.require("resources", id);
   const add = await t.owned(
     `/api/projects/${t.project.id}/operations/make-operable`,
     "POST",
@@ -1439,9 +1451,13 @@ test("an app without logs can gain them through a session, keeping its connectio
   );
   assert.equal(add.status, 202, JSON.stringify(add.body));
   assert.equal(add.body.id, id, "The same connection");
-  const c = t.store.require("connections", id);
+  const c = t.store.require("resources", id);
   assert.equal(c.status, "connected", "Monitoring carries on meanwhile");
-  assert.equal(c.publicKey, before.publicKey, "With the key it already has");
+  assert.equal(
+    c.connectionId,
+    before.connectionId,
+    "With the key it already has",
+  );
   assert.notEqual(c.sessionId, before.sessionId);
   const message = t.store
     .list("messages", { sessionId: c.sessionId! })
@@ -1466,9 +1482,9 @@ test("an app without logs can gain them through a session, keeping its connectio
     { requestId: "add-logs" },
   );
   assert.equal(retried.body.id, id);
-  assert.equal(t.store.require("connections", id).sessionId, c.sessionId);
+  assert.equal(t.store.require("resources", id).sessionId, c.sessionId);
   // Once it offers them, there's nothing to add.
-  await t.owned(`/api/connections/${id}/test`, "POST");
+  await t.owned(`/api/resources/${id}/test`, "POST");
   const [check] = await t.claim();
   await t.report(check, {
     outcome: "ok",
@@ -1491,7 +1507,7 @@ test("an app without logs can gain them through a session, keeping its connectio
   );
   assert.equal(queues.status, 202, JSON.stringify(queues.body));
   assert.equal(queues.body.id, id, "The same connection");
-  const started = t.store.require("connections", id).sessionId!;
+  const started = t.store.require("resources", id).sessionId!;
   const [asked] = t.store.list("messages", { sessionId: started });
   assert.match(asked.content, /Add queues/);
   assert.match(asked.content, /--writes/);
@@ -1502,7 +1518,7 @@ test("the owner's view shows how logs stand, never their schedule", async () => 
   const id = await connectedWithLogs(t);
   const [work] = await t.claim();
   await t.report(work, { outcome: "unreachable", message: "no" });
-  assert.ok(t.store.require("connections", id).nextLogsAt);
+  assert.ok(t.store.require("resources", id).nextLogsAt);
   const view = JSON.stringify(await overviewOf(t));
   assert.ok(!view.includes("nextLogsAt"));
   assert.ok(!view.includes("logErrors"));

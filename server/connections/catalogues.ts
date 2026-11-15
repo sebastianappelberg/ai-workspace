@@ -3,8 +3,8 @@
 // too large to live on the connection, which is read every few seconds. Read
 // outputs are production data the owner asked for, kept a day and no longer.
 import type { DatabaseSync } from "node:sqlite";
-import type { Catalogue, SealKey } from "../shared/operations.ts";
-import { readKeptMs } from "../shared/operations.ts";
+import type { Catalogue, SealKey } from "../../contract/operations.ts";
+import { readKeptMs } from "../../contract/operations.ts";
 
 export class OperationsCatalogues {
   constructor(private db: DatabaseSync) {
@@ -15,7 +15,7 @@ export class OperationsCatalogues {
       CREATE INDEX IF NOT EXISTS operation_output_times ON operation_outputs(at);`);
   }
   replace(
-    connectionId: string,
+    resourceId: string,
     catalogue: Pick<Catalogue, "sealKey" | "operations">,
     at: string,
   ) {
@@ -24,19 +24,19 @@ export class OperationsCatalogues {
         `INSERT INTO operation_catalogues VALUES(?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET at=excluded.at,seal_key=excluded.seal_key,data=excluded.data`,
       )
       .run(
-        connectionId,
+        resourceId,
         at,
         catalogue.sealKey ? JSON.stringify(catalogue.sealKey) : null,
         JSON.stringify(catalogue.operations),
       );
   }
-  get(connectionId: string): Catalogue | undefined {
+  get(resourceId: string): Catalogue | undefined {
     const r = this.db
       .prepare("SELECT * FROM operation_catalogues WHERE connection_id=?")
-      .get(connectionId);
+      .get(resourceId);
     if (!r) return undefined;
     return {
-      connectionId,
+      resourceId,
       at: String(r.at),
       ...(r.seal_key && {
         sealKey: JSON.parse(String(r.seal_key)) as SealKey,
@@ -46,13 +46,13 @@ export class OperationsCatalogues {
   }
   saveOutput(
     readId: string,
-    connectionId: string,
+    resourceId: string,
     output: Record<string, unknown>,
     at: string,
   ) {
     this.db
       .prepare("INSERT OR REPLACE INTO operation_outputs VALUES(?,?,?,?)")
-      .run(readId, connectionId, at, JSON.stringify(output));
+      .run(readId, resourceId, at, JSON.stringify(output));
   }
   output(readId: string): Record<string, unknown> | undefined {
     const r = this.db
@@ -60,13 +60,13 @@ export class OperationsCatalogues {
       .get(readId);
     return r ? JSON.parse(String(r.data)) : undefined;
   }
-  forget(connectionId: string) {
+  forget(resourceId: string) {
     this.db
       .prepare("DELETE FROM operation_catalogues WHERE connection_id=?")
-      .run(connectionId);
+      .run(resourceId);
     this.db
       .prepare("DELETE FROM operation_outputs WHERE connection_id=?")
-      .run(connectionId);
+      .run(resourceId);
   }
   prune(at = Date.now()) {
     this.db

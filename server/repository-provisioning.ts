@@ -1,7 +1,8 @@
 // Runs only in the trusted worker. Every external write follows a saved step;
 // a lost create response is never mistaken for permission to adopt an old repo.
 import { z } from "zod";
-import { redact, ensure } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
+import { ensure } from "../contract/errors.ts";
 import type { AppCall } from "./app-client.ts";
 import type { RepositoryCreation } from "../shared/types.ts";
 

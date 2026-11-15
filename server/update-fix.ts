@@ -7,7 +7,7 @@
 import type { z } from "zod";
 import type { Store } from "./store.ts";
 import { entity } from "./store.ts";
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import { hostNoticeSchema } from "./validation.ts";
 import { normalizeRemote } from "./supervisor.ts";
 import { signals } from "./signals.ts";

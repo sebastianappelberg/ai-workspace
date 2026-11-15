@@ -1,7 +1,7 @@
 // The worker's typed client for the application's worker API
 // (server/protocol.ts appCalls).
 import { setTimeout as delay } from "node:timers/promises";
-import { DomainError } from "./domain-error.ts";
+import { DomainError } from "../contract/errors.ts";
 import {
   appCalls,
   type AppCalls,

@@ -3,13 +3,14 @@
 // queue's open items, so an item decided elsewhere closes here too. Closed
 // items stay a while, so a batch can still show what it decided.
 import type { DatabaseSync } from "node:sqlite";
-import { redact, secretKey } from "./domain-error.ts";
-import type { QueueField, QueueItem } from "../shared/operations.ts";
+import { redact } from "../../contract/redact.ts";
+import { secretKey } from "../../contract/redact.ts";
+import type { QueueField, QueueItem } from "../../contract/operations.ts";
 
 export const closedRetentionMs = 30 * 24 * 60 * 60_000;
 type Collected = Omit<
   QueueItem,
-  "connectionId" | "queue" | "firstSeenAt" | "lastSeenAt"
+  "resourceId" | "queue" | "firstSeenAt" | "lastSeenAt"
 >;
 type Row = Record<string, any>;
 /** Field values are redacted one by one, and withheld under credential names. */
@@ -31,7 +32,7 @@ const safeItem = (item: Collected): Collected => ({
 });
 const itemOf = (r: Row): QueueItem & { open: boolean; closedAt?: string } => ({
   ...(JSON.parse(String(r.data)) as Collected),
-  connectionId: String(r.connection_id),
+  resourceId: String(r.connection_id),
   queue: String(r.queue_id),
   firstSeenAt: String(r.first_seen),
   lastSeenAt: String(r.last_seen),
@@ -48,7 +49,7 @@ export class OperationsQueues {
   }
   /** Replaces what's open in each queue reported; queues no longer listed close. */
   replace(
-    connectionId: string,
+    resourceId: string,
     queues: { id: string; items: Collected[] }[],
     at: string,
   ) {
@@ -63,11 +64,11 @@ export class OperationsQueues {
         .prepare(
           `UPDATE queue_items SET open=0,closed_at=? WHERE connection_id=? AND open=1`,
         )
-        .run(at, connectionId);
+        .run(at, resourceId);
       for (const queue of queues)
         queue.items.forEach((item, position) =>
           upsert.run(
-            connectionId,
+            resourceId,
             queue.id,
             item.id,
             position,
@@ -84,7 +85,7 @@ export class OperationsQueues {
   }
   /** A queue's open items, in the app's order. */
   open(
-    connectionId: string,
+    resourceId: string,
     queue: string,
     page: { itemIds?: string[]; limit?: number; offset?: number } = {},
   ) {
@@ -96,7 +97,7 @@ export class OperationsQueues {
         } ORDER BY position LIMIT ? OFFSET ?`,
       )
       .all(
-        connectionId,
+        resourceId,
         queue,
         ...(ids ?? []),
         Math.min(page.limit ?? 100, 500),
@@ -105,18 +106,18 @@ export class OperationsQueues {
     return rows.map(itemOf);
   }
   /** One item, open or recently closed. */
-  item(connectionId: string, queue: string, itemId: string) {
+  item(resourceId: string, queue: string, itemId: string) {
     const r = this.db
       .prepare(
         "SELECT * FROM queue_items WHERE connection_id=? AND queue_id=? AND item_id=?",
       )
-      .get(connectionId, queue, itemId);
+      .get(resourceId, queue, itemId);
     return r ? itemOf(r) : undefined;
   }
-  forget(connectionId: string) {
+  forget(resourceId: string) {
     this.db
       .prepare("DELETE FROM queue_items WHERE connection_id=?")
-      .run(connectionId);
+      .run(resourceId);
   }
   prune(at = Date.now()) {
     this.db

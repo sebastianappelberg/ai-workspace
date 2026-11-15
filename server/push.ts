@@ -24,7 +24,8 @@ import type {
   PushSubscription,
 } from "../shared/types.ts";
 import { sessionLink, turnTag } from "../shared/notifications.ts";
-import { operationsLink, operationsTag } from "../shared/operations.ts";
+import { operationsLink, operationsTag } from "../contract/operations.ts";
+import { linkedProjects } from "./connections/index.ts";
 import type { Signal } from "../shared/signals.ts";
 import { deliverySignal, signals } from "./signals.ts";
 
@@ -236,7 +237,7 @@ type Notice = Pick<
 >;
 /** The push a signal sends the owner, or none. */
 export function pushFor(
-  store: Pick<Store, "get">,
+  store: Pick<Store, "get" | "all">,
   signal: Signal,
 ): Notice | undefined {
   const body = signal.summary;
@@ -265,26 +266,31 @@ export function pushFor(
     case "ops.check_recovered":
     case "ops.connection_blocked":
     case "ops.production_failed": {
+      // One signal per linked project, and one push per resource: the first
+      // project it was linked to speaks for all of them.
+      const r = store.get("resources", signal.facts.resourceId);
+      const projects = r ? linkedProjects(store, r.id) : [];
+      if (!r || projects[0] !== signal.projectId) return;
+      const project =
+        projects.length === 1 ? store.get("projects", projects[0]) : undefined;
+      return {
+        ownerId: r.ownerId,
+        projectId: projects[0],
+        title: project?.name ?? r.name,
+        body,
+        tag: operationsTag(r.id, signal.facts.key),
+        url: operationsLink(projects[0]),
+      };
+    }
+    case "account.needs_sign_in": {
       const c = store.get("connections", signal.facts.connectionId);
       if (!c) return;
       return {
         ownerId: c.ownerId,
-        projectId: c.projectId,
-        title: store.get("projects", c.projectId)?.name ?? c.name,
-        body,
-        tag: operationsTag(c.id, signal.facts.key),
-        url: operationsLink(c.projectId),
-      };
-    }
-    case "account.needs_sign_in": {
-      const a = store.get("providerAccounts", signal.facts.accountId);
-      if (!a) return;
-      return {
-        ownerId: a.ownerId,
         ...(signal.projectId && { projectId: signal.projectId }),
-        title: a.name,
+        title: c.name,
         body,
-        tag: `account:${a.id}`,
+        tag: `connection:${c.id}`,
         url: signal.projectId ? operationsLink(signal.projectId) : "/",
       };
     }
@@ -294,9 +300,9 @@ export function pushFor(
       return {
         ownerId: b.ownerId,
         projectId: b.projectId,
-        title: store.get("projects", b.projectId)?.name ?? b.connectionName,
+        title: store.get("projects", b.projectId)?.name ?? b.resourceName,
         body,
-        tag: operationsTag(b.connectionId, `batch:${b.id}`),
+        tag: operationsTag(b.resourceId, `batch:${b.id}`),
         url: operationsLink(b.projectId),
       };
     }
@@ -381,7 +387,7 @@ export function createPush(
   // Notify: a signal the owner should hear about queues a notice in the
   // transaction that raised it, if the owner has a subscription. Wording is
   // the signal's summary (shared/notifications.ts, shared/ci.ts and
-  // shared/operations.ts); tags keep one notice per session or check.
+  // contract/operations.ts); tags keep one notice per session or check.
   signals(store).subscribe("notify", (signal) => {
     const notice = pushFor(store, signal);
     if (

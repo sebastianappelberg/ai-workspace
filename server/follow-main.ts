@@ -5,7 +5,7 @@
 // definition for an untuned session, and describes what changed for the
 // agent's context. It never pushes or delivers, and a failure never fails
 // the turn or wake: the session continues on its current code and says so.
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import { remoteHead, syncMain } from "./main-delivery.ts";
 import { changedFields, retryable } from "./follow-machine.ts";
 import { dataVolumes } from "./validation.ts";

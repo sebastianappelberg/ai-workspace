@@ -10,7 +10,7 @@ Group=workspace-runner
 WorkingDirectory=/opt/ai-workspace/current
 EnvironmentFile=/etc/ai-workspace/runner.env
 Environment=HOME=/var/lib/workspace-runner
-ExecStart=/usr/bin/node --import tsx server/runner.ts
+ExecStart=/usr/bin/node --import tsx runner/main.ts
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

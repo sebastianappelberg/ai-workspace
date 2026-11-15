@@ -5,14 +5,15 @@ import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact } from "./domain.ts";
-import { secretKey } from "./domain-error.ts";
+import { secretKey } from "../contract/redact.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
-import { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
 import {
   batchProposalSchema,
+  logsQuerySchema,
   operationsProposalSchema,
-} from "./operations-batches.ts";
-import { readRequestSchema } from "./operations-reads.ts";
+  queueQuerySchema,
+  readRequestSchema,
+} from "./connections/index.ts";
 import {
   canonicalJson,
   definitionSchema,
@@ -524,7 +525,7 @@ export function createWorkspace(
         });
         return {
           result: {
-            connectionId: c.id,
+            resourceId: c.id,
             status: c.status,
             note:
               c.status === "awaiting_key"
@@ -581,7 +582,7 @@ export function createWorkspace(
           },
           title:
             batch.kind === "operations"
-              ? `Proposed ${batch.items.length} operation${batch.items.length === 1 ? "" : "s"} for ${batch.connectionName} in ${p.name}`
+              ? `Proposed ${batch.items.length} operation${batch.items.length === 1 ? "" : "s"} for ${batch.resourceName} in ${p.name}`
               : `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
           target: { projectId: p.id },
           undo: { action: "operations_discard", input: { batchId: batch.id } },
@@ -1549,7 +1550,7 @@ export function createWorkspace(
   const operationsRead = (owner: string, projectId: string) => {
     const {
       runner,
-      connections,
+      resources,
       signals,
       queues,
       batches,
@@ -1571,11 +1572,12 @@ export function createWorkspace(
         finishedAt: b.finishedAt,
       })),
       activity: activity.slice(0, 10),
-      connections: connections.map((c) => ({
+      resources: resources.map((c) => ({
         id: c.id,
         name: c.name,
-        provider: c.provider,
-        ...(c.resourceType && { resourceType: c.resourceType }),
+        adapter: c.adapter,
+        type: c.type,
+        origin: c.origin,
         baseUrl: c.baseUrl,
         status: c.status,
         lastSuccessAt: c.lastSuccessAt,
@@ -1886,16 +1888,16 @@ export function createWorkspace(
       };
     },
     // Platforms the owner connected, and what each token was seen to read.
-    operations_accounts(owner, input) {
+    operations_connections(owner, input) {
       z.object({})
         .strict()
         .parse(input ?? {});
-      const { accounts, resources } = actions.platforms.accounts(owner);
+      const { connections, resources } = actions.platforms.connections(owner);
       return {
         untrusted: true,
-        accounts: accounts.map((a) => ({
+        connections: connections.map((a) => ({
           id: a.id,
-          platform: a.platform,
+          adapter: a.adapter,
           name: a.name,
           status: a.status,
           accounts: a.accounts.map((x) => x.name),
@@ -1935,7 +1937,7 @@ export function createWorkspace(
           ? actions.platforms.buildLog(
               owner,
               b.projectId,
-              wanted.connectionId,
+              wanted.resourceId,
               wanted.id,
             ).log
           : undefined;
@@ -1975,14 +1977,14 @@ export function createWorkspace(
     // What each app offers to be done: reads to run, and writes to propose.
     operations_catalogue(owner, input) {
       const b = z
-        .object({ projectId: idSchema, connectionId: idSchema.optional() })
+        .object({ projectId: idSchema, resourceId: idSchema.optional() })
         .strict()
         .parse(input);
       return {
         untrusted: true,
-        connections: actions.operations
+        resources: actions.operations
           .catalogues(owner, b.projectId)
-          .filter((c) => !b.connectionId || c.connectionId === b.connectionId)
+          .filter((c) => !b.resourceId || c.resourceId === b.resourceId)
           .map(({ sealKey: _s, ...c }) => c),
       };
     },
@@ -2063,7 +2065,7 @@ export function createWorkspace(
                 ws.ownerId,
                 project(ws.ownerId, b.projectId).id,
                 {
-                  connectionId: b.connectionId,
+                  resourceId: b.resourceId,
                   operation: b.operation,
                   input: b.input,
                 },

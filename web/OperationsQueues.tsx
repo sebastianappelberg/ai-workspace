@@ -5,7 +5,7 @@ import type {
   OpsBatchView,
   QueueItem,
   QueueSource,
-} from "../shared/operations.ts";
+} from "../contract/operations.ts";
 export { BatchCard };
 import { api } from "./ui.tsx";
 import type { PasskeyState } from "./Passkeys.tsx";
@@ -131,17 +131,17 @@ export function Queues({
     );
   }, [project.id, stamp]);
   const key = (item: QueueItem) =>
-    `${item.connectionId}\u0000${item.queue}\u0000${item.id}`;
-  const propose = async (connectionId: string, queue: string) => {
+    `${item.resourceId}\u0000${item.queue}\u0000${item.id}`;
+  const propose = async (resourceId: string, queue: string) => {
     const chosen = (items ?? []).filter(
       (item) =>
-        item.connectionId === connectionId &&
+        item.resourceId === resourceId &&
         item.queue === queue &&
         choices[key(item)],
     );
     try {
       await api(`/projects/${project.id}/operations/batches`, "POST", {
-        connectionId,
+        resourceId,
         queue,
         requestId: crypto.randomUUID(),
         items: chosen.map((item) => ({
@@ -158,10 +158,9 @@ export function Queues({
       setError((e as Error).message);
     }
   };
-  const refresh = (connectionId: string) =>
-    api(`/connections/${connectionId}/queues/refresh`, "POST").then(
-      changed,
-      (e) => setError((e as Error).message),
+  const refresh = (resourceId: string) =>
+    api(`/resources/${resourceId}/queues/refresh`, "POST").then(changed, (e) =>
+      setError((e as Error).message),
     );
   const waiting = batches.filter((b) =>
     ["proposed", "approved", "running"].includes(b.status),
@@ -174,7 +173,7 @@ export function Queues({
         const text = queueNotice(source);
         return text ? (
           <p
-            key={source.connectionId}
+            key={source.resourceId}
             role="status"
             className="operations-banner"
           >
@@ -207,13 +206,12 @@ export function Queues({
         source.queues.map((queue) => {
           const listed = (items ?? []).filter(
             (item) =>
-              item.connectionId === source.connectionId &&
-              item.queue === queue.id,
+              item.resourceId === source.resourceId && item.queue === queue.id,
           );
           const chosen = listed.filter((item) => choices[key(item)]).length;
           return (
             <section
-              key={`${source.connectionId}:${queue.id}`}
+              key={`${source.resourceId}:${queue.id}`}
               className="operations-queue"
               aria-label={queue.title}
             >
@@ -228,7 +226,7 @@ export function Queues({
                 <div className="operations-actions">
                   <button
                     type="button"
-                    onClick={() => void refresh(source.connectionId)}
+                    onClick={() => void refresh(source.resourceId)}
                   >
                     Refresh
                   </button>
@@ -266,7 +264,7 @@ export function Queues({
                   className="operations-form"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    void propose(source.connectionId, queue.id);
+                    void propose(source.resourceId, queue.id);
                   }}
                 >
                   <label>

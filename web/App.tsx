@@ -102,7 +102,7 @@ import {
   isThemeArtifact,
 } from "./Appearance.tsx";
 import { PasskeySettings } from "./Passkeys.tsx";
-import { AccountSettings } from "./Accounts.tsx";
+import { ConnectionSettings } from "./Connections.tsx";
 import {
   forgetPushDevice,
   linkedSession,
@@ -132,7 +132,7 @@ import {
   type ProjectTab,
 } from "./Project.tsx";
 import { OperationsDot } from "./Operations.tsx";
-import type { OperationsHealth } from "../shared/operations.ts";
+import type { OperationsHealth } from "../contract/operations.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -155,7 +155,7 @@ type State = {
   /** Subscription sign-ins started in Settings, as the worker reports them. */
   logins?: HarnessLoginState[];
   authNotices: { provider: string; message: string }[];
-  /** Each project's production health, for those with connections. */
+  /** Each project's production health, for those with resources. */
   operationsHealth: Record<string, OperationsHealth>;
   /** The latest update of the installation's own checkout. */
   hostUpdate?: HostUpdate;
@@ -4023,7 +4023,7 @@ function SettingsDialog({
         <SystemSettings state={state} />
         <NotificationSettings />
         <PasskeySettings />
-        <AccountSettings projects={state.projects} />
+        <ConnectionSettings projects={state.projects} />
         <AppearanceSettings />
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>

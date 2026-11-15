@@ -8,7 +8,8 @@
 import { z } from "zod";
 import { entity, now, type Store } from "./store.ts";
 import { openDeliveryStatuses, type Domain } from "./domain.ts";
-import { ensure, redact } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import { signals } from "./signals.ts";
 import {
   afterDelivery,

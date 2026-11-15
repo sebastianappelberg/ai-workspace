@@ -1,7 +1,8 @@
 // Durable, project-scoped repository provisioning. No development session is
 // invented to hold this work; only the trusted worker contacts GitHub.
 import { Store, entity } from "./store.ts";
-import { ensure, redact } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import {
   grantLease,
   leaseExpired,

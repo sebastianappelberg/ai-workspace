@@ -24,7 +24,7 @@ import {
   type ActivityEntry,
   type ProviderResult,
 } from "./providers.ts";
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import { formatTokens, usageLine } from "../shared/usage.ts";
 import type {
   EnvironmentDefinition,

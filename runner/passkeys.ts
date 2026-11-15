@@ -26,7 +26,7 @@ import {
   type PasskeyAssertion,
   type PasskeyRegistration,
   type PasskeyView,
-} from "../shared/operations.ts";
+} from "../contract/approvals.ts";
 
 export class PasskeyRefused extends Error {}
 export interface StoredPasskey extends PasskeyView {

@@ -1,4 +1,4 @@
-import { redact } from "./domain-error.ts";
+import { redact } from "../contract/redact.ts";
 import type { command } from "./execution.ts";
 
 // The delivery token reaches Git only through this helper. The model never gets it.

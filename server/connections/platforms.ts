@@ -4,32 +4,36 @@
 // reaches the application only sealed to the runner's intake key.
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { Store, entity, now } from "./store.ts";
-import { Domain, ensure, redact } from "./domain.ts";
+import { ensure } from "../../contract/errors.ts";
+import { redact } from "../../contract/redact.ts";
+import {
+  entity,
+  now,
+  projectOf,
+  type Ports,
+  type ProjectRef,
+} from "./ports.ts";
 import {
   grantLease,
   leaseExpired,
   releasedLease,
   renewLease,
   requireLease,
-} from "./leases.ts";
-import type { OperationsData } from "./operations-data.ts";
+} from "../leases.ts";
+import type { OperationsData } from "./data.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import type {
-  AccountWork,
-  ConnectionWork,
-  DiscoverWork,
+  Job,
   PlatformResourceReport,
-  RunnerAccountRequestReport,
+  ResourceAddress,
   RunnerClaim,
-  RunnerDiscoveryReport,
-  RunnerReport,
-} from "./runner-protocol.ts";
+} from "../../contract/runner-protocol.ts";
+import { jobId, type Leased, type Report } from "./jobs.ts";
 import {
   signalState,
-  type Connection,
+  type Resource,
   type OperationsCheck,
-} from "../shared/operations.ts";
+} from "../../contract/operations.ts";
 import {
   deploymentActive,
   githubRepository,
@@ -37,21 +41,33 @@ import {
   platformNames,
   resourceNames,
   settleCheck,
-  type AccountRequest,
-  type Deployment,
   type DeploymentView,
   type DomainRow,
   type HostingRow,
+  type ProductionSummary,
+  type ResourcePlacement,
+} from "../../contract/platforms.ts";
+import {
+  linkId,
+  tokenAdapters,
+  type Connection,
+  type ConnectionView,
+  type CredentialRequest,
+  type ProjectLink,
+} from "../../contract/connections.ts";
+import {
+  linkResource,
+  linkedProjects,
+  projectResources,
+  resourceChanged,
+  resourcesInUse,
+} from "./links.ts";
+import {
+  type Deployment,
   type PlatformArea,
   type PlatformDomain,
-  type PlatformResource,
-  type ProductionSummary,
-  type ProviderAccount,
-  type ProviderAccountView,
-  type ResourcePlacement,
-} from "../shared/platforms.ts";
-import type { IntakeKey } from "../shared/seal.ts";
-import type { Project } from "../shared/types.ts";
+} from "../../contract/platforms.ts";
+import type { IntakeKey } from "../../contract/seal.ts";
 
 const discoverEvery = 60 * 60_000,
   deploymentsEvery = 5 * 60_000,
@@ -67,12 +83,12 @@ const b64url = z
   .regex(/^[\w-]+$/)
   .max(8000);
 const point = z.string().regex(/^[\w-]{43}$/);
-export const accountInputSchema = z
+export const connectionInputSchema = z
   .object({
     requestId: z.string().uuid(),
-    platform: z.enum(["cloudflare"]),
-    /** Replaces the token of an account already connected. */
-    accountId: z.string().max(100).optional(),
+    adapter: z.enum(["cloudflare"]),
+    /** Replaces the token of a connection already made. */
+    connectionId: z.string().max(100).optional(),
     name: z.string().trim().max(100).optional(),
     sealed: z.object({
       epk: z.object({
@@ -92,11 +108,11 @@ export const primaryHostSchema = z.object({
 });
 /** A resource's identity, the same however often it's discovered. */
 export const resourceKey = (
-  accountId: string,
+  connectionId: string,
   r: Pick<PlatformResourceReport, "type" | "externalAccountId" | "name">,
 ) =>
   `res-${createHash("sha256")
-    .update(JSON.stringify([accountId, r.type, r.externalAccountId, r.name]))
+    .update(JSON.stringify([connectionId, r.type, r.externalAccountId, r.name]))
     .digest("hex")
     .slice(0, 32)}`;
 const areaOf: Record<string, PlatformArea> = {
@@ -133,27 +149,22 @@ export const templateUrl = (platform: string) =>
 
 export type PlatformOperations = ReturnType<typeof createPlatformOperations>;
 export function createPlatformOperations(
-  store: Store,
-  domain: Domain,
+  ports: Ports,
   data: OperationsData,
   operations: ProjectOperations,
 ) {
-  const accountChanged = (a: ProviderAccount) =>
-    store.event("accounts.updated", { id: a.id, status: a.status });
-  const connectionChanged = (c: Connection) =>
-    store.event(
-      "operations.updated",
-      { id: c.id, status: c.status },
-      c.projectId,
-    );
-  const accountView = ({
+  const { storage, events } = ports;
+  const connectionChanged = (a: Connection) =>
+    events.event("connections.updated", { id: a.id, status: a.status });
+  const changed = (c: Resource) => resourceChanged(storage, events, c);
+  const connectionView = ({
     leaseToken: _l,
     leaseExpiresAt: _e,
     errors: _r,
     nextCheckAt: _n,
     discoverRequestedAt,
     ...a
-  }: ProviderAccount): ProviderAccountView => ({
+  }: Connection): ConnectionView => ({
     ...a,
     refreshing: !!discoverRequestedAt,
   });
@@ -162,43 +173,57 @@ export function createPlatformOperations(
     leaseExpiresAt: _e,
     sealed: _s,
     ...r
-  }: AccountRequest) => r;
-  const ownedAccount = (owner: string, id: string) => {
-    const a = store.get("providerAccounts", id);
-    ensure(a && a.ownerId === owner, "Account not found", 404);
+  }: CredentialRequest) => r;
+  const ownedConnection = (owner: string, id: string) => {
+    const a = storage.get("connections", id);
+    ensure(
+      a && a.ownerId === owner && tokenAdapters.has(a.adapter),
+      "Connection not found",
+      404,
+    );
     return a;
   };
   const intake = (): IntakeKey | undefined => {
-    const value = store.get("meta", "runner:intake")?.value;
+    const value = storage.get("meta", "runner:intake")?.value;
     return value ? JSON.parse(value) : undefined;
   };
-  const platformConnections = (filter: { projectId?: string } = {}) =>
-    store.all("connections", filter).filter((c) => !!c.platform);
+  /** A platform connection's resources, or every platform resource. */
+  const platformResources = (connectionId?: string) =>
+    storage
+      .all("resources")
+      .filter(
+        (c) =>
+          !!c.platform && (!connectionId || c.connectionId === connectionId),
+      );
+  /** A project's platform resources. */
+  const projectPlatform = (projectId: string) =>
+    projectResources(storage, projectId)
+      .map((x) => x.resource)
+      .filter((c) => !!c.platform);
   const projectsOf = (owner: string) =>
-    store
-      .list("projects", { ownerId: owner, limit: 500 })
-      .filter((p) => !p.scope && !p.archivedAt);
+    ports.projects.list(owner).filter((p) => !p.workspace && !p.archived);
 
-  // Accounts.
-  function accounts(owner: string) {
-    const list = store
-      .all("providerAccounts", { ownerId: owner })
+  // Connections signed into with a token.
+  function connections(owner: string) {
+    const list = storage
+      .all("connections", { ownerId: owner })
+      .filter((a) => tokenAdapters.has(a.adapter))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return {
       /** Whether the runner has said where to seal tokens. */
       intakeKey: intake(),
       templates: { cloudflare: templateUrl("cloudflare")! },
-      accounts: list.map(accountView),
-      requests: store
-        .list("accountRequests", { ownerId: owner, newest: true, limit: 5 })
+      connections: list.map(connectionView),
+      requests: storage
+        .list("credentialRequests", { ownerId: owner, newest: true, limit: 5 })
         .map(requestView),
       resources: placements(owner),
     };
   }
-  function addAccount(owner: string, input: unknown) {
-    const b = accountInputSchema.parse(input);
-    return store.transaction(() => {
-      const known = store.get("accountRequests", b.requestId);
+  function addConnection(owner: string, input: unknown) {
+    const b = connectionInputSchema.parse(input);
+    return storage.transaction(() => {
+      const known = storage.get("credentialRequests", b.requestId);
       if (known) {
         ensure(known.ownerId === owner, "Request not found", 404);
         return requestView(known);
@@ -208,29 +233,29 @@ export function createPlatformOperations(
         "The operations runner hasn't reported in yet, so there's nowhere safe to send a token. Check that it's running, then try again.",
         409,
       );
-      const existing = b.accountId
-        ? ownedAccount(owner, b.accountId)
+      const existing = b.connectionId
+        ? ownedConnection(owner, b.connectionId)
         : undefined;
-      // One change per account at a time, so versions stay in step with the
-      // runner's vault and a refused replacement restores the token in use.
+      // One change per connection at a time, so versions stay in step with
+      // the runner's vault and a refused replacement restores the token in use.
       const pending = existing && pendingRequests(existing.id);
       ensure(
         !pending?.some((r) => r.action === "remove"),
-        "This account is being disconnected.",
+        "This connection is being disconnected.",
         409,
       );
       ensure(
         !pending?.length,
-        "The runner is still checking this account's last token. Wait for it to finish, then try again.",
+        "The runner is still checking this connection's last token. Wait for it to finish, then try again.",
         409,
       );
       const credentialVersion = (existing?.credentialVersion ?? 0) + 1;
-      const account = store.put("providerAccounts", {
+      const account = storage.put("connections", {
         ...(existing ?? {
           ...entity(),
           ownerId: owner,
-          platform: b.platform,
-          name: b.name || platformNames[b.platform] || b.platform,
+          adapter: b.adapter,
+          name: b.name || platformNames[b.adapter] || b.adapter,
           status: "connecting" as const,
           accounts: [],
           proven: [],
@@ -239,64 +264,64 @@ export function createPlatformOperations(
         ...(b.name && { name: b.name }),
         credentialVersion,
       });
-      const r = store.put("accountRequests", {
+      const r = storage.put("credentialRequests", {
         ...entity(b.requestId),
         ownerId: owner,
-        accountId: account.id,
-        platform: account.platform,
+        connectionId: account.id,
+        adapter: account.adapter,
         action: "add",
         status: "queued",
         sealed: b.sealed,
         credentialVersion,
       });
-      accountChanged(account);
+      connectionChanged(account);
       return requestView(r);
     });
   }
-  function accountRequest(owner: string, id: string) {
-    const r = store.get("accountRequests", id);
+  function credentialRequest(owner: string, id: string) {
+    const r = storage.get("credentialRequests", id);
     ensure(r && r.ownerId === owner, "Request not found", 404);
     return requestView(r);
   }
   function refresh(owner: string, id: string) {
-    return store.transaction(() => {
-      const a = store.put("providerAccounts", {
-        ...ownedAccount(owner, id),
+    return storage.transaction(() => {
+      const a = storage.put("connections", {
+        ...ownedConnection(owner, id),
         discoverRequestedAt: now(),
       });
-      accountChanged(a);
-      return accountView(a);
+      connectionChanged(a);
+      return connectionView(a);
     });
   }
-  /** An account's token changes still to run, oldest first. */
-  const pendingRequests = (accountId: string) =>
-    store
-      .all("accountRequests", { status: "queued" })
-      .filter((r) => r.accountId === accountId);
-  /** Forgets the token in the runner, then the account and what it found. */
-  function removeAccount(owner: string, id: string) {
-    return store.transaction(() => {
-      const a = ownedAccount(owner, id);
+  /** A connection's token changes still to run, oldest first. */
+  const pendingRequests = (connectionId: string) =>
+    storage
+      .all("credentialRequests", { status: "queued" })
+      .filter((r) => r.connectionId === connectionId);
+  /** Forgets the token in the runner, then the connection and its resources. */
+  function removeConnection(owner: string, id: string) {
+    return storage.transaction(() => {
+      const a = ownedConnection(owner, id);
       const pending = pendingRequests(a.id);
       const removing = pending.find((r) => r.action === "remove");
       if (removing) return requestView(removing);
       // A token the runner hasn't started on is dropped; one it's checking
-      // finishes first, because the runner takes an account's work in order.
+      // finishes first, because the runner takes a connection's work in order.
       for (const r of pending)
         if (!r.leaseToken || leaseExpired(r)) {
           const { sealed: _sealed, ...rest } = r;
-          store.put("accountRequests", {
+          storage.put("credentialRequests", {
             ...rest,
             ...releasedLease,
             status: "refused",
             error: "Disconnected before the runner checked it.",
           });
         }
-      const r = store.put("accountRequests", {
+      const r = storage.put("credentialRequests", {
         ...entity(),
         ownerId: owner,
-        accountId: a.id,
-        platform: a.platform,
+        connectionId: a.id,
+        adapter: a.adapter,
         action: "remove",
         status: "queued",
         credentialVersion: a.credentialVersion,
@@ -304,44 +329,52 @@ export function createPlatformOperations(
       return requestView(r);
     });
   }
-  function forgetAccount(a: ProviderAccount) {
-    for (const c of platformConnections().filter((c) => c.accountId === a.id)) {
-      store.remove("connections", c.id);
-      data.forget(c.id);
-      connectionChanged(c);
-    }
-    for (const r of store
-      .all("platformResources", { ownerId: a.ownerId })
-      .filter((r) => r.accountId === a.id))
-      store.remove("platformResources", r.id);
-    store.remove("providerAccounts", a.id);
-    store.event("accounts.updated", { id: a.id, status: "removed" });
+  function forgetConnection(a: Connection) {
+    for (const c of platformResources(a.id)) forgetResource(c);
+    storage.remove("connections", a.id);
+    events.event("connections.updated", { id: a.id, status: "removed" });
+  }
+
+  /** Removes a platform resource, its links and what was collected about it. */
+  function forgetResource(c: Resource) {
+    const projects = linkedProjects(storage, c.id);
+    for (const l of storage
+      .all("projectLinks")
+      .filter((l) => l.resourceId === c.id))
+      storage.remove("projectLinks", l.id);
+    storage.remove("resources", c.id);
+    data.forget(c.id);
+    for (const projectId of projects)
+      events.event(
+        "operations.updated",
+        { id: c.id, status: "removed" },
+        projectId,
+      );
   }
 
   // Which project a resource belongs to.
-  const repoOf = (r: Pick<PlatformResource, "repository">) =>
-    r.repository && /^(github|git)$/i.test(r.repository.provider)
-      ? `${r.repository.owner}/${r.repository.name}`.toLowerCase()
-      : undefined;
-  const hostsOf = (r: Pick<PlatformResource, "domains">) =>
-    r.domains.map((d) => d.host).filter((h) => !h.includes("*"));
+  const repoOf = (r: Resource) => r.platform?.repository;
+  const hostsOf = (r: Resource) =>
+    (r.platform?.domains ?? [])
+      .map((d) => d.host)
+      .filter((h) => !h.includes("*"));
   function evidence(owner: string) {
     const projects = projectsOf(owner);
-    const byRepo = new Map<string, Project[]>(),
-      byHost = new Map<string, Project[]>();
+    const byRepo = new Map<string, ProjectRef[]>(),
+      byHost = new Map<string, ProjectRef[]>();
     for (const p of projects)
       for (const repo of p.repositories) {
         const name = githubRepository(repo.remote);
         if (name) byRepo.set(name, [...(byRepo.get(name) ?? []), p]);
       }
-    const ids = new Set(projects.map((p) => p.id));
-    for (const c of store.all("connections", { ownerId: owner })) {
+    const byId = new Map(projects.map((p) => [p.id, p]));
+    for (const l of storage.all("projectLinks", { ownerId: owner })) {
       // Only addresses the owner or an agent gave, never ones found here.
-      if (c.origin === "discovered" || c.platform || !ids.has(c.projectId))
-        continue;
-      const host = hostOf(c.baseUrl);
-      const p = projects.find((p) => p.id === c.projectId);
-      if (!host || !p) continue;
+      const p = byId.get(l.projectId);
+      if (l.dismissed || l.origin === "discovered" || !p) continue;
+      const c = storage.get("resources", l.resourceId);
+      const host = c && !c.platform ? hostOf(c.baseUrl) : undefined;
+      if (!host) continue;
       const known = byHost.get(host) ?? [];
       if (!known.includes(p)) byHost.set(host, [...known, p]);
     }
@@ -349,9 +382,9 @@ export function createPlatformOperations(
   }
   /** Who a resource matches, strongest evidence first. */
   function candidates(
-    r: PlatformResource,
+    r: Resource,
     e: ReturnType<typeof evidence>,
-  ): { projects: Project[]; by: "repository" | "domain" | "none" } {
+  ): { projects: ProjectRef[]; by: "repository" | "domain" | "none" } {
     const repo = repoOf(r);
     const byRepo = repo ? (e.byRepo.get(repo) ?? []) : [];
     if (byRepo.length) return { projects: byRepo, by: "repository" };
@@ -363,46 +396,25 @@ export function createPlatformOperations(
       : { projects: [], by: "none" };
   }
   const dismissed = (projectId: string, resourceId: string) =>
-    !!store.get("opsDismissals", `${projectId}:${resourceId}`);
-  /** Connects a resource to a project, with site checks on its domains. */
-  function connect(
-    r: PlatformResource,
-    project: Project,
-    origin: Connection["origin"],
+    !!storage.get("projectLinks", linkId(projectId, resourceId))?.dismissed;
+  /** Links a platform resource to a project, with site checks on its domains. */
+  function linkTo(
+    r: Resource,
+    project: ProjectRef,
+    origin: ProjectLink["origin"],
   ) {
     const kind = resourceNames[r.type] ?? r.type;
-    const c = store.put("connections", {
-      ...entity(),
-      ownerId: r.ownerId,
-      projectId: project.id,
-      name: r.name,
-      provider: r.platform,
-      resourceType: r.type,
-      resourceId: r.name,
-      accountId: r.accountId,
-      origin,
-      capabilities: ["deployments"],
-      status: "connected",
-      checks: {},
-      platform: {
-        resourceId: r.id,
-        externalAccountId: r.externalAccountId,
-        name: r.name,
-        ...(r.tag && { tag: r.tag }),
-        ...(r.productionBranch && { productionBranch: r.productionBranch }),
-        ...(repoOf(r) && { repository: repoOf(r) }),
-        domains: r.domains,
-      },
-      nextDeploymentsAt: now(),
-    });
+    // Collected from now on, if no project was using it.
+    if (!linkedProjects(storage, r.id).length)
+      storage.put("resources", { ...r, nextDeploymentsAt: now() });
+    linkResource(storage, r, project.id, origin);
     // Site checks on its own domains, or its platform address without any.
     const probed = new Set(
-      store
-        .all("connections", { projectId: project.id })
-        .filter((p) => p.provider === "probe")
-        .map((p) => hostOf(p.baseUrl)),
+      projectResources(storage, project.id)
+        .filter((x) => x.resource.adapter === "site")
+        .map((x) => hostOf(x.resource.baseUrl)),
     );
-    const usable = r.domains.filter(
+    const usable = (r.platform?.domains ?? []).filter(
       (d) => !d.host.includes("*") && !badDomain.has(d.status ?? ""),
     );
     const custom = usable.filter((d) => d.kind === "custom");
@@ -422,44 +434,34 @@ export function createPlatformOperations(
     operations.activity({
       ownerId: r.ownerId,
       projectId: project.id,
-      kind: "connection.discovered",
+      kind: "resource.linked",
       title:
         origin === "discovered"
-          ? `Found the ${kind} ${r.name} on ${platformNames[r.platform] ?? r.platform} and started monitoring it.`
-          : `Linked the ${kind} ${r.name} on ${platformNames[r.platform] ?? r.platform}.`,
-      refs: { connectionId: c.id },
+          ? `Found the ${kind} ${r.name} on ${platformNames[r.adapter] ?? r.adapter} and started monitoring it.`
+          : `Linked the ${kind} ${r.name} on ${platformNames[r.adapter] ?? r.adapter}.`,
+      refs: { resourceId: r.id },
     });
-    connectionChanged(c);
-    return c;
+    changed(r);
   }
-  /** Connects what matches one project clearly; the rest wait as suggestions. */
+  const ownersPlatform = (owner: string) =>
+    storage.all("resources", { ownerId: owner }).filter((c) => !!c.platform);
+  /** Links what matches one project clearly; the rest wait as suggestions. */
   function place(owner: string) {
     const e = evidence(owner);
-    const connected = new Set(
-      platformConnections().map((c) => c.platform!.resourceId),
-    );
-    for (const r of store.all("platformResources", { ownerId: owner })) {
-      if (connected.has(r.id)) continue;
+    for (const r of ownersPlatform(owner)) {
+      if (linkedProjects(storage, r.id).length) continue;
       const { projects } = candidates(r, e);
       const open = projects.filter((p) => !dismissed(p.id, r.id));
       if (projects.length === 1 && open.length === 1)
-        connect(r, open[0], "discovered");
+        linkTo(r, open[0], "discovered");
     }
   }
   function placements(owner: string): ResourcePlacement[] {
     const e = evidence(owner);
-    const byResource = new Map<string, Connection[]>();
-    for (const c of platformConnections())
-      if (c.ownerId === owner)
-        byResource.set(c.platform!.resourceId, [
-          ...(byResource.get(c.platform!.resourceId) ?? []),
-          c,
-        ]);
-    return store
-      .all("platformResources", { ownerId: owner })
+    return ownersPlatform(owner)
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((r) => {
-        const linked = byResource.get(r.id) ?? [];
+        const linked = linkedProjects(storage, r.id);
         const repo = repoOf(r);
         const { projects, by } = candidates(r, e);
         const reason = linked.length
@@ -469,46 +471,45 @@ export function createPlatformOperations(
             : projects.length === 1
               ? dismissed(projects[0].id, r.id)
                 ? `Removed from ${projects[0].name}, so it isn't added back by itself.`
-                : `Matches ${projects[0].name}; it connects on the next refresh.`
+                : `Matches ${projects[0].name}; it's linked on the next refresh.`
               : repo
                 ? `No project uses the repository ${repo}.`
                 : "It names no repository, and no project checks one of its domains.";
         return {
           resourceId: r.id,
-          accountId: r.accountId,
+          connectionId: r.connectionId,
           type: r.type,
           name: r.name,
-          ...(r.externalAccountName && {
-            externalAccountName: r.externalAccountName,
+          ...(r.platform?.externalAccountName && {
+            externalAccountName: r.platform.externalAccountName,
           }),
           ...(repo && { repository: repo }),
           hosts: hostsOf(r),
-          projects: linked.flatMap((c) => {
-            const p = store.get("projects", c.projectId);
-            return p ? [{ id: p.id, name: p.name, connectionId: c.id }] : [];
+          projects: linked.flatMap((id) => {
+            const p = ports.projects.get(owner, id);
+            return p ? [{ id: p.id, name: p.name }] : [];
           }),
           ...(reason && { reason }),
         };
       });
   }
-  /** The owner places a resource in a project themselves. */
+  /** The owner links a platform resource to a project themselves. */
   function link(owner: string, resourceId: string, input: unknown) {
     const { projectId } = linkSchema.parse(input);
-    const r = store.get("platformResources", resourceId);
-    ensure(r && r.ownerId === owner, "Resource not found", 404);
-    const p = domain.project(projectId, owner);
-    ensure(!p.scope, "The Workspace has no production to operate", 409);
-    ensure(!p.archivedAt, "Restore this project first", 409);
-    return store.transaction(() => {
+    const r = storage.get("resources", resourceId);
+    ensure(r && r.ownerId === owner && r.platform, "Resource not found", 404);
+    const p = projectOf(ports.projects, owner, projectId);
+    ensure(!p.workspace, "The Workspace has no production to operate", 409);
+    ensure(!p.archived, "Restore this project first", 409);
+    return storage.transaction(() => {
+      const known = storage.get("projectLinks", linkId(projectId, r.id));
       ensure(
-        !platformConnections({ projectId }).some(
-          (c) => c.platform!.resourceId === r.id,
-        ),
-        "It's already connected to this project",
+        !known || known.dismissed,
+        "It's already linked to this project",
         409,
       );
-      store.remove("opsDismissals", `${projectId}:${r.id}`);
-      return { connectionId: connect(r, p, "owner").id };
+      linkTo(r, p, "owner");
+      return { resourceId: r.id };
     });
   }
 
@@ -516,146 +517,166 @@ export function createPlatformOperations(
   function seenIntake(key?: IntakeKey) {
     if (!key) return;
     const value = JSON.stringify(key);
-    if (store.get("meta", "runner:intake")?.value === value) return;
-    store.put("meta", { ...entity("runner:intake"), value });
+    if (storage.get("meta", "runner:intake")?.value === value) return;
+    storage.put("meta", { ...entity("runner:intake"), value });
   }
   const due = (value?: string) => !value || Date.parse(value) <= Date.now();
-  const address = (c: Connection) => ({
-    platform: c.provider,
-    accountId: c.accountId!,
-    resourceType: c.resourceType!,
+  const address = (c: Resource): ResourceAddress => ({
+    resourceType: c.type,
     externalAccountId: c.platform!.externalAccountId,
-    name: c.platform!.name,
+    name: c.name,
     ...(c.platform!.tag && { tag: c.platform!.tag }),
     ...(c.platform!.productionBranch && {
       productionBranch: c.platform!.productionBranch,
     }),
   });
   function claim(b: RunnerClaim) {
-    return store.transaction(() => {
+    return storage.transaction(() => {
       seenIntake(b.intakeKey);
-      const work: (AccountWork | DiscoverWork | ConnectionWork)[] = [];
-      // One request per account at a time, oldest first: a disconnect waits
+      const work: Job[] = [];
+      // One request per connection at a time, oldest first: a disconnect waits
       // for a replacement the runner is still checking, and so on.
       const changing = new Set<string>();
-      for (const r of store.all("accountRequests", { status: "queued" })) {
-        if (changing.has(r.accountId)) continue;
-        changing.add(r.accountId);
+      for (const r of storage.all("credentialRequests", { status: "queued" })) {
+        if (changing.has(r.connectionId)) continue;
+        changing.add(r.connectionId);
         if (work.length >= b.capacity) continue;
         if (r.leaseToken && !leaseExpired(r)) continue;
         const lease = grantLease();
-        store.put("accountRequests", { ...r, ...lease });
-        work.push({
-          kind: "account",
-          requestId: r.id,
+        storage.put("credentialRequests", { ...r, ...lease });
+        const base = {
+          id: jobId("credential", r.id),
           leaseToken: lease.leaseToken,
-          accountId: r.accountId,
-          platform: r.platform,
-          action: r.action,
-          credentialVersion: r.credentialVersion,
-          ...(r.sealed && { sealed: r.sealed }),
-        });
+          adapter: r.adapter,
+          credential: r.connectionId,
+        };
+        work.push(
+          r.action === "add"
+            ? {
+                ...base,
+                operation: "connect",
+                input: {
+                  requestId: r.id,
+                  credentialVersion: r.credentialVersion,
+                  ...(r.sealed && { sealed: r.sealed }),
+                },
+              }
+            : {
+                ...base,
+                operation: "disconnect",
+                input: {
+                  requestId: r.id,
+                  credentialVersion: r.credentialVersion,
+                },
+              },
+        );
       }
-      const archived = new Set(
-        store.list("projects", { archived: true, limit: 500 }).map((p) => p.id),
-      );
-      const connections = platformConnections().filter(
+      const used = resourcesInUse(storage, ports.projects);
+      const resources = platformResources().filter(
         (c) =>
-          !archived.has(c.projectId) &&
+          used.has(c.id) &&
           c.status !== "paused" &&
           !(c.leaseToken && !leaseExpired(c)),
       );
       // A build log the owner is waiting on.
-      for (const c of connections) {
+      for (const c of resources) {
         if (work.length >= b.capacity) break;
         const wanted = c.logRequests?.[0];
         if (!wanted || c.status === "needs_sign_in") continue;
         const lease = grantLease();
-        store.put("connections", { ...c, ...lease });
+        storage.put("resources", { ...c, ...lease });
         const known = data.deployments.get(c.id, wanted);
         work.push({
-          kind: "build-log",
-          connectionId: c.id,
+          id: jobId("resource", c.id),
           leaseToken: lease.leaseToken,
-          deploymentId: wanted,
-          ...(known?.build && { build: known.build }),
-          ...address(c),
+          adapter: c.adapter,
+          operation: "build-log",
+          credential: c.connectionId,
+          input: {
+            ...address(c),
+            deploymentId: wanted,
+            ...(known?.build && { build: known.build }),
+          },
         });
       }
-      for (const a of store.all("providerAccounts")) {
+      for (const a of storage.all("connections")) {
         if (work.length >= b.capacity) break;
+        if (!tokenAdapters.has(a.adapter)) continue;
         if (a.leaseToken && !leaseExpired(a)) continue;
         if (a.status === "connecting" || changing.has(a.id)) continue;
         if (!a.discoverRequestedAt && !due(a.nextCheckAt)) continue;
         const lease = grantLease();
-        store.put("providerAccounts", { ...a, ...lease });
+        storage.put("connections", { ...a, ...lease });
         work.push({
-          kind: "discover",
-          accountId: a.id,
+          id: jobId("connection", a.id),
           leaseToken: lease.leaseToken,
-          platform: a.platform,
-          credentialVersion: a.credentialVersion,
+          adapter: a.adapter,
+          operation: "resources",
+          credential: a.id,
+          input: { credentialVersion: a.credentialVersion },
         });
       }
-      for (const c of connections.sort((x, y) =>
+      for (const c of resources.sort((x, y) =>
         (x.nextDeploymentsAt ?? "").localeCompare(y.nextDeploymentsAt ?? ""),
       )) {
         if (work.length >= b.capacity) break;
         if (c.status === "needs_sign_in" || !due(c.nextDeploymentsAt)) continue;
-        const current = store.get("connections", c.id)!;
+        const current = storage.get("resources", c.id)!;
         if (current.leaseToken && !leaseExpired(current)) continue;
         const lease = grantLease();
-        store.put("connections", { ...current, ...lease });
+        storage.put("resources", { ...current, ...lease });
         work.push({
-          kind: "deployments",
-          connectionId: c.id,
+          id: jobId("resource", c.id),
           leaseToken: lease.leaseToken,
-          ...address(c),
+          adapter: c.adapter,
+          operation: "deployments",
+          credential: c.connectionId,
+          input: address(c),
         });
       }
       return work;
     });
   }
   function renewRequest(id: string, leaseToken: string) {
-    return store.transaction(() => {
-      const r = store.get("accountRequests", id);
+    return storage.transaction(() => {
+      const r = storage.get("credentialRequests", id);
       if (!r) return { ok: true };
-      requireLease(r, leaseToken, "Account request");
-      store.put("accountRequests", { ...r, ...renewLease() });
+      requireLease(r, leaseToken, "Credential request");
+      storage.put("credentialRequests", { ...r, ...renewLease() });
       return { ok: true };
     });
   }
-  function renewAccount(id: string, leaseToken: string) {
-    return store.transaction(() => {
-      const a = store.get("providerAccounts", id);
+  function renewConnection(id: string, leaseToken: string) {
+    return storage.transaction(() => {
+      const a = storage.get("connections", id);
       if (!a) return { ok: true };
-      requireLease(a, leaseToken, "Account");
-      store.put("providerAccounts", { ...a, ...renewLease() });
+      requireLease(a, leaseToken, "Connection");
+      storage.put("connections", { ...a, ...renewLease() });
       return { ok: true };
     });
   }
   /** A token stored or forgotten in the runner. The sealed copy goes now. */
-  function reportRequest(id: string, b: RunnerAccountRequestReport) {
-    return store.transaction(() => {
-      const r = store.get("accountRequests", id);
+  function reportRequest(id: string, b: Leased<"connect" | "disconnect">) {
+    return storage.transaction(() => {
+      const r = storage.get("credentialRequests", id);
       if (!r) return { ok: true };
-      requireLease(r, b.leaseToken, "Account request");
+      requireLease(r, b.leaseToken, "Credential request");
       const { sealed: _sealed, ...rest } = r;
-      store.put("accountRequests", {
+      storage.put("credentialRequests", {
         ...rest,
         ...releasedLease,
         status: b.ok ? "done" : "refused",
         ...(!b.ok && { error: clip(b.error ?? "Refused") }),
       });
-      const a = store.get("providerAccounts", r.accountId);
+      const a = storage.get("connections", r.connectionId);
       if (!a) return { ok: true };
       if (r.action === "remove") {
-        if (b.ok) forgetAccount(a);
+        if (b.ok) forgetConnection(a);
         return { ok: true };
       }
       if (a.credentialVersion !== r.credentialVersion) return { ok: true };
       if (b.ok) {
-        const next = store.put("providerAccounts", {
+        const next = storage.put("connections", {
           ...a,
           status: "connected",
           accounts: b.accounts ?? a.accounts,
@@ -664,52 +685,52 @@ export function createPlatformOperations(
           // What the token can see is listed straight away.
           discoverRequestedAt: now(),
         });
-        accountChanged(next);
+        connectionChanged(next);
       } else if (a.status === "connecting") {
         // A first token that failed leaves nothing behind.
-        store.remove("providerAccounts", a.id);
-        store.event("accounts.updated", { id: a.id, status: "removed" });
+        storage.remove("connections", a.id);
+        events.event("connections.updated", { id: a.id, status: "removed" });
       } else {
         // A replacement that failed leaves the old token, still in use.
-        const next = store.put("providerAccounts", {
+        const next = storage.put("connections", {
           ...a,
           credentialVersion: a.credentialVersion - 1,
           lastError: clip(b.error),
         });
-        accountChanged(next);
+        connectionChanged(next);
       }
       return { ok: true };
     });
   }
-  /** Moves an account's resources with it when its token stops or starts working. */
-  function blockConnections(a: ProviderAccount, message?: string) {
-    for (const c of platformConnections().filter((c) => c.accountId === a.id)) {
+  /** Moves a connection's resources with it when its token stops or starts working. */
+  function blockResources(a: Connection, message?: string) {
+    for (const c of platformResources(a.id)) {
       if (c.status === "paused") continue;
       if (message && c.status !== "needs_sign_in") {
-        const next = store.put("connections", {
+        const next = storage.put("resources", {
           ...c,
           status: "needs_sign_in",
           lastError: message,
         });
-        connectionChanged(next);
+        changed(next);
       } else if (!message && c.status === "needs_sign_in") {
-        const next = store.put("connections", {
+        const next = storage.put("resources", {
           ...c,
           status: "connected",
           lastError: undefined,
           nextDeploymentsAt: now(),
         });
-        connectionChanged(next);
+        changed(next);
       }
     }
   }
-  function reportDiscovery(id: string, b: RunnerDiscoveryReport) {
-    return store.transaction(() => {
-      const a = store.get("providerAccounts", id);
+  function reportDiscovery(id: string, b: Leased<"resources">) {
+    return storage.transaction(() => {
+      const a = storage.get("connections", id);
       if (!a) return { ok: true };
-      requireLease(a, b.leaseToken, "Account");
+      requireLease(a, b.leaseToken, "Connection");
       const at = now();
-      const base: ProviderAccount = {
+      const base: Connection = {
         ...a,
         ...releasedLease,
         checkedAt: at,
@@ -717,7 +738,7 @@ export function createPlatformOperations(
       };
       // About a token since replaced: look again with the new one.
       if (b.credentialVersion < a.credentialVersion) {
-        store.put("providerAccounts", { ...base, discoverRequestedAt: at });
+        storage.put("connections", { ...base, discoverRequestedAt: at });
         return { ok: true };
       }
       if (b.outcome !== "ok") {
@@ -727,10 +748,10 @@ export function createPlatformOperations(
         const message = clip(
           b.message ??
             (signIn
-              ? `${platformNames[a.platform] ?? a.platform} no longer accepts the token.`
+              ? `${platformNames[a.adapter] ?? a.adapter} no longer accepts the token.`
               : "The platform couldn't be reached."),
         );
-        const next = store.put("providerAccounts", {
+        const next = storage.put("connections", {
           ...base,
           status: signIn
             ? "needs_sign_in"
@@ -747,11 +768,11 @@ export function createPlatformOperations(
               : Math.min(maxBackoff, 60_000 * 2 ** Math.min(errors, 10)),
           ),
         });
-        if (signIn) blockConnections(next, message);
-        accountChanged(next);
+        if (signIn) blockResources(next, message);
+        connectionChanged(next);
         return { ok: true };
       }
-      const next = store.put("providerAccounts", {
+      const next = storage.put("connections", {
         ...base,
         status: "connected",
         accounts: b.accounts,
@@ -766,59 +787,55 @@ export function createPlatformOperations(
       for (const found of b.resources) {
         const key = resourceKey(a.id, found);
         seen.add(key);
-        const known = store.get("platformResources", key);
-        store.put("platformResources", {
-          ...(known ?? entity(key)),
-          ownerId: a.ownerId,
-          accountId: a.id,
-          platform: a.platform,
-          type: found.type,
-          externalAccountId: found.externalAccountId,
-          ...(found.externalAccountName && {
-            externalAccountName: found.externalAccountName,
+        const known = storage.get("resources", key);
+        const repository =
+          found.repository && /^(github|git)$/i.test(found.repository.provider)
+            ? `${found.repository.owner}/${found.repository.name}`.toLowerCase()
+            : undefined;
+        storage.put("resources", {
+          ...(known ?? {
+            ...entity(key),
+            ownerId: a.ownerId,
+            connectionId: a.id,
+            adapter: a.adapter,
+            type: found.type,
+            name: found.name,
+            capabilities: ["deployments"],
+            status:
+              a.status === "needs_sign_in" ? "needs_sign_in" : "connected",
+            checks: {},
           }),
-          name: found.name,
-          tag: found.tag,
-          repository: found.repository,
-          productionBranch: found.productionBranch,
-          domains: found.domains,
-          details: found.details,
-          seenAt: at,
+          platform: {
+            ...known?.platform,
+            externalAccountId: found.externalAccountId,
+            ...(found.externalAccountName && {
+              externalAccountName: found.externalAccountName,
+            }),
+            tag: found.tag,
+            repository,
+            productionBranch:
+              found.productionBranch ?? known?.platform?.productionBranch,
+            // Once collected, its domains' statuses come from collecting.
+            domains: known?.platform?.okAt
+              ? known.platform.domains
+              : found.domains,
+            details: found.details,
+            seenAt: at,
+          },
         });
       }
-      // Gone from the platform, where the listing was complete.
-      for (const r of store
-        .all("platformResources", { ownerId: a.ownerId })
-        .filter((r) => r.accountId === a.id))
-        if (!seen.has(r.id) && b.complete.includes(areaOf[r.type]))
-          store.remove("platformResources", r.id);
-      // What connections follow may have been renamed, rebuilt or retagged.
-      for (const c of platformConnections().filter(
-        (c) => c.accountId === a.id,
-      )) {
-        const r = store.get("platformResources", c.platform!.resourceId);
-        if (!r) continue;
-        const repository = repoOf(r);
+      // Gone from the platform, where the listing was complete. One a project
+      // still uses stays, so what was collected about it isn't lost unasked.
+      for (const r of platformResources(a.id))
         if (
-          c.platform!.tag !== r.tag ||
-          c.platform!.repository !== repository ||
-          (r.productionBranch &&
-            c.platform!.productionBranch !== r.productionBranch)
+          !seen.has(r.id) &&
+          b.complete.includes(areaOf[r.type]) &&
+          !linkedProjects(storage, r.id).length
         )
-          store.put("connections", {
-            ...c,
-            platform: {
-              ...c.platform!,
-              tag: r.tag,
-              repository,
-              productionBranch:
-                r.productionBranch ?? c.platform!.productionBranch,
-            },
-          });
-      }
-      blockConnections(next);
+          forgetResource(r);
+      blockResources(next);
       place(a.ownerId);
-      accountChanged(next);
+      connectionChanged(next);
       return { ok: true };
     });
   }
@@ -830,7 +847,7 @@ export function createPlatformOperations(
    * until a newer production deployment settles.
    */
   const productionCheck = (
-    c: Connection,
+    c: Resource,
     at: string,
   ): OperationsCheck | undefined => {
     const { settled, live } = data.deployments.production(c.id);
@@ -857,7 +874,7 @@ export function createPlatformOperations(
     });
   };
   const domainChecks = (
-    c: Connection,
+    c: Resource,
     domains: PlatformDomain[],
     at: string,
   ): Record<string, OperationsCheck> => {
@@ -893,16 +910,16 @@ export function createPlatformOperations(
   };
   const backoff = (errors: number) =>
     Math.min(maxBackoff, deploymentsEvery * 2 ** Math.max(0, errors - 1));
-  function reportConnection(
-    connectionId: string,
-    b: Extract<RunnerReport, { kind: "deployments" | "build-log" }>,
+  function reportResource(
+    resourceId: string,
+    b: Report<"deployments" | "build-log">,
   ) {
-    return store.transaction(() => {
-      const c = store.get("connections", connectionId);
+    return storage.transaction(() => {
+      const c = storage.get("resources", resourceId);
       if (!c?.platform) return { ok: true };
-      requireLease(c, b.leaseToken, "Connection");
+      requireLease(c, b.leaseToken, "Resource");
       const at = now();
-      let next: Connection = { ...c, ...releasedLease };
+      let next: Resource = { ...c, ...releasedLease };
       const signIn =
         b.outcome === "unauthorized" || b.outcome === "credential_missing";
       if (b.kind === "build-log") {
@@ -970,7 +987,7 @@ export function createPlatformOperations(
         const message = clip(
           b.message ??
             (b.outcome === "not_found"
-              ? `${c.name} wasn't found on ${platformNames[c.provider] ?? c.provider}.`
+              ? `${c.name} wasn't found on ${platformNames[c.adapter] ?? c.adapter}.`
               : "The platform couldn't be reached."),
         );
         next = {
@@ -986,14 +1003,15 @@ export function createPlatformOperations(
           nextDeploymentsAt: after(backoff(errors)),
         };
         // The account's token as a whole may be the problem: look at once.
-        if (signIn && c.accountId) {
-          const a = store.get("providerAccounts", c.accountId);
+        if (signIn && c.connectionId) {
+          const a = storage.get("connections", c.connectionId);
           if (a && !a.discoverRequestedAt)
-            store.put("providerAccounts", { ...a, discoverRequestedAt: at });
+            storage.put("connections", { ...a, discoverRequestedAt: at });
         }
       }
-      store.put("connections", next);
-      connectionChanged(next);
+      storage.put("resources", next);
+      operations.alerted(c, next);
+      changed(next);
       return { ok: true };
     });
   }
@@ -1001,21 +1019,20 @@ export function createPlatformOperations(
   // What the owner and Workspace see.
   function deliveriesByCommit(projectId: string) {
     const map = new Map<string, { id: string; sessionId: string }>();
-    for (const d of store.list("deliveries", { projectId, limit: 500 }))
-      if (d.status === "merged" && d.squash?.revision)
-        map.set(d.squash.revision.toLowerCase(), {
-          id: d.id,
-          sessionId: d.sessionId,
-        });
+    for (const m of ports.projects.merged(projectId))
+      map.set(m.revision.toLowerCase(), {
+        id: m.deliveryId,
+        sessionId: m.sessionId,
+      });
     return map;
   }
   function deploymentViews(
     projectId: string,
-    connections: Connection[],
+    resources: Resource[],
     limit: number,
   ): DeploymentView[] {
-    const ids = connections.map((c) => c.id);
-    const names = new Map(connections.map((c) => [c.id, c.name]));
+    const ids = resources.map((c) => c.id);
+    const names = new Map(resources.map((c) => [c.id, c.name]));
     const deliveries = deliveriesByCommit(projectId);
     const logged = data.deployments.logged(ids);
     return data.deployments
@@ -1023,7 +1040,7 @@ export function createPlatformOperations(
       .map((d) => deploymentView(d, names, deliveries, logged));
   }
   function deploymentView(
-    d: Deployment & { connectionId: string },
+    d: Deployment & { resourceId: string },
     names: Map<string, string>,
     deliveries: ReturnType<typeof deliveriesByCommit>,
     logged: Set<string>,
@@ -1031,26 +1048,26 @@ export function createPlatformOperations(
     const delivery = d.commit && deliveries.get(d.commit.toLowerCase());
     return {
       ...d,
-      connectionName: names.get(d.connectionId) ?? "",
+      resourceName: names.get(d.resourceId) ?? "",
       ...(delivery && d.environment === "production" && { delivery }),
-      hasLog: logged.has(`${d.connectionId}:${d.id}`),
+      hasLog: logged.has(`${d.resourceId}:${d.id}`),
     };
   }
   function deployments(
     owner: string,
     projectId: string,
-    input: { limit?: number | string; connectionId?: string } = {},
+    input: { limit?: number | string; resourceId?: string } = {},
   ) {
-    domain.project(projectId, owner);
+    projectOf(ports.projects, owner, projectId);
     const limit = Math.max(1, Math.min(200, Number(input.limit) || 50));
-    const connections = platformConnections({ projectId }).filter(
-      (c) => !input.connectionId || c.id === input.connectionId,
+    const resources = projectPlatform(projectId).filter(
+      (c) => !input.resourceId || c.id === input.resourceId,
     );
     return {
-      sources: connections.map((c) => ({
-        connectionId: c.id,
+      sources: resources.map((c) => ({
+        resourceId: c.id,
         name: c.name,
-        type: c.resourceType,
+        type: c.type,
         status: c.status,
         okAt: c.platform?.okAt,
         error: c.platform?.error ?? c.lastError,
@@ -1066,30 +1083,27 @@ export function createPlatformOperations(
           },
         ),
       })),
-      deployments: deploymentViews(projectId, connections, limit),
+      deployments: deploymentViews(projectId, resources, limit),
     };
   }
-  const projectConnection = (
+  /** One of a project's own platform resources, or nothing. */
+  const projectResource = (
     owner: string,
     projectId: string,
-    connectionId: string,
+    resourceId: string,
   ) => {
-    domain.project(projectId, owner);
-    const c = store.get("connections", connectionId);
-    ensure(
-      c && c.projectId === projectId && c.platform,
-      "Connection not found",
-      404,
-    );
+    projectOf(ports.projects, owner, projectId);
+    const c = projectPlatform(projectId).find((r) => r.id === resourceId);
+    ensure(c, "Resource not found", 404);
     return c;
   };
   function buildLog(
     owner: string,
     projectId: string,
-    connectionId: string,
+    resourceId: string,
     deploymentId: string,
   ) {
-    const c = projectConnection(owner, projectId, connectionId);
+    const c = projectResource(owner, projectId, resourceId);
     const d = data.deployments.get(c.id, deploymentId);
     ensure(d, "Deployment not found", 404);
     const log = data.deployments.log(c.id, deploymentId);
@@ -1102,22 +1116,22 @@ export function createPlatformOperations(
   function requestLog(
     owner: string,
     projectId: string,
-    connectionId: string,
+    resourceId: string,
     deploymentId: string,
   ) {
-    return store.transaction(() => {
-      const c = projectConnection(owner, projectId, connectionId);
+    return storage.transaction(() => {
+      const c = projectResource(owner, projectId, resourceId);
       ensure(
         data.deployments.get(c.id, deploymentId),
         "Deployment not found",
         404,
       );
       if (!(c.logRequests ?? []).includes(deploymentId))
-        store.put("connections", {
+        storage.put("resources", {
           ...c,
           logRequests: [...(c.logRequests ?? []), deploymentId].slice(-5),
         });
-      connectionChanged(c);
+      changed(c);
       return { requested: true };
     });
   }
@@ -1125,10 +1139,12 @@ export function createPlatformOperations(
     owner: string,
     projectId: string,
   ): ProductionSummary | undefined {
-    domain.project(projectId, owner);
-    const connections = store.all("connections", { projectId });
-    const platformsOf = connections.filter((c) => !!c.platform);
-    // Each connection's live deployment, however much history the others have.
+    projectOf(ports.projects, owner, projectId);
+    const resources = projectResources(storage, projectId).map(
+      (x) => x.resource,
+    );
+    const platformsOf = resources.filter((c) => !!c.platform);
+    // Each resource's live deployment, however much history the others have.
     const names = new Map(platformsOf.map((c) => [c.id, c.name]));
     const deliveries = deliveriesByCommit(projectId);
     const logged = data.deployments.logged(platformsOf.map((c) => c.id));
@@ -1147,14 +1163,13 @@ export function createPlatformOperations(
     };
     const order = new Map<string, number>();
     const hosting: HostingRow[] = platformsOf.map((c) => {
-      const r = store.get("platformResources", c.platform!.resourceId);
       for (const d of c.platform!.domains) {
         if (d.host.includes("*")) continue;
         const target = row(d.host);
         target.servedBy.push({
-          kind: c.resourceType ?? c.provider,
+          kind: c.type,
           name: c.name,
-          connectionId: c.id,
+          resourceId: c.id,
         });
         if (d.status) target.status = d.status;
         if (d.message) target.problem = d.message;
@@ -1168,51 +1183,53 @@ export function createPlatformOperations(
       const live =
         found &&
         deploymentView(
-          { ...found, connectionId: c.id },
+          { ...found, resourceId: c.id },
           names,
           deliveries,
           logged,
         );
       return {
-        connectionId: c.id,
-        platform: c.provider,
-        type: c.resourceType ?? "",
+        resourceId: c.id,
+        platform: c.adapter,
+        type: c.type,
         name: c.name,
-        ...(r?.externalAccountName && { account: r.externalAccountName }),
+        ...(c.platform!.externalAccountName && {
+          account: c.platform!.externalAccountName,
+        }),
         ...(c.platform!.repository && { repository: c.platform!.repository }),
         ...(c.platform!.productionBranch && {
           productionBranch: c.platform!.productionBranch,
         }),
-        details: r?.details ?? {},
+        details: c.platform!.details ?? {},
         ...(live && { live }),
         ...(dashboardUrl({
-          platform: c.provider,
-          type: c.resourceType ?? "",
+          platform: c.adapter,
+          type: c.type,
           externalAccountId: c.platform!.externalAccountId,
-          name: c.platform!.name,
+          name: c.name,
         }) && {
           dashboardUrl: dashboardUrl({
-            platform: c.provider,
-            type: c.resourceType ?? "",
+            platform: c.adapter,
+            type: c.type,
             externalAccountId: c.platform!.externalAccountId,
-            name: c.platform!.name,
+            name: c.name,
           }),
         }),
       };
     });
-    for (const c of connections) {
+    for (const c of resources) {
       if (c.platform) continue;
       const host = hostOf(c.baseUrl);
       if (!host) continue;
       const target = row(host);
-      if (c.provider === "ops-contract") {
+      if (c.adapter === "ops-app") {
         target.servedBy.unshift({
           kind: "app",
           name: c.name,
-          connectionId: c.id,
+          resourceId: c.id,
         });
         order.set(host, Math.min(order.get(host) ?? 9, 2));
-      } else if (c.provider === "probe") {
+      } else if (c.adapter === "site") {
         const reachable = c.checks.reachable;
         if (reachable) target.reachable = signalState(c, reachable);
         if (c.checks.tls)
@@ -1222,15 +1239,15 @@ export function createPlatformOperations(
           };
         if (!target.servedBy.length)
           target.servedBy.push({
-            kind: "probe",
+            kind: "site",
             name: c.name,
-            connectionId: c.id,
+            resourceId: c.id,
           });
         order.set(host, Math.min(order.get(host) ?? 9, 4));
       }
     }
     if (!rows.size && !hosting.length) return undefined;
-    const chosen = store.get("meta", `primary-host:${projectId}`)?.value;
+    const chosen = storage.get("meta", `primary-host:${projectId}`)?.value;
     const domains = [...rows.values()].sort(
       (a, b) =>
         (order.get(a.host) ?? 9) - (order.get(b.host) ?? 9) ||
@@ -1260,28 +1277,28 @@ export function createPlatformOperations(
       "That isn't one of this project's domains",
       400,
     );
-    return store.transaction(() => {
-      store.put("meta", {
+    return storage.transaction(() => {
+      storage.put("meta", {
         ...entity(`primary-host:${projectId}`),
         value: host,
       });
-      store.event("operations.updated", { id: projectId }, projectId);
+      events.event("operations.updated", { id: projectId }, projectId);
       return production(owner, projectId);
     });
   }
   return {
-    accounts,
-    addAccount,
-    accountRequest,
+    connections,
+    addConnection,
+    credentialRequest,
     refresh,
-    removeAccount,
+    removeConnection,
     link,
     claim,
     renewRequest,
-    renewAccount,
+    renewConnection,
     reportRequest,
     reportDiscovery,
-    reportConnection,
+    reportResource,
     deployments,
     buildLog,
     requestLog,

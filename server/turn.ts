@@ -11,7 +11,8 @@ import { randomBytes } from "node:crypto";
 import { command, type WorkerConfig } from "./execution.ts";
 import type { FollowUpdate, Runtime, RuntimeState } from "./runtime.ts";
 import type { AppCall } from "./app-client.ts";
-import { DomainError, ensure, redact } from "./domain-error.ts";
+import { DomainError, ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import {
   contextFor,
   contextParts,

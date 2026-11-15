@@ -53,9 +53,9 @@ const deliveryFacts = z.object({
   mode: z.enum(["draft_pr", "merge_main"]).optional(),
   was: z.string().max(40).optional(),
 });
-const connectionFacts = z.object({
-  connectionId: id,
-  /** What changed: a check's id, or "connection" for the connection itself. */
+const resourceFacts = z.object({
+  resourceId: id,
+  /** What changed: a check's id, or "sign-in" for an app refusing the workbench. */
   key: z.string().max(200),
   checkId: z.string().max(200).optional(),
   state: z.string().max(40).optional(),
@@ -90,36 +90,36 @@ const kinds = [
   z.object({
     kind: z.literal("ops.check_down"),
     ...base,
-    facts: connectionFacts,
+    facts: resourceFacts,
   }),
   z.object({
     kind: z.literal("ops.check_recovered"),
     ...base,
-    facts: connectionFacts,
+    facts: resourceFacts,
   }),
   z.object({
     kind: z.literal("ops.connection_blocked"),
     ...base,
-    facts: connectionFacts,
+    facts: resourceFacts,
   }),
   z.object({
     kind: z.literal("ops.production_failed"),
     ...base,
-    facts: connectionFacts,
+    facts: resourceFacts,
   }),
   z.object({
     kind: z.literal("ops.batch_finished"),
     ...base,
     facts: z.object({
       batchId: id,
-      connectionId: id,
+      resourceId: id,
       status: z.enum(["done", "partial", "failed"]),
     }),
   }),
   z.object({
     kind: z.literal("account.needs_sign_in"),
     ...base,
-    facts: z.object({ accountId: id, watched: z.number().int().min(0) }),
+    facts: z.object({ connectionId: id, watched: z.number().int().min(0) }),
   }),
   z.object({
     kind: z.literal("host.update_failed"),
@@ -161,7 +161,7 @@ export const signalLabels: Record<SignalKind, string> = {
   "ops.connection_blocked": "An app stopped accepting the workbench",
   "ops.production_failed": "A production build failed",
   "ops.batch_finished": "An operations batch finished",
-  "account.needs_sign_in": "A platform account needs signing in",
+  "account.needs_sign_in": "A platform connection needs signing in",
   "host.update_failed": "A workbench update failed",
   "schedule.fired": "On a schedule",
   "manual.run": "Run now",

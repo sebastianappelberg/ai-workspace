@@ -29,7 +29,7 @@ const signal = (over: Partial<Signal> = {}) =>
     ownerId: "o",
     projectId: "p",
     dedupeKey: "k",
-    facts: { connectionId: "c", key: "reachable", checkId: "reachable" },
+    facts: { resourceId: "c", key: "reachable", checkId: "reachable" },
     ...over,
   }) as Signal;
 const run = (

@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  accountSignals,
   batchSignals,
   connectionSignals,
   deliverySignals,
+  resourceSignals,
   sessionSignals,
   signals,
 } from "../server/signals.ts";
 import { Store } from "../server/store.ts";
+import { pushFor } from "../server/push.ts";
 
 /** The settled state a derivation reads: a few records, by kind and id. */
 function view(records: Record<string, any[]> = {}) {
@@ -273,22 +274,30 @@ test("deliveries: CI failing after a merge, merges, stops and draft PRs", () => 
   assert.equal(own.cause, undefined);
 });
 
-test("connections, accounts and batches", () => {
+test("resources, connections and batches", () => {
   const c = (checks: any, over: any = {}) => ({
     id: "c",
     ownerId: "o",
-    projectId: "p",
+    adapter: "ops-app",
+    connectionId: "a",
     name: "Shop",
     status: "connected",
     checks,
     updatedAt: "t",
     ...over,
   });
+  const link = (projectId: string, resourceId = "c") => ({
+    id: `${projectId}:${resourceId}`,
+    projectId,
+    resourceId,
+    createdAt: projectId,
+  });
+  const linked = view({ projectLinks: [link("p")] });
   const check = (id: string, state: string) => ({
     [id]: { id, label: id === "reachable" ? "Reachable" : id, state },
   });
   const kinds = (before: any, after: any) =>
-    connectionSignals(before, after, view()).map((s) => s.kind);
+    resourceSignals(before, after, linked).map((s) => s.kind);
   assert.deepEqual(
     kinds(c(check("reachable", "ok")), c(check("reachable", "down"))),
     ["ops.check_down"],
@@ -315,6 +324,32 @@ test("connections, accounts and batches", () => {
     ),
     [],
   );
+  // One signal per linked project, each with its own key; none for an
+  // unlinked or dismissed resource.
+  const shared = resourceSignals(
+    c(check("reachable", "ok")) as any,
+    c(check("reachable", "down")) as any,
+    view({ projectLinks: [link("p"), link("q")] }),
+  );
+  assert.deepEqual(
+    shared.map((s) => s.projectId),
+    ["p", "q"],
+  );
+  assert.equal(new Set(shared.map((s) => s.dedupeKey)).size, 2);
+  assert.deepEqual(shared[0].facts, {
+    resourceId: "c",
+    key: "reachable",
+    checkId: "reachable",
+    state: "down",
+  });
+  assert.equal(
+    resourceSignals(
+      c(check("reachable", "ok")) as any,
+      c(check("reachable", "down")) as any,
+      view({ projectLinks: [{ ...link("p"), dismissed: true }] }),
+    ).length,
+    0,
+  );
 
   const account = (status: string) => ({
     id: "a",
@@ -324,20 +359,20 @@ test("connections, accounts and batches", () => {
     updatedAt: "t",
   });
   const v = view({
-    connections: [
-      c({}, { accountId: "a", ownerId: "o" }),
-      c({}, { id: "c2", accountId: "a", ownerId: "o" }),
-    ],
+    resources: [c({}), c({}, { id: "c2" })],
+    projectLinks: [link("p"), link("p", "c2")],
   });
-  const [signIn] = accountSignals(
+  const [signIn] = connectionSignals(
     account("connected") as any,
     account("needs_sign_in") as any,
     v,
   );
   assert.equal(signIn.kind, "account.needs_sign_in");
   assert.match(signIn.summary!, /2 sites aren't being watched/);
+  assert.match(signIn.summary!, /Settings → Connections/);
+  assert.deepEqual(signIn.facts, { connectionId: "a", watched: 2 });
   assert.equal(
-    accountSignals(
+    connectionSignals(
       account("connecting") as any,
       account("needs_sign_in") as any,
       v,
@@ -350,7 +385,7 @@ test("connections, accounts and batches", () => {
       id: "b",
       ownerId: "o",
       projectId: "p",
-      connectionId: "c",
+      resourceId: "c",
       queueTitle: "Duplicates",
       status,
       items: [],
@@ -398,4 +433,51 @@ test("emit needs a transaction, and a failing subscriber leaves the others and t
   }
   assert.deepEqual(seen, ["manual.run"]);
   assert.equal(store.get("meta", "half"), undefined);
+});
+
+test("a resource two projects link to raises a signal in each and pushes once", () => {
+  const store = new Store();
+  const at = new Date().toISOString();
+  const base = { createdAt: at, updatedAt: at };
+  const resource = {
+    id: "r",
+    ...base,
+    ownerId: "o",
+    connectionId: "a",
+    adapter: "site",
+    type: "site",
+    name: "shop.example",
+    capabilities: ["health"],
+    status: "connected",
+    checks: { reachable: { id: "reachable", label: "Reachable", state: "ok" } },
+  } as any;
+  store.put("resources", resource);
+  for (const [projectId, createdAt] of [
+    ["p", "2026-01-01T00:00:00.000Z"],
+    ["q", "2026-01-02T00:00:00.000Z"],
+  ])
+    store.put("projectLinks", {
+      id: `${projectId}:r`,
+      createdAt,
+      updatedAt: createdAt,
+      ownerId: "o",
+      projectId,
+      resourceId: "r",
+      origin: "owner",
+    });
+  const down = {
+    ...resource,
+    checks: { reachable: { ...resource.checks.reachable, state: "down" } },
+  };
+  const raised = resourceSignals(resource, down, store);
+  assert.deepEqual(
+    raised.map((s) => s.projectId),
+    ["p", "q"],
+  );
+  const notices = raised.flatMap((s) => pushFor(store, s) ?? []);
+  assert.equal(notices.length, 1, "One push for the resource");
+  assert.equal(notices[0].projectId, "p");
+  assert.equal(notices[0].title, "shop.example", "Named for the resource");
+  assert.equal(notices[0].body, "Reachable is down on shop.example.");
+  store.close();
 });

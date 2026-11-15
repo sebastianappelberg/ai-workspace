@@ -5,13 +5,12 @@
 import {
   applyStatement,
   approvalLifetimeMs,
-  itemPath,
   passkeyStatement,
-  type OpsBatchView,
   type PasskeyAssertion,
   type PasskeyPurpose,
   type PasskeyRegistration,
-} from "../shared/operations.ts";
+} from "../contract/approvals.ts";
+import { itemPath, type OpsBatchView } from "../contract/operations.ts";
 import { sha256 } from "./seal.ts";
 
 const b64u = (value: ArrayBuffer | Uint8Array) => {

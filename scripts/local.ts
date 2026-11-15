@@ -407,7 +407,7 @@ async function start(develop = false) {
   // Monitoring doesn't wait for agent turns: the runner has none, so it just
   // restarts. Nothing else depends on it, so a crash stays its own problem.
   const runnerSupervisor = superviseService(
-    () => (runner = spawnService("server/runner.ts", env.runner)),
+    () => (runner = spawnService("runner/main.ts", env.runner)),
     {
       canRestart: () => !stopping && !updating && running(app),
       expectedExit: (child) => stopping || replaced.has(child),
@@ -653,7 +653,7 @@ async function start(develop = false) {
         return undefined;
       }
     };
-    for (const directory of ["server", "shared"])
+    for (const directory of ["server", "shared", "runner", "contract"])
       for (const name of readdirSync(resolve(root, directory), {
         recursive: true,
         encoding: "utf8",
@@ -677,7 +677,7 @@ async function start(develop = false) {
       };
       const appChanged = touches("server/index.ts"),
         workerChanged = touches("server/worker.ts"),
-        runnerChanged = touches("server/runner.ts");
+        runnerChanged = touches("runner/main.ts");
       if (appChanged || workerChanged || runnerChanged)
         console.log(
           `Changed: ${files.map((file) => relative(root, file)).join(", ")}`,
@@ -690,7 +690,7 @@ async function start(develop = false) {
           if (!stopping && !updating) runnerSupervisor.start();
         });
     };
-    for (const directory of ["server", "shared"])
+    for (const directory of ["server", "shared", "runner", "contract"])
       watchFiles(
         resolve(root, directory),
         { recursive: true },

@@ -1,11 +1,18 @@
 // The contract between the application and the operations runner. The runner
 // imports this and no application code, so it can move to its own server: the
 // only thing they share is this schema, spoken over HTTP.
+//
+// All the runner does is jobs: one adapter operation each, such as an app's
+// health or a platform's deployments. It claims jobs (`/claim`), keeps their
+// leases (`/jobs/:id/renew`) and reports each one's output (`/jobs/:id/report`),
+// which the application checks against the operation's schema here.
 import { z } from "zod";
-import type { SealedSecret } from "../shared/platforms.ts";
+import type { SealedSecret } from "./seal.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 5;
+export const runnerProtocol = 7;
+/** What of an output is kept and shown to agents: the owner sees it all. */
+export const outputKeptBytes = 64 * 1024;
 const check = z.object({
   id: z.string().regex(/^[\w.:-]{1,64}$/),
   status: z.enum(["pass", "warn", "fail"]),
@@ -216,25 +223,45 @@ export const runnerOutcome = z.enum([
   "invalid",
   "credential_missing",
 ]);
-export const runnerReportSchema = z.discriminatedUnion("kind", [
-  z.object({
-    ...leased,
-    kind: z.literal("key"),
+const passkeyView = z.object({
+  credentialId: z.string().max(1400),
+  name: z.string().max(100),
+  createdAt: z.string().max(40),
+  lastUsedAt: z.string().max(40).optional(),
+  transports: passkeyTransportsSchema.optional(),
+});
+export const batchItemResult = z.enum([
+  "done",
+  "already_done",
+  "conflict",
+  "refused",
+  "unknown",
+  "failed",
+]);
+const accounts = z
+  .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
+  .max(50);
+/** What a token change came to: stored with the accounts it reaches, or not. */
+const credentialOutput = z.object({
+  ok: z.boolean(),
+  error: text(500).optional(),
+  accounts: accounts.optional(),
+});
+/** What came of enrolling, trying or removing a passkey, and the list now. */
+const passkeyOutput = z.object({
+  ok: z.boolean(),
+  error: z.string().max(500).optional(),
+  passkeys: z.array(passkeyView).max(50),
+});
+
+/** Each operation's output, by name; names are unique across adapters. */
+export const jobOutputs = {
+  // ops-app: an app implementing workbench-ops/1, signed with the project's key.
+  key: z.object({
     publicKey: z.string().regex(/^[\w-]{43}$/),
     keyId: z.string().regex(/^[\w-]{1,64}$/),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("probe"),
-    ok: z.boolean(),
-    status: z.number().int().optional(),
-    latencyMs: z.number().nonnegative().optional(),
-    tlsExpiresAt: z.string().max(100).optional(),
-    message: z.string().max(2000).optional(),
-  }),
-  z.object({
-    ...leased,
-    kind: z.literal("health"),
+  health: z.object({
     outcome: runnerOutcome,
     message: z.string().max(2000).optional(),
     latencyMs: z.number().nonnegative().optional(),
@@ -242,9 +269,14 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
     version: z.string().max(200).optional(),
     checks: z.array(check).max(50).optional(),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("logs"),
+  conformance: z.object({
+    outcome: runnerOutcome,
+    /** The app answered at all, so its problems are worth reporting. */
+    reachable: z.boolean(),
+    problems: z.array(z.string().max(500)).max(50),
+    contract: contract.optional(),
+  }),
+  logs: z.object({
     outcome: runnerOutcome,
     message: z.string().max(2000).optional(),
     lines: z.array(logLine).max(500).optional(),
@@ -252,16 +284,89 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
     /** The app has more lines ready, so ask again without waiting. */
     more: z.boolean().optional(),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("queues"),
+  queues: z.object({
     outcome: runnerOutcome,
     message: z.string().max(2000).optional(),
     queues: z.array(queue).max(10).optional(),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("deployments"),
+  catalogue: z.object({
+    outcome: runnerOutcome,
+    message: z.string().max(2000).optional(),
+    sealKey: sealKey.optional(),
+    operations: z.array(operationSpec).max(200).optional(),
+  }),
+  /** A read's output, or why there's none. */
+  read: z.object({
+    outcome: z.enum([
+      "ok",
+      "invalid_input",
+      "not_found",
+      "unauthorized",
+      "clock_skew",
+      "unreachable",
+      "invalid",
+      "credential_missing",
+    ]),
+    message: z.string().max(500).optional(),
+    errors: z.array(fieldError).max(50).optional(),
+    output: z.record(z.string(), z.unknown()).optional(),
+    outputBytes: z.number().int().nonnegative().optional(),
+  }),
+  /** A batch's writes: each one's outcome as it happens, then the end. */
+  apply: z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("item"),
+      index: z.number().int().min(0).max(1000),
+      status: batchItemResult,
+      message: z.string().max(500).optional(),
+      errors: z.array(fieldError).max(50).optional(),
+      /** What the app answered, without secrets, clipped to what's kept. */
+      output: z.record(z.string(), z.unknown()).optional(),
+      outputClipped: z.boolean().optional(),
+      /** Secret outputs as the app sealed them to the approving device. */
+      sealed: z
+        .record(z.string().max(64), sealed)
+        .refine(
+          (values) =>
+            Object.values(values).reduce((n, v) => n + v.length, 0) <=
+            sealedOutputsBytes,
+          `Sealed outputs are limited to ${sealedOutputsBytes} characters together`,
+        )
+        .optional(),
+    }),
+    z.object({
+      kind: z.literal("finished"),
+      /** Refused: the runner wouldn't run it, so nothing was sent. */
+      outcome: z.enum(["ok", "refused"]),
+      message: z.string().max(500).optional(),
+    }),
+  ]),
+  // site: a plain request to a public address.
+  probe: z.object({
+    ok: z.boolean(),
+    status: z.number().int().optional(),
+    latencyMs: z.number().nonnegative().optional(),
+    tlsExpiresAt: z.string().max(100).optional(),
+    message: z.string().max(2000).optional(),
+  }),
+  // Token platforms, such as cloudflare.
+  /** A token stored once the platform accepts it, or a stored one forgotten. */
+  connect: credentialOutput,
+  disconnect: credentialOutput,
+  /** Everything one token can see, with named fields only. */
+  resources: z.object({
+    /** The token it used, so a report about a replaced one is ignored. */
+    credentialVersion: z.number().int().min(0),
+    outcome: platformOutcome,
+    message: text(2000).optional(),
+    accounts,
+    proven: z.array(platformArea).max(3),
+    missing: z.array(platformArea).max(3),
+    resources: z.array(platformResourceSchema).max(500),
+    /** Areas listed in full, whose resources not listed are gone. */
+    complete: z.array(platformArea).max(3),
+  }),
+  deployments: z.object({
     outcome: platformOutcome,
     message: text(2000).optional(),
     deployments: z.array(deploymentSchema).max(50).optional(),
@@ -271,9 +376,7 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
     /** Areas the token was refused, such as builds. */
     missing: z.array(platformArea).max(3).optional(),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("build-log"),
+  "build-log": z.object({
     deploymentId: name,
     outcome: platformOutcome,
     message: text(2000).optional(),
@@ -284,203 +387,34 @@ export const runnerReportSchema = z.discriminatedUnion("kind", [
     truncated: z.boolean().optional(),
     incomplete: z.boolean().optional(),
   }),
-  z.object({
-    ...leased,
-    kind: z.literal("catalogue"),
-    outcome: runnerOutcome,
-    message: z.string().max(2000).optional(),
-    sealKey: sealKey.optional(),
-    operations: z.array(operationSpec).max(200).optional(),
-  }),
-  z.object({
-    ...leased,
-    kind: z.literal("conformance"),
-    outcome: runnerOutcome,
-    /** The app answered at all, so its problems are worth reporting. */
-    reachable: z.boolean(),
-    problems: z.array(z.string().max(500)).max(50),
-    contract: contract.optional(),
-  }),
-]);
-export type RunnerReport = z.infer<typeof runnerReportSchema>;
-const passkeyView = z.object({
-  credentialId: z.string().max(1400),
-  name: z.string().max(100),
-  createdAt: z.string().max(40),
-  lastUsedAt: z.string().max(40).optional(),
-  transports: passkeyTransportsSchema.optional(),
-});
-/** What became of a passkey request, with the owner's passkeys as they now are. */
-export const runnerPasskeyReportSchema = z.object({
-  ...leased,
-  ok: z.boolean(),
-  error: z.string().max(500).optional(),
-  passkeys: z.array(passkeyView).max(50),
-});
-export type RunnerPasskeyReport = z.infer<typeof runnerPasskeyReportSchema>;
-export const batchItemResult = z.enum([
-  "done",
-  "already_done",
-  "conflict",
-  "refused",
-  "unknown",
-  "failed",
-]);
-/** One action's outcome as it happens, then the batch's end. */
-export const runnerBatchReportSchema = z.discriminatedUnion("kind", [
-  z.object({
-    ...leased,
-    kind: z.literal("item"),
-    index: z.number().int().min(0).max(1000),
-    status: batchItemResult,
-    message: z.string().max(500).optional(),
-    errors: z.array(fieldError).max(50).optional(),
-    /** What the app answered, without secrets, clipped to what's kept. */
-    output: z.record(z.string(), z.unknown()).optional(),
-    outputClipped: z.boolean().optional(),
-    /** Secret outputs as the app sealed them to the approving device. */
-    sealed: z
-      .record(z.string().max(64), sealed)
-      .refine(
-        (values) =>
-          Object.values(values).reduce((n, v) => n + v.length, 0) <=
-          sealedOutputsBytes,
-        `Sealed outputs are limited to ${sealedOutputsBytes} characters together`,
-      )
-      .optional(),
-  }),
-  z.object({
-    ...leased,
-    kind: z.literal("finished"),
-    /** Refused: the runner wouldn't run it, so nothing was sent. */
-    outcome: z.enum(["ok", "refused"]),
-    message: z.string().max(500).optional(),
-  }),
-]);
-export type RunnerBatchReport = z.infer<typeof runnerBatchReportSchema>;
-/** A token stored, replaced or forgotten. */
-export const runnerAccountRequestReportSchema = z.object({
-  ...leased,
-  ok: z.boolean(),
-  error: text(500).optional(),
-  accounts: z
-    .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
-    .max(50)
-    .optional(),
-});
-export type RunnerAccountRequestReport = z.infer<
-  typeof runnerAccountRequestReportSchema
+  // passkeys: the runner's own list of the owner's passkeys.
+  register: passkeyOutput,
+  try: passkeyOutput,
+  remove: passkeyOutput,
+};
+export type JobOperation = keyof typeof jobOutputs;
+export type JobOutput<O extends JobOperation = JobOperation> = z.infer<
+  (typeof jobOutputs)[O]
 >;
-/** Everything one token can see, with named fields only. */
-export const runnerDiscoveryReportSchema = z.object({
-  ...leased,
-  /** The token it used, so a report about a replaced one is ignored. */
-  credentialVersion: z.number().int().min(0),
-  outcome: platformOutcome,
-  message: text(2000).optional(),
-  accounts: z
-    .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
-    .max(50),
-  proven: z.array(platformArea).max(3),
-  missing: z.array(platformArea).max(3),
-  resources: z.array(platformResourceSchema).max(500),
-  /** Areas listed in full, whose resources not listed are gone. */
-  complete: z.array(platformArea).max(3),
-});
-export type RunnerDiscoveryReport = z.infer<typeof runnerDiscoveryReportSchema>;
-/** What a read answered: its output, or why there's none. */
-export const runnerReadReportSchema = z.object({
-  ...leased,
-  outcome: z.enum([
-    "ok",
-    "invalid_input",
-    "not_found",
-    "unauthorized",
-    "clock_skew",
-    "unreachable",
-    "invalid",
-    "credential_missing",
-  ]),
-  message: z.string().max(500).optional(),
-  errors: z.array(fieldError).max(50).optional(),
-  output: z.record(z.string(), z.unknown()).optional(),
-  outputBytes: z.number().int().nonnegative().optional(),
-});
-export type RunnerReadReport = z.infer<typeof runnerReadReportSchema>;
 type Assertion = z.infer<typeof passkeyAssertionSchema>;
-export type ConnectionWork = {
-  connectionId: string;
-  leaseToken: string;
-} & (
-  | { kind: "key"; keyName: string }
-  | { kind: "probe"; url: string; expectText?: string }
-  | { kind: "health" | "conformance"; baseUrl: string; keyName: string }
-  | { kind: "queues"; baseUrl: string; keyName: string }
-  | { kind: "catalogue"; baseUrl: string; keyName: string }
-  | { kind: "logs"; baseUrl: string; keyName: string; after?: string }
-  | ({ kind: "deployments" } & ResourceAddress)
-  | ({
-      kind: "build-log";
-      deploymentId: string;
-      build?: string;
-    } & ResourceAddress)
-);
-/** Which token, and which one resource it may name. */
+/** Which one resource on a platform connection a job may name. */
 export interface ResourceAddress {
-  platform: string;
-  accountId: string;
   resourceType: string;
   externalAccountId: string;
   name: string;
   tag?: string;
   productionBranch?: string;
 }
-/** Storing, replacing or forgetting a platform token. */
-export interface AccountWork {
-  kind: "account";
-  requestId: string;
-  leaseToken: string;
-  accountId: string;
-  platform: string;
-  action: "add" | "remove";
-  credentialVersion: number;
-  sealed?: SealedSecret;
-}
-/** Listing what a token can see. */
-export interface DiscoverWork {
-  kind: "discover";
-  accountId: string;
-  leaseToken: string;
-  platform: string;
-  /** The application's credential version when it asked. */
-  credentialVersion: number;
-}
-/** Enrolling, trying or removing one of the owner's passkeys. */
-export interface PasskeyWork {
-  kind: "passkey";
-  requestId: string;
-  leaseToken: string;
-  ownerId: string;
-  action: "register" | "try" | "remove";
-  expiresAt: string;
-  name?: string;
-  registration?: z.infer<typeof passkeyRegistrationSchema>;
-  credentialId?: string;
-  assertion?: Assertion;
-}
 /**
  * A batch the owner applied. `requests` is everything it sends, with each
  * body exactly as the owner's browser built it; the passkey signed their
  * hashes. `pending` is the indexes not yet sent, so a restart resumes.
  */
-export interface BatchWork {
-  kind: "batch";
+export interface ApplyInput {
   batchId: string;
-  leaseToken: string;
   ownerId: string;
-  connectionId: string;
+  resourceId: string;
   baseUrl: string;
-  keyName: string;
   requests: {
     index: number;
     path: string;
@@ -493,29 +427,67 @@ export interface BatchWork {
   sealKey?: string;
   approval: Assertion & { expiresAt: string };
 }
-/** One read the owner or an agent asked for. */
-export interface ReadWork {
-  kind: "read";
-  readId: string;
-  leaseToken: string;
-  baseUrl: string;
-  keyName: string;
-  operation: string;
-  /** The input as its query, already encoded. */
-  query: string;
+export interface PasskeyInput {
+  requestId: string;
+  ownerId: string;
+  expiresAt: string;
+  name?: string;
+  registration?: z.infer<typeof passkeyRegistrationSchema>;
+  credentialId?: string;
+  assertion?: Assertion;
 }
-export type RunnerWork =
-  | ConnectionWork
-  | PasskeyWork
-  | BatchWork
-  | ReadWork
-  | AccountWork
-  | DiscoverWork;
+/** Each operation's input, by name. */
+export interface JobInputs {
+  key: Record<string, never>;
+  health: { baseUrl: string };
+  conformance: { baseUrl: string };
+  logs: { baseUrl: string; after?: string };
+  queues: { baseUrl: string };
+  catalogue: { baseUrl: string };
+  /** One of the app's read operations, its input already encoded as a query. */
+  read: { baseUrl: string; operation: string; query: string };
+  apply: ApplyInput;
+  probe: { url: string; expectText?: string };
+  /** The token sealed to the runner's intake key, for this request. */
+  connect: {
+    requestId: string;
+    credentialVersion: number;
+    sealed?: SealedSecret;
+  };
+  disconnect: { requestId: string; credentialVersion: number };
+  /** The application's credential version when it asked. */
+  resources: { credentialVersion: number };
+  deployments: ResourceAddress;
+  "build-log": ResourceAddress & { deploymentId: string; build?: string };
+  register: PasskeyInput;
+  try: PasskeyInput;
+  remove: PasskeyInput;
+}
+/**
+ * One job: an adapter's operation, with its input. `credential` names the
+ * vault entry it runs with: a platform connection's token, or an app's key.
+ * The id is the application's, and opaque to the runner.
+ */
+export type Job = {
+  [O in JobOperation]: {
+    id: string;
+    leaseToken: string;
+    adapter: string;
+    operation: O;
+    credential?: string;
+    input: JobInputs[O];
+  };
+}[JobOperation];
+export type JobOf<O extends JobOperation> = Extract<Job, { operation: O }>;
+/** Longest a claim may wait for work to arrive. */
+export const claimWaitMs = 20_000;
 export const runnerClaimSchema = z.object({
   protocol: z.number().int(),
   version: z.string().max(100).optional(),
-  /** How many checks it can start now. */
+  /** How many jobs it can start now. */
   capacity: z.number().int().min(0).max(32),
+  /** How long to wait for a job when none is ready, in milliseconds. */
+  wait: z.number().int().min(0).max(claimWaitMs).optional(),
   /** The public half of the key tokens are sealed to; not a secret. */
   intakeKey: z
     .object({
@@ -527,8 +499,18 @@ export const runnerClaimSchema = z.object({
     .optional(),
 });
 export type RunnerClaim = z.infer<typeof runnerClaimSchema>;
-/** Keeps the lease of work still running. */
-export const runnerRenewSchema = z.object(leased);
 export interface RunnerClaimResult {
-  work: RunnerWork[];
+  jobs: Job[];
 }
+/** Keeps the lease of a job still running. */
+export const runnerRenewSchema = z.object(leased);
+/**
+ * A job's output, checked against its operation's schema. An operation that
+ * reports as it goes, such as `apply`, reports more than once.
+ */
+export const runnerJobReportSchema = z.object({
+  ...leased,
+  operation: z.string().max(40),
+  output: z.unknown(),
+});
+export type RunnerJobReport = z.infer<typeof runnerJobReportSchema>;

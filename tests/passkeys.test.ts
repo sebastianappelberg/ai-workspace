@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { createPasskeys, PasskeyRefused } from "../server/runner-passkeys.ts";
-import { runPasskey } from "../server/runner-core.ts";
-import { applyStatement } from "../shared/operations.ts";
+import { createPasskeys, PasskeyRefused } from "../runner/passkeys.ts";
+import { runPasskey } from "../runner/adapters/passkeys.ts";
+import { applyStatement } from "../contract/approvals.ts";
 import { bodyHash } from "../docs/operations/check.mjs";
 import { passkeyRequest, softwarePasskey } from "./passkey-fixture.ts";
 
@@ -352,12 +352,10 @@ test("the application can't pick an owner with no passkeys to enroll one of its 
   const intruder = softwarePasskey(origin);
   const r = passkeyRequest("register");
   const outcome = runPasskey(
+    "register",
     {
-      kind: "passkey",
       requestId: r.requestId,
-      leaseToken: "lease",
       ownerId: "someone-else",
-      action: "register",
       expiresAt: r.expiresAt,
       name: "Intruder",
       registration: intruder.register(r.statement),

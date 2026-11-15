@@ -1,5 +1,6 @@
 // Queues and batches end to end: a real runner process, the real application
 // over HTTP, and a fake app that counts every effect per Idempotency-Key.
+import { putResource } from "./resource-fixture.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -17,7 +18,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
-import { OperationsData } from "../server/operations-data.ts";
+import { OperationsData } from "../server/connections/data.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
 import {
@@ -31,15 +32,15 @@ import {
   type OperationSpec,
 } from "../docs/operations/check.mjs";
 import { open, outputKey, seal } from "../web/seal.ts";
+import { applyStatement } from "../contract/approvals.ts";
 import {
-  applyStatement,
   itemPath,
   queueActionBody,
   type OpsActivity,
   type OpsBatch,
-} from "../shared/operations.ts";
+} from "../contract/operations.ts";
 import { operationsHandlers, operationsState } from "./operations-fake.ts";
-import { runnerProtocol } from "../server/runner-protocol.ts";
+import { runnerProtocol } from "../contract/runner-protocol.ts";
 import {
   passkeyRequest,
   softwarePasskey,
@@ -275,12 +276,11 @@ async function workbench(t: test.TestContext) {
     id: `pair-${n + 1}`,
     title: `Event ${n + 1}`,
   }));
-  const connection = store.put("connections", {
-    ...entity(),
+  const connection = putResource(store, {
     ownerId: owner,
     projectId: project.id,
     name: "Agora",
-    provider: "ops-contract",
+    adapter: "ops-app",
     baseUrl: fake.state.base,
     origin: "owner",
     capabilities: ["health", "queues"],
@@ -295,7 +295,7 @@ async function workbench(t: test.TestContext) {
   });
   let runner: ChildProcess | undefined;
   const start = () => {
-    runner = spawn(process.execPath, ["--import", "tsx", "server/runner.ts"], {
+    runner = spawn(process.execPath, ["--import", "tsx", "runner/main.ts"], {
       cwd: root,
       env: {
         PATH: process.env.PATH,
@@ -523,7 +523,7 @@ test("end to end: queues collect, a passkey approves a batch, and each action ha
   // The snapshot arrives with named fields only, and a credential withheld.
   await until(
     "the queue snapshot",
-    () => w.store.require("connections", w.connection.id).queues?.okAt,
+    () => w.store.require("resources", w.connection.id).queues?.okAt,
   );
   const listed = await w.owned(
     `/api/projects/${w.project.id}/operations/queues`,
@@ -752,7 +752,7 @@ test("end to end: a runner killed mid-batch resumes it, and nothing happens twic
   w.start();
   await until(
     "the queue snapshot",
-    () => w.store.require("connections", w.connection.id).queues?.okAt,
+    () => w.store.require("resources", w.connection.id).queues?.okAt,
   );
   const phone = softwarePasskey(w.config.origin, "ed25519");
   assert.equal((await w.enroll(phone)).status, "verified");
@@ -798,7 +798,7 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
   w.start();
   await until(
     "the queue snapshot",
-    () => w.store.require("connections", w.connection.id).queues?.okAt,
+    () => w.store.require("resources", w.connection.id).queues?.okAt,
   );
   await w.stop();
   const b = (
@@ -827,8 +827,8 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     bodies: ["", queueActionBody("Same")],
   });
   // While its connection is paused, nothing is sent.
-  const connection = w.store.require("connections", w.connection.id);
-  w.store.put("connections", {
+  const connection = w.store.require("resources", w.connection.id);
+  w.store.put("resources", {
     ...connection,
     status: "paused",
     resumeStatus: "connected",
@@ -838,19 +838,20 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     capacity: 8,
   });
   assert.ok(
-    !held.body.work.some((x: { batchId?: string }) => x.batchId === b.id),
+    !held.body.jobs.some((x: { id: string }) => x.id === `batch:${b.id}`),
   );
-  w.store.put("connections", {
-    ...w.store.require("connections", w.connection.id),
+  w.store.put("resources", {
+    ...w.store.require("resources", w.connection.id),
     status: "connected",
   });
   const claimed = await w.runnerCall("/claim", {
     protocol: runnerProtocol,
     capacity: 8,
   });
-  const work = claimed.body.work.find(
-    (x: { batchId?: string }) => x.batchId === b.id,
+  const job = claimed.body.jobs.find(
+    (x: { id: string }) => x.id === `batch:${b.id}`,
   );
+  const work = job?.input;
   assert.ok(work, JSON.stringify(claimed.body));
   // Only the action is offered to the runner, with its place in the batch and
   // its exact body.
@@ -862,10 +863,11 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     },
   ]);
   assert.deepEqual(work.pending, [1]);
-  const report = (body: object) =>
-    w.runnerCall(`/batches/${b.id}/report`, {
-      leaseToken: work.leaseToken,
-      ...body,
+  const report = (output: object, leaseToken = job.leaseToken) =>
+    w.runnerCall(`/jobs/${job.id}/report`, {
+      leaseToken,
+      operation: "apply",
+      output,
     });
   assert.equal(
     (await report({ kind: "item", index: 0, status: "done" })).status,
@@ -877,14 +879,7 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
     400,
   );
   assert.equal(
-    (
-      await w.runnerCall(`/batches/${b.id}/report`, {
-        leaseToken: "stale",
-        kind: "item",
-        index: 1,
-        status: "done",
-      })
-    ).status,
+    (await report({ kind: "item", index: 1, status: "done" }, "stale")).status,
     409,
   );
   assert.equal(w.batch(b.id).items[0].status, "left");
@@ -932,8 +927,8 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
 test("end to end: operations read, and a passkey applies writes whose secrets only the app and the device can open", async (t) => {
   const w = await workbench(t);
   w.fake.state.operations = true;
-  w.store.put("connections", {
-    ...w.store.require("connections", w.connection.id),
+  w.store.put("resources", {
+    ...w.store.require("resources", w.connection.id),
     capabilities: ["health", "queues", "operations"],
     operationsRequestedAt: new Date().toISOString(),
   });
@@ -944,9 +939,9 @@ test("end to end: operations read, and a passkey applies writes whose secrets on
     const r = await w.owned(
       `/api/projects/${w.project.id}/operations/catalogue`,
     );
-    return r.body.connections[0]?.operations.length ? r.body : undefined;
+    return r.body.resources[0]?.operations.length ? r.body : undefined;
   });
-  const [app] = listed.connections;
+  const [app] = listed.resources;
   assert.equal(app.operations.length, 6);
   assert.match(
     app.operations.find((o: OperationSpec) => o.id === "odd.shape").unavailable,
@@ -995,8 +990,8 @@ test("end to end: operations read, and a passkey applies writes whose secrets on
   // The limit counts this connection's reads in the last minute, however
   // many another connection made after them.
   const kept = w.store.require("opsReads", asked.body.id);
-  const read = (connectionId: string) =>
-    w.store.put("opsReads", { ...kept, ...entity(), connectionId });
+  const read = (resourceId: string) =>
+    w.store.put("opsReads", { ...kept, ...entity(), resourceId });
   for (let n = 0; n < 58; n++) read(w.connection.id);
   for (let n = 0; n < 70; n++) read("another-connection");
   const ask = () =>

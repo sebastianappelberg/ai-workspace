@@ -1,11 +1,10 @@
-// Project operations: what the application, the runner and the UI share. A
-// connection is one monitored resource; a project has as many as it needs.
-import type { Entity, Origin } from "./types.ts";
-import type {
-  PlatformArea,
-  PlatformDomain,
-  ProductionSummary,
-} from "./platforms.ts";
+// Project operations: what the application, the runner and the UI share about
+// the resources projects link to: checks, logs, queues and operations.
+import type { Entity, HostOrigin } from "./records.ts";
+import type { PlatformArea, PlatformDomain } from "./platforms.ts";
+import type { PlatformDetails, ProductionSummary } from "./platforms.ts";
+import type { Adapter, ProjectLink } from "./connections.ts";
+import type { PasskeyAssertion, PasskeyRegistration } from "./approvals.ts";
 import type {
   OperationFieldSpec,
   OperationSpec,
@@ -16,7 +15,7 @@ export type { OperationFieldSpec, OperationSpec };
 export type CheckState = "ok" | "degraded" | "down" | "unknown";
 /** What the owner sees: a check's state, or why it can't be trusted right now. */
 export type SignalState = CheckState | "stale" | "blocked";
-export type ConnectionStatus =
+export type ResourceStatus =
   | "awaiting_key"
   | "awaiting_deploy"
   | "connected"
@@ -60,28 +59,27 @@ export interface LogCollection {
   failedAt?: string;
   error?: string;
 }
-export interface Connection extends Entity {
+/**
+ * Something on a connection that projects watch and act on: a site, an app, or
+ * a platform's Pages project or Worker. What's collected about it lives here,
+ * once, whichever projects link to it (contract/connections.ts).
+ */
+export interface Resource extends Entity {
   ownerId: string;
-  projectId: string;
+  connectionId: string;
+  /** Its connection's adapter, so work can be chosen without reading it. */
+  adapter: Adapter | string;
+  /** `site`, `app`, or the platform's kind, such as `pages-project`. */
+  type: string;
   name: string;
-  /** Who answers it: `probe`, `ops-contract`, later a platform's provider. */
-  provider: string;
-  /** A platform's own resource, for providers with an account. */
-  resourceType?: string;
-  resourceId?: string;
-  accountId?: string;
   /** The only origin its requests may reach. */
   baseUrl?: string;
-  origin: "discovered" | "owner" | "agent";
   capabilities: ("health" | "logs" | "queues" | "operations" | "deployments")[];
-  status: ConnectionStatus;
-  /** What a paused connection returns to. */
-  resumeStatus?: ConnectionStatus;
-  /** Probes: the text a healthy response must contain, if any. */
+  status: ResourceStatus;
+  /** What a paused resource returns to. */
+  resumeStatus?: ResourceStatus;
+  /** Sites: the text a healthy response must contain, if any. */
   expectText?: string;
-  /** Contract apps: the project's public key, which is not a secret. */
-  publicKey?: string;
-  keyId?: string;
   contract?: ContractState;
   checks: Record<string, OperationsCheck>;
   /** The session implementing the contract, and the request that starts it. */
@@ -90,7 +88,7 @@ export interface Connection extends Entity {
     requestId: string;
     repositoryId?: string;
     model?: unknown;
-    origin?: Origin;
+    origin?: HostOrigin;
   };
   testRequestedAt?: string;
   lastSuccessAt?: string;
@@ -123,16 +121,20 @@ export interface Connection extends Entity {
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
+/** A platform resource: what the platform lists, and what was last collected. */
 export interface PlatformState {
-  /** The `platformResources` record it follows. */
-  resourceId: string;
   externalAccountId: string;
-  name: string;
+  externalAccountName?: string;
+  /** A Worker's tag, which its builds are addressed by. */
   tag?: string;
   /** Where production builds come from, if known. */
   productionBranch?: string;
+  /** The GitHub repository it builds from, as `owner/name`, lowercased. */
   repository?: string;
   domains: PlatformDomain[];
+  details: PlatformDetails;
+  /** When the connection's listing last included it. */
+  seenAt: string;
   /** The deployment serving production, as last seen. */
   live?: string;
   /** A deployment is on its way, so it's looked at more often. */
@@ -143,9 +145,9 @@ export interface PlatformState {
   failedAt?: string;
   error?: string;
 }
-/** A connection as owners and agents see it: never its lease or schedule. */
-export type ConnectionView = Omit<
-  Connection,
+/** A resource as owners and agents see it in a project: never its lease or schedule. */
+export type ResourceView = Omit<
+  Resource,
   | "leaseToken"
   | "leaseExpiresAt"
   | "pendingSession"
@@ -163,10 +165,14 @@ export type ConnectionView = Omit<
   | "operationErrors"
   | "nextOperationsAt"
   | "operationsRequestedAt"
-> & { testing: boolean };
+> & {
+  testing: boolean;
+  /** How it came to this project. */
+  origin: ProjectLink["origin"];
+};
 export interface OperationsSignal {
-  connectionId: string;
-  connectionName: string;
+  resourceId: string;
+  resourceName: string;
   checkId: string;
   label: string;
   state: SignalState;
@@ -186,7 +192,7 @@ export interface RunnerState {
 }
 export interface OperationsOverview {
   runner: RunnerState;
-  connections: ConnectionView[];
+  resources: ResourceView[];
   signals: OperationsSignal[];
   /** Where this project's logs come from; empty until an app offers them. */
   logs: LogSource[];
@@ -204,7 +210,7 @@ export interface OperationsOverview {
 /** One stored log line. A gap marks lines the app no longer had. */
 export interface LogLine {
   id: number;
-  connectionId: string;
+  resourceId: string;
   time: string;
   severity: number;
   severityText?: string;
@@ -243,7 +249,7 @@ export const logsIntervalMs = 30_000;
 /** Failures in a row before logs count as unavailable, so one blip stays quiet. */
 const logFailuresShown = 2;
 export interface LogSource {
-  connectionId: string;
+  resourceId: string;
   name: string;
   state: "live" | "waiting" | "unavailable" | "stale" | "blocked" | "paused";
   okAt?: string;
@@ -257,8 +263,8 @@ export const runnerOfflineMs = 2 * 60_000;
 /** Two results in a row change a check's state, so one blip never alerts. */
 export const debounceCount = 2;
 export const staleIntervals = 3;
-/** The checks of these connection states wait on the connection, not the app. */
-const blockedStatus = new Set<ConnectionStatus>([
+/** The checks of a resource in these states wait on its credential, not the app. */
+const blockedStatus = new Set<ResourceStatus>([
   "awaiting_key",
   "awaiting_deploy",
   "needs_sign_in",
@@ -304,14 +310,14 @@ export function observeCheck(
 
 /** What the owner should believe about a check at this moment. */
 export function signalState(
-  connection: Pick<Connection, "status" | "provider">,
+  resource: Pick<Resource, "status">,
   check: OperationsCheck,
   at = Date.now(),
 ): SignalState {
-  if (connection.status === "paused") return "unknown";
-  if (blockedStatus.has(connection.status)) return "blocked";
+  if (resource.status === "paused") return "unknown";
+  if (blockedStatus.has(resource.status)) return "blocked";
   // A failing app is checked less often; its last conclusion still holds.
-  if (connection.status === "failing")
+  if (resource.status === "failing")
     return check.id === "service" ? check.state : "blocked";
   if (!check.observedAt) return "unknown";
   return at - Date.parse(check.observedAt) >
@@ -319,8 +325,8 @@ export function signalState(
     ? "stale"
     : check.state;
 }
-type LogFields = Pick<Connection, "status" | "logs" | "logErrors"> & {
-  capabilities?: Connection["capabilities"];
+type LogFields = Pick<Resource, "status" | "logs" | "logErrors"> & {
+  capabilities?: Resource["capabilities"];
 };
 /** Whether logs can be trusted to be current, for an app offering them. */
 function logState(c: LogFields, at: number): LogSource["state"] | undefined {
@@ -336,13 +342,13 @@ function logState(c: LogFields, at: number): LogSource["state"] | undefined {
     : "live";
 }
 export function logSource(
-  c: LogFields & Pick<Connection, "id" | "name" | "lastError">,
+  c: LogFields & Pick<Resource, "id" | "name" | "lastError">,
   at = Date.now(),
 ): LogSource | undefined {
   const state = logState(c, at);
   if (!state) return undefined;
   return {
-    connectionId: c.id,
+    resourceId: c.id,
     name: c.name,
     state,
     okAt: c.logs?.okAt,
@@ -363,8 +369,8 @@ const logSignalStates: Record<LogSource["state"], SignalState> = {
 };
 /** A log source as one line of the Overview. */
 export const logSignal = (source: LogSource): OperationsSignal => ({
-  connectionId: source.connectionId,
-  connectionName: source.name,
+  resourceId: source.resourceId,
+  resourceName: source.name,
   checkId: "logs",
   label: "Logs",
   state: logSignalStates[source.state],
@@ -373,25 +379,24 @@ export const logSignal = (source: LogSource): OperationsSignal => ({
   output: source.message,
 });
 const attentionStates = new Set<SignalState>(["down", "degraded", "blocked"]);
-const troubled = new Set<ConnectionStatus>([
+const troubled = new Set<ResourceStatus>([
   "needs_sign_in",
   "clock_skew",
   "failing",
 ]);
 /** One state for a project's dot. A project waiting on a deploy needs nothing. */
 export function operationsHealth(
-  connections: (Pick<Connection, "status" | "provider" | "checks"> &
-    Partial<LogFields>)[],
+  resources: (Pick<Resource, "status" | "checks"> & Partial<LogFields>)[],
   at = Date.now(),
 ): OperationsHealth | undefined {
-  const live = connections.filter(
+  const live = resources.filter(
     (c) =>
       c.status !== "paused" &&
       c.status !== "awaiting_key" &&
       c.status !== "awaiting_deploy",
   );
   if (!live.length) return undefined;
-  // A connection in trouble needs a look whatever its last checks said.
+  // A resource in trouble needs a look whatever its last checks said.
   if (live.some((c) => troubled.has(c.status))) return "attention";
   const states = live.flatMap((c) => {
     const checks = Object.values(c.checks);
@@ -408,21 +413,22 @@ export function operationsHealth(
   if (states.some((s) => s === "stale")) return "stale";
   return "ok";
 }
-/** What to tell the owner when a connection changed, or nothing. */
+/** What to tell the owner when a resource changed, or nothing. */
 export function operationsNotification(
-  before: Connection | undefined,
-  after: Connection,
+  before: Resource | undefined,
+  after: Resource,
 ): { key: string; body: string }[] {
   const notices: { key: string; body: string }[] = [];
   if (after.status === "paused") return notices;
   if (
     before?.status !== after.status &&
     (after.status === "needs_sign_in" || after.status === "clock_skew") &&
-    // A platform account's token tells the owner once, for all its resources.
-    !after.accountId
+    // Only an app signs in this way; a platform's connection tells the owner
+    // once, for all its resources.
+    after.adapter === "ops-app"
   )
     notices.push({
-      key: "connection",
+      key: "sign-in",
       body:
         after.status === "clock_skew"
           ? `${after.name}: the app's clock looks wrong, so it refused the workbench.`
@@ -460,7 +466,7 @@ export function operationsNotification(
 }
 /** Platform facts in their own words; `undefined` for any other check. */
 function platformNotice(
-  c: Connection,
+  c: Resource,
   check: OperationsCheck,
   was: CheckState,
 ): string | null | undefined {
@@ -478,8 +484,8 @@ function platformNotice(
         : null;
   return undefined;
 }
-export const operationsTag = (connectionId: string, key: string) =>
-  `ops:${connectionId}:${key}`;
+export const operationsTag = (resourceId: string, key: string) =>
+  `ops:${resourceId}:${key}`;
 /** Opens a project's operations in the workspace (web/notifications.ts reads it). */
 export const operationsLink = (projectId: string) =>
   `/?project=${encodeURIComponent(projectId)}&panel=operations`;
@@ -520,7 +526,7 @@ export interface QueueAction {
 }
 /** One open item, as collected: named fields only, each clipped. */
 export interface QueueItem {
-  connectionId: string;
+  resourceId: string;
   queue: string;
   id: string;
   title: string;
@@ -534,7 +540,7 @@ export interface QueueItem {
   lastSeenAt: string;
 }
 export interface QueueSource {
-  connectionId: string;
+  resourceId: string;
   name: string;
   state: "live" | "waiting" | "unavailable" | "stale" | "blocked" | "paused";
   okAt?: string;
@@ -600,17 +606,11 @@ export type BatchStatus =
   | "failed"
   | "discarded"
   | "expired";
-export interface PasskeyAssertion {
-  credentialId: string;
-  clientDataJSON: string;
-  authenticatorData: string;
-  signature: string;
-}
 export interface OpsBatch extends Entity {
   ownerId: string;
   projectId: string;
-  connectionId: string;
-  connectionName: string;
+  resourceId: string;
+  resourceName: string;
   /** Queue actions, or operations; older batches are queue actions. */
   kind?: "queue" | "operations";
   /** For operations, empty, and the title is "Operations". */
@@ -648,21 +648,15 @@ export const batchTerminal = new Set<BatchStatus>([
 ]);
 /** How long an unapplied proposal stays open. */
 export const batchProposalMs = 7 * 24 * 3600_000;
-/** How long a passkey signature may wait before the runner starts on it. */
-export const approvalLifetimeMs = 10 * 60_000;
 export const batchItemsMax = 100;
 /** Operations carry bodies of up to 256 KB, so a batch of them is smaller. */
 export const operationBatchMax = 20;
 export const operationBodiesBytes = 1024 * 1024;
-/** What of an output is kept and shown to agents: the owner sees it all. */
-export const outputKeptBytes = 64 * 1024;
 /** How long sealed outputs wait for the approving device, and reads are kept. */
 export const sealedOutputMs = 7 * 24 * 3600_000;
 export const readKeptMs = 24 * 3600_000;
-/** Reads an agent or the owner may run on one connection each minute. */
+/** Reads an agent or the owner may run on one resource each minute. */
 export const readsPerMinute = 60;
-export const idempotencyKey = (batchId: string, index: number) =>
-  `${batchId}:${index}`;
 
 // Operations: what an app's admins can do. The runner reads the catalogue and
 // keeps only operations normalised to fields a form can draw.
@@ -681,13 +675,13 @@ export interface SealKey {
   x: string;
 }
 export interface Catalogue {
-  connectionId: string;
+  resourceId: string;
   sealKey?: SealKey;
   operations: OperationSpec[];
   at: string;
 }
 export interface CatalogueSource {
-  connectionId: string;
+  resourceId: string;
   name: string;
   state: QueueSource["state"];
   okAt?: string;
@@ -699,8 +693,8 @@ export interface CatalogueSource {
 export interface OpsRead extends Entity {
   ownerId: string;
   projectId: string;
-  connectionId: string;
-  connectionName: string;
+  resourceId: string;
+  resourceName: string;
   operation: string;
   title: string;
   input: Record<string, unknown>;
@@ -764,12 +758,12 @@ export interface OpsActivity extends Entity {
   kind:
     | "check.down"
     | "check.recovered"
-    | "connection.blocked"
+    | "resource.blocked"
     | "batch.proposed"
     | "batch.applied"
     | "batch.partial"
     | "batch.failed"
-    | "connection.discovered"
+    | "resource.linked"
     | "deployment.failed"
     | "deployment.recovered"
     | "domain.problem"
@@ -777,7 +771,7 @@ export interface OpsActivity extends Entity {
     | "operation.read";
   title: string;
   refs: {
-    connectionId?: string;
+    resourceId?: string;
     checkId?: string;
     batchId?: string;
     sessionId?: string;
@@ -785,69 +779,6 @@ export interface OpsActivity extends Entity {
   };
 }
 
-/**
- * What the owner's passkey signs to apply a batch: every request it will send,
- * by its path and the hash of its exact body, where, and until when. The
- * browser hashes this into the challenge, and the runner rebuilds it from the
- * bodies it's about to send, so any change fails. Items left queued send
- * nothing and aren't listed. `sealKey` names the key secrets were sealed to.
- */
-export function applyStatement(b: {
-  batchId: string;
-  baseUrl: string;
-  items: { index: number; path: string; bdh: string }[];
-  sealKey?: string;
-  expiresAt: string;
-}) {
-  return JSON.stringify({
-    format: "workbench-apply/2",
-    batch: b.batchId,
-    url: b.baseUrl,
-    items: b.items.map((item) => [item.index, "POST", item.path, item.bdh]),
-    ...(b.sealKey && { sealKey: b.sealKey }),
-    expires: b.expiresAt,
-  });
-}
-export type PasskeyPurpose = "register" | "try" | "enroll" | "remove";
-/** What a passkey signs for managing passkeys, built the same way. */
-export function passkeyStatement(p: {
-  purpose: PasskeyPurpose;
-  requestId: string;
-  expiresAt: string;
-  credentialId?: string;
-  publicKey?: string;
-}) {
-  return JSON.stringify({
-    format: "workbench-passkey/1",
-    purpose: p.purpose,
-    request: p.requestId,
-    credential: p.credentialId ?? null,
-    key: p.publicKey ?? null,
-    expires: p.expiresAt,
-  });
-}
-/** How a browser can reach a passkey, as WebAuthn names it ("internal", "hybrid", ...). */
-export type PasskeyTransport = string;
-export interface PasskeyView {
-  credentialId: string;
-  name: string;
-  createdAt: string;
-  lastUsedAt?: string;
-  /**
-   * How the browser can reach it, as it said when the passkey was made, so
-   * another device's browser offers the right way in. Older passkeys have none.
-   */
-  transports?: PasskeyTransport[];
-}
-export interface PasskeyRegistration {
-  credentialId: string;
-  /** SubjectPublicKeyInfo, base64url, as the browser's getPublicKey() gives it. */
-  publicKey: string;
-  algorithm: number;
-  clientDataJSON: string;
-  authenticatorData: string;
-  transports?: PasskeyTransport[];
-}
 export interface PasskeyRequest extends Entity {
   ownerId: string;
   action: "register" | "try" | "remove";
@@ -872,10 +803,10 @@ export interface PasskeyRequest extends Entity {
 }
 
 type QueueFields = Pick<
-  Connection,
+  Resource,
   "id" | "name" | "status" | "queues" | "queueErrors" | "lastError"
-> & { capabilities?: Connection["capabilities"] };
-/** Whether a connection's queues can be trusted to be current, if it has any. */
+> & { capabilities?: Resource["capabilities"] };
+/** Whether a resource's queues can be trusted to be current, if it has any. */
 export function queueSource(
   c: QueueFields,
   at = Date.now(),
@@ -897,7 +828,7 @@ export function queueSource(
                 ? "stale"
                 : "live";
   return {
-    connectionId: c.id,
+    resourceId: c.id,
     name: c.name,
     state,
     okAt: c.queues?.okAt,
@@ -909,12 +840,12 @@ export function queueSource(
     ...(state === "blocked" && { message: c.lastError }),
   };
 }
-/** Whether a connection's catalogue can be trusted to be current, if it has one. */
+/** Whether a resource's catalogue can be trusted to be current, if it has one. */
 export function catalogueSource(
   c: Pick<
-    Connection,
+    Resource,
     "id" | "name" | "status" | "operations" | "operationErrors" | "lastError"
-  > & { capabilities?: Connection["capabilities"] },
+  > & { capabilities?: Resource["capabilities"] },
   at = Date.now(),
 ): CatalogueSource | undefined {
   if (!c.capabilities?.includes("operations")) return undefined;
@@ -934,7 +865,7 @@ export function catalogueSource(
                 ? "stale"
                 : "live";
   return {
-    connectionId: c.id,
+    resourceId: c.id,
     name: c.name,
     state,
     okAt: c.operations?.okAt,

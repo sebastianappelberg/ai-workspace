@@ -7,7 +7,10 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import { passkeyStatement, type PasskeyPurpose } from "../shared/operations.ts";
+import {
+  passkeyStatement,
+  type PasskeyPurpose,
+} from "../contract/approvals.ts";
 
 const b64 = (value: Buffer) => value.toString("base64url");
 const sha256 = (value: string | Buffer) =>

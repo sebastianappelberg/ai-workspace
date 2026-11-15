@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
-const root = fileURLToPath(new URL("../docs/operations/", import.meta.url));
+const root = fileURLToPath(new URL("../../docs/operations/", import.meta.url));
 const read = (name: string) => readFileSync(resolve(root, name), "utf8");
 const block = (name: string, language: string) =>
   `\n\n## File: ${name}\n\n\`\`\`${language}\n${read(name).trimEnd()}\n\`\`\`\n`;

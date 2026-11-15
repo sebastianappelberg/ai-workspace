@@ -4,31 +4,33 @@ import {
   areaNames,
   platformNames,
   resourceNames,
-  type AccountRequest,
-  type ProviderAccountView,
   type ResourcePlacement,
-} from "../shared/platforms.ts";
-import { sealSecret, type IntakeKey } from "../shared/seal.ts";
+} from "../contract/platforms.ts";
+import type {
+  ConnectionView,
+  CredentialRequest,
+} from "../contract/connections.ts";
+import { sealSecret, type IntakeKey } from "../contract/seal.ts";
 import { api } from "./ui.tsx";
 
 type RequestView = Omit<
-  AccountRequest,
+  CredentialRequest,
   "leaseToken" | "leaseExpiresAt" | "sealed"
 >;
-interface AccountsState {
+interface ConnectionsState {
   intakeKey?: IntakeKey;
   templates: Record<string, string>;
-  accounts: ProviderAccountView[];
+  connections: ConnectionView[];
   requests: RequestView[];
   resources: ResourcePlacement[];
 }
-const statusWords: Record<ProviderAccountView["status"], string> = {
+const statusWords: Record<ConnectionView["status"], string> = {
   connecting: "Connecting",
   connected: "Connected",
   needs_sign_in: "Token refused",
   failing: "Can't be reached",
 };
-const statusClass: Record<ProviderAccountView["status"], string> = {
+const statusClass: Record<ConnectionView["status"], string> = {
   connecting: "",
   connected: "ok",
   needs_sign_in: "blocked",
@@ -38,7 +40,7 @@ const statusClass: Record<ProviderAccountView["status"], string> = {
 async function verdict(id: string, ms = 90_000) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const r = await api<RequestView>(`/accounts/requests/${id}`);
+    const r = await api<RequestView>(`/connections/requests/${id}`);
     if (r.status !== "queued") return r;
     if (Date.now() > deadline)
       throw new Error(
@@ -57,8 +59,8 @@ function TokenForm({
   done,
   cancel,
 }: {
-  state: AccountsState;
-  replacing?: ProviderAccountView;
+  state: ConnectionsState;
+  replacing?: ConnectionView;
   /** Keeps the form open while the runner checks the token. */
   started?: () => void;
   done: (message: string) => void;
@@ -67,7 +69,7 @@ function TokenForm({
   const [token, setToken] = useState(""),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const platform = replacing?.platform ?? "cloudflare";
+  const adapter = replacing?.adapter ?? "cloudflare";
   const submit = async () => {
     setError("");
     if (!state.intakeKey)
@@ -83,14 +85,14 @@ function TokenForm({
         state.intakeKey,
         token.trim(),
         requestId,
-        platform,
+        adapter,
       );
       setToken("");
-      const sent = await api<RequestView>("/accounts", "POST", {
+      const sent = await api<RequestView>("/connections", "POST", {
         requestId,
-        platform,
+        adapter,
         sealed,
-        ...(replacing && { accountId: replacing.id }),
+        ...(replacing && { connectionId: replacing.id }),
       });
       const r = await verdict(sent.id);
       if (r.status === "refused")
@@ -98,7 +100,7 @@ function TokenForm({
       done(
         replacing
           ? `Replaced the token for ${replacing.name}.`
-          : `Connected ${platformNames[platform] ?? platform}. Looking for your sites…`,
+          : `Connected ${platformNames[adapter] ?? adapter}. Looking for your sites…`,
       );
     } catch (e) {
       setError((e as Error).message);
@@ -119,7 +121,7 @@ function TokenForm({
         Create a <strong>user</strong> API token in Cloudflare (My Profile → API
         Tokens) with read access to Pages and Workers. To see builds made by
         Workers Builds, also add read access to Workers CI (Workers Builds).{" "}
-        <a href={state.templates[platform]} target="_blank" rel="noreferrer">
+        <a href={state.templates[adapter]} target="_blank" rel="noreferrer">
           Open Cloudflare with these permissions filled in
         </a>
         . The token is sealed in this browser so only the operations runner can
@@ -189,7 +191,7 @@ function Resources({
   if (!resources.length) return null;
   return (
     <>
-      <h4>Found on your accounts</h4>
+      <h4>Found on your connections</h4>
       <ul className="operations-list" aria-label="Platform resources">
         {resources.map((r) => (
           <li key={r.resourceId}>
@@ -204,7 +206,7 @@ function Resources({
                   In {r.projects.map((p) => p.name).join(", ")}
                 </span>
               ) : (
-                <span className="operations-state">Not connected</span>
+                <span className="operations-state">Not linked</span>
               )}
             </div>
             <div className="operations-detail">
@@ -234,7 +236,7 @@ function Resources({
                 type="button"
                 disabled={!choice[r.resourceId]}
                 onClick={() =>
-                  api(`/platform-resources/${r.resourceId}/link`, "POST", {
+                  api(`/resources/${r.resourceId}/link`, "POST", {
                     projectId: choice[r.resourceId],
                   }).then(
                     () => {
@@ -263,14 +265,14 @@ function Resources({
  * Hosting platforms the owner connected once, for every project. Their tokens
  * live in the operations runner; this shows what it found with them.
  */
-export function AccountSettings({ projects }: { projects: Project[] }) {
-  const [state, setState] = useState<AccountsState>(),
+export function ConnectionSettings({ projects }: { projects: Project[] }) {
+  const [state, setState] = useState<ConnectionsState>(),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [adding, setAdding] = useState(false),
     [replacing, setReplacing] = useState<string>();
   const load = () =>
-    api<AccountsState>("/accounts").then(
+    api<ConnectionsState>("/connections").then(
       (value) => {
         setState(value);
         setError("");
@@ -290,17 +292,17 @@ export function AccountSettings({ projects }: { projects: Project[] }) {
   };
   return (
     <section
-      className="settings-section account-settings"
-      aria-label="Accounts"
+      className="settings-section connection-settings"
+      aria-label="Connections"
     >
-      <h3>Accounts</h3>
+      <h3>Connections</h3>
       <p className="hint">
         Connect a hosting platform once, and the workbench finds each project's
         sites on it and watches their deployments and domains. It only reads.
       </p>
-      {state?.accounts.length ? (
-        <ul className="operations-list" aria-label="Connected accounts">
-          {state.accounts.map((a) => (
+      {state?.connections.length ? (
+        <ul className="operations-list" aria-label="Your connections">
+          {state.connections.map((a) => (
             <li key={a.id}>
               <div className="operations-row">
                 <strong>{a.name}</strong>
@@ -318,7 +320,7 @@ export function AccountSettings({ projects }: { projects: Project[] }) {
                     type="button"
                     disabled={a.refreshing || a.status === "connecting"}
                     onClick={() =>
-                      api(`/accounts/${a.id}/refresh`, "POST").then(
+                      api(`/connections/${a.id}/refresh`, "POST").then(
                         () => void load(),
                         (e) => setError((e as Error).message),
                       )
@@ -343,7 +345,7 @@ export function AccountSettings({ projects }: { projects: Project[] }) {
                           `Disconnect ${a.name}? The runner forgets its token, and the workbench stops watching the sites it found. Revoke the token in ${a.name} too.`,
                         )
                       )
-                        api(`/accounts/${a.id}`, "DELETE").then(
+                        api(`/connections/${a.id}`, "DELETE").then(
                           () => changed(`Disconnecting ${a.name}…`),
                           (e) => setError((e as Error).message),
                         );
@@ -381,13 +383,13 @@ export function AccountSettings({ projects }: { projects: Project[] }) {
         </ul>
       ) : null}
       {state &&
-        (adding || !state.accounts.length ? (
+        (adding || !state.connections.length ? (
           <TokenForm
             state={state}
             started={() => setAdding(true)}
             done={changed}
             cancel={
-              state.accounts.some((a) => a.status !== "connecting")
+              state.connections.some((a) => a.status !== "connecting")
                 ? () => setAdding(false)
                 : undefined
             }

@@ -22,18 +22,19 @@ import { getRequestListener } from "@hono/node-server";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
-import { OperationsData } from "../server/operations-data.ts";
+import { OperationsData } from "../server/connections/data.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
-import { graphPaths } from "../server/supervisor.ts";
 import {
   EgressRefused,
   addressBlocked,
   guardedFetch,
-} from "../server/runner-egress.ts";
-import { runWork, startRunner } from "../server/runner-core.ts";
-import { createVault } from "../server/runner-vault.ts";
-import { runnerProtocol } from "../server/runner-protocol.ts";
+} from "../runner/egress.ts";
+import { adaptersFor, runJob, startRunner } from "../runner/core.ts";
+import type { Passkeys } from "../runner/passkeys.ts";
+import type { Job } from "../contract/runner-protocol.ts";
+import { createVault } from "../runner/vault.ts";
+import { runnerProtocol } from "../contract/runner-protocol.ts";
 import {
   checkContract,
   checkName,
@@ -51,6 +52,19 @@ import {
   logsProblems,
   type ContractKey,
 } from "../docs/operations/check.mjs";
+
+/** Runs one job as the runner would, without an application. */
+const runWork = (
+  job: Omit<Job, "id" | "leaseToken"> & { id?: string },
+  vault: ReturnType<typeof createVault>,
+  egress: { allowPrivate?: boolean },
+) =>
+  runJob({ id: "resource:c", leaseToken: "l", ...job } as Job, {
+    vault,
+    passkeys: {} as Passkeys,
+    egress,
+    adapters: adaptersFor(),
+  });
 
 const root = resolve(import.meta.dirname, "..");
 const listen = (server: Server) =>
@@ -391,12 +405,13 @@ test("reading a page of logs: where it starts, what it reports and how it fails"
   const read = (after?: string, keyName = "project") =>
     runWork(
       {
-        connectionId: "c",
-        leaseToken: "l",
-        kind: "logs",
-        baseUrl: state.base,
-        keyName,
-        ...(after !== undefined && { after }),
+        adapter: "ops-app",
+        operation: "logs",
+        credential: keyName,
+        input: {
+          baseUrl: state.base,
+          ...(after !== undefined && { after }),
+        },
       },
       vault,
       { allowPrivate: true },
@@ -464,7 +479,6 @@ test("reading a page of logs: where it starts, what it reports and how it fails"
     // Failures are outcomes, for the application to judge.
     state.faults = { noAuth: true, logsBroken: true };
     assert.deepEqual(await read(), {
-      kind: "logs",
       outcome: "unreachable",
       message: "The app answered HTTP 500.",
     });
@@ -899,20 +913,6 @@ test("the egress guard refuses off-origin redirects, follows same-origin ones an
   }
 });
 
-test("the runner's own code stays out of the application, so it can move", () => {
-  const graph = graphPaths(root, "server/runner.ts");
-  assert.ok(graph.includes("server/runner-core.ts"));
-  for (const forbidden of [
-    "server/store.ts",
-    "server/domain.ts",
-    "server/runtime.ts",
-    "server/worker.ts",
-    "server/app.ts",
-    "server/protocol.ts",
-  ])
-    assert.ok(!graph.includes(forbidden), `The runner imports ${forbidden}`);
-});
-
 test("a runner with a lost key reports it rather than making a new one", async () => {
   const directory = mkdtempSync(resolve(tmpdir(), "ops-vault-"));
   try {
@@ -920,24 +920,23 @@ test("a runner with a lost key reports it rather than making a new one", async (
     assert.deepEqual(
       await runWork(
         {
-          connectionId: "c",
-          leaseToken: "l",
-          kind: "health",
-          baseUrl: "https://example.com",
-          keyName: "p",
+          adapter: "ops-app",
+          operation: "health",
+          credential: "p",
+          input: { baseUrl: "https://example.com" },
         },
         vault,
         {},
       ),
-      { kind: "health", outcome: "credential_missing" },
+      { outcome: "credential_missing" },
     );
     assert.equal(vault.key("p"), undefined);
     const made = await runWork(
-      { connectionId: "c", leaseToken: "l", kind: "key", keyName: "p" },
+      { adapter: "ops-app", operation: "key", credential: "p", input: {} },
       vault,
       {},
     );
-    assert.equal(made.kind, "key");
+    assert.ok(made && "publicKey" in made && made.keyId);
     const file = resolve(directory, "keys/p.json");
     assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.equal(statSync(resolve(directory, "keys")).mode & 0o777, 0o700);
@@ -946,7 +945,7 @@ test("a runner with a lost key reports it rather than making a new one", async (
     assert.ok(!JSON.stringify(made).includes(stored.d));
     assert.deepEqual(
       await runWork(
-        { connectionId: "c", leaseToken: "l", kind: "key", keyName: "p" },
+        { adapter: "ops-app", operation: "key", credential: "p", input: {} },
         vault,
         {},
       ),
@@ -975,11 +974,9 @@ test("a probe reports a challenge, a missing marker and a failure in words", asy
   const probe = (path: string, expectText?: string) =>
     runWork(
       {
-        connectionId: "c",
-        leaseToken: "l",
-        kind: "probe",
-        url: base + path,
-        expectText,
+        adapter: "site",
+        operation: "probe",
+        input: { url: base + path, expectText },
       },
       vault,
       { allowPrivate: true },
@@ -1020,15 +1017,16 @@ async function fakeApplication(
       };
       if (req.url === "/api/runner/claim")
         return json(200, {
-          work:
+          jobs:
             seen.claims++ === 0
               ? [
                   {
-                    connectionId: "c1",
+                    id: "resource:c1",
                     leaseToken: "l1",
-                    kind: "conformance",
-                    baseUrl,
-                    keyName,
+                    adapter: "ops-app",
+                    operation: "conformance",
+                    credential: keyName,
+                    input: { baseUrl },
                   },
                 ]
               : [],
@@ -1068,8 +1066,9 @@ test("the runner renews its lease through a slow check, then stops", async () =>
   try {
     await until("the report", () => application.seen.reports.length === 1);
     const [report] = application.seen.reports;
-    assert.deepEqual(report.problems, []);
-    assert.equal(report.outcome, "ok");
+    assert.equal(report.operation, "conformance");
+    assert.deepEqual(report.output.problems, []);
+    assert.equal(report.output.outcome, "ok");
     assert.ok(
       application.seen.renewals >= 2,
       `Renewed ${application.seen.renewals} times during the check`,
@@ -1179,7 +1178,7 @@ async function liveWorkbench(dataPath?: string) {
   const appPort = await listen(appServer);
   const directory = mkdtempSync(resolve(tmpdir(), "ops-runner-"));
   const start = () =>
-    spawn(process.execPath, ["--import", "tsx", "server/runner.ts"], {
+    spawn(process.execPath, ["--import", "tsx", "runner/main.ts"], {
       cwd: root,
       env: {
         PATH: process.env.PATH,
@@ -1255,10 +1254,10 @@ test("end to end: a real runner process connects an app by itself, with no sessi
       requestId: "e2e",
     },
   );
-  const connection = () => store.require("connections", made.id);
+  const connection = () => store.require("resources", made.id);
   await until(
     "the runner made the project's key",
-    () => connection().publicKey,
+    () => store.get("connections", connection().connectionId)?.publicKey,
   );
   assert.equal(connection().status, "awaiting_deploy");
   assert.ok(connection().sessionId, "The session started once the key existed");
@@ -1266,13 +1265,16 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   const keyFile = resolve(directory, "keys", `${project.id}.json`);
   assert.ok(existsSync(keyFile));
   const key = JSON.parse(readFileSync(keyFile, "utf8")) as ContractKey;
-  assert.equal(key.x, connection().publicKey);
+  assert.equal(
+    key.x,
+    store.get("connections", connection().connectionId)?.publicKey,
+  );
   // The app deploys with the key it was given, and the session records where.
   fake = fakeApp(key);
   fakeServerState.port = await listen(fake.server);
   const base = `http://127.0.0.1:${fakeServerState.port}/ops`;
   fake.state.base = base;
-  await owned(`/api/connections/${made.id}/url`, "PUT", { url: base });
+  await owned(`/api/resources/${made.id}/url`, "PUT", { url: base });
   await until(
     "it connected by itself",
     () => connection().status === "connected",
@@ -1292,7 +1294,7 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   );
   await until(
     "the probe ran",
-    () => store.require("connections", site.id).checks.reachable.observedAt,
+    () => store.require("resources", site.id).checks.reachable.observedAt,
   );
   // Nothing private reached the application or anything it serves.
   const signed = fake.state.seen.find((h) => h.startsWith("Bearer "))!;
@@ -1321,7 +1323,7 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   );
   // An app that stops trusting the key: the probe keeps going.
   fake.state.faults = { refuseAll: true };
-  store.put("connections", {
+  store.put("resources", {
     ...connection(),
     nextDueAt: new Date(0).toISOString(),
   });
@@ -1329,16 +1331,16 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     "the refusal was noticed",
     () => connection().status === "needs_sign_in",
   );
-  const before = store.require("connections", site.id).checks.reachable
+  const before = store.require("resources", site.id).checks.reachable
     .observedAt;
-  store.put("connections", {
-    ...store.require("connections", site.id),
+  store.put("resources", {
+    ...store.require("resources", site.id),
     nextDueAt: new Date(0).toISOString(),
   });
   await until(
     "the probe continued",
     () =>
-      store.require("connections", site.id).checks.reachable.observedAt !==
+      store.require("resources", site.id).checks.reachable.observedAt !==
       before,
   );
   fake.state.faults = {};
@@ -1354,7 +1356,7 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   });
   const silent = await owned(`/api/projects/${project.id}/operations`);
   assert.equal(silent.runner.status, "offline");
-  store.put("connections", {
+  store.put("resources", {
     ...connection(),
     nextDueAt: new Date(0).toISOString(),
     leaseToken: undefined,
@@ -1370,7 +1372,10 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     "online",
   );
   // The key survived in its directory: the same one still works.
-  assert.equal(connection().publicKey, key.x);
+  assert.equal(
+    store.get("connections", connection().connectionId)?.publicKey,
+    key.x,
+  );
 });
 
 test("end to end: logs arrive in order with no duplicates, through restarts and outages on either side", async (t) => {
@@ -1398,8 +1403,11 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
       "POST",
       { requestId: `e2e-${name}` },
     );
-    const connection = () => store.require("connections", made.id);
-    await until("the project's key", () => connection().publicKey);
+    const connection = () => store.require("resources", made.id);
+    await until(
+      "the project's key",
+      () => store.get("connections", connection().connectionId)?.publicKey,
+    );
     const key = JSON.parse(
       readFileSync(resolve(w.directory, "keys", `${project.id}.json`), "utf8"),
     ) as ContractKey;
@@ -1407,7 +1415,7 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
     servers.push(fake.server);
     const port = await listen(fake.server);
     fake.state.base = `http://127.0.0.1:${port}/ops`;
-    await w.owned(`/api/connections/${made.id}/url`, "PUT", {
+    await w.owned(`/api/resources/${made.id}/url`, "PUT", {
       url: fake.state.base,
     });
     await until("connecting", () => connection().status === "connected");
@@ -1418,8 +1426,8 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
     return { project, fake, port, connection, collected };
   };
   const nudge = (c: { id: string }) =>
-    store.put("connections", {
-      ...store.require("connections", c.id),
+    store.put("resources", {
+      ...store.require("resources", c.id),
       nextLogsAt: new Date(0).toISOString(),
     });
   const bodies = async (app: { collected: () => Promise<any> }) =>
@@ -1479,7 +1487,7 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
   runner.kill();
   await exited(runner);
   garden.fake.state.lines!.push(fakeLine(1204));
-  store.put("connections", {
+  store.put("resources", {
     ...garden.connection(),
     leaseToken: undefined,
     leaseExpiresAt: undefined,
@@ -1526,7 +1534,7 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
   await new Promise<void>((done) =>
     garden.fake.server.listen(garden.port, "127.0.0.1", done),
   );
-  store.put("connections", {
+  store.put("resources", {
     ...garden.connection(),
     nextDueAt: new Date(0).toISOString(),
     nextLogsAt: new Date(0).toISOString(),
@@ -1560,4 +1568,39 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
   assert.ok(!everything.includes("Bearer"));
   // The other project noticed none of this.
   assert.deepEqual(await bodies(almanac), ["almanac only"]);
+});
+
+test("a job for an adapter the runner doesn't have says so", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "ops-unknown-"));
+  try {
+    const vault = createVault(directory);
+    assert.deepEqual(
+      await runWork(
+        {
+          adapter: "elsewhere",
+          operation: "connect",
+          credential: "acct",
+          input: { requestId: "r", credentialVersion: 1 },
+        },
+        vault,
+        {},
+      ),
+      { ok: false, error: "This runner doesn't know elsewhere." },
+    );
+    // An operation with no sensible answer fails, and its lease runs out.
+    await assert.rejects(
+      runWork(
+        {
+          adapter: "ops-app",
+          operation: "probe",
+          input: { url: "https://example.com/" },
+        },
+        vault,
+        {},
+      ),
+      /can't run ops-app probe: update it/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

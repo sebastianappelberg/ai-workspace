@@ -12,17 +12,17 @@ import {
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { generateKey, type ContractKey } from "../docs/operations/check.mjs";
-import { createIntakeKey, type IntakeKey } from "../shared/seal.ts";
+import { createIntakeKey, type IntakeKey } from "../contract/seal.ts";
 
-/** A platform token, and which of the application's records it belongs to. */
-export interface StoredAccount {
+/** A platform token, and which of the application's connections it belongs to. */
+export interface StoredCredential {
   platform: string;
   token: string;
   /** The application's credential version, so stale reports are ignored. */
   version: number;
   storedAt: string;
 }
-/** What's left of a removed account: no token, only that it's gone. */
+/** What's left of a removed connection's token: only that it's gone. */
 interface Removed {
   removed: true;
   at: string;
@@ -38,10 +38,15 @@ const named = (name: string) => {
 
 export function createVault(directory: string) {
   mkdirSync(resolve(directory, "keys"), { recursive: true, mode: 0o700 });
+  // Tokens were kept under accounts/ before connections were named so.
+  const credentials = resolve(directory, "credentials");
+  const accounts = resolve(directory, "accounts");
+  if (existsSync(accounts) && !existsSync(credentials))
+    renameSync(accounts, credentials);
   const file = (name: string) =>
     resolve(directory, "keys", `${named(name)}.json`);
-  const accountFile = (id: string) =>
-    resolve(directory, "accounts", `${named(id)}.json`);
+  const credentialFile = (id: string) =>
+    resolve(credentials, `${named(id)}.json`);
   /** Written whole and renamed into place, so a crash never leaves half a file. */
   const write = (path: string, value: unknown, exclusive = false) => {
     const temporary = `${path}.${randomBytes(6).toString("hex")}.tmp`;
@@ -80,34 +85,28 @@ export function createVault(directory: string) {
       })();
       return intake;
     },
-    account(id: string): StoredAccount | undefined {
-      const known = read<StoredAccount | Removed>(accountFile(id));
+    credential(id: string): StoredCredential | undefined {
+      const known = read<StoredCredential | Removed>(credentialFile(id));
       return known && !("removed" in known) ? known : undefined;
     },
     /**
-     * Keeps a token unless a newer one is already kept or the account was
+     * Keeps a token unless a newer one is already kept or the connection was
      * removed, so a slow check can't bring back what came after it.
      * Says whether it was kept.
      */
-    storeAccount(id: string, account: StoredAccount): boolean {
-      const known = read<StoredAccount | Removed>(accountFile(id));
-      if (known && ("removed" in known || known.version > account.version))
+    storeCredential(id: string, credential: StoredCredential): boolean {
+      const known = read<StoredCredential | Removed>(credentialFile(id));
+      if (known && ("removed" in known || known.version > credential.version))
         return false;
-      mkdirSync(resolve(directory, "accounts"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      write(accountFile(id), account);
+      mkdirSync(credentials, { recursive: true, mode: 0o700 });
+      write(credentialFile(id), credential);
       return true;
     },
-    /** Forgets the token for good: the application never reuses an account id. */
-    forgetAccount(id: string) {
-      mkdirSync(resolve(directory, "accounts"), {
-        recursive: true,
-        mode: 0o700,
-      });
+    /** Forgets the token for good: the application never reuses a connection id. */
+    forgetCredential(id: string) {
+      mkdirSync(credentials, { recursive: true, mode: 0o700 });
       const removed: Removed = { removed: true, at: new Date().toISOString() };
-      write(accountFile(id), removed);
+      write(credentialFile(id), removed);
     },
   };
 }

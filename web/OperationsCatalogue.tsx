@@ -8,7 +8,7 @@ import type {
   OpsBatchView,
   OpsReadView,
   SealKey,
-} from "../shared/operations.ts";
+} from "../contract/operations.ts";
 import { api, ApiError } from "./ui.tsx";
 import { ago, BatchCard, forgetShownSecrets } from "./OperationsBatch.tsx";
 import { usePasskeys } from "./OperationsQueues.tsx";
@@ -20,7 +20,7 @@ type Listed = CatalogueSource & {
 };
 type Basket = {
   key: string;
-  connectionId: string;
+  resourceId: string;
   operation: string;
   title: string;
   input: Record<string, unknown>;
@@ -176,12 +176,12 @@ function Field({
 /** One operation, opened: its form, and a read's answer or a write's next step. */
 function OperationForm({
   project,
-  connectionId,
+  resourceId,
   op,
   add,
 }: {
   project: Project;
-  connectionId: string;
+  resourceId: string;
   op: OperationSpec;
   add: (input: Record<string, unknown>, reason?: string) => void;
 }) {
@@ -201,7 +201,7 @@ function OperationForm({
       let r = await api<OpsReadView>(
         `/projects/${project.id}/operations/reads`,
         "POST",
-        { connectionId, operation: op.id, input: inputOf(op.fields, values) },
+        { resourceId, operation: op.id, input: inputOf(op.fields, values) },
       );
       for (
         let tries = 0;
@@ -316,26 +316,25 @@ export function Catalogue({
   useEffect(() => forgetShownSecrets, []);
   const stamp = sources.map((s) => s.okAt).join();
   useEffect(() => {
-    void api<{ connections: Listed[] }>(
+    void api<{ resources: Listed[] }>(
       `/projects/${project.id}/operations/catalogue`,
     ).then(
       (value) => {
-        setListed(value.connections);
+        setListed(value.resources);
         setError("");
       },
       (e) => setError((e as Error).message),
     );
   }, [project.id, stamp]);
-  const refresh = (connectionId: string) =>
-    api(`/connections/${connectionId}/queues/refresh`, "POST").then(
-      changed,
-      (e) => setError((e as Error).message),
+  const refresh = (resourceId: string) =>
+    api(`/resources/${resourceId}/queues/refresh`, "POST").then(changed, (e) =>
+      setError((e as Error).message),
     );
-  const propose = async (connectionId: string) => {
-    const items = basket.filter((b) => b.connectionId === connectionId);
+  const propose = async (resourceId: string) => {
+    const items = basket.filter((b) => b.resourceId === resourceId);
     try {
       await api(`/projects/${project.id}/operations/batches`, "POST", {
-        connectionId,
+        resourceId,
         requestId: crypto.randomUUID(),
         items: items.map((b) => ({
           operation: b.operation,
@@ -343,7 +342,7 @@ export function Catalogue({
           ...(b.reason && { reason: b.reason }),
         })),
       });
-      setBasket((all) => all.filter((b) => b.connectionId !== connectionId));
+      setBasket((all) => all.filter((b) => b.resourceId !== resourceId));
       setError("");
       changed();
     } catch (e) {
@@ -355,14 +354,14 @@ export function Catalogue({
     ["proposed", "approved", "running"].includes(b.status),
   );
   const finished = batches.filter((b) => !waiting.includes(b));
-  const sealKeyOf = (connectionId: string) =>
-    listed?.find((c) => c.connectionId === connectionId)?.sealKey;
+  const sealKeyOf = (resourceId: string) =>
+    listed?.find((c) => c.resourceId === resourceId)?.sealKey;
   const card = (b: OpsBatchView) => (
     <BatchCard
       key={b.id}
       batch={b}
       passkeys={passkeys}
-      sealKey={sealKeyOf(b.connectionId)}
+      sealKey={sealKeyOf(b.resourceId)}
       open={open}
       changed={changed}
     />
@@ -374,7 +373,7 @@ export function Catalogue({
         const text = notice(source);
         return text ? (
           <p
-            key={source.connectionId}
+            key={source.resourceId}
             role="status"
             className="operations-banner"
           >
@@ -412,12 +411,10 @@ export function Catalogue({
                 .includes(words),
           );
           const groups = [...new Set(shown.map((op) => op.group ?? ""))];
-          const gathered = basket.filter(
-            (b) => b.connectionId === c.connectionId,
-          );
+          const gathered = basket.filter((b) => b.resourceId === c.resourceId);
           return (
             <section
-              key={c.connectionId}
+              key={c.resourceId}
               className="operations-queue"
               aria-label={`Actions of ${c.name}`}
             >
@@ -429,7 +426,7 @@ export function Catalogue({
                 <div className="operations-actions">
                   <button
                     type="button"
-                    onClick={() => void refresh(c.connectionId)}
+                    onClick={() => void refresh(c.resourceId)}
                   >
                     Refresh
                   </button>
@@ -447,7 +444,7 @@ export function Catalogue({
                     {shown
                       .filter((op) => (op.group ?? "") === group)
                       .map((op) => {
-                        const key = `${c.connectionId}\u0000${op.id}`;
+                        const key = `${c.resourceId}\u0000${op.id}`;
                         return (
                           <li key={op.id}>
                             <div className="operations-row">
@@ -486,14 +483,14 @@ export function Catalogue({
                             {opened === key && !op.unavailable && (
                               <OperationForm
                                 project={project}
-                                connectionId={c.connectionId}
+                                resourceId={c.resourceId}
                                 op={op}
                                 add={(input, reason) =>
                                   setBasket((all) => [
                                     ...all,
                                     {
                                       key: crypto.randomUUID(),
-                                      connectionId: c.connectionId,
+                                      resourceId: c.resourceId,
                                       operation: op.id,
                                       title: op.title,
                                       input,
@@ -544,7 +541,7 @@ export function Catalogue({
                     <button
                       type="button"
                       className="primary"
-                      onClick={() => void propose(c.connectionId)}
+                      onClick={() => void propose(c.resourceId)}
                     >
                       Review {gathered.length}{" "}
                       {gathered.length === 1 ? "write" : "writes"}

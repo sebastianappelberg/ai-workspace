@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test, expect } from "./fixtures.ts";
-import { createPasskeys } from "../../server/runner-passkeys.ts";
-import { runPasskey } from "../../server/runner-core.ts";
-import { runnerProtocol } from "../../server/runner-protocol.ts";
-import { applyStatement } from "../../shared/operations.ts";
+import { createPasskeys } from "../../runner/passkeys.ts";
+import { runPasskey } from "../../runner/adapters/passkeys.ts";
+import { runnerProtocol } from "../../contract/runner-protocol.ts";
+import { applyStatement } from "../../contract/approvals.ts";
 import {
   bodyHash,
   openValue,
@@ -37,13 +37,13 @@ test("operations actions: a read runs from its form, and a passkey applies write
     await expect
       .poll(
         async () => {
-          const { work } = await (
+          const { jobs } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
               data: { protocol: runnerProtocol, capacity: 32 },
             })
           ).json();
-          claimed.push(...work);
+          claimed.push(...jobs);
           return claimed.some(match);
         },
         { timeout: 15_000 },
@@ -51,8 +51,12 @@ test("operations actions: a read runs from its form, and a passkey applies write
       .toBe(true);
     return claimed.splice(claimed.findIndex(match), 1)[0];
   };
-  const report = (path: string, body: object) =>
-    request.post(`/api/runner${path}/report`, { headers: runner, data: body });
+  /** Reports a job's output, as the runner does. */
+  const report = (job: any, output: object) =>
+    request.post(`/api/runner/jobs/${job.id}/report`, {
+      headers: runner,
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
+    });
   try {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("WebAuthn.enable");
@@ -91,14 +95,9 @@ test("operations actions: a read runs from its form, and a passkey applies write
         },
       )
     ).json();
-    const mine = (kind: string) => (w: any) =>
-      w.connectionId === made.id && w.kind === kind;
-    const reportConnection = (work: any, body: object) =>
-      report(`/connections/${work.connectionId}`, {
-        kind: work.kind,
-        leaseToken: work.leaseToken,
-        ...body,
-      });
+    const mine = (operation: string) => (w: any) =>
+      w.id === `resource:${made.id}` && w.operation === operation;
+    const reportConnection = report;
     await reportConnection(await claim(mine("key")), {
       publicKey: "Q".repeat(43),
       keyId: "kid-q",
@@ -129,11 +128,11 @@ test("operations actions: a read runs from its form, and a passkey applies write
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("region", { name: "Passkeys" });
     await settings.getByRole("button", { name: "Add passkey" }).click();
-    const enrolling = await claim((w) => w.kind === "passkey");
-    await report(`/passkeys/${enrolling.requestId}`, {
-      ...runPasskey(enrolling, passkeys),
-      leaseToken: enrolling.leaseToken,
-    });
+    const enrolling = await claim((w) => w.adapter === "passkeys");
+    await report(
+      enrolling,
+      runPasskey(enrolling.operation, enrolling.input, passkeys),
+    );
     await expect(
       settings
         .getByRole("list", { name: "Enrolled passkeys" })
@@ -169,10 +168,12 @@ test("operations actions: a read runs from its form, and a passkey applies write
     const search = actions.getByRole("form", { name: "Search notes" });
     await search.getByLabel(/^q/).fill("kant");
     await search.getByRole("button", { name: "Run" }).click();
-    const read = await claim((w) => w.kind === "read");
-    expect([read.operation, read.query]).toEqual(["notes.search", "q=kant"]);
-    await report(`/reads/${read.readId}`, {
-      leaseToken: read.leaseToken,
+    const read = await claim((w) => w.operation === "read");
+    expect([read.input.operation, read.input.query]).toEqual([
+      "notes.search",
+      "q=kant",
+    ]);
+    await report(read, {
       outcome: "ok",
       output: { notes: ["Kant lecture, room 3"] },
     });
@@ -220,7 +221,8 @@ test("operations actions: a read runs from its form, and a passkey applies write
 
     // The runner verifies the exact bodies, which carry the password sealed to
     // the app: the app's key opens it, and nothing on the way saw it.
-    const work = await claim((w) => w.kind === "batch");
+    const job = await claim((w) => w.operation === "apply");
+    const work = job.input;
     const statement = applyStatement({
       batchId: work.batchId,
       baseUrl: work.baseUrl,
@@ -249,24 +251,21 @@ test("operations actions: a read runs from its form, and a passkey applies write
     ).toBe(password);
     expect(createBody.input).not.toHaveProperty("recovery");
     // The token goes back sealed to this device's one-time key.
-    await report(`/batches/${work.batchId}`, {
-      leaseToken: work.leaseToken,
+    await report(job, {
       kind: "item",
       index: 0,
       status: "done",
       message: "Account maria created.",
       output: { id: 1 },
     });
-    await report(`/batches/${work.batchId}`, {
-      leaseToken: work.leaseToken,
+    await report(job, {
       kind: "item",
       index: 1,
       status: "done",
       output: { id: 7 },
       sealed: { token: sealValue(mintBody.seal, "tok_live_42") },
     });
-    await report(`/batches/${work.batchId}`, {
-      leaseToken: work.leaseToken,
+    await report(job, {
       kind: "finished",
       outcome: "ok",
     });

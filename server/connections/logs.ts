@@ -4,14 +4,16 @@
 // runs on the application's event loop, so reads are indexed and bounded, and
 // large deletions happen in small batches.
 import { DatabaseSync } from "node:sqlite";
+import { restoreColumn } from "./schema.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { redact, secretKey } from "./domain-error.ts";
+import { redact } from "../../contract/redact.ts";
+import { secretKey } from "../../contract/redact.ts";
 import {
   logFloors,
   type LogLine,
   type LogSeverity,
-} from "../shared/operations.ts";
+} from "../../contract/operations.ts";
 
 export const logRetentionMs = 14 * 24 * 60 * 60_000;
 export const logCapBytes = 1024 * 1024 * 1024;
@@ -37,7 +39,7 @@ export interface LogQuery {
 type Row = Record<string, any>;
 const line = (r: Row): LogLine => ({
   id: Number(r.id),
-  connectionId: String(r.connection_id),
+  resourceId: String(r.connection_id),
   time: String(r.time),
   severity: Number(r.severity),
   ...(r.severity_text && { severityText: String(r.severity_text) }),
@@ -61,9 +63,9 @@ const safeAttributes = (attributes: Record<string, string>) =>
     ),
   );
 /** One word for the search index, so a search only ever walks its own lines. */
-const scopeOf = (connectionId: string) =>
-  `c${connectionId.replace(/[^\p{L}\p{N}]/gu, "")}`;
-const scopeQuery = (connectionId: string) => `scope:"${scopeOf(connectionId)}"`;
+const scopeOf = (resourceId: string) =>
+  `c${resourceId.replace(/[^\p{L}\p{N}]/gu, "")}`;
+const scopeQuery = (resourceId: string) => `scope:"${scopeOf(resourceId)}"`;
 /**
  * The owner's words as a search: every word must appear, each matching as a
  * prefix, and "quoted words" together. Nothing they type is search syntax.
@@ -85,8 +87,11 @@ export class OperationsLogs {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    this.db.exec(
+      "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+    );
+    restoreColumn(this.db);
     this.db.exec(`
-      PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS log_lines(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         connection_id TEXT NOT NULL,
@@ -123,24 +128,24 @@ export class OperationsLogs {
     }
   }
   /** Where to carry on from; kept with the lines, so the two can't disagree. */
-  cursor(connectionId: string): string | undefined {
+  cursor(resourceId: string): string | undefined {
     const row = this.db
       .prepare("SELECT cursor FROM log_cursors WHERE connection_id=?")
-      .get(connectionId);
+      .get(resourceId);
     return row ? String(row.cursor) : undefined;
   }
   /** Starts over, for a connection now pointing somewhere else. */
-  resetCursor(connectionId: string) {
+  resetCursor(resourceId: string) {
     this.db
       .prepare("DELETE FROM log_cursors WHERE connection_id=?")
-      .run(connectionId);
+      .run(resourceId);
   }
   /**
    * Records one page and the cursor after it, all or nothing. Returns how many
    * lines were new: a page sent twice records nothing twice.
    */
   add(
-    connectionId: string,
+    resourceId: string,
     page: { lines: CollectedLine[]; gap?: boolean },
     at = new Date().toISOString(),
   ): number {
@@ -151,17 +156,17 @@ export class OperationsLogs {
     const search = this.db.prepare(
       "INSERT INTO log_search(rowid,scope,body,attributes) VALUES(?,?,?,?)",
     );
-    const scope = scopeOf(connectionId);
+    const scope = scopeOf(resourceId);
     return this.transaction(() => {
       const known = this.db
         .prepare("SELECT cursor,time FROM log_cursors WHERE connection_id=?")
-        .get(connectionId);
+        .get(resourceId);
       const first = page.lines[0];
       // A gap only means something when there was a place to resume from. It
       // has the top severity, so filters keep it in view.
       if (page.gap && known)
         insert.run(
-          connectionId,
+          resourceId,
           `gap:${first?.cursor ?? at}`,
           first?.time ?? at,
           at,
@@ -177,7 +182,7 @@ export class OperationsLogs {
         const body = redact(l.body);
         const attributes = l.attributes ? safeAttributes(l.attributes) : null;
         const { changes, lastInsertRowid } = insert.run(
-          connectionId,
+          resourceId,
           l.cursor,
           l.time,
           at,
@@ -198,9 +203,9 @@ export class OperationsLogs {
           .prepare(
             `INSERT INTO log_cursors VALUES(?,?,?) ON CONFLICT(connection_id) DO UPDATE SET cursor=excluded.cursor,time=excluded.time`,
           )
-          .run(connectionId, last.cursor, last.time);
+          .run(resourceId, last.cursor, last.time);
       // Nothing left to resume from: start from whatever the app next holds.
-      else if (page.gap) this.resetCursor(connectionId);
+      else if (page.gap) this.resetCursor(resourceId);
       return added;
     });
   }
@@ -209,20 +214,20 @@ export class OperationsLogs {
    * ago doesn't walk everything newer. Ids follow arrival and times follow the
    * app's clock, so a line whose clock jumped can fall outside its range.
    */
-  private bounds(connectionId: string, from?: string, to?: string) {
+  private bounds(resourceId: string, from?: string, to?: string) {
     const edge = (kind: "MIN" | "MAX", time: string) => {
       const [compare, order] = kind === "MAX" ? ["<=", "DESC"] : [">=", "ASC"];
       const nearest = this.db
         .prepare(
           `SELECT time FROM log_lines INDEXED BY log_identity WHERE connection_id=? AND time${compare}? ORDER BY time ${order} LIMIT 1`,
         )
-        .get(connectionId, time);
+        .get(resourceId, time);
       if (!nearest) return undefined;
       const row = this.db
         .prepare(
           `SELECT ${kind}(id) id FROM log_lines INDEXED BY log_identity WHERE connection_id=? AND time=?`,
         )
-        .get(connectionId, String(nearest.time));
+        .get(resourceId, String(nearest.time));
       return Number(row!.id);
     };
     const low = from ? edge("MIN", from) : undefined;
@@ -232,8 +237,8 @@ export class OperationsLogs {
       high: high ?? (to ? -Infinity : Number.MAX_SAFE_INTEGER),
     };
   }
-  private queryOne(connectionId: string, b: LogQuery, limit: number): Row[] {
-    const { low, high } = this.bounds(connectionId, b.from, b.to);
+  private queryOne(resourceId: string, b: LogQuery, limit: number): Row[] {
+    const { low, high } = this.bounds(resourceId, b.from, b.to);
     if (low > high) return [];
     // Inclusive ids that can match; the tail reads upward, everything else down.
     const least = Math.max(low, b.after === undefined ? 0 : b.after + 1);
@@ -259,10 +264,10 @@ export class OperationsLogs {
            ORDER BY log_search.rowid ${direction} LIMIT ?`,
         )
         .all(
-          `${scopeQuery(connectionId)} AND ${terms}`,
+          `${scopeQuery(resourceId)} AND ${terms}`,
           least,
           most,
-          connectionId,
+          resourceId,
           ...timeValues,
           limit,
         );
@@ -272,19 +277,19 @@ export class OperationsLogs {
         `SELECT l.* FROM log_lines l WHERE l.connection_id=? AND l.id>=? AND l.id<=? ${floor} ${times}
          ORDER BY l.id ${direction} LIMIT ?`,
       )
-      .all(connectionId, least, most, ...timeValues, limit);
+      .all(resourceId, least, most, ...timeValues, limit);
   }
   /**
    * A page of the named connections' lines, oldest first. `more` means there
    * are lines beyond it: older, or newer for a live tail.
    */
   query(
-    connectionIds: string[],
+    resourceIds: string[],
     b: LogQuery,
   ): { lines: LogLine[]; more: boolean } {
     const limit = Math.min(Math.max(b.limit ?? 200, 1), 500);
     const upward = b.after !== undefined;
-    const rows = connectionIds
+    const rows = resourceIds
       .flatMap((id) => this.queryOne(id, b, limit + 1))
       .sort((x, y) =>
         upward ? Number(x.id) - Number(y.id) : Number(y.id) - Number(x.id),
@@ -296,12 +301,12 @@ export class OperationsLogs {
     };
   }
   /** Stops showing a removed connection's lines at once; `sweep` removes them. */
-  forget(connectionId: string) {
+  forget(resourceId: string) {
     this.transaction(() => {
       this.db
         .prepare("INSERT OR IGNORE INTO log_forgotten VALUES(?)")
-        .run(connectionId);
-      this.resetCursor(connectionId);
+        .run(resourceId);
+      this.resetCursor(resourceId);
     });
     this.sweepSoon();
   }

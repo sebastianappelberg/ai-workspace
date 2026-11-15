@@ -1,0 +1,151 @@
+// Module boundaries, as an allowlist: each module lists what it may import and
+// anything else fails. This is what lets the runner and the connections module
+// move to their own servers by changing only their wiring.
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { builtinModules } from "node:module";
+import { dirname, relative, resolve, sep } from "node:path";
+import test from "node:test";
+
+const root = resolve(import.meta.dirname, "..");
+const posix = (path: string) => path.split(sep).join("/");
+
+/** The published workbench-ops/1 kit: dependency-free, part of the contract. */
+const opsKit = "docs/operations/check.mjs";
+
+interface Module {
+  /** Its files: a directory (ending in "/") or single files. */
+  files: string[];
+  /** Repository paths, directories ending in "/", its files may import. */
+  imports: string[];
+  /** npm packages its files may import. Node's built-ins are always allowed. */
+  packages: string[];
+  /**
+   * What code outside it (other than tests) may import: "all", or nothing.
+   * A module with a public entry lists that file.
+   */
+  exposes: "all" | string[];
+}
+
+const modules: Record<string, Module> = {
+  // Schemas and statements only, shared by every side, depending on nothing.
+  contract: {
+    files: ["contract/", opsKit],
+    imports: ["contract/", opsKit],
+    packages: ["zod"],
+    exposes: "all",
+  },
+  // The operations runner: a separate service that speaks only the contract.
+  runner: {
+    files: ["runner/"],
+    imports: ["runner/", "contract/", opsKit],
+    packages: ["zod"],
+    exposes: [],
+  },
+  // The connections module: hosted by the application, reached only through
+  // its entry, and reaching its host only through its ports. The lease helper
+  // is a dependency-free library it uses.
+  connections: {
+    files: ["server/connections/"],
+    imports: ["server/connections/", "contract/", opsKit, "server/leases.ts"],
+    packages: ["zod"],
+    exposes: ["server/connections/index.ts"],
+  },
+  // The lease helper, a library the connections module uses: it must stay
+  // free of the application to go along with it.
+  leases: {
+    files: ["server/leases.ts"],
+    imports: ["server/leases.ts", "contract/"],
+    packages: [],
+    exposes: "all",
+  },
+};
+
+const sourceFile = /\.(?:tsx?|mjs)$/;
+const inside = (path: string, entries: string[]) =>
+  entries.some((entry) =>
+    entry.endsWith("/") ? path.startsWith(entry) : path === entry,
+  );
+function filesOf(entries: string[]) {
+  return entries.flatMap((entry) =>
+    entry.endsWith("/")
+      ? readdirSync(resolve(root, entry), { recursive: true, encoding: "utf8" })
+          .filter((name) => sourceFile.test(name))
+          .map((name) => posix(entry + name))
+      : [entry],
+  );
+}
+/** Every module specifier a file names: static, re-exported or dynamic. */
+function specifiers(file: string) {
+  const source = readFileSync(resolve(root, file), "utf8");
+  return [
+    ...source.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g),
+  ].map((match) => match[1]);
+}
+const resolved = (file: string, specifier: string) =>
+  posix(relative(root, resolve(root, dirname(file), specifier)));
+const packageOf = (specifier: string) =>
+  specifier.startsWith("@")
+    ? specifier.split("/").slice(0, 2).join("/")
+    : specifier.split("/")[0];
+const builtin = (specifier: string) =>
+  specifier.startsWith("node:") || builtinModules.includes(specifier);
+
+/** Each import a module's files make that its allowlist doesn't cover. */
+function violations(name: string) {
+  const module = modules[name];
+  const found: string[] = [];
+  for (const file of filesOf(module.files))
+    for (const specifier of specifiers(file)) {
+      if (specifier.startsWith(".")) {
+        const target = resolved(file, specifier);
+        if (!inside(target, module.imports))
+          found.push(`${file} imports ${target}`);
+      } else if (
+        !builtin(specifier) &&
+        !module.packages.includes(packageOf(specifier))
+      )
+        found.push(`${file} imports the package ${specifier}`);
+    }
+  return found;
+}
+
+for (const name of Object.keys(modules))
+  test(`${name} imports only what its allowlist names`, () => {
+    assert.ok(filesOf(modules[name].files).length > 0);
+    assert.deepEqual(violations(name), []);
+  });
+
+test("code outside a module reaches it only through what it exposes", () => {
+  const owned = Object.values(modules).flatMap((module) => module.files);
+  const found: string[] = [];
+  for (const file of filesOf(["server/", "shared/", "web/", "scripts/"])) {
+    if (inside(file, owned)) continue;
+    for (const specifier of specifiers(file)) {
+      if (!specifier.startsWith(".")) continue;
+      const target = resolved(file, specifier);
+      for (const [name, module] of Object.entries(modules))
+        if (
+          inside(target, module.files) &&
+          module.exposes !== "all" &&
+          !module.exposes.includes(target)
+        )
+          found.push(`${file} reaches into ${name}: ${target}`);
+    }
+  }
+  assert.deepEqual(found, []);
+});
+
+test("the allowlist catches an import it doesn't name", () => {
+  const module = modules.runner;
+  const saved = module.imports;
+  module.imports = ["runner/"];
+  try {
+    assert.ok(
+      violations("runner").some((line) => line.includes("contract/")),
+      "Narrowing the runner's allowlist reports its contract imports",
+    );
+  } finally {
+    module.imports = saved;
+  }
+});

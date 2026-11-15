@@ -24,7 +24,7 @@
     "test:containers": "node --import tsx --test --test-concurrency=1 tests/containers/*.test.ts",
     "test:operations": "node --import tsx scripts/test-operations.ts",
     "check": "tsc --noEmit",
-    "format": "prettier --write server shared web tests *.ts package.json tsconfig.json index.html"
+    "format": "prettier --write server shared contract runner web tests *.ts package.json tsconfig.json index.html"
   },
   "dependencies": {
     "@codemirror/lang-javascript": "^6.2.5",

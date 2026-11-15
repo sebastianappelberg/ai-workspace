@@ -1,6 +1,6 @@
 import { test, expect } from "./fixtures.ts";
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { runnerProtocol } from "../../server/runner-protocol.ts";
+import { runnerProtocol, type Job } from "../../contract/runner-protocol.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
 
@@ -6972,35 +6972,32 @@ test("operations logs: read, search, follow live and stay honest through an outa
     await expect
       .poll(
         async () => {
-          const { work } = await (
+          const { jobs } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
               data: { protocol: runnerProtocol, capacity: 32 },
             })
           ).json();
-          claimed.push(...work);
+          claimed.push(...jobs);
           return claimed.some(
-            (w) => w.connectionId === connectionId && w.kind === kind,
+            (w) => w.id === `resource:${resourceId}` && w.operation === kind,
           );
         },
         { timeout: 15_000 },
       )
       .toBe(true);
     const at = claimed.findIndex(
-      (w) => w.connectionId === connectionId && w.kind === kind,
+      (w) => w.id === `resource:${resourceId}` && w.operation === kind,
     );
     return claimed.splice(at, 1)[0];
   };
-  const claimed: { connectionId: string; leaseToken: string; kind: string }[] =
-    [];
-  let connectionId = "";
-  const report = (
-    work: { connectionId: string; leaseToken: string; kind: string },
-    body: object,
-  ) =>
-    request.post(`/api/runner/connections/${work.connectionId}/report`, {
+  const claimed: Job[] = [];
+  let resourceId = "";
+  /** Reports a job's output, as the runner does. */
+  const report = (job: Job, output: object) =>
+    request.post(`/api/runner/jobs/${job.id}/report`, {
       headers: runner,
-      data: { kind: work.kind, leaseToken: work.leaseToken, ...body },
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
     });
   const contract = (capabilities: string[]) => ({
     outcome: "ok",
@@ -7031,7 +7028,7 @@ test("operations logs: read, search, follow live and stay honest through an outa
       data: { requestId: "logbook", baseUrl: "https://logbook.example/ops" },
     })
   ).json();
-  connectionId = made.id;
+  resourceId = made.id;
   await report(await claim("key"), {
     publicKey: "L".repeat(43),
     keyId: "kid-l",
@@ -7046,7 +7043,7 @@ test("operations logs: read, search, follow live and stay honest through an outa
   ).toBeHidden();
 
   // The app deploys them: the next check notices, and the view appears.
-  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await request.post(`/api/resources/${resourceId}/test`, { headers });
   await report(await claim("conformance"), contract(["health", "logs"]));
   await report(await claim("health"), { outcome: "ok", status: "pass" });
   const views = panel.getByRole("navigation", { name: "Operations views" });
@@ -7161,12 +7158,12 @@ test("operations logs: read, search, follow live and stay honest through an outa
     report(work, { outcome: "unreachable", message: "connect ECONNREFUSED" });
   await fail(await claim("logs"));
   // The check that brings an app back also makes its logs due at once.
-  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await request.post(`/api/resources/${resourceId}/test`, { headers });
   await report(await claim("conformance"), {
     ...contract(["health", "logs"]),
     problems: ["GET /health answered HTTP 502 to a valid token."],
   });
-  await request.post(`/api/connections/${connectionId}/test`, { headers });
+  await request.post(`/api/resources/${resourceId}/test`, { headers });
   await report(await claim("conformance"), contract(["health", "logs"]));
   await report(await claim("health"), { outcome: "ok", status: "pass" });
   await fail(await claim("logs"));
@@ -7224,14 +7221,12 @@ test("operations shows a project's production health, with no token anywhere", a
           data: { protocol: runnerProtocol, capacity: 4 },
         })
       ).json()
-    ).work;
-  const report = (
-    work: { connectionId: string; leaseToken: string; kind: string },
-    body: object,
-  ) =>
-    request.post(`/api/runner/connections/${work.connectionId}/report`, {
+    ).jobs;
+  /** Reports a job's output, as the runner does. */
+  const report = (job: Job, output: object) =>
+    request.post(`/api/runner/jobs/${job.id}/report`, {
       headers: runner,
-      data: { kind: work.kind, leaseToken: work.leaseToken, ...body },
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
     });
   await page.goto("/");
   await page
@@ -7256,13 +7251,13 @@ test("operations shows a project's production health, with no token anywhere", a
     .getByLabel("Address to check")
     .fill("https://almanac.example/healthz");
   await panel.getByRole("button", { name: "Add site check" }).click();
-  const connections = panel.getByRole("list", { name: "Connections" });
+  const connections = panel.getByRole("list", { name: "Resources" });
   await expect(connections).toContainText("almanac.example");
   await expect(panel.getByLabel("Address to check")).toBeHidden();
 
   // The runner reports: the signal shows what it saw and when.
   const [work] = await claim();
-  expect(work.kind).toBe("probe");
+  expect(work.operation).toBe("probe");
   await report(work, {
     ok: true,
     status: 200,
@@ -7288,9 +7283,7 @@ test("operations shows a project's production health, with no token anywhere", a
   await expect(
     panel.getByRole("button", { name: "Make operable" }),
   ).toBeHidden();
-  const keyWork = (await claim()).find(
-    (w: { kind: string }) => w.kind === "key",
-  );
+  const keyWork = (await claim()).find((w: Job) => w.operation === "key");
   await report(keyWork, { publicKey: "A".repeat(43), keyId: "kid-1" });
   await expect(connections).toContainText("Waiting for the deploy", {
     timeout: 15_000,
@@ -7309,9 +7302,7 @@ test("operations shows a project's production health, with no token anywhere", a
     .fill("https://almanac.example/ops");
   await app.getByRole("button", { name: "Save" }).click();
   await expect(app).toContainText("https://almanac.example/ops");
-  const check = (await claim()).find(
-    (w: { kind: string }) => w.kind === "conformance",
-  );
+  const check = (await claim()).find((w: Job) => w.operation === "conformance");
   await report(check, {
     outcome: "ok",
     reachable: true,
@@ -7325,11 +7316,9 @@ test("operations shows a project's production health, with no token anywhere", a
   ).toContainText("expired token", { timeout: 15_000 });
 
   // Fixed and live: it connects with no owner step.
-  await app.getByRole("button", { name: "Test connection" }).click();
-  await expect(app.getByRole("button", { name: "Testing…" })).toBeVisible();
-  const again = (await claim()).find(
-    (w: { kind: string }) => w.kind === "conformance",
-  );
+  await app.getByRole("button", { name: "Check now" }).click();
+  await expect(app.getByRole("button", { name: "Checking…" })).toBeVisible();
+  const again = (await claim()).find((w: Job) => w.operation === "conformance");
   await report(again, {
     outcome: "ok",
     reachable: true,
@@ -7339,9 +7328,7 @@ test("operations shows a project's production health, with no token anywhere", a
   await expect(app).toContainText("Connected", { timeout: 15_000 });
   await expect(app).toContainText("Passed the contract check");
   await expect(app).toContainText("almanac b7");
-  const health = (await claim()).find(
-    (w: { kind: string }) => w.kind === "health",
-  );
+  const health = (await claim()).find((w: Job) => w.operation === "health");
   await report(health, {
     outcome: "ok",
     status: "pass",
@@ -7352,12 +7339,10 @@ test("operations shows a project's production health, with no token anywhere", a
   // A refused signature blocks that app's signals and says why.
   const refused = (
     await (await request.get(`/api/projects/${created.id}/operations`)).json()
-  ).connections.find(
-    (c: { provider: string }) => c.provider === "ops-contract",
-  );
-  await request.post(`/api/connections/${refused.id}/test`, { headers });
+  ).resources.find((c: { adapter: string }) => c.adapter === "ops-app");
+  await request.post(`/api/resources/${refused.id}/test`, { headers });
   const conformance = (await claim()).find(
-    (w: { kind: string }) => w.kind === "conformance",
+    (w: Job) => w.operation === "conformance",
   );
   await report(conformance, {
     outcome: "unauthorized",
@@ -7391,9 +7376,7 @@ test("operations shows a project's production health, with no token anywhere", a
 
   // It works on a phone-width screen with nothing cut off.
   await page.setViewportSize({ width: 390, height: 800 });
-  await expect(
-    app.getByRole("button", { name: "Test connection" }),
-  ).toBeVisible();
+  await expect(app.getByRole("button", { name: "Check now" })).toBeVisible();
   const overflow = await panel.evaluate(
     (el) => el.scrollWidth - el.clientWidth,
   );
@@ -7879,7 +7862,7 @@ test("automation: Operations opens in one paint, with room between its sections"
       panel.getByRole("region", { name: "Automations" }),
     ).toBeVisible();
     await expect(
-      panel.getByRole("region", { name: "Connections" }),
+      panel.getByRole("region", { name: "Resources" }),
     ).toBeVisible();
     const shown = await page.evaluate(
       () => (window as unknown as { shown: string[] }).shown,

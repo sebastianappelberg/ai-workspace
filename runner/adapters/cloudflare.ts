@@ -1,73 +1,26 @@
-// Hosting platforms, as the runner reaches them. Each platform is one module
-// behind the same small interface: how to sign a request, how to list what a
-// token can see, and how to collect one resource's deployments and build logs.
-// Only named fields leave here: a platform's build settings, environment
-// variables and personal data are never read into a report.
-import { redact } from "./domain-error.ts";
-import { guardedFetch, type EgressOptions } from "./runner-egress.ts";
-import type {
-  PlatformResourceReport,
-  ResourceAddress,
-} from "./runner-protocol.ts";
+// Cloudflare: Pages projects and Workers, read with a user token. Only named
+// fields leave here: build settings, environment variables and personal data
+// are never read into a report.
+import { redact } from "../../contract/redact.ts";
+import type { PlatformResourceReport } from "../../contract/runner-protocol.ts";
 import {
   buildDeploymentId,
   type Deployment,
   type DeploymentStatus,
   type PlatformArea,
   type PlatformDomain,
-} from "../shared/platforms.ts";
+} from "../../contract/platforms.ts";
+import { PlatformError, type Platform, type PlatformApi } from "./token.ts";
 
-export class PlatformError extends Error {
-  constructor(
-    readonly outcome: "unauthorized" | "unreachable" | "invalid" | "not_found",
-    message: string,
-    /** Refused for one area only, such as builds; the rest still works. */
-    readonly area?: PlatformArea,
-  ) {
-    super(message);
-  }
-}
-export interface PlatformApi {
-  /** A GET to the platform's API, answering its parsed body. */
-  get(path: string, query?: Record<string, string>): Promise<any>;
-}
-export interface Discovery {
-  accounts: { id: string; name: string }[];
-  proven: PlatformArea[];
-  missing: PlatformArea[];
-  complete: PlatformArea[];
-  resources: PlatformResourceReport[];
-}
-export interface Collected {
-  deployments: Deployment[];
-  live?: string;
-  domains?: PlatformDomain[];
-  missing: PlatformArea[];
-}
-export interface Platform {
-  id: string;
-  /** Its API's address; only a test may point it elsewhere. */
-  apiBase: string;
-  /** Headers that authenticate a request with the token. */
-  authorize(token: string): Record<string, string>;
-  /** Raises `unauthorized` when the platform no longer accepts the token. */
-  verify(api: PlatformApi): Promise<{ id: string; name: string }[]>;
-  discover(api: PlatformApi): Promise<Discovery>;
-  collect(api: PlatformApi, address: ResourceAddress): Promise<Collected>;
-  buildLog(
-    api: PlatformApi,
-    address: ResourceAddress,
-    deploymentId: string,
-    build?: string,
-  ): Promise<{
-    lines: { ts?: string; line: string }[];
-    /** Its start was left out to keep the last lines. */
-    truncated?: boolean;
-    /** The platform had more than was read, so its end may be missing. */
-    incomplete?: boolean;
-  }>;
-}
-
+/** Areas of Cloudflare's API, for telling the owner what a token can't read. */
+const areaOf = (path: string): PlatformArea | undefined =>
+  /\/builds\//.test(path)
+    ? "builds"
+    : /\/workers\//.test(path)
+      ? "workers"
+      : /\/pages\//.test(path)
+        ? "pages"
+        : undefined;
 const clip = (value: unknown, max: number) =>
   typeof value === "string" && value ? redact(value).slice(0, max) : undefined;
 const time = (value: unknown) =>
@@ -286,8 +239,11 @@ async function workerBuilds(
 
 export const cloudflare: Platform = {
   id: "cloudflare",
+  name: "Cloudflare",
+  auth: "token",
   apiBase: "https://api.cloudflare.com/client/v4",
   authorize: (token) => ({ Authorization: `Bearer ${token}` }),
+  areaOf: (path) => areaOf(path),
   async verify(api) {
     const verified = await api.get("/user/tokens/verify");
     if (verified?.result?.status && verified.result.status !== "active")
@@ -303,7 +259,7 @@ export const cloudflare: Platform = {
           : [],
     );
   },
-  async discover(api) {
+  async resources(api) {
     const accounts = await this.verify(api);
     const proven = new Set<PlatformArea>(),
       missing = new Set<PlatformArea>(),
@@ -793,82 +749,3 @@ export const cloudflare: Platform = {
     };
   },
 };
-
-/** Areas of Cloudflare's API, for telling the owner what a token can't read. */
-const areaOf = (path: string): PlatformArea | undefined =>
-  /\/builds\//.test(path)
-    ? "builds"
-    : /\/workers\//.test(path)
-      ? "workers"
-      : /\/pages\//.test(path)
-        ? "pages"
-        : undefined;
-/** A platform's API with one token, through the egress guard. */
-export function platformApi(
-  platform: Platform,
-  token: string,
-  egress: EgressOptions,
-  apiBase = platform.apiBase,
-): PlatformApi {
-  const fetcher = guardedFetch({ ...egress, maxBytes: 5 * 1024 * 1024 });
-  return {
-    async get(path, query) {
-      const url = new URL(`${apiBase.replace(/\/+$/, "")}${path}`);
-      for (const [k, v] of Object.entries(query ?? {}))
-        url.searchParams.set(k, v);
-      let response: Response;
-      try {
-        response = await fetcher(url.toString(), {
-          headers: { Accept: "application/json", ...platform.authorize(token) },
-        });
-      } catch (error) {
-        throw new PlatformError(
-          "unreachable",
-          redact(String((error as Error)?.message ?? error)).slice(0, 500),
-        );
-      }
-      let body: any;
-      try {
-        body = JSON.parse(await response.text());
-      } catch {}
-      const said =
-        Array.isArray(body?.errors) &&
-        typeof body.errors[0]?.message === "string"
-          ? `: ${redact(body.errors[0].message).slice(0, 300)}`
-          : "";
-      if (response.status === 401)
-        throw new PlatformError(
-          "unauthorized",
-          `${platformLabel(platform)} no longer accepts the token${said}`,
-        );
-      if (response.status === 403) {
-        const area = areaOf(path);
-        // Refused everywhere means the token is no good at all.
-        if (!area)
-          throw new PlatformError(
-            "unauthorized",
-            `${platformLabel(platform)} refused the token${said}`,
-          );
-        throw new PlatformError(
-          "invalid",
-          `The token can't read ${area}${said}`,
-          area,
-        );
-      }
-      if (response.status === 404)
-        throw new PlatformError(
-          "not_found",
-          `Not found on ${platformLabel(platform)}${said}`,
-        );
-      if (response.status >= 400 || body === undefined)
-        throw new PlatformError(
-          "unreachable",
-          `${platformLabel(platform)} answered HTTP ${response.status}${said}`,
-        );
-      return body;
-    },
-  };
-}
-const platformLabel = (p: Platform) =>
-  p.id === "cloudflare" ? "Cloudflare" : p.id;
-export const platforms: Record<string, Platform> = { cloudflare };

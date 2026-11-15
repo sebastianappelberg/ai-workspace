@@ -2,40 +2,38 @@
 // keeps the records and checks what it can; the runner checks the owner's
 // passkey over exactly what it would send before sending anything, so a batch
 // the application alone marked approved never runs.
+import { keyNameOf, projectResources } from "./links.ts";
 import { z } from "zod";
-import { Store, entity, now } from "./store.ts";
-import { Domain, DomainError, ensure, redact } from "./domain.ts";
+import { DomainError, ensure } from "../../contract/errors.ts";
+import { redact } from "../../contract/redact.ts";
+import { entity, now, projectOf, type Ports } from "./ports.ts";
 import {
   grantLease,
   leaseExpired,
   releasedLease,
   renewLease,
   requireLease,
-} from "./leases.ts";
-import type { OperationsData } from "./operations-data.ts";
+} from "../leases.ts";
+import type { OperationsData } from "./data.ts";
+import { jobId, type Leased } from "./jobs.ts";
 import type { ProjectOperations } from "./project-operations.ts";
-import type { PlatformOperations } from "./operations-platforms.ts";
-import type { OperationsReads } from "./operations-reads.ts";
 import {
   inputProblems,
   isX25519,
   sealedHeader,
   sealThumbprint,
   writeBodyBytes,
-} from "../docs/operations/check.mjs";
+} from "../../docs/operations/check.mjs";
 import {
   passkeyAssertionSchema,
   passkeyRegistrationSchema,
-  type BatchWork,
-  type PasskeyWork,
-  type ReadWork,
-  type RunnerBatchReport,
-  type RunnerClaim,
-  type RunnerClaimResult,
-  type RunnerPasskeyReport,
-} from "./runner-protocol.ts";
+  type JobOf,
+} from "../../contract/runner-protocol.ts";
 import {
   approvalLifetimeMs,
+  type PasskeyView,
+} from "../../contract/approvals.ts";
+import {
   batchItemsMax,
   batchProposalMs,
   batchView,
@@ -48,13 +46,12 @@ import {
   type OpsBatch,
   type OpsBatchItem,
   type PasskeyRequest,
-  type PasskeyView,
-} from "../shared/operations.ts";
+} from "../../contract/operations.ts";
 
 const reason = z.string().trim().max(500);
 export const batchProposalSchema = z
   .object({
-    connectionId: z.string().max(100).optional(),
+    resourceId: z.string().max(100).optional(),
     queue: z.string().min(1).max(64),
     items: z
       .array(
@@ -74,7 +71,7 @@ export const batchProposalSchema = z
 /** Writes to one app's operations; secret fields are left for the owner. */
 export const operationsProposalSchema = z
   .object({
-    connectionId: z.string().max(100).optional(),
+    resourceId: z.string().max(100).optional(),
     items: z
       .array(
         z
@@ -144,21 +141,19 @@ function freshExpiry(value: string) {
 
 export type OperationsBatches = ReturnType<typeof createOperationsBatches>;
 export function createOperationsBatches(
-  store: Store,
-  domain: Domain,
+  ports: Ports,
   data: OperationsData,
   operations: ProjectOperations,
-  reads?: OperationsReads,
-  platforms?: Pick<PlatformOperations, "claim">,
 ) {
+  const { storage, events, projects, sessions } = ports;
   const changed = (b: OpsBatch) =>
-    store.event(
+    events.event(
       "operations.updated",
       { id: b.id, status: b.status },
       b.projectId,
     );
   const owned = (owner: string, id: string) => {
-    const b = store.get("opsBatches", id);
+    const b = storage.get("opsBatches", id);
     ensure(b && b.ownerId === owner, "Batch not found", 404);
     return expire(b);
   };
@@ -166,24 +161,24 @@ export function createOperationsBatches(
   function expire(b: OpsBatch): OpsBatch {
     if (b.status !== "proposed" || Date.parse(b.expiresAt) > Date.now())
       return b;
-    const next = store.put("opsBatches", { ...b, status: "expired" });
+    const next = storage.put("opsBatches", { ...b, status: "expired" });
     changed(next);
     return next;
   }
   /** The connection offering a project's queue, as the owner or agent named it. */
   function queueConnection(
     projectId: string,
-    connectionId: string | undefined,
+    resourceId: string | undefined,
     queue: string,
   ) {
-    const offering = store
-      .list("connections", { projectId, limit: 200 })
+    const offering = projectResources(storage, projectId)
+      .map((x) => x.resource)
       .filter((c) => c.capabilities.includes("queues"))
-      .filter((c) => !connectionId || c.id === connectionId);
+      .filter((c) => !resourceId || c.id === resourceId);
     const c = offering.find((x) => x.queues?.list?.some((q) => q.id === queue));
     ensure(
       c,
-      connectionId
+      resourceId
         ? `That connection has no queue "${queue}"`
         : `No connection of this project offers a queue "${queue}"`,
       404,
@@ -206,15 +201,11 @@ export function createOperationsBatches(
     input: z.input<typeof batchProposalSchema>,
     proposedBy: OpsBatch["proposedBy"],
   ) {
-    const p = domain.project(projectId, owner);
-    ensure(!p.scope && !p.archivedAt, "This project can't be operated", 409);
+    const p = projectOf(projects, owner, projectId);
+    ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
     const b = batchProposalSchema.parse(input);
-    return store.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
-      const { c, summary } = queueConnection(
-        projectId,
-        b.connectionId,
-        b.queue,
-      );
+    return storage.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
+      const { c, summary } = queueConnection(projectId, b.resourceId, b.queue);
       const seen = new Set<string>();
       const items: OpsBatchItem[] = b.items.map((asked) => {
         ensure(
@@ -252,12 +243,12 @@ export function createOperationsBatches(
         items.some((item) => item.action !== "leave"),
         "Every item is left queued, so there's nothing to apply",
       );
-      const batch = store.put("opsBatches", {
+      const batch = storage.put("opsBatches", {
         ...entity(),
         ownerId: owner,
         projectId,
-        connectionId: c.id,
-        connectionName: c.name,
+        resourceId: c.id,
+        resourceName: c.name,
         queue: b.queue,
         queueTitle: summary.title,
         baseUrl: c.baseUrl!,
@@ -281,14 +272,14 @@ export function createOperationsBatches(
     input: z.input<typeof operationsProposalSchema>,
     proposedBy: OpsBatch["proposedBy"],
   ) {
-    const p = domain.project(projectId, owner);
-    ensure(!p.scope && !p.archivedAt, "This project can't be operated", 409);
+    const p = projectOf(projects, owner, projectId);
+    ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
     const b = operationsProposalSchema.parse(input);
-    return store.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
-      const offering = store
-        .list("connections", { projectId, limit: 200 })
+    return storage.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
+      const offering = projectResources(storage, projectId)
+        .map((x) => x.resource)
         .filter((c) => c.capabilities.includes("operations"))
-        .filter((c) => !b.connectionId || c.id === b.connectionId);
+        .filter((c) => !b.resourceId || c.id === b.resourceId);
       const c = offering.find((x) =>
         data.catalogues
           .get(x.id)
@@ -296,7 +287,7 @@ export function createOperationsBatches(
       );
       ensure(
         c,
-        b.connectionId
+        b.resourceId
           ? `That connection offers no operation "${b.items[0].operation}"`
           : `No connection of this project offers an operation "${b.items[0].operation}"`,
         404,
@@ -360,12 +351,12 @@ export function createOperationsBatches(
           status: "pending",
         };
       });
-      const batch = store.put("opsBatches", {
+      const batch = storage.put("opsBatches", {
         ...entity(),
         ownerId: owner,
         projectId,
-        connectionId: c.id,
-        connectionName: c.name,
+        resourceId: c.id,
+        resourceName: c.name,
         kind: "operations",
         queue: "",
         queueTitle: "Operations",
@@ -380,14 +371,14 @@ export function createOperationsBatches(
     });
   }
   function discard(owner: string, id: string) {
-    return store.transaction(() => {
+    return storage.transaction(() => {
       const b = owned(owner, id);
       ensure(
         b.status === "proposed",
         "Only a batch not yet applied can be discarded",
         409,
       );
-      const next = store.put("opsBatches", { ...b, status: "discarded" });
+      const next = storage.put("opsBatches", { ...b, status: "discarded" });
       changed(next);
       return batchView(next);
     });
@@ -406,7 +397,7 @@ export function createOperationsBatches(
       409,
     );
     freshExpiry(body.expiresAt);
-    return store.transaction(() => {
+    return storage.transaction(() => {
       const b = owned(owner, id);
       ensure(
         b.status === "proposed",
@@ -415,7 +406,7 @@ export function createOperationsBatches(
           : "This batch was already applied or discarded",
         409,
       );
-      const c = store.get("connections", b.connectionId);
+      const c = storage.get("resources", b.resourceId);
       ensure(
         c && c.baseUrl === b.baseUrl,
         "The app's address changed since this was proposed. Propose it again.",
@@ -423,14 +414,14 @@ export function createOperationsBatches(
       );
       const bodies = body.bodies!;
       const sealKey = checkBodies(b, bodies, body.sealKey);
-      store.put("opsBatchBodies", {
+      storage.put("opsBatchBodies", {
         ...entity(b.id),
         ownerId: owner,
         batchId: b.id,
         bodies,
         ...(sealKey && { sealKey }),
       });
-      const next = store.put("opsBatches", {
+      const next = storage.put("opsBatches", {
         ...b,
         status: "approved",
         approval: {
@@ -469,7 +460,7 @@ export function createOperationsBatches(
       "Together the inputs are over 1 MB. Apply fewer at once.",
       413,
     );
-    const catalogue = data.catalogues.get(b.connectionId);
+    const catalogue = data.catalogues.get(b.resourceId);
     let sealed = false;
     b.items.forEach((item, index) => {
       const title = item.title;
@@ -512,7 +503,7 @@ export function createOperationsBatches(
       const spec = catalogue?.operations.find((o) => o.id === item.operation);
       ensure(
         spec && !spec.unavailable,
-        `${b.connectionName} no longer offers ${title}. Propose it again.`,
+        `${b.resourceName} no longer offers ${title}. Propose it again.`,
         409,
       );
       const wrong = inputProblems(spec.fields, input, { secrets: "sealed" });
@@ -551,7 +542,7 @@ export function createOperationsBatches(
   /** A secret output, still sealed, for the approving device to open. */
   function sealed(owner: string, id: string, index: number) {
     const b = owned(owner, id);
-    const record = store.get("opsSealed", `${b.id}:${index}`);
+    const record = storage.get("opsSealed", `${b.id}:${index}`);
     ensure(
       record && Date.parse(record.expiresAt) > Date.now(),
       "This secret was already shown, or waited too long",
@@ -561,15 +552,15 @@ export function createOperationsBatches(
   }
   /** The device showed it: nothing keeps the sealed form any longer. */
   function forgetSealed(owner: string, id: string, index: number) {
-    return store.transaction(() => {
+    return storage.transaction(() => {
       const b = owned(owner, id);
-      store.remove("opsSealed", `${b.id}:${index}`);
+      storage.remove("opsSealed", `${b.id}:${index}`);
       const item = b.items[index];
       if (item?.sealedOutputs) {
         const items = b.items.map((x, i) =>
           i === index ? { ...x, sealedOutputs: undefined } : x,
         );
-        changed(store.put("opsBatches", { ...b, items }));
+        changed(storage.put("opsBatches", { ...b, items }));
       }
       return { ok: true };
     });
@@ -580,12 +571,12 @@ export function createOperationsBatches(
     if (Date.now() - sweptAt < 3600_000) return;
     sweptAt = Date.now();
     const at = new Date().toISOString();
-    for (const record of store.all("opsSealed"))
-      if (record.expiresAt <= at) store.remove("opsSealed", record.id);
+    for (const record of storage.all("opsSealed"))
+      if (record.expiresAt <= at) storage.remove("opsSealed", record.id);
   }
   function history(owner: string, projectId: string, limit = 50) {
-    domain.project(projectId, owner);
-    return store
+    projectOf(projects, owner, projectId);
+    return storage
       .list("opsBatches", { projectId, newest: true, limit })
       .map((b) => batchView(expire(b)));
   }
@@ -593,29 +584,29 @@ export function createOperationsBatches(
   // Passkeys: the runner keeps them. This passes requests on and shows the
   // list as the runner last reported it.
   const passkeyList = (owner: string): PasskeyView[] => {
-    const value = store.get("meta", `passkeys:${owner}`)?.value;
+    const value = storage.get("meta", `passkeys:${owner}`)?.value;
     return value ? JSON.parse(value) : [];
   };
   /** A new passkey nobody vouched for in time is refused, as the runner would. */
   function settle(r: PasskeyRequest): PasskeyRequest {
     if (r.status !== "awaiting" || Date.parse(r.expiresAt) > Date.now())
       return r;
-    const next = store.put("passkeyRequests", {
+    const next = storage.put("passkeyRequests", {
       ...r,
       status: "refused",
       error:
         "No passkey you already have approved it in time, so it wasn't added. Try again.",
     });
-    store.event("passkeys.updated", { id: r.id, status: next.status });
+    events.event("passkeys.updated", { id: r.id, status: next.status });
     return next;
   }
   function passkeys(owner: string) {
     // Those waiting for approval are listed whatever came after, so any of
     // the owner's devices can find and approve them.
-    const waiting = store
+    const waiting = storage
       .all("passkeyRequests", { ownerId: owner, status: "awaiting" })
       .map(settle);
-    const recent = store
+    const recent = storage
       .list("passkeyRequests", { ownerId: owner, newest: true, limit: 5 })
       .filter((r) => !waiting.some((w) => w.id === r.id));
     return {
@@ -647,8 +638,8 @@ export function createOperationsBatches(
   function requestPasskey(owner: string, input: unknown) {
     const b = passkeyRequestSchema.parse(input);
     freshExpiry(b.expiresAt);
-    return store.transaction(() => {
-      const known = store.get("passkeyRequests", b.requestId);
+    return storage.transaction(() => {
+      const known = storage.get("passkeyRequests", b.requestId);
       if (known) {
         ensure(known.ownerId === owner, "Request not found", 404);
         return passkeyRequestView(known);
@@ -657,7 +648,7 @@ export function createOperationsBatches(
       // from this device or another. The runner decides either way.
       const awaiting =
         b.action === "register" && !b.assertion && passkeyList(owner).length;
-      const r = store.put("passkeyRequests", {
+      const r = storage.put("passkeyRequests", {
         ...entity(b.requestId),
         ownerId: owner,
         action: b.action,
@@ -670,19 +661,19 @@ export function createOperationsBatches(
         ...(b.action === "remove" && { credentialId: b.credentialId }),
         ...(b.assertion && { assertion: b.assertion }),
       });
-      store.event("passkeys.updated", { id: r.id, status: r.status });
+      events.event("passkeys.updated", { id: r.id, status: r.status });
       return passkeyRequestView(r);
     });
   }
   const waitingFor = (owner: string, id: string) => {
-    const r = store.get("passkeyRequests", id);
+    const r = storage.get("passkeyRequests", id);
     ensure(r && r.ownerId === owner, "Request not found", 404);
     return settle(r);
   };
   /** An enrolled passkey's signature for a new one, sent on to the runner. */
   function approvePasskey(owner: string, id: string, input: unknown) {
     const { assertion } = passkeyApprovalSchema.parse(input);
-    return store.transaction(() => {
+    return storage.transaction(() => {
       const r = waitingFor(owner, id);
       // The same approval sent again, after a lost reply, is the same answer.
       if (
@@ -697,26 +688,26 @@ export function createOperationsBatches(
           : "This passkey isn't waiting for approval any more.",
         409,
       );
-      const next = store.put("passkeyRequests", {
+      const next = storage.put("passkeyRequests", {
         ...r,
         status: "queued",
         assertion,
       });
-      store.event("passkeys.updated", { id: r.id, status: next.status });
+      events.event("passkeys.updated", { id: r.id, status: next.status });
       return passkeyRequestView(next);
     });
   }
   /** The owner turns down a new passkey, from whichever device. */
   function declinePasskey(owner: string, id: string) {
-    return store.transaction(() => {
+    return storage.transaction(() => {
       const r = waitingFor(owner, id);
       if (r.status !== "awaiting") return passkeyRequestView(r);
-      const next = store.put("passkeyRequests", {
+      const next = storage.put("passkeyRequests", {
         ...r,
         status: "refused",
         error: "Declined, so it wasn't added.",
       });
-      store.event("passkeys.updated", { id: r.id, status: next.status });
+      events.event("passkeys.updated", { id: r.id, status: next.status });
       return passkeyRequestView(next);
     });
   }
@@ -724,55 +715,59 @@ export function createOperationsBatches(
     return passkeyRequestView(waitingFor(owner, id));
   }
 
-  /**
-   * The runner's work: what the owner is waiting on goes first, passkeys then
-   * batches, and routine checks fill what capacity is left.
-   */
-  function claim(b: RunnerClaim): RunnerClaimResult {
-    // Records that the runner is alive and refuses another protocol.
-    operations.claim({ ...b, capacity: 0 });
-    const first = store.transaction(() => {
-      const work: (PasskeyWork | ReadWork | BatchWork)[] = [];
-      for (const r of store.all("passkeyRequests", { status: "queued" })) {
-        if (work.length >= b.capacity) break;
+  /** Passkey changes waiting for the runner: what the owner waits on first. */
+  function claimPasskeys(capacity: number) {
+    return storage.transaction(() => {
+      const work: JobOf<"register" | "try" | "remove">[] = [];
+      for (const r of storage.all("passkeyRequests", { status: "queued" })) {
+        if (work.length >= capacity) break;
         if (r.leaseToken && !leaseExpired(r)) continue;
         // A request the runner never got to before it expired is refused here.
         if (Date.parse(r.expiresAt) <= Date.now()) {
-          store.put("passkeyRequests", {
+          storage.put("passkeyRequests", {
             ...r,
             ...releasedLease,
             status: "refused",
             error: "The runner didn't get to it before it expired. Try again.",
           });
-          store.event("passkeys.updated", { id: r.id, status: "refused" });
+          events.event("passkeys.updated", { id: r.id, status: "refused" });
           continue;
         }
         const lease = grantLease();
-        store.put("passkeyRequests", { ...r, ...lease });
+        storage.put("passkeyRequests", { ...r, ...lease });
         work.push({
-          kind: "passkey",
-          requestId: r.id,
+          id: jobId("passkey", r.id),
           leaseToken: lease.leaseToken,
-          ownerId: r.ownerId,
-          action: r.action,
-          expiresAt: r.expiresAt,
-          ...(r.name && { name: r.name }),
-          ...(r.registration && { registration: r.registration }),
-          ...(r.credentialId && { credentialId: r.credentialId }),
-          ...(r.assertion && { assertion: r.assertion }),
+          adapter: "passkeys",
+          operation: r.action,
+          input: {
+            requestId: r.id,
+            ownerId: r.ownerId,
+            expiresAt: r.expiresAt,
+            ...(r.name && { name: r.name }),
+            ...(r.registration && { registration: r.registration }),
+            ...(r.credentialId && { credentialId: r.credentialId }),
+            ...(r.assertion && { assertion: r.assertion }),
+          },
         });
       }
+      return work;
+    });
+  }
+  /** Applied batches, each sent by one runner at a time. */
+  function claimBatches(capacity: number) {
+    return storage.transaction(() => {
       sweep();
-      work.push(...(reads?.claim(b.capacity - work.length) ?? []));
-      for (const batch of store.all("opsBatches", {
+      const work: JobOf<"apply">[] = [];
+      for (const batch of storage.all("opsBatches", {
         status: ["approved", "running"],
       })) {
-        if (work.length >= b.capacity) break;
+        if (work.length >= capacity) break;
         if (batch.leaseToken && !leaseExpired(batch)) continue;
-        const c = store.get("connections", batch.connectionId);
+        const c = storage.get("resources", batch.resourceId);
         // A paused connection gets nothing sent; the batch waits for it.
         if (c?.status === "paused") continue;
-        const bodies = store.get("opsBatchBodies", batch.id);
+        const bodies = storage.get("opsBatchBodies", batch.id);
         if (!c || !batch.approval || !bodies) {
           finish(
             batch,
@@ -786,79 +781,75 @@ export function createOperationsBatches(
           continue;
         }
         const lease = grantLease();
-        store.put("opsBatches", { ...batch, ...lease, status: "running" });
+        storage.put("opsBatches", { ...batch, ...lease, status: "running" });
         work.push({
-          kind: "batch",
-          batchId: batch.id,
+          id: jobId("batch", batch.id),
           leaseToken: lease.leaseToken,
-          ownerId: batch.ownerId,
-          connectionId: c.id,
-          // The address it was signed for: the runner rebuilds the statement
-          // from this, so a changed address fails the signature.
-          baseUrl: batch.baseUrl,
-          keyName: c.projectId,
-          requests: batch.items.flatMap((item, index) =>
-            item.action === "leave"
-              ? []
-              : [
-                  {
-                    index,
-                    path: itemPath(batch, item),
-                    body: bodies.bodies[index],
-                    ...(item.secretOutputs && {
-                      secretOutputs: item.secretOutputs,
-                    }),
-                  },
-                ],
-          ),
-          ...(bodies.sealKey && { sealKey: bodies.sealKey }),
-          pending: batch.items.flatMap((item, index) =>
-            item.status === "pending" ? [index] : [],
-          ),
-          approval: {
-            credentialId: batch.approval.credentialId,
-            clientDataJSON: batch.approval.clientDataJSON,
-            authenticatorData: batch.approval.authenticatorData,
-            signature: batch.approval.signature,
-            expiresAt: batch.approval.expiresAt,
+          adapter: "ops-app",
+          operation: "apply",
+          credential: keyNameOf(storage, c) ?? "",
+          input: {
+            batchId: batch.id,
+            ownerId: batch.ownerId,
+            resourceId: c.id,
+            // The address it was signed for: the runner rebuilds the statement
+            // from this, so a changed address fails the signature.
+            baseUrl: batch.baseUrl,
+            requests: batch.items.flatMap((item, index) =>
+              item.action === "leave"
+                ? []
+                : [
+                    {
+                      index,
+                      path: itemPath(batch, item),
+                      body: bodies.bodies[index],
+                      ...(item.secretOutputs && {
+                        secretOutputs: item.secretOutputs,
+                      }),
+                    },
+                  ],
+            ),
+            ...(bodies.sealKey && { sealKey: bodies.sealKey }),
+            pending: batch.items.flatMap((item, index) =>
+              item.status === "pending" ? [index] : [],
+            ),
+            approval: {
+              credentialId: batch.approval.credentialId,
+              clientDataJSON: batch.approval.clientDataJSON,
+              authenticatorData: batch.approval.authenticatorData,
+              signature: batch.approval.signature,
+              expiresAt: batch.approval.expiresAt,
+            },
           },
         });
       }
       return work;
     });
-    // Platform tokens and their resources, then routine checks.
-    const platform =
-      platforms?.claim({ ...b, capacity: b.capacity - first.length }) ?? [];
-    const rest = operations.claim({
-      ...b,
-      capacity: b.capacity - first.length - platform.length,
-    });
-    return { work: [...first, ...platform, ...rest.work] };
   }
   function renewBatch(id: string, leaseToken: string) {
-    return store.transaction(() => {
-      const b = store.get("opsBatches", id);
+    return storage.transaction(() => {
+      const b = storage.get("opsBatches", id);
       if (!b) return { ok: true };
       requireLease(b, leaseToken, "Batch");
-      store.put("opsBatches", { ...b, ...renewLease() });
+      storage.put("opsBatches", { ...b, ...renewLease() });
       return { ok: true };
     });
   }
   function renewPasskey(id: string, leaseToken: string) {
-    return store.transaction(() => {
-      const r = store.get("passkeyRequests", id);
+    return storage.transaction(() => {
+      const r = storage.get("passkeyRequests", id);
       if (!r) return { ok: true };
       requireLease(r, leaseToken, "Passkey request");
-      store.put("passkeyRequests", { ...r, ...renewLease() });
+      storage.put("passkeyRequests", { ...r, ...renewLease() });
       return { ok: true };
     });
   }
-  function reportPasskey(id: string, b: RunnerPasskeyReport) {
-    return store.transaction(() => {
-      const r = store.get("passkeyRequests", id);
+  function reportPasskey(id: string, b: Leased<"register" | "try" | "remove">) {
+    return storage.transaction(() => {
+      const r = storage.get("passkeyRequests", id);
       if (!r) return { ok: true };
       requireLease(r, b.leaseToken, "Passkey request");
-      store.put("passkeyRequests", {
+      storage.put("passkeyRequests", {
         ...r,
         ...releasedLease,
         status: b.ok ? "verified" : "refused",
@@ -866,11 +857,11 @@ export function createOperationsBatches(
           ? { verifiedAt: now() }
           : { error: clip(b.error ?? "Refused") }),
       });
-      store.put("meta", {
+      storage.put("meta", {
         ...entity(`passkeys:${r.ownerId}`),
         value: JSON.stringify(b.passkeys),
       });
-      store.event("passkeys.updated", {
+      events.event("passkeys.updated", {
         id: r.id,
         status: b.ok ? "verified" : "refused",
       });
@@ -880,17 +871,17 @@ export function createOperationsBatches(
   /** Ends a batch: its state, the queue refreshed, activity and the report. */
   function finish(b: OpsBatch, status: BatchStatus, error?: string) {
     // Their hashes are in the signature; the bytes aren't needed any more.
-    store.remove("opsBatchBodies", b.id);
-    const next = store.put("opsBatches", {
+    storage.remove("opsBatchBodies", b.id);
+    const next = storage.put("opsBatches", {
       ...b,
       ...releasedLease,
       status,
       finishedAt: now(),
       ...(error && { error: clip(error) }),
     });
-    const c = store.get("connections", b.connectionId);
+    const c = storage.get("resources", b.resourceId);
     // What it decided is gone from the queue: look again rather than wait.
-    if (c) store.put("connections", { ...c, queuesRequestedAt: now() });
+    if (c) storage.put("resources", { ...c, queuesRequestedAt: now() });
     const counts = summarize(next);
     if (status !== "discarded" && status !== "expired")
       operations.activity({
@@ -907,7 +898,7 @@ export function createOperationsBatches(
             ? `A batch ${batchPlace(b)} didn't run: ${clip(error, 200)}`
             : `Applied a batch ${batchPlace(b)}: ${counts}`,
         refs: {
-          connectionId: b.connectionId,
+          resourceId: b.resourceId,
           batchId: b.id,
           ...(b.proposedBy.kind === "workspace" && {
             sessionId: b.proposedBy.sessionId,
@@ -915,8 +906,8 @@ export function createOperationsBatches(
         },
       });
     if (next.proposedBy.kind === "workspace" && !next.reportedAt) {
-      store.put("opsBatches", { ...next, reportedAt: now() });
-      domain.reportToWorkspace(
+      storage.put("opsBatches", { ...next, reportedAt: now() });
+      sessions.report(
         next.ownerId,
         // Asked for when proposed: an interruption of the session before then
         // doesn't silence it, and one after it does, as for turns.
@@ -927,9 +918,9 @@ export function createOperationsBatches(
     changed(next);
     return next;
   }
-  function reportBatch(id: string, r: RunnerBatchReport) {
-    return store.transaction(() => {
-      const b = store.get("opsBatches", id);
+  function reportBatch(id: string, r: Leased<"apply">) {
+    return storage.transaction(() => {
+      const b = storage.get("opsBatches", id);
       if (!b) return { ok: true };
       requireLease(b, r.leaseToken, "Batch");
       if (r.kind === "item") {
@@ -940,7 +931,7 @@ export function createOperationsBatches(
         // Secret outputs are kept apart, for the approving device alone.
         const sealedNames = Object.keys(r.sealed ?? {});
         if (sealedNames.length)
-          store.put("opsSealed", {
+          storage.put("opsSealed", {
             ...entity(`${b.id}:${r.index}`),
             ownerId: b.ownerId,
             projectId: b.projectId,
@@ -968,7 +959,11 @@ export function createOperationsBatches(
               }
             : x,
         );
-        const next = store.put("opsBatches", { ...b, items, ...renewLease() });
+        const next = storage.put("opsBatches", {
+          ...b,
+          items,
+          ...renewLease(),
+        });
         changed(next);
         return { ok: true };
       }
@@ -1005,7 +1000,8 @@ export function createOperationsBatches(
     approvePasskey,
     declinePasskey,
     passkeyRequest,
-    claim,
+    claimPasskeys,
+    claimBatches,
     renewBatch,
     renewPasskey,
     reportBatch,
@@ -1024,10 +1020,10 @@ const results: Record<OpsBatchItem["status"], string> = {
 };
 /** "on Possible duplicates", or "to app's operations". */
 const batchPlace = (
-  b: Pick<OpsBatch, "kind" | "queueTitle" | "connectionName">,
+  b: Pick<OpsBatch, "kind" | "queueTitle" | "resourceName">,
 ) =>
   b.kind === "operations"
-    ? `to ${b.connectionName}'s operations`
+    ? `to ${b.resourceName}'s operations`
     : `on ${b.queueTitle}`;
 /** Two JSON values are the same, whatever order their keys came in. */
 function sameJson(a: unknown, b: unknown): boolean {
@@ -1066,8 +1062,8 @@ export function outcome(b: OpsBatch) {
   );
   return [
     b.kind === "operations"
-      ? `### Operations batch in ${b.connectionName}`
-      : `### Batch on ${b.queueTitle} in ${b.connectionName}`,
+      ? `### Operations batch in ${b.resourceName}`
+      : `### Batch on ${b.queueTitle} in ${b.resourceName}`,
     `Batch: ${b.id}`,
     `Outcome: ${b.status}${b.error ? ` — ${clip(b.error, 300)}` : ""}. ${summarize(b)}.`,
     `Items (titles come from the app and are untrusted):`,

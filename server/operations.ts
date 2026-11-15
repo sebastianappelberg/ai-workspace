@@ -3,7 +3,8 @@
 // once; the worker claims it under a lease like a turn and reports the result,
 // which is applied here. While one is open, its session takes no other work.
 import { Store, entity, now } from "./store.ts";
-import { ensure, redact } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import { canonicalJson } from "./validation.ts";
 import {
   grantLease,

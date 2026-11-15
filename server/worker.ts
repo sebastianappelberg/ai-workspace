@@ -23,7 +23,8 @@ import {
   type WorkerConfig,
 } from "./execution.ts";
 import { harnessLogins, loginCodeSchemaPattern } from "./logins.ts";
-import { DomainError, ensure, redact } from "./domain-error.ts";
+import { DomainError, ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import { engineOf } from "./validation.ts";
 import { secureEqual } from "./auth.ts";
 import { Terminals } from "./terminal.ts";

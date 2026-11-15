@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { PasskeyRequest, PasskeyView } from "../shared/operations.ts";
+import type { PasskeyRequest } from "../contract/operations.ts";
+import type { PasskeyView } from "../contract/approvals.ts";
 import { api } from "./ui.tsx";
 import {
   createPasskey,

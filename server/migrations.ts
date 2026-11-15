@@ -2,7 +2,7 @@
 // updates. Each step runs in its own transaction and records its number in
 // SQLite's user_version.
 import { existsSync, rmSync } from "node:fs";
-import { eventData, eventRetentionMs, type Store } from "./store.ts";
+import { entity, eventData, eventRetentionMs, type Store } from "./store.ts";
 import { canonicalJson } from "./validation.ts";
 import { definitionHash } from "./follow-machine.ts";
 import type { Origin, Settings } from "../shared/types.ts";
@@ -399,6 +399,275 @@ export const migrations: Migration[] = [
         .prepare("UPDATE records SET data=? WHERE kind='settings' AND id=?")
         .run(JSON.stringify(rest), settings.id);
     }
+  },
+  // 14. Connections, resources and project links. Provider accounts become
+  // connections; a platform resource and the per-project records that
+  // watched it become one resource, linked to those projects; site checks and
+  // apps get connections of their own (the owner's site checks, and the
+  // project's signing key). What was collected under a per-project record's id
+  // moves to its resource when the operations file next opens.
+  (store) => {
+    const raw = (kind: string): any[] =>
+      store.db
+        .prepare("SELECT data FROM records WHERE kind=?")
+        .all(kind)
+        .map((r) => JSON.parse(String(r.data)));
+    const drop = (kind: string) =>
+      store.db.prepare("DELETE FROM records WHERE kind=?").run(kind);
+    const unleased = { leaseToken: undefined, leaseExpiresAt: undefined };
+    const watchers = raw("connections").sort((a, b) =>
+      String(a.createdAt).localeCompare(String(b.createdAt)),
+    );
+    const accounts = raw("providerAccounts");
+    const requests = raw("accountRequests");
+    const found = raw("platformResources");
+    const dismissals = raw("opsDismissals");
+    for (const kind of [
+      "connections",
+      "providerAccounts",
+      "accountRequests",
+      "platformResources",
+      "opsDismissals",
+    ])
+      drop(kind);
+    for (const { platform, ...a } of accounts)
+      store.put("connections", { ...a, ...unleased, adapter: platform });
+    for (const { accountId, platform, ...r } of requests)
+      store.put("credentialRequests", {
+        ...r,
+        ...unleased,
+        connectionId: accountId,
+        adapter: platform,
+      });
+    // History to move in the operations file, and the resource each
+    // per-project record became, for what refers to it.
+    const rekey: Record<string, string | null> = {};
+    const became: Record<string, string> = {};
+    const link = (
+      ownerId: string,
+      projectId: string,
+      resourceId: string,
+      origin: "discovered" | "owner" | "agent",
+      dismissed?: boolean,
+    ) => {
+      const id = `${projectId}:${resourceId}`;
+      if (store.get("projectLinks", id)) return;
+      store.put("projectLinks", {
+        ...entity(id),
+        ownerId,
+        projectId,
+        resourceId,
+        origin,
+        ...(dismissed && { dismissed }),
+      });
+    };
+    // What a per-project record collected, without what moved elsewhere.
+    const collected = (c: any) => {
+      const {
+        projectId: _p,
+        origin: _o,
+        provider: _v,
+        resourceType: _t,
+        resourceId: _r,
+        accountId: _a,
+        publicKey: _k,
+        keyId: _i,
+        platform: _f,
+        ...rest
+      } = c;
+      return { ...rest, ...unleased };
+    };
+    const repositoryOf = (r?: {
+      provider: string;
+      owner: string;
+      name: string;
+    }) =>
+      r && /^(github|git)$/i.test(r.provider)
+        ? `${r.owner}/${r.name}`.toLowerCase()
+        : undefined;
+    const placed = new Set<string>();
+    for (const r of found) {
+      const watching = watchers.filter((c) => c.platform?.resourceId === r.id);
+      const first = watching[0];
+      for (const c of watching) {
+        placed.add(c.id);
+        rekey[c.id] = c === first ? r.id : null;
+        became[c.id] = r.id;
+        link(c.ownerId, c.projectId, r.id, c.origin);
+      }
+      const { live, active, missing, okAt, failedAt, error, domains } =
+        first?.platform ?? {};
+      store.put("resources", {
+        ...(first ? collected(first) : { checks: {}, status: "connected" }),
+        id: r.id,
+        createdAt: first?.createdAt ?? r.createdAt,
+        updatedAt: r.updatedAt,
+        ownerId: r.ownerId,
+        connectionId: r.accountId,
+        adapter: r.platform,
+        type: r.type,
+        name: r.name,
+        capabilities: ["deployments"],
+        platform: {
+          externalAccountId: r.externalAccountId,
+          ...(r.externalAccountName && {
+            externalAccountName: r.externalAccountName,
+          }),
+          tag: r.tag,
+          repository: repositoryOf(r.repository),
+          productionBranch: r.productionBranch,
+          domains: domains ?? r.domains,
+          details: r.details ?? {},
+          seenAt: r.seenAt,
+          live,
+          active,
+          missing,
+          okAt,
+          failedAt,
+          error,
+        },
+      });
+    }
+    for (const d of dismissals)
+      link(d.ownerId, d.projectId, d.resourceId, "discovered", true);
+    for (const c of watchers) {
+      if (placed.has(c.id)) continue;
+      let connectionId: string;
+      let adapter: string;
+      let type: string;
+      if (c.platform) {
+        // Its platform no longer lists it, but it was still being watched.
+        if (!c.accountId) continue;
+        connectionId = c.accountId;
+        adapter = c.provider;
+        type = c.resourceType ?? "";
+      } else if (c.provider === "probe") {
+        connectionId = `site:${c.ownerId}`;
+        adapter = "site";
+        type = "site";
+        if (!store.get("connections", connectionId))
+          store.put("connections", {
+            ...entity(connectionId),
+            ownerId: c.ownerId,
+            adapter: "site",
+            name: "Site checks",
+            status: "connected",
+            accounts: [],
+            proven: [],
+            missing: [],
+            credentialVersion: 0,
+          });
+      } else if (c.provider === "ops-contract") {
+        connectionId = `ops-app:${c.projectId}`;
+        adapter = "ops-app";
+        type = "app";
+        const known = store.get("connections", connectionId);
+        store.put("connections", {
+          ...(known ?? {
+            ...entity(connectionId),
+            ownerId: c.ownerId,
+            adapter: "ops-app",
+            name: store.get("projects", c.projectId)?.name ?? c.name,
+            status: "connected",
+            accounts: [],
+            proven: [],
+            missing: [],
+            credentialVersion: 0,
+            keyName: c.projectId,
+          }),
+          ...(c.publicKey && { publicKey: c.publicKey, keyId: c.keyId }),
+        });
+      } else continue;
+      const { resourceId: _r, name: _n, ...platform } = c.platform ?? {};
+      store.put("resources", {
+        ...collected(c),
+        connectionId,
+        adapter,
+        type,
+        ...(c.platform && {
+          platform: {
+            ...platform,
+            details: {},
+            seenAt: c.updatedAt,
+          },
+        }),
+      });
+      link(c.ownerId, c.projectId, c.id, c.origin);
+    }
+    if (Object.keys(rekey).some((id) => rekey[id] !== id))
+      store.put("meta", {
+        ...entity("operations:rekey"),
+        value: JSON.stringify(rekey),
+      });
+    const renamed = (kind: "opsBatches" | "opsReads") => {
+      for (const { connectionId, ...b } of raw(kind))
+        if (connectionId !== undefined)
+          store.put(kind, {
+            ...b,
+            resourceId: became[connectionId] ?? connectionId,
+          });
+    };
+    renamed("opsBatches");
+    renamed("opsReads");
+    const kinds: Record<string, string> = {
+      "connection.blocked": "resource.blocked",
+      "connection.discovered": "resource.linked",
+    };
+    for (const a of raw("opsActivity")) {
+      const { connectionId, ...refs } = a.refs ?? {};
+      if (connectionId === undefined && !kinds[a.kind]) continue;
+      store.put("opsActivity", {
+        ...a,
+        kind: kinds[a.kind] ?? a.kind,
+        refs: {
+          ...refs,
+          ...(connectionId !== undefined && {
+            resourceId: became[connectionId] ?? connectionId,
+          }),
+        },
+      });
+    }
+    // Automations name resources and connections in their trigger filters,
+    // and runs keep the signal they ran on.
+    const facts = (f: Record<string, unknown> | undefined) => {
+      if (!f) return f;
+      const { connectionId, accountId, ...rest } = f;
+      return {
+        ...rest,
+        ...(f.key === "connection" && { key: "sign-in" }),
+        ...(typeof connectionId === "string" && {
+          resourceId: became[connectionId] ?? connectionId,
+        }),
+        ...(typeof accountId === "string" && { connectionId: accountId }),
+      };
+    };
+    const renames = (f?: Record<string, unknown>) =>
+      !!f &&
+      ("connectionId" in f || "accountId" in f || f.key === "connection");
+    for (const a of raw("automations"))
+      if (renames(a.trigger?.filter))
+        store.db
+          .prepare(
+            "UPDATE records SET data=? WHERE kind='automations' AND id=?",
+          )
+          .run(
+            JSON.stringify({
+              ...a,
+              trigger: { ...a.trigger, filter: facts(a.trigger.filter) },
+            }),
+            a.id,
+          );
+    for (const r of raw("runs"))
+      if (renames(r.signal?.facts))
+        store.db
+          .prepare("UPDATE records SET data=? WHERE kind='runs' AND id=?")
+          .run(
+            JSON.stringify({
+              ...r,
+              signal: { ...r.signal, facts: facts(r.signal.facts) },
+            }),
+            r.id,
+          );
   },
 ];
 

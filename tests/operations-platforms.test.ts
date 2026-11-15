@@ -1,6 +1,11 @@
 // Hosting platforms: a Cloudflare token sealed in the browser for the runner,
 // discovery that connects each project's Pages projects and Workers by itself,
 // deployments and domains on the Overview, and named fields only throughout.
+import { putResource } from "./resource-fixture.ts";
+import {
+  linkedProjects,
+  projectResources,
+} from "../server/connections/links.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,24 +15,20 @@ import { randomUUID } from "node:crypto";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
-import { OperationsData } from "../server/operations-data.ts";
+import { OperationsData } from "../server/connections/data.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
-import {
-  runAccount,
-  runDiscovery,
-  runPlatformWork,
-  type PlatformConfig,
-} from "../server/runner-core.ts";
-import { createVault } from "../server/runner-vault.ts";
-import { runnerProtocol, type RunnerWork } from "../server/runner-protocol.ts";
-import type { Platform } from "../server/runner-platforms.ts";
-import { sealSecret, openSecret } from "../shared/seal.ts";
+import { adaptersFor, runJob, type PlatformConfig } from "../runner/core.ts";
+import type { Passkeys } from "../runner/passkeys.ts";
+import { createVault } from "../runner/vault.ts";
+import { runnerProtocol, type Job } from "../contract/runner-protocol.ts";
+import type { Platform } from "../runner/adapters/token.ts";
+import { sealSecret, openSecret } from "../contract/seal.ts";
 import {
   githubRepository,
   type DeploymentView,
   type ProductionSummary,
-} from "../shared/platforms.ts";
+} from "../contract/platforms.ts";
 import {
   cfToken,
   cloudflareApi,
@@ -65,19 +66,30 @@ async function fakeCloudflare(t: test.TestContext) {
 }
 /** A stored token, as the runner keeps one after accepting it. */
 const storeToken = (vault: ReturnType<typeof createVault>, id = "acct") =>
-  vault.storeAccount(id, {
+  vault.storeCredential(id, {
     platform: "cloudflare",
     token: cfToken,
     version: 1,
     storedAt: new Date().toISOString(),
+  });
+/** Runs one job as the runner would, without an application. */
+const run = (
+  job: Omit<Job, "id" | "leaseToken"> & { id?: string; leaseToken?: string },
+  vault: ReturnType<typeof createVault>,
+  egress: { allowPrivate?: boolean },
+  platformConfig: PlatformConfig,
+): Promise<any> =>
+  runJob({ id: "job", leaseToken: "l", ...job } as Job, {
+    vault,
+    passkeys: {} as Passkeys,
+    egress,
+    adapters: adaptersFor(platformConfig),
   });
 const address = (
   resourceType: string,
   name: string,
   extra: Record<string, string> = {},
 ) => ({
-  platform: "cloudflare",
-  accountId: "acct",
   resourceType,
   externalAccountId: "acc1",
   name,
@@ -129,13 +141,12 @@ test("a sealed token opens only in the runner, for its own request and platform"
 test("the runner lists Pages projects and Workers with named fields only", async (t) => {
   const { state, vault, platformConfig } = await fakeCloudflare(t);
   storeToken(vault);
-  const found = await runDiscovery(
+  const found = await run(
     {
-      kind: "discover",
-      accountId: "acct",
-      leaseToken: "l",
-      platform: "cloudflare",
-      credentialVersion: 1,
+      adapter: "cloudflare",
+      operation: "resources",
+      credential: "acct",
+      input: { credentialVersion: 1 },
     },
     vault,
     egress,
@@ -145,7 +156,9 @@ test("the runner lists Pages projects and Workers with named fields only", async
   assert.deepEqual(found.accounts, [{ id: "acc1", name: "Acme" }]);
   assert.deepEqual(found.proven.sort(), ["builds", "pages", "workers"]);
   assert.deepEqual(found.missing, []);
-  const byName = Object.fromEntries(found.resources.map((r) => [r.name, r]));
+  const byName = Object.fromEntries(
+    found.resources.map((r: any) => [r.name, r]),
+  );
   assert.deepEqual(byName.site.repository, {
     provider: "github",
     owner: "acme",
@@ -153,7 +166,7 @@ test("the runner lists Pages projects and Workers with named fields only", async
   });
   assert.equal(byName.site.productionBranch, "main");
   assert.deepEqual(
-    byName.site.domains.map((d) => [d.host, d.kind]),
+    byName.site.domains.map((d: any) => [d.host, d.kind]),
     [
       ["site.example", "custom"],
       ["site.pages.dev", "platform"],
@@ -168,7 +181,7 @@ test("the runner lists Pages projects and Workers with named fields only", async
     name: "api",
   });
   assert.equal(byName.api.tag, "tag-api");
-  assert.deepEqual(byName.api.domains.map((d) => d.host).sort(), [
+  assert.deepEqual(byName.api.domains.map((d: any) => d.host).sort(), [
     "api.acme.workers.dev",
     "api.example",
   ]);
@@ -185,13 +198,12 @@ test("a token without builds access still lists Pages and Workers", async (t) =>
   const { state, vault, platformConfig } = await fakeCloudflare(t);
   storeToken(vault);
   state.refuse.add("builds");
-  const found = await runDiscovery(
+  const found = await run(
     {
-      kind: "discover",
-      accountId: "acct",
-      leaseToken: "l",
-      platform: "cloudflare",
-      credentialVersion: 1,
+      adapter: "cloudflare",
+      operation: "resources",
+      credential: "acct",
+      input: { credentialVersion: 1 },
     },
     vault,
     egress,
@@ -200,31 +212,31 @@ test("a token without builds access still lists Pages and Workers", async (t) =>
   assert.equal(found.outcome, "ok");
   assert.deepEqual(found.missing, ["builds"]);
   assert.ok(found.complete.includes("workers"));
-  assert.ok(found.resources.some((r) => r.name === "api" && !r.repository));
-  const collected = await runPlatformWork(
+  assert.ok(
+    found.resources.some((r: any) => r.name === "api" && !r.repository),
+  );
+  const collected = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      ...address("worker", "api", { tag: "tag-api" }),
+      adapter: "cloudflare",
+      operation: "deployments",
+      credential: "acct",
+      input: { ...address("worker", "api", { tag: "tag-api" }) },
     },
     vault,
     egress,
     platformConfig,
   );
-  assert.equal(collected.kind, "deployments");
   assert.equal((collected as any).outcome, "ok");
   assert.deepEqual((collected as any).missing, ["builds"]);
   assert.equal((collected as any).deployments[0].status, "live");
   // A revoked token is refused everywhere.
   state.revoked = true;
-  const refused = await runDiscovery(
+  const refused = await run(
     {
-      kind: "discover",
-      accountId: "acct",
-      leaseToken: "l",
-      platform: "cloudflare",
-      credentialVersion: 1,
+      adapter: "cloudflare",
+      operation: "resources",
+      credential: "acct",
+      input: { credentialVersion: 1 },
     },
     vault,
     egress,
@@ -237,12 +249,12 @@ test("a token without builds access still lists Pages and Workers", async (t) =>
 test("the runner collects Pages and Workers deployments, domains and build logs", async (t) => {
   const { vault, platformConfig } = await fakeCloudflare(t);
   storeToken(vault);
-  const pages: any = await runPlatformWork(
+  const pages: any = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      ...address("pages-project", "site"),
+      adapter: "cloudflare",
+      operation: "deployments",
+      credential: "acct",
+      input: { ...address("pages-project", "site") },
     },
     vault,
     egress,
@@ -272,12 +284,17 @@ test("the runner collects Pages and Workers deployments, domains and build logs"
     },
     { host: "site.pages.dev", kind: "platform", status: "active" },
   ]);
-  const worker: any = await runPlatformWork(
+  const worker: any = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      ...address("worker", "api", { tag: "tag-api", productionBranch: "main" }),
+      adapter: "cloudflare",
+      operation: "deployments",
+      credential: "acct",
+      input: {
+        ...address("worker", "api", {
+          tag: "tag-api",
+          productionBranch: "main",
+        }),
+      },
     },
     vault,
     egress,
@@ -315,14 +332,16 @@ test("the runner collects Pages and Workers deployments, domains and build logs"
     assert.ok(!JSON.stringify(worker).includes(secret), secret);
   }
   // Build logs, with the token taken out even where a build printed it.
-  const pagesLog: any = await runPlatformWork(
+  const pagesLog: any = await run(
     {
-      kind: "build-log",
-      connectionId: "c",
-      leaseToken: "l",
-      deploymentId: "dep-new",
-      build: "dep-new",
-      ...address("pages-project", "site"),
+      adapter: "cloudflare",
+      operation: "build-log",
+      credential: "acct",
+      input: {
+        deploymentId: "dep-new",
+        build: "dep-new",
+        ...address("pages-project", "site"),
+      },
     },
     vault,
     egress,
@@ -331,14 +350,16 @@ test("the runner collects Pages and Workers deployments, domains and build logs"
   assert.equal(pagesLog.outcome, "ok");
   assert.equal(pagesLog.lines.length, 2);
   assert.ok(!JSON.stringify(pagesLog).includes(cfToken));
-  const workerLog: any = await runPlatformWork(
+  const workerLog: any = await run(
     {
-      kind: "build-log",
-      connectionId: "c",
-      leaseToken: "l",
-      deploymentId: "build-b3",
-      build: "b3",
-      ...address("worker", "api", { tag: "tag-api" }),
+      adapter: "cloudflare",
+      operation: "build-log",
+      credential: "acct",
+      input: {
+        deploymentId: "build-b3",
+        build: "b3",
+        ...address("worker", "api", { tag: "tag-api" }),
+      },
     },
     vault,
     egress,
@@ -352,12 +373,12 @@ test("the runner collects Pages and Workers deployments, domains and build logs"
   assert.equal(workerLog.truncated, undefined);
   assert.equal(workerLog.incomplete, undefined);
   // A resource gone from the platform says so.
-  const gone: any = await runPlatformWork(
+  const gone: any = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      ...address("pages-project", "nope"),
+      adapter: "cloudflare",
+      operation: "deployments",
+      credential: "acct",
+      input: { ...address("pages-project", "nope") },
     },
     vault,
     egress,
@@ -372,12 +393,12 @@ test("Workers builds are tied to versions by the documented map's keys", async (
   for (const b of Object.values(state.buildsByVersion))
     assert.equal(b.version_id, undefined, "The fixture has no embedded id");
   // Without a build list to fall back on, only the map ties them.
-  const worker: any = await runPlatformWork(
+  const worker: any = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      ...address("worker", "api", { productionBranch: "main" }),
+      adapter: "cloudflare",
+      operation: "deployments",
+      credential: "acct",
+      input: { ...address("worker", "api", { productionBranch: "main" }) },
     },
     vault,
     egress,
@@ -401,14 +422,16 @@ test("a paged Workers build log is read to its end, with the last lines kept", a
   const { state, vault, platformConfig } = await fakeCloudflare(t);
   storeToken(vault);
   const log = (build: string) =>
-    runPlatformWork(
+    run(
       {
-        kind: "build-log",
-        connectionId: "c",
-        leaseToken: "l",
-        deploymentId: `build-${build}`,
-        build,
-        ...address("worker", "api", { tag: "tag-api" }),
+        adapter: "cloudflare",
+        operation: "build-log",
+        credential: "acct",
+        input: {
+          deploymentId: `build-${build}`,
+          build,
+          ...address("worker", "api", { tag: "tag-api" }),
+        },
       },
       vault,
       egress,
@@ -461,13 +484,16 @@ test("a second platform plugs in through its own module only", async (t) => {
   t.after(() => close(server));
   const other: Platform = {
     id: "other",
+    name: "Other",
+    auth: "token",
+    areaOf: () => undefined,
     apiBase: `http://127.0.0.1:${port}`,
     authorize: (token) => ({ "X-API-Key": token }),
     async verify(api) {
       await api.get("/me");
       return [{ id: "team", name: "Team" }];
     },
-    async discover(api) {
+    async resources(api) {
       return {
         accounts: await this.verify(api),
         proven: ["pages"],
@@ -514,21 +540,21 @@ test("a second platform plugs in through its own module only", async (t) => {
   const intake = await vault.intake();
   const platformConfig = { platforms: { other } };
   const requestId = randomUUID();
-  const added = await runAccount(
+  const added = await run(
     {
-      kind: "account",
-      requestId,
-      leaseToken: "l",
-      accountId: "acct",
-      platform: "other",
-      action: "add",
-      credentialVersion: 1,
-      sealed: await sealSecret(
-        intake.publicKey,
-        "other-token-123",
+      adapter: "other",
+      operation: "connect",
+      credential: "acct",
+      input: {
         requestId,
-        "other",
-      ),
+        credentialVersion: 1,
+        sealed: await sealSecret(
+          intake.publicKey,
+          "other-token-123",
+          requestId,
+          "other",
+        ),
+      },
     },
     vault,
     egress,
@@ -538,29 +564,28 @@ test("a second platform plugs in through its own module only", async (t) => {
     ok: true,
     accounts: [{ id: "team", name: "Team" }],
   });
-  const found = await runDiscovery(
+  const found = await run(
     {
-      kind: "discover",
-      accountId: "acct",
-      leaseToken: "l",
-      platform: "other",
-      credentialVersion: 1,
+      adapter: "other",
+      operation: "resources",
+      credential: "acct",
+      input: { credentialVersion: 1 },
     },
     vault,
     egress,
     platformConfig,
   );
   assert.equal(found.resources[0].name, "blog");
-  const collected: any = await runPlatformWork(
+  const collected: any = await run(
     {
-      kind: "deployments",
-      connectionId: "c",
-      leaseToken: "l",
-      platform: "other",
-      accountId: "acct",
-      resourceType: "pages-project",
-      externalAccountId: "team",
-      name: "blog",
+      adapter: "other",
+      operation: "deployments",
+      credential: "acct",
+      input: {
+        resourceType: "pages-project",
+        externalAccountId: "team",
+        name: "blog",
+      },
     },
     vault,
     egress,
@@ -570,28 +595,28 @@ test("a second platform plugs in through its own module only", async (t) => {
   assert.equal(collected.live, "d1");
   // A wrong token is refused before anything is stored.
   const wrong = randomUUID();
-  const refused = await runAccount(
+  const refused = await run(
     {
-      kind: "account",
-      requestId: wrong,
-      leaseToken: "l",
-      accountId: "acct2",
-      platform: "other",
-      action: "add",
-      credentialVersion: 1,
-      sealed: await sealSecret(
-        intake.publicKey,
-        "not-the-token",
-        wrong,
-        "other",
-      ),
+      adapter: "other",
+      operation: "connect",
+      credential: "acct2",
+      input: {
+        requestId: wrong,
+        credentialVersion: 1,
+        sealed: await sealSecret(
+          intake.publicKey,
+          "not-the-token",
+          wrong,
+          "other",
+        ),
+      },
     },
     vault,
     egress,
     platformConfig,
   );
   assert.equal(refused.ok, false);
-  assert.equal(vault.account("acct2"), undefined);
+  assert.equal(vault.credential("acct2"), undefined);
 });
 
 /** The application, with the runner's side played in-process against the fake. */
@@ -646,48 +671,34 @@ async function workbench(t: test.TestContext) {
         intakeKey,
       });
       assert.equal(r.status, 200, JSON.stringify(r.body));
-      const work = r.body.work as RunnerWork[];
-      if (!work.length) return kinds;
-      for (const w of work) {
-        kinds.push(w.kind);
-        const answered =
-          w.kind === "account"
-            ? await runner(`/account-requests/${w.requestId}/report`, {
-                ...(await runAccount(w, cf.vault, egress, cf.platformConfig)),
-                leaseToken: w.leaseToken,
-              })
-            : w.kind === "discover"
-              ? await runner(`/accounts/${w.accountId}/report`, {
-                  ...(await runDiscovery(
-                    w,
-                    cf.vault,
-                    egress,
-                    cf.platformConfig,
-                  )),
-                  leaseToken: w.leaseToken,
-                })
-              : w.kind === "deployments" || w.kind === "build-log"
-                ? await runner(`/connections/${w.connectionId}/report`, {
-                    ...(await runPlatformWork(
-                      w,
-                      cf.vault,
-                      egress,
-                      cf.platformConfig,
-                    )),
-                    leaseToken: w.leaseToken,
-                  })
-                : w.kind === "probe"
-                  ? await runner(`/connections/${w.connectionId}/report`, {
-                      kind: "probe",
-                      leaseToken: w.leaseToken,
-                      ok: true,
-                      status: 200,
-                      latencyMs: 5,
-                      tlsExpiresAt: new Date(
-                        Date.now() + 90 * 86_400_000,
-                      ).toISOString(),
-                    })
-                  : assert.fail(`Unexpected work ${w.kind}`);
+      const jobs = r.body.jobs as Job[];
+      if (!jobs.length) return kinds;
+      for (const job of jobs) {
+        kinds.push(job.operation);
+        const output =
+          job.operation === "probe"
+            ? {
+                ok: true,
+                status: 200,
+                latencyMs: 5,
+                tlsExpiresAt: new Date(
+                  Date.now() + 90 * 86_400_000,
+                ).toISOString(),
+              }
+            : [
+                  "connect",
+                  "disconnect",
+                  "resources",
+                  "deployments",
+                  "build-log",
+                ].includes(job.operation)
+              ? await run(job, cf.vault, egress, cf.platformConfig)
+              : assert.fail(`Unexpected job ${job.operation}`);
+        const answered = await runner(`/jobs/${job.id}/report`, {
+          leaseToken: job.leaseToken,
+          operation: job.operation,
+          output,
+        });
         assert.equal(answered.status, 200, JSON.stringify(answered.body));
       }
     }
@@ -705,14 +716,14 @@ async function workbench(t: test.TestContext) {
     });
   };
   /** Seals and sends a token as the browser does. */
-  async function addToken(token = cfToken, accountId?: string) {
+  async function addToken(token = cfToken, connectionId?: string) {
     const requestId = randomUUID();
     const sealed = await sealSecret(intakeKey, token, requestId, "cloudflare");
-    const r = await owned("/api/accounts", "POST", {
+    const r = await owned("/api/connections", "POST", {
       requestId,
-      platform: "cloudflare",
+      adapter: "cloudflare",
       sealed,
-      ...(accountId && { accountId }),
+      ...(connectionId && { connectionId }),
     });
     return { ...r, requestId, sealed };
   }
@@ -727,9 +738,9 @@ async function workbench(t: test.TestContext) {
     });
   /** Makes every platform resource due now. */
   const due = () => {
-    for (const c of store.all("connections"))
+    for (const c of store.all("resources"))
       if (c.platform)
-        store.put("connections", {
+        store.put("resources", {
           ...c,
           nextDeploymentsAt: new Date(0).toISOString(),
         });
@@ -750,8 +761,15 @@ async function workbench(t: test.TestContext) {
   };
 }
 type Workbench = Awaited<ReturnType<typeof workbench>>;
+/** The owner's Cloudflare connections, not their site checks' connection. */
+const cloudflareOf = (w: Workbench) =>
+  w.store.all("connections").filter((a) => a.adapter === "cloudflare");
+/** A project's resources, each with how it came to the project. */
 const connected = (w: Workbench, projectId: string) =>
-  w.store.all("connections", { projectId });
+  projectResources(w.store, projectId).map((x) => ({
+    ...x.resource,
+    origin: x.link.origin,
+  }));
 const platformOf = (w: Workbench, projectId: string) =>
   connected(w, projectId).filter((c) => !!c.platform);
 
@@ -781,9 +799,9 @@ async function connectAll(w: Workbench) {
 test("one token connects each project's sites by itself, and nothing else holds it", async (t) => {
   const w = await workbench(t);
   // Nowhere to seal a token until the runner has reported its intake key.
-  const early = await w.owned("/api/accounts", "POST", {
+  const early = await w.owned("/api/connections", "POST", {
     requestId: randomUUID(),
-    platform: "cloudflare",
+    adapter: "cloudflare",
     sealed: {
       epk: { kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) },
       iv: "A".repeat(16),
@@ -792,29 +810,29 @@ test("one token connects each project's sites by itself, and nothing else holds 
   });
   assert.equal(early.status, 409);
   const { site, api, docs, sharedA, sharedB } = await connectAll(w);
-  const accounts = (await w.owned("/api/accounts")).body;
-  assert.equal(accounts.accounts.length, 1);
-  assert.equal(accounts.accounts[0].status, "connected");
-  assert.deepEqual(accounts.accounts[0].accounts, [
+  const listed = (await w.owned("/api/connections")).body;
+  assert.equal(listed.connections.length, 1);
+  assert.equal(listed.connections[0].status, "connected");
+  assert.deepEqual(listed.connections[0].accounts, [
     { id: "acc1", name: "Acme" },
   ]);
-  assert.deepEqual(accounts.accounts[0].proven.sort(), [
+  assert.deepEqual(listed.connections[0].proven.sort(), [
     "builds",
     "pages",
     "workers",
   ]);
   // The token went only to the runner's vault; the sealed copy is gone.
-  assert.equal(w.vault.account(accounts.accounts[0].id)?.token, cfToken);
-  const request = w.store.all("accountRequests")[0];
+  assert.equal(w.vault.credential(listed.connections[0].id)?.token, cfToken);
+  const request = w.store.all("credentialRequests")[0];
   assert.equal(request.status, "done");
   assert.equal(request.sealed, undefined);
   const site1 = platformOf(w, site.id);
   assert.deepEqual(
-    site1.map((c) => [c.resourceType, c.name, c.origin]),
+    site1.map((c) => [c.type, c.name, c.origin]),
     [["pages-project", "site", "discovered"]],
   );
   assert.deepEqual(
-    platformOf(w, api.id).map((c) => [c.resourceType, c.name]),
+    platformOf(w, api.id).map((c) => [c.type, c.name]),
     [["worker", "api"]],
     "Matched by the repository its builds name, whatever its case",
   );
@@ -828,13 +846,13 @@ test("one token connects each project's sites by itself, and nothing else holds 
   // Site checks on each one's domains, the custom ones first.
   const probes = (id: string) =>
     connected(w, id)
-      .filter((c) => c.provider === "probe")
+      .filter((c) => c.adapter === "site")
       .map((c) => [c.baseUrl, c.origin]);
   assert.deepEqual(probes(site.id), [["https://site.example/", "discovered"]]);
   assert.deepEqual(probes(api.id), [["https://api.example/", "discovered"]]);
   assert.deepEqual(probes(docs.id), [["https://docs.example/", "owner"]]);
   const placed = Object.fromEntries(
-    accounts.resources.map((r: any) => [r.name, r]),
+    listed.resources.map((r: any) => [r.name, r]),
   );
   assert.match(placed.shared.reason, /More than one project uses acme\/shared/);
   assert.match(placed.loose.reason, /names no repository/);
@@ -855,7 +873,7 @@ test("one token connects each project's sites by itself, and nothing else holds 
     events: w.store.db.prepare("SELECT data FROM events").all(),
     deployments: w.data.db.prepare("SELECT * FROM deployments").all(),
     logs: w.data.db.prepare("SELECT * FROM build_logs").all(),
-    accounts,
+    listed,
     state: (await w.owned("/api/state")).body,
     site: (await w.owned(`/api/projects/${site.id}/operations`)).body,
     deploys: (await w.owned(`/api/projects/${site.id}/operations/deployments`))
@@ -1101,16 +1119,20 @@ test("a failed build log is retried by the next deployment collection", async (t
     protocol: runnerProtocol,
     capacity: 8,
   });
-  const log = claimed.body.work.find((x: RunnerWork) => x.kind === "build-log");
+  const log = (claimed.body.jobs as Job[]).find(
+    (x) => x.operation === "build-log",
+  )!;
   assert.ok(log);
   assert.equal(
     (
-      await w.runner(`/connections/${pages.id}/report`, {
-        kind: "build-log",
+      await w.runner(`/jobs/${log.id}/report`, {
         leaseToken: log.leaseToken,
-        deploymentId: "dep-new",
-        outcome: "unreachable",
-        message: "Temporary upstream timeout",
+        operation: "build-log",
+        output: {
+          deploymentId: "dep-new",
+          outcome: "unreachable",
+          message: "Temporary upstream timeout",
+        },
       })
     ).status,
     200,
@@ -1137,13 +1159,11 @@ test("what's live stays known however much history comes after it", async (t) =>
   assert.equal(live.status, "live");
   // A second connection in the project, with more history than is listed.
   const resource = w.store
-    .all("platformResources")
-    .find((r) => r.name === "api")!;
-  const linked = await w.owned(
-    `/api/platform-resources/${resource.id}/link`,
-    "POST",
-    { projectId: site.id },
-  );
+    .all("resources")
+    .find((r) => r.platform && r.name === "api")!;
+  const linked = await w.owned(`/api/resources/${resource.id}/link`, "POST", {
+    projectId: site.id,
+  });
   assert.equal(linked.status, 201, JSON.stringify(linked.body));
   w.due();
   await w.pump();
@@ -1172,7 +1192,7 @@ test("what's live stays known however much history comes after it", async (t) =>
   const summary: ProductionSummary = (
     await w.owned(`/api/projects/${site.id}/operations`)
   ).body.production;
-  const hosting = new Map(summary.hosting.map((h) => [h.connectionId, h]));
+  const hosting = new Map(summary.hosting.map((h) => [h.resourceId, h]));
   assert.equal(hosting.get(pages.id)?.live?.id, "dep-live");
   assert.equal(hosting.get(pages.id)?.live?.commit, commits.live);
   assert.equal(
@@ -1226,7 +1246,7 @@ test("deployments and domains show per project, with failures pushed once", asyn
   assert.deepEqual(
     [
       ...new Set(
-        siteDeploys.deployments.map((d: DeploymentView) => d.connectionName),
+        siteDeploys.deployments.map((d: DeploymentView) => d.resourceName),
       ),
     ],
     ["site"],
@@ -1236,7 +1256,7 @@ test("deployments and domains show per project, with failures pushed once", asyn
   ).body;
   assert.ok(
     apiDeploys.deployments.every(
-      (d: DeploymentView) => d.connectionName === "api",
+      (d: DeploymentView) => d.resourceName === "api",
     ),
   );
   const split = apiDeploys.deployments.find(
@@ -1375,12 +1395,11 @@ test("the Production card lists domains, hosting and what's live, and the main d
   const w = await workbench(t);
   const { site, docs } = await connectAll(w);
   // A contract app's address shows as a domain too.
-  w.store.put("connections", {
-    ...entity(),
+  putResource(w.store, {
     ownerId: owner,
     projectId: site.id,
     name: "App",
-    provider: "ops-contract",
+    adapter: "ops-app",
     baseUrl: "https://app.site.example/ops",
     origin: "owner",
     capabilities: ["health"],
@@ -1396,9 +1415,9 @@ test("the Production card lists domains, hosting and what's live, and the main d
   ).body.production;
   assert.equal(summary.primaryHost, "site.example");
   assert.deepEqual(
-    summary.domains.map((d) => [
+    summary.domains.map((d: any) => [
       d.host,
-      d.servedBy.map((s) => s.kind).join(","),
+      d.servedBy.map((s: any) => s.kind).join(","),
     ]),
     [
       ["site.example", "pages-project"],
@@ -1451,11 +1470,11 @@ test("a revoked token blocks every site it watched, with one push, and probes go
   const { site, api } = await connectAll(w);
   const before = w.store.all("pushes").length;
   w.cf.revoked = true;
-  const [account] = w.store.all("providerAccounts");
-  await w.owned(`/api/accounts/${account.id}/refresh`, "POST");
+  const [account] = cloudflareOf(w);
+  await w.owned(`/api/connections/${account.id}/refresh`, "POST");
   await w.pump();
   assert.equal(
-    w.store.require("providerAccounts", account.id).status,
+    w.store.require("connections", account.id).status,
     "needs_sign_in",
   );
   for (const id of [site.id, api.id])
@@ -1471,8 +1490,8 @@ test("a revoked token blocks every site it watched, with one push, and probes go
   );
   // Nothing is claimed for blocked resources, while site checks continue.
   w.due();
-  for (const c of w.store.all("connections"))
-    w.store.put("connections", { ...c, nextDueAt: new Date(0).toISOString() });
+  for (const c of w.store.all("resources"))
+    w.store.put("resources", { ...c, nextDueAt: new Date(0).toISOString() });
   const kinds = await w.pump();
   assert.ok(!kinds.includes("deployments"));
   assert.ok(kinds.includes("probe"));
@@ -1486,22 +1505,16 @@ test("a revoked token blocks every site it watched, with one push, and probes go
   const replaced = await w.addToken(cfToken, account.id);
   assert.equal(replaced.status, 202);
   await w.pump();
-  assert.equal(
-    w.store.require("providerAccounts", account.id).status,
-    "connected",
-  );
+  assert.equal(w.store.require("connections", account.id).status, "connected");
   assert.ok(platformOf(w, site.id).every((c) => c.status === "connected"));
   // A refused replacement keeps the token in use.
   const bad = await w.addToken("not-a-valid-token-at-all", account.id);
   assert.equal(bad.status, 202);
   await w.pump();
-  const r = (await w.owned(`/api/accounts/requests/${bad.requestId}`)).body;
+  const r = (await w.owned(`/api/connections/requests/${bad.requestId}`)).body;
   assert.equal(r.status, "refused");
-  assert.equal(w.vault.account(account.id)?.token, cfToken);
-  assert.equal(
-    w.store.require("providerAccounts", account.id).status,
-    "connected",
-  );
+  assert.equal(w.vault.credential(account.id)?.token, cfToken);
+  assert.equal(w.store.require("connections", account.id).status, "connected");
 });
 
 test("a removed discovered site stays removed until linked, and suggestions can be linked", async (t) => {
@@ -1509,19 +1522,24 @@ test("a removed discovered site stays removed until linked, and suggestions can 
   const { site, sharedA } = await connectAll(w);
   const [c] = platformOf(w, site.id);
   assert.equal(
-    (await w.owned(`/api/connections/${c.id}`, "DELETE")).status,
+    (
+      await w.owned(
+        `/api/projects/${site.id}/operations/resources/${c.id}`,
+        "DELETE",
+      )
+    ).status,
     200,
   );
-  const [account] = w.store.all("providerAccounts");
-  await w.owned(`/api/accounts/${account.id}/refresh`, "POST");
+  const [account] = cloudflareOf(w);
+  await w.owned(`/api/connections/${account.id}/refresh`, "POST");
   await w.pump();
   assert.deepEqual(platformOf(w, site.id), [], "Discovery doesn't add it back");
-  const resources = (await w.owned("/api/accounts")).body.resources;
+  const resources = (await w.owned("/api/connections")).body.resources;
   const siteResource = resources.find((r: any) => r.name === "site");
   assert.match(siteResource.reason, /Removed from Site/);
   // The owner links it again, and a suggestion too.
   const relinked = await w.owned(
-    `/api/platform-resources/${siteResource.resourceId}/link`,
+    `/api/resources/${siteResource.resourceId}/link`,
     "POST",
     {
       projectId: site.id,
@@ -1532,21 +1550,17 @@ test("a removed discovered site stays removed until linked, and suggestions can 
   const shared = resources.find((r: any) => r.name === "shared");
   assert.equal(
     (
-      await w.owned(
-        `/api/platform-resources/${shared.resourceId}/link`,
-        "POST",
-        { projectId: sharedA.id },
-      )
+      await w.owned(`/api/resources/${shared.resourceId}/link`, "POST", {
+        projectId: sharedA.id,
+      })
     ).status,
     201,
   );
   assert.equal(
     (
-      await w.owned(
-        `/api/platform-resources/${shared.resourceId}/link`,
-        "POST",
-        { projectId: sharedA.id },
-      )
+      await w.owned(`/api/resources/${shared.resourceId}/link`, "POST", {
+        projectId: sharedA.id,
+      })
     ).status,
     409,
     "Not twice",
@@ -1563,108 +1577,100 @@ test("a removed discovered site stays removed until linked, and suggestions can 
 test("disconnecting forgets the token in the runner and what it found", async (t) => {
   const w = await workbench(t);
   const { site } = await connectAll(w);
-  const [account] = w.store.all("providerAccounts");
+  const [account] = cloudflareOf(w);
   assert.equal(
-    (await w.owned(`/api/accounts/${account.id}`, "DELETE")).status,
+    (await w.owned(`/api/connections/${account.id}`, "DELETE")).status,
     202,
   );
   await w.pump();
-  assert.equal(w.vault.account(account.id), undefined);
-  assert.deepEqual(w.store.all("providerAccounts"), []);
-  assert.deepEqual(w.store.all("platformResources"), []);
+  assert.equal(w.vault.credential(account.id), undefined);
+  assert.deepEqual(cloudflareOf(w), []);
+  assert.deepEqual(
+    w.store.all("resources").filter((r) => r.platform),
+    [],
+  );
   assert.deepEqual(platformOf(w, site.id), []);
   // Its site checks stay, as the owner's to remove.
-  assert.ok(connected(w, site.id).some((c) => c.provider === "probe"));
+  assert.ok(connected(w, site.id).some((c) => c.adapter === "site"));
 });
 
 test("one account's token changes run in order, and nothing brings back a removed token", async (t) => {
   const { state, vault, platformConfig } = await fakeCloudflare(t);
   const intake = await vault.intake();
-  const add = async (accountId: string, requestId: string, version: number) =>
+  const add = async (
+    connectionId: string,
+    requestId: string,
+    version: number,
+  ) =>
     ({
-      kind: "account",
-      requestId,
-      leaseToken: "l",
-      accountId,
-      platform: "cloudflare",
-      action: "add",
-      credentialVersion: version,
-      sealed: await sealSecret(
-        intake.publicKey,
-        cfToken,
+      adapter: "cloudflare",
+      operation: "connect",
+      credential: connectionId,
+      input: {
         requestId,
-        "cloudflare",
-      ),
+        credentialVersion: version,
+        sealed: await sealSecret(
+          intake.publicKey,
+          cfToken,
+          requestId,
+          "cloudflare",
+        ),
+      },
     }) as const;
-  const remove = (accountId: string) =>
+  const remove = (connectionId: string) =>
     ({
-      kind: "account",
-      requestId: randomUUID(),
-      leaseToken: "l",
-      accountId,
-      platform: "cloudflare",
-      action: "remove",
-      credentialVersion: 2,
+      adapter: "cloudflare",
+      operation: "disconnect",
+      credential: connectionId,
+      input: { requestId: randomUUID(), credentialVersion: 2 },
     }) as const;
   let release!: () => void;
   state.verifyGate = new Promise<void>((done) => (release = done));
   // A disconnect arriving while a replacement is still being checked waits.
-  const replacing = runAccount(
+  const replacing = run(
     await add("acct", "r1", 2),
     vault,
     egress,
     platformConfig,
   );
   let removed = false;
-  const removing = runAccount(remove("acct"), vault, egress, platformConfig);
+  const removing = run(remove("acct"), vault, egress, platformConfig);
   removing.then(() => (removed = true));
   await new Promise((done) => setTimeout(done, 50));
   assert.equal(removed, false, "The removal waits for the check");
   release();
   assert.equal((await replacing).ok, true);
   assert.equal((await removing).ok, true);
-  assert.equal(vault.account("acct"), undefined);
+  assert.equal(vault.credential("acct"), undefined);
   // A check that ends after a removal can't store its token again.
   state.verifyGate = new Promise<void>((done) => (release = done));
-  const slow = runAccount(
-    await add("other", "r2", 2),
-    vault,
-    egress,
-    platformConfig,
-  );
+  const slow = run(await add("other", "r2", 2), vault, egress, platformConfig);
   await new Promise((done) => setTimeout(done, 20));
-  vault.forgetAccount("other");
+  vault.forgetCredential("other");
   release();
   const late = await slow;
   assert.equal(late.ok, false);
   assert.match(late.error!, /disconnect came first/);
-  assert.equal(vault.account("other"), undefined);
+  assert.equal(vault.credential("other"), undefined);
   // Nor can an older token replace a newer one.
   state.verifyGate = undefined;
-  vault.storeAccount("newer", {
+  vault.storeCredential("newer", {
     platform: "cloudflare",
     token: "newer-token-value",
     version: 3,
     storedAt: new Date().toISOString(),
   });
   assert.equal(
-    (
-      await runAccount(
-        await add("newer", "r3", 2),
-        vault,
-        egress,
-        platformConfig,
-      )
-    ).ok,
+    (await run(await add("newer", "r3", 2), vault, egress, platformConfig)).ok,
     false,
   );
-  assert.equal(vault.account("newer")?.token, "newer-token-value");
+  assert.equal(vault.credential("newer")?.token, "newer-token-value");
 });
 
 test("a disconnect waits for a replacement being checked, and the token stays gone", async (t) => {
   const w = await workbench(t);
   await connectAll(w);
-  const [account] = w.store.all("providerAccounts");
+  const [account] = cloudflareOf(w);
   assert.equal((await w.addToken(cfToken, account.id)).status, 202);
   assert.equal(
     (await w.addToken(cfToken, account.id)).status,
@@ -1673,19 +1679,19 @@ test("a disconnect waits for a replacement being checked, and the token stays go
   );
   let release!: () => void;
   w.cf.verifyGate = new Promise<void>((done) => (release = done));
-  await w.owned(`/api/accounts/${account.id}/refresh`, "POST");
+  await w.owned(`/api/connections/${account.id}/refresh`, "POST");
   const first = (
     await w.runner("/claim", { protocol: runnerProtocol, capacity: 8 })
-  ).body.work as RunnerWork[];
-  const checking = first.find((x) => x.kind === "account");
-  assert.ok(checking && checking.kind === "account");
+  ).body.jobs as Job[];
+  const checking = first.find((x) => x.operation === "connect");
+  assert.ok(checking);
   assert.ok(
-    !first.some((x) => x.kind === "discover"),
+    !first.some((x) => x.operation === "resources"),
     "No discovery while the token changes",
   );
-  const running = runAccount(checking, w.vault, egress, w.platformConfig);
+  const running = run(checking, w.vault, egress, w.platformConfig);
   assert.equal(
-    (await w.owned(`/api/accounts/${account.id}`, "DELETE")).status,
+    (await w.owned(`/api/connections/${account.id}`, "DELETE")).status,
     202,
   );
   assert.equal(
@@ -1695,52 +1701,53 @@ test("a disconnect waits for a replacement being checked, and the token stays go
   );
   const second = (
     await w.runner("/claim", { protocol: runnerProtocol, capacity: 8 })
-  ).body.work as RunnerWork[];
+  ).body.jobs as Job[];
   assert.ok(
-    !second.some((x) => x.kind === "account"),
+    !second.some((x) => x.operation === "disconnect"),
     "The disconnect waits for the check",
   );
   release();
-  const answered = await w.runner(
-    `/account-requests/${checking.requestId}/report`,
-    { ...(await running), leaseToken: checking.leaseToken },
-  );
+  const answered = await w.runner(`/jobs/${checking.id}/report`, {
+    leaseToken: checking.leaseToken,
+    operation: checking.operation,
+    output: await running,
+  });
   assert.equal(answered.status, 200);
   await w.pump();
-  assert.equal(w.vault.account(account.id), undefined);
-  assert.deepEqual(w.store.all("providerAccounts"), []);
+  assert.equal(w.vault.credential(account.id), undefined);
+  assert.deepEqual(cloudflareOf(w), []);
   // A token the runner hasn't started on is dropped by a disconnect.
   const sent = await w.addToken();
   assert.equal(sent.status, 202);
-  const [fresh] = w.store.all("providerAccounts");
+  const [fresh] = cloudflareOf(w);
   assert.equal(
-    (await w.owned(`/api/accounts/${fresh.id}`, "DELETE")).status,
+    (await w.owned(`/api/connections/${fresh.id}`, "DELETE")).status,
     202,
   );
-  const dropped = w.store.require("accountRequests", sent.requestId);
+  const dropped = w.store.require("credentialRequests", sent.requestId);
   assert.equal(dropped.status, "refused");
   assert.equal(dropped.sealed, undefined, "Its sealed copy goes too");
   await w.pump();
-  assert.equal(w.vault.account(fresh.id), undefined);
-  assert.deepEqual(w.store.all("providerAccounts"), []);
+  assert.equal(w.vault.credential(fresh.id), undefined);
+  assert.deepEqual(cloudflareOf(w), []);
 });
 
 test("a runner without an account's token asks to sign in again, hourly", async (t) => {
   const w = await workbench(t);
   const { site } = await connectAll(w);
-  const [account] = w.store.all("providerAccounts");
+  const [account] = cloudflareOf(w);
   // The runner's vault lost it, as after moving it without its files.
-  rmSync(resolve(w.directory, "accounts", `${account.id}.json`));
-  await w.owned(`/api/accounts/${account.id}/refresh`, "POST");
+  rmSync(resolve(w.directory, "credentials", `${account.id}.json`));
+  await w.owned(`/api/connections/${account.id}/refresh`, "POST");
   const kinds = await w.pump();
   assert.equal(
-    kinds.filter((k) => k === "discover").length,
+    kinds.filter((k) => k === "resources").length,
     1,
     "Not asked again straight away",
   );
-  const after = w.store.require("providerAccounts", account.id);
+  const after = w.store.require("connections", account.id);
   assert.equal(after.status, "needs_sign_in");
-  assert.match(after.lastError!, /doesn't have this account's token/);
+  assert.match(after.lastError!, /doesn't have this connection's token/);
   assert.equal(after.discoverRequestedAt, undefined);
   assert.ok(Date.parse(after.nextCheckAt!) > Date.now() + 30 * 60_000);
   assert.ok(platformOf(w, site.id).length);
@@ -1748,17 +1755,14 @@ test("a runner without an account's token asks to sign in again, hourly", async 
   // A new token brings it back.
   assert.equal((await w.addToken(cfToken, account.id)).status, 202);
   await w.pump();
-  assert.equal(
-    w.store.require("providerAccounts", account.id).status,
-    "connected",
-  );
+  assert.equal(w.store.require("connections", account.id).status, "connected");
 });
 
 test("reports about a replaced token are ignored, and the protocol must match", async (t) => {
   const w = await workbench(t);
   await connectAll(w);
-  const [account] = w.store.all("providerAccounts");
-  w.store.put("providerAccounts", {
+  const [account] = cloudflareOf(w);
+  w.store.put("connections", {
     ...account,
     credentialVersion: account.credentialVersion + 1,
     discoverRequestedAt: new Date().toISOString(),
@@ -1767,22 +1771,24 @@ test("reports about a replaced token are ignored, and the protocol must match", 
     protocol: runnerProtocol,
     capacity: 8,
   });
-  const work = claim.body.work.find((x: any) => x.kind === "discover");
-  const stale = await w.runner(`/accounts/${account.id}/report`, {
+  const work = (claim.body.jobs as Job[]).find(
+    (x) => x.operation === "resources",
+  )!;
+  const stale = await w.runner(`/jobs/${work.id}/report`, {
     leaseToken: work.leaseToken,
-    credentialVersion: account.credentialVersion,
-    outcome: "unauthorized",
-    accounts: [],
-    proven: [],
-    missing: [],
-    resources: [],
-    complete: [],
+    operation: "resources",
+    output: {
+      credentialVersion: account.credentialVersion,
+      outcome: "unauthorized",
+      accounts: [],
+      proven: [],
+      missing: [],
+      resources: [],
+      complete: [],
+    },
   });
   assert.equal(stale.status, 200);
-  assert.equal(
-    w.store.require("providerAccounts", account.id).status,
-    "connected",
-  );
+  assert.equal(w.store.require("connections", account.id).status, "connected");
   assert.equal(
     (await w.runner("/claim", { protocol: runnerProtocol - 1, capacity: 4 }))
       .status,
@@ -1831,7 +1837,7 @@ test("end to end: a real runner takes a sealed token, and no application file ev
   const appPort = await listen(server);
   const runner = spawn(
     process.execPath,
-    ["--import", "tsx", "server/runner.ts"],
+    ["--import", "tsx", "runner/main.ts"],
     {
       cwd: resolve(import.meta.dirname, ".."),
       env: {
@@ -1891,13 +1897,13 @@ test("end to end: a real runner takes a sealed token, and no application file ev
   // The browser's part: the runner's intake key, then the token sealed to it.
   const intakeKey = await until(
     "the runner's intake key",
-    async () => (await owned("/api/accounts")).body.intakeKey,
+    async () => (await owned("/api/connections")).body.intakeKey,
   );
   const requestId = randomUUID();
   const sealed = await sealSecret(intakeKey, cfToken, requestId, "cloudflare");
-  const sent = await owned("/api/accounts", "POST", {
+  const sent = await owned("/api/connections", "POST", {
     requestId,
-    platform: "cloudflare",
+    adapter: "cloudflare",
     sealed,
   });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -1907,7 +1913,7 @@ test("end to end: a real runner takes a sealed token, and no application file ev
     return r.body.deployments?.length ? r.body.deployments : undefined;
   });
   assert.ok(deployments.some((d: DeploymentView) => d.id === "dep-live"));
-  const request = store.require("accountRequests", requestId);
+  const request = store.require("credentialRequests", requestId);
   assert.equal(request.status, "done");
   assert.equal(
     request.sealed,
@@ -1925,10 +1931,102 @@ test("end to end: a real runner takes a sealed token, and no application file ev
   }
   // The runner's vault holds it, and only there.
   assert.ok(
-    readdirSync(resolve(vaultDir, "accounts")).some((name) =>
-      readFileSync(resolve(vaultDir, "accounts", name), "utf8").includes(
+    readdirSync(resolve(vaultDir, "credentials")).some((name) =>
+      readFileSync(resolve(vaultDir, "credentials", name), "utf8").includes(
         cfToken,
       ),
     ),
+  );
+});
+
+test("a resource two projects use is collected once and shown in both, until the last one removes it", async (t) => {
+  const w = await workbench(t);
+  const { sharedA, sharedB } = await connectAll(w);
+  const shared = w.store
+    .all("resources")
+    .find((r) => r.platform && r.name === "shared")!;
+  assert.deepEqual(platformOf(w, sharedA.id), [], "Ambiguous: not linked");
+  for (const p of [sharedA, sharedB])
+    assert.equal(
+      (
+        await w.owned(`/api/resources/${shared.id}/link`, "POST", {
+          projectId: p.id,
+        })
+      ).status,
+      201,
+    );
+  assert.equal(
+    (
+      await w.owned(`/api/resources/${shared.id}/link`, "POST", {
+        projectId: sharedA.id,
+      })
+    ).status,
+    409,
+    "Linked once per project",
+  );
+  // Its site check is one resource as well, whichever project asked first.
+  const sites = (id: string) =>
+    connected(w, id)
+      .filter((c) => c.adapter === "site")
+      .map((c) => c.id);
+  assert.deepEqual(sites(sharedA.id), sites(sharedB.id));
+  assert.equal(sites(sharedA.id).length, 1);
+  const used = w.store
+    .all("resources")
+    .filter((r) => r.platform && linkedProjects(w.store, r.id).length);
+  const links = w.store
+    .all("projectLinks")
+    .filter((l) => used.some((r) => r.id === l.resourceId));
+  assert.ok(links.length > used.length, "One resource has two projects");
+  w.due();
+  const kinds = await w.pump();
+  assert.equal(
+    kinds.filter((k) => k === "deployments").length,
+    used.length,
+    "Collected once per resource, not once per project",
+  );
+  for (const p of [sharedA, sharedB]) {
+    const view = (await w.owned(`/api/projects/${p.id}/operations`)).body;
+    assert.deepEqual(
+      view.resources.filter((r: any) => r.platform).map((r: any) => r.id),
+      [shared.id],
+    );
+  }
+  const placed = (await w.owned("/api/connections")).body.resources.find(
+    (r: any) => r.resourceId === shared.id,
+  );
+  assert.deepEqual(placed.projects.map((p: any) => p.name).sort(), [
+    "Shared A",
+    "Shared B",
+  ]);
+  // Removing it from one project leaves the other's untouched.
+  assert.equal(
+    (
+      await w.owned(
+        `/api/projects/${sharedA.id}/operations/resources/${shared.id}`,
+        "DELETE",
+      )
+    ).status,
+    200,
+  );
+  assert.deepEqual(platformOf(w, sharedA.id), []);
+  assert.deepEqual(
+    platformOf(w, sharedB.id).map((c) => c.id),
+    [shared.id],
+  );
+  const site = sites(sharedB.id)[0];
+  await w.owned(
+    `/api/projects/${sharedA.id}/operations/resources/${site}`,
+    "DELETE",
+  );
+  assert.ok(w.store.get("resources", site), "Still checked for Shared B");
+  await w.owned(
+    `/api/projects/${sharedB.id}/operations/resources/${site}`,
+    "DELETE",
+  );
+  assert.equal(
+    w.store.get("resources", site),
+    undefined,
+    "A site check no project uses is gone",
   );
 });

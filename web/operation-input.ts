@@ -1,4 +1,4 @@
-import type { OperationFieldSpec } from "../shared/operations.ts";
+import type { OperationFieldSpec } from "../contract/operations.ts";
 
 /** What an operation's form holds: text as typed, boxes, and lists of lines. */
 export type Values = Record<string, string | boolean | string[]>;

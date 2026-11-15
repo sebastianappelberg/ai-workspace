@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test, expect } from "./fixtures.ts";
-import { createPasskeys } from "../../server/runner-passkeys.ts";
-import { runPasskey } from "../../server/runner-core.ts";
-import { runnerProtocol } from "../../server/runner-protocol.ts";
-import { applyStatement } from "../../shared/operations.ts";
+import { createPasskeys } from "../../runner/passkeys.ts";
+import { runPasskey } from "../../runner/adapters/passkeys.ts";
+import { runnerProtocol } from "../../contract/runner-protocol.ts";
+import { applyStatement } from "../../contract/approvals.ts";
 import { bodyHash } from "../../docs/operations/check.mjs";
 
 /** The statement a runner rebuilds from a batch's requests. */
@@ -44,13 +44,13 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
     await expect
       .poll(
         async () => {
-          const { work } = await (
+          const { jobs } = await (
             await request.post("/api/runner/claim", {
               headers: runner,
               data: { protocol: runnerProtocol, capacity: 32 },
             })
           ).json();
-          claimed.push(...work);
+          claimed.push(...jobs);
           return claimed.some(match);
         },
         { timeout: 15_000 },
@@ -58,16 +58,17 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
       .toBe(true);
     return claimed.splice(claimed.findIndex(match), 1)[0];
   };
-  const report = (path: string, body: object) =>
-    request.post(`/api/runner${path}/report`, { headers: runner, data: body });
+  /** Reports a job's output, as the runner does. */
+  const report = (job: any, output: object) =>
+    request.post(`/api/runner/jobs/${job.id}/report`, {
+      headers: runner,
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
+    });
   /** The runner's part in a passkey request: verify, store, report. */
   const verifyPasskey = async () => {
-    const work = await claim((w) => w.kind === "passkey");
-    const result = runPasskey(work, passkeys);
-    await report(`/passkeys/${work.requestId}`, {
-      ...result,
-      leaseToken: work.leaseToken,
-    });
+    const job = await claim((w) => w.adapter === "passkeys");
+    const result = runPasskey(job.operation, job.input, passkeys);
+    await report(job, result);
     return result;
   };
 
@@ -115,14 +116,9 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
         },
       )
     ).json();
-    const mine = (kind: string) => (w: any) =>
-      w.connectionId === made.id && w.kind === kind;
-    const reportConnection = (work: any, body: object) =>
-      report(`/connections/${work.connectionId}`, {
-        kind: work.kind,
-        leaseToken: work.leaseToken,
-        ...body,
-      });
+    const mine = (operation: string) => (w: any) =>
+      w.id === `resource:${made.id}` && w.operation === operation;
+    const reportConnection = report;
     await reportConnection(await claim(mine("key")), {
       publicKey: "Q".repeat(43),
       keyId: "kid-q",
@@ -306,7 +302,8 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
 
     // The runner's check: it rebuilds the statement from the exact bodies it
     // would send, which the browser built and signed.
-    const work = await claim((w) => w.kind === "batch");
+    const job = await claim((w) => w.operation === "apply");
+    const work = job.input;
     expect(work.requests.map((r: any) => [r.path, r.body])).toEqual([
       [
         "/queues/duplicates/items/pair-1/actions/merge",
@@ -321,15 +318,13 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
       passkeys.approve(work.batchId, statementOf(work), work.approval),
     ).toBe("start");
     for (const index of work.pending)
-      await report(`/batches/${work.batchId}`, {
-        leaseToken: work.leaseToken,
+      await report(job, {
         kind: "item",
         index,
         status: index === 0 ? "done" : "conflict",
         ...(index === 1 && { message: "Decided elsewhere" }),
       });
-    await report(`/batches/${work.batchId}`, {
-      leaseToken: work.leaseToken,
+    await report(job, {
       kind: "finished",
       outcome: "ok",
     });

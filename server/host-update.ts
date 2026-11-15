@@ -5,7 +5,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Config } from "./auth.ts";
-import { ensure } from "./domain-error.ts";
+import { ensure } from "../contract/errors.ts";
 
 const paused = (config: Config) =>
   existsSync(resolve(config.dataDir, "updates-paused"));
