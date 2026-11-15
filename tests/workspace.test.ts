@@ -237,11 +237,17 @@ test("workspace writes run through the owner's checks, record their origin, stay
   });
   assert.equal(started.status, 200);
   const s = store.require("sessions", started.body.sessionId);
-  assert.equal(s.origin?.sessionId, job.session.id);
+  assert.equal(
+    s.origin?.kind === "workspace" && s.origin.sessionId,
+    job.session.id,
+  );
   const [first] = store.list("messages", { sessionId: s.id });
   // The prompt's wording never turns into a delivery request.
   assert.equal(first.intent, "edit");
-  assert.equal(first.origin?.executionId, job.execution.id);
+  assert.equal(
+    first.origin?.kind === "workspace" && first.origin.executionId,
+    job.execution.id,
+  );
   assert.equal(store.list("deliveries", { sessionId: s.id }).length, 0);
   // Owner-only fields are not part of the agent's actions.
   const engine = await act("update_project", {
@@ -380,7 +386,7 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
   const queued = store.list("executions", { sessionId: ws, status: "queued" });
   assert.equal(queued.length, 1, "both reports share one turn");
   const report = store.require("messages", queued[0].messageId);
-  assert.equal(report.followUp, true);
+  assert.equal(report.origin?.kind, "report");
   assert.equal(report.intent, "discuss");
   assert.match(report.content, /Draft the bed layout/);
   assert.match(report.content, /Layout drafted/);
@@ -592,7 +598,10 @@ test("the Workspace delivers other sessions on the owner's request, never its ow
   const merge = store
     .list("messages", { sessionId: cart.id })
     .find((m) => m.intent === "merge");
-  assert.equal(merge?.origin?.sessionId, job.session.id);
+  assert.equal(
+    merge?.origin?.kind === "workspace" && merge.origin.sessionId,
+    job.session.id,
+  );
   // The owner's own checks still apply.
   assert.equal((await act("merge_main", { sessionId: cart.id })).status, 409);
   const pr = await act("open_draft_pr", {
@@ -1139,7 +1148,8 @@ test("the Workspace reads a project's operations and starts making it operable",
   assert.equal(started.body.undoable, false);
   const stored = store.require("connections", started.body.connectionId);
   assert.equal(stored.origin, "agent");
-  assert.equal(stored.pendingSession?.origin?.followUp, true);
+  const pending = stored.pendingSession?.origin;
+  assert.ok(pending?.kind === "workspace" && pending.reportBack);
   const read = await first.act("operations", { projectId: project.id });
   assert.equal(read.status, 200);
   assert.equal(
@@ -1600,7 +1610,7 @@ test("a Workspace-delegated project turn proposes its proven default instead of 
   });
   const target = claimed(created.body.sessionId),
     e = target.job.execution;
-  assert.ok(e.workspaceOrigin);
+  assert.ok(e.origin);
   const previous = store.require("projects", project.id).definition;
   const { refresh, ...retained } = previous;
   const definition = { ...retained, test: "npm test" };
@@ -1647,7 +1657,8 @@ test("Workspace review/fix propagates approval provenance through repairs, while
   );
   const review = claimed(target.id);
   assert.equal(
-    review.job.execution.workspaceOrigin?.sessionId,
+    review.job.execution.origin?.kind === "workspace" &&
+      review.job.execution.origin.sessionId,
     t.job.session.id,
   );
   domain.complete(review.job.execution.id, review.job.execution.leaseToken!, {
@@ -1659,7 +1670,8 @@ test("Workspace review/fix propagates approval provenance through repairs, while
   const repair = claimed(target.id);
   assert.equal(repair.job.execution.kind, "repair");
   assert.equal(
-    repair.job.execution.workspaceOrigin?.sessionId,
+    repair.job.execution.origin?.kind === "workspace" &&
+      repair.job.execution.origin.sessionId,
     t.job.session.id,
   );
   const ownerMessage = domain.message(target.id, owner, {
@@ -1672,7 +1684,7 @@ test("Workspace review/fix propagates approval provenance through repairs, while
   const own = store
     .all("executions", { sessionId: target.id })
     .find((e) => e.messageId === ownerMessage.id)!;
-  assert.equal(own.workspaceOrigin, undefined);
+  assert.equal(own.origin, undefined);
 });
 
 test("the Workspace reads a long artifact in full by paging, with secrets redacted across chunks", async () => {
@@ -2199,7 +2211,7 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   // The proposing session hears how it went, as a report-back turn.
   const report = store
     .list("messages", { sessionId: ws.sessionId, limit: 50 })
-    .find((m) => m.followUp && m.role === "user")!;
+    .find((m) => m.origin?.kind === "report" && m.role === "user")!;
   assert.ok(report, "A report-back turn was queued");
   assert.match(report.content, new RegExp(id));
   assert.match(
@@ -2422,4 +2434,288 @@ test("workspace session reads show the CI result after a session's merge, marked
     assert.deepEqual(read.body.ci.failures[0].steps, ["Publish to npm"]);
     assert.match(read.body.ci.failures[0].log, /ENEEDAUTH/);
   }
+});
+test("the Workspace writes automations up to build and proposes higher grants for the owner to apply", async () => {
+  const { turn, store, project, request } = setup();
+  const { act } = turn("Set up a nightly check");
+  const automation = {
+    projectId: project.id,
+    name: "Nightly check",
+    trigger: { kind: "schedule.fired" },
+    schedule: { cron: "0 2 * * *", tz: "UTC" },
+    action: { prompt: "Run the test suite and fix what fails" },
+  };
+  const built = await act("create_automation", {
+    ...automation,
+    grant: "build",
+  });
+  assert.equal(built.status, 200);
+  assert.equal(built.body.undoable, true);
+  const id = built.body.automationId;
+  assert.equal(store.require("automations", id).grant, "build");
+  // Raising it to a merge, or creating one that merges, is the owner's call.
+  const raise = await act("update_automation", {
+    automationId: id,
+    grant: "merge_main",
+  });
+  assert.equal(raise.body.status, "proposed");
+  assert.equal(store.require("automations", id).grant, "build");
+  const merging = await act("create_automation", {
+    ...automation,
+    name: "Nightly merge",
+    grant: "merge_main",
+  });
+  assert.equal(merging.body.status, "proposed");
+  assert.equal(
+    store.all("automations").filter((a) => a.name === "Nightly merge").length,
+    0,
+  );
+  const applied = await request(
+    `/api/artifacts/${raise.body.id}/apply`,
+    "POST",
+    {
+      requestId: "apply-raise",
+      expectedVersionId: raise.body.id,
+    },
+  );
+  assert.equal(applied.status, 200);
+  assert.equal(store.require("automations", id).grant, "merge_main");
+  // Now above build, running or turning it on is proposed too; turning it off isn't.
+  assert.equal(
+    (await act("run_automation", { automationId: id })).body.status,
+    "proposed",
+  );
+  const off = await act("enable_automation", {
+    automationId: id,
+    enabled: false,
+  });
+  assert.equal(off.status, 200);
+  assert.equal(store.require("automations", id).enabled, false);
+  // The owner can undo what the Workspace did.
+  const undone = await request(
+    `/api/actions/${off.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(undone.status, 200);
+  assert.equal(store.require("automations", id).enabled, true);
+  const listed = await act("automations", { projectId: project.id });
+  assert.equal(listed.status, 200);
+  assert.ok(listed.body.automations.some((a: any) => a.id === id));
+});
+
+test("work a Workspace automation run delegates keeps the run's authority, and stops when it changes", async () => {
+  const { domain, store, claimed, workspace, request } = setup();
+  const shop = domain.createProject(owner, "Shop");
+  store.put("projects", {
+    ...shop,
+    repositories: [
+      { id: "repo", name: "acme/shop", remote: "https://github.com/acme/shop" },
+    ],
+  });
+  const cart = domain.createSession(owner, {
+    projectId: shop.id,
+    prompt: "Fix the cart total",
+    requestId: "cart",
+  });
+  claimed(cart.id).finish("Fixed.");
+  const created = await request("/api/automations", "POST", {
+    projectId: workspace.id,
+    name: "Ship what's ready",
+    trigger: { kind: "schedule.fired" },
+    schedule: { cron: "0 6 * * *", tz: "UTC" },
+    action: { prompt: "Merge finished work to main", mode: "build" },
+    grant: "merge_main",
+  });
+  assert.equal(created.status, 200);
+  const id = created.body.id;
+  const ran = await request(`/api/automations/${id}/run`, "POST", {
+    requestId: "now",
+  });
+  const run = store.require("runs", ran.body.id);
+  const { act } = claimed(run.sessionId!);
+  const merged = await act("merge_main", { sessionId: cart.id });
+  assert.equal(merged.status, 200);
+  const [delivery] = store.list("deliveries", { sessionId: cart.id });
+  // The delivery holds the automation's run, not the Workspace's own say.
+  assert.equal(delivery.origin?.kind, "automation");
+  assert.equal(
+    delivery.origin?.kind === "automation" && delivery.origin.runId,
+    run.id,
+  );
+  const started = await act("create_session", {
+    projectId: shop.id,
+    prompt: "Tidy the checkout",
+    mode: "build",
+    followUp: true,
+  });
+  const delegated = store.require("sessions", started.body.sessionId);
+  assert.equal(delegated.origin?.kind, "automation");
+  assert.equal(
+    delegated.origin?.kind === "automation" && delegated.origin.via?.sessionId,
+    run.sessionId,
+  );
+
+  // Turned off: the merge stops, and the delegated Build turn is held.
+  await request(`/api/automations/${id}`, "PATCH", { enabled: false });
+  for (let i = 0; i < 5; i++) if (!domain.claim()) break;
+  assert.equal(store.require("deliveries", delivery.id).status, "blocked");
+  const [held] = store.list("executions", { sessionId: delegated.id });
+  assert.equal(held.status, "paused");
+  // The Workspace turn itself may no longer act either.
+  const refused = await act("merge_main", { sessionId: cart.id });
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /may only read/);
+});
+
+test("an automation's run that runs another automation starts the next link of its chain, under all its limits", async () => {
+  const { store, project, claimed, workspace, request } = setup();
+  const create = async (name: string, limits: object, projectId = project.id) =>
+    (
+      await request("/api/automations", "POST", {
+        projectId,
+        name,
+        trigger: { kind: "schedule.fired" },
+        schedule: { cron: "0 6 * * *", tz: "UTC" },
+        action: { prompt: `${name}: look around`, mode: "build" },
+        grant: "build",
+        limits,
+      })
+    ).body.id as string;
+  const leader = await create("Leader", {}, workspace.id);
+  const shallow = await create("Shallow", { maxDepth: 1 });
+  const deep = await create("Deep", { maxDepth: 2, perDay: 1 });
+  const ran = await request(`/api/automations/${leader}/run`, "POST", {
+    requestId: "now",
+  });
+  const run = store.require("runs", ran.body.id);
+  const { act } = claimed(run.sessionId!);
+  // At depth 1 already, so Shallow (chain limit 1) is skipped.
+  const skipped = await act("run_automation", { automationId: shallow });
+  assert.equal(skipped.status, 200);
+  assert.equal(skipped.body.status, "skipped");
+  assert.equal(skipped.body.reason, "chain");
+  // Deep may go one link further, and its run carries the chain.
+  const second = await act("run_automation", { automationId: deep });
+  assert.equal(second.body.status, "started");
+  const child = store.require("runs", second.body.runId);
+  assert.deepEqual(child.signal.cause, { runId: run.id, depth: 1 });
+  const session = store.require("sessions", child.sessionId!);
+  assert.equal(
+    session.origin?.kind === "automation" && session.origin.depth,
+    2,
+  );
+  // Not the owner's own Run now: Deep's daily limit holds it.
+  claimed(child.sessionId!).finish("Looked.");
+  const third = await act("run_automation", { automationId: deep });
+  assert.equal(third.body.status, "skipped");
+  assert.equal(third.body.reason, "daily limit");
+  // The owner's own Run now still ignores the daily limit.
+  const own = await request(`/api/automations/${deep}/run`, "POST", {
+    requestId: "own",
+  });
+  assert.equal(own.status, 200);
+  assert.equal(own.body.status, "started");
+});
+
+test("a delegated automation turn reports back to the Workspace session that asked", async () => {
+  const { domain, store, claimed, workspace, request } = setup();
+  const shop = domain.createProject(owner, "Shop");
+  const created = await request("/api/automations", "POST", {
+    projectId: workspace.id,
+    name: "Morning look",
+    trigger: { kind: "schedule.fired" },
+    schedule: { cron: "0 6 * * *", tz: "UTC" },
+    action: { prompt: "Ask Shop how it is going", mode: "build" },
+    grant: "build",
+  });
+  const ran = await request(`/api/automations/${created.body.id}/run`, "POST", {
+    requestId: "now",
+  });
+  const run = store.require("runs", ran.body.id);
+  const { act, finish } = claimed(run.sessionId!);
+  const started = await act("create_session", {
+    projectId: shop.id,
+    prompt: "How is it going?",
+    followUp: true,
+  });
+  finish("Asked Shop.");
+  claimed(started.body.sessionId).finish("All good.");
+  const report = store
+    .list("messages", { sessionId: run.sessionId! })
+    .find((m) => m.origin?.kind === "report");
+  assert.ok(report, "the Workspace session hears back");
+  assert.match(report.content, /All good/);
+  const [asked] = store.list("messages", { sessionId: started.body.sessionId });
+  assert.ok(
+    asked.origin?.kind === "automation" &&
+      asked.origin.via?.reportBack?.reportedAt,
+    "reported once",
+  );
+});
+
+test("a Workspace automation run's delegated work proposes definitions, and its own turn delivers nothing", async () => {
+  const { store, project, claimed, workspace, request } = setup();
+  store.put("projects", {
+    ...store.require("projects", project.id),
+    repositories: [
+      {
+        id: "repo",
+        name: "acme/garden",
+        remote: "https://github.com/acme/garden",
+      },
+    ],
+  });
+  const created = await request("/api/automations", "POST", {
+    projectId: workspace.id,
+    name: "Keep Garden building",
+    trigger: { kind: "schedule.fired" },
+    schedule: { cron: "0 6 * * *", tz: "UTC" },
+    action: { prompt: "Make Garden's tests pass" },
+    grant: "merge_main",
+  });
+  const ran = await request(`/api/automations/${created.body.id}/run`, "POST", {
+    requestId: "now",
+  });
+  const run = store.require("runs", ran.body.id);
+  const ws = claimed(run.sessionId!);
+  const started = await ws.act("create_session", {
+    projectId: project.id,
+    prompt: "Make the tests pass",
+    mode: "build",
+  });
+  const delegated = claimed(started.body.sessionId),
+    e = delegated.job.execution;
+  // A changed default stays a proposal in the Workspace session that asked.
+  const previous = store.require("projects", project.id).definition;
+  const r = await createApp(store, config, { call: async () => ({}) }).request(
+    `${config.origin}/api/worker/executions/${e.id}/project-definition`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        leaseToken: e.leaseToken,
+        definition: { ...previous, test: "npm run everything" },
+      }),
+    },
+  );
+  assert.equal(r.status, 200);
+  const result = await r.json();
+  assert.equal(result.savedToProject, false);
+  assert.deepEqual(store.require("projects", project.id).definition, previous);
+  assert.equal(
+    store.require("artifacts", result.proposal.id).sessionId,
+    run.sessionId,
+  );
+  // The Workspace session has no code: its succeeded turn ends the run.
+  ws.finish("Started the fix.");
+  const after = store.require("runs", run.id);
+  assert.equal(after.status, "succeeded");
+  assert.equal(after.requested, undefined);
+  assert.equal(
+    store.list("deliveries", { sessionId: run.sessionId! }).length,
+    0,
+  );
 });

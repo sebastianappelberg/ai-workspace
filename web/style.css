@@ -3747,6 +3747,11 @@ button.project-session {
   margin: 0 0 8px;
   font-size: 14px;
 }
+/* A wrapper that groups sections, to show or hide them together, leaves them
+   in the page's grid, so they keep its gap: grouping never crowds them. */
+.operations > div:not([hidden]) {
+  display: contents;
+}
 .operations-banner {
   padding: 10px 12px;
   border: 1px solid var(--warn);
@@ -3845,6 +3850,33 @@ button.project-session {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.message-untrusted details {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.message-untrusted pre {
+  max-height: 20em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.automation-limits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+}
+.automation-limits input {
+  width: 6em;
+}
+.operations-form label.checkbox {
+  display: flex;
+  align-items: center;
 }
 /* Room between a list and the buttons or form under it. */
 .operations-list + :is(.operations-add, .operations-form) {
@@ -3984,15 +4016,25 @@ button.project-session {
 }
 /* Queues, batches and activity in Operations. */
 .operations-queues,
-.operations-queue {
+.operations-queue,
+.operations-runs {
   display: grid;
   gap: 8px;
   min-width: 0;
 }
 .operations-queues h3,
-.operations-queue h3 {
+.operations-queue h3,
+.operations-runs h3 {
   margin: 0;
   font-size: 13px;
+}
+/* In Runs, the grid's gap spaces the title, and each group's heading stands
+   further from the list above it than from its own. */
+.operations-runs > h2 {
+  margin: 0;
+}
+.operations-runs > ul + h3 {
+  margin-top: 8px;
 }
 /* "Waiting" and "History" headings sit a little above their lists. */
 :is(.operations-queues, .operations-catalogue) > section > h3 {

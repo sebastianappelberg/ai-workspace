@@ -1,13 +1,22 @@
 import { Domain, redact } from "./domain.ts";
 import { entity, eventRetentionMs, type Store } from "./store.ts";
 
-/** The application owns lease expiry even when no worker is alive to poll it. */
+/**
+ * The application owns lease expiry even when no worker is alive to poll it;
+ * the same tick fires due automation schedules.
+ */
 export function startLeaseRecovery(domain: Domain, intervalMs = 5000) {
   const recover = () => {
     try {
       domain.store.transaction(() => domain.recover());
     } catch (error) {
       console.error(`Execution recovery: ${redact(String(error))}`);
+    }
+    try {
+      // Due automation schedules fire on the same tick.
+      if (domain.tick) domain.store.transaction(() => domain.tick!());
+    } catch (error) {
+      console.error(`Automation schedules: ${redact(String(error))}`);
     }
   };
   recover();

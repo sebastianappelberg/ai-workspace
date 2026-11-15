@@ -26,7 +26,6 @@ import type {
   RunnerReport,
 } from "./runner-protocol.ts";
 import {
-  operationsNotification,
   signalState,
   type Connection,
   type OperationsCheck,
@@ -994,25 +993,6 @@ export function createPlatformOperations(
         }
       }
       store.put("connections", next);
-      for (const notice of operationsNotification(c, next)) {
-        const check = next.checks[notice.key];
-        operations.activity({
-          ownerId: next.ownerId,
-          projectId: next.projectId,
-          kind:
-            notice.key === "production"
-              ? check?.state === "ok"
-                ? "deployment.recovered"
-                : "deployment.failed"
-              : notice.key.startsWith("domain:")
-                ? check?.state === "ok"
-                  ? "domain.recovered"
-                  : "domain.problem"
-                : "connection.blocked",
-          title: notice.body,
-          refs: { connectionId: next.id, ...(check && { checkId: check.id }) },
-        });
-      }
       connectionChanged(next);
       return { ok: true };
     });

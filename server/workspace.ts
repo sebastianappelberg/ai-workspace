@@ -35,6 +35,13 @@ import {
 } from "./protocol.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import { contextSummary } from "../shared/usage.ts";
+import { effectiveOrigin, may, type Action } from "./authority.ts";
+import { causeOf } from "./signals.ts";
+import {
+  automationCreateSchema,
+  automationPatchSchema,
+} from "./automations.ts";
+import type { UntrustedPart } from "../shared/signals.ts";
 import type {
   Execution,
   Model,
@@ -44,7 +51,29 @@ import type {
   TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
-import { baseBranch, defaultDefinition } from "../shared/types.ts";
+import {
+  baseBranch,
+  defaultDefinition,
+  grants,
+  workspaceVia,
+} from "../shared/types.ts";
+import type { Automation, Grant } from "../shared/types.ts";
+const automationActions = new Set([
+  "create_automation",
+  "update_automation",
+  "enable_automation",
+  "run_automation",
+]);
+/** The fields of an automation an undo compares. */
+const automationFields = (a: Automation) => ({
+  name: a.name,
+  enabled: a.enabled,
+  trigger: a.trigger,
+  schedule: a.schedule ? { cron: a.schedule.cron, tz: a.schedule.tz } : null,
+  action: a.action,
+  grant: a.grant,
+  limits: a.limits,
+});
 const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
@@ -94,7 +123,12 @@ const sessionSummary = (s: Session) => ({
   model: s.model,
   lastInteractionAt: s.lastInteractionAt,
   archived: !!s.archivedAt,
-  ...(s.origin && { startedByWorkspaceSession: s.origin.sessionId }),
+  ...(workspaceVia(s.origin) && {
+    startedByWorkspaceSession: workspaceVia(s.origin)!.sessionId,
+  }),
+  ...(s.origin?.kind === "automation" && {
+    startedByAutomation: s.origin.automationId,
+  }),
 });
 const sessionInput = z.object({ sessionId: idSchema }).strict();
 const projectInput = z.object({ projectId: idSchema }).strict();
@@ -112,9 +146,18 @@ const documentInput = z
     content: z.string().max(100_000),
   })
   .strict();
-type Context = { ws: Session; e: Execution; reportTurn: boolean };
+/**
+ * The acting Workspace turn, and who it acts for as that stands now: an
+ * automation's run is held to the automation's current grant.
+ */
+type Context = { ws: Session; e: Execution; origin: Origin | undefined };
+/** Refuses an action the acting Workspace turn may not take, saying why. */
+function allow(ctx: Context, action: Action) {
+  const allowed = may(ctx.e, ctx.origin, action);
+  ensure(allowed === true, allowed as string, 409);
+}
 type Applied = {
-  kind: "project" | "session" | "settings";
+  kind: "project" | "session" | "settings" | "automation";
   id: string;
   fields: Record<string, unknown>;
 };
@@ -160,6 +203,8 @@ export function createWorkspace(
   function current(owner: string, applied: Applied) {
     if (applied.kind === "settings")
       return store.require("settings", "settings");
+    if (applied.kind === "automation")
+      return automationFields(actions.automations.get(owner, applied.id));
     if (applied.kind === "session") {
       const s = domain.session(applied.id, owner);
       return { ...s, archived: !!s.archivedAt };
@@ -178,18 +223,23 @@ export function createWorkspace(
       (k) => JSON.stringify(value[k]) !== JSON.stringify(applied.fields[k]),
     );
   }
+  /**
+   * Who delegated work acts for. A Workspace turn working for an automation's
+   * run passes the run on, with its current grant and depth, so the work it
+   * starts is held to that automation and stops when it is lowered or
+   * disabled; the owner's own Workspace turns delegate as the Workspace.
+   */
   function origin(ctx: Context | undefined, followUp?: boolean): Origin {
     ensure(ctx, "Only a workspace turn can start work", 409);
-    ensure(
-      !(followUp && ctx.reportTurn),
-      "A report-back turn can't request further reports",
-      409,
-    );
-    return {
+    if (followUp) allow(ctx, "request_report");
+    const via = {
       sessionId: ctx.ws.id,
       executionId: ctx.e.id,
-      ...(followUp && { followUp: true, requestedAt: now() }),
+      ...(followUp && { reportBack: { requestedAt: now() } }),
     };
+    return ctx.origin?.kind === "automation"
+      ? { ...ctx.origin, via }
+      : { kind: "workspace", ...via };
   }
   function repository(
     p: Project | undefined,
@@ -241,7 +291,7 @@ export function createWorkspace(
         .optional(),
       review: modelSchema.optional(),
       capacity: z.number().int().min(1).max(16).optional(),
-      fixFailedUpdates: z.boolean().optional(),
+      automationsPaused: z.boolean().optional(),
     })
     .strict();
   function archiveSession(owner: string, id: string, archived: boolean) {
@@ -312,11 +362,14 @@ export function createWorkspace(
     ctx?: Context,
   ): Outcome {
     ensure(ctx, "Only a workspace turn can start delivery", 409);
-    ensure(
-      !ctx.reportTurn,
-      "A report-back turn can't deliver; tell the owner and let them ask for it",
-      409,
-    );
+    allow(ctx, {
+      deliver:
+        action === "merge_main"
+          ? "merge_main"
+          : action === "review_fix"
+            ? "review_fix"
+            : "draft_pr",
+    });
     const s = session(owner, id);
     const from = origin(ctx);
     const requestId = randomUUID();
@@ -599,15 +652,12 @@ export function createWorkspace(
         // A Build reply continues a merge waiting for the owner, and any
         // message wakes a paused session's queued delivery; only the owner's
         // own request may do that, never a report of other output.
-        ensure(
-          !(
-            ctx?.reportTurn &&
-            ((b.intent === "edit" && domain.pendingMerge(s.id)) ||
-              domain.deliveryHeld(s.id))
-          ),
-          "A report-back turn can't continue a delivery; tell the owner and let them ask for it",
-          409,
-        );
+        if (
+          ctx &&
+          ((b.intent === "edit" && domain.pendingMerge(s.id)) ||
+            domain.deliveryHeld(s.id))
+        )
+          allow(ctx, "resume_delivery");
         const m = domain.message(s.id, owner, {
           content: b.content,
           attachments: [],
@@ -680,11 +730,7 @@ export function createWorkspace(
       schema: sessionInput,
       run(owner, b, ctx) {
         const s = session(owner, b.sessionId);
-        ensure(
-          !(ctx?.reportTurn && domain.resumesDelivery(s.id)),
-          "A report-back turn can't resume a delivery; tell the owner and let them ask for it",
-          409,
-        );
+        if (ctx && domain.resumesDelivery(s.id)) allow(ctx, "resume_delivery");
         const value = domain.resume(s.id, owner);
         return {
           result: { sessionId: s.id, status: value.status },
@@ -718,17 +764,17 @@ export function createWorkspace(
       schema: settingsUpdate,
       run(_owner, b) {
         const stored = store.require("settings", "settings");
-        // Absent means on, so undo restores an explicit value.
+        // Absent means off, so undo restores an explicit value.
         const settings = {
           ...stored,
-          fixFailedUpdates: stored.fixFailedUpdates !== false,
+          automationsPaused: !!stored.automationsPaused,
         };
         const next = settingsPatch.parse({
           providers: { ...settings.providers, ...b.providers },
           review: b.review ?? settings.review,
           defaultProvider: b.defaultProvider ?? settings.defaultProvider,
           capacity: b.capacity ?? settings.capacity,
-          fixFailedUpdates: b.fixFailedUpdates ?? settings.fixFailedUpdates,
+          automationsPaused: b.automationsPaused ?? settings.automationsPaused,
         });
         const keys = Object.keys(b).filter((k) => (b as any)[k] !== undefined);
         ensure(keys.length, "Nothing to update");
@@ -747,6 +793,146 @@ export function createWorkspace(
             kind: "settings",
             id: "settings",
             fields: Object.fromEntries(keys.map((k) => [k, (value as any)[k]])),
+          },
+        };
+      },
+    },
+    // Automations: the Workspace writes those that may go as far as build;
+    // higher grants are proposals the owner applies (see needsOwner).
+    create_automation: {
+      schema: automationCreateSchema,
+      run(owner, b) {
+        const p = project(owner, b.projectId);
+        const a = actions.automations.create(owner, b);
+        return {
+          result: { automationId: a.id, enabled: a.enabled },
+          title: `Created automation “${a.name}” in ${p.name}`,
+          target: { projectId: p.id },
+          undo: { action: "delete_automation", input: { automationId: a.id } },
+          applied: {
+            kind: "automation",
+            id: a.id,
+            fields: automationFields(a),
+          },
+        };
+      },
+    },
+    update_automation: {
+      schema: automationPatchSchema.extend({ automationId: idSchema }).strict(),
+      run(owner, b) {
+        const { automationId, ...patch } = b;
+        const before = actions.automations.get(owner, automationId);
+        project(owner, before.projectId);
+        ensure(Object.keys(patch).length, "Nothing to update");
+        const a = actions.automations.update(owner, automationId, patch);
+        const previous = Object.fromEntries(
+          Object.keys(patch).map((k) => [
+            k,
+            (automationFields(before) as any)[k] ?? null,
+          ]),
+        );
+        return {
+          result: { automationId: a.id, updated: Object.keys(patch) },
+          title: `Changed ${Object.keys(patch).join(", ")} of automation “${a.name}”`,
+          target: { projectId: a.projectId },
+          undo: {
+            action: "update_automation",
+            input: { automationId: a.id, ...previous },
+          },
+          applied: {
+            kind: "automation",
+            id: a.id,
+            fields: Object.fromEntries(
+              Object.keys(patch).map((k) => [
+                k,
+                (automationFields(a) as any)[k] ?? null,
+              ]),
+            ),
+          },
+        };
+      },
+    },
+    enable_automation: {
+      schema: z
+        .object({ automationId: idSchema, enabled: z.boolean() })
+        .strict(),
+      run(owner, b) {
+        const before = actions.automations.get(owner, b.automationId);
+        project(owner, before.projectId);
+        const a = actions.automations.update(owner, b.automationId, {
+          enabled: b.enabled,
+        });
+        return {
+          result: { automationId: a.id, enabled: a.enabled },
+          title: `Turned ${a.enabled ? "on" : "off"} automation “${a.name}”`,
+          target: { projectId: a.projectId },
+          undo: {
+            action: "enable_automation",
+            input: { automationId: a.id, enabled: before.enabled },
+          },
+          applied: {
+            kind: "automation",
+            id: a.id,
+            fields: { enabled: a.enabled },
+          },
+        };
+      },
+    },
+    delete_automation: {
+      schema: z.object({ automationId: idSchema }).strict(),
+      run(owner, b) {
+        const a = actions.automations.get(owner, b.automationId);
+        project(owner, a.projectId);
+        actions.automations.remove(owner, a.id);
+        const {
+          id: _,
+          createdAt: __,
+          updatedAt: ___,
+          ownerId: ____,
+          builtIn: _____,
+          ...kept
+        } = a;
+        return {
+          result: { automationId: a.id, deleted: true },
+          title: `Deleted automation “${a.name}”`,
+          target: { projectId: a.projectId },
+          // Undo creates it again, as it was (its runs stay in the history).
+          undo: {
+            action: "create_automation",
+            input: {
+              ...kept,
+              ...(kept.schedule && {
+                schedule: { cron: kept.schedule.cron, tz: kept.schedule.tz },
+              }),
+            },
+          },
+        };
+      },
+    },
+    run_automation: {
+      schema: z.object({ automationId: idSchema }).strict(),
+      run(owner, b, ctx) {
+        const a = actions.automations.get(owner, b.automationId);
+        project(owner, a.projectId);
+        // Work for an automation's run starts the next run in its chain,
+        // under that automation's limits, not as the owner's own Run now.
+        const run = actions.automations.runNow(
+          owner,
+          a.id,
+          randomUUID(),
+          causeOf(ctx?.origin),
+        );
+        return {
+          result: {
+            runId: run.id,
+            status: run.status,
+            ...(run.sessionId && { sessionId: run.sessionId }),
+            ...(run.reason && { reason: run.reason }),
+          },
+          title: `Ran automation “${a.name}”`,
+          target: {
+            projectId: a.projectId,
+            ...(run.sessionId && { sessionId: run.sessionId }),
           },
         };
       },
@@ -856,7 +1042,10 @@ export function createWorkspace(
     return b;
   }
   function proposalBefore(owner: string, action: string, b: any) {
-    if (action === "create_project") return {};
+    if (action === "create_project" || action === "create_automation")
+      return {};
+    if (automationActions.has(action))
+      return automationFields(actions.automations.get(owner, b.automationId));
     if (action === "update_settings") {
       const stored = store.require("settings", "settings");
       return Object.fromEntries(
@@ -949,6 +1138,30 @@ export function createWorkspace(
     // structured redaction so secret-named fields are masked as well as text.
     return JSON.stringify(redactDeep(body));
   };
+  /**
+   * Automation changes that would let runs go past build (a review, a PR or
+   * a merge) are the owner's to apply: the Workspace proposes them.
+   */
+  function needsOwner(owner: string, action: string, input: unknown) {
+    if (!automationActions.has(action)) return false;
+    const b = (input ?? {}) as Record<string, any>;
+    const known =
+      typeof b.automationId === "string"
+        ? store.get("automations", b.automationId)
+        : undefined;
+    if (known && known.ownerId !== owner) return false;
+    const grant: Grant =
+      b.grant ??
+      known?.grant ??
+      (action === "create_automation" ? "build" : "read");
+    if (action === "update_automation" || action === "create_automation")
+      return grants.indexOf(grant) > grants.indexOf("build");
+    if (action === "enable_automation")
+      return !!b.enabled && grants.indexOf(grant) > grants.indexOf("build");
+    if (action === "run_automation")
+      return grants.indexOf(grant) > grants.indexOf("build");
+    return false;
+  }
   function propose(e: Execution, action: string, input: unknown) {
     const raw = z.record(z.string(), z.unknown()).parse(input);
     const { requestId, ...fields } = raw;
@@ -1139,11 +1352,12 @@ export function createWorkspace(
     });
   }
   domain.proposeDefinition = (e, definition) => {
-    const from =
-      e.workspaceOrigin ?? store.get("messages", e.messageId)?.origin;
-    ensure(from, "Missing Workspace origin");
+    const via = workspaceVia(
+      e.origin ?? store.get("messages", e.messageId)?.origin,
+    );
+    ensure(via, "Missing Workspace origin");
     const ws = domain.session(
-      from.sessionId,
+      via.sessionId,
       store.require("sessions", e.sessionId).ownerId,
     );
     ensure(domain.inWorkspace(ws), "Invalid Workspace origin", 403);
@@ -1376,6 +1590,17 @@ export function createWorkspace(
     string,
     (owner: string, input: any) => unknown | Promise<unknown>
   > = {
+    automations(owner, input) {
+      const b = z
+        .object({ projectId: idSchema.optional() })
+        .strict()
+        .parse(input);
+      if (b.projectId) domain.project(b.projectId, owner);
+      return {
+        automations: actions.automations.list(owner, b.projectId),
+        runs: actions.automations.runs(owner, b.projectId, 30),
+      };
+    },
     state(owner, input) {
       const b = z
         .object({ archived: z.boolean().optional() })
@@ -1489,7 +1714,9 @@ export function createWorkspace(
           state: m.state,
           createdAt: m.createdAt,
           content: clip(m.content, 4000),
-          ...(m.origin && { fromWorkspaceSession: m.origin.sessionId }),
+          ...(m.origin?.kind === "workspace" && {
+            fromWorkspaceSession: m.origin.sessionId,
+          }),
         })),
         artifacts: v.artifacts.slice(-30).map((a) => ({
           id: a.id,
@@ -1532,7 +1759,9 @@ export function createWorkspace(
           state: m.state,
           createdAt: m.createdAt,
           content: clip(m.content, 20_000),
-          ...(m.origin && { fromWorkspaceSession: m.origin.sessionId }),
+          ...(m.origin?.kind === "workspace" && {
+            fromWorkspaceSession: m.origin.sessionId,
+          }),
         }));
     },
     activity(owner, input) {
@@ -1856,12 +2085,8 @@ export function createWorkspace(
     if (read) return redactDeep(await read(ws.ownerId, input ?? {}));
     const write = writes[action];
     ensure(write, `Unknown workspace action: ${action}`, 404);
-    const reportTurn = !!store.get("messages", e.messageId)?.followUp;
-    ensure(
-      !reportTurn,
-      "A report-back turn can't start work or deliver; it can only read and propose",
-      409,
-    );
+    const ctx: Context = { ws, e, origin: effectiveOrigin(store, e.origin) };
+    allow(ctx, "start_session");
     ensure(
       e.editable &&
         !ws.readOnly &&
@@ -1874,7 +2099,8 @@ export function createWorkspace(
       ["create_project", "update_project", "update_settings"].includes(
         action,
       ) ||
-      (action === "update_session" && (input as any)?.readOnly === false)
+      (action === "update_session" && (input as any)?.readOnly === false) ||
+      needsOwner(ws.ownerId, action, input)
     ) {
       const result = propose(e, action, input);
       return { ...result, status: "proposed" };
@@ -1894,12 +2120,7 @@ export function createWorkspace(
         `This turn already started ${workspaceLimits.sessions} sessions, the most one turn may start`,
         429,
       );
-      const m = store.get("messages", e.messageId);
-      const out = write.run(ws.ownerId, b, {
-        ws,
-        e,
-        reportTurn: !!m?.followUp,
-      });
+      const out = write.run(ws.ownerId, b, ctx);
       const record = store.put("actions", {
         ...entity(),
         projectId: ws.projectId,
@@ -1949,6 +2170,9 @@ export function createWorkspace(
       focusSessionId?: string;
       model?: Model;
       mode?: TurnMode;
+      /** Who asks, when not the owner (an automation's run). */
+      origin?: Origin;
+      untrusted?: UntrustedPart[];
     },
   ): { sessionId: string } {
     return store.dedupe(`workspace-ask:${owner}`, b.requestId, () => {
@@ -1960,17 +2184,24 @@ export function createWorkspace(
           ? { sessionId: viewed.id }
           : undefined;
       // Each question starts its own conversation.
+      const mode = b.mode ?? "build";
       const s = domain.createSession(owner, {
         projectId: wp.id,
         prompt: b.content,
         model: b.model,
-        mode: b.mode ?? "build",
+        mode,
         requestId: b.requestId,
         focus,
+        ...(b.origin && {
+          origin: b.origin,
+          intent: mode === "plan" ? "discuss" : "edit",
+        }),
+        ...(b.untrusted && { untrusted: b.untrusted }),
       });
       return { sessionId: s.id };
     });
   }
+  domain.askWorkspace = ask;
   /** What a workspace turn knows before it reads anything. */
   function context(e: Execution, ws: Session) {
     return redactDeep(rawContext(e, ws)) as ReturnType<typeof rawContext>;
@@ -2025,7 +2256,7 @@ export function createWorkspace(
       limits: workspaceLimits,
       actionsThisTurn: store.list("actions", { executionId: e.id, limit: 500 })
         .length,
-      reportTurn: !!m?.followUp,
+      reportTurn: m?.origin?.kind === "report",
     };
   }
   return {

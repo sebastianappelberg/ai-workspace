@@ -16,32 +16,17 @@ import {
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { filesChangedAfterReview } from "./delivery-machine.ts";
 import type { Store } from "./store.ts";
 import { entity, now } from "./store.ts";
 import type {
-  Delivery,
-  DeliverySignal,
   PushDevice,
   PushNotice,
   PushSubscription,
-  Session,
 } from "../shared/types.ts";
-import {
-  deliveryNotification,
-  mergedNotice,
-  sessionLink,
-  turnNotification,
-  turnTag,
-} from "../shared/notifications.ts";
-import { summarize } from "./operations-batches.ts";
-import { ciHeadline } from "../shared/ci.ts";
-import {
-  batchTerminal,
-  operationsLink,
-  operationsNotification,
-  operationsTag,
-} from "../shared/operations.ts";
+import { sessionLink, turnTag } from "../shared/notifications.ts";
+import { operationsLink, operationsTag } from "../shared/operations.ts";
+import type { Signal } from "../shared/signals.ts";
+import { deliverySignal, signals } from "./signals.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -244,18 +229,80 @@ export const presenceSchema = z.object({
   sessionId: z.string().min(1).max(200).nullable(),
 });
 
-/** What the session list and alerts read of a session's open delivery. */
-export function deliverySignal(store: Store, d: Delivery): DeliverySignal {
-  const last = store
-    .list("executions", { sessionId: d.sessionId, newest: true, limit: 20 })
-    .find((e) => e.status !== "queued");
-  return {
-    mode: d.mode,
-    status: d.status,
-    findings: d.findings.length,
-    ownsLastTurn: last?.deliveryId === d.id,
-    changedByOwner: d.error === filesChangedAfterReview,
-  };
+export { deliverySignal };
+type Notice = Pick<
+  PushNotice,
+  "ownerId" | "sessionId" | "projectId" | "title" | "body" | "tag" | "url"
+>;
+/** The push a signal sends the owner, or none. */
+export function pushFor(
+  store: Pick<Store, "get">,
+  signal: Signal,
+): Notice | undefined {
+  const body = signal.summary;
+  if (!body) return;
+  switch (signal.kind) {
+    case "turn.finished":
+    case "turn.needs_owner":
+    case "delivery.blocked":
+    case "delivery.draft_ready":
+    case "delivery.merged":
+    case "ci.failed_after_merge": {
+      const session = signal.sessionId
+        ? store.get("sessions", signal.sessionId)
+        : undefined;
+      if (!session) return;
+      return {
+        ownerId: session.ownerId,
+        sessionId: session.id,
+        title: session.title,
+        body,
+        tag: turnTag(session.id),
+        url: sessionLink(session.id),
+      };
+    }
+    case "ops.check_down":
+    case "ops.check_recovered":
+    case "ops.connection_blocked":
+    case "ops.production_failed": {
+      const c = store.get("connections", signal.facts.connectionId);
+      if (!c) return;
+      return {
+        ownerId: c.ownerId,
+        projectId: c.projectId,
+        title: store.get("projects", c.projectId)?.name ?? c.name,
+        body,
+        tag: operationsTag(c.id, signal.facts.key),
+        url: operationsLink(c.projectId),
+      };
+    }
+    case "account.needs_sign_in": {
+      const a = store.get("providerAccounts", signal.facts.accountId);
+      if (!a) return;
+      return {
+        ownerId: a.ownerId,
+        ...(signal.projectId && { projectId: signal.projectId }),
+        title: a.name,
+        body,
+        tag: `account:${a.id}`,
+        url: signal.projectId ? operationsLink(signal.projectId) : "/",
+      };
+    }
+    case "ops.batch_finished": {
+      const b = store.get("opsBatches", signal.facts.batchId);
+      if (!b) return;
+      return {
+        ownerId: b.ownerId,
+        projectId: b.projectId,
+        title: store.get("projects", b.projectId)?.name ?? b.connectionName,
+        body,
+        tag: operationsTag(b.connectionId, `batch:${b.id}`),
+        url: operationsLink(b.projectId),
+      };
+    }
+    default:
+      return;
+  }
 }
 
 /**
@@ -331,148 +378,21 @@ export function createPush(
       });
   }
 
-  // A session whose turn stopped where the owner is needed queues a notice
-  // in the transaction that changed it, if the owner has a subscription.
-  const notify = (session: Session, body: string) => {
+  // Notify: a signal the owner should hear about queues a notice in the
+  // transaction that raised it, if the owner has a subscription. Wording is
+  // the signal's summary (shared/notifications.ts, shared/ci.ts and
+  // shared/operations.ts); tags keep one notice per session or check.
+  signals(store).subscribe("notify", (signal) => {
+    const notice = pushFor(store, signal);
     if (
-      !store.list("pushSubscriptions", { ownerId: session.ownerId, limit: 1 })
+      !notice ||
+      !store.list("pushSubscriptions", { ownerId: notice.ownerId, limit: 1 })
         .length
     )
       return;
     store.put("pushes", {
       ...entity(),
-      ownerId: session.ownerId,
-      sessionId: session.id,
-      title: session.title,
-      body,
-      tag: turnTag(session.id),
-      url: sessionLink(session.id),
-      delivered: [],
-      attempts: 0,
-      nextAttemptAt: now(),
-    });
-    wake();
-  };
-  store.observe("sessions", (before, after) => {
-    if (!turnNotification(before?.status, after)) return;
-    const [latest] = store.list("deliveries", {
-      sessionId: after.id,
-      newest: true,
-      limit: 1,
-    });
-    const delivery =
-      latest && !["merged", "closed"].includes(latest.status)
-        ? deliverySignal(store, latest)
-        : undefined;
-    const body = turnNotification(before?.status, { ...after, delivery });
-    if (body) notify(after, body);
-  });
-  // Observers run once the transaction committed, so a delivery and a turn
-  // that ended together read each other's final state and only one speaks.
-  store.observe("deliveries", (before, after) => {
-    // CI failing on a merged commit is news even though the merge itself is done.
-    if (
-      after.ci &&
-      before?.ci?.status !== after.ci.status &&
-      (after.ci.status === "failed" ||
-        (after.ci.status === "timed_out" && after.ci.failures.length))
-    )
-      return notify(
-        store.require("sessions", after.sessionId),
-        ciHeadline(after.ci).slice(0, 200),
-      );
-    if (before?.status === after.status) return;
-    const session = store.require("sessions", after.sessionId);
-    // A merge usually archives its session, which turn notices leave out, and
-    // this link is how the owner finds it again to continue.
-    if (after.status === "merged") return notify(session, mergedNotice);
-    const body = deliveryNotification(
-      before?.status,
-      deliverySignal(store, after),
-      session,
-    );
-    if (body) notify(session, body);
-  });
-
-  // A connection that went down, recovered or stopped being trusted does the
-  // same; the debounce in shared/operations.ts has already ruled out blips.
-  store.observe("connections", (before, after) => {
-    const notices = operationsNotification(before, after);
-    if (
-      !notices.length ||
-      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
-        .length
-    )
-      return;
-    const project = store.get("projects", after.projectId);
-    for (const { key, body } of notices)
-      store.put("pushes", {
-        ...entity(),
-        ownerId: after.ownerId,
-        projectId: after.projectId,
-        title: project?.name ?? after.name,
-        body,
-        tag: operationsTag(after.id, key),
-        url: operationsLink(after.projectId),
-        delivered: [],
-        attempts: 0,
-        nextAttemptAt: now(),
-      });
-    wake();
-  });
-
-  // A platform token that stopped working tells the owner once, for every
-  // site it watched, not once per site.
-  store.observe("providerAccounts", (before, after) => {
-    if (
-      after.status !== "needs_sign_in" ||
-      !before ||
-      before.status === "needs_sign_in" ||
-      before.status === "connecting" ||
-      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
-        .length
-    )
-      return;
-    const watched = store
-      .all("connections", { ownerId: after.ownerId })
-      .filter((c) => c.accountId === after.id);
-    store.put("pushes", {
-      ...entity(),
-      ownerId: after.ownerId,
-      ...(watched[0] && { projectId: watched[0].projectId }),
-      title: after.name,
-      body: `${after.name} no longer accepts the workbench's token${watched.length ? `, so ${watched.length === 1 ? "1 site isn't" : `${watched.length} sites aren't`} being watched` : ""}. Replace it in Settings → Accounts.`,
-      tag: `account:${after.id}`,
-      url: watched[0] ? operationsLink(watched[0].projectId) : "/",
-      delivered: [],
-      attempts: 0,
-      nextAttemptAt: now(),
-    });
-    wake();
-  });
-
-  // A batch the owner applied tells them once how it went, whoever proposed it.
-  store.observe("opsBatches", (before, after) => {
-    if (
-      before?.status === after.status ||
-      !["done", "partial", "failed"].includes(after.status) ||
-      (before && batchTerminal.has(before.status)) ||
-      !store.list("pushSubscriptions", { ownerId: after.ownerId, limit: 1 })
-        .length
-    )
-      return;
-    const project = store.get("projects", after.projectId);
-    store.put("pushes", {
-      ...entity(),
-      ownerId: after.ownerId,
-      projectId: after.projectId,
-      title: project?.name ?? after.connectionName,
-      body:
-        after.status === "failed" && after.error
-          ? `A batch on ${after.queueTitle} didn't run: ${after.error.slice(0, 150)}`
-          : `Batch on ${after.queueTitle}: ${summarize(after)}.`,
-      tag: operationsTag(after.connectionId, `batch:${after.id}`),
-      url: operationsLink(after.projectId),
+      ...notice,
       delivered: [],
       attempts: 0,
       nextAttemptAt: now(),

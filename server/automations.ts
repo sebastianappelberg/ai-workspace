@@ -1,0 +1,761 @@
+// Automations: work the workbench starts by itself when a signal arrives.
+// The owner writes each one; every run is an ordinary new session whose
+// origin carries the automation, its grant and its chain depth. This module
+// is a subscriber of the signal bus (server/signals.ts): matching a signal,
+// starting a run and moving it along all happen inside the transaction that
+// raised the signal, so a run starts exactly once. Decisions are in the pure
+// server/automation-machine.ts; deliveries run through the normal machine.
+import { z } from "zod";
+import { entity, now, type Store } from "./store.ts";
+import { openDeliveryStatuses, type Domain } from "./domain.ts";
+import { ensure, redact } from "./domain-error.ts";
+import { signals } from "./signals.ts";
+import {
+  afterDelivery,
+  afterTurn,
+  match,
+  runFinished,
+  type Next,
+} from "./automation-machine.ts";
+import { effectiveOrigin } from "./authority.ts";
+import { ensureWorkspace } from "./workspace-project.ts";
+import { idSchema, modelSchema } from "./validation.ts";
+import { normalizeRemote } from "./supervisor.ts";
+import {
+  signalLabels,
+  triggerKinds,
+  type Signal,
+  type UntrustedPart,
+} from "../shared/signals.ts";
+import { dueSlot, nextSlot, parseCron, validTimeZone } from "../shared/cron.ts";
+import type {
+  Automation,
+  AutomationRun,
+  Grant,
+  Origin,
+  Provider,
+  TurnMode,
+} from "../shared/types.ts";
+import { grants } from "../shared/types.ts";
+
+const limitsSchema = z
+  .object({
+    concurrent: z.number().int().min(1).max(10),
+    perDay: z.number().int().min(1).max(100),
+    quotaFloor: z.number().min(0).max(100).optional(),
+    maxDepth: z.number().int().min(1).max(5),
+  })
+  .strict();
+export const defaultLimits = { concurrent: 1, perDay: 5, maxDepth: 1 };
+const fields = {
+  name: z.string().trim().min(1).max(100),
+  enabled: z.boolean(),
+  trigger: z
+    .object({
+      kind: z.enum(triggerKinds),
+      filter: z.record(z.string().max(60), z.string().max(300)).optional(),
+    })
+    .strict(),
+  schedule: z
+    .object({ cron: z.string().trim().max(100), tz: z.string().max(100) })
+    .strict()
+    .optional(),
+  action: z
+    .object({
+      prompt: z.string().trim().min(1).max(20_000),
+      mode: z.enum(["plan", "build"]),
+      model: modelSchema.optional(),
+    })
+    .strict(),
+  grant: z.enum(grants),
+  limits: limitsSchema,
+};
+export const automationCreateSchema = z
+  .object({
+    projectId: idSchema,
+    ...fields,
+    enabled: fields.enabled.default(true),
+    grant: fields.grant.default("build"),
+    limits: limitsSchema.partial().optional(),
+    action: fields.action.extend({
+      mode: fields.action.shape.mode.default("build"),
+    }),
+  })
+  .strict();
+export const automationPatchSchema = z
+  .object({
+    name: fields.name.optional(),
+    enabled: fields.enabled.optional(),
+    trigger: fields.trigger.optional(),
+    schedule: fields.schedule.nullable().optional(),
+    action: fields.action.partial().optional(),
+    grant: fields.grant.optional(),
+    limits: limitsSchema.partial().optional(),
+  })
+  .strict();
+export type AutomationCreate = z.input<typeof automationCreateSchema>;
+export type AutomationPatch = z.input<typeof automationPatchSchema>;
+
+/** Checks the parts that belong together, so a saved automation can run. */
+function checked(a: Automation): Automation {
+  if (a.trigger.kind === "schedule.fired") {
+    ensure(a.schedule?.cron, "A scheduled automation needs a schedule");
+    try {
+      parseCron(a.schedule.cron);
+    } catch (e) {
+      ensure(false, (e as Error).message);
+    }
+    ensure(validTimeZone(a.schedule.tz), `Unknown time zone: ${a.schedule.tz}`);
+  }
+  // The grant decides the mode: a run that may only read discusses in Plan,
+  // and one allowed to build or more works in Build, which edits need.
+  return { ...a, action: { ...a.action, mode: modeFor(a.grant) } };
+}
+/** The mode a run works in, by its automation's grant. */
+export const modeFor = (grant: Grant): TurnMode =>
+  grant === "read" ? "plan" : "build";
+/** Refuses asking for Plan runs that may build: they could never edit. */
+function consistent(grant: Grant, mode?: TurnMode) {
+  ensure(
+    mode !== "plan" || grant === "read",
+    "A run that may build works in Build mode; use the read grant for Plan runs",
+  );
+}
+
+const stepNames: Record<string, string> = {
+  install: "dependency install",
+  build: "build",
+  test: "build or test",
+  start: "start",
+  health: "health check",
+};
+/** The built-in automation's instructions in the installation's own project. */
+export const fixUpdatesPrompt =
+  "Find the cause on main and fix it so the update succeeds. Reproduce it with the project's test command where the step allows. If the failure cannot be reproduced in a session (for example a health check against production data), explain what you found instead of guessing. Do not merge; the owner will ask.";
+/** Its instructions when the installation's repository is not a project here. */
+export const fixUpdatesElsewhere = (where: string) =>
+  `The installation's repository (${where}) is not a project here. Investigate the failure and, if a project fits, start a Build session there to fix it. Do not deliver; the owner will ask.`;
+
+/** What happened, in the workbench's own words: the trusted part of a run's prompt. */
+export function describeSignal(signal: Signal, a?: Pick<Automation, "name">) {
+  switch (signal.kind) {
+    case "host.update_failed": {
+      const step = stepNames[signal.facts.step] ?? signal.facts.step;
+      return `The workbench failed to update to ${signal.facts.revision.slice(0, 7)} at its ${step} step and kept running its previous version.\n\nUpdate notice: ${redact(signal.facts.message)}`;
+    }
+    case "schedule.fired":
+      return `This is a scheduled run of the automation “${a?.name ?? "automation"}”, for ${signal.facts.slot}.`;
+    case "manual.run":
+      return `The owner started the automation “${a?.name ?? "automation"}” with Run now.`;
+    case "ci.failed_after_merge":
+      return `GitHub Actions ${signal.facts.status === "failed" ? "failed" : "was still failing when the workbench stopped following it"} on commit ${signal.facts.revision.slice(0, 7)}, which a merge to the default branch pushed. The failing jobs are in context.untrusted.`;
+    default:
+      return `${signalLabels[signal.kind]}.${signal.summary ? " What the workbench saw is in context.untrusted." : ""}`;
+  }
+}
+
+/** The built-in automation that fixes failed workbench updates, for an owner. */
+export function fixFailedUpdates(
+  ownerId: string,
+  projectId: string,
+  enabled = true,
+): Automation {
+  return {
+    ...entity(),
+    ownerId,
+    projectId,
+    name: "Fix failed workbench updates",
+    enabled,
+    trigger: { kind: "host.update_failed" },
+    action: { prompt: fixUpdatesPrompt, mode: "build" },
+    grant: "build",
+    // The launcher retries a failed revision every minute; each revision
+    // gets its own session, as it always has.
+    limits: { concurrent: 5, perDay: 20, maxDepth: 1 },
+    builtIn: "fix-failed-updates",
+  };
+}
+/** The owner's built-in automations, created on first need. */
+export function ensureBuiltIns(store: Store, ownerId: string, enabled = true) {
+  const known = store
+    .all("automations", { ownerId })
+    .find((a) => a.builtIn === "fix-failed-updates");
+  if (known) return known;
+  return store.transaction(() =>
+    store.put(
+      "automations",
+      fixFailedUpdates(ownerId, ensureWorkspace(store, ownerId).id, enabled),
+    ),
+  );
+}
+
+/** What the Workspace's ask does for a run without a project of its own. */
+export type AskWorkspace = (
+  owner: string,
+  b: {
+    content: string;
+    requestId: string;
+    mode?: TurnMode;
+    origin?: Origin;
+    untrusted?: UntrustedPart[];
+  },
+) => { sessionId: string };
+
+const startOfDay = (at = Date.now()) => {
+  const d = new Date(at);
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+  ).toISOString();
+};
+
+export function createAutomations(store: Store, domain: Domain) {
+  const bus = signals(store);
+  // Limits and revocation read complete queries, never a page of history:
+  // however many runs were skipped, every active one still counts.
+  const counted = [
+    "pending",
+    "started",
+    "succeeded",
+    "failed",
+    "needs_owner",
+  ] as const;
+  /** The runs limits count: every active one, and those started today. */
+  const runsCounted = (automationId: string, at: number) => {
+    const found = new Map<string, AutomationRun>();
+    for (const r of [
+      ...store.all("runs", { automationId, status: ["pending", "started"] }),
+      ...store.all("runs", {
+        automationId,
+        status: [...counted],
+        createdSince: startOfDay(at),
+      }),
+    ])
+      found.set(r.id, r);
+    return [...found.values()];
+  };
+  /** Runs for one signal, newest first: at most one started, any skips. */
+  const runsFor = (automationId: string, dedupeKey: string) =>
+    store.all("runs", {
+      automationId,
+      where: { "signal.dedupeKey": dedupeKey },
+      newest: true,
+    });
+  const newestRun = (automationId: string, status?: readonly string[]) =>
+    store.list("runs", {
+      automationId,
+      ...(status && { status: [...status] }),
+      newest: true,
+      limit: 1,
+    })[0] as AutomationRun | undefined;
+
+  function changed(run: AutomationRun) {
+    store.event(
+      "run.updated",
+      { id: run.id, status: run.status },
+      run.projectId,
+    );
+  }
+  function putRun(run: AutomationRun) {
+    const value = store.put("runs", run);
+    changed(value);
+    return value;
+  }
+  function finish(
+    run: AutomationRun,
+    status: AutomationRun["status"],
+    reason?: string,
+  ) {
+    return putRun({
+      ...run,
+      status,
+      ...(reason ? { reason: reason.slice(0, 300) } : { reason: undefined }),
+      ...(status !== "needs_owner" && { finishedAt: now() }),
+    });
+  }
+  /** Percent of a provider's quota left, from its latest snapshot. */
+  function quotaLeft(provider: Provider) {
+    const q = store.get("quotas", provider);
+    const used = q?.buckets.flatMap((b) => b.windows.map((w) => w.usedPercent));
+    return used?.length ? 100 - Math.max(...used) : undefined;
+  }
+
+  /** Where a run works: the automation's project, or for the built-in, the installation's. */
+  function target(a: Automation, signal: Signal) {
+    if (
+      a.builtIn !== "fix-failed-updates" ||
+      signal.kind !== "host.update_failed"
+    )
+      return { projectId: a.projectId };
+    const remote = signal.facts.remote;
+    // Projects list most recently active first.
+    const found =
+      remote &&
+      store
+        .list("projects", { ownerId: a.ownerId, archived: false, limit: 500 })
+        .filter((p) => !p.scope)
+        .flatMap((p) =>
+          p.repositories
+            .filter((r) => normalizeRemote(r.remote) === remote)
+            .map((r) => ({ projectId: p.id, repositoryId: r.id })),
+        )[0];
+    return found || { projectId: a.projectId };
+  }
+
+  /** Starts a run's session: an ordinary new session with the run as its origin. */
+  function launch(
+    a: Automation,
+    run: AutomationRun,
+    signal: Signal,
+    depth: number,
+  ) {
+    const origin: Origin = {
+      kind: "automation",
+      automationId: a.id,
+      runId: run.id,
+      grant: a.grant,
+      depth,
+    };
+    const untrusted: UntrustedPart[] = [
+      ...(signal.summary
+        ? [{ label: "What the workbench saw", text: signal.summary }]
+        : []),
+      ...(signal.untrusted ?? []),
+    ];
+    const reading = a.grant === "read";
+    const mode = modeFor(a.grant);
+    const where = target(a, signal);
+    const intro = describeSignal(signal, a);
+    const requestId = `automation:${run.id}`;
+    const inWorkspace =
+      store.get("projects", where.projectId)?.scope === "workspace";
+    const ask = (content: string) => {
+      ensure(domain.askWorkspace, "The Workspace is unavailable", 503);
+      return domain.askWorkspace(a.ownerId, {
+        content,
+        requestId,
+        mode,
+        origin,
+        untrusted,
+      }).sessionId;
+    };
+    const elsewhere = () =>
+      ask(
+        `${intro}\n\n${
+          a.builtIn === "fix-failed-updates" &&
+          signal.kind === "host.update_failed"
+            ? fixUpdatesElsewhere(signal.facts.remote ?? "unknown")
+            : a.action.prompt
+        }`,
+      );
+    let sessionId: string;
+    if (inWorkspace) sessionId = elsewhere();
+    else
+      try {
+        sessionId = store.savepoint(
+          () =>
+            domain.createSession(a.ownerId, {
+              projectId: where.projectId,
+              ...("repositoryId" in where && {
+                repositoryId: where.repositoryId,
+              }),
+              prompt: `${intro}\n\n${a.action.prompt}`,
+              ...(a.action.model && { model: a.action.model }),
+              mode,
+              // Explicit, so no wording in the prompt becomes a delivery.
+              intent: reading ? "discuss" : "edit",
+              requestId,
+              origin,
+              untrusted,
+            }).id,
+        );
+      } catch (error) {
+        if (a.builtIn !== "fix-failed-updates") throw error;
+        console.error(
+          `Could not start a session to fix the update; asking the Workspace: ${redact((error as Error).message)}`,
+        );
+        sessionId = elsewhere();
+      }
+    return putRun({ ...run, status: "started", sessionId });
+  }
+
+  /** A run for a matched automation, once per signal. */
+  function start(a: Automation, signal: Signal, depth: number) {
+    return store.dedupe(`automation-run:${a.id}`, signal.dedupeKey, () => {
+      const run = putRun({
+        ...entity(),
+        ownerId: a.ownerId,
+        automationId: a.id,
+        projectId: a.projectId,
+        signal,
+        status: "pending",
+      });
+      try {
+        store.savepoint(() => launch(a, run, signal, depth));
+      } catch (error) {
+        finish(run, "failed", redact((error as Error).message));
+      }
+      return run.id;
+    });
+  }
+  /** A skip is recorded once per signal and reason, so the owner sees why. */
+  function skip(a: Automation, signal: Signal, reason: string) {
+    const latest = newestRun(a.id);
+    if (
+      latest?.status === "skipped" &&
+      latest.signal.dedupeKey === signal.dedupeKey &&
+      latest.reason === reason
+    )
+      return;
+    putRun({
+      ...entity(),
+      ownerId: a.ownerId,
+      automationId: a.id,
+      projectId: a.projectId,
+      signal,
+      status: "skipped",
+      reason,
+      finishedAt: now(),
+    });
+  }
+
+  /** Moves a run along when its session or delivery reports. */
+  function progress(signal: Signal) {
+    const s = signal.sessionId
+      ? store.get("sessions", signal.sessionId)
+      : undefined;
+    const origin = s?.origin;
+    if (!s || origin?.kind !== "automation") return;
+    const run = store.get("runs", origin.runId);
+    if (!run || run.sessionId !== s.id) return;
+    let next: Next;
+    if (signal.kind === "turn.finished" || signal.kind === "turn.needs_owner") {
+      const grant = effectiveOrigin(store, origin).grant;
+      next = afterTurn(run, signal.facts, grant, {
+        lowered: grant !== origin.grant,
+        coordinates: store.get("projects", s.projectId)?.scope === "workspace",
+      });
+    } else if (
+      (signal.kind === "delivery.merged" ||
+        signal.kind === "delivery.draft_ready" ||
+        signal.kind === "delivery.blocked") &&
+      run.deliveryId === signal.facts.deliveryId
+    )
+      next = runFinished(run) ? { kind: "wait" } : afterDelivery(signal.kind);
+    else return;
+    if (next.kind === "wait") return;
+    if (next.kind === "finish") {
+      if (run.status !== next.status || run.reason !== next.reason)
+        finish(run, next.status, next.reason);
+      return;
+    }
+    // The owner asked for this by granting it: the delivery is requested in
+    // the owner's name, with the run as its origin, and runs unchanged.
+    const asked: Origin = effectiveOrigin(store, origin);
+    try {
+      store.savepoint(() => {
+        if (next.mode === "review_fix") {
+          domain.requestReviewFix(
+            s.id,
+            s.ownerId,
+            `automation:${run.id}:review`,
+            asked,
+          );
+          putRun({
+            ...run,
+            status: "started",
+            reason: undefined,
+            requested: "review_fix",
+          });
+        } else {
+          const d = domain.requestDelivery(
+            s.id,
+            s.ownerId,
+            undefined,
+            next.mode,
+            asked,
+          );
+          const merged = d.status === "merged";
+          putRun({
+            ...run,
+            status: merged ? "succeeded" : "started",
+            reason: undefined,
+            requested: next.mode,
+            deliveryId: d.id,
+            ...(merged && { finishedAt: now() }),
+          });
+        }
+      });
+    } catch (error) {
+      finish(run, "needs_owner", redact((error as Error).message));
+    }
+  }
+
+  bus.subscribe("automations", (signal) => {
+    progress(signal);
+    if (!(triggerKinds as readonly string[]).includes(signal.kind)) return;
+    // A signal raised again (a retried request, a repeated report) has
+    // already started its run: it neither starts another nor counts as a skip.
+    const automations = store
+      .all("automations", { ownerId: signal.ownerId })
+      .filter(
+        (a) =>
+          a.enabled &&
+          !runsFor(a.id, signal.dedupeKey).some((r) => r.status !== "skipped"),
+      );
+    if (!automations.length) return;
+    const settings = store.require("settings", "settings");
+    const at = Date.now();
+    const matched = match(
+      signal,
+      automations,
+      automations.flatMap((a) => runsCounted(a.id, at)),
+      {
+        paused: !!settings.automationsPaused,
+        quotaLeft,
+        defaultProvider: settings.defaultProvider,
+        now: at,
+      },
+    );
+    for (const { automation, reason } of matched.skip)
+      skip(automation, signal, reason);
+    for (const { automation, depth } of matched.start)
+      start(automation, signal, depth);
+  });
+
+  /** The recovery tick: due schedule slots fire, missed ones coalesced. */
+  function tick(at = new Date()) {
+    if (store.get("settings", "settings")?.automationsPaused) return;
+    for (const a of store.all("automations")) {
+      if (!a.enabled || a.trigger.kind !== "schedule.fired" || !a.schedule)
+        continue;
+      let slot: string | undefined;
+      try {
+        slot = dueSlot(a.schedule.cron, a.schedule.tz, a.schedule.lastSlot, at);
+      } catch {
+        continue;
+      }
+      if (!slot) continue;
+      store.put("automations", {
+        ...a,
+        schedule: { ...a.schedule, lastSlot: slot },
+      });
+      bus.emit({
+        kind: "schedule.fired",
+        ownerId: a.ownerId,
+        projectId: a.projectId,
+        dedupeKey: `${a.id}:${slot}`,
+        facts: { automationId: a.id, slot },
+      });
+    }
+  }
+  domain.tick = (at) => tick(at);
+
+  // Owner actions (server/actions.ts), also used by the Workspace.
+  function automation(owner: string, id: string) {
+    const a = store.get("automations", id);
+    ensure(a && a.ownerId === owner, "Automation not found", 404);
+    return a;
+  }
+  function event(a: Automation) {
+    store.event("automation.updated", { id: a.id }, a.projectId);
+  }
+  /**
+   * A change that lowers a grant or disables reaches work in progress: every
+   * open delivery requested for this automation, by its runs or by work they
+   * delegated, whatever the run's own status. Queued edits are held when
+   * claimed (Domain.claim).
+   */
+  function enforce(a: Automation) {
+    for (const d of store.all("deliveries", {
+      status: [...openDeliveryStatuses],
+      where: { "origin.automationId": a.id },
+    }))
+      domain.stopUnauthorized(d);
+  }
+  function view(a: Automation) {
+    const last = newestRun(a.id, counted);
+    let next: string | undefined;
+    if (a.enabled && a.trigger.kind === "schedule.fired" && a.schedule)
+      try {
+        next = nextSlot(a.schedule.cron, a.schedule.tz, new Date());
+      } catch {}
+    return {
+      ...a,
+      ...(last && { lastRun: last }),
+      ...(next && { nextAt: next }),
+    };
+  }
+  function list(owner: string, projectId?: string) {
+    ensureBuiltIns(store, owner);
+    return store
+      .all("automations", { ownerId: owner, ...(projectId && { projectId }) })
+      .map(view);
+  }
+  function create(owner: string, input: AutomationCreate) {
+    const b = automationCreateSchema.parse(input);
+    consistent(b.grant, b.action.mode);
+    const p = domain.project(b.projectId, owner);
+    ensure(!p.archivedAt, "Restore this project to add automations to it", 409);
+    return store.transaction(() => {
+      const a = store.put(
+        "automations",
+        checked({
+          ...entity(),
+          ownerId: owner,
+          ...b,
+          limits: { ...defaultLimits, ...b.limits },
+          ...(b.schedule && {
+            // A new schedule starts with the next slot, not a missed one.
+            schedule: { ...b.schedule, lastSlot: new Date().toISOString() },
+          }),
+        }),
+      );
+      event(a);
+      return view(a);
+    });
+  }
+  function update(owner: string, id: string, input: AutomationPatch) {
+    const b = automationPatchSchema.parse(input);
+    const a = automation(owner, id);
+    consistent(b.grant ?? a.grant, b.action?.mode);
+    ensure(
+      !a.builtIn || (!b.trigger && b.schedule === undefined),
+      "A built-in automation keeps its trigger",
+      409,
+    );
+    return store.transaction(() => {
+      const { schedule, ...rest } = b;
+      const nextSchedule =
+        schedule === null
+          ? undefined
+          : schedule
+            ? {
+                ...schedule,
+                lastSlot:
+                  schedule.cron === a.schedule?.cron &&
+                  schedule.tz === a.schedule?.tz
+                    ? a.schedule?.lastSlot
+                    : new Date().toISOString(),
+              }
+            : a.schedule;
+      const value = store.put(
+        "automations",
+        checked({
+          ...a,
+          ...rest,
+          // The same trigger keeps its filter unless the change names one
+          // (an empty one clears it): editing other fields never widens it.
+          trigger:
+            b.trigger &&
+            b.trigger.filter === undefined &&
+            b.trigger.kind === a.trigger.kind &&
+            a.trigger.filter
+              ? { ...b.trigger, filter: a.trigger.filter }
+              : (b.trigger ?? a.trigger),
+          schedule: nextSchedule,
+          action: { ...a.action, ...b.action },
+          limits: { ...a.limits, ...b.limits },
+          ...(b.enabled === true &&
+            !a.enabled &&
+            a.schedule && {
+              // Turning a schedule back on skips the slots it missed.
+              schedule: {
+                ...(nextSchedule ?? a.schedule),
+                lastSlot: new Date().toISOString(),
+              },
+            }),
+        }),
+      );
+      enforce(value);
+      event(value);
+      return view(value);
+    });
+  }
+  function remove(owner: string, id: string) {
+    const a = automation(owner, id);
+    ensure(!a.builtIn, "Turn a built-in automation off instead", 409);
+    return store.transaction(() => {
+      store.remove("automations", a.id);
+      // Its runs in progress lose their authority with it.
+      enforce(a);
+      event(a);
+      return { id: a.id, deleted: true };
+    });
+  }
+  /**
+   * Run now. The owner's own request is held only by the pause and the
+   * chain. Asked by work an automation's run is doing (`cause`, from the
+   * acting turn's origin), it is part of that chain and meets every limit.
+   */
+  function runNow(
+    owner: string,
+    id: string,
+    requestId: string,
+    cause?: Signal["cause"],
+  ) {
+    const a = automation(owner, id);
+    return store.transaction(() => {
+      const dedupeKey = `manual:${a.id}:${requestId}`;
+      bus.emit({
+        kind: "manual.run",
+        ownerId: owner,
+        projectId: a.projectId,
+        dedupeKey,
+        facts: { automationId: a.id },
+        ...(cause && { cause }),
+      });
+      const runs = runsFor(a.id, dedupeKey);
+      const run = runs.find((r) => r.status !== "skipped") ?? runs[0];
+      ensure(
+        run,
+        a.enabled
+          ? "The automation didn't run"
+          : "Turn the automation on to run it",
+        409,
+      );
+      return run;
+    });
+  }
+  /** Runs for the Runs view, newest first, with what they ran on. */
+  function runs(owner: string, projectId?: string, limit = 100) {
+    const names = new Map(
+      store.all("automations", { ownerId: owner }).map((a) => [a.id, a.name]),
+    );
+    return store
+      .list("runs", {
+        ownerId: owner,
+        ...(projectId && { projectId }),
+        newest: true,
+        limit,
+      })
+      .map((r) => ({
+        ...r,
+        automationName: names.get(r.automationId),
+        signalLabel: signalLabels[r.signal.kind],
+        ...(r.sessionId && {
+          sessionTitle: store.get("sessions", r.sessionId)?.title,
+        }),
+        signal: { ...r.signal, untrusted: undefined },
+      }));
+  }
+  /** Runs started today, for limits shown in the editor. */
+  const startedToday = (id: string) =>
+    store.all("runs", {
+      automationId: id,
+      status: [...counted],
+      createdSince: startOfDay(),
+    }).length;
+  return {
+    list,
+    create,
+    update,
+    remove,
+    runNow,
+    runs,
+    tick,
+    startedToday,
+    get: automation,
+  };
+}
+export type Automations = ReturnType<typeof createAutomations>;
+export const grantRank = (g: Grant) => grants.indexOf(g);

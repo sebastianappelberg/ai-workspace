@@ -7,6 +7,7 @@ import type {
   OpsSealed,
   PasskeyRequest,
 } from "./operations.ts";
+import type { Signal, TriggerKind, UntrustedPart } from "./signals.ts";
 import type {
   AccountRequest,
   OpsDismissal,
@@ -164,7 +165,7 @@ export interface Session extends Entity {
   panelRevision: number;
   contextDocumentIds: string[];
   archivedAt?: string;
-  /** The workspace session that started this session. */
+  /** Who started this session, when not the owner. */
   origin?: Origin;
   /** Workspace sessions: follow-ups requested before this were cancelled. */
   followUpsCancelledAt?: string;
@@ -196,15 +197,61 @@ export interface RecentMerge {
   title: string;
   mergedAt: string;
 }
-/** Work a workspace session started or sent to another session. */
-export interface Origin {
+/** How far an automation's runs may go: each level allows the ones before it. */
+export const grants = [
+  "read",
+  "build",
+  "review_fix",
+  "draft_pr",
+  "merge_main",
+] as const;
+export type Grant = (typeof grants)[number];
+/**
+ * Who started a piece of work, when not the owner directly. Trusted: set by
+ * the workbench, inherited by repairs and system messages from their parent
+ * execution or delivery, never inferred from model text. Absent = the owner.
+ */
+export type Origin =
+  /** A Workspace session's agent started or sent it. */
+  | {
+      kind: "workspace";
+      sessionId: string;
+      executionId?: string;
+      /** Report the turn's outcome back to the Workspace session. */
+      reportBack?: { requestedAt: string; reportedAt?: string };
+    }
+  /** A report-back turn in a Workspace session, retelling other sessions' outcomes. */
+  | { kind: "report"; workspaceSessionId: string }
+  /** An automation's run; `grant` is what the automation allowed when it started. */
+  | {
+      kind: "automation";
+      automationId: string;
+      runId: string;
+      grant: Grant;
+      depth: number;
+      /**
+       * Delegated by a Workspace session working for the run: it keeps the
+       * run's authority, and may report back to that session.
+       */
+      via?: WorkspaceVia;
+    };
+/** The Workspace session (and turn) that started or sent a piece of work. */
+export type WorkspaceVia = {
   sessionId: string;
   executionId?: string;
-  /** Report the turn's outcome back to the workspace session. */
-  followUp?: boolean;
-  requestedAt?: string;
-  reportedAt?: string;
-}
+  /** Report the turn's outcome back to the Workspace session. */
+  reportBack?: { requestedAt: string; reportedAt?: string };
+};
+/**
+ * The Workspace session work was delegated by, with its report-back request:
+ * the Workspace's own, or one working for an automation's run.
+ */
+export const workspaceVia = (origin?: Origin): WorkspaceVia | undefined =>
+  origin?.kind === "workspace"
+    ? origin
+    : origin?.kind === "automation"
+      ? origin.via
+      : undefined;
 export interface Message extends Entity {
   projectId: string;
   sessionId: string;
@@ -216,12 +263,15 @@ export interface Message extends Entity {
   state: "queued" | "complete" | "streaming";
   intent: "discuss" | "edit" | "review" | "review_fix" | "deliver" | "merge";
   mode?: TurnMode;
-  /** Sent by a workspace session's agent rather than the owner. */
+  /** Sent by a Workspace agent, a report-back or an automation, not the owner. */
   origin?: Origin;
   /** Asked from another session: the session the owner was viewing. */
   focus?: { sessionId: string };
-  /** A report of other sessions' outcomes; its turn cannot request more. */
-  followUp?: boolean;
+  /**
+   * Text from outside the workbench the turn is about (a log, CI output),
+   * never part of `content`. Agents receive it as context.untrusted.
+   */
+  untrusted?: UntrustedPart[];
   /**
    * An agent reply's text generation: it changes whenever the text was
    * replaced rather than extended, so readers holding an earlier text know a
@@ -312,7 +362,7 @@ export interface Environment extends Entity {
 }
 export interface Execution extends Entity {
   /** Trusted origin inherited by repairs, never inferred from model text. */
-  workspaceOrigin?: Origin;
+  origin?: Origin;
   projectId: string;
   sessionId: string;
   messageId: string;
@@ -336,6 +386,8 @@ export interface Execution extends Entity {
   interruptRequested?: boolean;
   progress: string;
   error?: string;
+  /** The turn ended asking the owner a question. */
+  question?: boolean;
   retryAt?: string;
   checkpointId?: string;
   reviewedRevision?: string;
@@ -562,7 +614,7 @@ export interface ReviewVerdict {
 }
 export interface Delivery extends Entity {
   /** Origin of the currently authorized delivery cycle, inherited by automatic work. */
-  workspaceOrigin?: Origin;
+  origin?: Origin;
   projectId: string;
   sessionId: string;
   requestedBy: string;
@@ -675,8 +727,8 @@ export interface Settings extends Entity {
   defaultProvider: Provider;
   review: Model;
   capacity: number;
-  /** Start a session to fix a failed workbench update. Absent means on. */
-  fixFailedUpdates?: boolean;
+  /** No automation starts new runs while set; runs in progress continue. */
+  automationsPaused?: boolean;
 }
 export interface HarnessModel {
   id: string;
@@ -797,6 +849,66 @@ export interface PushNotice extends Entity {
   attempts: number;
   nextAttemptAt: string;
 }
+/**
+ * Work the workbench starts by itself when a signal arrives (shared/signals.ts).
+ * The owner writes it; each run is an ordinary new session.
+ */
+export interface Automation extends Entity {
+  ownerId: string;
+  projectId: string;
+  name: string;
+  enabled: boolean;
+  trigger: {
+    kind: TriggerKind;
+    /** Facts the signal must have, such as {checkId: "reachable"}. */
+    filter?: Record<string, string>;
+  };
+  /** schedule.fired: a five-field cron in a time zone, and the last slot run. */
+  schedule?: { cron: string; tz: string; lastSlot?: string };
+  action: { prompt: string; mode: TurnMode; model?: Model };
+  /** How far a run may go: merge_main runs end with a merge to main. */
+  grant: Grant;
+  limits: {
+    /** Runs in progress at once. */
+    concurrent: number;
+    /** Runs started per day (UTC). */
+    perDay: number;
+    /** Skip while the model's provider has less than this percent left. */
+    quotaFloor?: number;
+    /** Signals caused by runs chained deeper than this are skipped. */
+    maxDepth: number;
+  };
+  /** Created by the workbench: the Settings switch edits it. */
+  builtIn?: "fix-failed-updates";
+}
+/** One time an automation matched a signal: started, or skipped with a reason. */
+export interface AutomationRun extends Entity {
+  ownerId: string;
+  automationId: string;
+  projectId: string;
+  /** The signal it ran on: its only stored form. */
+  signal: Signal;
+  sessionId?: string;
+  /** What the run asked for after its turn succeeded, by its grant. */
+  requested?: "review_fix" | "draft_pr" | "merge_main";
+  deliveryId?: string;
+  status:
+    "pending" | "started" | "skipped" | "succeeded" | "failed" | "needs_owner";
+  reason?: string;
+  finishedAt?: string;
+}
+/** An automation as the owner's views list it. */
+export type AutomationView = Automation & {
+  lastRun?: AutomationRun;
+  /** The next scheduled slot, for an enabled schedule. */
+  nextAt?: string;
+};
+/** A run as the Runs view lists it. */
+export type RunView = AutomationRun & {
+  automationName?: string;
+  signalLabel: string;
+  sessionTitle?: string;
+};
 /** A push subscription as the owner's settings list it. */
 export type PushDevice = Pick<
   PushSubscription,
@@ -833,6 +945,8 @@ export interface Tables {
   opsReads: OpsRead;
   opsBatchBodies: OpsBatchBodies;
   opsSealed: OpsSealed;
+  automations: Automation;
+  runs: AutomationRun;
   meta: Entity & { value: string };
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */

@@ -26,6 +26,9 @@ import {
 } from "./runner-protocol.ts";
 import { createWorkspace } from "./workspace.ts";
 import { createHostNotices } from "./update-fix.ts";
+import { effectiveOrigin, may } from "./authority.ts";
+import { signals } from "./signals.ts";
+import { signalSchema } from "../shared/signals.ts";
 import { hostStatus, requestHostUpdate } from "./host-update.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
@@ -62,6 +65,7 @@ import {
 } from "./validation.ts";
 import {
   binaryArtifact,
+  workspaceVia,
   type HarnessLoginState,
   type Session,
 } from "../shared/types.ts";
@@ -1347,6 +1351,36 @@ export function createApp(
   app.patch("/api/settings", async (c) =>
     c.json(actions.updateSettings(settingsPatch.parse(await c.req.json()))),
   );
+  // Automations: the owner's, per project, with their runs.
+  app.get("/api/automations", (c) =>
+    c.json(actions.automations.list(owner(c), c.req.query("projectId"))),
+  );
+  app.post("/api/automations", async (c) =>
+    c.json(actions.automations.create(owner(c), await c.req.json())),
+  );
+  app.patch("/api/automations/:id", async (c) =>
+    c.json(
+      actions.automations.update(
+        owner(c),
+        c.req.param("id"),
+        await c.req.json(),
+      ),
+    ),
+  );
+  app.delete("/api/automations/:id", (c) =>
+    c.json(actions.automations.remove(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/automations/:id/run", async (c) => {
+    const b = z
+      .object({ requestId: z.string().min(1).max(100) })
+      .parse(await c.req.json());
+    return c.json(
+      actions.automations.runNow(owner(c), c.req.param("id"), b.requestId),
+    );
+  });
+  app.get("/api/runs", (c) =>
+    c.json(actions.automations.runs(owner(c), c.req.query("projectId"))),
+  );
   // The owner reverses a Workspace agent's action unless it changed since.
   app.post("/api/actions/:id/undo", (c) =>
     c.json(workspace.undo(owner(c), c.req.param("id"))),
@@ -1761,7 +1795,17 @@ export function createApp(
       "Workspace sessions have no environment to change",
       409,
     );
-    if (e.workspaceOrigin ?? store.get("messages", e.messageId)?.origin) {
+    // Work a Workspace agent delegated, for the owner or for an automation's
+    // run, keeps its definition in the session and proposes it in that
+    // Workspace session; the owner's own work, and automations' own runs
+    // allowed to build, save it to the project.
+    const from = effectiveOrigin(
+      store,
+      e.origin ?? store.get("messages", e.messageId)?.origin,
+    );
+    const promote = may(e, from, "promote_definition");
+    ensure(promote === true || !!workspaceVia(from), promote as string, 403);
+    if (promote !== true) {
       if (
         canonicalJson(store.require("projects", s.projectId).definition) ===
         canonicalJson(b.definition)
@@ -1990,11 +2034,26 @@ export function createApp(
     domain.recordSquash(id, b.leaseToken, b.squash),
   );
   worker("deliveryCi", (b, id) => domain.recordCi(id, b.report));
+  // Facts from outside raise their signal once, however often reported.
+  worker("signal", (b) => {
+    const projectId = b.signal.projectId;
+    const ownerId =
+      typeof projectId === "string"
+        ? store.get("projects", projectId)?.ownerId
+        : installationOwner(config);
+    ensure(ownerId, "No owner for this signal", 409);
+    const signal = signalSchema.parse({ ...b.signal, ownerId });
+    let raised = false;
+    store.dedupe("signal", signal.dedupeKey, () => {
+      signals(store).emit(signal);
+      raised = true;
+      return { ok: true };
+    });
+    return { ok: true, duplicate: !raised };
+  });
   worker("deliveryUpdate", (b, id) => domain.updateDelivery(id, b));
   // Updates of the installation itself (server/index.ts relays them).
-  const hostNotice = createHostNotices(store, domain, workspace.ask, () =>
-    installationOwner(config),
-  );
+  const hostNotice = createHostNotices(store, () => installationOwner(config));
   return Object.assign(app, { hostNotice });
 }
 function page(c: any) {

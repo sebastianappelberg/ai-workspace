@@ -9,11 +9,17 @@ export const proposalActions = {
   update_project:
     "{projectId,name?,instructions?,documents?,repositories?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
   update_settings:
-    "{defaultProvider?,providers?,review?,capacity?,fixFailedUpdates?}",
+    "{defaultProvider?,providers?,review?,capacity?,automationsPaused?}",
   update_session:
     "{sessionId,readOnly:false,title?,model?,contextDocumentIds?}",
   allow_container_engine: "{projectId,allow:boolean}",
   promote_data_on_merge: "{projectId,promote:boolean}",
   save_project_data: "{sessionId}",
   reset_session_data: "{sessionId}",
+  create_automation:
+    "{projectId,name,trigger:{kind,filter?},schedule?:{cron,tz},action:{prompt,mode?,model?},grant:review_fix|draft_pr|merge_main,limits?,enabled?} (grants above build)",
+  update_automation:
+    "{automationId,name?,enabled?,trigger?,schedule?,action?,grant?,limits?} (when the grant is above build)",
+  enable_automation: "{automationId,enabled:true} (grant above build)",
+  run_automation: "{automationId} (grant above build)",
 } as const;

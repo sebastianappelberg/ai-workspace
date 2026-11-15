@@ -1,6 +1,6 @@
 // Project operations: what the application, the runner and the UI share. A
 // connection is one monitored resource; a project has as many as it needs.
-import type { Entity } from "./types.ts";
+import type { Entity, Origin } from "./types.ts";
 import type {
   PlatformArea,
   PlatformDomain,
@@ -90,7 +90,7 @@ export interface Connection extends Entity {
     requestId: string;
     repositoryId?: string;
     model?: unknown;
-    origin?: { sessionId: string; executionId?: string; followUp?: boolean };
+    origin?: Origin;
   };
   testRequestedAt?: string;
   lastSuccessAt?: string;

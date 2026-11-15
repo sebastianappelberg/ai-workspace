@@ -1,6 +1,7 @@
 // Project operations in the application: connections, what the runner should
 // check next, and what its reports mean. The application decides; the runner
 // holds the credentials and makes the calls.
+import { signals } from "./signals.ts";
 import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
@@ -30,7 +31,6 @@ import {
   batchView,
   catalogueIntervalMs,
   catalogueSource,
-  operationsNotification,
   queueSource,
   queuesIntervalMs,
   type OpsActivity,
@@ -361,6 +361,41 @@ export function createProjectOperations(
     }))
       store.remove("opsActivity", old.id);
   }
+  // Activity: what alerts about a connection also goes in the feed, worded
+  // the same, whichever change raised it.
+  signals(store).subscribe("activity", (signal) => {
+    if (
+      signal.kind !== "ops.check_down" &&
+      signal.kind !== "ops.check_recovered" &&
+      signal.kind !== "ops.connection_blocked" &&
+      signal.kind !== "ops.production_failed"
+    )
+      return;
+    const c = store.get("connections", signal.facts.connectionId);
+    if (!c || !signal.summary) return;
+    const { key, checkId } = signal.facts;
+    const ok = signal.kind === "ops.check_recovered";
+    activity({
+      ownerId: c.ownerId,
+      projectId: c.projectId,
+      kind:
+        key === "connection"
+          ? "connection.blocked"
+          : key === "production"
+            ? ok
+              ? "deployment.recovered"
+              : "deployment.failed"
+            : key.startsWith("domain:")
+              ? ok
+                ? "domain.recovered"
+                : "domain.problem"
+              : ok
+                ? "check.recovered"
+                : "check.down",
+      title: signal.summary,
+      refs: { connectionId: c.id, ...(checkId && { checkId }) },
+    });
+  });
   /** Each project's dot, for the project list. */
   function health(owner: string): Record<string, OperationsHealth> {
     const byProject = new Map<string, Connection[]>();
@@ -1214,25 +1249,6 @@ export function createProjectOperations(
           next.operationsRequestedAt = now();
       }
       store.put("connections", next);
-      // What alerts also goes in the activity feed, worded the same.
-      for (const notice of operationsNotification(c, next)) {
-        const check = next.checks[notice.key];
-        activity({
-          ownerId: next.ownerId,
-          projectId: next.projectId,
-          kind:
-            notice.key === "connection"
-              ? "connection.blocked"
-              : check?.state === "ok"
-                ? "check.recovered"
-                : "check.down",
-          title: notice.body,
-          refs: {
-            connectionId: next.id,
-            ...(check && { checkId: check.id }),
-          },
-        });
-      }
       if (
         c.status !== next.status ||
         logSource(c)?.state !== logSource(next)?.state ||

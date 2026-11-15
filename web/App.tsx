@@ -68,6 +68,7 @@ import type {
   ListedSession,
   RecentMerge,
   Delivery,
+  AutomationView,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import { ciHeadline } from "../shared/ci.ts";
@@ -158,6 +159,8 @@ type State = {
   operationsHealth: Record<string, OperationsHealth>;
   /** The latest update of the installation's own checkout. */
   hostUpdate?: HostUpdate;
+  /** The owner's automations, each with its last run. */
+  automations?: AutomationView[];
   /** A hosted installation, whose owner can ask it to update now. */
   host?: {
     /** The revision the application runs. */
@@ -579,10 +582,35 @@ function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   );
 }
 /**
+ * Scrolls a field into the visible part of the box that scrolls it, with a
+ * little room around it. Only that box moves, never the page.
+ */
+function reveal(field: Element | null) {
+  if (!(field instanceof HTMLElement) || field === document.body) return;
+  for (let box = field.parentElement; box; box = box.parentElement) {
+    const { overflowY } = getComputedStyle(box);
+    if (!/auto|scroll/.test(overflowY) || box.scrollHeight <= box.clientHeight)
+      continue;
+    const room = 16,
+      shown = box.getBoundingClientRect(),
+      at = field.getBoundingClientRect();
+    const below = at.bottom + room - shown.bottom,
+      above = shown.top + room - at.top;
+    // A field taller than the box shows its top, where typing starts.
+    if (above > 0 || at.height + 2 * room > shown.height)
+      box.scrollTop -= above;
+    else if (below > 0) box.scrollTop += below;
+    return;
+  }
+}
+/**
  * Safari keeps the full-height layout when the on-screen keyboard opens and
  * slides the page up to the focused field: the header leaves the screen and
  * the page scrolls past its end. While the keyboard is up, the workspace
- * takes the visible area instead and stays pinned to it.
+ * takes the visible area instead and stays pinned to it. That undoes
+ * Safari's slide, so the focused field is then scrolled into the visible
+ * area within its own scrolling box; otherwise a field low on a page, such as
+ * a form just opened below a list, stays behind the keyboard.
  */
 function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
   useEffect(() => {
@@ -590,6 +618,7 @@ function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
       node = workspace.current;
     if (!visible || !node) return;
     const root = document.documentElement;
+    let height = 0;
     const update = () => {
       // Pinch zoom also shrinks the visible area; only the keyboard keeps the scale.
       const keyboard =
@@ -602,6 +631,15 @@ function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
         height: keyboard ? `${visible.height}px` : "",
         transform: keyboard ? `translateY(${visible.offsetTop}px)` : "",
       });
+      // Each time the visible area shrinks, as the keyboard opens or grows.
+      const shrank = keyboard && visible.height < height;
+      height = keyboard ? visible.height : root.clientHeight;
+      if (shrank) reveal(document.activeElement);
+    };
+    // Moving to another field with the keyboard already up.
+    const focused = (event: FocusEvent) => {
+      if (root.classList.contains("keyboard-open"))
+        requestAnimationFrame(() => reveal(event.target as Element));
     };
     // Closing, Safari can skip the last size report or leave the page slid up
     // until the next touch, floating the composer above the screen's bottom.
@@ -627,11 +665,13 @@ function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
     visible.addEventListener("resize", update);
     visible.addEventListener("scroll", update);
     document.addEventListener("focusout", left);
+    document.addEventListener("focusin", focused);
     return () => {
       timers.forEach(clearTimeout);
       visible.removeEventListener("resize", update);
       visible.removeEventListener("scroll", update);
       document.removeEventListener("focusout", left);
+      document.removeEventListener("focusin", focused);
       root.classList.remove("keyboard-open");
     };
   }, [workspace]);
@@ -3768,7 +3808,11 @@ function SettingsDialog({
   onClose: () => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
+  const fixUpdates = state.automations?.find(
+    (a) => a.builtIn === "fix-failed-updates",
+  );
   const [settings, setSettings] = useState(state.settings),
+    [fixing, setFixing] = useState(fixUpdates?.enabled !== false),
     [githubPending, setGithubPending] = useState<
       "connect" | "cancel" | "disconnect"
     >(),
@@ -3807,8 +3851,13 @@ function SettingsDialog({
               review: settings.review,
               defaultProvider: settings.defaultProvider,
               capacity: settings.capacity,
-              fixFailedUpdates: settings.fixFailedUpdates !== false,
+              automationsPaused: !!settings.automationsPaused,
             });
+            // The switch edits the built-in automation that does it.
+            if (fixUpdates && fixUpdates.enabled !== fixing)
+              await api(`/automations/${fixUpdates.id}`, "PATCH", {
+                enabled: fixing,
+              });
             onClose();
           });
         }}
@@ -3873,12 +3922,23 @@ function SettingsDialog({
           <label className="checkbox">
             <input
               type="checkbox"
-              checked={settings.fixFailedUpdates !== false}
-              onChange={(e) =>
-                setSettings({ ...settings, fixFailedUpdates: e.target.checked })
-              }
+              checked={fixing}
+              onChange={(e) => setFixing(e.target.checked)}
             />
             Start a session to fix a failed workbench update
+          </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={!!settings.automationsPaused}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  automationsPaused: e.target.checked,
+                })
+              }
+            />
+            Pause automations (runs in progress continue)
           </label>
         </div>
         <section className="settings-section github-settings">
@@ -5403,36 +5463,51 @@ function Workbench({
                     <MainUpdateLine key={cp.id} checkpoint={cp} />
                   ))}
                   <article
-                    className={`message ${m.role}${m.role === "user" && !m.origin && !m.followUp ? " own" : ""}`}
+                    className={`message ${m.role}${m.role === "user" && !m.origin ? " own" : ""}`}
                     key={m.id}
                   >
                     <div className="message-label">
                       <span>
-                        {m.origin
+                        {m.origin?.kind === "workspace"
                           ? "Workspace"
-                          : m.followUp
+                          : m.origin?.kind === "report"
                             ? "Report back"
-                            : m.role === "user"
-                              ? "You"
-                              : m.role === "assistant"
-                                ? (execution?.harness ?? s.model.harness) ===
-                                  "codex"
-                                  ? "Codex"
-                                  : "Claude"
-                                : "Session"}
+                            : m.origin?.kind === "automation"
+                              ? "Automation"
+                              : m.role === "user"
+                                ? "You"
+                                : m.role === "assistant"
+                                  ? (execution?.harness ?? s.model.harness) ===
+                                    "codex"
+                                    ? "Codex"
+                                    : "Claude"
+                                  : "Session"}
                       </span>
-                      {m.origin && (
+                      {m.origin?.kind === "workspace" && (
                         <button
                           type="button"
                           className="text-button origin-link"
-                          onClick={() => open(m.origin!.sessionId)}
+                          onClick={() =>
+                            m.origin?.kind === "workspace" &&
+                            open(m.origin.sessionId)
+                          }
                         >
                           from “
                           {state.sessions.find(
-                            (x) => x.id === m.origin!.sessionId,
+                            (x) =>
+                              m.origin?.kind === "workspace" &&
+                              x.id === m.origin.sessionId,
                           )?.title || "a workspace session"}
                           ”
                         </button>
+                      )}
+                      {m.origin?.kind === "automation" && (
+                        <span className="origin-link">
+                          {(() => {
+                            const automationId = m.origin.automationId;
+                            return `run of “${state.automations?.find((a) => a.id === automationId)?.name ?? "an automation"}”`;
+                          })()}
+                        </span>
                       )}
                       {m.focus && (
                         <button
@@ -5468,6 +5543,19 @@ function Workbench({
                         <Markdown content={m.content} />
                       )}
                     </div>
+                    {!!m.untrusted?.length && (
+                      <div className="message-untrusted">
+                        {m.untrusted.map((part, i) => (
+                          <details key={i} open>
+                            <summary>
+                              {part.label} (outside text, given to the agent as
+                              untrusted data)
+                            </summary>
+                            <pre>{part.text}</pre>
+                          </details>
+                        ))}
+                      </div>
+                    )}
                     {m.attachments.length > 0 && (
                       <div className="message-attachments">
                         {m.attachments.map((id) => (

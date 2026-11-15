@@ -18,16 +18,23 @@ type ListFilter = {
   ownerId?: string;
   documentId?: string;
   deliveryId?: string;
+  automationId?: string;
   /** One status, or any of several. */
   status?: string | string[];
   /** Records whose named boolean field is true. */
   flag?: string;
+  /** Records whose field at each dotted path equals the value. */
+  where?: Record<string, string>;
+  /** Records created at or after this time. */
+  createdSince?: string;
   archived?: boolean;
   /** Sessions whose project is (not) archived. */
   projectArchived?: boolean;
   /** Most recently created first, for records ordered by creation. */
   newest?: boolean;
 };
+/** How many times one transaction's observers may react to each other's writes. */
+export const observePasses = 4;
 /** Events are change notifications, kept this long for readers that reconnect. */
 export const eventRetentionMs = 14 * 24 * 60 * 60_000;
 /**
@@ -95,6 +102,7 @@ export class Store {
   db: DatabaseSync;
   listeners = new Set<() => void>();
   private depth = 0;
+  private savepoints = 0;
   private changed = false;
   private observers = new Map<
     keyof Tables,
@@ -122,6 +130,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS event_times ON events(created_at);
       CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));
       CREATE INDEX IF NOT EXISTS artifact_metadata ON records(kind,${meta.sessionId},${meta.kind},${meta.artifactId},${meta.name},${meta.version},${meta.executionId},${meta.createdAt},${meta.mime},${meta.contentLength},id) WHERE kind='artifacts';`);
+  }
+  /** Whether a transaction is open, so writes commit together. */
+  get inTransaction() {
+    return this.depth > 0;
   }
   get<K extends keyof Tables>(kind: K, id: string): Tables[K] | undefined {
     const r = this.db
@@ -168,6 +180,7 @@ export class Store {
       "ownerId",
       "documentId",
       "deliveryId",
+      "automationId",
     ] as const)
       if (filter[k] !== undefined) {
         clauses.push(`json_extract(data,'$.${k}')=?`);
@@ -183,6 +196,16 @@ export class Store {
     if (filter.flag !== undefined) {
       if (!/^[A-Za-z]+$/.test(filter.flag)) throw new Error("Invalid flag");
       clauses.push(`json_extract(data,'$.${filter.flag}')=1`);
+    }
+    for (const [path, value] of Object.entries(filter.where ?? {})) {
+      if (!/^[A-Za-z]+(\.[A-Za-z]+)*$/.test(path))
+        throw new Error("Invalid field path");
+      clauses.push(`json_extract(data,'$.${path}')=?`);
+      values.push(value);
+    }
+    if (filter.createdSince !== undefined) {
+      clauses.push("json_extract(data,'$.createdAt')>=?");
+      values.push(filter.createdSince);
     }
     if (filter.archived !== undefined)
       clauses.push(
@@ -384,13 +407,40 @@ export class Store {
    * Calls `fn` with a record's state before and after each transaction that
    * changed it, just before the transaction commits, so what `fn` writes
    * commits with the change. Intermediate states within one transaction are
-   * never observed. A failing observer is reported and never undoes the change.
+   * never observed. Records an observer writes are observed in turn, until
+   * nothing new changes (at most `observePasses` passes). Each call runs in
+   * its own savepoint: a failing observer is reported, its own writes are
+   * rolled back, and it never undoes the change or another observer's work.
    */
   observe<K extends keyof Tables>(
     kind: K,
     fn: (before: Tables[K] | undefined, after: Tables[K]) => void,
   ) {
     this.observers.set(kind, [...(this.observers.get(kind) ?? []), fn]);
+  }
+  /**
+   * Runs `fn` in a savepoint inside the open transaction: if it throws, only
+   * its own writes are rolled back, and the error is rethrown.
+   */
+  savepoint<T>(fn: () => T): T {
+    if (!this.depth) return this.transaction(() => this.savepoint(fn));
+    const name = `sp${++this.savepoints}`;
+    const touched = new Map(this.touched);
+    const changed = this.changed;
+    this.db.exec(`SAVEPOINT ${name}`);
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE ${name}`);
+      return result;
+    } catch (e) {
+      this.db.exec(`ROLLBACK TO ${name}`);
+      this.db.exec(`RELEASE ${name}`);
+      this.touched = touched;
+      this.changed = changed;
+      throw e;
+    } finally {
+      this.savepoints--;
+    }
   }
   put<K extends keyof Tables>(kind: K, value: Tables[K]): Tables[K] {
     if (this.observers.has(kind)) {
@@ -519,17 +569,31 @@ export class Store {
     }
   }
   private settle() {
-    const touched = [...this.touched.values()];
-    this.touched.clear();
-    for (const { kind, id, before } of touched) {
-      const after = this.get(kind, id);
-      if (after)
-        for (const fn of this.observers.get(kind) ?? [])
-          try {
-            fn(before, after);
-          } catch (e) {
-            console.error(`Observing ${kind} failed: ${(e as Error).message}`);
-          }
+    for (let pass = 1; this.touched.size; pass++) {
+      if (pass > observePasses) {
+        const kinds = [
+          ...new Set([...this.touched.values()].map((t) => t.kind)),
+        ];
+        this.touched.clear();
+        console.error(
+          `Observers kept changing records after ${observePasses} passes; not observing ${kinds.join(", ")} again`,
+        );
+        return;
+      }
+      const touched = [...this.touched.values()];
+      this.touched.clear();
+      for (const { kind, id, before } of touched) {
+        const after = this.get(kind, id);
+        if (after)
+          for (const fn of this.observers.get(kind) ?? [])
+            try {
+              this.savepoint(() => fn(before, after));
+            } catch (e) {
+              console.error(
+                `Observing ${kind} failed: ${(e as Error).message}`,
+              );
+            }
+      }
     }
   }
   notify() {

@@ -1,6 +1,7 @@
 // The contract between the application and the worker, in both directions.
 // Each call has one input schema, which the receiver parses, and one result
 // type, which both sides compile against, so neither side can drift silently.
+import { externalKinds } from "../shared/signals.ts";
 import { z } from "zod";
 import {
   agentArtifactSchema,
@@ -903,6 +904,21 @@ export const appCalls = {
     z.object({ ...leased, squash: squashSchema }),
   ),
   /** A reading of GitHub Actions on the commit a main merge pushed. */
+  /**
+   * A fact from outside the application (shared/signals.ts externalKinds),
+   * raised once per dedupeKey however often it is reported.
+   */
+  signal: call<{ ok: boolean; duplicate: boolean }>()(
+    "/signals",
+    z.object({
+      signal: z
+        .object({
+          kind: z.enum(externalKinds),
+          dedupeKey: z.string().min(1).max(300),
+        })
+        .passthrough(),
+    }),
+  ),
   deliveryCi: call<{ ok: boolean }>()(
     "/deliveries/:id/ci",
     z.object({ report: ciReportSchema }),

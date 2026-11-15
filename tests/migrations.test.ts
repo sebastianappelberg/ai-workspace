@@ -507,14 +507,15 @@ test("Workspace migration keeps legacy proposals inert and carries origin into q
     mode: "build",
   });
   const project = domain.createProject(owner, "Target");
-  const origin = { sessionId: ws.id };
+  // Stored as version 9 code wrote them: a Workspace origin without a kind.
   const target = domain.createSession(owner, {
     projectId: project.id,
     prompt: "Build this",
     requestId: "delegated",
     mode: "build",
-    origin,
   });
+  for (const m of store.all("messages", { sessionId: target.id }))
+    store.put("messages", { ...m, origin: { sessionId: ws.id } } as any);
   const parent = store.all("executions", { sessionId: target.id })[0];
   const repair = domain.enqueue(
     store.require("sessions", target.id),
@@ -529,10 +530,13 @@ test("Workspace migration keeps legacy proposals inert and carries origin into q
     requestId: "report",
     intent: "edit",
     mode: "build",
-    followUp: true,
   });
+  store.put("messages", {
+    ...store.require("messages", report.id),
+    followUp: true,
+  } as any);
   for (const e of store.all("executions")) {
-    const { workspaceOrigin: _, ...legacy } = e;
+    const { origin: _, ...legacy } = e;
     store.put("executions", legacy);
   }
   const artifact = domain.artifact(ws, {
@@ -548,14 +552,13 @@ test("Workspace migration keeps legacy proposals inert and carries origin into q
   });
   store.db.exec("PRAGMA user_version=9");
   migrate(store);
-  assert.equal(
-    store.require("executions", parent.id).workspaceOrigin?.sessionId,
-    ws.id,
-  );
-  assert.equal(
-    store.require("executions", repair.id).workspaceOrigin?.sessionId,
-    ws.id,
-  );
+  // Step 12 then gave every origin its kind.
+  const originOf = (id: string) => {
+    const o = store.require("executions", id).origin;
+    return o?.kind === "workspace" ? o.sessionId : undefined;
+  };
+  assert.equal(originOf(parent.id), ws.id);
+  assert.equal(originOf(repair.id), ws.id);
   assert.equal(
     store
       .all("executions", { sessionId: ws.id })
@@ -621,5 +624,141 @@ test("existing sessions follow the project's definition unless they tuned their 
   assert.equal(env(tuned).localDefinition?.by, "agent");
   assert.equal(env(owned).localDefinition?.by, "owner");
   assert.equal(dataVersion(store), migrations.length);
+  store.close();
+});
+
+test("migrations 12 and 13 give every origin its kind and make fixing failed updates an automation", () => {
+  const store = new Store();
+  const put = (kind: string, record: any) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(kind, record.id, JSON.stringify(record));
+  const at = "2026-11-01T00:00:00.000Z";
+  const base = { createdAt: at, updatedAt: at };
+  put("projects", {
+    id: "ws",
+    ...base,
+    ownerId: owner,
+    name: "Workspace",
+    scope: "workspace",
+    instructions: "",
+    documents: [],
+    repositories: [],
+    definition: {},
+    lastInteractionAt: at,
+  });
+  put("projects", {
+    id: "p",
+    ...base,
+    ownerId: owner,
+    name: "Shop",
+    instructions: "",
+    documents: [],
+    repositories: [],
+    definition: {},
+    lastInteractionAt: at,
+  });
+  put("settings", {
+    id: "settings",
+    ...base,
+    fixFailedUpdates: false,
+    capacity: 2,
+  });
+  const legacy = {
+    sessionId: "w1",
+    executionId: "we",
+    followUp: true,
+    requestedAt: at,
+    reportedAt: at,
+  };
+  put("sessions", {
+    id: "s1",
+    ...base,
+    projectId: "p",
+    ownerId: owner,
+    origin: { sessionId: "w1" },
+  });
+  put("messages", { id: "m1", ...base, sessionId: "s1", origin: legacy });
+  put("messages", { id: "m2", ...base, sessionId: "w1", followUp: true });
+  put("messages", { id: "m3", ...base, sessionId: "s1" });
+  put("executions", {
+    id: "e1",
+    ...base,
+    sessionId: "s1",
+    messageId: "m1",
+    workspaceOrigin: legacy,
+  });
+  put("executions", { id: "e2", ...base, sessionId: "w1", messageId: "m2" });
+  put("executions", { id: "e3", ...base, sessionId: "s1", messageId: "m3" });
+  put("deliveries", {
+    id: "d1",
+    ...base,
+    sessionId: "s1",
+    workspaceOrigin: { sessionId: "w1" },
+  });
+  put("connections", {
+    id: "c1",
+    ...base,
+    pendingSession: {
+      requestId: "r",
+      origin: { sessionId: "w1", followUp: true },
+    },
+  });
+  store.db.exec("PRAGMA user_version=11");
+  migrate(store);
+  const raw = (kind: string, id: string) =>
+    JSON.parse(
+      String(
+        store.db
+          .prepare("SELECT data FROM records WHERE kind=? AND id=?")
+          .get(kind, id)!.data,
+      ),
+    );
+  const workspace = {
+    kind: "workspace",
+    sessionId: "w1",
+    executionId: "we",
+    reportBack: { requestedAt: at, reportedAt: at },
+  };
+  assert.deepEqual(raw("messages", "m1").origin, workspace);
+  assert.deepEqual(raw("messages", "m2").origin, {
+    kind: "report",
+    workspaceSessionId: "w1",
+  });
+  assert.equal("followUp" in raw("messages", "m2"), false);
+  assert.equal("origin" in raw("messages", "m3"), false);
+  assert.deepEqual(raw("executions", "e1").origin, workspace);
+  assert.equal("workspaceOrigin" in raw("executions", "e1"), false);
+  assert.deepEqual(raw("executions", "e2").origin, {
+    kind: "report",
+    workspaceSessionId: "w1",
+  });
+  assert.equal("origin" in raw("executions", "e3"), false);
+  assert.deepEqual(raw("deliveries", "d1").origin, {
+    kind: "workspace",
+    sessionId: "w1",
+  });
+  assert.deepEqual(raw("sessions", "s1").origin, {
+    kind: "workspace",
+    sessionId: "w1",
+  });
+  assert.equal(
+    raw("connections", "c1").pendingSession.origin.kind,
+    "workspace",
+  );
+  assert.equal(
+    raw("connections", "c1").pendingSession.origin.reportBack.requestedAt,
+    "",
+  );
+  // Rewritten in place: update times stay.
+  assert.equal(raw("messages", "m1").updatedAt, at);
+  // Step 13: the setting became the built-in automation, off as it was.
+  const [builtIn] = store.all("automations");
+  assert.equal(builtIn.builtIn, "fix-failed-updates");
+  assert.equal(builtIn.enabled, false);
+  assert.equal(builtIn.projectId, "ws");
+  assert.equal(builtIn.trigger.kind, "host.update_failed");
+  assert.equal(builtIn.grant, "build");
+  assert.equal("fixFailedUpdates" in raw("settings", "settings"), false);
   store.close();
 });

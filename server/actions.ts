@@ -4,7 +4,7 @@ import { z } from "zod";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
-import { deliverySignal } from "./push.ts";
+import { deliverySignal } from "./signals.ts";
 import {
   workerCalls,
   type EnvironmentReport,
@@ -21,6 +21,7 @@ import { createProjectOperations } from "./project-operations.ts";
 import { createOperationsBatches } from "./operations-batches.ts";
 import { createPlatformOperations } from "./operations-platforms.ts";
 import { createOperationsReads } from "./operations-reads.ts";
+import { createAutomations } from "./automations.ts";
 import {
   canonicalJson,
   idSchema,
@@ -58,7 +59,8 @@ export const settingsPatch = z.object({
   review: modelSchema,
   defaultProvider: z.enum(["codex", "claude"]).optional(),
   capacity: z.number().int().min(1).max(16),
-  fixFailedUpdates: z.boolean().optional(),
+  /** Stops new automation runs; runs in progress continue. */
+  automationsPaused: z.boolean().optional(),
 });
 export type Actions = ReturnType<typeof createActions>;
 export const projectCreateSchema = projectPatch
@@ -106,6 +108,7 @@ export function createActions(
     reads,
     platforms,
   );
+  const automations = createAutomations(store, domain);
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
   function call<K extends WorkerCallName>(
@@ -266,6 +269,7 @@ export function createActions(
       worker,
       authNotices,
       operationsHealth: operations.health(owner),
+      automations: automations.list(owner),
       hostUpdate: store.get("meta", "host:update")
         ? JSON.parse(store.require("meta", "host:update").value)
         : undefined,
@@ -537,6 +541,7 @@ export function createActions(
     proveForProject,
     flagForProject,
     event,
+    automations,
     recordEnvironment,
     prepareManual,
     saveData,

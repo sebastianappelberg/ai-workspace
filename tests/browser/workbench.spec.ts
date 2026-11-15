@@ -2640,6 +2640,50 @@ test.describe("phone new session", () => {
       .toBe(844);
   });
 
+  test("a form's first field shows above the keyboard it raises, even low on a page", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const visible = Object.assign(new EventTarget(), {
+        height: innerHeight,
+        width: innerWidth,
+        offsetTop: 0,
+        offsetLeft: 0,
+        pageTop: 0,
+        pageLeft: 0,
+        scale: 1,
+      });
+      Object.defineProperty(window, "visualViewport", { value: visible });
+      (window as any).keyboard = (height: number, offsetTop: number) => {
+        Object.assign(visible, { height, offsetTop });
+        visible.dispatchEvent(new Event("resize"));
+      };
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page
+      .locator(".project-card", { hasText: "Garden" })
+      .getByRole("button", { name: "Open Garden" })
+      .tap();
+    await page.getByRole("tab", { name: "Operations", exact: true }).tap();
+    const panel = page.getByRole("tabpanel");
+    await panel.getByRole("button", { name: "New automation" }).tap();
+    const name = panel
+      .getByRole("form", { name: "New automation" })
+      .getByLabel("Name");
+    await expect(name).toBeFocused();
+    // Safari slides the page up by the keyboard's height; the workspace is
+    // pinned to what stays visible, so the field must come into it.
+    await page.evaluate(() => (window as any).keyboard(400, 300));
+    await expect(page.locator("html")).toHaveClass(/keyboard-open/);
+    await expect
+      .poll(async () => {
+        const box = (await name.boundingBox())!;
+        return box.y >= 300 && box.y + box.height <= 700;
+      })
+      .toBe(true);
+  });
+
   test("a sideways swipe opens and closes the drawer, unless something under it scrolls sideways", async ({
     page,
   }) => {
@@ -7709,4 +7753,243 @@ test("a session that follows main shows where it stands, a quiet timeline line a
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
   await page.getByText(/Code checkpoints/).click();
   await expect(page.locator(".checkpoints .checkpoint-tag")).toHaveText("main");
+});
+
+test("automation: write one in the editor, Run now, and follow its run in the Runs view", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  await request.post("/api/projects", {
+    headers,
+    data: {
+      name: "Greenhouse",
+      repositories: [
+        {
+          id: "greenhouse",
+          name: "acme/greenhouse",
+          remote: "https://github.com/acme/greenhouse",
+        },
+      ],
+    },
+  });
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Greenhouse" })
+    .getByRole("button", { name: "Open Greenhouse" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const panel = page.getByRole("tabpanel");
+  const section = panel.getByRole("region", { name: "Automations" });
+  await section.getByRole("button", { name: "New automation" }).click();
+  const editor = section.getByRole("form", { name: "New automation" });
+  await editor.getByLabel("Name").fill("Morning audit");
+  await editor.getByLabel(/Schedule/).fill("0 7 * * *");
+  await editor.getByLabel("Time zone").fill("UTC");
+  await editor
+    .getByLabel("Instructions for each run")
+    .fill("Merge the dependency updates to main");
+  await editor.getByLabel("Each run may").selectOption("read");
+  await editor.getByRole("button", { name: "Create automation" }).click();
+  const list = section.getByRole("list", { name: "Automations" });
+  await expect(list).toContainText("Morning audit");
+  await expect(list).toContainText("Read and report");
+  const runs = panel.getByRole("region", { name: "Runs" });
+  await expect(runs.getByRole("list", { name: "Upcoming" })).toContainText(
+    "Morning audit",
+  );
+
+  await list.getByRole("button", { name: "Run now" }).click();
+  const running = runs.getByRole("list", { name: "Running" });
+  await expect(running).toContainText("Morning audit · Run now");
+  // The run is an ordinary session, one click away.
+  await running.getByRole("button").first().click();
+  await expect(
+    page.getByRole("heading", { name: /The owner started the automation/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Automation", { exact: true }).first(),
+  ).toBeVisible();
+
+  // Turned off, it no longer runs or shows as upcoming.
+  await page.goBack();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  await list.getByRole("button", { name: "Turn off" }).click();
+  await expect(list).toContainText("Off");
+  await expect(list.getByRole("button", { name: "Run now" })).toBeDisabled();
+  await expect(runs.getByRole("list", { name: "Upcoming" })).toHaveCount(0);
+});
+
+test("automation: Operations opens in one paint, with room between its sections", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Orchard",
+        repositories: [
+          {
+            id: "orchard",
+            name: "acme/orchard",
+            remote: "https://github.com/acme/orchard",
+          },
+        ],
+      },
+    })
+  ).json();
+  const created = await request.post("/api/automations", {
+    headers,
+    data: {
+      projectId: project.id,
+      name: "Weekly audit",
+      trigger: { kind: "schedule.fired" },
+      schedule: { cron: "0 7 * * 1", tz: "UTC" },
+      action: { prompt: "Audit the dependencies", mode: "build" },
+      grant: "read",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Orchard" })
+    .getByRole("button", { name: "Open Orchard" })
+    .click();
+  const panel = page.getByRole("tabpanel");
+  // Every change to the panel's sections after the click, in order: content
+  // that arrives in pieces moves what is below it, which reads as a flicker.
+  await panel.evaluate((el) => {
+    const w = window as unknown as { shown: string[] };
+    w.shown = [];
+    new MutationObserver(() => {
+      const labels = [...el.querySelectorAll("section[aria-label]")]
+        .filter((s) => (s as HTMLElement).offsetParent)
+        .map((s) => s.getAttribute("aria-label"))
+        .join(",");
+      if (w.shown.at(-1) !== labels) w.shown.push(labels);
+    }).observe(el, { childList: true, subtree: true, attributes: true });
+  });
+  for (const visit of [1, 2]) {
+    await page.getByRole("tab", { name: "Operations", exact: true }).click();
+    await expect(
+      panel.getByRole("region", { name: "Automations" }),
+    ).toBeVisible();
+    await expect(
+      panel.getByRole("region", { name: "Connections" }),
+    ).toBeVisible();
+    const shown = await page.evaluate(
+      () => (window as unknown as { shown: string[] }).shown,
+    );
+    // At most an empty or loading panel, then the whole page at once.
+    expect(
+      shown.filter((labels) => labels.includes("Overview")),
+      `visit ${visit}`,
+    ).toHaveLength(1);
+    if (visit === 1)
+      await page.getByRole("tab", { name: "Sessions", exact: true }).click();
+    await page.evaluate(() => {
+      (window as unknown as { shown: string[] }).shown = [];
+    });
+  }
+
+  // Sections stand apart however they are grouped, and a group's heading
+  // stands apart from the list above it.
+  const gaps = await panel.evaluate((el) => {
+    const sections = [...el.querySelectorAll("section[aria-label]")].filter(
+      (s) =>
+        (s as HTMLElement).offsetParent &&
+        !s.parentElement!.closest("section[aria-label]:not([role])"),
+    );
+    const out: { between: string; gap: number }[] = [];
+    for (let i = 1; i < sections.length; i++)
+      out.push({
+        between: `${sections[i - 1].getAttribute("aria-label")} / ${sections[i].getAttribute("aria-label")}`,
+        gap:
+          sections[i].getBoundingClientRect().top -
+          sections[i - 1].getBoundingClientRect().bottom,
+      });
+    for (const h of el.querySelectorAll("section h3")) {
+      const before = h.previousElementSibling;
+      if (before?.tagName === "UL")
+        out.push({
+          between: `list / ${h.textContent}`,
+          gap:
+            h.getBoundingClientRect().top -
+            before.getBoundingClientRect().bottom,
+        });
+    }
+    return out;
+  });
+  expect(gaps.length).toBeGreaterThan(2);
+  for (const g of gaps)
+    expect(g.gap, g.between).toBeGreaterThanOrEqual(
+      g.between.startsWith("list") ? 8 : 16,
+    );
+});
+
+test("automation: renaming one in the editor keeps what its trigger is filtered to", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Meadow",
+        repositories: [
+          {
+            id: "meadow",
+            name: "acme/meadow",
+            remote: "https://github.com/acme/meadow",
+          },
+        ],
+      },
+    })
+  ).json();
+  const created = await request.post("/api/automations", {
+    headers,
+    data: {
+      projectId: project.id,
+      name: "Reachability",
+      trigger: { kind: "ops.check_down", filter: { checkId: "reachable" } },
+      action: { prompt: "Find out why it is down" },
+      grant: "read",
+    },
+  });
+  const { id } = await created.json();
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Meadow" })
+    .getByRole("button", { name: "Open Meadow" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const section = page
+    .getByRole("tabpanel")
+    .getByRole("region", { name: "Automations" });
+  await section.getByRole("button", { name: "Edit" }).click();
+  const editor = section.getByRole("form", { name: "Edit Reachability" });
+  await expect(editor).toContainText("Only when checkId is reachable");
+  await expect(editor.getByLabel("Mode")).toHaveCount(0);
+  await editor.getByLabel("Name").fill("Is it up");
+  await editor.getByRole("button", { name: "Save automation" }).click();
+  await expect(
+    section.getByRole("list", { name: "Automations" }),
+  ).toContainText("Is it up");
+  const saved = (
+    (await (
+      await request.get(`/api/automations?projectId=${project.id}`, {
+        headers,
+      })
+    ).json()) as any[]
+  ).find((a) => a.id === id);
+  expect(saved.trigger).toEqual({
+    kind: "ops.check_down",
+    filter: { checkId: "reachable" },
+  });
 });

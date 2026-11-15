@@ -3326,3 +3326,133 @@ test("a draft PR with a conflicted update to main resolves it in a scoped step b
   assert.equal(review.execution.kind, "review");
   assert.equal(review.follow?.code, "skip");
 });
+
+test("automations: create, read, change, Run now and delete through the owner API", async () => {
+  const { store, project, request } = setup();
+  try {
+    const created = await request("/api/automations", "POST", {
+      projectId: project.id,
+      name: "Weekly audit",
+      trigger: { kind: "schedule.fired" },
+      schedule: { cron: "0 9 * * 1", tz: "Europe/Stockholm" },
+      action: { prompt: "Audit the dependencies", mode: "build" },
+      grant: "read",
+    });
+    assert.equal(created.status, 200);
+    const a = await created.json();
+    assert.equal(a.grant, "read");
+    // A read-only automation plans; its next slot is shown.
+    assert.equal(a.action.mode, "plan");
+    assert.ok(a.nextAt);
+    assert.equal(
+      (
+        await request("/api/automations", "POST", {
+          projectId: project.id,
+          name: "Broken",
+          trigger: { kind: "schedule.fired" },
+          schedule: { cron: "every day", tz: "UTC" },
+          action: { prompt: "x" },
+        })
+      ).status,
+      400,
+    );
+    const listed = await (
+      await request(`/api/automations?projectId=${project.id}`)
+    ).json();
+    assert.deepEqual(
+      listed.map((x: any) => x.id),
+      [a.id],
+    );
+    const changed = await request(`/api/automations/${a.id}`, "PATCH", {
+      name: "Monday audit",
+      limits: { perDay: 2 },
+    });
+    assert.equal((await changed.json()).limits.perDay, 2);
+    const ran = await request(`/api/automations/${a.id}/run`, "POST", {
+      requestId: "run-1",
+    });
+    assert.equal(ran.status, 200);
+    const run = await ran.json();
+    assert.equal(run.status, "started");
+    // Retrying the same request returns the same run.
+    const again = await (
+      await request(`/api/automations/${a.id}/run`, "POST", {
+        requestId: "run-1",
+      })
+    ).json();
+    assert.equal(again.id, run.id);
+    const s = store.require("sessions", run.sessionId);
+    assert.equal(s.projectId, project.id);
+    const runs = await (
+      await request(`/api/runs?projectId=${project.id}`)
+    ).json();
+    assert.equal(runs[0].id, run.id);
+    assert.equal(runs[0].automationName, "Monday audit");
+    assert.equal(runs[0].signalLabel, "Run now");
+    assert.equal(
+      (await request(`/api/automations/${a.id}`, "DELETE")).status,
+      200,
+    );
+    assert.equal(store.get("automations", a.id), undefined);
+    // Its runs stay in the history.
+    assert.ok(store.get("runs", run.id));
+    assert.equal(
+      (await request(`/api/automations/missing`, "PATCH", {})).status,
+      404,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("an external signal from the worker raises once per key and starts matching automations", async () => {
+  const { store, project, app, request } = setup();
+  try {
+    const a = await (
+      await request("/api/automations", "POST", {
+        projectId: project.id,
+        name: "Down",
+        trigger: { kind: "ops.check_down" },
+        action: { prompt: "Find out why it's down" },
+        grant: "read",
+      })
+    ).json();
+    const signal = (body: unknown) =>
+      app.request(config.origin + "/api/worker/signals", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${config.workerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    const body = {
+      signal: {
+        kind: "ops.check_down",
+        projectId: project.id,
+        dedupeKey: "probe:down:1",
+        summary: "Reachable is down on Shop.",
+        facts: { connectionId: "c", key: "reachable", checkId: "reachable" },
+      },
+    };
+    const first = await signal(body);
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { ok: true, duplicate: false });
+    assert.deepEqual(await (await signal(body)).json(), {
+      ok: true,
+      duplicate: true,
+    });
+    assert.equal(store.all("runs", { automationId: a.id }).length, 1);
+    // Only kinds the worker may report, and only from the worker.
+    assert.equal(
+      (await signal({ signal: { ...body.signal, kind: "manual.run" } })).status,
+      400,
+    );
+    assert.equal(
+      (await request("/api/worker/signals", "POST", body)).status,
+      401,
+    );
+  } finally {
+    store.close();
+  }
+});

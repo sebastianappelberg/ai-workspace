@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Project } from "../shared/types.ts";
+import type { AutomationView, Project, RunView } from "../shared/types.ts";
 import type {
   ConnectionStatus,
   ConnectionView,
@@ -21,6 +21,7 @@ import {
   resourceNames,
 } from "../shared/platforms.ts";
 import { Catalogue } from "./OperationsCatalogue.tsx";
+import { Automations } from "./Automations.tsx";
 
 const healthWords: Record<OperationsHealth, string> = {
   ok: "Production healthy",
@@ -760,6 +761,15 @@ function Logs({
 }
 /** How often the page refreshes: staleness shows even when nothing else changes. */
 const refreshMs = 10_000;
+/** Everything the page shows, loaded together so it appears in one paint. */
+type Loaded = {
+  overview: OperationsOverview;
+  automations: AutomationView[];
+  runs: RunView[];
+};
+/** The last load of each project, shown at once when its page opens again
+    while a fresh one loads. */
+const lastLoaded = new Map<string, Loaded>();
 export function Operations({
   project,
   cursor,
@@ -770,7 +780,7 @@ export function Operations({
   cursor: number;
   open: (sessionId: string) => void;
 }) {
-  const [overview, setOverview] = useState<OperationsOverview>(),
+  const [loaded, setLoaded] = useState(() => lastLoaded.get(project.id)),
     [error, setError] = useState(""),
     // Apart from loading, so the next refresh doesn't clear why a change failed.
     [actionError, setActionError] = useState(""),
@@ -780,16 +790,32 @@ export function Operations({
     [showing, setShowing] = useState<
       "overview" | "deployments" | "logs" | "queues" | "actions"
     >("overview");
-  const load = () =>
-    api<OperationsOverview>(`/projects/${project.id}/operations`).then(
-      (value) => {
-        setOverview(value);
+  const showingProject = useRef(project.id);
+  showingProject.current = project.id;
+  const load = () => {
+    const id = project.id,
+      query = `projectId=${encodeURIComponent(id)}`;
+    return Promise.all([
+      api<OperationsOverview>(`/projects/${id}/operations`),
+      api<AutomationView[]>(`/automations?${query}`),
+      api<RunView[]>(`/runs?${query}`),
+    ]).then(
+      ([overview, automations, runs]) => {
+        const value = { overview, automations, runs };
+        lastLoaded.set(id, value);
+        // An answer for a project no longer shown changes nothing here.
+        if (id !== showingProject.current) return;
+        setLoaded(value);
         setError("");
       },
-      (e) => setError((e as Error).message),
+      (e) => {
+        if (id === showingProject.current) setError((e as Error).message);
+      },
     );
+  };
+  const overview = loaded?.overview;
   useEffect(() => {
-    setOverview(undefined);
+    setLoaded(lastLoaded.get(project.id));
     setShowing("overview");
     void load();
     const timer = setInterval(() => void load(), refreshMs);
@@ -961,6 +987,13 @@ export function Operations({
           </section>
           <div hidden={shown !== "overview"}>
             <Activity activity={overview.activity} />
+            <Automations
+              project={project}
+              automations={loaded!.automations}
+              runs={loaded!.runs}
+              reload={load}
+              open={open}
+            />
           </div>
           <section aria-label="Connections" hidden={shown !== "overview"}>
             <h2>Connections</h2>

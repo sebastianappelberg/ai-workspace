@@ -5,6 +5,8 @@ import { existsSync, rmSync } from "node:fs";
 import { eventData, eventRetentionMs, type Store } from "./store.ts";
 import { canonicalJson } from "./validation.ts";
 import { definitionHash } from "./follow-machine.ts";
+import type { Origin, Settings } from "../shared/types.ts";
+import { ensureBuiltIns } from "./automations.ts";
 
 export type Migration = (store: Store) => void;
 export const migrations: Migration[] = [
@@ -222,10 +224,12 @@ export const migrations: Migration[] = [
     store.db.exec(
       "CREATE INDEX IF NOT EXISTS workspace_proposal_identity ON records(kind,json_extract(data,'$.artifactId'))",
     );
-    for (const e of store.all("executions")) {
-      const m = store.get("messages", e.messageId);
+    // Shapes as of this step; step 12 rewrote them.
+    for (const e of store.all("executions") as any[]) {
+      const m = store.get("messages", e.messageId) as any;
       const parent =
-        e.parentExecutionId && store.get("executions", e.parentExecutionId);
+        e.parentExecutionId &&
+        (store.get("executions", e.parentExecutionId) as any);
       const origin = m?.origin || (parent && parent.workspaceOrigin);
       const ws = store.get("projects", e.projectId)?.scope === "workspace";
       if (origin || (ws && m?.followUp && e.status === "queued"))
@@ -242,12 +246,12 @@ export const migrations: Migration[] = [
         deliveryId: d.id,
         newest: true,
         limit: 1,
-      })[0];
+      })[0] as any;
       if (latest?.workspaceOrigin)
         store.put("deliveries", {
           ...d,
           workspaceOrigin: latest.workspaceOrigin,
-        });
+        } as any);
     }
   },
   // 11. Sessions follow their project's environment definition unless they
@@ -296,6 +300,104 @@ export const migrations: Migration[] = [
         });
       }
       if (rows.length < 500) break;
+    }
+  },
+  // 12. One provenance type: every origin says what kind it is (Workspace,
+  // report-back or automation). Messages' followUp became a report origin,
+  // executions' and deliveries' workspaceOrigin became origin, and a
+  // Workspace origin's followUp became reportBack. Rewritten in SQL, in
+  // batches, so update times stay and no observer reacts.
+  (store) => {
+    const legacy = (o: any): Origin | undefined => {
+      if (!o || typeof o !== "object" || o.kind) return o;
+      if (typeof o.sessionId !== "string") return undefined;
+      return {
+        kind: "workspace",
+        sessionId: o.sessionId,
+        ...(o.executionId && { executionId: o.executionId }),
+        ...(o.followUp && {
+          reportBack: {
+            requestedAt: o.requestedAt ?? "",
+            ...(o.reportedAt && { reportedAt: o.reportedAt }),
+          },
+        }),
+      };
+    };
+    const rewrite = (kind: string, fn: (r: any) => any) => {
+      for (let after = 0; ;) {
+        const rows = store.db
+          .prepare(
+            "SELECT rowid, id, data FROM records WHERE kind=? AND rowid>? ORDER BY rowid LIMIT 500",
+          )
+          .all(kind, after);
+        for (const row of rows) {
+          const value = JSON.parse(String(row.data));
+          const next = fn(value);
+          if (next)
+            store.db
+              .prepare("UPDATE records SET data=? WHERE kind=? AND id=?")
+              .run(JSON.stringify(next), kind, String(row.id));
+        }
+        if (rows.length < 500) break;
+        after = Number(rows.at(-1)!.rowid);
+      }
+    };
+    const reports = new Set<string>();
+    rewrite("messages", (m) => {
+      if (!m.followUp && !m.origin) return;
+      const { followUp, origin, ...rest } = m;
+      if (followUp) reports.add(m.id);
+      const next = followUp
+        ? { kind: "report", workspaceSessionId: m.sessionId }
+        : legacy(origin);
+      return { ...rest, ...(next && { origin: next }) };
+    });
+    rewrite("executions", (e) => {
+      const { workspaceOrigin, ...rest } = e;
+      const origin = reports.has(e.messageId)
+        ? {
+            kind: "report",
+            workspaceSessionId: e.sessionId,
+          }
+        : legacy(workspaceOrigin ?? e.origin);
+      if (!workspaceOrigin && !origin) return;
+      return { ...rest, ...(origin && { origin }) };
+    });
+    rewrite("deliveries", (d) => {
+      const { workspaceOrigin, ...rest } = d;
+      const origin = legacy(workspaceOrigin ?? d.origin);
+      if (!workspaceOrigin && !d.origin) return;
+      return { ...rest, ...(origin && { origin }) };
+    });
+    rewrite("sessions", (s) => {
+      if (!s.origin || s.origin.kind) return;
+      const origin = legacy(s.origin);
+      const { origin: _, ...rest } = s;
+      return { ...rest, ...(origin && { origin }) };
+    });
+    rewrite("connections", (c) => {
+      const origin = c.pendingSession?.origin;
+      if (!origin || origin.kind) return;
+      return {
+        ...c,
+        pendingSession: { ...c.pendingSession, origin: legacy(origin) },
+      };
+    });
+  },
+  // 13. Fixing failed workbench updates became the built-in automation "Fix
+  // failed workbench updates", on as the setting was (absent meant on). The
+  // Settings switch now edits it, and the setting is gone.
+  (store) => {
+    const settings = store.get("settings", "settings") as
+      (Settings & { fixFailedUpdates?: boolean }) | undefined;
+    const owners = new Set(store.all("projects").map((p) => p.ownerId));
+    for (const owner of owners)
+      ensureBuiltIns(store, owner, settings?.fixFailedUpdates !== false);
+    if (settings && "fixFailedUpdates" in settings) {
+      const { fixFailedUpdates: _, ...rest } = settings;
+      store.db
+        .prepare("UPDATE records SET data=? WHERE kind='settings' AND id=?")
+        .run(JSON.stringify(rest), settings.id);
     }
   },
 ];

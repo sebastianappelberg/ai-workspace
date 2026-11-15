@@ -29,7 +29,7 @@ import type {
 import {
   baseBranch,
   defaultDefinition,
-  workspaceDefinition,
+  workspaceVia,
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
 import { reviewVerdict } from "./providers.ts";
@@ -37,6 +37,13 @@ import { pendingCi } from "./ci.ts";
 import { freshReason, fullContext } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure, redact } from "./domain-error.ts";
+import { effectiveOrigin, may } from "./authority.ts";
+import { ensureWorkspace } from "./workspace-project.ts";
+import type { AskWorkspace } from "./automations.ts";
+import { signals } from "./signals.ts";
+import type { Signal } from "../shared/signals.ts";
+import { fencedParts } from "./untrusted.ts";
+import type { UntrustedPart } from "../shared/signals.ts";
 import { createOperations, type Operations } from "./operations.ts";
 import { createRepositoryOperations } from "./repository-operations.ts";
 import {
@@ -160,6 +167,14 @@ export function inferIntent(text: string): Message["intent"] {
 }
 const redactParts = <T extends { name: string }>(parts: T[]) =>
   parts.map((part) => ({ ...part, name: redact(part.name) }));
+/** Delivery statuses whose remaining steps still need their authority. */
+export const openDeliveryStatuses = [
+  "integrating",
+  "awaiting_input",
+  "reviewing",
+  "repairing",
+  "ready",
+] as const;
 export class Domain {
   /** Installed by the shared Workspace action layer. Runs in the publication transaction. */
   registerProposal?: (artifact: Artifact, raw: string) => string | void;
@@ -167,6 +182,10 @@ export class Domain {
     e: Execution,
     definition: Project["definition"],
   ) => { id: string; artifactId: string };
+  /** Installed by the Workspace: starts a Workspace session for work without a project. */
+  askWorkspace?: AskWorkspace;
+  /** Installed by automations: the recovery tick fires due schedules. */
+  tick?: (at?: Date) => void;
   /** Long environment operations the owner requested (server/operations.ts). */
   readonly operations: Operations;
   readonly repositoryCreations: ReturnType<typeof createRepositoryOperations>;
@@ -177,6 +196,9 @@ export class Domain {
   constructor(public store: Store) {
     this.operations = createOperations(store, this);
     this.repositoryCreations = createRepositoryOperations(store);
+    signals(store).subscribe("report-to-origin", (signal) =>
+      this.reportToOrigin(signal),
+    );
     if (!store.get("settings", "settings"))
       store.put("settings", {
         ...entity("settings"),
@@ -351,25 +373,7 @@ export class Domain {
    * have no repository or preview and act on the other projects.
    */
   workspace(owner: string): Project {
-    const existing = this.store
-      .list("projects", { ownerId: owner, limit: 500 })
-      .find((p) => p.scope === "workspace");
-    if (existing) return existing;
-    return this.store.transaction(() => {
-      const p = this.store.put("projects", {
-        ...entity(),
-        ownerId: owner,
-        name: "Workspace",
-        scope: "workspace",
-        instructions: "",
-        documents: [],
-        repositories: [],
-        definition: workspaceDefinition(),
-        lastInteractionAt: now(),
-      });
-      this.store.event("project.created", p, p.id);
-      return p;
-    });
+    return ensureWorkspace(this.store, owner);
   }
   /** Whether a session belongs to its owner's Workspace. */
   inWorkspace(s: Session) {
@@ -386,14 +390,20 @@ export class Domain {
       mode?: TurnMode;
       intent?: Message["intent"];
       requestId: string;
-      /** Set when a Workspace session's agent starts this session. */
+      /** Who starts it, when not the owner: then `intent` is required. */
       origin?: Origin;
       focus?: { sessionId: string };
+      /** Outside text its first turn is about, kept apart from the prompt. */
+      untrusted?: UntrustedPart[];
       /** Files for its first turn, with base64 content. */
       attachments?: { name: string; mime: string; content: string }[];
     },
   ): Session {
     const p = this.project(input.projectId, owner);
+    ensure(
+      !input.origin || input.intent,
+      "Work the owner didn't type needs an explicit intent",
+    );
     ensure(!p.archivedAt, "Restore this project to start sessions in it", 409);
     ensure(
       !p.repositoryCreation || p.repositoryCreation.status === "succeeded",
@@ -448,6 +458,7 @@ export class Domain {
         intent: input.intent,
         origin: input.origin,
         focus: input.focus,
+        untrusted: input.untrusted,
       });
       return this.store.require("sessions", s.id);
     });
@@ -470,12 +481,12 @@ export class Domain {
       requestId: string;
       intent?: Message["intent"];
       mode?: TurnMode;
-      /** Sent by a Workspace session's agent. */
+      /** Who sent it, when not the owner: then `intent` is required. */
       origin?: Origin;
       /** Asked from another session: the one the owner was viewing. */
       focus?: { sessionId: string };
-      /** A report of other sessions' outcomes back to a Workspace session. */
-      followUp?: boolean;
+      /** Outside text the turn is about, given to the agent apart from `content`. */
+      untrusted?: UntrustedPart[];
       /** Sent from an archived session's message box: restores it first. */
       restore?: boolean;
     },
@@ -489,7 +500,13 @@ export class Domain {
         "Invalid attachment",
       );
     }
-    const inferred = inferIntent(input.content);
+    // Only text the owner typed is read for a request: work the workbench or
+    // an agent starts says what it is, so no wording becomes a delivery.
+    ensure(
+      !input.origin || input.intent,
+      "Work the owner didn't type needs an explicit intent",
+    );
+    const inferred = input.intent ?? inferIntent(input.content);
     // A Workspace session has no code of its own to review or deliver: wording
     // like "merge X to main" is a request its agent carries out on X.
     const intent: Message["intent"] = this.inWorkspace(s)
@@ -540,7 +557,9 @@ export class Domain {
         mode: input.mode,
         ...(input.origin && { origin: input.origin }),
         ...(input.focus && { focus: input.focus }),
-        ...(input.followUp && { followUp: true }),
+        ...(input.untrusted?.length && {
+          untrusted: fencedParts(input.untrusted),
+        }),
       });
       this.touch(s);
       this.store.event("message.created", m, s.projectId, id);
@@ -559,7 +578,7 @@ export class Domain {
         const delivery = this.store.put("deliveries", {
           ...pending,
           status: kind === "integration" ? "integrating" : "repairing",
-          workspaceOrigin: input.origin,
+          origin: input.origin,
           error: undefined,
         });
         const execution = this.enqueue(s, m, kind, delivery);
@@ -745,10 +764,10 @@ export class Domain {
         (kind === "repair" || kind === "integration" || m.intent === "edit"),
       deliveryId: delivery?.id,
       parentExecutionId: parent?.id,
-      workspaceOrigin:
+      origin:
         m.origin ??
         (m.role === "system"
-          ? (parent?.workspaceOrigin ?? delivery?.workspaceOrigin)
+          ? (parent?.origin ?? delivery?.origin)
           : undefined),
       reviewAndFix,
       attempt: 0,
@@ -760,7 +779,8 @@ export class Domain {
       s.writer !== "handoff"
     ) {
       // The first queued turn runs next; later ones wait behind it.
-      if (s.status !== "queued") s.reportTurn = m.followUp || undefined;
+      if (s.status !== "queued")
+        s.reportTurn = m.origin?.kind === "report" || undefined;
       s.status = "queued";
       this.store.put("sessions", s);
     }
@@ -791,10 +811,22 @@ export class Domain {
     owner: string,
     messageId?: string,
     mode: "draft_pr" | "merge_main" = "draft_pr",
-    /** Set when a Workspace session's agent requests the delivery. */
+    /** Who asked, when not the owner: a Workspace agent or an automation. */
     origin?: Origin,
   ) {
     const s = this.session(id, owner);
+    const allowed = may(
+      undefined,
+      effectiveOrigin(
+        this.store,
+        origin ??
+          (messageId
+            ? this.store.get("messages", messageId)?.origin
+            : undefined),
+      ),
+      { deliver: mode },
+    );
+    ensure(allowed === true, allowed as string, 403);
     this.ensureContinuable(s);
     this.ensureDeliverable(s);
     ensure(!s.readOnly, "Disable the read-only lock to deliver", 409);
@@ -869,7 +901,7 @@ export class Domain {
         projectId: s.projectId,
         sessionId: id,
         requestedBy: owner,
-        workspaceOrigin: origin ?? m.origin,
+        origin: origin ?? m.origin,
         mode,
         status:
           mode === "merge_main"
@@ -914,7 +946,7 @@ export class Domain {
       s = this.store.require("sessions", d.sessionId);
     ensure(
       d.mode === "merge_main" &&
-        d.requestedBy === s.ownerId &&
+        this.authorized(d, s) &&
         !s.readOnly &&
         !s.activeExecutionId,
       "No authorized main integration",
@@ -947,6 +979,47 @@ export class Domain {
     );
     this.store.event("delivery.updated", value, s.projectId, s.id);
     return value;
+  }
+  /**
+   * Whether a delivery is still authorized: the owner requested it, and
+   * whoever it was requested for may still deliver in its mode (an
+   * automation's grant may have been lowered or disabled since).
+   */
+  authorized(d: Delivery, s: Session) {
+    return (
+      d.requestedBy === s.ownerId &&
+      may(undefined, effectiveOrigin(this.store, d.origin), {
+        deliver: d.mode ?? "draft_pr",
+      }) === true
+    );
+  }
+  /**
+   * Stops a delivery whose requester may no longer deliver (an automation
+   * lowered or disabled since). One with a step still running stops when that
+   * step ends; a published pull request is left to the owner.
+   */
+  stopUnauthorized(d: Delivery, stepEnded = false) {
+    const s = this.store.require("sessions", d.sessionId);
+    if (
+      !(openDeliveryStatuses as readonly string[]).includes(d.status) ||
+      this.authorized(d, s) ||
+      (!stepEnded && this.stepPending(d))
+    )
+      return false;
+    const allowed = may(undefined, effectiveOrigin(this.store, d.origin), {
+      deliver: d.mode ?? "draft_pr",
+    });
+    const value = this.store.put("deliveries", {
+      ...d,
+      status: "blocked",
+      awaitingStep: undefined,
+      error: `${allowed === true ? "No longer authorized" : allowed}, so the delivery stopped. Ask for it yourself to continue.`,
+    });
+    const current = this.store.require("sessions", d.sessionId);
+    if (current.status === "question" && d.status === "awaiting_input")
+      this.store.put("sessions", { ...current, status: "idle" });
+    this.store.event("delivery.updated", value, s.projectId, s.id);
+    return true;
   }
   /** Deliveries the worker publishes, observes or describes. */
   deliveryTargets(ownerLogin?: string): DeliveryTarget[] {
@@ -1041,7 +1114,7 @@ export class Domain {
       ensure(
         d.status === "ready" &&
           d.reviewedRevision &&
-          d.requestedBy === s.ownerId &&
+          this.authorized(d, s) &&
           !s.readOnly &&
           !d.leaseToken &&
           (d.mode !== "merge_main" || d.mainRevision) &&
@@ -1119,7 +1192,7 @@ export class Domain {
         (b.prUrl && !d.prUrl)
       )
         ensure(
-          d.requestedBy === s.ownerId &&
+          this.authorized(d, s) &&
             s.writer === "delivery" &&
             !s.activeExecutionId &&
             !s.readOnly,
@@ -1281,7 +1354,7 @@ export class Domain {
         };
       const value = this.store.put("deliveries", {
         ...retry.delivery,
-        workspaceOrigin: origin,
+        origin,
       });
       const m = this.store.put("messages", {
         ...entity(),
@@ -1393,14 +1466,22 @@ export class Domain {
         this.store.require("projects", s.projectId).archivedAt
       )
         continue;
-      if (s.readOnly && e.editable) {
-        this.store.put("executions", {
-          ...e,
-          status: "paused",
-          error: "Read-only lock prevents this queued edit",
-        });
+      // A queued edit starts only while whoever asked may still edit: the
+      // read-only lock, or an automation lowered or disabled since it queued.
+      const held = !e.editable
+        ? undefined
+        : s.readOnly
+          ? "Read-only lock prevents this queued edit"
+          : may(e, effectiveOrigin(this.store, e.origin), "edit");
+      if (held && held !== true) {
+        this.store.put("executions", { ...e, status: "paused", error: held });
         this.store.put("sessions", { ...s, status: "paused" });
         this.store.event("execution.paused", { id: e.id }, s.projectId, s.id);
+        // A delivery step that never ran ends its cycle here.
+        const asked = e.deliveryId
+          ? this.store.get("deliveries", e.deliveryId)
+          : undefined;
+        if (asked) this.stopUnauthorized(asked, true);
         continue;
       }
       if (e.editable) this.invalidate(s);
@@ -1424,7 +1505,8 @@ export class Domain {
         writer: "agent",
         activeExecutionId: e.id,
         reportTurn:
-          this.store.get("messages", e.messageId)?.followUp || undefined,
+          this.store.get("messages", e.messageId)?.origin?.kind === "report" ||
+          undefined,
       });
       this.store.event(
         "execution.started",
@@ -1451,7 +1533,8 @@ export class Domain {
       const mergedAt = this.lastMerge(s.id)?.mergedAt;
       const ci = this.latestCi(s.id);
       return {
-        execution: e,
+        // The agent is told what it may do as that stands now.
+        execution: { ...e, origin: effectiveOrigin(this.store, e.origin) },
         session: s,
         project: p,
         environment: this.store.require("environments", s.id),
@@ -1666,19 +1749,38 @@ export class Domain {
   recover() {
     this.operations.recover();
     this.repositoryCreations.recover();
-    for (const d of this.store.all("deliveries", { status: "ready" }))
+    // A publication keeps its lease and the session writer until it reports
+    // or its lease expires, even when the delivery stopped meanwhile (an
+    // automation revoked mid-publication blocks it at once), so every
+    // leased delivery is examined, not only ready ones.
+    for (const d of this.store.all("deliveries", {
+      status: [...openDeliveryStatuses, "blocked"],
+    }))
       if (leaseExpired(d)) {
         const s = this.store.require("sessions", d.sessionId);
         this.store.put("sessions", {
           ...s,
           writer: s.writer === "delivery" ? null : s.writer,
         });
+        const interrupted =
+          "Delivery was interrupted; review remote state before retrying";
+        if (d.status !== "ready") {
+          // Already stopped: keep why, and say a push may have landed.
+          const value = this.store.put("deliveries", {
+            ...d,
+            ...releasedLease,
+            ...(d.status === "blocked" && {
+              error: d.error ? `${d.error} ${interrupted}.` : interrupted,
+            }),
+          });
+          this.store.event("delivery.updated", value, s.projectId, s.id);
+          continue;
+        }
         this.store.put("deliveries", {
           ...d,
           ...releasedLease,
           status: "blocked",
-          error:
-            "Delivery was interrupted; review remote state before retrying",
+          error: interrupted,
         });
         this.store.event("delivery.blocked", { id: d.id }, s.projectId, s.id);
       }
@@ -1880,6 +1982,7 @@ export class Domain {
             }
           : e.context,
         error: redact(result.error || "").slice(-5000) || undefined,
+        question: result.question || undefined,
         ...releasedLease,
         retryAt:
           result.status === "paused" && result.retryAt
@@ -1971,7 +2074,13 @@ export class Domain {
               ?.conflictPaths ?? ["(unknown)"],
           }),
       };
-      if (e.deliveryId) {
+      const asked = e.deliveryId
+        ? this.store.require("deliveries", e.deliveryId)
+        : undefined;
+      if (asked && !this.authorized(asked, s))
+        // Whoever asked may no longer deliver: the cycle stops here.
+        this.stopUnauthorized(asked, true);
+      else if (e.deliveryId) {
         const t = afterStep(
           this.store.require("deliveries", e.deliveryId),
           step,
@@ -2013,7 +2122,13 @@ export class Domain {
         this.store.event("delivery.updated", delivery, s.projectId, s.id);
       } else if (e.reviewAndFix) {
         const next = afterReviewFixStep(step);
-        if (next)
+        // Repairs continue only while whoever asked may still review and fix.
+        if (
+          next &&
+          may(undefined, effectiveOrigin(this.store, e.origin), {
+            deliver: "review_fix",
+          }) === true
+        )
           this.enqueue(
             s,
             this.systemMessage(s, next.content, next.intent),
@@ -2023,8 +2138,6 @@ export class Domain {
             next.kind === "repair",
           );
       }
-      if (result.status !== "paused")
-        this.reportBack(e, s, m.content, result.status, !!result.question);
       this.store.event("message.completed", m, s.projectId, s.id);
       this.store.event(
         "execution.completed",
@@ -2080,34 +2193,51 @@ export class Domain {
       return { executionId: source.id, verdict };
   }
   /**
-   * A turn a Workspace session asked to hear about has ended: its outcome joins
-   * that session's queued report turn, or starts one. Each turn reports once.
+   * Report to origin: a turn a Workspace session asked to hear about has
+   * ended, so its outcome joins that session's queued report turn, or starts
+   * one. Each turn reports once; an interrupted one reports when it ends.
    */
-  private reportBack(
-    e: Execution,
-    s: Session,
-    reply: string,
-    status: "succeeded" | "failed",
-    question: boolean,
-  ) {
-    const asked = this.store.get("messages", e.messageId);
+  private reportToOrigin(signal: Signal) {
+    if (signal.kind !== "turn.finished" && signal.kind !== "turn.needs_owner")
+      return;
+    const { executionId, outcome, question } = signal.facts;
+    if (!executionId || !outcome || outcome === "paused") return;
+    const e = this.store.get("executions", executionId);
+    const asked = e && this.store.get("messages", e.messageId);
     const origin = asked?.origin;
-    if (!asked || !origin?.followUp || origin.reportedAt) return;
+    const via = workspaceVia(origin);
+    if (!e || !asked || !via?.reportBack || via.reportBack.reportedAt) return;
+    const reported = {
+      ...via,
+      reportBack: { ...via.reportBack, reportedAt: now() },
+    };
     this.store.put("messages", {
       ...asked,
-      origin: { ...origin, reportedAt: now() },
+      origin:
+        origin!.kind === "automation"
+          ? { ...origin!, via: reported }
+          : { ...origin!, ...reported },
     });
+    const s = this.store.require("sessions", e.sessionId);
+    const reply = this.store.get("messages", `reply-${e.id}`)?.content ?? "";
     const project = this.store.get("projects", s.projectId);
     const clip = (value: string, max: number) =>
       value.length > max ? `${value.slice(0, max)}…` : value;
-    const outcome = [
+    const told = [
       `### “${s.title}” in ${project?.name ?? "another project"}`,
       `Session: ${s.id}`,
       `Asked: ${clip(redact(asked.content), 1000)}`,
-      `Outcome: ${status === "succeeded" ? (question ? "the turn ended with a question for the owner" : "the turn finished") : "the turn failed"}`,
+      `Outcome: ${outcome === "succeeded" ? (question ? "the turn ended with a question for the owner" : "the turn finished") : "the turn failed"}`,
       `Reply:\n${clip(redact(reply), 4000)}`,
     ].join("\n");
-    this.reportToWorkspace(s.ownerId, origin, outcome);
+    this.reportToWorkspace(
+      s.ownerId,
+      {
+        sessionId: via.sessionId,
+        requestedAt: via.reportBack.requestedAt,
+      },
+      told,
+    );
   }
   /**
    * Work a Workspace session started has an outcome: it joins that session's
@@ -2133,7 +2263,7 @@ export class Domain {
     const queued = this.store
       .list("executions", { sessionId: ws.id, status: "queued", limit: 500 })
       .map((x) => this.store.get("messages", x.messageId))
-      .find((x) => x?.followUp && x.state === "queued");
+      .find((x) => x?.origin?.kind === "report" && x.state === "queued");
     if (queued) {
       const value = this.store.put("messages", {
         ...queued,
@@ -2152,7 +2282,7 @@ export class Domain {
       state: "queued",
       intent: "discuss",
       mode: "plan",
-      followUp: true,
+      origin: { kind: "report", workspaceSessionId: ws.id },
     });
     this.touch(ws);
     this.store.event("message.created", m, ws.projectId, ws.id);
