@@ -41,6 +41,7 @@ import { redact } from "../contract/redact.ts";
 import { effectiveOrigin, may } from "./authority.ts";
 import { ensureWorkspace } from "./workspace-project.ts";
 import type { AskWorkspace } from "./automations.ts";
+import { ensureFits, fill as withSnippets, filledLimits } from "./snippets.ts";
 import { signals } from "./signals.ts";
 import type { Signal } from "../shared/signals.ts";
 import { fencedParts } from "./untrusted.ts";
@@ -425,7 +426,7 @@ export class Domain {
         ownerId: owner,
         projectId: p.id,
         repositoryId,
-        title: input.prompt.slice(0, 90),
+        title: withSnippets(this.store, owner, input.prompt).slice(0, 90),
         titlePending: true,
         status: "idle",
         model: input.model ?? this.defaultModel(),
@@ -543,6 +544,15 @@ export class Domain {
       "Disable the read-only lock to edit or deliver",
       409,
     );
+    // Snippets are filled in when a message is sent: it keeps the text it
+    // was sent with, whatever the snippet says later.
+    const content = ensureFits(
+      this.store,
+      s.ownerId,
+      input.content,
+      filledLimits.message,
+      "This message",
+    );
     return this.store.dedupe(`message:${id}`, input.requestId, () => {
       if (input.restore && s.archivedAt) s = this.archive(id, owner, false);
       const m = this.store.put("messages", {
@@ -550,7 +560,7 @@ export class Domain {
         projectId: s.projectId,
         sessionId: id,
         role: "user",
-        content: input.content,
+        content,
         attachments: input.attachments,
         requestId: input.requestId,
         state: "queued",
@@ -1537,7 +1547,11 @@ export class Domain {
         // The agent is told what it may do as that stands now.
         execution: { ...e, origin: effectiveOrigin(this.store, e.origin) },
         session: s,
-        project: p,
+        // Project instructions are used every turn, with snippets as they are now.
+        project: {
+          ...p,
+          instructions: withSnippets(this.store, p.ownerId, p.instructions),
+        },
         environment: this.store.require("environments", s.id),
         messages,
         ...(olderMessages && { olderMessages }),

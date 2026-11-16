@@ -42,6 +42,7 @@ import {
   automationCreateSchema,
   automationPatchSchema,
 } from "./automations.ts";
+import { snippetCreateSchema, snippetPatchSchema } from "./snippets.ts";
 import type { UntrustedPart } from "../shared/signals.ts";
 import type {
   Execution,
@@ -58,13 +59,17 @@ import {
   grants,
   workspaceVia,
 } from "../shared/types.ts";
-import type { Automation, Grant } from "../shared/types.ts";
+import type { Automation, Grant, Snippet } from "../shared/types.ts";
 const automationActions = new Set([
   "create_automation",
   "update_automation",
   "enable_automation",
   "run_automation",
 ]);
+/** Snippet writes: the owner applies those that change text in use. */
+const snippetActions = new Set(["create_snippet", "update_snippet"]);
+/** The fields of a snippet an undo compares. */
+const snippetFields = (s: Snippet) => ({ name: s.name, text: s.text });
 /** The fields of an automation an undo compares. */
 const automationFields = (a: Automation) => ({
   name: a.name,
@@ -158,7 +163,7 @@ function allow(ctx: Context, action: Action) {
   ensure(allowed === true, allowed as string, 409);
 }
 type Applied = {
-  kind: "project" | "session" | "settings" | "automation";
+  kind: "project" | "session" | "settings" | "automation" | "snippet";
   id: string;
   fields: Record<string, unknown>;
 };
@@ -206,6 +211,8 @@ export function createWorkspace(
       return store.require("settings", "settings");
     if (applied.kind === "automation")
       return automationFields(actions.automations.get(owner, applied.id));
+    if (applied.kind === "snippet")
+      return snippetFields(actions.snippets.get(owner, applied.id));
     if (applied.kind === "session") {
       const s = domain.session(applied.id, owner);
       return { ...s, archived: !!s.archivedAt };
@@ -938,6 +945,62 @@ export function createWorkspace(
         };
       },
     },
+    // Snippets: text the owner reuses as {{Name}}. Changing one in use
+    // changes the instructions that use it, so that is the owner's to apply.
+    create_snippet: {
+      schema: snippetCreateSchema,
+      run(owner, b) {
+        const created = actions.snippets.create(owner, b);
+        return {
+          result: { snippetId: created.id, name: created.name },
+          title: `Created snippet “${created.name}”`,
+          undo: { action: "delete_snippet", input: { snippetId: created.id } },
+          applied: {
+            kind: "snippet",
+            id: created.id,
+            fields: snippetFields(created),
+          },
+        };
+      },
+    },
+    update_snippet: {
+      schema: snippetPatchSchema.extend({ snippetId: idSchema }).strict(),
+      run(owner, b) {
+        const { snippetId, ...patch } = b;
+        ensure(Object.keys(patch).length, "Nothing to update");
+        const before = actions.snippets.get(owner, snippetId);
+        const after = actions.snippets.update(owner, snippetId, patch);
+        const keys = Object.keys(patch) as ("name" | "text")[];
+        return {
+          result: { snippetId: after.id, updated: keys },
+          title: `Changed ${keys.join(" and ")} of snippet “${after.name}”`,
+          undo: {
+            action: "update_snippet",
+            input: {
+              snippetId: after.id,
+              ...Object.fromEntries(keys.map((k) => [k, before[k]])),
+            },
+          },
+          applied: {
+            kind: "snippet",
+            id: after.id,
+            fields: Object.fromEntries(keys.map((k) => [k, after[k]])),
+          },
+        };
+      },
+    },
+    delete_snippet: {
+      schema: z.object({ snippetId: idSchema }).strict(),
+      run(owner, b) {
+        const s = actions.snippets.get(owner, b.snippetId);
+        actions.snippets.remove(owner, s.id);
+        return {
+          result: { snippetId: s.id, deleted: true },
+          title: `Deleted snippet “${s.name}”`,
+          undo: { action: "create_snippet", input: snippetFields(s) },
+        };
+      },
+    },
     open_draft_pr: {
       schema: sessionInput,
       run: (owner, b, ctx) => deliver(owner, b.sessionId, "open_draft_pr", ctx),
@@ -1043,10 +1106,16 @@ export function createWorkspace(
     return b;
   }
   function proposalBefore(owner: string, action: string, b: any) {
-    if (action === "create_project" || action === "create_automation")
+    if (
+      action === "create_project" ||
+      action === "create_automation" ||
+      action === "create_snippet"
+    )
       return {};
     if (automationActions.has(action))
       return automationFields(actions.automations.get(owner, b.automationId));
+    if (action === "update_snippet")
+      return snippetFields(actions.snippets.get(owner, b.snippetId));
     if (action === "update_settings") {
       const stored = store.require("settings", "settings");
       return Object.fromEntries(
@@ -1140,10 +1209,30 @@ export function createWorkspace(
     return JSON.stringify(redactDeep(body));
   };
   /**
+   * A snippet write that changes text already in use: a snippet created or
+   * renamed under a name instructions already say, or one in use changed.
+   * Those change project instructions, which are the owner's, or automation
+   * instructions of any grant, so the Workspace proposes them.
+   */
+  function snippetInUse(owner: string, input: unknown) {
+    const b = (input ?? {}) as Record<string, unknown>;
+    const used = (name: unknown) =>
+      typeof name === "string" &&
+      !!name.trim() &&
+      actions.snippets.inUse(actions.snippets.usedIn(owner, name));
+    const known =
+      typeof b.snippetId === "string"
+        ? store.get("snippets", b.snippetId)
+        : undefined;
+    if (known && known.ownerId !== owner) return false;
+    return used(b.name) || (!!known && used(known.name));
+  }
+  /**
    * Automation changes that would let runs go past build (a review, a PR or
    * a merge) are the owner's to apply: the Workspace proposes them.
    */
   function needsOwner(owner: string, action: string, input: unknown) {
+    if (snippetActions.has(action)) return snippetInUse(owner, input);
     if (!automationActions.has(action)) return false;
     const b = (input ?? {}) as Record<string, any>;
     const known =
@@ -1592,6 +1681,10 @@ export function createWorkspace(
     string,
     (owner: string, input: any) => unknown | Promise<unknown>
   > = {
+    snippets(owner, input) {
+      z.object({}).strict().parse(input);
+      return { snippets: actions.snippets.list(owner) };
+    },
     automations(owner, input) {
       const b = z
         .object({ projectId: idSchema.optional() })

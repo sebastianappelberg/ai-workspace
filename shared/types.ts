@@ -863,6 +863,28 @@ export interface Automation extends Entity {
   /** Created by the workbench: the Settings switch edits it. */
   builtIn?: "fix-failed-updates";
 }
+/**
+ * Text the owner writes once and uses anywhere they write, as {{Name}}
+ * (shared/snippets.ts): filled in when the text it is in is used.
+ */
+export interface Snippet extends Entity {
+  ownerId: string;
+  name: string;
+  text: string;
+}
+/** Where a snippet is used: project instructions and automation instructions. */
+export interface SnippetUse {
+  projects: { id: string; name: string }[];
+  automations: { id: string; name: string; projectId: string }[];
+}
+/** A snippet as Settings lists it. */
+export type SnippetView = Snippet & { usedIn: SnippetUse };
+/** A snippet as completion offers it, without its text. */
+export interface SnippetName {
+  id: string;
+  name: string;
+  preview: string;
+}
 /** One time an automation matched a signal: started, or skipped with a reason. */
 export interface AutomationRun extends Entity {
   ownerId: string;
@@ -919,6 +941,7 @@ export interface Tables extends ConnectionTables {
   pushes: PushNotice;
   automations: Automation;
   runs: AutomationRun;
+  snippets: Snippet;
 }
 /** Server-compiled owner approval, deliberately absent from agent context. */
 interface WorkspaceProposal extends Entity {

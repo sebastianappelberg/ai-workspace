@@ -1866,6 +1866,7 @@ test("model dropdowns persist choices and keep provider and effort selections va
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "Agents" }).click();
   const defaults = dialog.locator("section").filter({
     has: page.getByRole("heading", { name: "Codex default", exact: true }),
   });
@@ -4878,6 +4879,7 @@ test("an update's progress stays in Settings until it needs something", async ({
     });
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "System" }).click();
   const settings = page.locator(".system-settings");
   const banner = page.locator(".host-banner");
   for (const [status, message] of [
@@ -4935,6 +4937,7 @@ test("Update now asks the installation to update and shows what it is running", 
 }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "System" }).click();
   const settings = page.locator(".system-settings");
   await expect(settings).toContainText("Running c0ffee0.");
   await settings.getByRole("button", { name: "Update now" }).click();
@@ -5009,6 +5012,7 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
   await page.goto("/");
   await expect.poll(background).toBe("rgb(255, 255, 255)");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
   const dialog = page.getByRole("dialog");
   const modes = dialog.getByRole("group", { name: "Color mode" });
   await expect(modes.getByRole("button", { name: "System" })).toHaveAttribute(
@@ -5018,10 +5022,13 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
   await modes.getByRole("button", { name: "Dark" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect.poll(background).toBe("rgb(15, 15, 15)");
-  // Appearance is the last section, after GitHub.
-  const top = async (name: string) =>
-    (await dialog.getByRole("heading", { name, exact: true }).boundingBox())!.y;
-  expect(await top("Appearance")).toBeGreaterThan(await top("GitHub"));
+  // Appearance is a category of its own: GitHub is under Accounts.
+  await expect(
+    dialog.getByRole("heading", { name: "Appearance", exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "GitHub", exact: true }),
+  ).toBeHidden();
   await dialog.getByText("Customize colors").click();
   const pageBackground = dialog.getByRole("textbox", {
     name: "Page background (dark)",
@@ -5050,6 +5057,7 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
     await page.evaluate(() => localStorage.getItem("workspace-theme")),
   ).toBe(JSON.stringify({ mode: "dark", light: {}, dark: { bg: "#202040" } }));
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
   await dialog.getByText("Customize colors · 1 changed").click();
   const json = dialog.getByRole("textbox", { name: "Theme JSON" });
   await json.fill('{"format":"workbench-theme/1","dark":{"bg":"nope"}}');
@@ -5140,6 +5148,7 @@ test("workspace theme switches mode, edits colors and applies an agent theme", a
     artifact.getByRole("button", { name: "Apply to workspace" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
   await dialog.getByText("Customize colors · 1 changed").click();
   await dialog.getByRole("button", { name: "Reset colors" }).click();
   await expect.poll(background).toBe("rgb(15, 15, 15)");
@@ -5794,13 +5803,14 @@ test("turn notifications fire only for sessions the owner is not looking at", as
     );
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
   const toggle = page.getByRole("checkbox", {
     name: "Notify when a turn finishes, asks a question or stops",
   });
   await expect(toggle).not.toBeChecked();
   await toggle.check();
   await expect(toggle).toBeChecked();
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Close dialog", exact: true }).click();
   await page
     .getByRole("button", { name: watched.title, exact: true })
     .first()
@@ -5940,6 +5950,7 @@ test("the workspace installs as an app, subscribes this device to push and opens
     .toMatch(/\/sw\.js$/);
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
   const toggle = page.getByRole("checkbox", {
     name: "Push to this device, even when the workspace is closed",
   });
@@ -5968,6 +5979,7 @@ test("the workspace starts on plain HTTP where notifications are unavailable", a
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
   await expect(
     page.getByRole("checkbox", {
       name: "Notify when a turn finishes, asks a question or stops",
@@ -6565,9 +6577,10 @@ for (const [device, viewport] of [
       const settings = page.getByRole("dialog", { name: "Settings" });
       await expect(settings).toBeVisible();
       await expect(settings).toBeFocused();
+      // No field takes focus, so no keyboard or picker opens by itself.
       await expect(
-        settings.getByRole("combobox", { name: "New sessions start with" }),
-      ).not.toBeFocused();
+        settings.locator("input:focus, select:focus, textarea:focus"),
+      ).toHaveCount(0);
     });
   });
 }
@@ -7975,4 +7988,105 @@ test("automation: renaming one in the editor keeps what its trigger is filtered 
     kind: "ops.check_down",
     filter: { checkId: "reachable" },
   });
+});
+test("a snippet set up in Settings completes after {{ and is filled in when the message is sent", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  // Settings shows one category at a time; Save is only where fields wait for it.
+  await expect(dialog.getByRole("tab", { name: "Accounts" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Save settings" }),
+  ).toHaveCount(0);
+  // The way back to the list of categories is for phones only.
+  await expect(
+    dialog.getByRole("button", { name: "All settings" }),
+  ).toBeHidden();
+  await dialog.getByRole("tab", { name: "Snippets" }).click();
+  const snippets = dialog.getByRole("region", { name: "Snippets" });
+  await expect(snippets).toContainText("No snippets yet.");
+  await snippets.getByRole("button", { name: "New snippet" }).click();
+  await snippets.getByLabel("Name").fill("Tone");
+  await snippets.getByLabel("Text").fill("Answer in one short paragraph.");
+  await snippets.getByRole("button", { name: "Add snippet" }).click();
+  const row = snippets.getByRole("listitem").filter({ hasText: "Tone" });
+  await expect(row).toContainText("Answer in one short paragraph.");
+  await expect(row).toContainText("Not used yet");
+  // A name taken already is refused, and says so.
+  await snippets.getByRole("button", { name: "New snippet" }).click();
+  await snippets.getByLabel("Name").fill("tone");
+  await snippets.getByLabel("Text").fill("Other");
+  await snippets.getByRole("button", { name: "Add snippet" }).click();
+  await expect(snippets.getByRole("alert")).toContainText(
+    "There is already a snippet named “tone”",
+  );
+  await snippets.getByRole("button", { name: "Cancel" }).click();
+  // On a phone, Settings opens on its categories and each one has a way back.
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByRole("button", { name: "All settings" }).click();
+  await expect(dialog.getByRole("tab", { name: "Appearance" })).toBeVisible();
+  await expect(snippets).toBeHidden();
+  await dialog.getByRole("tab", { name: "Snippets" }).click();
+  await expect(snippets).toBeVisible();
+  // There it fills the screen, as a page of its own.
+  await expect
+    .poll(() => dialog.boundingBox())
+    .toEqual({ x: 0, y: 0, width: 390, height: 844 });
+  await page.setViewportSize(viewport);
+  // Back on a desktop, it is a dialog over the page again.
+  await expect
+    .poll(async () => (await dialog.boundingBox())!.width)
+    .toBeLessThan(viewport.width);
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  const message = page.getByLabel("Message", { exact: true });
+  await message.fill("Explain the planner. ");
+  await message.press("End");
+  await message.pressSequentially("{{to");
+  const list = page.getByRole("listbox", { name: "Snippets" });
+  await expect(list.getByRole("option", { name: /Tone/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  // Escape closes it without touching the draft; typing on keeps it closed.
+  await message.press("Escape");
+  await expect(list).toBeHidden();
+  await expect(message).toHaveValue("Explain the planner. {{to");
+  await message.pressSequentially("o");
+  await expect(list).toBeHidden();
+  // A new {{ opens it again.
+  for (let i = 0; i < 5; i++) await message.press("Backspace");
+  await message.pressSequentially("{{To");
+  await expect(list).toBeVisible();
+  // Enter picks the name instead of sending.
+  await message.press("Enter");
+  await expect(list).toBeHidden();
+  await expect(message).toHaveValue("Explain the planner. {{Tone}}");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(
+    page.getByRole("article").filter({
+      hasText: "Explain the planner. Answer in one short paragraph.",
+    }),
+  ).toBeVisible();
+  const state = await (await request.get("/api/state")).json();
+  expect(state.snippets).toEqual([
+    expect.objectContaining({
+      name: "Tone",
+      preview: "Answer in one short paragraph.",
+    }),
+  ]);
 });

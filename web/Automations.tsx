@@ -14,6 +14,7 @@ import {
   type TriggerKind,
 } from "../shared/signals.ts";
 import { api } from "./ui.tsx";
+import { SnippetTextarea } from "./Snippets.tsx";
 
 const grantLabels: Record<Grant, string> = {
   read: "Read and report",
@@ -164,11 +165,11 @@ function Editor({
       )}
       <label>
         Instructions for each run
-        <textarea
+        <SnippetTextarea
           required
           rows={5}
           value={d.prompt}
-          onChange={(e) => set({ prompt: e.target.value })}
+          onChange={(prompt) => set({ prompt })}
         />
       </label>
       <label>

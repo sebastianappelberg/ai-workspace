@@ -19,6 +19,7 @@ import type { GitHubConnection } from "./github.ts";
 import { createConnections, OperationsData } from "./connections/index.ts";
 import { connectionsHost } from "./connections-host.ts";
 import { createAutomations } from "./automations.ts";
+import { createSnippets, ensureFits, filledLimits } from "./snippets.ts";
 import {
   canonicalJson,
   idSchema,
@@ -82,6 +83,7 @@ export function createActions(
     operationsData,
   );
   const automations = createAutomations(store, domain);
+  const snippets = createSnippets(store);
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
   function call<K extends WorkerCallName>(
@@ -243,6 +245,7 @@ export function createActions(
       authNotices,
       operationsHealth: operations.health(owner),
       automations: automations.list(owner),
+      snippets: snippets.names(owner),
       hostUpdate: store.get("meta", "host:update")
         ? JSON.parse(store.require("meta", "host:update").value)
         : undefined,
@@ -338,6 +341,14 @@ export function createActions(
         "The Workspace has no preview ports, services or container engine",
       );
     }
+    if (b.instructions !== undefined)
+      ensureFits(
+        store,
+        owner,
+        b.instructions,
+        filledLimits.project,
+        p.scope ? "Workspace instructions" : "Project instructions",
+      );
     return store.transaction(() => {
       if (b.documents) {
         ensure(
@@ -516,6 +527,7 @@ export function createActions(
     flagForProject,
     event,
     automations,
+    snippets,
     recordEnvironment,
     prepareManual,
     saveData,

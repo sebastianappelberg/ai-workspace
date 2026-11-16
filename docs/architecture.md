@@ -31,6 +31,7 @@ The application's SQLite database is the only source of truth for work. Records 
 - **Repository creation**: project-scoped GitHub provisioning, its saved steps and remote identity; it needs no session or runtime.
 - **Delivery**: a requested draft PR or main merge, its review, repairs and publication.
 - **Automation** and **Run**: work the workbench starts by itself when a signal arrives, and each time it matched one (started, or skipped with a reason). See [automations](#automations).
+- **Snippet**: text the owner writes once and uses as `{{Name}}` in project instructions, automation instructions and messages. See [snippets](#snippets).
 - **Artifact** and **Checkpoint**: results and immutable code revisions. Artifacts have stable identities and immutable content versions; titles can change, and updates explicitly name the identity and expected latest version. Trusted evidence producers use explicit streams.
 
 Store observers (`Store.observe`) run inside the transaction, just before it commits, with each changed record's state before and after it, so what they write commits with the change. Records observers write are observed in turn until nothing new changes (at most four passes; beyond that the store logs the kinds and stops, without failing the change). Each observer call runs in its own SQLite savepoint, so a failing one rolls back only its own writes.
@@ -257,6 +258,17 @@ An automation (`server/automations.ts`) is written by the owner: a project, a tr
 - **Schedules:** the recovery tick computes due slots from the cron, time zone and last slot, coalescing missed ones into the latest, and emits `schedule.fired` with key `<automationId>:<slot>`.
 - **Built-in:** "Fix failed workbench updates" (`builtIn: "fix-failed-updates"`, created in the owner's Workspace project and by migration 13) starts a Build session in the project whose repository is the installation's origin when an update fails at a code step, or a Workspace session to investigate when none matches. One run per revision. The Settings switch turns it on and off.
 - **UI:** a project's Operations overview lists its automations with an editor, Run now and the last run, and a Runs view beside the activity feed: upcoming, running, needs you and finished, with what each ran on, why any was skipped and a link to its session. Owner routes are `/api/automations` and `/api/runs`.
+
+## Snippets
+
+A snippet (`server/snippets.ts`, pure helpers in `shared/snippets.ts`) is an owner's named text, used as `{{Name}}`. It is filled in when the text it is in is used, in one pass, so filled-in text is never read again and snippets don't nest:
+
+- **Messages:** `Domain.message` fills the content before storing it, so a message keeps the text it was sent with. That also covers an automation's run, whose instructions start its session as a message, and messages the Workspace writes. Report-back and system messages don't pass through it.
+- **Project instructions:** the claimed `Job` carries them filled in as they are at claim time; the stored project keeps `{{Name}}`, so the worker and agent never see the reference.
+- **Limits:** the filled-in text must fit its field (project instructions and messages 100,000 characters, automation instructions 20,000). Saving such text checks it, and so does every snippet change against each place that uses the name; one that would push any over is refused whole.
+- **Names** match without case or outer spaces, hold no braces or line breaks, and are unique per owner. `{{X}}` naming no snippet stays as written. A snippet's text may not use another snippet. Renaming rewrites every reference in project and automation instructions in the same transaction; deleting one that's still used is refused with where it is used (archived projects count, since they can come back).
+- **UI:** `/api/state` carries `snippets` as names and first lines for completion (`web/Snippets.tsx`: typing `{{` in a message box, project instructions or an automation's instructions lists matches). Settings → Snippets reads `/api/snippets`, with where each is used, and saves each change at once.
+- **Workspace:** `snippets` reads them; `create_snippet`, `update_snippet` and `delete_snippet` write them, recorded with their inverse. Creating or renaming a snippet under a name instructions already use, or changing one in use, changes those instructions, so it is a `workbench-action/2` proposal the owner applies.
 
 ## Project operations
 

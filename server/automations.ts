@@ -38,6 +38,7 @@ import type {
   TurnMode,
 } from "../shared/types.ts";
 import { grants } from "../shared/types.ts";
+import { ensureFits, filledLimits } from "./snippets.ts";
 
 const limitsSchema = z
   .object({
@@ -592,11 +593,21 @@ export function createAutomations(store: Store, domain: Domain) {
       .all("automations", { ownerId: owner, ...(projectId && { projectId }) })
       .map(view);
   }
+  /** Instructions still fit once their snippets are filled in. */
+  const fitsWithSnippets = (owner: string, prompt: string) =>
+    ensureFits(
+      store,
+      owner,
+      prompt,
+      filledLimits.automation,
+      "The automation's instructions",
+    );
   function create(owner: string, input: AutomationCreate) {
     const b = automationCreateSchema.parse(input);
     consistent(b.grant, b.action.mode);
     const p = domain.project(b.projectId, owner);
     ensure(!p.archivedAt, "Restore this project to add automations to it", 409);
+    fitsWithSnippets(owner, b.action.prompt);
     return store.transaction(() => {
       const a = store.put(
         "automations",
@@ -619,6 +630,8 @@ export function createAutomations(store: Store, domain: Domain) {
     const b = automationPatchSchema.parse(input);
     const a = automation(owner, id);
     consistent(b.grant ?? a.grant, b.action?.mode);
+    if (b.action?.prompt !== undefined)
+      fitsWithSnippets(owner, b.action.prompt);
     ensure(
       !a.builtIn || (!b.trigger && b.schedule === undefined),
       "A built-in automation keeps its trigger",

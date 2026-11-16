@@ -2495,6 +2495,91 @@ test("the Workspace writes automations up to build and proposes higher grants fo
   assert.ok(listed.body.automations.some((a: any) => a.id === id));
 });
 
+test("the Workspace writes new snippets, and changing text already in use is the owner's to apply", async () => {
+  const { turn, store, project, request } = setup();
+  // The owner's own routes: a snippet, listed with where it is used.
+  const tone = await request("/api/snippets", "POST", {
+    name: "Tone",
+    text: "Be brief.",
+  });
+  assert.equal(tone.status, 200);
+  const instructions = await request(`/api/projects/${project.id}`, "PATCH", {
+    instructions: "{{Tone}}",
+  });
+  assert.equal(instructions.status, 200);
+  const listed = (await request("/api/snippets")).body;
+  assert.deepEqual(listed[0].usedIn.projects, [
+    { id: project.id, name: "Garden" },
+  ]);
+  // The state names them for completion, without their text.
+  const state = (await request("/api/state")).body;
+  assert.deepEqual(state.snippets, [
+    { id: tone.body.id, name: "Tone", preview: "Be brief." },
+  ]);
+  const tooLong = await request("/api/snippets", "POST", {
+    name: "Long",
+    text: "x".repeat(20_000),
+  });
+  assert.equal(tooLong.status, 200);
+  const over = await request(`/api/projects/${project.id}`, "PATCH", {
+    instructions: "{{Long}}".repeat(6),
+  });
+  assert.equal(over.status, 400);
+  assert.match(
+    over.body.error,
+    /Project instructions would be 120,000 characters/,
+  );
+  const { act } = turn("Share the upkeep instructions");
+  // A new name nothing uses yet is the Workspace's to create, and undo.
+  const upkeep = await act("create_snippet", {
+    name: "Upkeep",
+    text: "Update dependencies.",
+  });
+  assert.equal(upkeep.status, 200, JSON.stringify(upkeep.body));
+  assert.equal(upkeep.body.undoable, true);
+  const id = upkeep.body.snippetId;
+  assert.equal(
+    (await act("update_snippet", { snippetId: id, text: "Upgrade." })).status,
+    200,
+  );
+  assert.equal(store.require("snippets", id).text, "Upgrade.");
+  const read = await act("snippets");
+  assert.ok(read.body.snippets.some((s: any) => s.name === "Upkeep"));
+  // Changing one that project instructions use is proposed, not applied.
+  const change = await act("update_snippet", {
+    snippetId: tone.body.id,
+    text: "Be thorough.",
+  });
+  assert.equal(change.body.status, "proposed");
+  assert.equal(store.require("snippets", tone.body.id).text, "Be brief.");
+  // So is creating a snippet under a name instructions already say.
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    instructions: "{{Tone}} {{Voice}}",
+  });
+  const voice = await act("create_snippet", { name: "Voice", text: "Warm." });
+  assert.equal(voice.body.status, "proposed");
+  assert.ok(!store.all("snippets").some((s) => s.name === "Voice"));
+  const applied = await request(
+    `/api/artifacts/${change.body.id}/apply`,
+    "POST",
+    {
+      requestId: "apply-tone",
+      expectedVersionId: change.body.id,
+    },
+  );
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.equal(store.require("snippets", tone.body.id).text, "Be thorough.");
+  // A snippet in use can't be deleted, by the Workspace or anyone.
+  const removing = await act("delete_snippet", { snippetId: tone.body.id });
+  assert.equal(removing.status, 409);
+  assert.match(removing.body.error, /used in the instructions of Garden/);
+  const undone = await request(
+    `/api/actions/${upkeep.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(undone.status, 409, "the snippet changed since it was created");
+});
+
 test("work a Workspace automation run delegates keeps the run's authority, and stops when it changes", async () => {
   const { domain, store, claimed, workspace, request } = setup();
   const shop = domain.createProject(owner, "Shop");

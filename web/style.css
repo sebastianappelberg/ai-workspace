@@ -4253,3 +4253,224 @@ button.link {
   font-size: 10px;
   font-style: normal;
 }
+/* Settings: a short list of categories beside the one being shown. */
+.settings-dialog {
+  width: 840px;
+  height: min(740px, 90dvh);
+}
+.settings-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.settings-dialog > .settings-form {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 26px;
+}
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.settings-nav button {
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  padding: 8px 10px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--muted);
+}
+.settings-nav button[aria-selected="true"] {
+  background: var(--surface-selected);
+  color: var(--ink);
+  font-weight: 600;
+}
+@media (hover: hover) {
+  .settings-nav button:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+  .settings-nav button[aria-selected="true"]:hover {
+    background: var(--surface-selected);
+  }
+}
+.settings-panel {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.settings-panel > div > .settings-section:first-child h3 {
+  margin-top: 0;
+}
+/* Save stays in reach at the foot of the categories that wait for it. */
+.settings-panel .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  padding-top: 12px;
+  background: var(--surface);
+}
+/* Outranks the rule for buttons with an icon, which would show it. */
+.settings-panel > .settings-back {
+  display: none;
+}
+/* On a phone Settings is a page of its own, like a phone's settings app: it
+   fills the screen, clear of the notch and home indicator. */
+@media (max-width: 600px), (max-height: 500px) and (pointer: coarse) {
+  .settings-dialog {
+    width: 100%;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: max(16px, env(safe-area-inset-top))
+      max(18px, env(safe-area-inset-right))
+      max(16px, env(safe-area-inset-bottom))
+      max(18px, env(safe-area-inset-left));
+  }
+  .settings-dialog > header {
+    margin-bottom: 12px;
+  }
+}
+@media (max-width: 600px) {
+  .settings-dialog > .settings-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-form.showing-category .settings-nav,
+  .settings-form:not(.showing-category) .settings-panel {
+    display: none;
+  }
+  .settings-nav button {
+    border-radius: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 13px 4px;
+    font-size: 14px;
+  }
+  .settings-nav button[aria-selected="true"] {
+    background: none;
+    font-weight: 500;
+  }
+  .settings-panel > .settings-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    background: none;
+    padding: 0;
+    margin-bottom: 14px;
+    color: var(--muted);
+  }
+}
+/* Snippets: completing {{ in a field, and their list in Settings. */
+.snippet-field,
+.composer-input {
+  position: relative;
+}
+.snippet-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.snippet-menu.above {
+  bottom: calc(100% + 8px);
+}
+.snippet-menu.below {
+  top: calc(100% + 4px);
+}
+.snippet-menu li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.snippet-menu li[aria-selected="true"] {
+  background: var(--surface-selected);
+}
+.snippet-menu li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+.snippet-list {
+  list-style: none;
+  margin: 14px 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.snippet-list > li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+}
+.snippet-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.snippet-list > li > div:first-child:not(.snippet-editor) {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.snippet-list strong {
+  font-size: 13px;
+}
+.snippet-list span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.snippet-list small {
+  font-size: 11px;
+  color: var(--faint);
+}
+.snippet-editor {
+  flex: 1;
+  min-width: 0;
+}
+.snippet-editor label:first-child {
+  margin-top: 4px;
+}
+.snippet-editor input,
+.snippet-editor textarea {
+  width: 100%;
+}
+.snippet-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+.snippet-editor-actions .danger {
+  margin-right: auto;
+  color: var(--danger);
+}
+.snippet-settings > button {
+  margin-top: 12px;
+}

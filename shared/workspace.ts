@@ -22,4 +22,7 @@ export const proposalActions = {
     "{automationId,name?,enabled?,trigger?,schedule?,action?,grant?,limits?} (when the grant is above build)",
   enable_automation: "{automationId,enabled:true} (grant above build)",
   run_automation: "{automationId} (grant above build)",
+  create_snippet:
+    "{name,text} (when project or automation instructions already say {{name}})",
+  update_snippet: "{snippetId,name?,text?} (when the snippet is in use)",
 } as const;

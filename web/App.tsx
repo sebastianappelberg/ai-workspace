@@ -28,6 +28,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
   MoreHorizontal,
   RotateCw,
   Monitor,
@@ -69,8 +70,15 @@ import type {
   RecentMerge,
   Delivery,
   AutomationView,
+  SnippetName,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
+import {
+  SnippetNames,
+  SnippetSettings,
+  SnippetTextarea,
+  useSnippetCompletion,
+} from "./Snippets.tsx";
 import { ciHeadline } from "../shared/ci.ts";
 import {
   baseBranch,
@@ -161,6 +169,8 @@ type State = {
   hostUpdate?: HostUpdate;
   /** The owner's automations, each with its last run. */
   automations?: AutomationView[];
+  /** The owner's snippets, by name, for completing {{ as it is typed. */
+  snippets?: SnippetName[];
   /** A hosted installation, whose owner can ask it to update now. */
   host?: {
     /** The revision the application runs. */
@@ -292,6 +302,8 @@ const isLaunchKey = (e: KeyboardEvent) =>
   e.key.toLowerCase() === "e" && !e.altKey && !e.shiftKey && command(e);
 /** A desktop: a wide screen whose main pointer is a mouse or trackpad, so the
  *  cursor can wait in the message box without raising a touch keyboard. */
+/** No snippets yet: one empty list, so completion keeps its identity. */
+const noSnippets: SnippetName[] = [];
 const desktop = () =>
   !narrowScreen.matches && matchMedia("(pointer: fine)").matches;
 /** ⌘ or Ctrl, whichever the platform's shortcuts use, and not the other. */
@@ -471,10 +483,15 @@ function Modal({
   title,
   onClose,
   children,
+  className,
+  focusField = true,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  className?: string;
+  /** Starts a desktop in a text field; Settings starts on the dialog itself. */
+  focusField?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -486,7 +503,7 @@ function Modal({
     // keyboard, or for a dropdown its picker. A desktop starts in the field
     // marked to, or else in the first field when that takes text, never in
     // a dropdown or checkbox.
-    if (desktop()) {
+    if (desktop() && focusField) {
       const first = ref.current?.querySelector<HTMLElement>(
         "input:not([disabled]), textarea:not([disabled]), select:not([disabled])",
       );
@@ -515,6 +532,7 @@ function Modal({
   return (
     <dialog
       ref={ref}
+      className={className}
       aria-labelledby={titleId}
       // Focusable itself, so a dialog can open without focusing a field.
       tabIndex={-1}
@@ -1515,542 +1533,554 @@ export default function App() {
           resetIn ? `resets ${resetIn}` : "",
         ];
       });
+  const snippetNames = state?.snippets ?? noSnippets;
   return (
-    <div
-      className={`workspace ${compact && navOpen ? "nav-open" : ""}`}
-      ref={workspaceNode}
-    >
-      <aside
-        ref={sidebar}
-        tabIndex={compact ? -1 : undefined}
-        className={`sidebar ${sidebarCollapsed && !compact ? "collapsed" : ""} ${navOpen ? "open" : ""}`}
+    <SnippetNames.Provider value={snippetNames}>
+      <div
+        className={`workspace ${compact && navOpen ? "nav-open" : ""}`}
+        ref={workspaceNode}
       >
-        <div className="sidebar-heading">
-          <button
-            className="brand"
-            aria-label="Workbench"
-            onClick={() => {
-              setSelected(undefined);
-              setOpened(undefined);
-              setComposing(undefined);
-              setNavOpen(false);
-            }}
-          >
-            <span className="sidebar-text">Workbench</span>
-          </button>
-          {compact ? (
-            <button
-              className="sidebar-toggle icon-button"
-              aria-label="Close menu"
-              onClick={() => setNavOpen(false)}
-            >
-              <Icon icon={X} />
-            </button>
-          ) : (
-            <button
-              className="sidebar-toggle icon-button"
-              aria-label={
-                sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
-              }
-              aria-expanded={!sidebarCollapsed}
-              onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-            >
-              <Icon icon={sidebarCollapsed ? PanelLeftOpen : PanelLeftClose} />
-            </button>
-          )}
-        </div>
-        {/* Phones switch sessions from the list below and start new work
-            from a project's +. */}
-        {!compact && (
-          <button
-            className="new-button"
-            title={`Find a session, start one, or ask Workspace (${launchKey})`}
-            aria-label="Search or start"
-            onClick={() => launch()}
-          >
-            <Icon icon={Search} />
-            <span className="sidebar-text">Search or start…</span>
-            <kbd>{launchKey}</kbd>
-          </button>
-        )}
-        <nav
-          aria-label="Projects and sessions"
-          onKeyDown={(e) => {
-            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key))
-              return;
-            e.preventDefault();
-            // A collapsed sidebar hides some buttons; they are skipped.
-            const items = [
-              ...e.currentTarget.querySelectorAll<HTMLElement>("[data-rove]"),
-            ].filter((item) => item.getClientRects().length);
-            const at = items.indexOf(document.activeElement as HTMLElement);
-            items[
-              e.key === "Home"
-                ? 0
-                : e.key === "End"
-                  ? items.length - 1
-                  : Math.max(
-                      0,
-                      Math.min(
-                        items.length - 1,
-                        at + (e.key === "ArrowDown" ? 1 : -1),
-                      ),
-                    )
-            ]?.focus();
-          }}
+        <aside
+          ref={sidebar}
+          tabIndex={compact ? -1 : undefined}
+          className={`sidebar ${sidebarCollapsed && !compact ? "collapsed" : ""} ${navOpen ? "open" : ""}`}
         >
-          {[...(workspace ? [workspace] : []), ...projects].map((p) => (
-            <section
-              key={p.id}
-              className={`project-group ${p.scope ? "workspace-group" : ""}`}
-            >
-              <div className="project-label">
-                <button
-                  {...rove(`project:${p.id}`)}
-                  title={
-                    p.scope
-                      ? "Workspace: sessions that see and act on every project"
-                      : p.name
-                  }
-                  aria-current={
-                    !selected && opened?.id === p.id ? "page" : undefined
-                  }
-                  onClick={() => openProject(p.id)}
-                >
-                  {p.scope ? (
-                    <Icon icon={Orbit} className="workspace-mark" />
-                  ) : (
-                    <span className="project-initial">{p.name[0]}</span>
-                  )}
-                  <span className="sidebar-text">{p.name}</span>
-                  <OperationsDot health={state!.operationsHealth?.[p.id]} />
-                </button>
-                <button
-                  {...rove(`new:${p.id}`)}
-                  aria-label={`New session in ${p.name}`}
-                  onClick={() => launch(p.id)}
-                >
-                  <Icon icon={Plus} />
-                </button>
-              </div>
-              {state!.sessions
-                .filter((s) => s.projectId === p.id)
-                .map((s) => (
-                  <button
-                    key={s.id}
-                    {...rove(`session:${s.id}`)}
-                    title={s.title}
-                    aria-label={s.title}
-                    className={`session-link ${selected === s.id ? "selected" : ""}`}
-                    onClick={() => choose(s.id)}
-                    {...prefetch(s.id)}
-                  >
-                    <StatusDot session={s} state={state!} />
-                    <span className="sidebar-text">{s.title}</span>
-                    <span className="session-initial">{s.title[0]}</span>
-                    {needsAttention(s) && (
-                      <span
-                        className="attention-dot"
-                        aria-label={shownStatus(s)}
-                      >
-                        •
-                      </span>
-                    )}
-                  </button>
-                ))}
-            </section>
-          ))}
-        </nav>
-        <footer>
-          <button
-            className="quota-launch"
-            aria-label="View subscription quota"
-            title="Account-wide subscription quota"
-            onClick={() => setDialog("quota")}
-          >
-            <span className="sidebar-text">
-              {quotaProvider === "claude" ? "Claude" : "Codex"} quota
-              <small className="quota-summary">
-                {quotaStatus ? (
-                  <span className="quota-status">{quotaStatus}</span>
-                ) : (
-                  quotaRows.flat().map((cell, i) => <span key={i}>{cell}</span>)
-                )}
-              </small>
-            </span>
-          </button>
-          <div className="sidebar-footer-row">
+          <div className="sidebar-heading">
             <button
-              aria-label="Settings"
-              title="Settings"
-              onClick={() => setDialog("settings")}
+              className="brand"
+              aria-label="Workbench"
+              onClick={() => {
+                setSelected(undefined);
+                setOpened(undefined);
+                setComposing(undefined);
+                setNavOpen(false);
+              }}
             >
-              <Icon icon={SettingsIcon} />
-              <span className="sidebar-text"> Settings</span>
+              <span className="sidebar-text">Workbench</span>
             </button>
-            <span className={`connection ${connected ? "online" : ""}`}>
-              {connected ? "Connected" : "Reconnecting"}
-            </span>
-          </div>
-        </footer>
-      </aside>
-      {compact && (
-        <div
-          ref={backdrop}
-          className={`nav-backdrop ${navOpen ? "open" : ""}`}
-          onClick={() => setNavOpen(false)}
-        />
-      )}
-      {/* Behind the open drawer the page takes no focus or touch: Safari would
-          otherwise scroll the conversation for a drag in the drawer. */}
-      <main className="main" inert={compact && navOpen}>
-        {error && (
-          <div role="alert" className="error-banner">
-            <span>{error}</span>
-            <button onClick={() => setError("")} aria-label="Dismiss error">
-              <Icon icon={X} />
-            </button>
-            {error.includes("Sign in") && (
-              <a href={signInHref(selected)}>Sign in</a>
+            {compact ? (
+              <button
+                className="sidebar-toggle icon-button"
+                aria-label="Close menu"
+                onClick={() => setNavOpen(false)}
+              >
+                <Icon icon={X} />
+              </button>
+            ) : (
+              <button
+                className="sidebar-toggle icon-button"
+                aria-label={
+                  sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
+                }
+                aria-expanded={!sidebarCollapsed}
+                onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+              >
+                <Icon
+                  icon={sidebarCollapsed ? PanelLeftOpen : PanelLeftClose}
+                />
+              </button>
             )}
           </div>
-        )}
-        {state?.hostUpdate &&
-          showsHostUpdate(state.hostUpdate, hostSeen, {
-            ...hostLoaded.current,
-            hosted: Boolean(state.host),
-          }) && (
-            <div className="host-banner-anchor">
-              <div
-                role="status"
-                className={`host-banner ${state.hostUpdate.status}`}
+          {/* Phones switch sessions from the list below and start new work
+            from a project's +. */}
+          {!compact && (
+            <button
+              className="new-button"
+              title={`Find a session, start one, or ask Workspace (${launchKey})`}
+              aria-label="Search or start"
+              onClick={() => launch()}
+            >
+              <Icon icon={Search} />
+              <span className="sidebar-text">Search or start…</span>
+              <kbd>{launchKey}</kbd>
+            </button>
+          )}
+          <nav
+            aria-label="Projects and sessions"
+            onKeyDown={(e) => {
+              if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key))
+                return;
+              e.preventDefault();
+              // A collapsed sidebar hides some buttons; they are skipped.
+              const items = [
+                ...e.currentTarget.querySelectorAll<HTMLElement>("[data-rove]"),
+              ].filter((item) => item.getClientRects().length);
+              const at = items.indexOf(document.activeElement as HTMLElement);
+              items[
+                e.key === "Home"
+                  ? 0
+                  : e.key === "End"
+                    ? items.length - 1
+                    : Math.max(
+                        0,
+                        Math.min(
+                          items.length - 1,
+                          at + (e.key === "ArrowDown" ? 1 : -1),
+                        ),
+                      )
+              ]?.focus();
+            }}
+          >
+            {[...(workspace ? [workspace] : []), ...projects].map((p) => (
+              <section
+                key={p.id}
+                className={`project-group ${p.scope ? "workspace-group" : ""}`}
               >
-                <span>{state.hostUpdate.message}</span>
-                {state.hostUpdate.status === "updated" && (
+                <div className="project-label">
                   <button
-                    onClick={() => {
-                      seeHostUpdate(state.hostUpdate!);
-                      window.location.reload();
-                    }}
+                    {...rove(`project:${p.id}`)}
+                    title={
+                      p.scope
+                        ? "Workspace: sessions that see and act on every project"
+                        : p.name
+                    }
+                    aria-current={
+                      !selected && opened?.id === p.id ? "page" : undefined
+                    }
+                    onClick={() => openProject(p.id)}
                   >
-                    Reload
+                    {p.scope ? (
+                      <Icon icon={Orbit} className="workspace-mark" />
+                    ) : (
+                      <span className="project-initial">{p.name[0]}</span>
+                    )}
+                    <span className="sidebar-text">{p.name}</span>
+                    <OperationsDot health={state!.operationsHealth?.[p.id]} />
                   </button>
-                )}
-                {state.hostUpdate.status === "failed" &&
-                  state.hostUpdate.sessionId && (
+                  <button
+                    {...rove(`new:${p.id}`)}
+                    aria-label={`New session in ${p.name}`}
+                    onClick={() => launch(p.id)}
+                  >
+                    <Icon icon={Plus} />
+                  </button>
+                </div>
+                {state!.sessions
+                  .filter((s) => s.projectId === p.id)
+                  .map((s) => (
                     <button
-                      onClick={() => choose(state.hostUpdate!.sessionId!)}
+                      key={s.id}
+                      {...rove(`session:${s.id}`)}
+                      title={s.title}
+                      aria-label={s.title}
+                      className={`session-link ${selected === s.id ? "selected" : ""}`}
+                      onClick={() => choose(s.id)}
+                      {...prefetch(s.id)}
                     >
-                      Open fix session
+                      <StatusDot session={s} state={state!} />
+                      <span className="sidebar-text">{s.title}</span>
+                      <span className="session-initial">{s.title[0]}</span>
+                      {needsAttention(s) && (
+                        <span
+                          className="attention-dot"
+                          aria-label={shownStatus(s)}
+                        >
+                          •
+                        </span>
+                      )}
                     </button>
+                  ))}
+              </section>
+            ))}
+          </nav>
+          <footer>
+            <button
+              className="quota-launch"
+              aria-label="View subscription quota"
+              title="Account-wide subscription quota"
+              onClick={() => setDialog("quota")}
+            >
+              <span className="sidebar-text">
+                {quotaProvider === "claude" ? "Claude" : "Codex"} quota
+                <small className="quota-summary">
+                  {quotaStatus ? (
+                    <span className="quota-status">{quotaStatus}</span>
+                  ) : (
+                    quotaRows
+                      .flat()
+                      .map((cell, i) => <span key={i}>{cell}</span>)
                   )}
-                <button
-                  aria-label="Dismiss workbench update notice"
-                  onClick={() => seeHostUpdate(state.hostUpdate!)}
-                >
-                  <Icon icon={X} />
-                </button>
-              </div>
+                </small>
+              </span>
+            </button>
+            <div className="sidebar-footer-row">
+              <button
+                aria-label="Settings"
+                title="Settings"
+                onClick={() => setDialog("settings")}
+              >
+                <Icon icon={SettingsIcon} />
+                <span className="sidebar-text"> Settings</span>
+              </button>
+              <span className={`connection ${connected ? "online" : ""}`}>
+                {connected ? "Connected" : "Reconnecting"}
+              </span>
+            </div>
+          </footer>
+        </aside>
+        {compact && (
+          <div
+            ref={backdrop}
+            className={`nav-backdrop ${navOpen ? "open" : ""}`}
+            onClick={() => setNavOpen(false)}
+          />
+        )}
+        {/* Behind the open drawer the page takes no focus or touch: Safari would
+          otherwise scroll the conversation for a drag in the drawer. */}
+        <main className="main" inert={compact && navOpen}>
+          {error && (
+            <div role="alert" className="error-banner">
+              <span>{error}</span>
+              <button onClick={() => setError("")} aria-label="Dismiss error">
+                <Icon icon={X} />
+              </button>
+              {error.includes("Sign in") && (
+                <a href={signInHref(selected)}>Sign in</a>
+              )}
             </div>
           )}
-        {composing && state ? (
-          <NewSession
-            key={composing.projectId || "new"}
-            state={state}
-            projectId={composing.projectId}
-            viewing={
-              view?.session.id === selected && !project?.scope
-                ? selected
-                : undefined
-            }
-            start={start}
-            onClose={() => setComposing(undefined)}
-            nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
-          />
-        ) : !selected && opened ? (
-          openedProject ? (
-            <ProjectPage
-              cursor={state!.cursor}
-              key={openedProject.id}
-              project={openedProject}
-              tab={opened.tab}
-              setTab={(tab) => setOpened({ id: openedProject.id, tab })}
-              active={state!.sessions.filter(
-                (s) => s.projectId === openedProject.id,
-              )}
-              changed={state!.sessions
-                .filter((s) => s.projectId === openedProject.id)
-                .map(
-                  (s) =>
-                    `${s.id}:${s.status}:${s.title}:${s.lastInteractionAt}:${s.activeExecutionId || ""}:${s.writer || ""}`,
-                )
-                .join()}
-              dot={(s) => <StatusDot session={s} state={state!} />}
-              open={choose}
-              launch={() => launch(openedProject.id)}
-              action={action}
-              nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
-              settings={
-                <ProjectSetup
-                  layout="page"
-                  project={openedProject}
-                  projects={state!.projects}
-                  github={state!.github}
-                  onClose={() => {}}
-                  onDone={() => void refresh()}
-                  archive={async () => {
-                    await api(`/projects/${openedProject.id}/archive`, "POST");
-                    setOpened(undefined);
-                    await refresh();
-                  }}
-                  save={async (b) => {
-                    const p = await api<Project>(
-                      `/projects/${openedProject.id}`,
-                      "PATCH",
-                      b,
-                    );
-                    await refresh();
-                    return p;
-                  }}
-                />
+          {state?.hostUpdate &&
+            showsHostUpdate(state.hostUpdate, hostSeen, {
+              ...hostLoaded.current,
+              hosted: Boolean(state.host),
+            }) && (
+              <div className="host-banner-anchor">
+                <div
+                  role="status"
+                  className={`host-banner ${state.hostUpdate.status}`}
+                >
+                  <span>{state.hostUpdate.message}</span>
+                  {state.hostUpdate.status === "updated" && (
+                    <button
+                      onClick={() => {
+                        seeHostUpdate(state.hostUpdate!);
+                        window.location.reload();
+                      }}
+                    >
+                      Reload
+                    </button>
+                  )}
+                  {state.hostUpdate.status === "failed" &&
+                    state.hostUpdate.sessionId && (
+                      <button
+                        onClick={() => choose(state.hostUpdate!.sessionId!)}
+                      >
+                        Open fix session
+                      </button>
+                    )}
+                  <button
+                    aria-label="Dismiss workbench update notice"
+                    onClick={() => seeHostUpdate(state.hostUpdate!)}
+                  >
+                    <Icon icon={X} />
+                  </button>
+                </div>
+              </div>
+            )}
+          {composing && state ? (
+            <NewSession
+              key={composing.projectId || "new"}
+              state={state}
+              projectId={composing.projectId}
+              viewing={
+                view?.session.id === selected && !project?.scope
+                  ? selected
+                  : undefined
               }
+              start={start}
+              onClose={() => setComposing(undefined)}
+              nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
             />
-          ) : state ? (
+          ) : !selected && opened ? (
+            openedProject ? (
+              <ProjectPage
+                cursor={state!.cursor}
+                key={openedProject.id}
+                project={openedProject}
+                tab={opened.tab}
+                setTab={(tab) => setOpened({ id: openedProject.id, tab })}
+                active={state!.sessions.filter(
+                  (s) => s.projectId === openedProject.id,
+                )}
+                changed={state!.sessions
+                  .filter((s) => s.projectId === openedProject.id)
+                  .map(
+                    (s) =>
+                      `${s.id}:${s.status}:${s.title}:${s.lastInteractionAt}:${s.activeExecutionId || ""}:${s.writer || ""}`,
+                  )
+                  .join()}
+                dot={(s) => <StatusDot session={s} state={state!} />}
+                open={choose}
+                launch={() => launch(openedProject.id)}
+                action={action}
+                nav={
+                  <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
+                }
+                settings={
+                  <ProjectSetup
+                    layout="page"
+                    project={openedProject}
+                    projects={state!.projects}
+                    github={state!.github}
+                    onClose={() => {}}
+                    onDone={() => void refresh()}
+                    archive={async () => {
+                      await api(
+                        `/projects/${openedProject.id}/archive`,
+                        "POST",
+                      );
+                      setOpened(undefined);
+                      await refresh();
+                    }}
+                    save={async (b) => {
+                      const p = await api<Project>(
+                        `/projects/${openedProject.id}`,
+                        "PATCH",
+                        b,
+                      );
+                      await refresh();
+                      return p;
+                    }}
+                  />
+                }
+              />
+            ) : state ? (
+              <div className="loading">
+                <p>This project is archived or no longer exists.</p>
+                <button onClick={() => setOpened(undefined)}>
+                  Back to the overview
+                </button>
+              </div>
+            ) : (
+              <div className="loading">Opening project…</div>
+            )
+          ) : !selected ? (
+            <div className="overview">
+              <header className="overview-header">
+                <div className="overview-title">
+                  <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
+                  <h1>Workbench</h1>
+                  <button className="primary" onClick={() => launch()}>
+                    <Icon icon={Plus} /> Start a session
+                  </button>
+                </div>
+                <p className="hint keyboard-hint">
+                  Press <kbd>{launchKey}</kbd> anywhere to find a session, start
+                  one, or ask Workspace.
+                </p>
+              </header>
+              {state?.authNotices?.map((n) => (
+                <div key={n.provider} className="notice">
+                  {n.message}
+                </div>
+              ))}
+              {state?.worker.status === "draining" ? (
+                <div className="notice">
+                  <strong>The worker is restarting</strong>
+                  <p>{heldBy(state.worker)}</p>
+                </div>
+              ) : (
+                state?.worker.status !== "ready" && (
+                  <div className="notice">
+                    <strong>Environments are offline</strong>
+                    <p>
+                      Restart the local launcher with <code>npm run local</code>{" "}
+                      to run agents and applications.
+                    </p>
+                  </div>
+                )
+              )}
+              {notices.length > 0 && (
+                <section className="attention">
+                  <h2>
+                    Needs your attention <span>{notices.length}</span>
+                  </h2>
+                  {notices.map((s) => (
+                    <button
+                      key={s.id}
+                      onClick={() => choose(s.id)}
+                      {...prefetch(s.id)}
+                    >
+                      <span className={`status-dot ${shownStatus(s)}`} />
+                      <div>
+                        <strong>{s.title}</strong>
+                        <small>
+                          {
+                            state?.projects.find((p) => p.id === s.projectId)
+                              ?.name
+                          }
+                          <span> · {attentionLabel(s)}</span>
+                        </small>
+                      </div>
+                      <span className="status-label">{attentionLabel(s)}</span>
+                      <Icon icon={ArrowRight} />
+                    </button>
+                  ))}
+                </section>
+              )}
+              <section className="projects">
+                <div className="section-title">
+                  <h2>Projects</h2>
+                  {/* An empty workspace offers one way in: the empty state's button. */}
+                  {!!state?.projects.length && (
+                    <button
+                      onClick={() => {
+                        setProjectId(undefined);
+                        setDialog("project");
+                      }}
+                    >
+                      <Icon icon={Plus} /> Add project
+                    </button>
+                  )}
+                </div>
+                {state && projects.length === 0 && (
+                  <div className="empty">
+                    <h3>Start with a project</h3>
+                    <p>
+                      A project keeps your repository, instructions, and
+                      sessions together.
+                    </p>
+                    <button
+                      className="primary"
+                      onClick={() => {
+                        setProjectId(undefined);
+                        setDialog("project");
+                      }}
+                    >
+                      <Icon icon={Plus} /> Create project
+                    </button>
+                  </div>
+                )}
+                {projects.map((p) => (
+                  <article className="project-card" key={p.id}>
+                    <header>
+                      <div>
+                        <span className="project-icon" aria-hidden="true">
+                          {p.name[0].toUpperCase()}
+                        </span>
+                        <h3>
+                          {/* The whole card opens the project's page. */}
+                          <button
+                            className="project-card-open"
+                            aria-label={`Open ${p.name}`}
+                            onClick={() => openProject(p.id)}
+                          >
+                            {p.name}
+                          </button>
+                          <OperationsDot
+                            health={state!.operationsHealth?.[p.id]}
+                          />
+                        </h3>
+                      </div>
+                      <Icon icon={ArrowRight} />
+                    </header>
+                    <p>{repositorySummary(p)}</p>
+                    <p className="project-card-summary">
+                      {projectSummary(
+                        state!.sessions.filter((s) => s.projectId === p.id),
+                      )}
+                    </p>
+                    <button
+                      className="project-start"
+                      disabled={
+                        !!p.repositoryCreation &&
+                        p.repositoryCreation.status !== "succeeded"
+                      }
+                      onClick={() => launch(p.id)}
+                    >
+                      <Icon icon={Plus} /> Start a session
+                    </button>
+                  </article>
+                ))}
+                <ArchivedProjects action={action} />
+              </section>
+            </div>
+          ) : view && view.session.id === selected && !project && state ? (
             <div className="loading">
-              <p>This project is archived or no longer exists.</p>
-              <button onClick={() => setOpened(undefined)}>
+              <p>This session belongs to an archived project.</p>
+              <button onClick={() => setSelected(undefined)}>
                 Back to the overview
               </button>
             </div>
+          ) : view && view.session.id === selected && project ? (
+            // A view can arrive before the first state; it waits for its project.
+            <Workbench
+              key={selected}
+              view={view}
+              project={project}
+              state={state!}
+              action={action}
+              setup={() => openProject(project.id, "settings")}
+              open={choose}
+              nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
+            />
           ) : (
-            <div className="loading">Opening project…</div>
-          )
-        ) : !selected ? (
-          <div className="overview">
-            <header className="overview-header">
-              <div className="overview-title">
-                <NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />
-                <h1>Workbench</h1>
-                <button className="primary" onClick={() => launch()}>
-                  <Icon icon={Plus} /> Start a session
-                </button>
-              </div>
-              <p className="hint keyboard-hint">
-                Press <kbd>{launchKey}</kbd> anywhere to find a session, start
-                one, or ask Workspace.
-              </p>
-            </header>
-            {state?.authNotices?.map((n) => (
-              <div key={n.provider} className="notice">
-                {n.message}
-              </div>
-            ))}
-            {state?.worker.status === "draining" ? (
-              <div className="notice">
-                <strong>The worker is restarting</strong>
-                <p>{heldBy(state.worker)}</p>
-              </div>
-            ) : (
-              state?.worker.status !== "ready" && (
-                <div className="notice">
-                  <strong>Environments are offline</strong>
-                  <p>
-                    Restart the local launcher with <code>npm run local</code>{" "}
-                    to run agents and applications.
-                  </p>
-                </div>
-              )
-            )}
-            {notices.length > 0 && (
-              <section className="attention">
-                <h2>
-                  Needs your attention <span>{notices.length}</span>
-                </h2>
-                {notices.map((s) => (
-                  <button
-                    key={s.id}
-                    onClick={() => choose(s.id)}
-                    {...prefetch(s.id)}
-                  >
-                    <span className={`status-dot ${shownStatus(s)}`} />
-                    <div>
-                      <strong>{s.title}</strong>
-                      <small>
-                        {
-                          state?.projects.find((p) => p.id === s.projectId)
-                            ?.name
-                        }
-                        <span> · {attentionLabel(s)}</span>
-                      </small>
-                    </div>
-                    <span className="status-label">{attentionLabel(s)}</span>
-                    <Icon icon={ArrowRight} />
-                  </button>
-                ))}
-              </section>
-            )}
-            <section className="projects">
-              <div className="section-title">
-                <h2>Projects</h2>
-                {/* An empty workspace offers one way in: the empty state's button. */}
-                {!!state?.projects.length && (
-                  <button
-                    onClick={() => {
-                      setProjectId(undefined);
-                      setDialog("project");
-                    }}
-                  >
-                    <Icon icon={Plus} /> Add project
-                  </button>
-                )}
-              </div>
-              {state && projects.length === 0 && (
-                <div className="empty">
-                  <h3>Start with a project</h3>
-                  <p>
-                    A project keeps your repository, instructions, and sessions
-                    together.
-                  </p>
-                  <button
-                    className="primary"
-                    onClick={() => {
-                      setProjectId(undefined);
-                      setDialog("project");
-                    }}
-                  >
-                    <Icon icon={Plus} /> Create project
-                  </button>
-                </div>
-              )}
-              {projects.map((p) => (
-                <article className="project-card" key={p.id}>
-                  <header>
-                    <div>
-                      <span className="project-icon" aria-hidden="true">
-                        {p.name[0].toUpperCase()}
-                      </span>
-                      <h3>
-                        {/* The whole card opens the project's page. */}
-                        <button
-                          className="project-card-open"
-                          aria-label={`Open ${p.name}`}
-                          onClick={() => openProject(p.id)}
-                        >
-                          {p.name}
-                        </button>
-                        <OperationsDot
-                          health={state!.operationsHealth?.[p.id]}
-                        />
-                      </h3>
-                    </div>
-                    <Icon icon={ArrowRight} />
-                  </header>
-                  <p>{repositorySummary(p)}</p>
-                  <p className="project-card-summary">
-                    {projectSummary(
-                      state!.sessions.filter((s) => s.projectId === p.id),
-                    )}
-                  </p>
-                  <button
-                    className="project-start"
-                    disabled={
-                      !!p.repositoryCreation &&
-                      p.repositoryCreation.status !== "succeeded"
-                    }
-                    onClick={() => launch(p.id)}
-                  >
-                    <Icon icon={Plus} /> Start a session
-                  </button>
-                </article>
-              ))}
-              <ArchivedProjects action={action} />
-            </section>
-          </div>
-        ) : view && view.session.id === selected && !project && state ? (
-          <div className="loading">
-            <p>This session belongs to an archived project.</p>
-            <button onClick={() => setSelected(undefined)}>
-              Back to the overview
-            </button>
-          </div>
-        ) : view && view.session.id === selected && project ? (
-          // A view can arrive before the first state; it waits for its project.
-          <Workbench
-            key={selected}
-            view={view}
-            project={project}
-            state={state!}
-            action={action}
-            setup={() => openProject(project.id, "settings")}
-            open={choose}
-            nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
-          />
-        ) : (
-          <div className="loading">Opening session…</div>
-        )}
-      </main>
-      {toast && (
-        <div role="status" className="toast">
-          <span>{toast.text}</span>
-          {toast.undo && (
-            <button
-              onClick={() => {
-                setToast(undefined);
-                toast.undo!();
-              }}
-            >
-              Undo
-            </button>
+            <div className="loading">Opening session…</div>
           )}
-          <button
-            className="toast-close"
-            aria-label="Dismiss"
-            onClick={() => setToast(undefined)}
-          >
-            <Icon icon={X} />
-          </button>
-        </div>
-      )}
-      {dialog === "launch" && state && (
-        <Launcher
-          state={state}
-          viewing={selected}
-          projectId={projectId}
-          choose={choose}
-          start={start}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {/* Creating a project; an existing one is set up on its page. */}
-      {dialog === "project" && state && (
-        <ProjectSetup
-          key="new"
-          projects={state.projects}
-          github={state.github}
-          onClose={() => setDialog(null)}
-          onDone={(p) => openProject(p.id)}
-          archive={async () => {}}
-          save={async (b) => {
-            const p = await api<Project>("/projects", "POST", b);
-            await refresh();
-            return p;
-          }}
-        />
-      )}
-      {dialog === "settings" && state && (
-        <SettingsDialog
-          state={state}
-          onClose={() => setDialog(null)}
-          action={action}
-        />
-      )}
-      {dialog === "quota" && state && (
-        <QuotaDialog
-          quotas={state.quotas || []}
-          onClose={() => setDialog(null)}
-        />
-      )}
-    </div>
+        </main>
+        {toast && (
+          <div role="status" className="toast">
+            <span>{toast.text}</span>
+            {toast.undo && (
+              <button
+                onClick={() => {
+                  setToast(undefined);
+                  toast.undo!();
+                }}
+              >
+                Undo
+              </button>
+            )}
+            <button
+              className="toast-close"
+              aria-label="Dismiss"
+              onClick={() => setToast(undefined)}
+            >
+              <Icon icon={X} />
+            </button>
+          </div>
+        )}
+        {dialog === "launch" && state && (
+          <Launcher
+            state={state}
+            viewing={selected}
+            projectId={projectId}
+            choose={choose}
+            start={start}
+            onClose={() => setDialog(null)}
+          />
+        )}
+        {/* Creating a project; an existing one is set up on its page. */}
+        {dialog === "project" && state && (
+          <ProjectSetup
+            key="new"
+            projects={state.projects}
+            github={state.github}
+            onClose={() => setDialog(null)}
+            onDone={(p) => openProject(p.id)}
+            archive={async () => {}}
+            save={async (b) => {
+              const p = await api<Project>("/projects", "POST", b);
+              await refresh();
+              return p;
+            }}
+          />
+        )}
+        {dialog === "settings" && state && (
+          <SettingsDialog
+            state={state}
+            onClose={() => setDialog(null)}
+            action={action}
+          />
+        )}
+        {dialog === "quota" && state && (
+          <QuotaDialog
+            quotas={state.quotas || []}
+            onClose={() => setDialog(null)}
+          />
+        )}
+      </div>
+    </SnippetNames.Provider>
   );
 }
 function ArchivedProjects({
@@ -2611,6 +2641,12 @@ function NewSession({
   const input = useRef<HTMLTextAreaElement>(null),
     nextCaret = useRef<number | undefined>(undefined),
     emptyHeight = useRef<{ key: string; height: number }>(undefined);
+  const complete = useSnippetCompletion({
+    value: text,
+    onChange: setText,
+    input,
+    placement: "above",
+  });
   const prompt = text.trim();
   const placeholder = target?.scope
     ? "Ask about any project, or ask for something to be done…"
@@ -2711,7 +2747,9 @@ function NewSession({
                 placeholder={placeholder}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
-                onKeyDown={(ev) =>
+                {...complete.field}
+                onKeyDown={(ev) => {
+                  if (complete.keyDown(ev)) return;
                   messageKey(
                     ev,
                     () => setMode(mode === "plan" ? "build" : "plan"),
@@ -2719,9 +2757,10 @@ function NewSession({
                       nextCaret.current = caret;
                       setText(draft);
                     },
-                  )
-                }
+                  );
+                }}
               />
+              {complete.menu}
             </div>
             <div className="composer-footer">
               <div>
@@ -3381,10 +3420,10 @@ function ProjectSetup({
             <summary>Instructions and documents</summary>
             <label>
               {workspace ? "Workspace instructions" : "Project instructions"}
-              <textarea
+              <SnippetTextarea
                 rows={5}
                 value={instructions}
-                onChange={(e) => setInstructions(e.target.value)}
+                onChange={setInstructions}
               />
             </label>
             {docs.map((d) => (
@@ -3799,6 +3838,17 @@ function ProjectSetup({
     </Modal>
   );
 }
+/** Settings, grouped so each category shows only what belongs together. */
+const settingsCategories = [
+  { id: "accounts", name: "Accounts" },
+  { id: "agents", name: "Agents" },
+  { id: "automations", name: "Automations" },
+  { id: "snippets", name: "Snippets" },
+  { id: "notifications", name: "Notifications" },
+  { id: "appearance", name: "Appearance" },
+  { id: "system", name: "System" },
+] as const;
+type SettingsCategory = (typeof settingsCategories)[number]["id"];
 function SettingsDialog({
   state,
   onClose,
@@ -3816,7 +3866,12 @@ function SettingsDialog({
     [githubPending, setGithubPending] = useState<
       "connect" | "cancel" | "disconnect"
     >(),
-    [githubError, setGithubError] = useState("");
+    [githubError, setGithubError] = useState(""),
+    // A phone starts on the list of categories; a wider screen on the first.
+    [category, setCategory] = useState<SettingsCategory | undefined>(() =>
+      narrowScreen.matches ? undefined : "accounts",
+    );
+  const tabsId = useId();
   const githubInProgress = [
     "connecting",
     "awaiting_authorization",
@@ -3840,9 +3895,14 @@ function SettingsDialog({
                 : state.github.message ||
                   "Connect to clone private repositories and deliver requested pull requests.";
   return (
-    <Modal title="Settings" onClose={onClose}>
+    <Modal
+      title="Settings"
+      onClose={onClose}
+      className="settings-dialog"
+      focusField={false}
+    >
       <form
-        className="settings-form"
+        className={`settings-form ${category ? "showing-category" : ""}`}
         onSubmit={(e) => {
           e.preventDefault();
           void action(async () => {
@@ -3862,174 +3922,262 @@ function SettingsDialog({
           });
         }}
       >
-        <SubscriptionSettings state={state} action={action} />
-        <div className="settings-section">
-          <h3>Models</h3>
-          <p className="hint">
-            Choose from the models available to your subscriptions.
-          </p>
-          <label>
-            New sessions start with
-            <Select
-              value={settings.defaultProvider}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  defaultProvider: e.target.value as Model["harness"],
-                })
+        <nav
+          className="settings-nav"
+          role="tablist"
+          aria-label="Settings categories"
+          aria-orientation="vertical"
+          onKeyDown={(event) => {
+            const at = settingsCategories.findIndex((c) => c.id === category);
+            const n = settingsCategories.length;
+            const next =
+              event.key === "ArrowDown"
+                ? (at + 1) % n
+                : event.key === "ArrowUp"
+                  ? (at - 1 + n) % n
+                  : event.key === "Home"
+                    ? 0
+                    : event.key === "End"
+                      ? n - 1
+                      : -1;
+            if (next < 0) return;
+            event.preventDefault();
+            const id = settingsCategories[next].id;
+            setCategory(id);
+            document.getElementById(`${tabsId}-${id}`)?.focus();
+          }}
+        >
+          {settingsCategories.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              role="tab"
+              id={`${tabsId}-${c.id}`}
+              aria-selected={category === c.id}
+              aria-controls={`${tabsId}-panel`}
+              tabIndex={
+                category === c.id || (!category && c === settingsCategories[0])
+                  ? 0
+                  : -1
               }
+              onClick={() => setCategory(c.id)}
             >
-              <option value="codex">Codex default</option>
-              <option value="claude">Claude default</option>
-            </Select>
-          </label>
-          {(["codex", "claude"] as const).map((provider) => (
-            <section key={provider} className="settings-group">
-              <h4>{provider === "codex" ? "Codex" : "Claude"} default</h4>
-              <ModelFields
-                fixedProvider
-                catalogs={state.harnesses}
-                value={settings.providers[provider]}
-                onChange={(m) =>
-                  setSettings({
-                    ...settings,
-                    providers: { ...settings.providers, [provider]: m },
-                  })
-                }
-              />
-            </section>
+              {c.name}
+            </button>
           ))}
-          <section className="settings-group">
-            <h4>Independent review</h4>
-            <ModelFields
-              catalogs={state.harnesses}
-              value={settings.review}
-              onChange={(m) => setSettings({ ...settings, review: m })}
-            />
-          </section>
-          <label className="capacity">
-            Concurrent agent turns
-            <input
-              type="number"
-              min={1}
-              max={16}
-              value={settings.capacity}
-              onChange={(e) =>
-                setSettings({ ...settings, capacity: Number(e.target.value) })
-              }
-            />
-          </label>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={fixing}
-              onChange={(e) => setFixing(e.target.checked)}
-            />
-            Start a session to fix a failed workbench update
-          </label>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={!!settings.automationsPaused}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  automationsPaused: e.target.checked,
-                })
-              }
-            />
-            Pause automations (runs in progress continue)
-          </label>
-        </div>
-        <section className="settings-section github-settings">
-          <h3>GitHub</h3>
-          <p
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            className={
-              state.github.status === "error" && !githubPending
-                ? "error-text"
-                : undefined
-            }
-          >
-            {githubProgress}
-          </p>
-          {state.github.status === "awaiting_authorization" && (
-            <div className="github-authorization">
-              <label>
-                Authorization code
-                <input
-                  className="github-code"
-                  aria-label="GitHub authorization code"
-                  value={state.github.userCode || ""}
-                  readOnly
-                  spellCheck={false}
-                  autoComplete="off"
-                  onFocus={(e) => e.currentTarget.select()}
-                  onClick={(e) => e.currentTarget.select()}
-                />
-              </label>
-              <a
-                href="https://github.com/login/device"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Authorize on GitHub <Icon icon={ArrowUpRight} />
-              </a>
-            </div>
-          )}
+        </nav>
+        <div
+          className="settings-panel"
+          role="tabpanel"
+          id={`${tabsId}-panel`}
+          aria-labelledby={category && `${tabsId}-${category}`}
+        >
+          {/* A phone shows one category at a time, with a way back to the list. */}
           <button
             type="button"
-            disabled={!!githubPending}
-            onClick={() => {
-              setGithubPending(
-                state.github.status === "connected"
-                  ? "disconnect"
-                  : githubInProgress
-                    ? "cancel"
-                    : "connect",
-              );
-              setGithubError("");
-              void action(async () => {
-                try {
-                  await api(
-                    "/github/connect",
-                    state.github.status === "connected" || githubInProgress
-                      ? "DELETE"
-                      : "POST",
-                  );
-                } catch (error) {
-                  setGithubError((error as Error).message);
-                  throw error;
-                }
-              }).finally(() => setGithubPending(undefined));
-            }}
+            className="settings-back"
+            onClick={() => setCategory(undefined)}
           >
-            {githubPending
-              ? "Please wait…"
-              : state.github.status === "connected"
-                ? "Disconnect GitHub"
-                : githubInProgress
-                  ? "Cancel connection"
-                  : "Connect GitHub"}
+            <Icon icon={ChevronLeft} /> All settings
           </button>
-          {githubError && (
-            <p role="alert" className="error-text">
-              {githubError}
-            </p>
+          {/* Every category stays mounted, so edits survive a look at another. */}
+          <div hidden={category !== "accounts"}>
+            <SubscriptionSettings state={state} action={action} />
+            <section className="settings-section github-settings">
+              <h3>GitHub</h3>
+              <p
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className={
+                  state.github.status === "error" && !githubPending
+                    ? "error-text"
+                    : undefined
+                }
+              >
+                {githubProgress}
+              </p>
+              {state.github.status === "awaiting_authorization" && (
+                <div className="github-authorization">
+                  <label>
+                    Authorization code
+                    <input
+                      className="github-code"
+                      aria-label="GitHub authorization code"
+                      value={state.github.userCode || ""}
+                      readOnly
+                      spellCheck={false}
+                      autoComplete="off"
+                      onFocus={(e) => e.currentTarget.select()}
+                      onClick={(e) => e.currentTarget.select()}
+                    />
+                  </label>
+                  <a
+                    href="https://github.com/login/device"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Authorize on GitHub <Icon icon={ArrowUpRight} />
+                  </a>
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={!!githubPending}
+                onClick={() => {
+                  setGithubPending(
+                    state.github.status === "connected"
+                      ? "disconnect"
+                      : githubInProgress
+                        ? "cancel"
+                        : "connect",
+                  );
+                  setGithubError("");
+                  void action(async () => {
+                    try {
+                      await api(
+                        "/github/connect",
+                        state.github.status === "connected" || githubInProgress
+                          ? "DELETE"
+                          : "POST",
+                      );
+                    } catch (error) {
+                      setGithubError((error as Error).message);
+                      throw error;
+                    }
+                  }).finally(() => setGithubPending(undefined));
+                }}
+              >
+                {githubPending
+                  ? "Please wait…"
+                  : state.github.status === "connected"
+                    ? "Disconnect GitHub"
+                    : githubInProgress
+                      ? "Cancel connection"
+                      : "Connect GitHub"}
+              </button>
+              {githubError && (
+                <p role="alert" className="error-text">
+                  {githubError}
+                </p>
+              )}
+            </section>
+            <ConnectionSettings projects={state.projects} />
+            <PasskeySettings />
+          </div>
+          <div hidden={category !== "agents"}>
+            <div className="settings-section">
+              <h3>Models</h3>
+              <p className="hint">
+                Choose from the models available to your subscriptions.
+              </p>
+              <label>
+                New sessions start with
+                <Select
+                  value={settings.defaultProvider}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      defaultProvider: e.target.value as Model["harness"],
+                    })
+                  }
+                >
+                  <option value="codex">Codex default</option>
+                  <option value="claude">Claude default</option>
+                </Select>
+              </label>
+              {(["codex", "claude"] as const).map((provider) => (
+                <section key={provider} className="settings-group">
+                  <h4>{provider === "codex" ? "Codex" : "Claude"} default</h4>
+                  <ModelFields
+                    fixedProvider
+                    catalogs={state.harnesses}
+                    value={settings.providers[provider]}
+                    onChange={(m) =>
+                      setSettings({
+                        ...settings,
+                        providers: { ...settings.providers, [provider]: m },
+                      })
+                    }
+                  />
+                </section>
+              ))}
+              <section className="settings-group">
+                <h4>Independent review</h4>
+                <ModelFields
+                  catalogs={state.harnesses}
+                  value={settings.review}
+                  onChange={(m) => setSettings({ ...settings, review: m })}
+                />
+              </section>
+              <label className="capacity">
+                Concurrent agent turns
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={settings.capacity}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      capacity: Number(e.target.value),
+                    })
+                  }
+                />
+              </label>
+            </div>
+          </div>
+          <div hidden={category !== "automations"}>
+            <div className="settings-section">
+              <h3>Automations</h3>
+              <p className="hint">
+                Automations start work by themselves; each project lists its own
+                under Operations.
+              </p>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={fixing}
+                  onChange={(e) => setFixing(e.target.checked)}
+                />
+                Start a session to fix a failed workbench update
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={!!settings.automationsPaused}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      automationsPaused: e.target.checked,
+                    })
+                  }
+                />
+                Pause automations (runs in progress continue)
+              </label>
+            </div>
+          </div>
+          <div hidden={category !== "snippets"}>
+            <SnippetSettings />
+          </div>
+          <div hidden={category !== "notifications"}>
+            <NotificationSettings />
+          </div>
+          <div hidden={category !== "appearance"}>
+            <AppearanceSettings />
+          </div>
+          <div hidden={category !== "system"}>
+            <SystemSettings state={state} />
+          </div>
+          {/* Only these fields wait for Save; everything else saves at once. */}
+          {(category === "agents" || category === "automations") && (
+            <div className="dialog-actions">
+              <button type="button" onClick={onClose}>
+                Cancel
+              </button>
+              <button className="primary">Save settings</button>
+            </div>
           )}
-        </section>
-        <SystemSettings state={state} />
-        <NotificationSettings />
-        <PasskeySettings />
-        <ConnectionSettings projects={state.projects} />
-        <AppearanceSettings />
-        <div className="dialog-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary">Save settings</button>
         </div>
       </form>
     </Modal>
@@ -4554,6 +4702,12 @@ function Composer({
   const running = !!s.activeExecutionId || s.status === "queued";
   const update = (value: Partial<ComposerMemory>) =>
     setMemory((m) => ({ ...m, ...value }));
+  const complete = useSnippetCompletion({
+    value: memory.draft,
+    onChange: (draft) => update({ draft }),
+    input: composer,
+    placement: "above",
+  });
   const stop = () => void action(() => api(path + "/interrupt", "POST"));
   useEffect(() => {
     // On a desktop a session opens with the cursor in its message, after the draft.
@@ -4751,7 +4905,9 @@ function Composer({
           placeholder={placeholder}
           value={memory.draft}
           onChange={(ev) => update({ draft: ev.target.value })}
+          {...complete.field}
           onKeyDown={(ev) => {
+            if (complete.keyDown(ev)) return;
             // Escape twice stops the running turn; the draft stays.
             if (ev.key === "Escape" && running && !ev.nativeEvent.isComposing) {
               ev.preventDefault();
@@ -4788,6 +4944,7 @@ function Composer({
             {memory.draft.trim().replace(/\s+/g, " ") || placeholder}
           </div>
         )}
+        {complete.menu}
       </div>
       <div className="composer-footer">
         <div>

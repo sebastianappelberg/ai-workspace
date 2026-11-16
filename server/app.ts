@@ -1303,6 +1303,19 @@ export function createApp(
   app.get("/api/runs", (c) =>
     c.json(actions.automations.runs(owner(c), c.req.query("projectId"))),
   );
+  // Snippets: the owner's reusable text, with where each is used.
+  app.get("/api/snippets", (c) => c.json(actions.snippets.list(owner(c))));
+  app.post("/api/snippets", async (c) =>
+    c.json(actions.snippets.create(owner(c), await c.req.json())),
+  );
+  app.patch("/api/snippets/:id", async (c) =>
+    c.json(
+      actions.snippets.update(owner(c), c.req.param("id"), await c.req.json()),
+    ),
+  );
+  app.delete("/api/snippets/:id", (c) =>
+    c.json(actions.snippets.remove(owner(c), c.req.param("id"))),
+  );
   // The owner reverses a Workspace agent's action unless it changed since.
   app.post("/api/actions/:id/undo", (c) =>
     c.json(workspace.undo(owner(c), c.req.param("id"))),
