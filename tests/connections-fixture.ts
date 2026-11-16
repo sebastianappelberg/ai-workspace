@@ -36,6 +36,7 @@ export function setup() {
         return { id: `session-${started.length}` };
       },
       report: () => {},
+      sessionOf: () => undefined,
     },
   };
   const connections = createConnections(ports);

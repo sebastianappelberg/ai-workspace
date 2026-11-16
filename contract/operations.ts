@@ -4,7 +4,11 @@ import type { Entity, HostOrigin } from "./records.ts";
 import type { PlatformArea, PlatformDomain } from "./platforms.ts";
 import type { PlatformDetails, ProductionSummary } from "./platforms.ts";
 import type { Adapter, ProjectLink } from "./connections.ts";
-import type { PasskeyAssertion, PasskeyRegistration } from "./approvals.ts";
+import type {
+  ApprovalKind,
+  PasskeyAssertion,
+  PasskeyRegistration,
+} from "./approvals.ts";
 import type {
   OperationFieldSpec,
   OperationSpec,
@@ -201,7 +205,7 @@ export interface OperationsOverview {
   /** The operations each app offers, as last read; empty until one does. */
   catalogues: CatalogueSource[];
   /** Batches waiting for Apply or still running, then the latest finished. */
-  batches: OpsBatchView[];
+  batches: ConnectionApprovalView[];
   /** What happened lately, newest first. */
   activity: OpsActivity[];
   /** Domains, hosting and what's live, once anything serves the project. */
@@ -549,10 +553,11 @@ export interface QueueSource {
   queues: QueueSummary[];
 }
 
-// Batches: decisions on a queue's items that run only once the owner applies
-// them with a passkey. The runner checks the signature over exactly what it
-// sends, so nothing else can approve a write.
-export type BatchItemStatus =
+// Connection approvals: decisions on a queue's items, or writes to an app's
+// operations, that run only once the owner approves them with a passkey. The
+// runner checks the signature over exactly what it runs, so nothing else can
+// approve a write. The owner's UI calls a group of them a batch.
+export type ApprovalItemStatus =
   | "pending"
   | "left"
   | "done"
@@ -566,7 +571,7 @@ export interface FieldError {
   field?: string;
   message: string;
 }
-export interface OpsBatchItem {
+export interface ConnectionApprovalItem {
   itemId: string;
   /** As the item was titled when proposed: untrusted text from the app. */
   title: string;
@@ -576,10 +581,10 @@ export interface OpsBatchItem {
   reversible?: boolean;
   /** Why, in the proposer's words. */
   reason?: string;
-  status: BatchItemStatus;
+  status: ApprovalItemStatus;
   message?: string;
   at?: string;
-  // Operations only: what runs, with what, and what came back.
+  // Writes only: what runs, with what, and what came back.
   operation?: string;
   /** The input without secrets, as proposed. */
   input?: Record<string, unknown>;
@@ -597,7 +602,7 @@ export interface OpsBatchItem {
   /** Secret outputs waiting for the approving device to show them. */
   sealedOutputs?: string[];
 }
-export type BatchStatus =
+export type ConnectionApprovalStatus =
   | "proposed"
   | "approved"
   | "running"
@@ -606,52 +611,52 @@ export type BatchStatus =
   | "failed"
   | "discarded"
   | "expired";
-export interface OpsBatch extends Entity {
+export interface ConnectionApproval extends Entity {
   ownerId: string;
   projectId: string;
+  /** The connection the resource is on, which the passkey's statement names. */
+  connectionId: string;
   resourceId: string;
   resourceName: string;
-  /** Queue actions, or operations; older batches are queue actions. */
-  kind?: "queue" | "operations";
-  /** For operations, empty, and the title is "Operations". */
+  kind: ApprovalKind;
+  /** For writes, empty, and the title is "Operations". */
   queue: string;
   queueTitle: string;
-  /** Where its actions go. A batch signed for one address never runs at another. */
+  /** Where its items go. One signed for one address never runs at another. */
   baseUrl: string;
-  items: OpsBatchItem[];
-  status: BatchStatus;
-  proposedBy:
-    | { kind: "owner" }
-    | { kind: "workspace"; sessionId: string; executionId: string };
-  /** The owner's passkey signature over the batch, and when it expires. */
+  items: ConnectionApprovalItem[];
+  status: ConnectionApprovalStatus;
+  /** The work that proposed it, as the host recorded it; absent: the owner. */
+  proposedBy?: HostOrigin;
+  /** The owner's passkey signature over it, and when that expires. */
   approval?: PasskeyAssertion & { expiresAt: string; approvedAt: string };
   error?: string;
   finishedAt?: string;
   /** Unapplied proposals expire, so an old one can't be applied by mistake. */
   expiresAt: string;
   reportedAt?: string;
+  /** When a runner took it up again after another stopped mid-way. */
+  resumedAt?: string;
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
-export type OpsBatchView = Omit<
-  OpsBatch,
+export type ConnectionApprovalView = Omit<
+  ConnectionApproval,
   "leaseToken" | "leaseExpiresAt" | "approval"
 > & {
   approvedAt?: string;
 };
-export const batchTerminal = new Set<BatchStatus>([
+export const approvalTerminal = new Set<ConnectionApprovalStatus>([
   "done",
   "partial",
   "failed",
   "discarded",
   "expired",
 ]);
-/** How long an unapplied proposal stays open. */
-export const batchProposalMs = 7 * 24 * 3600_000;
-export const batchItemsMax = 100;
-/** Operations carry bodies of up to 256 KB, so a batch of them is smaller. */
-export const operationBatchMax = 20;
-export const operationBodiesBytes = 1024 * 1024;
+export const approvalItemsMax = 100;
+/** Writes carry inputs of up to 256 KB, so an approval of them holds fewer. */
+export const writeItemsMax = 20;
+export const writeInputsBytes = 1024 * 1024;
 /** How long sealed outputs wait for the approving device, and reads are kept. */
 export const sealedOutputMs = 7 * 24 * 3600_000;
 export const readKeptMs = 24 * 3600_000;
@@ -715,12 +720,15 @@ export type OpsReadView = Omit<OpsRead, "leaseToken" | "leaseExpiresAt"> & {
   outputText?: string;
   outputClipped?: boolean;
 };
-/** The exact bodies a batch sends, as the owner's browser built and signed them. */
-export interface OpsBatchBodies extends Entity {
+/**
+ * Each item's input exactly as the owner's browser built and signed it, kept
+ * apart from every view until the approval finishes.
+ */
+export interface ApprovalInputs extends Entity {
   ownerId: string;
-  batchId: string;
-  /** One per item, "" for an item left queued. */
-  bodies: string[];
+  approvalId: string;
+  /** One per item, null for an item left queued. */
+  inputs: (Record<string, unknown> | null)[];
   /** The thumbprint of the app's sealing key the secrets were sealed to. */
   sealKey?: string;
 }
@@ -733,20 +741,27 @@ export interface OpsSealed extends Entity {
   values: Record<string, string>;
   expiresAt: string;
 }
-/** The path below the base URL that a batch item is sent to. */
+/** Where an app takes a queue decision and a write, below its base URL. */
 export const queueActionPath = (queue: string, item: string, action: string) =>
   `/queues/${encodeURIComponent(queue)}/items/${encodeURIComponent(item)}/actions/${encodeURIComponent(action)}`;
 export const operationPath = (id: string) => `/operations/${id}`;
-export const itemPath = (
-  b: Pick<OpsBatch, "kind" | "queue">,
-  item: Pick<OpsBatchItem, "itemId" | "action" | "operation">,
-) =>
-  b.kind === "operations"
-    ? operationPath(item.operation ?? item.itemId)
-    : queueActionPath(b.queue, item.itemId, item.action);
-/** A queue action's exact body: the browser builds it, the runner sends it. */
-export const queueActionBody = (reason?: string) =>
-  JSON.stringify(reason ? { reason } : {});
+/** The operation a queue decision runs: the queues profile's `decide`. */
+export const decideOperation = "decide";
+/** What a queue decision's input is: the browser signs it, the runner sends it. */
+export const decisionInput = (
+  a: Pick<ConnectionApproval, "queue">,
+  item: Pick<ConnectionApprovalItem, "itemId" | "action" | "reason">,
+) => ({
+  queue: a.queue,
+  item: item.itemId,
+  action: item.action,
+  ...(item.reason && { reason: item.reason }),
+});
+/** The operation an item runs. */
+export const itemOperation = (
+  a: Pick<ConnectionApproval, "kind">,
+  item: Pick<ConnectionApprovalItem, "itemId" | "operation">,
+) => (a.kind === "write" ? (item.operation ?? item.itemId) : decideOperation);
 /** What an X25519 key's RFC 7638 thumbprint hashes. */
 export const thumbprintInput = (jwk: { crv: string; kty: string; x: string }) =>
   JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x });
@@ -877,13 +892,13 @@ export function catalogueSource(
     ...(state === "blocked" && { message: c.lastError }),
   };
 }
-/** A batch as owners and agents see it: never its lease or signature. */
-export function batchView({
+/** An approval as owners and agents see it: never its lease or signature. */
+export function connectionApprovalView({
   leaseToken: _l,
   leaseExpiresAt: _e,
   approval,
   ...b
-}: OpsBatch): OpsBatchView {
+}: ConnectionApproval): ConnectionApprovalView {
   return {
     ...b,
     // Expired the moment it is, whether or not anything has recorded it yet.

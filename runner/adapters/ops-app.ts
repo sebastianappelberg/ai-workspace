@@ -10,14 +10,20 @@ import {
   type JobInputs,
   type JobOutput,
 } from "../../contract/runner-protocol.ts";
-import { applyStatement } from "../../contract/approvals.ts";
-import { idempotencyKey } from "../../contract/approvals.ts";
+import {
+  canonicalJson,
+  idempotencyKey,
+  type ApprovedItem,
+} from "../../contract/approvals.ts";
+import {
+  decideOperation,
+  operationPath,
+  queueActionPath,
+} from "../../contract/operations.ts";
 import {
   actionResults,
-  bodyHash,
   catalogueBytes,
   checkContract,
-  operationPath,
   operationResults,
   outputBytes,
   readCatalogue,
@@ -35,7 +41,7 @@ import {
   signWrite,
   type ContractKey,
 } from "../../docs/operations/check.mjs";
-import { PasskeyRefused, type Passkeys } from "../passkeys.ts";
+import type { Approved } from "../approvals.ts";
 import type { Adapter, Context } from "./adapter.ts";
 
 /** What a page of logs may be, coming in and going on to the application. */
@@ -467,20 +473,61 @@ type ActionOutcome = {
   /** The app refused the workbench, so the rest would be refused too. */
   stop?: boolean;
 };
+/** One approved item as the app takes it: where, and the exact body. */
+interface Request {
+  index: number;
+  path: string;
+  body: string;
+  write: boolean;
+  /** Output properties the app seals: never passed on as they are. */
+  secretOutputs?: string[];
+}
+/**
+ * An approved item as a request. A queue decision goes to its item's action
+ * with only the reason; a write goes to its operation with its input, as the
+ * canonical JSON the owner signed, so its `bdh` is the signed hash.
+ */
+function requestOf(
+  kind: Approved["kind"],
+  item: ApprovedItem,
+  work: ApplyInput,
+): Request | undefined {
+  const secretOutputs = work.secretOutputs?.[String(item.index)];
+  // The signed kind says what an item is: a write may be named `decide` too.
+  if (kind === "write")
+    return {
+      index: item.index,
+      path: operationPath(item.operation),
+      body: canonicalJson(item.input),
+      write: true,
+      ...(secretOutputs?.length && { secretOutputs }),
+    };
+  if (item.operation !== decideOperation) return undefined;
+  const { queue, item: id, action, reason } = item.input;
+  if (typeof queue !== "string" || typeof id !== "string") return undefined;
+  if (typeof action !== "string") return undefined;
+  return {
+    index: item.index,
+    path: queueActionPath(queue, id, action),
+    body: canonicalJson(typeof reason === "string" ? { reason } : {}),
+    write: false,
+  };
+}
 /**
  * Sends one request exactly as the owner signed it, again after a lost answer:
  * the key makes that safe. Secret outputs go on only sealed; anything the app
  * sent unsealed under a secret's name is dropped.
  */
 async function sendRequest(
-  work: ApplyInput,
-  request: ApplyInput["requests"][number],
+  approval: Approved,
+  request: Request,
   key: ContractKey,
   egress: EgressOptions,
   retryMs: number,
 ): Promise<ActionOutcome> {
-  const idempotency = idempotencyKey(work.batchId, request.index);
-  const results: readonly string[] = request.path.startsWith("/operations/")
+  const baseUrl = approval.address ?? "";
+  const idempotency = idempotencyKey(approval.id, request.index);
+  const results: readonly string[] = request.write
     ? operationResults
     : actionResults;
   let last = "";
@@ -491,13 +538,13 @@ async function sendRequest(
       const response = await guardedFetch({
         ...egress,
         maxBytes: outputBytes + 64 * 1024,
-      })(`${work.baseUrl.replace(/\/+$/, "")}${request.path}`, {
+      })(`${baseUrl.replace(/\/+$/, "")}${request.path}`, {
         method: "POST",
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
           "Idempotency-Key": idempotency,
-          Authorization: `Bearer ${signWrite(key, work.baseUrl, request.path, idempotency, request.body)}`,
+          Authorization: `Bearer ${signWrite(key, baseUrl, request.path, idempotency, request.body)}`,
         },
         body: request.body,
       });
@@ -545,10 +592,7 @@ async function sendRequest(
   return { status: "failed", message: last || "The app could not be reached." };
 }
 /** An operation's errors, output and sealed outputs, each kept to its limit. */
-function answered(
-  request: ApplyInput["requests"][number],
-  body: any,
-): Partial<ActionOutcome> {
+function answered(request: Request, body: any): Partial<ActionOutcome> {
   const errors = fieldErrors(body?.errors);
   if (!isObject(body?.output)) return errors ? { errors } : {};
   const secret = new Set(request.secretOutputs ?? []);
@@ -598,82 +642,58 @@ function answered(
   };
 }
 /**
- * Runs a batch the owner applied. The passkey's signature is checked over
- * exactly what would be sent, by the runner, before anything is. Each result
- * reports as it happens, so a restart resumes where the batch stopped.
+ * Runs the items of an approval the runner already checked. Each result
+ * reports as it happens, so a restart resumes where it stopped.
  */
-async function runBatch(work: ApplyInput, ctx: Context) {
-  const { passkeys, egress, retryMs } = ctx;
-  const report = (r: JobOutput<"apply">) => ctx.report(r);
-  // Rebuilt from the bytes it would send: a body changed after signing fails.
-  const statement = applyStatement({
-    batchId: work.batchId,
-    baseUrl: work.baseUrl,
-    items: work.requests.map((r) => ({
-      index: r.index,
-      path: r.path,
-      bdh: bodyHash(r.body),
-    })),
-    ...(work.sealKey && { sealKey: work.sealKey }),
-    expiresAt: work.approval.expiresAt,
-  });
-  let state: ReturnType<Passkeys["approve"]>;
-  try {
-    state = passkeys.approve(work.batchId, statement, work.approval);
-    // Finished already: every action was sent and its result reported, so a
-    // pending one now means the application wants it sent again.
-    if (state === "finished" && work.pending.length)
-      throw new PasskeyRefused(
-        "This batch already ran; it can't be applied again",
-      );
-  } catch (error) {
-    if (!(error instanceof PasskeyRefused)) throw error;
-    return report({
+async function runBatch(
+  work: ApplyInput,
+  ctx: Context,
+): Promise<JobOutput<"apply">> {
+  const { egress, retryMs } = ctx;
+  const approval = ctx.approval;
+  if (!approval || !approval.address)
+    return {
       kind: "finished",
       outcome: "refused",
-      message: clip(error.message),
-    });
-  }
-  // Its end was lost on the way: report it again, and send nothing.
-  if (state === "finished") return report({ kind: "finished", outcome: "ok" });
+      message: "No approval names the app's address, so nothing was sent.",
+    };
   const key = ctx.credential ? ctx.vault.key(ctx.credential) : undefined;
   // Secrets were sealed to the key the owner's browser was shown. Before the
   // first send, the runner reads the app's key itself: if it changed, the app
   // couldn't open them, so nothing is sent and the owner types them again.
-  if (state === "start" && work.sealKey && key) {
+  if (approval.state === "start" && approval.sealKey && key) {
     const current = await readOperations(
-      { baseUrl: work.baseUrl },
+      { baseUrl: approval.address },
       key,
       egress,
     );
     const thumbprint = current.sealKey
       ? sealThumbprint(current.sealKey)
       : undefined;
-    if (thumbprint !== work.sealKey) {
-      passkeys.finish(work.batchId, statement);
-      return report({
+    if (thumbprint !== approval.sealKey)
+      return {
         kind: "finished",
         outcome: "refused",
         message:
           current.outcome !== "ok"
             ? "The runner couldn't read the app's sealing key, so nothing was sent. Apply it again."
             : "The app's sealing key changed since you approved this, so nothing was sent. Type the secrets again.",
-      });
-    }
+      };
   }
   let stopped: string | undefined = key
     ? undefined
     : "The runner no longer has this project's key.";
   for (const index of work.pending) {
-    const request = work.requests.find((r) => r.index === index);
-    if (!request) continue;
-    const outcome: ActionOutcome = stopped
-      ? { status: "failed", message: stopped }
-      : await sendRequest(work, request, key!, egress, retryMs);
+    const item = approval.items.find((x) => x.index === index);
+    const request = item && requestOf(approval.kind, item, work);
+    const outcome: ActionOutcome = !request
+      ? { status: "failed", message: "This item can't be sent to an app." }
+      : stopped
+        ? { status: "failed", message: stopped }
+        : await sendRequest(approval, request, key!, egress, retryMs);
     if (outcome.stop) stopped = outcome.message;
     const { stop: _stop, ...result } = outcome;
-    await report({ kind: "item", index, ...result });
+    await ctx.report({ kind: "item", index, ...result });
   }
-  passkeys.finish(work.batchId, statement);
-  await report({ kind: "finished", outcome: "ok" });
+  return { kind: "finished", outcome: "ok" };
 }

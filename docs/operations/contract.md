@@ -192,7 +192,7 @@ Content-Type: application/json
 
 Refuse anything else with 401 `unauthorized`, including a read token without these claims. **Read the body first, and check `bdh` against the bytes you received, before parsing them.** A token captured in transit then can't be used for any other action or body. Reads ignore these claims. The same claims sign [operation writes](#write-operations-post-baseoperationsid).
 
-The body is exactly `{"reason":"…"}`, or `{}` without a reason. The owner's passkey signs its hash, so the reason is part of what the owner approved. Apps that implemented queues before `bdh` must add its check; until they do, the checker reports it.
+The body is exactly `{"reason":"…"}`, or `{}` without a reason. The owner's passkey signs the decision, reason included, so the reason is part of what the owner approved. Apps that implemented queues before `bdh` must add its check; until they do, the checker reports it.
 
 ## Operations: what the app's admins can do
 
@@ -367,20 +367,23 @@ eyJhbGciOiJFQ0RILUVTIiwiZW5jIjoiQTI1NkdDTSIsImtpZCI6InNlYWwtMSIsImVwayI6eyJ4Ijoi
 
 ### What the owner approves
 
-One passkey approval covers a batch of writes to one app: queue actions, or up to 20 operations with at most 1 MB of bodies. The owner's browser builds each body's exact bytes and signs this statement; the passkey's challenge is its SHA-256:
+One passkey approval covers a batch of writes to one app: queue actions, or up to 20 operations with at most 1 MB of bodies. The owner's browser builds each item's exact input and signs this statement; the passkey's challenge is its SHA-256:
 
 ```json
 {
-  "format": "workbench-apply/2",
-  "batch": "<batch id>",
-  "url": "<base URL>",
-  "items": [[0, "POST", "/operations/accounts.create", "<bdh>"]],
+  "format": "workbench-approve/1",
+  "approval": "<approval id>",
+  "kind": "write",
+  "connection": "<connection id>",
+  "resource": "<resource id>",
+  "address": "<base URL>",
+  "items": [[0, "accounts.create", "<SHA-256 of the item's input in canonical JSON>"]],
   "sealKey": "<RFC 7638 thumbprint of sealKey, when a secret was sealed>",
   "expires": "<at most 10 minutes ahead>"
 }
 ```
 
-The runner rebuilds the statement from the bytes it's about to send and verifies the passkey before sending anything. It sends each body exactly, with the key `{batch}:{index}` and a token whose `bdh` is the hash the owner signed. Before the first send it reads your `sealKey` itself: if it changed since approval, it sends nothing and the owner types the secrets again. A batch can't feed one write's output into another's input.
+A write's input is its body, `{"input", "reason"?, "seal"?}`; a queue decision's is `{"queue", "item", "action", "reason"?}`, with the operation `decide`. Canonical JSON sorts every object's keys and has no spaces. The runner rebuilds the statement from what it's about to send and verifies the passkey before sending anything. It sends a write's body as that canonical JSON, so its token's `bdh` is the hash the owner signed, and a decision as `{"reason"}` to the item's action. Each goes with the key `{approval}:{index}`. Before the first send it reads your `sealKey` itself: if it changed since approval, it sends nothing and the owner types the secrets again. A batch can't feed one write's output into another's input. You never see the statement: what reaches you is the body and the token, as above.
 
 ## Being a good citizen
 

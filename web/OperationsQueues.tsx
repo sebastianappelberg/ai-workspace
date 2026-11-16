@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Project } from "../shared/types.ts";
 import type {
   OpsActivity,
-  OpsBatchView,
+  ConnectionApprovalView,
   QueueItem,
   QueueSource,
 } from "../contract/operations.ts";
@@ -109,7 +109,7 @@ export function Queues({
 }: {
   project: Project;
   sources: QueueSource[];
-  batches: OpsBatchView[];
+  batches: ConnectionApprovalView[];
   open: (sessionId: string) => void;
   changed: () => void;
 }) {

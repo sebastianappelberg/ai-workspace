@@ -29,6 +29,8 @@ export function operationsState() {
     reads: [] as { operation: string; query: string }[],
     /** Answers this operation with a plaintext secret output, against the contract. */
     leakSecret: false,
+    /** Also offers a write named `decide`, like a queue decision's operation. */
+    decideWrite: false,
     /** Mints tokens this long instead of the usual short ones. */
     tokenLength: 0,
     catalogue() {
@@ -111,6 +113,22 @@ export function operationsState() {
               properties: { account: { type: "integer", minimum: 1 } },
             },
           },
+          ...(this.decideWrite
+            ? [
+                {
+                  id: "decide",
+                  title: "Record a decision",
+                  kind: "write",
+                  reversible: true,
+                  destructive: false,
+                  input: {
+                    type: "object",
+                    required: ["note"],
+                    properties: { note: { type: "string", maxLength: 80 } },
+                  },
+                },
+              ]
+            : []),
           {
             id: "odd.shape",
             title: "Outside the subset",
@@ -220,6 +238,7 @@ export function operationsHandlers(state: State) {
       };
     }
     count(state, id);
+    if (id === "decide") return { result: "done", message: "Recorded." };
     return { result: "done", message: "Deleted." };
   }
   function operation(

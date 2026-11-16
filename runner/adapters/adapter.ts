@@ -5,6 +5,7 @@
 import type { EgressOptions } from "../egress.ts";
 import type { Vault } from "../vault.ts";
 import type { Passkeys } from "../passkeys.ts";
+import type { Approved } from "../approvals.ts";
 import type {
   JobInputs,
   JobOperation,
@@ -17,6 +18,11 @@ export interface Context {
   egress: EgressOptions;
   /** The vault entry the job names: a connection's token or an app's key. */
   credential?: string;
+  /**
+   * A write's approval, already checked: the adapter runs these items, with
+   * these inputs, and nothing else.
+   */
+  approval?: Approved;
   /** Reports output as it goes, for an operation such as `apply`. */
   report(output: JobOutput): Promise<void>;
   /** How long to wait before sending a failed request again. */

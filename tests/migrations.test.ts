@@ -871,7 +871,7 @@ test("accounts, platform resources and per-project connections become connection
     "agent",
   );
 
-  assert.equal(store.require("opsBatches", "batch").resourceId, "contract");
+  assert.equal(store.require("approvals", "batch").resourceId, "contract");
   const activity = store.require("opsActivity", "act");
   assert.equal(activity.kind, "resource.linked");
   assert.equal(activity.refs.resourceId, "res-pages");
@@ -1073,24 +1073,27 @@ test("migration 15 names the resource of batches and reads from before connectio
   store.db.exec("PRAGMA user_version=13");
   migrate(store);
   assert.equal(dataVersion(store), migrations.length);
-  for (const kind of ["opsBatches", "opsReads"] as const) {
-    const record = store.require(
-      kind,
-      kind === "opsBatches" ? "batch" : "read",
-    );
+  for (const kind of ["approvals", "opsReads"] as const) {
+    const record = store.require(kind, kind === "approvals" ? "batch" : "read");
     assert.equal(record.resourceName, "Agora app");
     assert.equal(record.resourceId, "agora-app");
     assert.ok(!("connectionName" in record));
   }
   // Data that step 14 already moved, with the name still under its old key.
-  const moved = { ...store.require("opsBatches", "batch") } as any;
+  // Step 16 then moved batches to approvals; before it, they were opsBatches.
+  const moved = { ...store.require("approvals", "batch") } as any;
   delete moved.resourceName;
-  store.db
-    .prepare("UPDATE records SET data=? WHERE kind='opsBatches' AND id='batch'")
-    .run(JSON.stringify({ ...moved, connectionName: "Agora app" }));
+  delete moved.connectionId;
+  store.db.prepare("DELETE FROM records WHERE kind='approvals'").run();
+  old("opsBatches", {
+    ...moved,
+    kind: "queue",
+    proposedBy: { kind: "owner" },
+    connectionName: "Agora app",
+  });
   store.db.exec("PRAGMA user_version=14");
   migrate(store);
-  const named = store.require("opsBatches", "batch");
+  const named = store.require("approvals", "batch");
   assert.equal(named.resourceName, "Agora app");
   assert.ok(!("connectionName" in named));
   assert.equal(named.updatedAt, moved.updatedAt, "Rewritten in place");
@@ -1104,5 +1107,133 @@ test("migration 15 names the resource of batches and reads from before connectio
     "1 decision on Possible duplicates in Agora app",
   );
   assert.equal(decided.body[0].status, "applied");
+  store.close();
+});
+
+test("migration 16 makes batches the connections module's approvals, and drops what was signed under workbench-apply/2", async () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const app = domain.createProject("local-owner", "Agora");
+  const old = (kind: string, value: Record<string, unknown>) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(kind, String(value.id), JSON.stringify(value));
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const later = new Date(Date.now() + 3 * 24 * 3600_000).toISOString();
+  old("resources", {
+    id: "agora-app",
+    createdAt: at,
+    updatedAt: at,
+    ownerId: "local-owner",
+    connectionId: `ops-app:${app.id}`,
+    adapter: "ops-app",
+    type: "app",
+    name: "Agora app",
+    baseUrl: "https://agora.example/ops",
+    capabilities: ["queues", "operations"],
+    status: "connected",
+    checks: {},
+  });
+  const batch = (id: string, extra: Record<string, unknown>) =>
+    old("opsBatches", {
+      id,
+      createdAt: at,
+      updatedAt: at,
+      ownerId: "local-owner",
+      projectId: app.id,
+      resourceId: "agora-app",
+      resourceName: "Agora app",
+      queue: "duplicates",
+      queueTitle: "Possible duplicates",
+      baseUrl: "https://agora.example/ops",
+      items: [
+        {
+          itemId: "pair-1",
+          title: "Kant lecture",
+          action: "merge",
+          status: "pending",
+        },
+      ],
+      expiresAt: later,
+      ...extra,
+    });
+  const signature = {
+    credentialId: "c",
+    clientDataJSON: "d",
+    authenticatorData: "a",
+    signature: "s",
+    expiresAt: at,
+    approvedAt: at,
+  };
+  const workspace = { kind: "workspace", sessionId: "ws", executionId: "e" };
+  batch("mine", { status: "proposed", proposedBy: { kind: "owner" } });
+  batch("agent", {
+    kind: "operations",
+    queue: "",
+    queueTitle: "Operations",
+    status: "proposed",
+    proposedBy: workspace,
+  });
+  batch("signed", {
+    status: "approved",
+    proposedBy: workspace,
+    approval: signature,
+  });
+  batch("sending", {
+    status: "running",
+    proposedBy: { kind: "owner" },
+    approval: signature,
+    leaseToken: "old-runner",
+    leaseExpiresAt: later,
+  });
+  for (const id of ["signed", "sending"])
+    old("opsBatchBodies", {
+      id,
+      createdAt: at,
+      updatedAt: at,
+      ownerId: "local-owner",
+      batchId: id,
+      bodies: ["{}"],
+    });
+  store.db.exec("PRAGMA user_version=15");
+  migrate(store);
+  assert.equal(dataVersion(store), migrations.length);
+  const left = (kind: string) =>
+    store.db
+      .prepare("SELECT COUNT(*) AS n FROM records WHERE kind=?")
+      .get(kind)!.n;
+  assert.equal(left("opsBatches"), 0);
+  assert.equal(left("opsBatchBodies"), 0, "Bodies signed under apply/2 go");
+
+  const mine = store.require("approvals", "mine");
+  assert.equal(mine.kind, "queue");
+  assert.equal(mine.connectionId, `ops-app:${app.id}`);
+  assert.ok(!("proposedBy" in mine), "The owner's own has no origin");
+  assert.equal(mine.updatedAt, at, "Moved as it was");
+  const agent = store.require("approvals", "agent");
+  assert.equal(agent.kind, "write");
+  assert.deepEqual(agent.proposedBy, workspace);
+  // Signed but not started: nothing was sent, so it waits for Apply again.
+  const signed = store.require("approvals", "signed");
+  assert.equal(signed.status, "proposed");
+  assert.ok(!signed.approval);
+  // Already running: it keeps its approval and stops at the next claim, as
+  // nothing it was signed for can run now.
+  const sending = store.require("approvals", "sending");
+  assert.equal(sending.status, "running");
+  assert.ok(sending.approval && !sending.leaseToken);
+
+  const request = ownerApi(store);
+  const open = await request("/api/approvals?status=open");
+  assert.equal(open.status, 200, JSON.stringify(open.body));
+  assert.deepEqual(
+    open.body.map((a: any) => [a.id, a.kind, a.status, !!a.proposedBy]).sort(),
+    [
+      ["agent", "write", "pending", true],
+      ["mine", "queue", "pending", false],
+      ["sending", "queue", "applying", false],
+      ["signed", "queue", "pending", true],
+    ],
+  );
   store.close();
 });

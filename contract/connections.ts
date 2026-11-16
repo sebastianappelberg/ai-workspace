@@ -6,9 +6,9 @@ import type { Entity } from "./records.ts";
 import type { PlatformArea } from "./platforms.ts";
 import type { SealedSecret } from "./seal.ts";
 import type {
+  ApprovalInputs,
+  ConnectionApproval,
   OpsActivity,
-  OpsBatch,
-  OpsBatchBodies,
   OpsRead,
   OpsSealed,
   PasskeyRequest,
@@ -98,8 +98,8 @@ export interface ConnectionTables {
   credentialRequests: CredentialRequest;
   resources: Resource;
   projectLinks: ProjectLink;
-  opsBatches: OpsBatch;
-  opsBatchBodies: OpsBatchBodies;
+  approvals: ConnectionApproval;
+  approvalInputs: ApprovalInputs;
   opsReads: OpsRead;
   opsSealed: OpsSealed;
   opsActivity: OpsActivity;

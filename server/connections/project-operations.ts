@@ -33,8 +33,8 @@ import {
   type CheckOperation,
 } from "./jobs.ts";
 import {
-  batchTerminal,
-  batchView,
+  approvalTerminal,
+  connectionApprovalView,
   catalogueIntervalMs,
   catalogueSource,
   queueSource,
@@ -265,7 +265,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     const at = Date.now();
     const linked = projectResources(storage, projectId);
     const resources = linked.map((x) => x.resource);
-    const batches = storage.list("opsBatches", {
+    const batches = storage.list("approvals", {
       projectId,
       newest: true,
       limit: 200,
@@ -278,9 +278,9 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
       catalogues: resources.flatMap((c) => catalogueSource(c, at) ?? []),
       // Everything still open, then the latest of what's finished.
       batches: [
-        ...batches.filter((b) => !batchTerminal.has(b.status)),
-        ...batches.filter((b) => batchTerminal.has(b.status)).slice(0, 20),
-      ].map(batchView),
+        ...batches.filter((b) => !approvalTerminal.has(b.status)),
+        ...batches.filter((b) => approvalTerminal.has(b.status)).slice(0, 20),
+      ].map(connectionApprovalView),
       activity: storage.list("opsActivity", {
         projectId,
         newest: true,

@@ -5,22 +5,7 @@ import { test, expect } from "./fixtures.ts";
 import { createPasskeys } from "../../runner/passkeys.ts";
 import { runPasskey } from "../../runner/adapters/passkeys.ts";
 import { runnerProtocol } from "../../contract/runner-protocol.ts";
-import { applyStatement } from "../../contract/approvals.ts";
-import { bodyHash } from "../../docs/operations/check.mjs";
-
-/** The statement a runner rebuilds from a batch's requests. */
-const statementOf = (work: any) =>
-  applyStatement({
-    batchId: work.batchId,
-    baseUrl: work.baseUrl,
-    items: work.requests.map((r: any) => ({
-      index: r.index,
-      path: r.path,
-      bdh: bodyHash(r.body),
-    })),
-    ...(work.sealKey && { sealKey: work.sealKey }),
-    expiresAt: work.approval.expiresAt,
-  });
+import { statementOf } from "../../runner/approvals.ts";
 
 // Passkeys bind to a name, never an address, so this worker runs at localhost.
 test.use({ serverHost: "localhost" });
@@ -317,22 +302,36 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
       },
     );
 
-    // The runner's check: it rebuilds the statement from the exact bodies it
-    // would send, which the browser built and signed.
+    // The runner's check: it rebuilds the statement from the exact inputs it
+    // would run, which the browser built and signed.
     const job = await claim((w) => w.operation === "apply");
     const work = job.input;
-    expect(work.requests.map((r: any) => [r.path, r.body])).toEqual([
+    const approval = job.approval;
+    expect(approval.items.map((i: any) => [i.operation, i.input])).toEqual([
       [
-        "/queues/duplicates/items/pair-1/actions/merge",
-        '{"reason":"Checked by hand"}',
+        "decide",
+        {
+          queue: "duplicates",
+          item: "pair-1",
+          action: "merge",
+          reason: "Checked by hand",
+        },
       ],
       [
-        "/queues/duplicates/items/pair-2/actions/reject",
-        '{"reason":"Checked by hand"}',
+        "decide",
+        {
+          queue: "duplicates",
+          item: "pair-2",
+          action: "reject",
+          reason: "Checked by hand",
+        },
       ],
     ]);
     expect(
-      passkeys.approve(work.batchId, statementOf(work), work.approval),
+      passkeys.approve(approval.id, statementOf(approval), {
+        ...approval.assertion,
+        expiresAt: approval.expiresAt,
+      }),
     ).toBe("start");
     for (const index of work.pending)
       await report(job, {

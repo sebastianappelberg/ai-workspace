@@ -22,6 +22,7 @@ import {
 import { resolve } from "node:path";
 import {
   approvalLifetimeMs,
+  approvalUsedMs,
   passkeyStatement,
   type PasskeyAssertion,
   type PasskeyRegistration,
@@ -77,6 +78,9 @@ export function createPasskeys(directory: string, origin?: string) {
   // application sends chooses it: were it keyed by the owner the application
   // names, a name with no passkeys yet would accept a first one on its own.
   const file = resolve(folder, "owner.json");
+  // The signed statements used, by id: each passkey ceremony once, and each
+  // approval bound to the statement it first ran under, until it can't run
+  // again anyway.
   const journalFile = resolve(folder, "journal.json");
   type Journal = Record<
     string,
@@ -86,7 +90,8 @@ export function createPasskeys(directory: string, origin?: string) {
     const all = readJson<Journal>(journalFile, {});
     const at = new Date().toISOString();
     for (const [id, entry] of Object.entries(all))
-      if (entry.keepUntil < at) delete all[id];
+      // Batches signed under workbench-apply/2, which can't verify any more.
+      if (entry.keepUntil < at || id.startsWith("batch:")) delete all[id];
     return all;
   };
   const list = () => readJson<StoredPasskey[]>(file, []);
@@ -212,8 +217,9 @@ export function createPasskeys(directory: string, origin?: string) {
     save(known.map((p) => (p.credentialId === used.credentialId ? used : p)));
     return used;
   }
-  const keepBatch = () =>
-    new Date(Date.now() + 400 * 24 * 3600_000).toISOString();
+  /** An approval is kept past its expiry while it may resume or report again. */
+  const keepApproval = (expiresAt: string) =>
+    new Date(Date.parse(expiresAt) + approvalUsedMs).toISOString();
   const keep = (expiresAt: string) =>
     new Date(Date.parse(expiresAt) + 24 * 3600_000).toISOString();
   return {
@@ -327,41 +333,46 @@ export function createPasskeys(directory: string, origin?: string) {
       save(list().filter((p) => p.credentialId !== r.credentialId));
     },
     /**
-     * Checks the owner's approval of a batch. The journal binds the batch to
-     * the statement first approved: a restart resumes that same statement with
-     * no second prompt, and once it has finished it can only report again,
-     * never send anything. A different statement for the same batch is refused.
+     * Checks the owner's approval, for any adapter. The used list binds the
+     * approval to the statement first approved: a restart resumes that same
+     * statement with no second prompt, and once it has finished it can only
+     * report again, never run anything. A different statement for the same
+     * approval is refused, and so is a new one past its expiry.
      */
     approve(
-      batchId: string,
+      approvalId: string,
       statement: string,
       a: PasskeyAssertion & { expiresAt: string },
     ): "start" | "resume" | "finished" {
-      const id = `batch:${batchId}`;
+      const id = `approval:${approvalId}`;
       const entry = journal()[id];
       const hash = sha256(statement).toString("base64url");
       if (entry && entry.statement !== hash)
         throw new PasskeyRefused(
           entry.state === "finished"
-            ? "This batch already ran; it can't be applied again"
-            : "This batch was approved for something else",
+            ? "This approval already ran; it can't run again"
+            : "This approval was signed for something else",
         );
       // Resuming after a restart: the signature is checked again, not its age.
       if (!entry) fresh(a.expiresAt);
       check(statement, a);
       if (entry) return entry.state === "finished" ? "finished" : "resume";
       const all = journal();
-      all[id] = { state: "started", statement: hash, keepUntil: keepBatch() };
+      all[id] = {
+        state: "started",
+        statement: hash,
+        keepUntil: keepApproval(a.expiresAt),
+      };
       writeAtomic(journalFile, all);
       return "start";
     },
-    /** Every action was sent and reported: from now on it only reports. */
-    finish(batchId: string, statement: string) {
+    /** Every item ran and was reported: from now on it only reports. */
+    finish(approvalId: string, statement: string, expiresAt: string) {
       const all = journal();
-      all[`batch:${batchId}`] = {
+      all[`approval:${approvalId}`] = {
         state: "finished",
         statement: sha256(statement).toString("base64url"),
-        keepUntil: keepBatch(),
+        keepUntil: keepApproval(expiresAt),
       };
       writeAtomic(journalFile, all);
     },

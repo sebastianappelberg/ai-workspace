@@ -573,11 +573,9 @@ export function createWorkspace(
         ensure(ctx, "Only a workspace turn can propose", 409);
         const p = project(owner, b.projectId);
         const { projectId: _p, ...input } = b;
-        const by = {
-          kind: "workspace",
-          sessionId: ctx.ws.id,
-          executionId: ctx.e.id,
-        } as const;
+        // The proposing work's origin: the Workspace's turn, or the
+        // automation run it works for.
+        const by = origin(ctx);
         const requestId = b.requestId ?? randomUUID();
         const batch =
           "queue" in input
@@ -597,7 +595,7 @@ export function createWorkspace(
             note: `Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey${secrets ? ", after typing the secret fields, which you never see" : ""}; its outcome reports back to this session.`,
           },
           title:
-            batch.kind === "operations"
+            batch.kind === "write"
               ? `Proposed ${batch.items.length} operation${batch.items.length === 1 ? "" : "s"} for ${batch.resourceName} in ${p.name}`
               : `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
           target: { projectId: p.id },

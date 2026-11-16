@@ -2138,22 +2138,26 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
   assert.equal(proposed.body.undoable, true);
   const batchId = proposed.body.batchId;
-  assert.equal(store.require("opsBatches", batchId).status, "proposed");
+  assert.equal(store.require("approvals", batchId).status, "proposed");
   // Undo discards it; a second proposal stays for the owner.
   const undone = await request(
     `/api/actions/${proposed.body.actionId}/undo`,
     "POST",
   );
   assert.equal(undone.status, 200, JSON.stringify(undone.body));
-  assert.equal(store.require("opsBatches", batchId).status, "discarded");
+  assert.equal(store.require("approvals", batchId).status, "discarded");
   const again = await build.act("operations_propose", proposal);
   const id = again.body.batchId;
   // Only the owner applies; here the runner's part is played directly.
-  const ws = store.require("opsBatches", id).proposedBy;
+  // Kept as the proposing work's origin: the Workspace's turn.
+  const ws = store.require("approvals", id).proposedBy as {
+    kind: string;
+    sessionId: string;
+  };
   assert.equal(ws.kind, "workspace");
   build.finish("Proposed one merge; one pair left for you.");
-  store.put("opsBatches", {
-    ...store.require("opsBatches", id),
+  store.put("approvals", {
+    ...store.require("approvals", id),
     status: "approved",
     approval: {
       credentialId: "x",
@@ -2164,18 +2168,24 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
       approvedAt: new Date().toISOString(),
     },
   });
-  // The exact bodies the owner's browser signed when applying.
-  store.put("opsBatchBodies", {
+  // The exact inputs the owner's browser signed when applying.
+  const decision = {
+    queue: "duplicates",
+    item: "pair-1",
+    action: "merge",
+    reason: "Same lecture, same day",
+  };
+  store.put("approvalInputs", {
     id,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     ownerId: owner,
-    batchId: id,
-    bodies: ['{"reason":"Same lecture, same day"}', ""],
+    approvalId: id,
+    inputs: [decision, null],
   });
   // The owner had interrupted this Workspace session once, before proposing:
   // that doesn't silence the outcome of a batch proposed afterwards.
-  const proposedAt = Date.parse(store.require("opsBatches", id).createdAt);
+  const proposedAt = Date.parse(store.require("approvals", id).createdAt);
   store.put("sessions", {
     ...store.require("sessions", ws.sessionId),
     followUpsCancelledAt: new Date(proposedAt - 1000).toISOString(),
@@ -2185,14 +2195,10 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   const operations = createProjectOperations(ports, operationsData);
   const batches = createOperationsBatches(ports, operationsData, operations);
   const offered = batches.claimBatches(4);
-  const work = offered.find((w) => w.input.batchId === id);
+  const work = offered.find((w) => w.approval?.id === id);
   assert.ok(work, JSON.stringify(offered));
-  assert.deepEqual(work.input.requests, [
-    {
-      index: 0,
-      path: "/queues/duplicates/items/pair-1/actions/merge",
-      body: '{"reason":"Same lecture, same day"}',
-    },
+  assert.deepEqual(work.approval!.items, [
+    { index: 0, operation: "decide", input: decision },
   ]);
   batches.reportBatch(id, {
     leaseToken: work.leaseToken,
@@ -2205,7 +2211,7 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
     kind: "finished",
     outcome: "ok",
   });
-  assert.equal(store.require("opsBatches", id).status, "done");
+  assert.equal(store.require("approvals", id).status, "done");
   // The proposing session hears how it went, as a report-back turn.
   const report = store
     .list("messages", { sessionId: ws.sessionId, limit: 50 })
@@ -2230,26 +2236,26 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   assert.match(chained.body.error, /report-back turn can't/);
   told.finish("Reported.");
   // An interruption after a proposal does silence it, as it does for turns.
-  const quiet = store.put("opsBatches", {
-    ...store.require("opsBatches", id),
+  const quiet = store.put("approvals", {
+    ...store.require("approvals", id),
     id: crypto.randomUUID(),
     createdAt: new Date(Date.now() - 60_000).toISOString(),
     status: "approved",
     items: store
-      .require("opsBatches", id)
+      .require("approvals", id)
       .items.map((i) =>
         i.action === "leave" ? i : { ...i, status: "pending" },
       ),
     reportedAt: undefined,
     finishedAt: undefined,
   });
-  store.put("opsBatchBodies", {
+  store.put("approvalInputs", {
     id: quiet.id,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     ownerId: owner,
-    batchId: quiet.id,
-    bodies: ['{"reason":"Same lecture, same day"}', ""],
+    approvalId: quiet.id,
+    inputs: [decision, null],
   });
   store.put("sessions", {
     ...store.require("sessions", ws.sessionId),
@@ -2257,7 +2263,7 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   });
   const later = batches
     .claimBatches(4)
-    .find((w) => w.input.batchId === quiet.id);
+    .find((w) => w.approval?.id === quiet.id);
   assert.ok(later);
   batches.reportBatch(quiet.id, {
     leaseToken: later.leaseToken,
@@ -2374,8 +2380,8 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   const proposed = await build.act("operations_propose", proposal);
   assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
   assert.match(proposed.body.note, /secret fields, which you never see/);
-  const batch = store.require("opsBatches", proposed.body.batchId);
-  assert.equal(batch.kind, "operations");
+  const batch = store.require("approvals", proposed.body.batchId);
+  assert.equal(batch.kind, "write");
   assert.deepEqual(batch.items[0].secretFields, ["password", "recovery"]);
   assert.deepEqual(batch.items[0].optionalSecretFields, ["recovery"]);
   assert.equal(batch.items[0].destructive, false);
@@ -2936,7 +2942,7 @@ test("one approvals inbox lists Workspace proposals and agent batches, newest fi
     (await request(`/api/approvals/${queued.id}/discard`, "POST")).body.status,
     "discarded",
   );
-  assert.equal(store.require("opsBatches", queued.id).status, "discarded");
+  assert.equal(store.require("approvals", queued.id).status, "discarded");
   assert.equal((await request("/api/approvals/missing")).status, 404);
 
   // An applied proposal and one whose target changed are decided.

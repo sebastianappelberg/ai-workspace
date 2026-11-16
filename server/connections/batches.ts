@@ -31,20 +31,22 @@ import {
 } from "../../contract/runner-protocol.ts";
 import {
   approvalLifetimeMs,
+  canonicalJson,
+  proposalLifetimeMs,
   type PasskeyView,
 } from "../../contract/approvals.ts";
+import type { HostOrigin } from "../../contract/records.ts";
 import {
-  batchItemsMax,
-  batchProposalMs,
-  batchView,
-  itemPath,
-  operationBatchMax,
-  operationBodiesBytes,
-  queueActionBody,
+  approvalItemsMax,
+  connectionApprovalView,
+  decisionInput,
+  itemOperation,
+  writeItemsMax,
+  writeInputsBytes,
   sealedOutputMs,
-  type BatchStatus,
-  type OpsBatch,
-  type OpsBatchItem,
+  type ConnectionApprovalStatus,
+  type ConnectionApproval,
+  type ConnectionApprovalItem,
   type PasskeyRequest,
 } from "../../contract/operations.ts";
 
@@ -64,7 +66,7 @@ export const batchProposalSchema = z
           .strict(),
       )
       .min(1)
-      .max(batchItemsMax),
+      .max(approvalItemsMax),
     requestId: z.string().min(1).max(100),
   })
   .strict();
@@ -83,7 +85,7 @@ export const operationsProposalSchema = z
           .strict(),
       )
       .min(1)
-      .max(operationBatchMax),
+      .max(writeItemsMax),
     requestId: z.string().min(1).max(100),
   })
   .strict();
@@ -94,8 +96,11 @@ const expiry = z
 export const batchApplySchema = z.object({
   expiresAt: expiry,
   assertion: passkeyAssertionSchema,
-  /** Each item's exact body as the browser built and signed it; "" if left. */
-  bodies: z.array(z.string().max(writeBodyBytes)).max(batchItemsMax).optional(),
+  /** Each item's input exactly as the browser built and signed it; null if left. */
+  inputs: z
+    .array(z.record(z.string(), z.unknown()).nullable())
+    .max(approvalItemsMax)
+    .optional(),
   /** The thumbprint of the app's sealing key, when secrets were sealed. */
   sealKey: z
     .string()
@@ -146,22 +151,22 @@ export function createOperationsBatches(
   operations: ProjectOperations,
 ) {
   const { storage, events, projects, sessions } = ports;
-  const changed = (b: OpsBatch) =>
+  const changed = (b: ConnectionApproval) =>
     events.event(
       "operations.updated",
       { id: b.id, status: b.status },
       b.projectId,
     );
   const owned = (owner: string, id: string) => {
-    const b = storage.get("opsBatches", id);
-    ensure(b && b.ownerId === owner, "Batch not found", 404);
+    const b = storage.get("approvals", id);
+    ensure(b && b.ownerId === owner, "Approval not found", 404);
     return expire(b);
   };
   /** An unapplied proposal past its time can't be applied any more. */
-  function expire(b: OpsBatch): OpsBatch {
+  function expire(b: ConnectionApproval): ConnectionApproval {
     if (b.status !== "proposed" || Date.parse(b.expiresAt) > Date.now())
       return b;
-    const next = storage.put("opsBatches", { ...b, status: "expired" });
+    const next = storage.put("approvals", { ...b, status: "expired" });
     changed(next);
     return next;
   }
@@ -199,7 +204,7 @@ export function createOperationsBatches(
     owner: string,
     projectId: string,
     input: z.input<typeof batchProposalSchema>,
-    proposedBy: OpsBatch["proposedBy"],
+    proposedBy?: HostOrigin,
   ) {
     const p = projectOf(projects, owner, projectId);
     ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
@@ -207,7 +212,7 @@ export function createOperationsBatches(
     return storage.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
       const { c, summary } = queueConnection(projectId, b.resourceId, b.queue);
       const seen = new Set<string>();
-      const items: OpsBatchItem[] = b.items.map((asked) => {
+      const items: ConnectionApprovalItem[] = b.items.map((asked) => {
         ensure(
           !seen.has(asked.itemId),
           `${asked.itemId} is in the batch twice`,
@@ -225,8 +230,7 @@ export function createOperationsBatches(
           `${item.id} doesn't offer "${asked.action}". It offers ${item.actions.map((a) => `"${a.id}"`).join(", ") || "nothing"}, or "leave".`,
           409,
         );
-        if (proposedBy.kind === "workspace")
-          ensure(asked.reason, `Give a reason for ${item.id}`);
+        if (proposedBy) ensure(asked.reason, `Give a reason for ${item.id}`);
         return {
           itemId: item.id,
           title: item.title,
@@ -243,22 +247,24 @@ export function createOperationsBatches(
         items.some((item) => item.action !== "leave"),
         "Every item is left queued, so there's nothing to apply",
       );
-      const batch = storage.put("opsBatches", {
+      const batch = storage.put("approvals", {
         ...entity(),
         ownerId: owner,
         projectId,
+        connectionId: c.connectionId,
         resourceId: c.id,
         resourceName: c.name,
+        kind: "queue",
         queue: b.queue,
         queueTitle: summary.title,
         baseUrl: c.baseUrl!,
         items,
         status: "proposed",
-        proposedBy,
-        expiresAt: new Date(Date.now() + batchProposalMs).toISOString(),
+        ...(proposedBy && { proposedBy }),
+        expiresAt: new Date(Date.now() + proposalLifetimeMs).toISOString(),
       });
       changed(batch);
-      return batchView(batch);
+      return connectionApprovalView(batch);
     });
   }
   /**
@@ -270,7 +276,7 @@ export function createOperationsBatches(
     owner: string,
     projectId: string,
     input: z.input<typeof operationsProposalSchema>,
-    proposedBy: OpsBatch["proposedBy"],
+    proposedBy?: HostOrigin,
   ) {
     const p = projectOf(projects, owner, projectId);
     ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
@@ -298,7 +304,7 @@ export function createOperationsBatches(
         409,
       );
       const catalogue = data.catalogues.get(c.id)!;
-      const items: OpsBatchItem[] = b.items.map((asked, index) => {
+      const items: ConnectionApprovalItem[] = b.items.map((asked, index) => {
         const spec = catalogue.operations.find((o) => o.id === asked.operation);
         ensure(
           spec,
@@ -328,8 +334,7 @@ export function createOperationsBatches(
             422,
             wrong,
           );
-        if (proposedBy.kind === "workspace")
-          ensure(asked.reason, `Give a reason for ${spec.id}`);
+        if (proposedBy) ensure(asked.reason, `Give a reason for ${spec.id}`);
         const secrets = spec.fields.filter((f) => "secret" in f && f.secret);
         return {
           itemId: spec.id,
@@ -351,23 +356,24 @@ export function createOperationsBatches(
           status: "pending",
         };
       });
-      const batch = storage.put("opsBatches", {
+      const batch = storage.put("approvals", {
         ...entity(),
         ownerId: owner,
         projectId,
+        connectionId: c.connectionId,
         resourceId: c.id,
         resourceName: c.name,
-        kind: "operations",
+        kind: "write",
         queue: "",
         queueTitle: "Operations",
         baseUrl: c.baseUrl!,
         items,
         status: "proposed",
-        proposedBy,
-        expiresAt: new Date(Date.now() + batchProposalMs).toISOString(),
+        ...(proposedBy && { proposedBy }),
+        expiresAt: new Date(Date.now() + proposalLifetimeMs).toISOString(),
       });
       changed(batch);
-      return batchView(batch);
+      return connectionApprovalView(batch);
     });
   }
   function discard(owner: string, id: string) {
@@ -378,9 +384,9 @@ export function createOperationsBatches(
         "Only a batch not yet applied can be discarded",
         409,
       );
-      const next = storage.put("opsBatches", { ...b, status: "discarded" });
+      const next = storage.put("approvals", { ...b, status: "discarded" });
       changed(next);
-      return batchView(next);
+      return connectionApprovalView(next);
     });
   }
   /**
@@ -390,9 +396,9 @@ export function createOperationsBatches(
    */
   function apply(owner: string, id: string, input: unknown) {
     const body = batchApplySchema.parse(input);
-    // A page from before bodies were signed: what it signed can't run now.
+    // A page from before inputs were signed: what it signed can't run now.
     ensure(
-      body.bodies,
+      body.inputs,
       "The workbench was updated since this page loaded. Reload it and apply again.",
       409,
     );
@@ -412,16 +418,16 @@ export function createOperationsBatches(
         "The app's address changed since this was proposed. Propose it again.",
         409,
       );
-      const bodies = body.bodies!;
-      const sealKey = checkBodies(b, bodies, body.sealKey);
-      storage.put("opsBatchBodies", {
+      const inputs = body.inputs!;
+      const sealKey = checkInputs(b, inputs, body.sealKey);
+      storage.put("approvalInputs", {
         ...entity(b.id),
         ownerId: owner,
-        batchId: b.id,
-        bodies,
+        approvalId: b.id,
+        inputs,
         ...(sealKey && { sealKey }),
       });
-      const next = storage.put("opsBatches", {
+      const next = storage.put("approvals", {
         ...b,
         status: "approved",
         approval: {
@@ -431,32 +437,51 @@ export function createOperationsBatches(
         },
       });
       changed(next);
-      return batchView(next);
+      return connectionApprovalView(next);
     });
   }
   /**
-   * The bodies the browser built must be exactly what was proposed: the owner
-   * signs their hashes, and the runner sends them byte for byte. Only secret
+   * The inputs the browser built must be exactly what was proposed: the owner
+   * signs their hashes, and the runner sends them as signed. Only secret
    * fields, which nobody else sees, and the output key are the browser's own.
    */
-  function checkBodies(b: OpsBatch, bodies: string[], sealKey?: string) {
+  function checkInputs(
+    b: ConnectionApproval,
+    inputs: (Record<string, unknown> | null)[],
+    sealKey?: string,
+  ) {
     ensure(
-      bodies.length === b.items.length,
-      "Every item needs its body, and nothing else",
+      inputs.length === b.items.length,
+      "Every item needs its input, and nothing else",
     );
-    if (b.kind !== "operations") {
+    b.items.forEach((item, index) =>
+      ensure(
+        (inputs[index] === null) === (item.action === "leave"),
+        item.action === "leave"
+          ? `${item.itemId} is left queued, so it takes no input`
+          : `${item.itemId} needs its input`,
+      ),
+    );
+    if (b.kind !== "write") {
       b.items.forEach((item, index) =>
         ensure(
-          bodies[index] ===
-            (item.action === "leave" ? "" : queueActionBody(item.reason)),
-          `The body for ${item.itemId} isn't what was proposed`,
+          item.action === "leave" ||
+            sameJson(inputs[index], decisionInput(b, item)),
+          `The decision on ${item.itemId} isn't what was proposed`,
         ),
       );
       return undefined;
     }
-    const total = bodies.reduce((n, body) => n + Buffer.byteLength(body), 0);
+    const sizes = inputs.map((x) => Buffer.byteLength(canonicalJson(x)));
+    b.items.forEach((item, index) =>
+      ensure(
+        sizes[index] <= writeBodyBytes,
+        `The input for ${item.title} is over 256 KB`,
+        413,
+      ),
+    );
     ensure(
-      total <= operationBodiesBytes,
+      sizes.reduce((n, x) => n + x, 0) <= writeInputsBytes,
       "Together the inputs are over 1 MB. Apply fewer at once.",
       413,
     );
@@ -464,18 +489,11 @@ export function createOperationsBatches(
     let sealed = false;
     b.items.forEach((item, index) => {
       const title = item.title;
-      let body: any;
-      try {
-        body = JSON.parse(bodies[index]);
-      } catch {}
-      ensure(
-        body && typeof body === "object" && !Array.isArray(body),
-        `The body for ${title} isn't a JSON object`,
-      );
+      const body: any = inputs[index];
       for (const key of Object.keys(body))
         ensure(
           ["input", "reason", "seal"].includes(key),
-          `The body for ${title} has "${key}", which wasn't proposed`,
+          `The input for ${title} has "${key}", which wasn't proposed`,
         );
       ensure(
         body.reason === item.reason,
@@ -537,7 +555,7 @@ export function createOperationsBatches(
     return expected;
   }
   function view(owner: string, id: string) {
-    return batchView(owned(owner, id));
+    return connectionApprovalView(owned(owner, id));
   }
   /** A secret output, still sealed, for the approving device to open. */
   function sealed(owner: string, id: string, index: number) {
@@ -560,7 +578,7 @@ export function createOperationsBatches(
         const items = b.items.map((x, i) =>
           i === index ? { ...x, sealedOutputs: undefined } : x,
         );
-        changed(storage.put("opsBatches", { ...b, items }));
+        changed(storage.put("approvals", { ...b, items }));
       }
       return { ok: true };
     });
@@ -577,8 +595,8 @@ export function createOperationsBatches(
   function history(owner: string, projectId: string, limit = 50) {
     projectOf(projects, owner, projectId);
     return storage
-      .list("opsBatches", { projectId, newest: true, limit })
-      .map((b) => batchView(expire(b)));
+      .list("approvals", { projectId, newest: true, limit })
+      .map((b) => connectionApprovalView(expire(b)));
   }
 
   // Passkeys: the runner keeps them. This passes requests on and shows the
@@ -759,7 +777,7 @@ export function createOperationsBatches(
     return storage.transaction(() => {
       sweep();
       const work: JobOf<"apply">[] = [];
-      for (const batch of storage.all("opsBatches", {
+      for (const batch of storage.all("approvals", {
         status: ["approved", "running"],
       })) {
         if (work.length >= capacity) break;
@@ -767,21 +785,38 @@ export function createOperationsBatches(
         const c = storage.get("resources", batch.resourceId);
         // A paused connection gets nothing sent; the batch waits for it.
         if (c?.status === "paused") continue;
-        const bodies = storage.get("opsBatchBodies", batch.id);
-        if (!c || !batch.approval || !bodies) {
+        const signed = storage.get("approvalInputs", batch.id);
+        // Running already: a runner had it, so what it hasn't answered for
+        // may have been sent.
+        const resumed = batch.status === "running";
+        if (!c || !batch.approval || !signed) {
           finish(
-            batch,
+            resumed ? unanswered(batch) : batch,
             "failed",
             !c
               ? "Its connection was removed"
               : !batch.approval
                 ? "No approval was recorded"
-                : "It was approved before an update changed what's signed. Nothing was sent: apply it again.",
+                : resumed
+                  ? "It was running when an update changed what's signed, so it stopped. Check the app before proposing again anything marked unknown"
+                  : "It was approved before an update changed what's signed. Nothing was sent: propose it again.",
           );
           continue;
         }
         const lease = grantLease();
-        storage.put("opsBatches", { ...batch, ...lease, status: "running" });
+        storage.put("approvals", {
+          ...batch,
+          ...lease,
+          status: "running",
+          ...(resumed && { resumedAt: now() }),
+        });
+        const secretOutputs = Object.fromEntries(
+          batch.items.flatMap((item, index) =>
+            item.secretOutputs?.length
+              ? [[String(index), item.secretOutputs]]
+              : [],
+          ),
+        );
         work.push({
           id: jobId("batch", batch.id),
           leaseToken: lease.leaseToken,
@@ -789,36 +824,37 @@ export function createOperationsBatches(
           operation: "apply",
           credential: keyNameOf(storage, c) ?? "",
           input: {
-            batchId: batch.id,
-            ownerId: batch.ownerId,
-            resourceId: c.id,
-            // The address it was signed for: the runner rebuilds the statement
-            // from this, so a changed address fails the signature.
-            baseUrl: batch.baseUrl,
-            requests: batch.items.flatMap((item, index) =>
+            pending: batch.items.flatMap((item, index) =>
+              item.status === "pending" ? [index] : [],
+            ),
+            ...(Object.keys(secretOutputs).length && { secretOutputs }),
+          },
+          // Everything the statement is rebuilt from, as it was signed: the
+          // address it was proposed for, so a changed one fails the signature.
+          approval: {
+            id: batch.id,
+            kind: batch.kind,
+            connectionId: batch.connectionId,
+            resourceId: batch.resourceId,
+            address: batch.baseUrl,
+            items: batch.items.flatMap((item, index) =>
               item.action === "leave"
                 ? []
                 : [
                     {
                       index,
-                      path: itemPath(batch, item),
-                      body: bodies.bodies[index],
-                      ...(item.secretOutputs && {
-                        secretOutputs: item.secretOutputs,
-                      }),
+                      operation: itemOperation(batch, item),
+                      input: signed.inputs[index] ?? {},
                     },
                   ],
             ),
-            ...(bodies.sealKey && { sealKey: bodies.sealKey }),
-            pending: batch.items.flatMap((item, index) =>
-              item.status === "pending" ? [index] : [],
-            ),
-            approval: {
+            ...(signed.sealKey && { sealKey: signed.sealKey }),
+            expiresAt: batch.approval.expiresAt,
+            assertion: {
               credentialId: batch.approval.credentialId,
               clientDataJSON: batch.approval.clientDataJSON,
               authenticatorData: batch.approval.authenticatorData,
               signature: batch.approval.signature,
-              expiresAt: batch.approval.expiresAt,
             },
           },
         });
@@ -828,10 +864,10 @@ export function createOperationsBatches(
   }
   function renewBatch(id: string, leaseToken: string) {
     return storage.transaction(() => {
-      const b = storage.get("opsBatches", id);
+      const b = storage.get("approvals", id);
       if (!b) return { ok: true };
       requireLease(b, leaseToken, "Batch");
-      storage.put("opsBatches", { ...b, ...renewLease() });
+      storage.put("approvals", { ...b, ...renewLease() });
       return { ok: true };
     });
   }
@@ -869,10 +905,14 @@ export function createOperationsBatches(
     });
   }
   /** Ends a batch: its state, the queue refreshed, activity and the report. */
-  function finish(b: OpsBatch, status: BatchStatus, error?: string) {
-    // Their hashes are in the signature; the bytes aren't needed any more.
-    storage.remove("opsBatchBodies", b.id);
-    const next = storage.put("opsBatches", {
+  function finish(
+    b: ConnectionApproval,
+    status: ConnectionApprovalStatus,
+    error?: string,
+  ) {
+    // Their hashes are in the signature; the inputs aren't needed any more.
+    storage.remove("approvalInputs", b.id);
+    const next = storage.put("approvals", {
       ...b,
       ...releasedLease,
       status,
@@ -883,6 +923,7 @@ export function createOperationsBatches(
     // What it decided is gone from the queue: look again rather than wait.
     if (c) storage.put("resources", { ...c, queuesRequestedAt: now() });
     const counts = summarize(next);
+    const sessionId = b.proposedBy && sessions.sessionOf(b.proposedBy);
     if (status !== "discarded" && status !== "expired")
       operations.activity({
         ownerId: b.ownerId,
@@ -902,18 +943,16 @@ export function createOperationsBatches(
         refs: {
           resourceId: b.resourceId,
           batchId: b.id,
-          ...(b.proposedBy.kind === "workspace" && {
-            sessionId: b.proposedBy.sessionId,
-          }),
+          ...(sessionId && { sessionId }),
         },
       });
-    if (next.proposedBy.kind === "workspace" && !next.reportedAt) {
-      storage.put("opsBatches", { ...next, reportedAt: now() });
+    if (next.proposedBy && !next.reportedAt) {
+      storage.put("approvals", { ...next, reportedAt: now() });
       sessions.report(
         next.ownerId,
         // Asked for when proposed: an interruption of the session before then
         // doesn't silence it, and one after it does, as for turns.
-        { sessionId: next.proposedBy.sessionId, requestedAt: next.createdAt },
+        { origin: next.proposedBy, requestedAt: next.createdAt },
         outcome(next),
       );
     }
@@ -922,7 +961,7 @@ export function createOperationsBatches(
   }
   function reportBatch(id: string, r: Leased<"apply">) {
     return storage.transaction(() => {
-      const b = storage.get("opsBatches", id);
+      const b = storage.get("approvals", id);
       if (!b) return { ok: true };
       requireLease(b, r.leaseToken, "Batch");
       if (r.kind === "item") {
@@ -961,7 +1000,7 @@ export function createOperationsBatches(
               }
             : x,
         );
-        const next = storage.put("opsBatches", {
+        const next = storage.put("approvals", {
           ...b,
           items,
           ...renewLease(),
@@ -970,11 +1009,16 @@ export function createOperationsBatches(
         return { ok: true };
       }
       if (r.outcome === "refused") {
-        finish(b, "failed", r.message ?? "The runner refused the approval");
+        // Refused before this run sent anything; an earlier one may have.
+        finish(
+          b.resumedAt ? unanswered(b) : b,
+          "failed",
+          r.message ?? "The runner refused the approval",
+        );
         return { ok: true };
       }
       const sent = b.items.filter((x) => x.action !== "leave");
-      const fine = (x: OpsBatchItem) =>
+      const fine = (x: ConnectionApprovalItem) =>
         x.status === "done" || x.status === "already_done";
       finish(
         b,
@@ -1010,7 +1054,7 @@ export function createOperationsBatches(
     reportPasskey,
   };
 }
-const results: Record<OpsBatchItem["status"], string> = {
+const results: Record<ConnectionApprovalItem["status"], string> = {
   pending: "not sent",
   left: "left queued",
   done: "done",
@@ -1020,11 +1064,30 @@ const results: Record<OpsBatchItem["status"], string> = {
   unknown: "unknown: check before retrying",
   failed: "failed",
 };
+/**
+ * A batch whose runner stopped before answering for some items: those may
+ * have been sent, so they're unknown, for the owner to check before retrying.
+ * Sending them again under a new approval could do them twice.
+ */
+const unanswered = (b: ConnectionApproval): ConnectionApproval => ({
+  ...b,
+  items: b.items.map((item) =>
+    item.status === "pending" && item.action !== "leave"
+      ? {
+          ...item,
+          status: "unknown",
+          at: now(),
+          message:
+            "The runner stopped before the app's answer came back, so it may have been sent. Check the app before trying again.",
+        }
+      : item,
+  ),
+});
 /** "on Possible duplicates", or "to app's operations". */
 const batchPlace = (
-  b: Pick<OpsBatch, "kind" | "queueTitle" | "resourceName">,
+  b: Pick<ConnectionApproval, "kind" | "queueTitle" | "resourceName">,
 ) =>
-  b.kind === "operations"
+  b.kind === "write"
     ? `to ${b.resourceName}'s operations`
     : `on ${b.queueTitle}`;
 /** Two JSON values are the same, whatever order their keys came in. */
@@ -1047,9 +1110,9 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 /** "3 done, 1 conflict, 2 left queued". */
 /** Whether any of a batch's items was sent, so its outcome isn't "didn't run". */
-export const batchSent = (b: Pick<OpsBatch, "items">) =>
+export const batchSent = (b: Pick<ConnectionApproval, "items">) =>
   b.items.some((item) => item.status !== "pending" && item.status !== "left");
-export function summarize(b: Pick<OpsBatch, "items">) {
+export function summarize(b: Pick<ConnectionApproval, "items">) {
   const counts = new Map<string, number>();
   for (const item of b.items)
     counts.set(
@@ -1059,14 +1122,14 @@ export function summarize(b: Pick<OpsBatch, "items">) {
   return [...counts].map(([word, n]) => `${n} ${word}`).join(", ");
 }
 /** What a batch did, for the Workspace session that proposed it. */
-export function outcome(b: OpsBatch) {
+export function outcome(b: ConnectionApproval) {
   const lines = b.items.map((item) =>
-    b.kind === "operations"
+    b.kind === "write"
       ? `- ${item.operation} “${clip(item.title, 200)}”: ${results[item.status]}${item.message ? ` (${clip(item.message, 200)})` : ""}${item.errors?.length ? `. Errors: ${item.errors.map((e) => `${e.field ? `${e.field}: ` : ""}${clip(e.message, 200)}`).join("; ")}` : ""}${item.output && Object.keys(item.output).length ? `. Output: ${clip(JSON.stringify(item.output), 1000)}` : ""}${item.secretOutputs?.length ? `. ${item.secretOutputs.length} secret value${item.secretOutputs.length === 1 ? "" : "s"}, shown to the owner only` : ""}${item.reason ? `. Reason: ${clip(item.reason, 300)}` : ""}`
       : `- ${item.itemId} “${clip(item.title, 200)}”: ${item.action === "leave" ? "left queued" : `${item.action} → ${results[item.status]}`}${item.message ? ` (${clip(item.message, 200)})` : ""}${item.reason ? `. Reason: ${clip(item.reason, 300)}` : ""}`,
   );
   return [
-    b.kind === "operations"
+    b.kind === "write"
       ? `### Operations batch in ${b.resourceName}`
       : `### Batch on ${b.queueTitle} in ${b.resourceName}`,
     `Batch: ${b.id}`,

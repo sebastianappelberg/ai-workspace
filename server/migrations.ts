@@ -602,7 +602,8 @@ export const migrations: Migration[] = [
     const renamed = (kind: "opsBatches" | "opsReads") => {
       for (const { connectionId, ...b } of raw(kind))
         if (connectionId !== undefined)
-          store.put(kind, {
+          // Batches were stored as opsBatches until step 16 renamed them.
+          store.put(kind as "opsReads", {
             ...b,
             resourceId: became[connectionId] ?? connectionId,
           });
@@ -692,6 +693,54 @@ export const migrations: Migration[] = [
           String(row.id),
         );
       }
+  },
+  // 16. Batches become the connections module's approvals: `opsBatches` is
+  // now `approvals`, with a kind (`queue` or `write`), the connection the
+  // passkey's statement names, and the proposing work's origin, absent for
+  // the owner. What was signed under workbench-apply/2 can't run under
+  // workbench-approve/1, so its bodies go: one approved but not yet started
+  // waits for Apply again, and one already running stops at its next claim,
+  // with what it sent kept and what it hadn't answered for marked unknown: a
+  // runner may have sent it, so it's checked upstream before any retry.
+  (store) => {
+    const rows = (kind: string) =>
+      store.db
+        .prepare("SELECT id, data FROM records WHERE kind=?")
+        .all(kind)
+        .map((r) => ({ id: String(r.id), data: JSON.parse(String(r.data)) }));
+    const insert = store.db.prepare(
+      "INSERT INTO records(kind,id,data) VALUES('approvals',?,?)",
+    );
+    for (const { id, data } of rows("opsBatches")) {
+      const {
+        kind,
+        proposedBy,
+        approval,
+        leaseToken: _l,
+        leaseExpiresAt: _e,
+        ...b
+      } = data;
+      const resource = store.db
+        .prepare("SELECT data FROM records WHERE kind='resources' AND id=?")
+        .get(b.resourceId);
+      const connectionId = resource
+        ? String(JSON.parse(String(resource.data)).connectionId ?? "")
+        : "";
+      // Approved but not started: nothing was sent, so it can be applied again.
+      const again = b.status === "approved";
+      insert.run(
+        id,
+        JSON.stringify({
+          ...b,
+          connectionId,
+          kind: kind === "operations" ? "write" : "queue",
+          ...(proposedBy && proposedBy.kind !== "owner" && { proposedBy }),
+          ...(again ? { status: "proposed" } : approval && { approval }),
+        }),
+      );
+    }
+    store.db.prepare("DELETE FROM records WHERE kind='opsBatches'").run();
+    store.db.prepare("DELETE FROM records WHERE kind='opsBatchBodies'").run();
   },
 ];
 

@@ -10,29 +10,70 @@ export interface PasskeyAssertion {
 }
 /** How long a passkey signature may wait before the runner starts on it. */
 export const approvalLifetimeMs = 10 * 60_000;
-export const idempotencyKey = (batchId: string, index: number) =>
-  `${batchId}:${index}`;
 /**
- * What the owner's passkey signs to apply a batch: every request it will send,
- * by its path and the hash of its exact body, where, and until when. The
- * browser hashes this into the challenge, and the runner rebuilds it from the
- * bodies it's about to send, so any change fails. Items left queued send
- * nothing and aren't listed. `sealKey` names the key secrets were sealed to.
+ * How long the runner remembers an approval it used, past the statement's
+ * expiry: an interrupted one resumes with no second prompt, and a finished
+ * one only reports again. Apps keep an idempotency key at least this long, so
+ * sending one of its items again stays safe.
  */
-export function applyStatement(b: {
-  batchId: string;
-  baseUrl: string;
-  items: { index: number; path: string; bdh: string }[];
+export const approvalUsedMs = 7 * 24 * 3600_000;
+export const idempotencyKey = (approvalId: string, index: number) =>
+  `${approvalId}:${index}`;
+/**
+ * JSON with every object's keys sorted and no spaces: the one form an item's
+ * input is hashed in, by the browser and the runner alike, and sent in.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+      .sort()
+      .map(
+        (k) =>
+          `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`,
+      )
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+/** What an approval does: decisions on a queue's items, or writes. */
+export type ApprovalKind = "queue" | "write";
+/** One item an approval runs: an operation of the connection, with its input. */
+export interface ApprovedItem {
+  index: number;
+  operation: string;
+  input: Record<string, unknown>;
+}
+/**
+ * What the owner's passkey signs to approve writes, whatever the adapter:
+ * which approval, what kind, on which connection and resource, at which
+ * address, and each item's operation with the SHA-256 (base64url) of its
+ * input in canonical JSON. The browser hashes this into the challenge, and
+ * the runner rebuilds it from the job it's about to run, so any change fails.
+ * Items left queued run nothing and aren't listed. `sealKey` names the key
+ * secrets were sealed to.
+ */
+export function approveStatement(a: {
+  approvalId: string;
+  kind: ApprovalKind;
+  connectionId: string;
+  resourceId: string;
+  /** Where the resource is reached, such as an app's base URL. */
+  address?: string;
+  items: { index: number; operation: string; hash: string }[];
   sealKey?: string;
   expiresAt: string;
 }) {
   return JSON.stringify({
-    format: "workbench-apply/2",
-    batch: b.batchId,
-    url: b.baseUrl,
-    items: b.items.map((item) => [item.index, "POST", item.path, item.bdh]),
-    ...(b.sealKey && { sealKey: b.sealKey }),
-    expires: b.expiresAt,
+    format: "workbench-approve/1",
+    approval: a.approvalId,
+    kind: a.kind,
+    connection: a.connectionId,
+    resource: a.resourceId,
+    ...(a.address && { address: a.address }),
+    items: a.items.map((item) => [item.index, item.operation, item.hash]),
+    ...(a.sealKey && { sealKey: a.sealKey }),
+    expires: a.expiresAt,
   });
 }
 export type PasskeyPurpose = "register" | "try" | "enroll" | "remove";
@@ -93,8 +134,9 @@ export type ApprovalStatus =
 /** Still the owner's to apply, or being applied. Every other status is decided. */
 export const approvalOpen = new Set<ApprovalStatus>(["pending", "applying"]);
 /**
- * How long a Workspace proposal waits for Apply before it expires, counted
- * from its latest version: as long as a batch waits (`batchProposalMs`).
+ * How long a proposal waits before it expires unapplied: a connection
+ * approval from when it was proposed, a Workspace proposal from its latest
+ * version.
  */
 export const proposalLifetimeMs = 7 * 24 * 3600_000;
 /** How long decided approvals stay in the inbox's history. */

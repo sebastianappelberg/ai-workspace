@@ -5,7 +5,7 @@ import type {
   FieldError,
   OperationFieldSpec,
   OperationSpec,
-  OpsBatchView,
+  ConnectionApprovalView,
   OpsReadView,
   SealKey,
 } from "../contract/operations.ts";
@@ -302,7 +302,7 @@ export function Catalogue({
 }: {
   project: Project;
   sources: CatalogueSource[];
-  batches: OpsBatchView[];
+  batches: ConnectionApprovalView[];
   open: (sessionId: string) => void;
   changed: () => void;
 }) {
@@ -356,7 +356,7 @@ export function Catalogue({
   const finished = batches.filter((b) => !waiting.includes(b));
   const sealKeyOf = (resourceId: string) =>
     listed?.find((c) => c.resourceId === resourceId)?.sealKey;
-  const card = (b: OpsBatchView) => (
+  const card = (b: ConnectionApprovalView) => (
     <BatchCard
       key={b.id}
       batch={b}

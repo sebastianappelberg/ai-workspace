@@ -5,9 +5,8 @@ import { test, expect } from "./fixtures.ts";
 import { createPasskeys } from "../../runner/passkeys.ts";
 import { runPasskey } from "../../runner/adapters/passkeys.ts";
 import { runnerProtocol } from "../../contract/runner-protocol.ts";
-import { applyStatement } from "../../contract/approvals.ts";
+import { statementOf } from "../../runner/approvals.ts";
 import {
-  bodyHash,
   openValue,
   readCatalogue,
   sealThumbprint,
@@ -219,28 +218,18 @@ test("operations actions: a read runs from its form, and a passkey applies write
       { timeout: 15_000 },
     );
 
-    // The runner verifies the exact bodies, which carry the password sealed to
-    // the app: the app's key opens it, and nothing on the way saw it.
+    // The runner verifies the exact inputs, which carry the password sealed
+    // to the app: the app's key opens it, and nothing on the way saw it.
     const job = await claim((w) => w.operation === "apply");
-    const work = job.input;
-    const statement = applyStatement({
-      batchId: work.batchId,
-      baseUrl: work.baseUrl,
-      items: work.requests.map((r: any) => ({
-        index: r.index,
-        path: r.path,
-        bdh: bodyHash(r.body),
-      })),
-      sealKey: work.sealKey,
-      expiresAt: work.approval.expiresAt,
-    });
-    expect(passkeys.approve(work.batchId, statement, work.approval)).toBe(
-      "start",
-    );
-    expect(work.sealKey).toBe(sealThumbprint(app.sealKey));
-    const [createBody, mintBody] = work.requests.map((r: any) =>
-      JSON.parse(r.body),
-    );
+    const approval = job.approval;
+    expect(
+      passkeys.approve(approval.id, statementOf(approval), {
+        ...approval.assertion,
+        expiresAt: approval.expiresAt,
+      }),
+    ).toBe("start");
+    expect(approval.sealKey).toBe(sealThumbprint(app.sealKey));
+    const [createBody, mintBody] = approval.items.map((i: any) => i.input);
     expect(createBody.input.username).toBe("maria");
     expect(createBody.reason).toBe("New moderator");
     expect(createBody.input.password).not.toContain(password);

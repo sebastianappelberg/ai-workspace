@@ -3,14 +3,18 @@
 // click: nothing may be awaited in between. The runner, not this page, checks
 // the signatures.
 import {
-  applyStatement,
+  approveStatement,
   approvalLifetimeMs,
+  canonicalJson,
   passkeyStatement,
   type PasskeyAssertion,
   type PasskeyPurpose,
   type PasskeyRegistration,
 } from "../contract/approvals.ts";
-import { itemPath, type OpsBatchView } from "../contract/operations.ts";
+import {
+  itemOperation,
+  type ConnectionApprovalView,
+} from "../contract/operations.ts";
 import { sha256 } from "./seal.ts";
 
 const b64u = (value: ArrayBuffer | Uint8Array) => {
@@ -72,13 +76,17 @@ export async function preparePasskey(
   };
 }
 /**
- * What applying a batch signs: every request it sends, by its path and the
- * hash of its exact body, and where. `bodies` has one per item, "" for one
- * left queued, which sends nothing and isn't signed.
+ * What approving a batch signs (workbench-approve/1): each item's operation
+ * and the hash of its input in canonical JSON, on which connection, resource
+ * and address. `inputs` has one per item, null for one left queued, which
+ * runs nothing and isn't signed.
  */
 export async function prepareApply(
-  batch: Pick<OpsBatchView, "id" | "baseUrl" | "kind" | "queue" | "items">,
-  bodies: string[],
+  batch: Pick<
+    ConnectionApprovalView,
+    "id" | "kind" | "connectionId" | "resourceId" | "baseUrl" | "items"
+  >,
+  inputs: (Record<string, unknown> | null)[],
   sealKey?: string,
 ): Promise<Prepared> {
   const expiresAt = expiry();
@@ -87,17 +95,20 @@ export async function prepareApply(
       item.action === "leave"
         ? []
         : [
-            sha256(bodies[index]).then((bdh) => ({
+            sha256(canonicalJson(inputs[index] ?? {})).then((hash) => ({
               index,
-              path: itemPath(batch, item),
-              bdh,
+              operation: itemOperation(batch, item),
+              hash,
             })),
           ],
     ),
   );
-  const statement = applyStatement({
-    batchId: batch.id,
-    baseUrl: batch.baseUrl,
+  const statement = approveStatement({
+    approvalId: batch.id,
+    kind: batch.kind,
+    connectionId: batch.connectionId,
+    resourceId: batch.resourceId,
+    address: batch.baseUrl,
     items,
     ...(sealKey && { sealKey }),
     expiresAt,

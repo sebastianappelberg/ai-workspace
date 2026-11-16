@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { workspaceVia, type Origin } from "../shared/types.ts";
 import {
-  queueActionBody,
-  type OpsBatchItem,
-  type OpsBatchView,
+  decisionInput,
+  type ConnectionApprovalItem,
+  type ConnectionApprovalView,
   type SealKey,
 } from "../contract/operations.ts";
 import { api } from "./ui.tsx";
@@ -36,7 +37,7 @@ export function ago(at?: string) {
   if (seconds < 36 * 3600) return `${Math.round(seconds / 3600)} h ago`;
   return new Date(at).toLocaleDateString();
 }
-const itemWords: Record<OpsBatchItem["status"], string> = {
+const itemWords: Record<ConnectionApprovalItem["status"], string> = {
   pending: "Not sent yet",
   left: "Left queued",
   done: "Done",
@@ -46,7 +47,7 @@ const itemWords: Record<OpsBatchItem["status"], string> = {
   unknown: "Unknown: check in the app before trying again",
   failed: "Failed",
 };
-const batchWords: Record<OpsBatchView["status"], string> = {
+const batchWords: Record<ConnectionApprovalView["status"], string> = {
   proposed: "Waiting for Apply",
   approved: "Applied, waiting for the runner",
   running: "Running",
@@ -56,12 +57,12 @@ const batchWords: Record<OpsBatchView["status"], string> = {
   discarded: "Discarded",
   expired: "Expired without being applied",
 };
-const batchClass: Partial<Record<OpsBatchView["status"], string>> = {
+const batchClass: Partial<Record<ConnectionApprovalView["status"], string>> = {
   done: "ok",
   partial: "degraded",
   failed: "down",
 };
-const troubled = new Set<OpsBatchItem["status"]>([
+const troubled = new Set<ConnectionApprovalItem["status"]>([
   "failed",
   "conflict",
   "refused",
@@ -174,7 +175,7 @@ function SecretOutputs({
 }
 /**
  * One batch: what it would do, then what it did. Applying it signs the exact
- * bodies it sends with the owner's passkey, after any secret fields typed here
+ * inputs it sends with the owner's passkey, after any secret fields typed here
  * are sealed to the app, so nothing between this page and the app can read
  * them. The runner checks the signature over what it's about to send.
  */
@@ -185,7 +186,7 @@ export function BatchCard({
   open,
   changed,
 }: {
-  batch: OpsBatchView;
+  batch: ConnectionApprovalView;
   passkeys?: Allowed[];
   /** The app's key secrets are sealed to, from its catalogue. */
   sealKey?: SealKey;
@@ -193,18 +194,25 @@ export function BatchCard({
   changed: () => void;
 }) {
   const [prepared, setPrepared] = useState<
-      Prepared & { bodies: string[]; sealKey?: string; from: string }
+      Prepared & {
+        inputs: (Record<string, unknown> | null)[];
+        sealKey?: string;
+        from: string;
+      }
     >(),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [preparing, setPreparing] = useState(""),
     [secrets, setSecrets] = useState<Record<string, string>>({});
   const proposed = b.status === "proposed";
-  const operations = b.kind === "operations";
+  const operations = b.kind === "write";
+  // The Workspace session that proposed it, for the Workspace itself or for
+  // an automation's run.
+  const proposer = workspaceVia(b.proposedBy as Origin | undefined);
   // One output key per write, made once: its private half waits on this device.
   const keys = useRef(new Map<number, { seal: object }>());
   const secretKey = (index: number, field: string) => `${index}\u0000${field}`;
-  const optional = (item: OpsBatchItem, field: string) =>
+  const optional = (item: ConnectionApprovalItem, field: string) =>
     !!item.optionalSecretFields?.includes(field);
   const missing = b.items.flatMap((item, index) =>
     (item.secretFields ?? []).filter(
@@ -228,10 +236,10 @@ export function BatchCard({
       setPreparing("Sealing…");
       try {
         let sealed = false;
-        const bodies = await Promise.all(
+        const inputs = await Promise.all(
           b.items.map(async (item, index) => {
-            if (item.action === "leave") return "";
-            if (!operations) return queueActionBody(item.reason);
+            if (item.action === "leave") return null;
+            if (!operations) return decisionInput(b, item);
             const input: Record<string, unknown> = { ...(item.input ?? {}) };
             for (const field of item.secretFields ?? []) {
               const value = secrets[secretKey(index, field)];
@@ -251,20 +259,20 @@ export function BatchCard({
               output = { seal: made.seal };
               keys.current.set(index, output);
             }
-            return JSON.stringify({
+            return {
               input,
               ...(item.reason && { reason: item.reason }),
               ...(item.secretOutputs?.length && { seal: output!.seal }),
-            });
+            };
           }),
         );
         const thumbprint =
           sealed && sealKey ? await sealKeyThumbprint(sealKey) : undefined;
-        const ready = await prepareApply(b, bodies, thumbprint);
+        const ready = await prepareApply(b, inputs, thumbprint);
         if (!cancelled) {
           setPrepared({
             ...ready,
-            bodies,
+            inputs,
             sealKey: thumbprint,
             from: preparedFrom,
           });
@@ -296,7 +304,7 @@ export function BatchCard({
       await api(`/operations/batches/${b.id}/apply`, "POST", {
         expiresAt: current.expiresAt,
         assertion,
-        bodies: current.bodies,
+        inputs: current.inputs,
         ...(current.sealKey && { sealKey: current.sealKey }),
       });
       setSecrets({});
@@ -336,16 +344,13 @@ export function BatchCard({
         </strong>
         <div className="operations-actions">
           <small>
-            {b.proposedBy.kind === "workspace" ? (
+            {proposer ? (
               <>
                 Proposed by{" "}
                 <button
                   type="button"
                   className="link"
-                  onClick={() =>
-                    b.proposedBy.kind === "workspace" &&
-                    open(b.proposedBy.sessionId)
-                  }
+                  onClick={() => open(proposer.sessionId)}
                 >
                   Workspace
                 </button>
@@ -433,9 +438,7 @@ export function BatchCard({
             )}
             {item.reason && (
               <div className="operations-detail">
-                {b.proposedBy.kind === "workspace"
-                  ? "Workspace's reason: "
-                  : "Reason: "}
+                {proposer ? "Workspace's reason: " : "Reason: "}
                 {item.reason}
               </div>
             )}

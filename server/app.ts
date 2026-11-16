@@ -438,11 +438,10 @@ export function createApp(
   // naming a queue decides on its items; otherwise it writes to operations.
   app.post("/api/projects/:id/operations/batches", async (c) => {
     const body = await c.req.json();
-    const by = { kind: "owner" } as const;
     return c.json(
       body && typeof body === "object" && "queue" in body
-        ? batches.propose(owner(c), c.req.param("id"), body, by)
-        : batches.proposeOperations(owner(c), c.req.param("id"), body, by),
+        ? batches.propose(owner(c), c.req.param("id"), body)
+        : batches.proposeOperations(owner(c), c.req.param("id"), body),
       201,
     );
   });

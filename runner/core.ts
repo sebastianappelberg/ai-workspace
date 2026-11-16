@@ -18,7 +18,8 @@ import {
   type RunnerClaimResult,
 } from "../contract/runner-protocol.ts";
 import { createVault, type Vault } from "./vault.ts";
-import { createPasskeys, type Passkeys } from "./passkeys.ts";
+import { createPasskeys, PasskeyRefused, type Passkeys } from "./passkeys.ts";
+import { statementOf } from "./approvals.ts";
 import type { Adapter } from "./adapters/adapter.ts";
 import { opsApp } from "./adapters/ops-app.ts";
 import { site } from "./adapters/site.ts";
@@ -81,15 +82,70 @@ export async function runJob(
 ): Promise<JobOutput | void> {
   const handler = env.adapters[job.adapter]?.run[job.operation] as
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined;
-  if (!handler) return unsupported(job, env.vault);
-  return handler(job.input, {
+  if (job.approval && job.operation !== "apply")
+    throw new Error(`${job.operation} doesn't run under an approval`);
+  if (!handler && job.operation !== "apply") return unsupported(job, env.vault);
+  const ctx = {
     vault: env.vault,
     passkeys: env.passkeys,
     egress: env.egress,
     credential: job.credential,
     report: env.report ?? (async () => {}),
     retryMs: env.retryMs ?? 2_000,
+  };
+  if (job.operation !== "apply") return handler!(job.input, ctx);
+  return runApproved(job, env.passkeys, ctx, handler);
+}
+/**
+ * Runs a write only under an unused, unexpired approval that covers it, for
+ * any adapter: the passkey's signature is checked over exactly what would
+ * run, by the runner, before the adapter starts. The adapter reports each
+ * item as it goes; its end is recorded as used before it's reported, so it
+ * can never run again.
+ */
+async function runApproved(
+  job: Extract<Job, { operation: "apply" }>,
+  passkeys: Passkeys,
+  ctx: Parameters<NonNullable<Adapter["run"]["apply"]>>[1],
+  handler:
+    ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined,
+): Promise<JobOutput<"apply">> {
+  const refused = (message: string): JobOutput<"apply"> => ({
+    kind: "finished",
+    outcome: "refused",
+    message: clip(message),
   });
+  const a = job.approval;
+  if (!a) return refused("Nothing approved this, so nothing ran.");
+  if (!handler)
+    return refused(
+      `This runner can't run writes for ${job.adapter}: update it.`,
+    );
+  const statement = statementOf(a);
+  let state: ReturnType<Passkeys["approve"]>;
+  try {
+    state = passkeys.approve(a.id, statement, {
+      ...a.assertion,
+      expiresAt: a.expiresAt,
+    });
+    // Finished already: everything ran and was reported, so a pending item
+    // now means the application wants it run again.
+    if (state === "finished" && job.input.pending.length)
+      throw new PasskeyRefused("This approval already ran; it can't run again");
+    if (!job.input.pending.every((i) => a.items.some((x) => x.index === i)))
+      throw new PasskeyRefused("Something not approved was asked to run");
+  } catch (error) {
+    if (!(error instanceof PasskeyRefused)) throw error;
+    return refused(error.message);
+  }
+  // Its end was lost on the way: report it again, and run nothing.
+  if (state === "finished") return { kind: "finished", outcome: "ok" };
+  const output = (await handler(job.input, {
+    ...ctx,
+    approval: { ...a, state },
+  })) as JobOutput<"apply"> | void;
+  passkeys.finish(a.id, statement, a.expiresAt);
+  return output ?? { kind: "finished", outcome: "ok" };
 }
 /** A job for an adapter or operation this runner doesn't have. */
 function unsupported(job: Job, vault: Vault): JobOutput {

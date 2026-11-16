@@ -388,15 +388,21 @@ test("resources, connections and batches", () => {
       projectId: "p",
       resourceId: "c",
       queueTitle: "Duplicates",
+      kind: "queue",
       status,
       items: [],
       results: [],
       error: "boom",
     }) as any;
-  assert.equal(
-    batchSignals(batch("applying"), batch("done"), view())[0].kind,
-    "ops.batch_finished",
-  );
+  const [ended] = batchSignals(batch("applying"), batch("done"), view());
+  assert.equal(ended.kind, "approval.finished");
+  assert.deepEqual(ended.facts, {
+    approvalId: "b",
+    provider: "connections",
+    kind: "queue",
+    resourceId: "c",
+    status: "done",
+  });
   assert.match(
     batchSignals(batch("applying"), batch("failed"), view())[0].summary!,
     /didn't run: boom/,
@@ -415,7 +421,7 @@ test("resources, connections and batches", () => {
   assert.equal(batchSignals(batch("done"), batch("done"), view()).length, 0);
 
   // An agent's proposal waits for the passkey; the owner's own doesn't ask.
-  const proposed = (by: any, kind?: string) =>
+  const proposed = (by: any, kind = "queue") =>
     ({
       ...batch("proposed"),
       kind,
@@ -441,12 +447,11 @@ test("resources, connections and batches", () => {
     resourceId: "c",
   });
   assert.equal(
-    approvalSignals(undefined, proposed(agent, "operations"), view())[0]
-      .summary,
+    approvalSignals(undefined, proposed(agent, "write"), view())[0].summary,
     "A write to Agora app waits for your passkey.",
   );
   assert.equal(
-    approvalSignals(undefined, proposed({ kind: "owner" }), view()).length,
+    approvalSignals(undefined, proposed(undefined), view()).length,
     0,
   );
   assert.equal(
@@ -457,7 +462,7 @@ test("resources, connections and batches", () => {
   // Its push opens the batch's passkey prompt, and the outcome replaces it.
   const notice = pushFor(
     view({
-      opsBatches: [proposed(agent)],
+      approvals: [proposed(agent)],
       projects: [{ id: "p", name: "Agora" }],
     }),
     asks,

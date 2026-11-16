@@ -8,9 +8,10 @@
 // which the application checks against the operation's schema here.
 import { z } from "zod";
 import type { SealedSecret } from "./seal.ts";
+import type { ApprovalKind, ApprovedItem } from "./approvals.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 7;
+export const runnerProtocol = 8;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
 const check = z.object({
@@ -312,7 +313,7 @@ export const jobOutputs = {
     output: z.record(z.string(), z.unknown()).optional(),
     outputBytes: z.number().int().nonnegative().optional(),
   }),
-  /** A batch's writes: each one's outcome as it happens, then the end. */
+  /** An approval's items: each one's outcome as it happens, then the end. */
   apply: z.discriminatedUnion("kind", [
     z.object({
       kind: z.literal("item"),
@@ -406,26 +407,31 @@ export interface ResourceAddress {
   productionBranch?: string;
 }
 /**
- * A batch the owner applied. `requests` is everything it sends, with each
- * body exactly as the owner's browser built it; the passkey signed their
- * hashes. `pending` is the indexes not yet sent, so a restart resumes.
+ * The owner's passkey approval a write job runs under: everything the
+ * statement (`approveStatement`) is rebuilt from, and the signature. The
+ * runner checks it before the adapter runs, and the adapter runs only these
+ * items, each input exactly as signed.
  */
-export interface ApplyInput {
-  batchId: string;
-  ownerId: string;
+export interface JobApproval {
+  id: string;
+  kind: ApprovalKind;
+  connectionId: string;
   resourceId: string;
-  baseUrl: string;
-  requests: {
-    index: number;
-    path: string;
-    body: string;
-    /** Output properties the app seals: never passed on as they are. */
-    secretOutputs?: string[];
-  }[];
-  pending: number[];
+  address?: string;
+  items: ApprovedItem[];
   /** The thumbprint of the sealing key the owner's secrets were sealed to. */
   sealKey?: string;
-  approval: Assertion & { expiresAt: string };
+  expiresAt: string;
+  assertion: Assertion;
+}
+/**
+ * What an approved job still has to do: the indexes not yet run, so a
+ * restart resumes, and which of each item's outputs come back sealed.
+ */
+export interface ApplyInput {
+  pending: number[];
+  /** Output properties the service seals, by item index: never passed on as they are. */
+  secretOutputs?: Record<string, string[]>;
 }
 export interface PasskeyInput {
   requestId: string;
@@ -476,6 +482,8 @@ export type Job = {
     operation: O;
     credential?: string;
     input: JobInputs[O];
+    /** The owner's approval, which a write (`apply`) needs and nothing else takes. */
+    approval?: JobApproval;
   };
 }[JobOperation];
 export type JobOf<O extends JobOperation> = Extract<Job, { operation: O }>;

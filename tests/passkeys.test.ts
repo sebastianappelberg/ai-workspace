@@ -1,13 +1,19 @@
 // The runner's passkey checks: what it accepts, and everything it refuses.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createPasskeys, PasskeyRefused } from "../runner/passkeys.ts";
 import { runPasskey } from "../runner/adapters/passkeys.ts";
-import { applyStatement } from "../contract/approvals.ts";
-import { bodyHash } from "../docs/operations/check.mjs";
+import type { JobApproval } from "../contract/runner-protocol.ts";
+import { statementOf } from "../runner/approvals.ts";
 import { passkeyRequest, softwarePasskey } from "./passkey-fixture.ts";
 
 const origin = "https://work.example.com";
@@ -224,124 +230,163 @@ test("trying a passkey checks its signature once; removing one needs a passkey",
   assert.equal(passkeys.list().length, 0);
 });
 
-test("a batch approval runs once: a restart resumes it, a replay is refused", (t) => {
+test("an approval runs once: a restart resumes it, a replay is refused", (t) => {
   const { passkeys } = setup(t);
   const phone = softwarePasskey(origin);
   enroll(passkeys, phone);
   const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-  // Each request by its path and the hash of its exact body; "leave" sends
+  // Each item by its operation and the hash of its input; "leave" runs
   // nothing, so the browser doesn't list it.
-  const request = (index: number, path: string, body: string) => ({
+  const decide = (
+    index: number,
+    item: string,
+    action: string,
+    reason?: string,
+  ) => ({
     index,
-    path,
-    bdh: bodyHash(body),
+    operation: "decide",
+    input: { queue: "duplicates", item, action, ...(reason && { reason }) },
   });
-  const merge = request(
-    0,
-    "/queues/duplicates/items/pair-1/actions/merge",
-    '{"reason":"Same"}',
-  );
-  const reject = request(
-    2,
-    "/queues/duplicates/items/pair-3/actions/reject",
-    "{}",
-  );
-  const batch = {
-    batchId: "batch-1",
-    baseUrl: "https://app.example.com/ops",
+  const merge = decide(0, "pair-1", "merge", "Same");
+  const reject = decide(2, "pair-3", "reject");
+  const approval: Omit<JobApproval, "assertion"> = {
+    id: "batch-1",
+    kind: "queue",
+    connectionId: "ops-app:p",
+    resourceId: "app",
+    address: "https://app.example.com/ops",
     items: [merge, reject],
     expiresAt,
   };
-  const statement = applyStatement(batch);
-  assert.ok(!statement.includes("pair-2"));
-  assert.match(statement, /"format":"workbench-apply\/2"/);
-  const approval = { ...phone.sign(statement), expiresAt };
+  const statement = statementOf({ ...approval, assertion: {} as any });
+  assert.ok(!statement.includes("pair-"), "Inputs are signed by their hash");
+  assert.match(statement, /"format":"workbench-approve\/1"/);
+  assert.match(statement, /\[0,"decide","[\w-]{43}"\]/);
+  const signed = { ...phone.sign(statement), expiresAt };
+  const of = (a: Omit<JobApproval, "assertion">) =>
+    statementOf({ ...a, assertion: {} as any });
   // Any change to what would run fails the signature: another action, another
-  // body for the same action, another address, batch or request.
+  // reason, another address, resource, connection, kind, approval or key, and
+  // an item added.
   for (const changed of [
+    { ...approval, items: [decide(0, "pair-1", "reject"), reject] },
+    { ...approval, items: [decide(0, "pair-1", "merge", "Changed"), reject] },
+    { ...approval, address: "https://elsewhere.example.com/ops" },
+    { ...approval, resourceId: "other-app" },
+    { ...approval, connectionId: "ops-app:q" },
+    { ...approval, kind: "write" as const },
+    { ...approval, sealKey: "x".repeat(43) },
     {
-      ...batch,
+      ...approval,
       items: [
-        request(0, "/queues/duplicates/items/pair-1/actions/reject", "{}"),
-        reject,
-      ],
-    },
-    {
-      ...batch,
-      items: [
-        request(
-          0,
-          "/queues/duplicates/items/pair-1/actions/merge",
-          '{"reason":"Changed"}',
-        ),
-        reject,
-      ],
-    },
-    { ...batch, baseUrl: "https://elsewhere.example.com/ops" },
-    { ...batch, batchId: "batch-2" },
-    { ...batch, sealKey: "x".repeat(43) },
-    {
-      ...batch,
-      items: [
-        ...batch.items,
-        request(3, "/operations/accounts.delete", '{"input":{"account":1}}'),
+        ...approval.items,
+        {
+          index: 3,
+          operation: "accounts.delete",
+          input: { input: { account: 1 } },
+        },
       ],
     },
   ])
     refused(
-      () =>
-        passkeys.approve(changed.batchId, applyStatement(changed), approval),
+      () => passkeys.approve(changed.id, of(changed), signed),
       /something else/,
     );
-  assert.equal(passkeys.approve("batch-1", statement, approval), "start");
-  // A restart picks the same batch up again with no second prompt.
-  assert.equal(passkeys.approve("batch-1", statement, approval), "resume");
-  // Another statement for the same batch, even one the owner signed, isn't it.
+  refused(
+    () =>
+      passkeys.approve("batch-2", of({ ...approval, id: "batch-2" }), signed),
+    /something else/,
+  );
+  assert.equal(passkeys.approve("batch-1", statement, signed), "start");
+  // A restart picks the same approval up again with no second prompt.
+  assert.equal(passkeys.approve("batch-1", statement, signed), "resume");
+  // Another statement for the same approval, even one the owner signed, isn't it.
   const other = {
-    ...batch,
+    ...approval,
     expiresAt: new Date(Date.now() + 4 * 60_000).toISOString(),
   };
-  const otherApproval = {
-    ...phone.sign(applyStatement(other)),
-    expiresAt: other.expiresAt,
-  };
+  const otherSigned = { ...phone.sign(of(other)), expiresAt: other.expiresAt };
   refused(
-    () => passkeys.approve("batch-1", applyStatement(other), otherApproval),
-    /approved for something else/,
+    () => passkeys.approve("batch-1", of(other), otherSigned),
+    /signed for something else/,
   );
-  // Once finished it can only report again; the runner sends nothing more.
-  passkeys.finish("batch-1", statement);
-  assert.equal(passkeys.approve("batch-1", statement, approval), "finished");
+  // Once finished it can only report again; the runner runs nothing more.
+  passkeys.finish("batch-1", statement, expiresAt);
+  assert.equal(passkeys.approve("batch-1", statement, signed), "finished");
   refused(
-    () => passkeys.approve("batch-1", applyStatement(other), otherApproval),
+    () => passkeys.approve("batch-1", of(other), otherSigned),
     /already ran/,
   );
   // An approval that waited too long never starts.
   const late = {
-    ...batch,
-    batchId: "batch-3",
+    ...approval,
+    id: "batch-3",
     expiresAt: new Date(Date.now() - 1).toISOString(),
   };
   refused(
     () =>
-      passkeys.approve("batch-3", applyStatement(late), {
-        ...phone.sign(applyStatement(late)),
+      passkeys.approve("batch-3", of(late), {
+        ...phone.sign(of(late)),
         expiresAt: late.expiresAt,
       }),
     /expired/,
   );
   // From another origin, such as a preview, it's refused.
-  const fresh = { ...batch, batchId: "batch-4" };
+  const fresh = { ...approval, id: "batch-4" };
   refused(
     () =>
-      passkeys.approve("batch-4", applyStatement(fresh), {
-        ...phone.sign(applyStatement(fresh), {
+      passkeys.approve("batch-4", of(fresh), {
+        ...phone.sign(of(fresh), {
           origin: "https://s-1-p-3000.preview.example.com",
         }),
         expiresAt,
       }),
     /not the workbench/,
   );
+});
+
+test("a used approval is remembered until it can't run again, and apply/2 batches are forgotten", (t) => {
+  const { directory, passkeys } = setup(t);
+  const phone = softwarePasskey(origin);
+  enroll(passkeys, phone);
+  const journal = resolve(directory, "passkeys", "journal.json");
+  const read = () => JSON.parse(readFileSync(journal, "utf8"));
+  const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  const approval: JobApproval = {
+    id: "a",
+    kind: "write",
+    connectionId: "ops-app:p",
+    resourceId: "app",
+    address: "https://app.example.com/ops",
+    items: [
+      { index: 0, operation: "settings.set", input: { input: { x: 1 } } },
+    ],
+    expiresAt,
+    assertion: {} as any,
+  };
+  const statement = statementOf(approval);
+  passkeys.approve("a", statement, { ...phone.sign(statement), expiresAt });
+  const kept = Date.parse(read()["approval:a"].keepUntil);
+  // Seven days past its expiry: as long as apps keep an idempotency key.
+  assert.equal(kept, Date.parse(expiresAt) + 7 * 24 * 3600_000);
+  // An entry from before workbench-approve/1 goes on the next read.
+  writeFileSync(
+    journal,
+    JSON.stringify({
+      ...read(),
+      "batch:old": {
+        state: "finished",
+        statement: "x",
+        keepUntil: new Date(Date.now() + 300 * 24 * 3600_000).toISOString(),
+      },
+    }),
+  );
+  passkeys.finish("a", statement, expiresAt);
+  assert.deepEqual(
+    Object.keys(read()).filter((k) => !k.startsWith("passkey:")),
+    ["approval:a"],
+  );
+  assert.equal(read()["approval:a"].state, "finished");
 });
 
 test("the application can't pick an owner with no passkeys to enroll one of its own", (t) => {
@@ -368,19 +413,23 @@ test("the application can't pick an owner with no passkeys to enroll one of its 
     outcome.passkeys.map((p) => p.credentialId),
     [phone.credentialId],
   );
-  // Nor can it approve a batch with a passkey it never got enrolled.
+  // Nor can it approve writes with a passkey it never got enrolled.
   const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-  const statement = applyStatement({
-    batchId: "b",
-    baseUrl: "https://app.example.com/ops",
+  const statement = statementOf({
+    id: "b",
+    kind: "queue",
+    connectionId: "ops-app:p",
+    resourceId: "app",
+    address: "https://app.example.com/ops",
     items: [
       {
         index: 0,
-        path: "/queues/q/items/i/actions/merge",
-        bdh: bodyHash("{}"),
+        operation: "decide",
+        input: { queue: "q", item: "i", action: "merge" },
       },
     ],
     expiresAt,
+    assertion: {} as any,
   });
   refused(
     () =>

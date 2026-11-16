@@ -5,7 +5,8 @@
 //
 // Who is calling (the principal) is the authenticated owner's id, which the
 // host passes as the first argument of every owner call; an agent's calls also
-// name its session (`proposedBy`, `requestedBy`).
+// name its work, as the host's opaque origin (`proposedBy`) or its session
+// (`requestedBy`).
 import { randomUUID } from "node:crypto";
 import { ensure } from "../../contract/errors.ts";
 import type { ConnectionTables } from "../../contract/connections.ts";
@@ -80,12 +81,17 @@ export interface Sessions {
       origin?: HostOrigin;
     },
   ): { id: string };
-  /** Tells a Workspace session the outcome of work it started. */
+  /**
+   * Tells the work that proposed something its outcome, where that work
+   * hears back (a Workspace session does); asked for at `requestedAt`.
+   */
   report(
     ownerId: string,
-    origin: { sessionId: string; requestedAt?: string },
+    to: { origin: HostOrigin; requestedAt?: string },
     outcome: string,
   ): void;
+  /** The session an origin's work runs in, to link to it. */
+  sessionOf(origin: HostOrigin): string | undefined;
 }
 export interface Ports {
   storage: Storage;

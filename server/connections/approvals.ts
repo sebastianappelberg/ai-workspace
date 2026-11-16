@@ -9,14 +9,14 @@ import {
   type ApprovalView,
 } from "../../contract/approvals.ts";
 import {
-  batchView,
-  type BatchStatus,
-  type OpsBatchView,
+  connectionApprovalView,
+  type ConnectionApprovalStatus,
+  type ConnectionApprovalView,
 } from "../../contract/operations.ts";
 import type { Storage } from "./ports.ts";
 import type { OperationsBatches } from "./batches.ts";
 
-const statuses: Record<BatchStatus, ApprovalStatus> = {
+const statuses: Record<ConnectionApprovalStatus, ApprovalStatus> = {
   proposed: "pending",
   approved: "applying",
   running: "applying",
@@ -26,14 +26,18 @@ const statuses: Record<BatchStatus, ApprovalStatus> = {
   discarded: "discarded",
   expired: "expired",
 };
-const finished = new Set<BatchStatus>(["done", "partial", "failed"]);
+const finished = new Set<ConnectionApprovalStatus>([
+  "done",
+  "partial",
+  "failed",
+]);
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`;
 
-/** A batch as the inbox shows it. */
-export function batchApproval(b: OpsBatchView): ApprovalView {
+/** An approval as the inbox shows it. */
+export function batchApproval(b: ConnectionApprovalView): ApprovalView {
   const sent = b.items.filter((item) => item.action !== "leave");
-  const write = b.kind === "operations";
+  const write = b.kind === "write";
   // A write whose outcome nobody knows is the owner's to resolve, however the
   // batch ended: a recovered batch can fail after one was sent.
   const status =
@@ -51,14 +55,14 @@ export function batchApproval(b: OpsBatchView): ApprovalView {
   return {
     id: b.id,
     provider: "connections",
-    kind: write ? "write" : "queue",
+    kind: b.kind,
     title: write
       ? sent.length === 1
         ? `${sent[0].title} on ${b.resourceName}`
         : `${plural(sent.length, "operation")} on ${b.resourceName}`
       : `${plural(sent.length, "decision")} on ${b.queueTitle} in ${b.resourceName}`,
     projectId: b.projectId,
-    ...(b.proposedBy.kind !== "owner" && { proposedBy: b.proposedBy }),
+    ...(b.proposedBy && { proposedBy: b.proposedBy }),
     status,
     needs: "passkey",
     items: sent.map((item) => ({
@@ -75,8 +79,8 @@ export function batchApproval(b: OpsBatchView): ApprovalView {
   };
 }
 
-const open: BatchStatus[] = ["proposed", "approved", "running"];
-const decided: BatchStatus[] = [
+const open: ConnectionApprovalStatus[] = ["proposed", "approved", "running"];
+const decided: ConnectionApprovalStatus[] = [
   "proposed", // past its expiry, which only reading it records
   "done",
   "partial",
@@ -90,12 +94,12 @@ export function createConnectionApprovals(
   batches: Pick<OperationsBatches, "discard">,
 ): ApprovalProvider {
   const owned = (owner: string, id: string) => {
-    const b = storage.get("opsBatches", id);
+    const b = storage.get("approvals", id);
     return b && b.ownerId === owner ? b : undefined;
   };
   return {
     list(owner, filter: ApprovalFilter = {}) {
-      const all = storage.all("opsBatches", {
+      const all = storage.all("approvals", {
         ownerId: owner,
         ...(filter.projectId && { projectId: filter.projectId }),
         ...(filter.status && {
@@ -103,13 +107,13 @@ export function createConnectionApprovals(
         }),
       });
       return approvalPage(
-        all.map((b) => batchApproval(batchView(b))),
+        all.map((b) => batchApproval(connectionApprovalView(b))),
         filter,
       );
     },
     get(owner, id) {
       const b = owned(owner, id);
-      return b && batchApproval(batchView(b));
+      return b && batchApproval(connectionApprovalView(b));
     },
     discard: (owner, id) => batchApproval(batches.discard(owner, id)),
   };

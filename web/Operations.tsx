@@ -869,9 +869,9 @@ export function Operations({
   const primary = overview?.production?.primaryHost;
   const shown = views.includes(showing as never) ? showing : "overview";
   const queueBatches =
-    overview?.batches.filter((b) => b.kind !== "operations") ?? [];
+    overview?.batches.filter((b) => b.kind !== "write") ?? [];
   const actionBatches =
-    overview?.batches.filter((b) => b.kind === "operations") ?? [];
+    overview?.batches.filter((b) => b.kind === "write") ?? [];
   const waitingQueues = queueBatches.filter(
     (b) => b.status === "proposed",
   ).length;

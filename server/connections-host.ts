@@ -4,7 +4,12 @@
 import type { Domain } from "./domain.ts";
 import type { Store } from "./store.ts";
 import type { Ports, ProjectRef } from "./connections/index.ts";
-import type { Model, Origin, Project } from "../shared/types.ts";
+import {
+  workspaceVia,
+  type Model,
+  type Origin,
+  type Project,
+} from "../shared/types.ts";
 
 const ref = (p: Project): ProjectRef => ({
   id: p.id,
@@ -53,8 +58,16 @@ export function connectionsHost(store: Store, domain: Domain): Ports {
           ...(model !== undefined && { model: model as Model }),
           ...(origin && { origin: origin as Origin }),
         }),
-      report: (ownerId, origin, outcome) =>
-        domain.reportToWorkspace(ownerId, origin, outcome),
+      report(ownerId, { origin, requestedAt }, outcome) {
+        const via = workspaceVia(origin as Origin);
+        if (via)
+          domain.reportToWorkspace(
+            ownerId,
+            { sessionId: via.sessionId, requestedAt },
+            outcome,
+          );
+      },
+      sessionOf: (origin) => workspaceVia(origin as Origin)?.sessionId,
     },
   };
 }
