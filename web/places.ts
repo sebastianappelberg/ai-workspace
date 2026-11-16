@@ -2,6 +2,10 @@
  * Back and forward through the owner's recent moves, on the browser's own
  * history: each session opened and each panel, result or file shown in it is
  * an entry. The address never changes; an entry's state is the place.
+ *
+ * The app installed on an iPhone keeps a single entry instead: there iOS
+ * gives the screen's left edge to going back as soon as there is an entry to
+ * go back to, and the owner wants that swipe to open the drawer.
  */
 export type Place = {
   /** Unset on the overview and on a project's page. */
@@ -24,6 +28,11 @@ const fields = [
   "file",
   "mobile",
 ] as const;
+/** The app opened from an iPhone or iPad home screen, which has no Back
+ *  button; Android's installed app keeps history for its Back. */
+export const iosApp =
+  typeof navigator !== "undefined" &&
+  (navigator as { standalone?: boolean }).standalone === true;
 const same = (a: Place, b: Place) => fields.every((f) => a[f] === b[f]);
 /** The place of the current history entry, unless the app has not set one. */
 export const currentPlace = (): Place | undefined => history.state?.place;
@@ -45,7 +54,7 @@ const placeKey = (place: Place) =>
 export function visit(place: Place) {
   const current = currentPlace();
   if (current && same(current, place)) return;
-  if (!current) return replacePlace(place);
+  if (!current || iosApp) return replacePlace(place);
   if (current.session !== place.session || current.project !== place.project) {
     lastMove = { place: undefined, at: 0 };
     return history.pushState({ place }, "");

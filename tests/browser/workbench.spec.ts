@@ -33,6 +33,60 @@ async function scrollTo(scroller: Locator, top?: number) {
   );
 }
 
+/**
+ * Drags one finger from `from` to `to` in eight steps, as a phone sends it,
+ * and lifts it unless told to hold.
+ */
+async function touchSwipe(
+  page: Page,
+  from: [number, number],
+  to: [number, number],
+  release = true,
+) {
+  const cdp = await page.context().newCDPSession(page);
+  const point = ([x, y]: [number, number]) => [{ x, y }];
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: point(from),
+  });
+  for (let i = 1; i <= 8; i++)
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: point([
+        from[0] + ((to[0] - from[0]) * i) / 8,
+        from[1] + ((to[1] - from[1]) * i) / 8,
+      ]),
+    });
+  if (release)
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+  return cdp;
+}
+
+/**
+ * Lands a second finger at `at` while the first, held after `touchSwipe`,
+ * stays at `held`, then lifts both.
+ */
+async function secondFinger(
+  cdp: Awaited<ReturnType<typeof touchSwipe>>,
+  held: [number, number],
+  at: [number, number],
+) {
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [
+      { x: held[0], y: held[1], id: 0 },
+      { x: at[0], y: at[1], id: 1 },
+    ],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+}
+
 async function connectRepositoryAccount(
   request: APIRequestContext,
   origin: string,
@@ -2768,6 +2822,142 @@ test.describe("phone new session", () => {
     const wide = (await page.locator(".wide-fixture").boundingBox())!;
     await swipe([wide.x + 40, wide.y + 100], [wide.x + 300, wide.y + 100]);
     await expect(nav).toBeHidden();
+  });
+
+  /** Opens the garden session on a phone, returning how many history
+   *  entries there were before. */
+  async function openGarden(page: Page) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await openLauncher(page);
+    const before = await page.evaluate(() => history.length);
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    await expect(
+      page.getByRole("heading", { name: "Explore a better garden planner" }),
+    ).toBeVisible();
+    return before;
+  }
+
+  test("a swipe from the screen's edge is left to the system's Back", async ({
+    page,
+  }) => {
+    // In a browser, Safari and Android go back from the edges.
+    const before = await openGarden(page);
+    await expect
+      .poll(() => page.evaluate(() => history.length))
+      .toBeGreaterThan(before);
+    const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+    await touchSwipe(page, [5, 400], [250, 400]);
+    await expect(nav).toBeHidden();
+    await touchSwipe(page, [385, 400], [150, 400]);
+    await expect(nav).toBeHidden();
+    // A second finger interrupts a swipe, which goes back where it was.
+    const cdp = await touchSwipe(page, [60, 400], [200, 400], false);
+    await expect(page.locator(".sidebar")).toHaveClass(/dragging/);
+    await secondFinger(cdp, [200, 400], [300, 600]);
+    await expect(page.locator(".sidebar")).not.toHaveClass(/dragging/);
+    await expect(nav).toBeHidden();
+    await touchSwipe(page, [60, 400], [250, 400]);
+    await expect(nav).toBeVisible();
+  });
+
+  test("the iPhone app keeps no history, so a swipe from the edge opens the drawer", async ({
+    page,
+  }) => {
+    // With no entry to go back to, iOS offers no Back swipe in the app.
+    await page.addInitScript(() =>
+      Object.defineProperty(Navigator.prototype, "standalone", {
+        get: () => true,
+      }),
+    );
+    const before = await openGarden(page);
+    const artifacts = page.getByRole("tab", { name: "Artifacts", exact: true });
+    await artifacts.tap();
+    await expect(artifacts).toHaveAttribute("aria-selected", "true");
+    expect(await page.evaluate(() => history.length)).toBe(before);
+    expect(
+      await page.evaluate(() => history.state?.place?.session),
+    ).toBeTruthy();
+    await touchSwipe(page, [5, 400], [250, 400]);
+    await expect(
+      page.getByRole("navigation", { name: "Projects and sessions" }),
+    ).toBeVisible();
+  });
+
+  test("on a phone a swipe right in Settings goes back to its categories and then out of it", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await loaded(page);
+    await page.getByRole("button", { name: "Open menu", exact: true }).tap();
+    await page.getByRole("button", { name: "Settings", exact: true }).tap();
+    const dialog = page.getByRole("dialog");
+    const list = dialog.getByRole("tablist", { name: "Settings categories" });
+    const back = dialog.getByRole("button", { name: "All settings" });
+    const openAccounts = async () => {
+      await dialog.getByRole("tab", { name: "Accounts" }).tap();
+      await expect(list).toBeHidden();
+      await expect(back).toBeVisible();
+    };
+    // Swipes start on the category's text, clear of its fields.
+    const text = async () => {
+      const box = (await dialog
+        .locator(".settings-panel h3:visible")
+        .first()
+        .boundingBox())!;
+      return [box.x + 20, box.y + box.height / 2] as [number, number];
+    };
+    await openAccounts();
+    // The category follows the finger over the list beneath, and let go
+    // slowly short of the way, it springs back.
+    let [x, y] = await text();
+    const cdp = await touchSwipe(page, [x, y], [x + 100, y], false);
+    await expect(list).toBeVisible();
+    await page.waitForTimeout(500);
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+    await expect(list).toBeHidden();
+    await expect(back).toBeVisible();
+    // A second finger interrupts it, and it slides back into place.
+    const held = await touchSwipe(page, [x, y], [x + 120, y], false);
+    await expect(list).toBeVisible();
+    await secondFinger(held, [x + 120, y], [x, y + 200]);
+    await expect(list).toBeHidden();
+    await expect
+      .poll(() =>
+        dialog.locator(".settings-panel").evaluate((el) => el.style.transform),
+      )
+      .toBe("");
+    await expect(dialog.locator(".settings-form")).not.toHaveClass(
+      /swiping-back/,
+    );
+    // Farther, it goes back to the list.
+    await touchSwipe(page, [x, y], [x + 250, y]);
+    await expect(back).toBeHidden();
+    await expect(list).toBeVisible();
+    // Android's Back, which cancels the dialog, steps back before closing.
+    await openAccounts();
+    const androidBack = () =>
+      dialog.evaluate((el) =>
+        el.dispatchEvent(new Event("cancel", { cancelable: true })),
+      );
+    await androidBack();
+    await expect(list).toBeVisible();
+    await expect(dialog).toBeVisible();
+    await androidBack();
+    await expect(dialog).toBeHidden();
+    await page.getByRole("button", { name: "Open menu", exact: true }).tap();
+    await page.getByRole("button", { name: "Settings", exact: true }).tap();
+    await expect(list).toBeVisible();
+    // On the list, a swipe takes Settings away.
+    await touchSwipe(page, [100, 300], [350, 300]);
+    await expect(dialog).toBeHidden();
   });
 
   test("dragging in the open drawer scrolls its list, never the page behind it", async ({

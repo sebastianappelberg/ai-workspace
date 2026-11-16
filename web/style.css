@@ -4357,6 +4357,24 @@ button.link {
     background: none;
     font-weight: 500;
   }
+  /* Swiping back slides the category off the list of categories beneath. */
+  .settings-dialog {
+    overflow: hidden;
+  }
+  .settings-form.swiping-back {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .settings-form.swiping-back .settings-nav {
+    display: flex;
+    grid-area: 1 / 1;
+  }
+  .settings-form.swiping-back .settings-panel {
+    grid-area: 1 / 1;
+    position: relative;
+    z-index: 1;
+    background: var(--surface);
+    box-shadow: -12px 0 24px var(--shadow);
+  }
   .settings-panel > .settings-back {
     display: inline-flex;
     align-items: center;

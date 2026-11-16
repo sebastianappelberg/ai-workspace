@@ -131,6 +131,7 @@ import {
   visit,
   type Place,
 } from "./places.ts";
+import { closeWatcher, reducedMotion, swipeTracker } from "./swipe.ts";
 import { api, ApiError, Icon } from "./ui.tsx";
 import { createRefresher, type Parts } from "./refresh.ts";
 import {
@@ -485,9 +486,14 @@ function Modal({
   children,
   className,
   focusField = true,
+  onBack,
 }: {
   title: string;
   onClose: () => void;
+  /** Steps back within the dialog for Android's Back, which cancels it,
+   *  returning whether it did; otherwise Back closes it. The Escape key
+   *  always closes a dialog. */
+  onBack?: () => boolean;
   children: ReactNode;
   className?: string;
   /** Starts a desktop in a text field; Settings starts on the dialog itself. */
@@ -538,7 +544,7 @@ function Modal({
       tabIndex={-1}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        if (!onBack?.()) onClose();
       }}
       onClick={(e) => {
         if (e.target === ref.current) onClose();
@@ -694,29 +700,11 @@ function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
     };
   }, [workspace]);
 }
-/** Whether a sideways swipe from this element belongs to it, not the drawer. */
-function ownsSwipe(target: EventTarget | null) {
-  if (!(target instanceof Element)) return false;
-  if (
-    target.closest(
-      "input, textarea, select, [contenteditable], .xterm, .cm-editor",
-    )
-  )
-    return true;
-  // Code blocks, tables, diffs and tab rows scroll sideways under the finger.
-  for (let el: Element | null = target; el; el = el.parentElement) {
-    if (el.scrollWidth > el.clientWidth + 1) {
-      const overflow = getComputedStyle(el).overflowX;
-      if (overflow === "auto" || overflow === "scroll") return true;
-    }
-  }
-  return false;
-}
 /**
  * On phones a sideways swipe anywhere opens the drawer, which follows the
- * finger, and a swipe back closes it. It cannot be an edge swipe: Safari and
- * Android's gesture navigation keep the screen edge for going back. The
- * backdrop dims as far as the drawer is open.
+ * finger, and a swipe back closes it. The screen's edges stay the system's
+ * Back where there is one (see swipe.ts). The backdrop dims as far as the
+ * drawer is open.
  */
 function useDrawerSwipe(
   drawer: RefObject<HTMLElement | null>,
@@ -729,9 +717,6 @@ function useDrawerSwipe(
     const node = drawer.current,
       shade = backdrop.current;
     if (!enabled || !node || !shade) return;
-    let swipe:
-      | { x: number; y: number; at: number; dx: number; dragging: boolean }
-      | undefined;
     // Open, only its session list scrolls. Safari moves the page behind the
     // drawer for a drag anywhere else, or one the list can't follow, being
     // too short or already at that end, so such a drag scrolls nothing.
@@ -750,14 +735,34 @@ function useDrawerSwipe(
     const offset = (dx: number) =>
       Math.min(0, Math.max(-width(), open ? dx : dx - width()));
     const settle = () => {
-      swipe = undefined;
       node.classList.remove("dragging");
       node.style.transform = "";
       shade.classList.remove("dragging");
       shade.style.opacity = "";
     };
+    const swipe = swipeTracker({
+      // Closed, it opens from the page; open, it closes from itself or the backdrop.
+      side: (e) =>
+        open
+          ? -1
+          : node.contains(e.target as Node) ||
+              document.querySelector("dialog[open]")
+            ? undefined
+            : 1,
+      width,
+      follow: (dx) => {
+        node.classList.add("dragging");
+        shade.classList.add("dragging");
+        const x = offset(dx);
+        node.style.transform = `translateX(${x}px)`;
+        shade.style.opacity = String(1 + x / width());
+      },
+      release: (done) => {
+        settle();
+        if (done) setOpen(!open);
+      },
+    });
     const start = (e: TouchEvent) => {
-      swipe = undefined;
       const list = node.querySelector("nav");
       held = open
         ? {
@@ -765,65 +770,22 @@ function useDrawerSwipe(
             list: list?.contains(e.target as Node) ? list : undefined,
           }
         : undefined;
-      if (e.touches.length !== 1 || ownsSwipe(e.target)) return;
-      if (String(getSelection() || "")) return;
-      // Closed, it opens from the page; open, it closes from itself or the backdrop.
-      if (
-        !open &&
-        (node.contains(e.target as Node) ||
-          document.querySelector("dialog[open]"))
-      )
-        return;
-      const t = e.touches[0];
-      swipe = {
-        x: t.clientX,
-        y: t.clientY,
-        at: e.timeStamp,
-        dx: 0,
-        dragging: false,
-      };
+      swipe.start(e);
     };
     const move = (e: TouchEvent) => {
       if (holds(e)) e.preventDefault();
-      if (!swipe) return;
-      const t = e.touches[0],
-        dx = t.clientX - swipe.x,
-        dy = t.clientY - swipe.y;
-      if (!swipe.dragging) {
-        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-        // Only a clearly sideways move toward the drawer's next state is a swipe.
-        if (Math.abs(dx) < 1.5 * Math.abs(dy) || (open ? dx > 0 : dx < 0)) {
-          swipe = undefined;
-          return;
-        }
-        swipe.dragging = true;
-        node.classList.add("dragging");
-        shade.classList.add("dragging");
-      }
-      e.preventDefault();
-      swipe.dx = dx;
-      const x = offset(dx);
-      node.style.transform = `translateX(${x}px)`;
-      shade.style.opacity = String(1 + x / width());
-    };
-    const end = (e: TouchEvent) => {
-      if (!swipe?.dragging) return (swipe = undefined);
-      const { dx, at } = swipe,
-        speed = dx / Math.max(1, e.timeStamp - at);
-      settle();
-      const far = Math.abs(dx) > width() * 0.4 || Math.abs(speed) > 0.5;
-      setOpen(far ? !open : open);
+      swipe.move(e);
     };
     document.addEventListener("touchstart", start, { passive: true });
     document.addEventListener("touchmove", move, { passive: false });
-    document.addEventListener("touchend", end);
-    document.addEventListener("touchcancel", settle);
+    document.addEventListener("touchend", swipe.end);
+    document.addEventListener("touchcancel", swipe.cancel);
     return () => {
       settle();
       document.removeEventListener("touchstart", start);
       document.removeEventListener("touchmove", move);
-      document.removeEventListener("touchend", end);
-      document.removeEventListener("touchcancel", settle);
+      document.removeEventListener("touchend", swipe.end);
+      document.removeEventListener("touchcancel", swipe.cancel);
     };
   }, [drawer, backdrop, enabled, open, setOpen]);
 }
@@ -1346,7 +1308,12 @@ export default function App() {
       if (e.key === "Escape") setNavOpen(false);
     };
     window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
+    // Android's Back closes the open drawer rather than leaving the place.
+    const watcher = closeWatcher(() => setNavOpen(false));
+    return () => {
+      window.removeEventListener("keydown", key);
+      watcher?.destroy();
+    };
   }, [navOpen]);
   async function action(fn: () => Promise<unknown>) {
     setError("");
@@ -3849,6 +3816,74 @@ const settingsCategories = [
   { id: "system", name: "System" },
 ] as const;
 type SettingsCategory = (typeof settingsCategories)[number]["id"];
+/**
+ * On a phone a swipe right anywhere in Settings goes back, following the
+ * finger: a category slides off the list of categories beneath it, and the
+ * list off the dimmed page. Runs before paint, so a finished swipe's page
+ * stays where the finger left it until the next one replaces it.
+ */
+function useSettingsSwipe(
+  form: RefObject<HTMLFormElement | null>,
+  category: SettingsCategory | undefined,
+  setCategory: (category: SettingsCategory | undefined) => void,
+  onClose: () => void,
+) {
+  // The page refreshing mid-swipe gives a new close, which mustn't restart it.
+  const close = useRef(onClose);
+  close.current = onClose;
+  useLayoutEffect(() => {
+    const node = form.current,
+      dialog = node?.closest("dialog"),
+      panel = node?.querySelector<HTMLElement>(".settings-panel");
+    if (!node || !dialog || !panel) return;
+    // What slides: the category over the list, or Settings over the page.
+    const page = category ? panel : dialog;
+    const width = () => page.getBoundingClientRect().width;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = () => {
+      clearTimeout(timer);
+      node.classList.remove("swiping-back");
+      page.style.transform = "";
+      page.style.transition = "";
+    };
+    const slide = (x: number) => {
+      page.style.transform = x ? `translateX(${x}px)` : "";
+    };
+    const swipe = swipeTracker({
+      side: () => (narrowScreen.matches ? 1 : undefined),
+      width,
+      follow: (dx) => {
+        clearTimeout(timer);
+        if (category) node.classList.add("swiping-back");
+        page.style.transition = "none";
+        slide(Math.max(0, dx));
+      },
+      release: (done) => {
+        const finish = () =>
+          done
+            ? category
+              ? setCategory(undefined)
+              : close.current()
+            : settle();
+        if (reducedMotion()) return finish();
+        page.style.transition = "transform 0.2s ease";
+        slide(done ? width() : 0);
+        timer = setTimeout(finish, 200);
+      },
+    });
+    dialog.addEventListener("touchstart", swipe.start, { passive: true });
+    dialog.addEventListener("touchmove", swipe.move, { passive: false });
+    dialog.addEventListener("touchend", swipe.end);
+    dialog.addEventListener("touchcancel", swipe.cancel);
+    return () => {
+      settle();
+      dialog.removeEventListener("touchstart", swipe.start);
+      dialog.removeEventListener("touchmove", swipe.move);
+      dialog.removeEventListener("touchend", swipe.end);
+      dialog.removeEventListener("touchcancel", swipe.cancel);
+    };
+  }, [form, category, setCategory]);
+}
 function SettingsDialog({
   state,
   onClose,
@@ -3871,6 +3906,8 @@ function SettingsDialog({
     [category, setCategory] = useState<SettingsCategory | undefined>(() =>
       narrowScreen.matches ? undefined : "accounts",
     );
+  const form = useRef<HTMLFormElement>(null);
+  useSettingsSwipe(form, category, setCategory, onClose);
   const tabsId = useId();
   const githubInProgress = [
     "connecting",
@@ -3898,10 +3935,17 @@ function SettingsDialog({
     <Modal
       title="Settings"
       onClose={onClose}
+      // A phone's Back goes from a category to the list before closing.
+      onBack={() => {
+        if (!narrowScreen.matches || !category) return false;
+        setCategory(undefined);
+        return true;
+      }}
       className="settings-dialog"
       focusField={false}
     >
       <form
+        ref={form}
         className={`settings-form ${category ? "showing-category" : ""}`}
         onSubmit={(e) => {
           e.preventDefault();
