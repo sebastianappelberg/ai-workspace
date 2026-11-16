@@ -3895,9 +3895,11 @@ const settingsCategories = [
 type SettingsCategory = (typeof settingsCategories)[number]["id"];
 /**
  * On a phone a swipe right anywhere in Settings goes back, following the
- * finger: a category slides off the list of categories beneath it, and the
- * list off the dimmed page. Runs before paint, so a finished swipe's page
- * stays where the finger left it until the next one replaces it.
+ * finger: a category page, header and all, slides off the list of categories
+ * beneath, which comes in from a little to the left and brightens as it
+ * does, and the list slides off the dimmed page. Runs before paint, so a
+ * finished swipe's page stays where the finger left it until the next one
+ * replaces it.
  */
 function useSettingsSwipe(
   form: RefObject<HTMLFormElement | null>,
@@ -3915,16 +3917,38 @@ function useSettingsSwipe(
     if (!node || !dialog || !panel) return;
     // What slides: the category over the list, or Settings over the page.
     const page = category ? panel : dialog;
+    // What a category uncovers: Settings' header and its list, shaded.
+    const beneath = category
+      ? [
+          dialog.querySelector<HTMLElement>(":scope > header"),
+          node.querySelector<HTMLElement>(".settings-nav"),
+        ].filter((el): el is HTMLElement => !!el)
+      : [];
+    const shade = category
+      ? node.querySelector<HTMLElement>(".settings-dim")
+      : null;
+    const moving = [page, ...beneath, ...(shade ? [shade] : [])];
     const width = () => page.getBoundingClientRect().width;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const settle = () => {
       clearTimeout(timer);
       node.classList.remove("swiping-back");
-      page.style.transform = "";
-      page.style.transition = "";
+      for (const el of moving) {
+        el.style.transform = "";
+        el.style.opacity = "";
+        el.style.transition = "";
+      }
     };
+    /** The page x from where it rests, which is part of the way back. */
     const slide = (x: number) => {
       page.style.transform = x ? `translateX(${x}px)` : "";
+      if (!category) return;
+      const left = 1 - x / width();
+      for (const el of beneath)
+        el.style.transform = left
+          ? `translateX(${-0.3 * left * width()}px)`
+          : "";
+      if (shade) shade.style.opacity = String(left);
     };
     const swipe = swipeTracker({
       side: () => (narrowScreen.matches ? 1 : undefined),
@@ -3932,7 +3956,7 @@ function useSettingsSwipe(
       follow: (dx) => {
         clearTimeout(timer);
         if (category) node.classList.add("swiping-back");
-        page.style.transition = "none";
+        for (const el of moving) el.style.transition = "none";
         slide(Math.max(0, dx));
       },
       release: (done) => {
@@ -3943,7 +3967,8 @@ function useSettingsSwipe(
               : close.current()
             : settle();
         if (reducedMotion()) return finish();
-        page.style.transition = "transform 0.2s ease";
+        for (const el of moving)
+          el.style.transition = "transform 0.2s ease, opacity 0.2s ease";
         slide(done ? width() : 0);
         timer = setTimeout(finish, 200);
       },
@@ -4087,20 +4112,32 @@ function SettingsDialog({
             </button>
           ))}
         </nav>
+        <div className="settings-dim" aria-hidden="true" />
         <div
           className="settings-panel"
           role="tabpanel"
           id={`${tabsId}-panel`}
           aria-labelledby={category && `${tabsId}-${category}`}
         >
-          {/* A phone shows one category at a time, with a way back to the list. */}
-          <button
-            type="button"
-            className="settings-back"
-            onClick={() => setCategory(undefined)}
-          >
-            <Icon icon={ChevronLeft} /> All settings
-          </button>
+          {/* A phone shows one category at a time as a page of its own, whose
+              header goes with it when it slides back to the list. */}
+          <header className="settings-page-header">
+            <button
+              type="button"
+              className="settings-back"
+              onClick={() => setCategory(undefined)}
+            >
+              <Icon icon={ChevronLeft} /> Settings
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Close dialog"
+              onClick={onClose}
+            >
+              <Icon icon={X} />
+            </button>
+          </header>
           {/* Every category stays mounted, so edits survive a look at another. */}
           <div hidden={category !== "accounts"}>
             <SubscriptionSettings state={state} action={action} />

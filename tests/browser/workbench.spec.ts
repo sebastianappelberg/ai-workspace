@@ -2897,7 +2897,7 @@ test.describe("phone new session", () => {
     await page.getByRole("button", { name: "Settings", exact: true }).tap();
     const dialog = page.getByRole("dialog");
     const list = dialog.getByRole("tablist", { name: "Settings categories" });
-    const back = dialog.getByRole("button", { name: "All settings" });
+    const back = dialog.getByRole("button", { name: "Settings", exact: true });
     const openAccounts = async () => {
       await dialog.getByRole("tab", { name: "Accounts" }).tap();
       await expect(list).toBeHidden();
@@ -2911,12 +2911,37 @@ test.describe("phone new session", () => {
         .boundingBox())!;
       return [box.x + 20, box.y + box.height / 2] as [number, number];
     };
+    const settingsTitle = page.locator(".settings-dialog > header h2");
+    const titleBox = (await settingsTitle.boundingBox())!;
     await openAccounts();
-    // The category follows the finger over the list beneath, and let go
-    // slowly short of the way, it springs back.
+    // A category is a page of its own, whose header hides Settings' own. Its
+    // way back reads as that title, in the same place, with a chevron.
+    await expect(settingsTitle).toBeHidden();
+    const backBox = (await back.boundingBox())!;
+    expect(backBox.x + backBox.width).toBeCloseTo(
+      titleBox.x + titleBox.width,
+      0,
+    );
+    expect(backBox.y + backBox.height / 2).toBeCloseTo(
+      titleBox.y + titleBox.height / 2,
+      0,
+    );
+    // The category, header and all, follows the finger over the list
+    // beneath, which comes in from the left, dimmed; and let go slowly
+    // short of the way, it springs back.
     let [x, y] = await text();
     const cdp = await touchSwipe(page, [x, y], [x + 100, y], false);
     await expect(list).toBeVisible();
+    await expect(settingsTitle).toBeVisible();
+    expect((await back.boundingBox())!.x - backBox.x).toBeCloseTo(100, 0);
+    expect(await list.evaluate((el) => el.style.transform)).toMatch(
+      /^translateX\(-\d/,
+    );
+    const dim = Number(
+      await dialog.locator(".settings-dim").evaluate((el) => el.style.opacity),
+    );
+    expect(dim).toBeGreaterThan(0);
+    expect(dim).toBeLessThan(1);
     await page.waitForTimeout(500);
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchEnd",
@@ -2924,6 +2949,7 @@ test.describe("phone new session", () => {
     });
     await expect(list).toBeHidden();
     await expect(back).toBeVisible();
+    await expect(settingsTitle).toBeHidden();
     // A second finger interrupts it, and it slides back into place.
     const held = await touchSwipe(page, [x, y], [x + 120, y], false);
     await expect(list).toBeVisible();
@@ -2934,6 +2960,11 @@ test.describe("phone new session", () => {
         dialog.locator(".settings-panel").evaluate((el) => el.style.transform),
       )
       .toBe("");
+    expect(
+      await dialog
+        .locator(".settings-nav")
+        .evaluate((el) => el.style.transform),
+    ).toBe("");
     await expect(dialog.locator(".settings-form")).not.toHaveClass(
       /swiping-back/,
     );
@@ -8201,7 +8232,7 @@ test("a snippet set up in Settings completes after {{ and is filled in when the 
   ).toHaveCount(0);
   // The way back to the list of categories is for phones only.
   await expect(
-    dialog.getByRole("button", { name: "All settings" }),
+    dialog.getByRole("button", { name: "Settings", exact: true }),
   ).toBeHidden();
   await dialog.getByRole("tab", { name: "Snippets" }).click();
   const snippets = dialog.getByRole("region", { name: "Snippets" });
@@ -8225,7 +8256,7 @@ test("a snippet set up in Settings completes after {{ and is filled in when the 
   // On a phone, Settings opens on its categories and each one has a way back.
   const viewport = page.viewportSize()!;
   await page.setViewportSize({ width: 390, height: 844 });
-  await dialog.getByRole("button", { name: "All settings" }).click();
+  await dialog.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(dialog.getByRole("tab", { name: "Appearance" })).toBeVisible();
   await expect(snippets).toBeHidden();
   await dialog.getByRole("tab", { name: "Snippets" }).click();
