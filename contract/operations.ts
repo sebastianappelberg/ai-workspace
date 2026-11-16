@@ -1,6 +1,7 @@
 // Project operations: what the application, the runner and the UI share about
 // the resources projects link to: checks, logs, queues and operations.
 import type { Entity, HostOrigin } from "./records.ts";
+import type { AccessPrincipal } from "./access.ts";
 import type { PlatformArea, PlatformDomain } from "./platforms.ts";
 import type { PlatformDetails, ProductionSummary } from "./platforms.ts";
 import type { Adapter, ProjectLink } from "./connections.ts";
@@ -593,6 +594,8 @@ export interface ConnectionApprovalItem {
   /** Those of `secretFields` the schema doesn't require: left empty, they aren't sent. */
   optionalSecretFields?: string[];
   destructive?: boolean;
+  /** It acts outside the app, so it always needs the owner's passkey. */
+  external?: boolean;
   /** Output properties that come back sealed to the approving device. */
   secretOutputs?: string[];
   errors?: FieldError[];
@@ -630,6 +633,16 @@ export interface ConnectionApproval extends Entity {
   proposedBy?: HostOrigin;
   /** The owner's passkey signature over it, and when that expires. */
   approval?: PasskeyAssertion & { expiresAt: string; approvedAt: string };
+  /**
+   * Approved with no passkey, by an access grant that lets its writes run
+   * on their own for this work. The runner checks the grant instead.
+   */
+  auto?: {
+    accessId: string;
+    principal: AccessPrincipal;
+    approvedAt: string;
+    expiresAt: string;
+  };
   error?: string;
   finishedAt?: string;
   /** Unapplied proposals expire, so an old one can't be applied by mistake. */
@@ -904,6 +917,8 @@ export function connectionApprovalView({
     // Expired the moment it is, whether or not anything has recorded it yet.
     ...(b.status === "proposed" &&
       Date.parse(b.expiresAt) <= Date.now() && { status: "expired" }),
-    ...(approval && { approvedAt: approval.approvedAt }),
+    ...((approval ?? b.auto) && {
+      approvedAt: (approval ?? b.auto)!.approvedAt,
+    }),
   };
 }

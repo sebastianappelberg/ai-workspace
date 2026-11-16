@@ -21,6 +21,7 @@ import {
   sealValue,
 } from "../docs/operations/check.mjs";
 import { open, outputKey, seal, sealKeyThumbprint } from "../web/seal.ts";
+import { jobOutputs } from "../contract/runner-protocol.ts";
 
 const root = resolve(import.meta.dirname, "..");
 // The contract's test vector: a throwaway key made only for it.
@@ -214,6 +215,34 @@ test("an operation outside the subset is kept, marked unavailable, and says why"
     }).catalogue!.operations[0].unavailable!,
     /no "secretOutputs"/,
   );
+});
+
+test("a write that acts outside the app says so, and the flag survives to the application", () => {
+  const ops = readCatalogue({
+    operations: [
+      write(undefined, { id: "mail.send", external: true }),
+      write(undefined, { id: "note.add", external: false }),
+      write(undefined, { id: "note.edit" }),
+      write(undefined, { id: "odd.flag", external: "yes" }),
+      { id: "r", title: "R", kind: "read", external: true },
+    ],
+  }).catalogue!.operations;
+  const [mail, add, edit, odd, read] = ops;
+  assert.equal(mail.external, true);
+  assert.equal(mail.unavailable, undefined);
+  assert.equal(add.external, undefined);
+  assert.equal(edit.external, undefined);
+  // Not well formed: it can't run at all, and counts as external meanwhile.
+  assert.match(odd.unavailable!, /"external" must be true or false/);
+  assert.equal(odd.external, true);
+  assert.match(read.unavailable!, /no "external"/);
+  // The runner's report keeps it: the application's schema doesn't strip it.
+  const reported = jobOutputs.catalogue.parse({
+    outcome: "ok",
+    operations: ops,
+  });
+  assert.equal(reported.operations![0].external, true);
+  assert.equal(reported.operations![3].external, true);
 });
 
 test("the catalogue's own limits: ids, repeats, counts and the sealing key", () => {

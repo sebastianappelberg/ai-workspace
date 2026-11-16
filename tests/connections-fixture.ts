@@ -3,6 +3,7 @@
 import { Store } from "../server/store.ts";
 import {
   createConnections,
+  OperationsData,
   type Ports,
   type ProjectRef,
 } from "../server/connections/index.ts";
@@ -20,6 +21,17 @@ export function setup() {
   };
   const known = new Map([[garden.id, garden]]);
   const started: { ownerId: string; projectId: string; prompt: string }[] = [];
+  /** The host's automations, as the authority port answers for them. */
+  const automations = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      projectId: string;
+      enabled: boolean;
+      grant: string;
+    }
+  >();
   const ports: Ports = {
     storage: store,
     events: store,
@@ -38,9 +50,34 @@ export function setup() {
       report: () => {},
       sessionOf: () => undefined,
     },
+    authority: {
+      automations: () =>
+        [...automations.values()].map(({ id, name, projectId }) => ({
+          id,
+          name,
+          projectId,
+        })),
+      mayWrite(_ownerId, principal) {
+        if (!principal.automationId) return true;
+        const a = automations.get(principal.automationId);
+        if (!a) return "The automation was deleted";
+        if (!a.enabled) return "The automation is turned off";
+        return a.grant === "read" ? "This automation may only read" : true;
+      },
+    },
   };
-  const connections = createConnections(ports);
+  const data = new OperationsData();
+  const connections = createConnections(ports, data);
   const claim = () =>
     connections.jobs.claim({ protocol: runnerProtocol, capacity: 4 });
-  return { store, garden, known, started, connections, claim };
+  return {
+    store,
+    data,
+    garden,
+    known,
+    started,
+    automations,
+    connections,
+    claim,
+  };
 }

@@ -16,6 +16,7 @@ import {
   type ConnectionApprovalView,
 } from "../contract/operations.ts";
 import { sha256 } from "./seal.ts";
+import { accessStatement, type AccessScope } from "../contract/access.ts";
 
 const b64u = (value: ArrayBuffer | Uint8Array) => {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
@@ -118,6 +119,26 @@ export async function prepareApply(
     challenge: await digest(statement),
     expiresAt,
     requestId: batch.id,
+  };
+}
+/**
+ * What granting access signs (workbench-access/1): the grant, its
+ * connection and credential, what it covers and until when. It's prepared
+ * before the click, like every other statement.
+ */
+export async function prepareAccess(a: {
+  accessId: string;
+  connectionId: string;
+  credential: string;
+  scope: AccessScope;
+  expiresAt: string;
+}): Promise<Prepared> {
+  const statement = accessStatement(a);
+  return {
+    statement,
+    challenge: await digest(statement),
+    expiresAt: a.expiresAt,
+    requestId: a.accessId,
   };
 }
 /** Still worth using: a prepared challenge is renewed well before it expires. */

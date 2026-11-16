@@ -11,8 +11,10 @@ import { createPlatformOperations } from "./platforms.ts";
 import { createOperationsBatches } from "./batches.ts";
 import { createJobs } from "./jobs.ts";
 import { createConnectionApprovals } from "./approvals.ts";
+import { createConnectionAccess } from "./access.ts";
 
 export type {
+  Authority,
   Events,
   Ports,
   ProjectRef,
@@ -27,14 +29,15 @@ export { batchSent, summarize } from "./batches.ts";
 export { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
 export { batchProposalSchema, operationsProposalSchema } from "./batches.ts";
 export { readRequestSchema } from "./reads.ts";
+export { accessScopeSchema } from "./access.ts";
 
 export type Connections = ReturnType<typeof createConnections>;
 /**
  * The module's services, on the host's ports and its collected-data file:
  * resources and their collection (`operations`), connections and platform
  * resources (`platforms`), reads, approved writes (`batches`) and their
- * place in the owner's inbox (`approvals`), and the runner's `jobs`, which
- * they hand out.
+ * place in the owner's inbox (`approvals`), the owner's access grants
+ * (`access`), and the runner's `jobs`, which they hand out.
  */
 export function createConnections(
   host: Ports,
@@ -62,9 +65,25 @@ export function createConnections(
     const production = platforms.production(owner, projectId);
     return { ...overview(owner, projectId), ...(production && { production }) };
   };
-  const batches = createOperationsBatches(ports, data, operations);
-  const jobs = createJobs(ports.storage, operations, platforms, reads, batches);
+  const access = createConnectionAccess(ports, data);
+  // A disconnected connection's grants end when it's disconnected.
+  const removeConnection = platforms.removeConnection;
+  platforms.removeConnection = (owner, id) =>
+    ports.storage.transaction(() => {
+      const r = removeConnection(owner, id);
+      access.forgetConnection(owner, id);
+      return r;
+    });
+  const batches = createOperationsBatches(ports, data, operations, access);
+  const jobs = createJobs(
+    ports.storage,
+    operations,
+    platforms,
+    reads,
+    batches,
+    access,
+  );
   wake = jobs.wake;
   const approvals = createConnectionApprovals(ports.storage, batches);
-  return { operations, platforms, reads, batches, approvals, jobs };
+  return { operations, platforms, reads, batches, approvals, access, jobs };
 }

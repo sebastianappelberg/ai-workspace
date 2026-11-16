@@ -41,6 +41,9 @@ import {
   type ConnectionApproval,
 } from "../contract/operations.ts";
 import { operationsHandlers, operationsState } from "./operations-fake.ts";
+import { accessStatement, type AccessScope } from "../contract/access.ts";
+import { createConnections } from "../server/connections/index.ts";
+import { connectionsHost } from "../server/connections-host.ts";
 import { runnerProtocol } from "../contract/runner-protocol.ts";
 import {
   passkeyRequest,
@@ -469,6 +472,7 @@ async function workbench(t: test.TestContext) {
   };
   return {
     store,
+    domain,
     data,
     project,
     connection,
@@ -1228,7 +1232,12 @@ test("end to end: operations read, and a passkey applies writes whose secrets on
     return r.body.resources[0]?.operations.length ? r.body : undefined;
   });
   const [app] = listed.resources;
-  assert.equal(app.operations.length, 6);
+  assert.equal(app.operations.length, 7);
+  // Through the runner's report: a write that acts outside the app says so.
+  assert.equal(
+    app.operations.find((o: OperationSpec) => o.id === "mail.send").external,
+    true,
+  );
   assert.match(
     app.operations.find((o: OperationSpec) => o.id === "odd.shape").unavailable,
     /oneOf/,
@@ -1473,4 +1482,231 @@ test("end to end: operations read, and a passkey applies writes whose secrets on
     await open(third.privateKey, longSealed.body.values.token),
     "t".repeat(16 * 1024),
   );
+});
+
+test("end to end: access the owner signed runs an automation's write with no passkey, once, and never a destructive or external one", async (t) => {
+  const w = await workbench(t);
+  w.fake.state.operations = true;
+  w.store.put("resources", {
+    ...w.store.require("resources", w.connection.id),
+    capabilities: ["health", "queues", "operations"],
+    operationsRequestedAt: new Date().toISOString(),
+  });
+  w.store.put("automations", {
+    ...entity("nightly"),
+    ownerId: owner,
+    projectId: w.project.id,
+    name: "Nightly",
+    enabled: true,
+    grant: "build",
+  } as any);
+  const phone = softwarePasskey(w.config.origin);
+  w.start();
+  assert.equal((await w.enroll(phone)).status, "verified");
+  await until("the catalogue", async () => {
+    const r = await w.owned(
+      `/api/projects/${w.project.id}/operations/catalogue`,
+    );
+    return r.body.resources[0]?.operations.length;
+  });
+  const listed = await w.owned("/api/access");
+  const conn = listed.body.connections.find(
+    (c: { id: string }) => c.id === w.connection.connectionId,
+  );
+  assert.ok(conn, JSON.stringify(listed.body));
+  assert.equal(
+    conn.writes.find((o: { id: string }) => o.id === "accounts.delete")
+      .alwaysAsks,
+    "Destructive: always asks you",
+  );
+  assert.equal(
+    conn.writes.find((o: { id: string }) => o.id === "mail.send").alwaysAsks,
+    "Acts outside the app: always asks you",
+  );
+  /** Signs access as the owner's browser does, and waits for the runner. */
+  const grant = async (scope: AccessScope) => {
+    const id = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 3600_000).toISOString();
+    const sent = await w.owned(`/api/connections/${conn.id}/access`, "POST", {
+      id,
+      scope,
+      expiresAt,
+      assertion: phone.sign(
+        accessStatement({
+          accessId: id,
+          connectionId: conn.id,
+          credential: conn.credential,
+          scope,
+          expiresAt,
+        }),
+      ),
+    });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    return until("the runner's verdict", async () => {
+      const g = (await w.owned(`/api/access/${id}`)).body;
+      return g.status !== "verifying" ? g : undefined;
+    });
+  };
+  const scope: AccessScope = {
+    resources: [{ id: w.connection.id, address: w.fake.state.base }],
+    reads: "*",
+    writes: ["settings.greeting", "accounts.delete"],
+    autoApprove: ["settings.greeting"],
+    to: { projects: [], automations: ["nightly"] },
+  };
+  // A destructive write never goes on its own: the workbench refuses to sign it.
+  const refused = await w.owned(`/api/connections/${conn.id}/access`, "POST", {
+    id: crypto.randomUUID(),
+    scope: { ...scope, autoApprove: ["accounts.delete"] },
+    expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+    assertion: phone.sign("anything"),
+  });
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /Destructive/);
+  const outside = await w.owned(`/api/connections/${conn.id}/access`, "POST", {
+    id: crypto.randomUUID(),
+    scope: {
+      ...scope,
+      writes: ["mail.send", "settings.greeting"],
+      autoApprove: ["mail.send"],
+    },
+    expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+    assertion: phone.sign("anything"),
+  });
+  assert.equal(outside.status, 409);
+  assert.match(outside.body.error, /outside the app/);
+  const g = await grant(scope);
+  assert.equal(g.status, "active", JSON.stringify(g));
+
+  // The automation's run proposes a write its access lets run on its own.
+  const module = createConnections(connectionsHost(w.store, w.domain), w.data);
+  const nightly = {
+    kind: "automation",
+    automationId: "nightly",
+    runId: "run-1",
+    grant: "build",
+    depth: 0,
+  };
+  const principal = { projectId: w.project.id, automationId: "nightly" };
+  const proposed = module.batches.proposeOperations(
+    owner,
+    w.project.id,
+    {
+      requestId: crypto.randomUUID(),
+      items: [
+        {
+          operation: "settings.greeting",
+          input: { greeting: "Hej" },
+          reason: "Nightly greeting",
+        },
+      ],
+    },
+    nightly,
+    principal,
+  );
+  assert.equal(proposed.status, "approved");
+  const done = await w.finished(proposed.id);
+  assert.equal(done.status, "done", JSON.stringify(done));
+  assert.equal(w.fake.state.opEffects.get("settings.greeting"), 1);
+
+  // The workbench's records are changed to call a destructive write safe, and
+  // access signed for it: the runner asks the app itself, and refuses.
+  const catalogue = w.data.catalogues.get(w.connection.id)!;
+  w.data.catalogues.replace(
+    w.connection.id,
+    {
+      ...catalogue,
+      operations: catalogue.operations.map((o) =>
+        o.id === "accounts.delete" ? { ...o, destructive: false } : o,
+      ),
+    },
+    new Date().toISOString(),
+  );
+  const tricked = await grant({
+    ...scope,
+    autoApprove: ["settings.greeting", "accounts.delete"],
+  });
+  assert.equal(tricked.status, "active");
+  const wipe = module.batches.proposeOperations(
+    owner,
+    w.project.id,
+    {
+      requestId: crypto.randomUUID(),
+      items: [
+        { operation: "accounts.delete", input: { account: 1 }, reason: "Old" },
+      ],
+    },
+    nightly,
+    principal,
+  );
+  assert.equal(wipe.status, "approved");
+  const stopped = await w.finished(wipe.id);
+  assert.equal(stopped.status, "failed");
+  assert.match(stopped.error ?? "", /destructive/);
+  assert.equal(stopped.items[0].status, "pending", "Nothing was sent");
+  assert.equal(w.fake.state.opEffects.get("accounts.delete") ?? 0, 0);
+
+  // The same for an external write the workbench's records call internal.
+  const latest = w.data.catalogues.get(w.connection.id)!;
+  w.data.catalogues.replace(
+    w.connection.id,
+    {
+      ...latest,
+      operations: latest.operations.map((o) =>
+        o.id === "mail.send" ? { ...o, external: false } : o,
+      ),
+    },
+    new Date().toISOString(),
+  );
+  const mailing = await grant({
+    ...scope,
+    writes: ["mail.send", "settings.greeting"],
+    autoApprove: ["mail.send", "settings.greeting"],
+  });
+  assert.equal(mailing.status, "active");
+  const mail = module.batches.proposeOperations(
+    owner,
+    w.project.id,
+    {
+      requestId: crypto.randomUUID(),
+      items: [
+        { operation: "mail.send", input: { account: 1 }, reason: "Welcome" },
+      ],
+    },
+    nightly,
+    principal,
+  );
+  assert.equal(mail.status, "approved");
+  const unsent = await w.finished(mail.id);
+  assert.equal(unsent.status, "failed");
+  assert.match(unsent.error ?? "", /outside the app/);
+  assert.equal(unsent.items[0].status, "pending", "Nothing was sent");
+  assert.equal(w.fake.state.opEffects.get("mail.send") ?? 0, 0);
+
+  // Revoked: the runner is told, and nothing more runs on its own.
+  await w.owned(`/api/access/${g.id}/revoke`, "POST");
+  await w.owned(`/api/access/${tricked.id}/revoke`, "POST");
+  await w.owned(`/api/access/${mailing.id}/revoke`, "POST");
+  await until("the runner to hear of the revocations", async () => {
+    const a = (await w.owned(`/api/access/${g.id}`)).body;
+    const b = (await w.owned(`/api/access/${tricked.id}`)).body;
+    return !a.syncing && !b.syncing;
+  });
+  const after = module.batches.proposeOperations(
+    owner,
+    w.project.id,
+    {
+      requestId: crypto.randomUUID(),
+      items: [
+        {
+          operation: "settings.greeting",
+          input: { greeting: "Again" },
+          reason: "Nightly greeting",
+        },
+      ],
+    },
+    nightly,
+    principal,
+  );
+  assert.equal(after.status, "proposed");
 });

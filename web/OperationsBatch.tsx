@@ -380,6 +380,7 @@ export function BatchCard({
               {item.destructive && (
                 <small className="operations-state down">Destructive</small>
               )}
+              {item.external && <small>Acts outside the app</small>}
               {item.action !== "leave" && !item.reversible && (
                 <small>Can't be undone</small>
               )}

@@ -312,7 +312,7 @@ export function createApp(
   const owner = (c: any) => c.get("owner") as string;
   const session = (c: any) => domain.session(c.req.param("id"), owner(c));
   const actions = createActions(store, domain, gateway, github, operationsData);
-  const { operations, batches, reads, platforms, jobs } = actions;
+  const { operations, batches, reads, platforms, access, jobs } = actions;
   const workspace = createWorkspace(store, domain, actions);
   const approvals = createApprovals([workspace.approvals, actions.approvals]);
   const { env, call, event } = actions;
@@ -499,6 +499,21 @@ export function createApp(
   );
   app.delete("/api/connections/:id", (c) =>
     c.json(platforms.removeConnection(owner(c), c.req.param("id")), 202),
+  );
+  // Access grants: signed in the browser with a passkey, checked by the
+  // runner. Narrowing and revoking take only the owner's session.
+  app.get("/api/access", (c) => c.json(access.overview(owner(c))));
+  app.post("/api/connections/:id/access", async (c) =>
+    c.json(access.grant(owner(c), c.req.param("id"), await c.req.json()), 202),
+  );
+  app.get("/api/access/:id", (c) =>
+    c.json(access.get(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/access/:id/narrow", async (c) =>
+    c.json(access.narrow(owner(c), c.req.param("id"), await c.req.json())),
+  );
+  app.post("/api/access/:id/revoke", (c) =>
+    c.json(access.revoke(owner(c), c.req.param("id"))),
   );
   app.post("/api/resources/:id/link", async (c) =>
     c.json(

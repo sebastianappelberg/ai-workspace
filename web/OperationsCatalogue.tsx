@@ -457,6 +457,9 @@ export function Catalogue({
                                   Destructive
                                 </small>
                               )}
+                              {op.external && (
+                                <small>Acts outside the app</small>
+                              )}
                               {op.kind === "write" && !op.reversible && (
                                 <small>Can't be undone</small>
                               )}

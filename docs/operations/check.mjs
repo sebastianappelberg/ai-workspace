@@ -1020,6 +1020,9 @@ export function readCatalogue(body) {
       ...(write && {
         reversible: op.reversible === true,
         destructive: op.destructive !== false,
+        // Until it's shown to be well formed, a write counts as external.
+        ...(op.external !== undefined &&
+          op.external !== false && { external: true }),
       }),
       fields: [],
     };
@@ -1044,6 +1047,11 @@ export function readCatalogue(body) {
         refuse('A write needs "reversible": true or false');
       if (write && typeof op.destructive !== "boolean")
         refuse('A write needs "destructive": true or false');
+      if (op.external !== undefined) {
+        if (!write) refuse('A read has no "external"');
+        if (typeof op.external !== "boolean")
+          refuse('"external" must be true or false');
+      }
       spec.fields = inputFields(op.input, write);
       if (op.secretOutputs !== undefined) {
         if (!write) refuse('A read has no "secretOutputs"');
@@ -1492,7 +1500,10 @@ async function checkOperationWrites(
     ? writes.find((op) => op.id === named)
     : writes.find(
         (op) =>
-          op.reversible && !op.destructive && !op.fields.some((f) => f.secret),
+          op.reversible &&
+          !op.destructive &&
+          !op.external &&
+          !op.fields.some((f) => f.secret),
       );
   if (named && !chosen) {
     problems.push(
@@ -1512,7 +1523,7 @@ async function checkOperationWrites(
   }
   if (!chosen)
     notes.push(
-      "No write is both reversible and non-destructive without secret inputs, so the checker didn't send one. Name one with --write <id> --input '{…}'.",
+      "No write is reversible, non-destructive and not external without secret inputs, so the checker didn't send one. Name one with --write <id> --input '{…}'.",
     );
   else {
     const path = operationPath(chosen.id);
@@ -1603,7 +1614,7 @@ async function checkOperationWrites(
   // Secret inputs: plaintext and an unknown key are refused, and a value
   // sealed properly isn't refused for being sealed.
   const secretive = writes.find(
-    (op) => !op.destructive && op.fields.some((f) => f.secret),
+    (op) => !op.destructive && !op.external && op.fields.some((f) => f.secret),
   );
   if (secretive && catalogue.sealKey) {
     const path = operationPath(secretive.id);
@@ -1667,12 +1678,15 @@ async function checkOperationWrites(
       );
   } else if (writes.some((op) => op.fields.some((f) => f.secret)))
     notes.push(
-      "Every write with a secret input is destructive, so secret inputs weren't sent.",
+      "Every write with a secret input is destructive or external, so secret inputs weren't sent.",
     );
   // Secret outputs, when the write checked above had none: sent once, opened.
   const revealing = writes.find(
     (op) =>
-      op.secretOutputs && !op.destructive && !op.fields.some((f) => f.secret),
+      op.secretOutputs &&
+      !op.destructive &&
+      !op.external &&
+      !op.fields.some((f) => f.secret),
   );
   if (revealing && revealing !== chosen) {
     const seal = outputKey();

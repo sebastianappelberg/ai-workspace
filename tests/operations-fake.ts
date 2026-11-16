@@ -101,6 +101,20 @@ export function operationsState() {
             secretOutputs: ["token"],
           },
           {
+            id: "mail.send",
+            title: "Email an account",
+            kind: "write",
+            group: "Accounts",
+            reversible: false,
+            destructive: false,
+            external: true,
+            input: {
+              type: "object",
+              required: ["account"],
+              properties: { account: { type: "integer", minimum: 1 } },
+            },
+          },
+          {
             id: "accounts.delete",
             title: "Delete an account",
             kind: "write",

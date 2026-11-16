@@ -7,6 +7,7 @@ import {
   outputKeptBytes,
   sealedOutputsBytes,
   type ApplyInput,
+  type JobApproval,
   type JobInputs,
   type JobOutput,
 } from "../../contract/runner-protocol.ts";
@@ -59,6 +60,9 @@ const keyOf = (ctx: Context) =>
 export const opsApp: Adapter = {
   id: "ops-app",
   auth: "key",
+  // Its checks, logs, queues, catalogue and reads, as before grants.
+  builtIn: "*",
+  automatic: (approval, ctx) => automatic(approval, ctx),
   run: {
     /** Makes the project's key, or returns the one it already has. */
     key(_input, ctx) {
@@ -339,6 +343,39 @@ async function readQueues(
   } catch (error) {
     return { outcome: "unreachable", message: clip(error) };
   }
+}
+/**
+ * Whether an approval's writes may run without the owner's passkey, by the
+ * app's own catalogue, read now with the project's key rather than taken
+ * from the application: each must be a write the app says isn't destructive
+ * or external and takes and gives no secrets.
+ */
+async function automatic(
+  approval: JobApproval,
+  ctx: Context,
+): Promise<true | string> {
+  const key = keyOf(ctx);
+  if (!key || !approval.address)
+    return "The runner can't read this app's operations, so nothing ran without your approval.";
+  const current = await readOperations(
+    { baseUrl: approval.address },
+    key,
+    ctx.egress,
+  );
+  if (current.outcome !== "ok" || !current.operations)
+    return "The runner couldn't read the app's operations to confirm they're safe, so nothing ran. Approve it yourself or try again.";
+  for (const item of approval.items) {
+    const spec = current.operations.find((o) => o.id === item.operation);
+    if (!spec || spec.kind !== "write" || spec.unavailable)
+      return `The app doesn't offer "${item.operation}" as a write now, so nothing ran.`;
+    if (spec.destructive !== false)
+      return `The app says "${item.operation}" is destructive, so it needs your approval each time.`;
+    if (spec.external !== false && spec.external !== undefined)
+      return `The app says "${item.operation}" acts outside the app, so it needs your approval each time.`;
+    if (spec.fields.some((f) => f.secret) || spec.secretOutputs?.length)
+      return `"${item.operation}" takes or gives secrets, so it needs your approval each time.`;
+  }
+  return true;
 }
 /** Reads the catalogue, normalised by check.mjs: only what a form can draw. */
 async function readOperations(

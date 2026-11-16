@@ -248,6 +248,8 @@ export function tokenAdapter(platform: Platform, apiBase?: string): Adapter {
   return {
     id: platform.id,
     auth: "token",
+    // Storing its token, and collecting what it can see, as before grants.
+    builtIn: ["connect", "disconnect", "resources", "deployments", "build-log"],
     run: {
       connect: (input, ctx) =>
         inTurn(ctx.vault, ctx.credential ?? "", () => connect(input, ctx)),

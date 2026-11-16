@@ -78,9 +78,17 @@ export function createActions(
   github?: GitHubConnection,
   operationsData = new OperationsData(),
 ) {
-  const { operations, platforms, reads, batches, approvals, jobs } =
+  const { operations, platforms, reads, batches, approvals, access, jobs } =
     createConnections(connectionsHost(store, domain), operationsData);
   const automations = createAutomations(store, domain);
+  // A deleted automation leaves every access grant that named it.
+  const removeAutomation = automations.remove;
+  automations.remove = (owner, id) =>
+    store.transaction(() => {
+      const removed = removeAutomation(owner, id);
+      access.forgetAutomation(owner, id);
+      return removed;
+    });
   const snippets = createSnippets(store);
   const env = (s: Session) => store.require("environments", s.id);
   /** A short call to the worker, with the session's current records. */
@@ -518,6 +526,7 @@ export function createActions(
     platforms,
     batches,
     approvals,
+    access,
     reads,
     jobs,
     env,

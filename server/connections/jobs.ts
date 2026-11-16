@@ -18,6 +18,7 @@ import type { ProjectOperations } from "./project-operations.ts";
 import type { PlatformOperations } from "./platforms.ts";
 import type { OperationsReads } from "./reads.ts";
 import type { OperationsBatches } from "./batches.ts";
+import type { ConnectionAccess } from "./access.ts";
 import type { Storage } from "./ports.ts";
 
 /** An operation's output with the lease it was reported under. */
@@ -36,7 +37,13 @@ export type ResourceOperation = CheckOperation | "deployments" | "build-log";
 
 /** What a job is about; its id is `{kind}:{record id}`. */
 type JobKind =
-  "resource" | "connection" | "credential" | "read" | "batch" | "passkey";
+  | "resource"
+  | "connection"
+  | "credential"
+  | "read"
+  | "batch"
+  | "passkey"
+  | "access";
 export const jobId = (kind: JobKind, id: string) => `${kind}:${id}`;
 /** The operations each kind of job may report. */
 const reported: Record<JobKind, readonly JobOperation[]> = {
@@ -56,6 +63,7 @@ const reported: Record<JobKind, readonly JobOperation[]> = {
   read: ["read"],
   batch: ["apply"],
   passkey: ["register", "try", "remove"],
+  access: ["grant", "narrow"],
 };
 function parseId(id: string): { kind: JobKind; record: string } {
   const at = id.indexOf(":");
@@ -73,9 +81,11 @@ export function createJobs(
   platforms: PlatformOperations,
   reads: OperationsReads,
   batches: OperationsBatches,
+  access: ConnectionAccess,
 ) {
   /**
-   * What the owner is waiting on goes first: passkeys, reads, then batches.
+   * What the owner is waiting on goes first: passkeys and access grants,
+   * reads, then batches. A narrowing goes before the batches it may stop.
    * Platform tokens and their resources come next, and routine checks fill
    * what capacity is left.
    */
@@ -83,7 +93,8 @@ export function createJobs(
     // Records that the runner is alive, and refuses another protocol.
     operations.claim({ ...b, capacity: 0 });
     const first = storage.transaction(() => {
-      const passkeys = batches.claimPasskeys(b.capacity);
+      const asked = batches.claimPasskeys(b.capacity);
+      const passkeys = [...asked, ...access.claim(b.capacity - asked.length)];
       const read = reads.claim(b.capacity - passkeys.length);
       const applied = batches.claimBatches(
         b.capacity - passkeys.length - read.length,
@@ -150,6 +161,8 @@ export function createJobs(
         return batches.renewBatch(record, leaseToken);
       case "passkey":
         return batches.renewPasskey(record, leaseToken);
+      case "access":
+        return access.renew(record, leaseToken);
     }
   }
   function report(id: string, body: RunnerJobReport) {
@@ -187,6 +200,11 @@ export function createJobs(
           record,
           output as Leased<"register" | "try" | "remove">,
         );
+      case "access":
+        return access.report(record, {
+          ...output,
+          kind: operation,
+        } as Report<"grant" | "narrow">);
     }
   }
   return { claim, claimWaiting, wake, renew, report };

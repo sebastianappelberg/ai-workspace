@@ -577,6 +577,18 @@ export function createWorkspace(
         // automation run it works for.
         const by = origin(ctx);
         const requestId = b.requestId ?? randomUUID();
+        // Writes this work may have approved on its own, when the owner's
+        // access lets them: never a report-back turn's, nor an automation's
+        // that's off or below build.
+        const auto =
+          may(ctx.e, ctx.origin, "connection_write") === true
+            ? {
+                projectId: p.id,
+                ...(ctx.origin?.kind === "automation" && {
+                  automationId: ctx.origin.automationId,
+                }),
+              }
+            : undefined;
         const batch =
           "queue" in input
             ? actions.batches.propose(owner, p.id, { ...input, requestId }, by)
@@ -585,21 +597,31 @@ export function createWorkspace(
                 p.id,
                 { ...(input as any), requestId },
                 by,
+                auto,
               );
         const secrets = batch.items.some((i) => i.secretFields?.length);
+        const automatic = batch.status === "approved";
         return {
           result: {
             batchId: batch.id,
             status: batch.status,
             items: batch.items.length,
-            note: `Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey${secrets ? ", after typing the secret fields, which you never see" : ""}; its outcome reports back to this session.`,
+            note: automatic
+              ? "Approved automatically by access the owner signed for this work: the runner checks it and sends it now, and its outcome reports back to this session."
+              : `Proposed. Nothing is sent until the owner applies it in the project's Operations tab with a passkey${secrets ? ", after typing the secret fields, which you never see" : ""}; its outcome reports back to this session.`,
           },
           title:
             batch.kind === "write"
               ? `Proposed ${batch.items.length} operation${batch.items.length === 1 ? "" : "s"} for ${batch.resourceName} in ${p.name}`
               : `Proposed ${batch.items.length} decisions on ${batch.queueTitle} in ${p.name}`,
           target: { projectId: p.id },
-          undo: { action: "operations_discard", input: { batchId: batch.id } },
+          // One already approved by access runs at once: there's nothing to undo.
+          ...(!automatic && {
+            undo: {
+              action: "operations_discard",
+              input: { batchId: batch.id },
+            },
+          }),
         };
       },
     },

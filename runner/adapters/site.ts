@@ -9,6 +9,7 @@ const clip = (value: unknown, max = 500) =>
 export const site: Adapter = {
   id: "site",
   auth: "none",
+  builtIn: ["probe"],
   run: {
     async probe(work, { egress }) {
       const started = performance.now();

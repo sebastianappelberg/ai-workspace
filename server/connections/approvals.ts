@@ -71,6 +71,7 @@ export function batchApproval(b: ConnectionApprovalView): ApprovalView {
         : `${item.actionLabel ?? item.action}: ${item.title}`,
       ...(item.reason && { detail: item.reason }),
       ...(item.destructive && { destructive: true }),
+      ...(item.external && { external: true }),
     })),
     opens: { kind: "operations", projectId: b.projectId },
     createdAt: b.createdAt,

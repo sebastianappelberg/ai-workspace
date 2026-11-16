@@ -190,6 +190,8 @@ export interface OperationSpec {
   group?: string;
   reversible?: boolean;
   destructive?: boolean;
+  /** A write that acts outside the app, such as sending an email: never run without a passkey. */
+  external?: boolean;
   fields: OperationFieldSpec[];
   secretOutputs?: string[];
   /** Why the workbench can't draw it, when it can't. */

@@ -9,9 +9,10 @@
 import { z } from "zod";
 import type { SealedSecret } from "./seal.ts";
 import type { ApprovalKind, ApprovedItem } from "./approvals.ts";
+import type { AccessPrincipal, AccessScope } from "./access.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 8;
+export const runnerProtocol = 9;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
 const check = z.object({
@@ -196,6 +197,7 @@ const operationSpec = z.object({
   group: z.string().max(60).optional(),
   reversible: z.boolean().optional(),
   destructive: z.boolean().optional(),
+  external: z.boolean().optional(),
   fields: z.array(operationField).max(50),
   secretOutputs: z.array(z.string().max(64)).max(20).optional(),
   unavailable: z.string().max(300).optional(),
@@ -247,6 +249,11 @@ const credentialOutput = z.object({
   ok: z.boolean(),
   error: text(500).optional(),
   accounts: accounts.optional(),
+});
+/** What came of recording an access grant or its narrowing. */
+const accessOutput = z.object({
+  ok: z.boolean(),
+  error: z.string().max(500).optional(),
 });
 /** What came of enrolling, trying or removing a passkey, and the list now. */
 const passkeyOutput = z.object({
@@ -392,6 +399,10 @@ export const jobOutputs = {
   register: passkeyOutput,
   try: passkeyOutput,
   remove: passkeyOutput,
+  /** An access grant's signature, checked and recorded, or why not. */
+  grant: accessOutput,
+  /** A narrowing or revocation, recorded so the runner applies it. */
+  narrow: accessOutput,
 };
 export type JobOperation = keyof typeof jobOutputs;
 export type JobOutput<O extends JobOperation = JobOperation> = z.infer<
@@ -407,10 +418,11 @@ export interface ResourceAddress {
   productionBranch?: string;
 }
 /**
- * The owner's passkey approval a write job runs under: everything the
- * statement (`approveStatement`) is rebuilt from, and the signature. The
- * runner checks it before the adapter runs, and the adapter runs only these
- * items, each input exactly as signed.
+ * The owner's approval a write job runs under: everything the statement
+ * (`approveStatement`) is rebuilt from, and the signature. The runner checks
+ * it before the adapter runs, and the adapter runs only these items, each
+ * input exactly as signed. With no signature, it was approved automatically:
+ * the job's `access` must let every item run without asking.
  */
 export interface JobApproval {
   id: string;
@@ -422,7 +434,35 @@ export interface JobApproval {
   /** The thumbprint of the sealing key the owner's secrets were sealed to. */
   sealKey?: string;
   expiresAt: string;
+  /** The owner's passkey; absent for a write an access grant approves. */
+  assertion?: Assertion;
+}
+/**
+ * The access grant a job runs under, as signed (`accessStatement` is rebuilt
+ * from it), and what the job is: its resource and whose work it is. The
+ * runner checks that the grant covers it before the adapter runs, after any
+ * narrowing it was told about.
+ */
+export interface JobAccess {
+  id: string;
+  connectionId: string;
+  credential: string;
+  scope: AccessScope;
+  expiresAt: string;
   assertion: Assertion;
+  resourceId: string;
+  /** Whose work it is: the application's word, bounded by what's signed. */
+  for: AccessPrincipal;
+}
+/** A grant to check and record, or a narrowing of one. */
+export interface AccessInput {
+  accessId: string;
+  expiresAt: string;
+  /** A new grant: what was signed. */
+  grant?: Omit<JobAccess, "id" | "resourceId" | "for">;
+  /** A narrowing: what it covers now. */
+  scope?: AccessScope;
+  revoked?: boolean;
 }
 /**
  * What an approved job still has to do: the indexes not yet run, so a
@@ -468,6 +508,8 @@ export interface JobInputs {
   register: PasskeyInput;
   try: PasskeyInput;
   remove: PasskeyInput;
+  grant: AccessInput;
+  narrow: AccessInput;
 }
 /**
  * One job: an adapter's operation, with its input. `credential` names the
@@ -484,6 +526,8 @@ export type Job = {
     input: JobInputs[O];
     /** The owner's approval, which a write (`apply`) needs and nothing else takes. */
     approval?: JobApproval;
+    /** The access grant it runs under, when it isn't built in. */
+    access?: JobAccess;
   };
 }[JobOperation];
 export type JobOf<O extends JobOperation> = Extract<Job, { operation: O }>;

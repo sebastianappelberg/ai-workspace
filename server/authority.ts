@@ -14,7 +14,14 @@ export type Action =
   | "request_report"
   | "propose"
   | "promote_definition"
-  | "start_session";
+  | "start_session"
+  /** Reading a connection, within access: changes nothing. */
+  | "connection_read"
+  /**
+   * Having a connection write approved with no passkey, when an access
+   * grant lets it run on its own. Proposing one is `propose`.
+   */
+  | "connection_write";
 
 const delegatedDefinition =
   "Definitions delegated by the Workspace stay in the session; promoting them needs the owner's Apply";
@@ -46,6 +53,8 @@ export function may(
 ): true | string {
   if (action === "edit" && execution && !execution.editable)
     return "This turn can't edit: it needs a Build turn without the read-only lock";
+  // Reads change nothing: every origin may, within what access covers.
+  if (action === "connection_read") return true;
   switch (origin?.kind) {
     case undefined:
       return true;
@@ -54,6 +63,8 @@ export function may(
       if (action === "propose") return true;
       if (action === "request_report")
         return "A report-back turn can't request further reports";
+      if (action === "connection_write")
+        return "A report-back turn's writes always wait for the owner's passkey";
       if (typeof action === "object")
         return "A report-back turn can't deliver; tell the owner and let them ask for it";
       if (action === "resume_delivery")

@@ -112,6 +112,7 @@ import {
 } from "./Appearance.tsx";
 import { PasskeySettings } from "./Passkeys.tsx";
 import { ConnectionSettings } from "./Connections.tsx";
+import { AccessSettings } from "./Access.tsx";
 import {
   forgetPushDevice,
   linkedSession,
@@ -4221,6 +4222,7 @@ function SettingsDialog({
               )}
             </section>
             <ConnectionSettings projects={state.projects} />
+            <AccessSettings projects={state.projects} />
             <PasskeySettings />
           </div>
           <div hidden={category !== "agents"}>

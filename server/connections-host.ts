@@ -10,6 +10,7 @@ import {
   type Origin,
   type Project,
 } from "../shared/types.ts";
+import { may } from "./authority.ts";
 
 const ref = (p: Project): ProjectRef => ({
   id: p.id,
@@ -68,6 +69,30 @@ export function connectionsHost(store: Store, domain: Domain): Ports {
           );
       },
       sessionOf: (origin) => workspaceVia(origin as Origin)?.sessionId,
+    },
+    authority: {
+      automations: (ownerId) =>
+        store
+          .list("automations", { ownerId, limit: 500 })
+          .map((a) => ({ id: a.id, name: a.name, projectId: a.projectId })),
+      mayWrite(ownerId, principal) {
+        if (!principal.automationId) return true;
+        const a = store.get("automations", principal.automationId);
+        if (!a || a.ownerId !== ownerId) return "The automation was deleted";
+        if (!a.enabled) return "The automation is turned off";
+        // Held to its grant as it is now, as a run in progress is.
+        return may(
+          undefined,
+          {
+            kind: "automation",
+            automationId: a.id,
+            runId: "",
+            grant: a.grant,
+            depth: 0,
+          },
+          "connection_write",
+        );
+      },
     },
   };
 }

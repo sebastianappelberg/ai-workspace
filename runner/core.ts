@@ -14,11 +14,13 @@ import {
   claimWaitMs,
   runnerProtocol,
   type Job,
+  type JobApproval,
   type JobOutput,
   type RunnerClaimResult,
 } from "../contract/runner-protocol.ts";
 import { createVault, type Vault } from "./vault.ts";
 import { createPasskeys, PasskeyRefused, type Passkeys } from "./passkeys.ts";
+import { createAccess, type Access } from "./access.ts";
 import { statementOf } from "./approvals.ts";
 import type { Adapter } from "./adapters/adapter.ts";
 import { opsApp } from "./adapters/ops-app.ts";
@@ -66,21 +68,37 @@ export function adaptersFor(
 export interface RunnerEnv {
   vault: Vault;
   passkeys: Passkeys;
+  /** The owner's access grants; without them, only built-in work runs. */
+  access?: Access;
   egress: EgressOptions;
   adapters: Record<string, Adapter>;
   /** Reports output as it goes, for an operation such as `apply`. */
   report?: (output: JobOutput) => Promise<void>;
   retryMs?: number;
 }
+/** The runner's own adapters, which no grant is about. */
+const internal = new Set([passkeysAdapter.id]);
+/** What a job reads, by the name a grant lists it under. */
+const readName = (job: Job) =>
+  job.operation === "read" ? job.input.operation : job.operation;
+/** Where a job goes, when its resource has an address. */
+const addressOf = (job: Job) => {
+  const input = job.input as { baseUrl?: unknown; url?: unknown };
+  const at = input.baseUrl ?? input.url;
+  return typeof at === "string" ? at : undefined;
+};
 /**
  * Runs one job through its adapter. It answers the operation's output, or
- * nothing when the operation reported as it went.
+ * nothing when the operation reported as it went. Before the adapter runs,
+ * the core checks it's allowed, whatever the adapter: built in, or under an
+ * access grant that covers it, and a write under the owner's approval.
  */
 export async function runJob(
   job: Job,
   env: RunnerEnv,
 ): Promise<JobOutput | void> {
-  const handler = env.adapters[job.adapter]?.run[job.operation] as
+  const adapter = env.adapters[job.adapter];
+  const handler = adapter?.run[job.operation] as
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined;
   if (job.approval && job.operation !== "apply")
     throw new Error(`${job.operation} doesn't run under an approval`);
@@ -88,28 +106,66 @@ export async function runJob(
   const ctx = {
     vault: env.vault,
     passkeys: env.passkeys,
+    access: env.access,
     egress: env.egress,
     credential: job.credential,
     report: env.report ?? (async () => {}),
     retryMs: env.retryMs ?? 2_000,
   };
-  if (job.operation !== "apply") return handler!(job.input, ctx);
-  return runApproved(job, env.passkeys, ctx, handler);
+  if (job.operation === "apply")
+    return runApproved(job, env, ctx, adapter, handler);
+  const free = adapter?.builtIn;
+  if (
+    !internal.has(job.adapter) &&
+    free !== "*" &&
+    !free?.includes(readName(job))
+  )
+    try {
+      if (!job.access)
+        throw new PasskeyRefused(
+          `Nothing grants access to ${readName(job)} on ${job.adapter}`,
+        );
+      if (!env.access)
+        throw new PasskeyRefused("This runner keeps no access grants");
+      env.access.check(
+        job.access,
+        {
+          resourceId: job.access.resourceId,
+          address: addressOf(job),
+          kind: "read",
+          operations: [readName(job)],
+        },
+        job.credential,
+      );
+    } catch (error) {
+      if (!(error instanceof PasskeyRefused)) throw error;
+      return refuse(job, clip(error.message));
+    }
+  return handler!(job.input, ctx);
+}
+/** A job its grant doesn't cover: answered as refused where it can be. */
+function refuse(job: Job, message: string): JobOutput {
+  if (job.operation === "read") return { outcome: "unauthorized", message };
+  throw new Error(`Refused: ${message}`);
 }
 /**
  * Runs a write only under an unused, unexpired approval that covers it, for
  * any adapter: the passkey's signature is checked over exactly what would
- * run, by the runner, before the adapter starts. The adapter reports each
- * item as it goes; its end is recorded as used before it's reported, so it
- * can never run again.
+ * run, by the runner, before the adapter starts. One with no signature runs
+ * only if its access grant lets every item run without asking, and the
+ * service says none of them is destructive. The adapter reports each item as
+ * it goes; its end is recorded as used before it's reported, so it can never
+ * run again.
  */
 async function runApproved(
   job: Extract<Job, { operation: "apply" }>,
-  passkeys: Passkeys,
+  env: RunnerEnv,
   ctx: Parameters<NonNullable<Adapter["run"]["apply"]>>[1],
+  adapter: Adapter | undefined,
   handler:
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined,
 ): Promise<JobOutput<"apply">> {
+  const { passkeys } = env;
   const refused = (message: string): JobOutput<"apply"> => ({
     kind: "finished",
     outcome: "refused",
@@ -124,10 +180,15 @@ async function runApproved(
   const statement = statementOf(a);
   let state: ReturnType<Passkeys["approve"]>;
   try {
-    state = passkeys.approve(a.id, statement, {
-      ...a.assertion,
-      expiresAt: a.expiresAt,
-    });
+    if (a.assertion)
+      state = passkeys.approve(a.id, statement, {
+        ...a.assertion,
+        expiresAt: a.expiresAt,
+      });
+    else {
+      await automatic(job, a, env, ctx, adapter);
+      state = passkeys.approveAutomatically(a.id, statement, a.expiresAt);
+    }
     // Finished already: everything ran and was reported, so a pending item
     // now means the application wants it run again.
     if (state === "finished" && job.input.pending.length)
@@ -146,6 +207,54 @@ async function runApproved(
   })) as JobOutput<"apply"> | void;
   passkeys.finish(a.id, statement, a.expiresAt);
   return output ?? { kind: "finished", outcome: "ok" };
+}
+/**
+ * A write with no passkey: its grant must cover every item as one that runs
+ * without asking, on the same connection, resource and address, and the
+ * adapter must confirm from the service that none is destructive or takes
+ * secrets. Throws PasskeyRefused when any of that fails.
+ */
+async function automatic(
+  job: Extract<Job, { operation: "apply" }>,
+  a: JobApproval,
+  env: RunnerEnv,
+  ctx: Parameters<NonNullable<Adapter["run"]["apply"]>>[1],
+  adapter: Adapter | undefined,
+) {
+  const access = job.access;
+  if (!access)
+    throw new PasskeyRefused("Nothing approved this, so nothing ran.");
+  if (!env.access)
+    throw new PasskeyRefused("This runner keeps no access grants");
+  if (a.kind !== "write")
+    throw new PasskeyRefused("Only writes can run without your approval");
+  if (
+    a.connectionId !== access.connectionId ||
+    a.resourceId !== access.resourceId
+  )
+    throw new PasskeyRefused(
+      "The approval is for another connection or resource",
+    );
+  if (a.sealKey || a.items.some((item) => item.input.seal !== undefined))
+    throw new PasskeyRefused("A write with secrets always needs your passkey");
+  env.access.check(
+    access,
+    {
+      resourceId: a.resourceId,
+      address: a.address,
+      kind: "write",
+      auto: true,
+      operations: a.items.map((item) => item.operation),
+    },
+    job.credential,
+  );
+  const vet = adapter?.automatic;
+  if (!vet)
+    throw new PasskeyRefused(
+      `${job.adapter} can't confirm a write is safe to run without your approval`,
+    );
+  const verdict = await vet(a, ctx);
+  if (verdict !== true) throw new PasskeyRefused(verdict);
 }
 /** A job for an adapter or operation this runner doesn't have. */
 function unsupported(job: Job, vault: Vault): JobOutput {
@@ -198,6 +307,7 @@ export function startRunner(
 ) {
   const vault = createVault(config.directory);
   const passkeys = createPasskeys(config.directory, config.origin);
+  const access = createAccess(config.directory, passkeys);
   const egress: EgressOptions = { allowPrivate: config.allowPrivate };
   const adapters = adaptersFor(config);
   const running = new Set<Promise<unknown>>();
@@ -271,6 +381,7 @@ export function startRunner(
       const output = await runJob(job, {
         vault,
         passkeys,
+        access,
         egress,
         adapters,
         report,

@@ -37,6 +37,13 @@ import {
 } from "../../contract/approvals.ts";
 import type { HostOrigin } from "../../contract/records.ts";
 import {
+  accessCovers,
+  type AccessAsk,
+  type AccessPrincipal,
+} from "../../contract/access.ts";
+import type { JobAccess } from "../../contract/runner-protocol.ts";
+import { automaticProblem, type ConnectionAccess } from "./access.ts";
+import {
   approvalItemsMax,
   connectionApprovalView,
   decisionInput,
@@ -149,8 +156,9 @@ export function createOperationsBatches(
   ports: Ports,
   data: OperationsData,
   operations: ProjectOperations,
+  grants: ConnectionAccess,
 ) {
-  const { storage, events, projects, sessions } = ports;
+  const { storage, events, projects, sessions, authority } = ports;
   const changed = (b: ConnectionApproval) =>
     events.event(
       "operations.updated",
@@ -277,6 +285,11 @@ export function createOperationsBatches(
     projectId: string,
     input: z.input<typeof operationsProposalSchema>,
     proposedBy?: HostOrigin,
+    /**
+     * Whose work proposes it, when its authority lets a write run without
+     * the owner's passkey: it does if an access grant lets every item.
+     */
+    auto?: AccessPrincipal,
   ) {
     const p = projectOf(projects, owner, projectId);
     ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
@@ -343,6 +356,7 @@ export function createOperationsBatches(
           actionLabel: spec.title,
           reversible: spec.reversible === true,
           destructive: spec.destructive !== false,
+          ...(spec.external === true && { external: true }),
           operation: spec.id,
           input: asked.input,
           ...(secrets.length && { secretFields: secrets.map((f) => f.name) }),
@@ -356,6 +370,26 @@ export function createOperationsBatches(
           status: "pending",
         };
       });
+      const grant =
+        auto &&
+        authority.mayWrite(owner, auto) === true &&
+        items.every(
+          (item) =>
+            !item.secretFields?.length &&
+            !item.secretOutputs?.length &&
+            !automaticProblem(
+              catalogue.operations.find((o) => o.id === item.operation),
+            ),
+        )
+          ? grants.covering(owner, c.connectionId, {
+              resourceId: c.id,
+              address: c.baseUrl,
+              kind: "write",
+              auto: true,
+              operations: items.map((item) => item.operation!),
+              principal: auto,
+            })
+          : undefined;
       const batch = storage.put("approvals", {
         ...entity(),
         ownerId: owner,
@@ -368,10 +402,31 @@ export function createOperationsBatches(
         queueTitle: "Operations",
         baseUrl: c.baseUrl!,
         items,
-        status: "proposed",
+        status: grant ? "approved" : "proposed",
         ...(proposedBy && { proposedBy }),
         expiresAt: new Date(Date.now() + proposalLifetimeMs).toISOString(),
+        // Approved by the owner's access grant: the runner checks that it
+        // lets each of these run, and asks the app again that none is
+        // destructive, before it sends anything.
+        ...(grant && {
+          auto: {
+            accessId: grant.id,
+            principal: auto!,
+            approvedAt: now(),
+            expiresAt: new Date(Date.now() + approvalLifetimeMs).toISOString(),
+          },
+        }),
       });
+      if (grant)
+        storage.put("approvalInputs", {
+          ...entity(batch.id),
+          ownerId: owner,
+          approvalId: batch.id,
+          inputs: items.map((item) => ({
+            input: item.input ?? {},
+            ...(item.reason && { reason: item.reason }),
+          })),
+        });
       changed(batch);
       return connectionApprovalView(batch);
     });
@@ -789,19 +844,30 @@ export function createOperationsBatches(
         // Running already: a runner had it, so what it hasn't answered for
         // may have been sent.
         const resumed = batch.status === "running";
-        if (!c || !batch.approval || !signed) {
+        if (!c || !(batch.approval || batch.auto) || !signed) {
           finish(
             resumed ? unanswered(batch) : batch,
             "failed",
             !c
               ? "Its connection was removed"
-              : !batch.approval
+              : !(batch.approval || batch.auto)
                 ? "No approval was recorded"
                 : resumed
                   ? "It was running when an update changed what's signed, so it stopped. Check the app before proposing again anything marked unknown"
                   : "It was approved before an update changed what's signed. Nothing was sent: propose it again.",
           );
           continue;
+        }
+        // Approved by access: it runs only while that access still lets it,
+        // and the work it's for may still write on its own.
+        let access: JobAccess | undefined;
+        if (batch.auto) {
+          const stopped = automaticStop(batch);
+          if (typeof stopped === "string") {
+            finish(resumed ? unanswered(batch) : batch, "failed", stopped);
+            continue;
+          }
+          access = stopped;
         }
         const lease = grantLease();
         storage.put("approvals", {
@@ -849,18 +915,52 @@ export function createOperationsBatches(
                   ],
             ),
             ...(signed.sealKey && { sealKey: signed.sealKey }),
-            expiresAt: batch.approval.expiresAt,
-            assertion: {
-              credentialId: batch.approval.credentialId,
-              clientDataJSON: batch.approval.clientDataJSON,
-              authenticatorData: batch.approval.authenticatorData,
-              signature: batch.approval.signature,
-            },
+            expiresAt: (batch.approval ?? batch.auto)!.expiresAt,
+            ...(batch.approval && {
+              assertion: {
+                credentialId: batch.approval.credentialId,
+                clientDataJSON: batch.approval.clientDataJSON,
+                authenticatorData: batch.approval.authenticatorData,
+                signature: batch.approval.signature,
+              },
+            }),
           },
+          ...(access && { access }),
         });
       }
       return work;
     });
+  }
+  /**
+   * What an automatically approved batch runs under, or why it can't run
+   * now: its access was narrowed, revoked or expired, or the work it's for
+   * may no longer write on its own.
+   */
+  function automaticStop(batch: ConnectionApproval): JobAccess | string {
+    const auto = batch.auto!;
+    const g = storage.get("accessGrants", auto.accessId);
+    const ask: AccessAsk = {
+      resourceId: batch.resourceId,
+      address: batch.baseUrl,
+      kind: "write",
+      auto: true,
+      operations: batch.items.flatMap((item) =>
+        item.action === "leave" ? [] : [itemOperation(batch, item)],
+      ),
+      principal: auto.principal,
+    };
+    if (
+      !g ||
+      g.status !== "active" ||
+      Date.parse(g.expiresAt) <= Date.now() ||
+      accessCovers(g.scope, ask) !== true
+    )
+      return "Its access was narrowed, revoked or expired before it ran";
+    if (batch.items.some((item) => item.destructive || item.external))
+      return "It has a destructive or external write, which needs your passkey";
+    const may = authority.mayWrite(batch.ownerId, auto.principal);
+    if (may !== true) return may;
+    return grants.jobAccess(g, batch.resourceId, auto.principal);
   }
   function renewBatch(id: string, leaseToken: string) {
     return storage.transaction(() => {
@@ -939,7 +1039,7 @@ export function createOperationsBatches(
             ? batchSent(next)
               ? `A batch ${batchPlace(b)} stopped: ${clip(error, 200)}. ${counts}`
               : `A batch ${batchPlace(b)} didn't run: ${clip(error, 200)}`
-            : `Applied a batch ${batchPlace(b)}: ${counts}`,
+            : `${b.auto ? "Ran automatically, under your access," : "Applied"} a batch ${batchPlace(b)}: ${counts}`,
         refs: {
           resourceId: b.resourceId,
           batchId: b.id,

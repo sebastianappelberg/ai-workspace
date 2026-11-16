@@ -7,6 +7,7 @@ import { createApp } from "../server/app.ts";
 import { OperationsData } from "../server/connections/data.ts";
 import { createProjectOperations } from "../server/connections/project-operations.ts";
 import { connectionsHost } from "../server/connections-host.ts";
+import { createConnectionAccess } from "../server/connections/access.ts";
 import { createOperationsBatches } from "../server/connections/batches.ts";
 import { createOperationsReads } from "../server/connections/reads.ts";
 import { readCatalogue } from "../docs/operations/check.mjs";
@@ -2193,7 +2194,12 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   // The runner's part, played directly: it claims the batch and reports.
   const ports = connectionsHost(store, domain);
   const operations = createProjectOperations(ports, operationsData);
-  const batches = createOperationsBatches(ports, operationsData, operations);
+  const batches = createOperationsBatches(
+    ports,
+    operationsData,
+    operations,
+    createConnectionAccess(ports, operationsData),
+  );
   const offered = batches.claimBatches(4);
   const work = offered.find((w) => w.approval?.id === id);
   assert.ok(work, JSON.stringify(offered));
@@ -2303,7 +2309,7 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   });
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.equal(listed.body.untrusted, true);
-  assert.equal(listed.body.resources[0].operations.length, 6);
+  assert.equal(listed.body.resources[0].operations.length, 7);
   assert.equal(listed.body.resources[0].sealKey, undefined);
   // And runs a read, which changes nothing: the runner's part played here.
   const ports = connectionsHost(store, domain);

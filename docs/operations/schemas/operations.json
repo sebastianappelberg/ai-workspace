@@ -30,6 +30,7 @@
           "group": { "type": "string", "maxLength": 60 },
           "reversible": { "type": "boolean" },
           "destructive": { "type": "boolean" },
+          "external": { "type": "boolean" },
           "input": {
             "type": "object",
             "required": ["type"],

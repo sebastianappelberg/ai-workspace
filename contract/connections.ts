@@ -5,6 +5,7 @@
 import type { Entity } from "./records.ts";
 import type { PlatformArea } from "./platforms.ts";
 import type { SealedSecret } from "./seal.ts";
+import type { AccessGrant } from "./access.ts";
 import type {
   ApprovalInputs,
   ConnectionApproval,
@@ -104,6 +105,7 @@ export interface ConnectionTables {
   opsSealed: OpsSealed;
   opsActivity: OpsActivity;
   passkeyRequests: PasskeyRequest;
+  accessGrants: AccessGrant;
   /** Single values by key, such as the runner's last report. */
   meta: Entity & { value: string };
 }

@@ -1,0 +1,556 @@
+// Access grants: what the owner signed with a passkey that work may use on a
+// connection, and which writes run without asking each time. The module
+// keeps the grants and checks them before making a job; the runner checks
+// the signature, and what's left of it, on every job that runs under one, so
+// it's the runner that decides. Creating or widening a grant takes the
+// owner's passkey; narrowing or revoking one takes only the owner's session,
+// and the runner is told by a job so it applies it too.
+import { z } from "zod";
+import { DomainError, ensure } from "../../contract/errors.ts";
+import { redact } from "../../contract/redact.ts";
+import {
+  accessCovers,
+  accessGrantView,
+  accessMaxMs,
+  normalScope,
+  scopeWithin,
+  type AccessAsk,
+  type AccessGrant,
+  type AccessPrincipal,
+  type AccessScope,
+} from "../../contract/access.ts";
+import {
+  passkeyAssertionSchema,
+  type JobAccess,
+  type JobOf,
+} from "../../contract/runner-protocol.ts";
+import type { Connection } from "../../contract/connections.ts";
+import type { OperationSpec } from "../../contract/operations.ts";
+import {
+  grantLease,
+  leaseExpired,
+  releasedLease,
+  renewLease,
+  requireLease,
+} from "../leases.ts";
+import { entity, now, type Ports } from "./ports.ts";
+import { jobId, type Leased } from "./jobs.ts";
+import type { OperationsData } from "./data.ts";
+
+const opId = z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,63}$/);
+const ops = z.array(opId).max(200);
+const ids = z.array(z.string().min(1).max(100)).max(200);
+export const accessScopeSchema = z
+  .object({
+    resources: z.union([
+      z.literal("*"),
+      z
+        .array(
+          z
+            .object({
+              id: z.string().min(1).max(100),
+              address: z.string().max(500).optional(),
+            })
+            .strict(),
+        )
+        .max(200),
+    ]),
+    reads: z.union([z.literal("*"), ops]),
+    writes: ops,
+    autoApprove: ops,
+    to: z
+      .object({
+        projects: z.union([z.literal("*"), ids]),
+        automations: ids,
+      })
+      .strict(),
+  })
+  .strict();
+export const accessGrantSchema = z
+  .object({
+    id: z.string().uuid(),
+    scope: accessScopeSchema,
+    expiresAt: z
+      .string()
+      .max(40)
+      .refine((v) => !Number.isNaN(Date.parse(v)), "Invalid expiry"),
+    assertion: passkeyAssertionSchema,
+    /** An active grant this one renews or widens: revoked once it's verified. */
+    replaces: z.string().uuid().optional(),
+  })
+  .strict();
+export const accessNarrowSchema = z
+  .object({ scope: accessScopeSchema })
+  .strict();
+const clip = (value: string, max = 500) => redact(value).slice(0, max);
+/** The vault entry a connection's jobs run with: what a grant is bound to. */
+export const credentialOf = (c: Connection) =>
+  c.adapter === "site" ? "" : (c.keyName ?? c.id);
+/**
+ * Whether a write could ever run without asking: one the service says isn't
+ * destructive or external, and that takes and gives no secrets. The runner asks the
+ * service again before it runs one.
+ */
+export function automaticProblem(spec: OperationSpec | undefined) {
+  if (!spec) return "Not offered now";
+  if (spec.kind !== "write") return "Not a write";
+  if (spec.destructive !== false) return "Destructive: always asks you";
+  if (
+    spec.fields.some((f) => "secret" in f && f.secret) ||
+    spec.secretOutputs?.length
+  )
+    return "Takes or gives secrets: always asks you";
+  if (spec.external !== false && spec.external !== undefined)
+    return "Acts outside the app: always asks you";
+  return undefined;
+}
+
+export type ConnectionAccess = ReturnType<typeof createConnectionAccess>;
+export function createConnectionAccess(ports: Ports, data: OperationsData) {
+  const { storage, events, projects, authority } = ports;
+  const changed = (g: AccessGrant) =>
+    events.event("access.updated", { id: g.id, status: g.status });
+  const owned = (owner: string, id: string) => {
+    const g = storage.get("accessGrants", id);
+    ensure(g && g.ownerId === owner, "Access not found", 404);
+    return expire(g);
+  };
+  /** A grant past its expiry covers nothing; the runner refuses it anyway. */
+  function expire(g: AccessGrant): AccessGrant {
+    if (g.status !== "active" || Date.parse(g.expiresAt) > Date.now()) return g;
+    const next = storage.put("accessGrants", { ...g, status: "expired" });
+    changed(next);
+    return next;
+  }
+  const connectionOf = (owner: string, id: string) => {
+    const c = storage.get("connections", id);
+    ensure(c && c.ownerId === owner, "Connection not found", 404);
+    return c;
+  };
+  const resourcesOf = (c: Connection) =>
+    storage
+      .all("resources", { ownerId: c.ownerId })
+      .filter((r) => r.connectionId === c.id);
+  /** Each operation the connection's resources offer, by id. */
+  function operationsOf(c: Connection, resources: "*" | string[] = "*") {
+    const found = new Map<string, OperationSpec>();
+    for (const r of resourcesOf(c)) {
+      if (resources !== "*" && !resources.includes(r.id)) continue;
+      for (const spec of data.catalogues.get(r.id)?.operations ?? [])
+        if (!found.has(spec.id)) found.set(spec.id, spec);
+    }
+    return found;
+  }
+  /** Checks a scope names only what's there, in its canonical form. */
+  function checked(owner: string, c: Connection, input: AccessScope) {
+    const scope = normalScope(input);
+    const mine = resourcesOf(c);
+    if (scope.resources !== "*")
+      for (const r of scope.resources) {
+        const found = mine.find((x) => x.id === r.id);
+        ensure(found, `${c.name} has no resource ${r.id}`, 404);
+        ensure(
+          (found.baseUrl ?? "") === (r.address ?? ""),
+          `${found.name}'s address changed. Reload and sign again.`,
+          409,
+        );
+      }
+    for (const op of scope.autoApprove)
+      ensure(
+        scope.writes.includes(op),
+        `"${op}" can only run without asking if it's one of the writes`,
+      );
+    const offered = operationsOf(
+      c,
+      scope.resources === "*" ? "*" : scope.resources.map((r) => r.id),
+    );
+    for (const op of scope.autoApprove) {
+      const problem = automaticProblem(offered.get(op));
+      if (problem)
+        throw new DomainError(
+          `"${op}" can't run without asking: ${problem}.`,
+          409,
+        );
+    }
+    if (scope.to.projects !== "*")
+      for (const id of scope.to.projects) {
+        const p = projects.get(owner, id);
+        ensure(p && !p.workspace, "Project not found", 404);
+      }
+    const automations = authority.automations(owner);
+    for (const id of scope.to.automations)
+      ensure(
+        automations.some((a) => a.id === id),
+        "Automation not found",
+        404,
+      );
+    ensure(
+      scope.to.projects === "*" ||
+        scope.to.projects.length ||
+        scope.to.automations.length,
+      "Choose the projects or automations it's for",
+    );
+    ensure(
+      scope.reads === "*" || scope.reads.length || scope.writes.length,
+      "Choose what it may read or write",
+    );
+    return scope;
+  }
+  /**
+   * The owner signed a grant with a passkey. This checks it names only what
+   * exists and records it; the runner checks the signature before anything
+   * runs under it, and only then is it active.
+   */
+  function grant(owner: string, connectionId: string, input: unknown) {
+    const b = accessGrantSchema.parse(input);
+    const at = Date.parse(b.expiresAt);
+    ensure(at > Date.now() + 60_000, "Pick an expiry in the future");
+    ensure(
+      at <= Date.now() + accessMaxMs + 60_000,
+      "Access can last a year at most",
+    );
+    return storage.transaction(() => {
+      const known = storage.get("accessGrants", b.id);
+      if (known) {
+        ensure(known.ownerId === owner, "Access not found", 404);
+        return accessGrantView(known);
+      }
+      const c = connectionOf(owner, connectionId);
+      if (b.replaces) {
+        const old = owned(owner, b.replaces);
+        ensure(
+          old.connectionId === c.id,
+          "That access is for another connection",
+        );
+        ensure(
+          old.status === "active" || old.status === "verifying",
+          "That access isn't in use any more",
+          409,
+        );
+      }
+      const scope = checked(owner, c, b.scope);
+      const g = storage.put("accessGrants", {
+        ...entity(b.id),
+        ownerId: owner,
+        connectionId: c.id,
+        connectionName: c.name,
+        adapter: c.adapter,
+        credential: credentialOf(c),
+        signed: scope,
+        scope,
+        expiresAt: b.expiresAt,
+        assertion: b.assertion,
+        status: "verifying",
+        ...(b.replaces && { replaces: b.replaces }),
+        version: 0,
+        runnerVersion: 0,
+      });
+      changed(g);
+      return accessGrantView(g);
+    });
+  }
+  /** Takes away part of a grant, at once here and in the runner by a job. */
+  function narrow(owner: string, id: string, input: unknown) {
+    const b = accessNarrowSchema.parse(input);
+    return storage.transaction(() => {
+      const g = owned(owner, id);
+      ensure(g.status === "active", "Only access in use can be narrowed", 409);
+      const scope = normalScope(b.scope);
+      ensure(
+        scopeWithin(scope, g.scope),
+        "That adds to what it covers, which needs your passkey: sign new access instead",
+        409,
+      );
+      ensure(
+        scope.to.projects === "*" ||
+          scope.to.projects.length ||
+          scope.to.automations.length,
+        "Nobody would be left: revoke it instead",
+      );
+      const next = storage.put("accessGrants", {
+        ...g,
+        scope,
+        version: g.version + 1,
+        narrowedAt: now(),
+      });
+      changed(next);
+      return accessGrantView(next);
+    });
+  }
+  /** Ends a grant: nothing runs under it from now on, here or in the runner. */
+  function revoke(owner: string, id: string) {
+    return storage.transaction(() => {
+      const g = owned(owner, id);
+      if (g.status === "revoked") return accessGrantView(g);
+      ensure(
+        g.status === "active" || g.status === "verifying",
+        "This access isn't in use",
+        409,
+      );
+      return accessGrantView(revoked(g));
+    });
+  }
+  function revoked(g: AccessGrant) {
+    const next = storage.put("accessGrants", {
+      ...g,
+      status: "revoked",
+      version: g.version + 1,
+      revokedAt: now(),
+    });
+    changed(next);
+    return next;
+  }
+  /** A deleted automation leaves every grant that named it. */
+  function forgetAutomation(owner: string, automationId: string) {
+    return storage.transaction(() => {
+      for (const g of storage.all("accessGrants", { ownerId: owner })) {
+        if (g.status !== "active" && g.status !== "verifying") continue;
+        if (!g.scope.to.automations.includes(automationId)) continue;
+        const scope = normalScope({
+          ...g.scope,
+          to: {
+            ...g.scope.to,
+            automations: g.scope.to.automations.filter(
+              (a) => a !== automationId,
+            ),
+          },
+        });
+        const left =
+          scope.to.projects === "*" ||
+          scope.to.projects.length ||
+          scope.to.automations.length;
+        if (!left) revoked(g);
+        else
+          changed(
+            storage.put("accessGrants", {
+              ...g,
+              scope,
+              version: g.version + 1,
+              narrowedAt: now(),
+            }),
+          );
+      }
+    });
+  }
+  /** A removed connection's grants end with it. */
+  function forgetConnection(owner: string, connectionId: string) {
+    return storage.transaction(() => {
+      for (const g of storage.all("accessGrants", { ownerId: owner }))
+        if (
+          g.connectionId === connectionId &&
+          (g.status === "active" || g.status === "verifying")
+        )
+          revoked(g);
+    });
+  }
+  /**
+   * The newest active grant on a connection that covers what's asked, by
+   * what it covers now: a narrowing applies here at once.
+   */
+  function covering(owner: string, connectionId: string, ask: AccessAsk) {
+    return storage
+      .all("accessGrants", { ownerId: owner, status: "active" })
+      .map(expire)
+      .filter((g) => g.status === "active" && g.connectionId === connectionId)
+      .sort((a, b) => (b.verifiedAt ?? "").localeCompare(a.verifiedAt ?? ""))
+      .find((g) => accessCovers(g.scope, ask) === true);
+  }
+  /** What a job carries to run under a grant: as signed, and for whom. */
+  const jobAccess = (
+    g: AccessGrant,
+    resourceId: string,
+    principal: AccessPrincipal,
+  ): JobAccess => ({
+    id: g.id,
+    connectionId: g.connectionId,
+    credential: g.credential,
+    scope: g.signed,
+    expiresAt: g.expiresAt,
+    assertion: g.assertion,
+    resourceId,
+    for: principal,
+  });
+  function list(owner: string) {
+    return storage
+      .all("accessGrants", { ownerId: owner })
+      .map(expire)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(accessGrantView);
+  }
+  const get = (owner: string, id: string) => accessGrantView(owned(owner, id));
+  /** Everything the owner can grant access to, with what's granted now. */
+  function overview(owner: string) {
+    const connections = storage
+      .all("connections", { ownerId: owner })
+      .filter((c) => c.adapter !== "site")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((c) => {
+        const offered = [...operationsOf(c).values()];
+        return {
+          id: c.id,
+          name: c.name,
+          adapter: c.adapter,
+          credential: credentialOf(c),
+          resources: resourcesOf(c).map((r) => ({
+            id: r.id,
+            name: r.name,
+            ...(r.baseUrl && { address: r.baseUrl }),
+          })),
+          reads: offered
+            .filter((o) => o.kind === "read")
+            .map((o) => ({ id: o.id, title: o.title })),
+          writes: offered
+            .filter((o) => o.kind === "write")
+            .map((o) => ({
+              id: o.id,
+              title: o.title,
+              ...(automaticProblem(o) && { alwaysAsks: automaticProblem(o) }),
+            })),
+        };
+      });
+    return {
+      connections,
+      automations: authority.automations(owner),
+      grants: list(owner),
+    };
+  }
+
+  // The runner's part: checking each new grant's signature, and applying
+  // each narrowing and revocation, one job per grant at a time.
+  function claim(capacity: number) {
+    return storage.transaction(() => {
+      const work: JobOf<"grant" | "narrow">[] = [];
+      for (const g of storage.all("accessGrants", {
+        status: ["verifying", "active", "revoked", "expired"],
+      })) {
+        if (work.length >= capacity) break;
+        if (g.leaseToken && !leaseExpired(g)) continue;
+        const verifying = g.status === "verifying";
+        if (!verifying && g.runnerVersion >= g.version) continue;
+        // An expired grant can't run anyway; what it was told no longer matters.
+        if (Date.parse(g.expiresAt) <= Date.now()) {
+          const next = storage.put("accessGrants", {
+            ...g,
+            ...releasedLease,
+            runnerVersion: g.version,
+            ...(verifying && {
+              status: "refused",
+              error: "It expired before the runner checked it",
+            }),
+            ...(g.status === "active" && { status: "expired" }),
+          });
+          changed(next);
+          continue;
+        }
+        const lease = grantLease();
+        storage.put("accessGrants", {
+          ...g,
+          ...lease,
+          leaseVersion: g.version,
+        });
+        work.push(
+          verifying
+            ? {
+                id: jobId("access", g.id),
+                leaseToken: lease.leaseToken,
+                adapter: "passkeys",
+                operation: "grant",
+                input: {
+                  accessId: g.id,
+                  expiresAt: g.expiresAt,
+                  grant: {
+                    connectionId: g.connectionId,
+                    credential: g.credential,
+                    scope: g.signed,
+                    expiresAt: g.expiresAt,
+                    assertion: g.assertion,
+                  },
+                },
+              }
+            : {
+                id: jobId("access", g.id),
+                leaseToken: lease.leaseToken,
+                adapter: "passkeys",
+                operation: "narrow",
+                input: {
+                  accessId: g.id,
+                  expiresAt: g.expiresAt,
+                  ...(g.status === "revoked"
+                    ? { revoked: true }
+                    : { scope: g.scope }),
+                },
+              },
+        );
+      }
+      return work;
+    });
+  }
+  function renew(id: string, leaseToken: string) {
+    return storage.transaction(() => {
+      const g = storage.get("accessGrants", id);
+      if (!g) return { ok: true };
+      requireLease(g, leaseToken, "Access");
+      storage.put("accessGrants", { ...g, ...renewLease() });
+      return { ok: true };
+    });
+  }
+  function report(
+    id: string,
+    r: Leased<"grant" | "narrow"> & { kind: "grant" | "narrow" },
+  ) {
+    return storage.transaction(() => {
+      const g = storage.get("accessGrants", id);
+      if (!g) return { ok: true };
+      requireLease(g, r.leaseToken, "Access");
+      const released = { ...g, ...releasedLease };
+      if (r.kind === "grant") {
+        // Revoked while the runner checked it: the revocation goes next.
+        if (g.status !== "verifying") {
+          storage.put("accessGrants", released);
+          return { ok: true };
+        }
+        const next = storage.put(
+          "accessGrants",
+          r.ok
+            ? { ...released, status: "active", verifiedAt: now() }
+            : {
+                ...released,
+                status: "refused",
+                error: clip(r.error ?? "The runner refused the signature"),
+              },
+        );
+        if (r.ok && g.replaces) {
+          const old = storage.get("accessGrants", g.replaces);
+          if (old && (old.status === "active" || old.status === "verifying"))
+            revoked(old);
+        }
+        changed(next);
+        return { ok: true };
+      }
+      // Narrowing can't widen anything, so the runner only fails to record it.
+      const next = storage.put("accessGrants", {
+        ...released,
+        ...(r.ok
+          ? { runnerVersion: g.leaseVersion ?? g.version, error: undefined }
+          : { error: clip(r.error ?? "The runner didn't record it") }),
+      });
+      changed(next);
+      return { ok: true };
+    });
+  }
+  return {
+    grant,
+    narrow,
+    revoke,
+    forgetAutomation,
+    forgetConnection,
+    covering,
+    jobAccess,
+    list,
+    get,
+    overview,
+    claim,
+    renew,
+    report,
+  };
+}

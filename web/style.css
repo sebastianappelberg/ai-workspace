@@ -4700,3 +4700,36 @@ button.link {
 .snippet-settings > button {
   margin-top: 12px;
 }
+/* Settings → Access: a grant's line, and the form that signs or narrows one. */
+.access-grant {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  margin-top: 6px;
+}
+.access-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.access-form fieldset {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.access-form legend {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.access-write {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}

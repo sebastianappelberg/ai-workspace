@@ -1,0 +1,211 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { test, expect } from "./fixtures.ts";
+import { createPasskeys } from "../../runner/passkeys.ts";
+import { createAccess } from "../../runner/access.ts";
+import { runAccess, runPasskey } from "../../runner/adapters/passkeys.ts";
+import { runnerProtocol } from "../../contract/runner-protocol.ts";
+
+// Passkeys bind to a name, never an address, so this worker runs at localhost.
+test.use({ serverHost: "localhost" });
+
+test("access: Settings signs access with a passkey, the runner verifies it, and revoking needs none", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const runner = {
+    Authorization: "Bearer browser-runner",
+    "Content-Type": "application/json",
+  };
+  // This test plays the runner, with the runner's own checks.
+  const vault = mkdtempSync(resolve(tmpdir(), "browser-access-"));
+  const passkeys = createPasskeys(vault, baseURL);
+  const access = createAccess(vault, passkeys);
+  const claimed: any[] = [];
+  const claim = async (match: (w: any) => boolean) => {
+    await expect
+      .poll(
+        async () => {
+          const { jobs } = await (
+            await request.post("/api/runner/claim", {
+              headers: runner,
+              data: { protocol: runnerProtocol, capacity: 32 },
+            })
+          ).json();
+          claimed.push(...jobs);
+          return claimed.some(match);
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    return claimed.splice(claimed.findIndex(match), 1)[0];
+  };
+  const report = (job: any, output: object) =>
+    request.post(`/api/runner/jobs/${job.id}/report`, {
+      headers: runner,
+      data: { leaseToken: job.leaseToken, operation: job.operation, output },
+    });
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2",
+        transport: "internal",
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    });
+
+    // A connected app whose catalogue offers a safe write and a destructive one.
+    const created = await (
+      await request.post("/api/projects", {
+        headers,
+        data: {
+          name: "Larder",
+          repositories: [
+            {
+              id: "larder",
+              name: "acme/larder",
+              remote: "https://github.com/acme/larder",
+            },
+          ],
+        },
+      })
+    ).json();
+    const made = await (
+      await request.post(
+        `/api/projects/${created.id}/operations/make-operable`,
+        {
+          headers,
+          data: { requestId: "larder", baseUrl: "https://larder.example/ops" },
+        },
+      )
+    ).json();
+    const mine = (operation: string) => (w: any) =>
+      w.id === `resource:${made.id}` && w.operation === operation;
+    await report(await claim(mine("key")), {
+      publicKey: "R".repeat(43),
+      keyId: "kid-r",
+    });
+    await report(await claim(mine("conformance")), {
+      outcome: "ok",
+      reachable: true,
+      problems: [],
+      contract: {
+        format: "workbench-ops/1",
+        app: "larder",
+        capabilities: ["health", "operations"],
+      },
+    });
+    await report(await claim(mine("health")), {
+      outcome: "ok",
+      status: "pass",
+    });
+    const field = { name: "value", kind: "string", required: true };
+    await report(await claim(mine("catalogue")), {
+      outcome: "ok",
+      operations: [
+        {
+          id: "shelf.label",
+          title: "Label a shelf",
+          kind: "write",
+          reversible: true,
+          destructive: false,
+          fields: [field],
+        },
+        {
+          id: "shelf.empty",
+          title: "Empty a shelf",
+          kind: "write",
+          reversible: false,
+          destructive: true,
+          fields: [field],
+        },
+      ],
+    });
+
+    // Settings: a passkey first, which the runner verifies.
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const keys = page.getByRole("region", { name: "Passkeys" });
+    await keys.getByRole("button", { name: "Add passkey" }).click();
+    const enrolled = await claim((w) => w.adapter === "passkeys");
+    await report(
+      enrolled,
+      runPasskey(enrolled.operation, enrolled.input, passkeys),
+    );
+    await expect(keys.getByRole("status")).toContainText(
+      "The runner verified it",
+      { timeout: 15_000 },
+    );
+    await page.reload();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+
+    // Access on the app's connection: a write that may run on its own for
+    // the project's turns, and a destructive one that always asks.
+    const section = page.getByRole("region", { name: "Access" });
+    const row = section.getByRole("listitem").filter({ hasText: "Larder" });
+    await expect(row).toContainText("Only what's built in");
+    await row.getByRole("button", { name: "Add access" }).click();
+    const form = row.getByRole("form", { name: "Access on Larder" });
+    await form.getByLabel("Label a shelf", { exact: true }).check();
+    await form.getByLabel("Run Label a shelf without asking").check();
+    await form.getByLabel("Empty a shelf", { exact: true }).check();
+    await expect(
+      form.getByLabel("Run Empty a shelf without asking"),
+    ).toBeDisabled();
+    await expect(form).toContainText("Destructive: always asks you");
+    await form.getByLabel("Turns in Larder").check();
+    await form.getByRole("button", { name: "Sign with passkey" }).click();
+    // The runner checks the signature over exactly what was signed.
+    const signed = await claim(
+      (w) => w.adapter === "passkeys" && w.operation === "grant",
+    );
+    expect(signed.input.grant.scope.autoApprove).toEqual(["shelf.label"]);
+    expect(signed.input.grant.scope.to).toEqual({
+      projects: [created.id],
+      automations: [],
+    });
+    const verdict = runAccess("grant", signed.input, access);
+    expect(verdict).toEqual({ ok: true });
+    await report(signed, verdict);
+    await expect(section.getByRole("status")).toContainText(
+      "Access on Larder is active.",
+      { timeout: 15_000 },
+    );
+    const grant = row.locator(".access-grant");
+    await expect(grant).toContainText("Active");
+    await expect(grant).toContainText("Without asking: shelf.label");
+
+    // Narrowing takes away with no passkey, and the runner is told.
+    await grant.getByRole("button", { name: "Change" }).click();
+    await form.getByLabel("Run Label a shelf without asking").uncheck();
+    await form
+      .getByRole("button", { name: "Save: it only takes access away" })
+      .click();
+    const narrowed = await claim(
+      (w) => w.adapter === "passkeys" && w.operation === "narrow",
+    );
+    expect(narrowed.input.scope.autoApprove).toEqual([]);
+    await report(narrowed, runAccess("narrow", narrowed.input, access));
+    await expect(grant).not.toContainText("Without asking");
+
+    // Revoking needs no passkey either.
+    page.once("dialog", (d) => void d.accept());
+    await grant.getByRole("button", { name: "Revoke" }).click();
+    const revoked = await claim(
+      (w) => w.adapter === "passkeys" && w.operation === "narrow",
+    );
+    expect(revoked.input.revoked).toBe(true);
+    await report(revoked, runAccess("narrow", revoked.input, access));
+    await expect(grant).toContainText("Revoked", { timeout: 15_000 });
+  } finally {
+    rmSync(vault, { recursive: true, force: true });
+  }
+});

@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { ensure } from "../../contract/errors.ts";
 import type { ConnectionTables } from "../../contract/connections.ts";
 import type { Entity, HostOrigin } from "../../contract/records.ts";
+import type { AccessPrincipal } from "../../contract/access.ts";
 
 type Kind = keyof ConnectionTables;
 export interface StorageFilter {
@@ -93,11 +94,28 @@ export interface Sessions {
   /** The session an origin's work runs in, to link to it. */
   sessionOf(origin: HostOrigin): string | undefined;
 }
+/**
+ * What the host's authority says about work that access grants name: its
+ * automations, and whether work for a principal may have a write approved
+ * with no passkey now. The module never reads automations itself.
+ */
+export interface Authority {
+  /** The owner's automations, for naming them in a grant. */
+  automations(
+    ownerId: string,
+  ): { id: string; name: string; projectId: string }[];
+  /**
+   * `true`, or why not: an automation must still be enabled with a grant of
+   * at least build, so turning it off or lowering it stops its writes at once.
+   */
+  mayWrite(ownerId: string, principal: AccessPrincipal): true | string;
+}
 export interface Ports {
   storage: Storage;
   events: Events;
   projects: Projects;
   sessions: Sessions;
+  authority: Authority;
 }
 
 export const now = () => new Date().toISOString();

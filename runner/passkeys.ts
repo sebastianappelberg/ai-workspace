@@ -188,8 +188,11 @@ export function createPasskeys(directory: string, origin?: string) {
     all[id] = { state: "used", keepUntil };
     writeAtomic(journalFile, all);
   }
-  /** Checks one passkey signature over a statement; returns the passkey. */
-  function check(statement: string, a: PasskeyAssertion) {
+  /**
+   * Checks one passkey signature over a statement; returns the passkey. A
+   * ceremony marks it used; a long-lived grant, checked on every job, doesn't.
+   */
+  function check(statement: string, a: PasskeyAssertion, touch = true) {
     const known = list();
     const passkey = known.find((p) => p.credentialId === a?.credentialId);
     if (!passkey) throw new PasskeyRefused("That passkey isn't enrolled");
@@ -213,6 +216,7 @@ export function createPasskeys(directory: string, origin?: string) {
     }
     if (!valid)
       throw new PasskeyRefused("The passkey's signature doesn't verify");
+    if (!touch) return passkey;
     const used = { ...passkey, lastUsedAt: new Date().toISOString() };
     save(known.map((p) => (p.credentialId === used.credentialId ? used : p)));
     return used;
@@ -344,27 +348,27 @@ export function createPasskeys(directory: string, origin?: string) {
       statement: string,
       a: PasskeyAssertion & { expiresAt: string },
     ): "start" | "resume" | "finished" {
-      const id = `approval:${approvalId}`;
-      const entry = journal()[id];
-      const hash = sha256(statement).toString("base64url");
-      if (entry && entry.statement !== hash)
-        throw new PasskeyRefused(
-          entry.state === "finished"
-            ? "This approval already ran; it can't run again"
-            : "This approval was signed for something else",
-        );
-      // Resuming after a restart: the signature is checked again, not its age.
-      if (!entry) fresh(a.expiresAt);
-      check(statement, a);
-      if (entry) return entry.state === "finished" ? "finished" : "resume";
-      const all = journal();
-      all[id] = {
-        state: "started",
-        statement: hash,
-        keepUntil: keepApproval(a.expiresAt),
-      };
-      writeAtomic(journalFile, all);
-      return "start";
+      return use(approvalId, statement, a.expiresAt, () => check(statement, a));
+    },
+    /**
+     * Binds a write an access grant approved, with no passkey this time, to
+     * the used list the same way: it runs once, resumes, and then only
+     * reports. The caller has already checked that the grant lets it run.
+     */
+    approveAutomatically(
+      approvalId: string,
+      statement: string,
+      expiresAt: string,
+    ): "start" | "resume" | "finished" {
+      return use(approvalId, statement, expiresAt, () => {});
+    },
+    /**
+     * Checks a signature over a statement that stays valid for long, such as
+     * an access grant, by an enrolled passkey: its expiry is the caller's to
+     * check. Answers which passkey signed.
+     */
+    verify(statement: string, a: PasskeyAssertion) {
+      return check(statement, a, false).credentialId;
     },
     /** Every item ran and was reported: from now on it only reports. */
     finish(approvalId: string, statement: string, expiresAt: string) {
@@ -377,5 +381,38 @@ export function createPasskeys(directory: string, origin?: string) {
       writeAtomic(journalFile, all);
     },
   };
+  /**
+   * The used list binds an approval to the statement first approved: a
+   * restart resumes that same statement with no second prompt, and once it
+   * has finished it can only report again, never run anything.
+   */
+  function use(
+    approvalId: string,
+    statement: string,
+    expiresAt: string,
+    verifySignature: () => void,
+  ): "start" | "resume" | "finished" {
+    const id = `approval:${approvalId}`;
+    const entry = journal()[id];
+    const hash = sha256(statement).toString("base64url");
+    if (entry && entry.statement !== hash)
+      throw new PasskeyRefused(
+        entry.state === "finished"
+          ? "This approval already ran; it can't run again"
+          : "This approval was signed for something else",
+      );
+    // Resuming after a restart: the signature is checked again, not its age.
+    if (!entry) fresh(expiresAt);
+    verifySignature();
+    if (entry) return entry.state === "finished" ? "finished" : "resume";
+    const all = journal();
+    all[id] = {
+      state: "started",
+      statement: hash,
+      keepUntil: keepApproval(expiresAt),
+    };
+    writeAtomic(journalFile, all);
+    return "start";
+  }
 }
 export type Passkeys = ReturnType<typeof createPasskeys>;

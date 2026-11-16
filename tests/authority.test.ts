@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { effectiveOrigin, may, type Action } from "../server/authority.ts";
 import type { Grant, Origin } from "../shared/types.ts";
+import { Store, entity } from "../server/store.ts";
+import type { Domain } from "../server/domain.ts";
+import { connectionsHost } from "../server/connections-host.ts";
 
 const automation = (grant: Grant): Origin => ({
   kind: "automation",
@@ -22,31 +25,38 @@ const actions: [string, Action][] = [
   ["propose", "propose"],
   ["promote_definition", "promote_definition"],
   ["start_session", "start_session"],
+  // Connections: reading within access, and a write approved on its own.
+  ["connection_read", "connection_read"],
+  ["connection_write", "connection_write"],
 ];
 // Rows: who acts; columns follow `actions`. 1 = allowed.
 const table: [string, Origin | undefined, number[]][] = [
-  ["owner", undefined, [1, 1, 1, 1, 1, 1, 1, 1, 1]],
-  ["workspace", workspace, [1, 1, 1, 1, 1, 1, 1, 0, 1]],
-  ["report", report, [0, 0, 0, 0, 0, 0, 1, 0, 0]],
-  ["automation read", automation("read"), [0, 0, 0, 0, 0, 0, 1, 0, 0]],
-  ["automation build", automation("build"), [1, 0, 0, 0, 0, 1, 1, 1, 1]],
+  ["owner", undefined, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]],
+  ["workspace", workspace, [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1]],
+  ["report", report, [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0]],
+  ["automation read", automation("read"), [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0]],
+  ["automation build", automation("build"), [1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]],
   [
     "automation review_fix",
     automation("review_fix"),
-    [1, 1, 0, 0, 1, 1, 1, 1, 1],
+    [1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
   ],
-  ["automation draft_pr", automation("draft_pr"), [1, 1, 1, 0, 1, 1, 1, 1, 1]],
+  [
+    "automation draft_pr",
+    automation("draft_pr"),
+    [1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1],
+  ],
   [
     "automation merge_main",
     automation("merge_main"),
-    [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
   ],
   // Delegated by a Workspace turn working for the run: its grant, and the
   // Workspace's rule that definitions are proposed.
   [
     "automation merge_main via the Workspace",
     { ...(automation("merge_main") as any), via: { sessionId: "ws" } },
-    [1, 1, 1, 1, 1, 1, 1, 0, 1],
+    [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1],
   ],
 ];
 
@@ -89,4 +99,42 @@ test("an automation's effective grant is the lower of its recorded and current g
   );
   assert.equal(grant(store(), "merge_main"), "read");
   assert.equal(effectiveOrigin(store(), workspace), workspace);
+});
+
+test("a write runs on its own only while its automation is on with a grant of at least build", () => {
+  const store = new Store();
+  const host = connectionsHost(store, {} as Domain);
+  const put = (enabled: boolean, grant: Grant) =>
+    store.put("automations", {
+      ...entity("nightly"),
+      ownerId: "owner",
+      projectId: "garden",
+      name: "Nightly",
+      enabled,
+      grant,
+    } as any);
+  const may = (automationId?: string) =>
+    host.authority.mayWrite("owner", {
+      projectId: "garden",
+      ...(automationId && { automationId }),
+    });
+  // A project's turns are bounded by the grant's projects alone.
+  assert.equal(may(), true);
+  assert.match(String(may("nightly")), /deleted/);
+  put(true, "build");
+  assert.equal(may("nightly"), true);
+  put(false, "build");
+  assert.match(String(may("nightly")), /turned off/);
+  put(true, "read");
+  assert.match(String(may("nightly")), /may only read/);
+  // Another owner's automation is no one's to name.
+  assert.match(
+    String(
+      host.authority.mayWrite("someone-else", {
+        projectId: "garden",
+        automationId: "nightly",
+      }),
+    ),
+    /deleted/,
+  );
 });
