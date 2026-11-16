@@ -10,6 +10,8 @@
 export type Place = {
   /** Unset on the overview and on a project's page. */
   session?: string;
+  /** A page of its own, such as the approvals inbox. */
+  page?: "approvals";
   /** A project's page; its tab is the panel. */
   project?: string;
   panel?: string;
@@ -21,6 +23,7 @@ export type Place = {
 };
 const fields = [
   "session",
+  "page",
   "project",
   "panel",
   "artifactKey",
@@ -44,7 +47,11 @@ export function replacePlace(place: Place) {
 // across the panel tabs, are one step.
 let lastMove = { place: undefined as string | undefined, at: 0 };
 const placeKey = (place: Place) =>
-  place.session ? `session:${place.session}` : `project:${place.project}`;
+  place.session
+    ? `session:${place.session}`
+    : place.page
+      ? `page:${place.page}`
+      : `project:${place.project}`;
 /**
  * Records that the owner is at a place. A session alone completes nothing
  * when that session is already the entry's; the first full place of a
@@ -55,7 +62,11 @@ export function visit(place: Place) {
   const current = currentPlace();
   if (current && same(current, place)) return;
   if (!current || iosApp) return replacePlace(place);
-  if (current.session !== place.session || current.project !== place.project) {
+  if (
+    current.session !== place.session ||
+    current.project !== place.project ||
+    current.page !== place.page
+  ) {
     lastMove = { place: undefined, at: 0 };
     return history.pushState({ place }, "");
   }

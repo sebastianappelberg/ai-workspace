@@ -895,7 +895,9 @@ export function createOperationsBatches(
               : "batch.failed",
         title:
           status === "failed" && error
-            ? `A batch ${batchPlace(b)} didn't run: ${clip(error, 200)}`
+            ? batchSent(next)
+              ? `A batch ${batchPlace(b)} stopped: ${clip(error, 200)}. ${counts}`
+              : `A batch ${batchPlace(b)} didn't run: ${clip(error, 200)}`
             : `Applied a batch ${batchPlace(b)}: ${counts}`,
         refs: {
           resourceId: b.resourceId,
@@ -1044,6 +1046,9 @@ function sameJson(a: unknown, b: unknown): boolean {
   return a === b;
 }
 /** "3 done, 1 conflict, 2 left queued". */
+/** Whether any of a batch's items was sent, so its outcome isn't "didn't run". */
+export const batchSent = (b: Pick<OpsBatch, "items">) =>
+  b.items.some((item) => item.status !== "pending" && item.status !== "left");
 export function summarize(b: Pick<OpsBatch, "items">) {
   const counts = new Map<string, number>();
   for (const item of b.items)

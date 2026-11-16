@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  approvalSignals,
   batchSignals,
   connectionSignals,
   deliverySignals,
@@ -400,7 +401,75 @@ test("resources, connections and batches", () => {
     batchSignals(batch("applying"), batch("failed"), view())[0].summary!,
     /didn't run: boom/,
   );
+  // One that failed after sending something says so, with what each did.
+  const stopped = {
+    ...batch("failed"),
+    items: [{ status: "unknown" }, { status: "pending" }],
+  };
+  const summary = batchSignals(batch("applying"), stopped, view())[0].summary!;
+  assert.match(
+    summary,
+    /stopped: boom\. 1 unknown: check before retrying, 1 not sent/,
+  );
+  assert.doesNotMatch(summary, /didn't run/);
   assert.equal(batchSignals(batch("done"), batch("done"), view()).length, 0);
+
+  // An agent's proposal waits for the passkey; the owner's own doesn't ask.
+  const proposed = (by: any, kind?: string) =>
+    ({
+      ...batch("proposed"),
+      kind,
+      resourceName: "Agora app",
+      items: [
+        { itemId: "a", title: "A", action: "merge", status: "pending" },
+        { itemId: "b", title: "B", action: "leave", status: "left" },
+      ],
+      proposedBy: by,
+    }) as any;
+  const agent = { kind: "workspace", sessionId: "ws", executionId: "e" };
+  const [asks] = approvalSignals(undefined, proposed(agent), view());
+  assert.equal(asks.kind, "approval.waiting");
+  assert.equal(
+    asks.summary,
+    "A decision on Duplicates in Agora app waits for your passkey.",
+  );
+  assert.deepEqual(asks.facts, {
+    approvalId: "b",
+    provider: "connections",
+    kind: "queue",
+    needs: "passkey",
+    resourceId: "c",
+  });
+  assert.equal(
+    approvalSignals(undefined, proposed(agent, "operations"), view())[0]
+      .summary,
+    "A write to Agora app waits for your passkey.",
+  );
+  assert.equal(
+    approvalSignals(undefined, proposed({ kind: "owner" }), view()).length,
+    0,
+  );
+  assert.equal(
+    approvalSignals(proposed(agent), proposed(agent), view()).length,
+    0,
+    "Once, when it's proposed",
+  );
+  // Its push opens the batch's passkey prompt, and the outcome replaces it.
+  const notice = pushFor(
+    view({
+      opsBatches: [proposed(agent)],
+      projects: [{ id: "p", name: "Agora" }],
+    }),
+    asks,
+  );
+  assert.deepEqual(notice, {
+    ownerId: "o",
+    projectId: "p",
+    title: "Agora",
+    body: asks.summary,
+    tag: "ops:c:batch:b",
+    url: "/?project=p&panel=operations",
+  });
 });
 
 test("emit needs a transaction, and a failing subscriber leaves the others and the change alone", () => {

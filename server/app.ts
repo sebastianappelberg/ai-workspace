@@ -20,6 +20,7 @@ import {
   runnerRenewSchema,
 } from "../contract/runner-protocol.ts";
 import { createWorkspace } from "./workspace.ts";
+import { createApprovals } from "./approvals.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { effectiveOrigin, may } from "./authority.ts";
 import { signals } from "./signals.ts";
@@ -313,6 +314,7 @@ export function createApp(
   const actions = createActions(store, domain, gateway, github, operationsData);
   const { operations, batches, reads, platforms, jobs } = actions;
   const workspace = createWorkspace(store, domain, actions);
+  const approvals = createApprovals([workspace.approvals, actions.approvals]);
   const { env, call, event } = actions;
   const push = createPush(store, config, fetcher);
   // Subscription sign-ins the worker runs, as it last reported them. Prompts
@@ -328,6 +330,7 @@ export function createApp(
   app.get("/api/state", (c) =>
     c.json({
       ...actions.state(owner(c)),
+      approvalsWaiting: approvals.waiting(owner(c)),
       logins: [...logins.values()],
       host: hostStatus(config),
     }),
@@ -1080,6 +1083,17 @@ export function createApp(
       }),
     );
   });
+  // One inbox over every provider's approvals; each row is applied where it
+  // was proposed (Owner Apply on the artifact, a passkey on the batch).
+  app.get("/api/approvals", (c) =>
+    c.json(approvals.list(owner(c), c.req.query())),
+  );
+  app.get("/api/approvals/:id", (c) =>
+    c.json(approvals.get(owner(c), c.req.param("id"))),
+  );
+  app.post("/api/approvals/:id/discard", (c) =>
+    c.json(approvals.discard(owner(c), c.req.param("id"))),
+  );
   app.get("/api/artifacts/:id/proposal", (c) =>
     c.json(workspace.proposalView(owner(c), c.req.param("id"))),
   );

@@ -669,6 +669,30 @@ export const migrations: Migration[] = [
             r.id,
           );
   },
+  // 15. Batches and reads from before connections kept the resource's name as
+  // `connectionName`, which step 14 left, so their resource showed no name.
+  // Rewritten in place, so a record keeps its updatedAt.
+  (store) => {
+    const update = store.db.prepare(
+      "UPDATE records SET data=? WHERE kind=? AND id=?",
+    );
+    for (const kind of ["opsBatches", "opsReads"])
+      for (const row of store.db
+        .prepare(
+          "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.connectionName') IS NOT NULL",
+        )
+        .all(kind)) {
+        const { connectionName, ...record } = JSON.parse(String(row.data));
+        update.run(
+          JSON.stringify({
+            ...record,
+            resourceName: record.resourceName || String(connectionName),
+          }),
+          kind,
+          String(row.id),
+        );
+      }
+  },
 ];
 
 export const dataVersion = (store: Store) =>

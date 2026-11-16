@@ -956,6 +956,8 @@ interface WorkspaceProposal extends Entity {
   before: unknown;
   after: unknown;
   appliedAt?: string;
+  /** The owner discarded it from the inbox, so it can't be applied. */
+  discardedAt?: string;
   result?: Record<string, unknown>;
 }
 export interface Event {

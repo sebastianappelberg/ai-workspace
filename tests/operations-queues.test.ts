@@ -924,6 +924,85 @@ test("a runner report can't record an action a batch doesn't have", async (t) =>
   assert.match(refused.body.error, /expired/);
 });
 
+test("a batch recovery fails after a write's outcome was lost still shows that outcome as unknown", async (t) => {
+  const w = await workbench(t);
+  w.start();
+  await until(
+    "the queue snapshot",
+    () => w.store.require("resources", w.connection.id).queues?.okAt,
+  );
+  await w.stop();
+  const b = (
+    await w.propose([
+      { itemId: "pair-1", action: "merge", reason: "Same" },
+      { itemId: "pair-2", action: "merge", reason: "Same" },
+    ])
+  ).body as OpsBatch;
+  // A runner sent the first action and was lost before it answered; then the
+  // owner removed the connection.
+  const batch = w.batch(b.id);
+  w.store.put("opsBatches", {
+    ...batch,
+    status: "running",
+    items: batch.items.map((item, i) =>
+      i === 0 ? { ...item, status: "unknown" } : item,
+    ),
+    approval: {
+      credentialId: "x",
+      clientDataJSON: "x",
+      authenticatorData: "x",
+      signature: "x",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      approvedAt: new Date().toISOString(),
+    },
+    leaseToken: "lost",
+    leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
+  });
+  w.store.remove("resources", w.connection.id);
+  w.store.put("pushSubscriptions", {
+    ...entity(),
+    ownerId: owner,
+    endpoint: "https://push.example.com/x",
+    keys: { p256dh: "x", auth: "y" },
+    label: "Phone",
+  } as never);
+  const claimed = await w.runnerCall("/claim", {
+    protocol: runnerProtocol,
+    capacity: 8,
+  });
+  assert.ok(
+    !claimed.body.jobs.some((x: { id: string }) => x.id === `batch:${b.id}`),
+  );
+  assert.equal(w.batch(b.id).status, "failed");
+  assert.equal(w.batch(b.id).items[0].status, "unknown");
+  // The inbox says the owner has a write to check, not merely a failure.
+  const approval = (await w.owned(`/api/approvals/${b.id}`)).body;
+  assert.equal(approval.status, "unknown");
+  assert.ok(approval.decidedAt);
+  assert.ok(
+    (await w.owned("/api/approvals?status=decided")).body.some(
+      (a: { id: string; status: string }) =>
+        a.id === b.id && a.status === "unknown",
+    ),
+  );
+  // Its activity and push say it stopped after sending, never "didn't run".
+  const activity = (await w.owned(`/api/projects/${w.project.id}/operations`))
+    .body.activity;
+  const entry = activity.find(
+    (a: { refs?: { batchId?: string } }) => a.refs?.batchId === b.id,
+  );
+  assert.equal(entry.kind, "batch.failed");
+  assert.match(entry.title, /stopped: Its connection was removed/);
+  assert.match(entry.title, /1 unknown: check before retrying/);
+  assert.doesNotMatch(entry.title, /didn't run/);
+  const pushes = w.store
+    .all("pushes")
+    .filter((p) => p.tag.includes(`batch:${b.id}`));
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0].body, /stopped: Its connection was removed/);
+  assert.doesNotMatch(pushes[0].body, /didn't run/);
+});
+
 test("end to end: operations read, and a passkey applies writes whose secrets only the app and the device can open", async (t) => {
   const w = await workbench(t);
   w.fake.state.operations = true;

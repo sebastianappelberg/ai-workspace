@@ -41,6 +41,7 @@ import {
   Orbit,
   Undo2,
   Check,
+  Inbox,
 } from "lucide-react";
 import type {
   Project,
@@ -134,6 +135,7 @@ import {
 import { closeWatcher, reducedMotion, swipeTracker } from "./swipe.ts";
 import { api, ApiError, Icon } from "./ui.tsx";
 import { createRefresher, type Parts } from "./refresh.ts";
+import { Approvals } from "./Approvals.tsx";
 import {
   ProjectPage,
   isProjectTab,
@@ -142,6 +144,7 @@ import {
 } from "./Project.tsx";
 import { OperationsDot } from "./Operations.tsx";
 import type { OperationsHealth } from "../contract/operations.ts";
+import type { ApprovalView } from "../contract/approvals.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -166,6 +169,8 @@ type State = {
   authNotices: { provider: string; message: string }[];
   /** Each project's production health, for those with resources. */
   operationsHealth: Record<string, OperationsHealth>;
+  /** Approvals waiting for the owner, from every provider. */
+  approvalsWaiting?: number;
   /** The latest update of the installation's own checkout. */
   hostUpdate?: HostUpdate;
   /** The owner's automations, each with its last run. */
@@ -815,6 +820,14 @@ export default function App() {
             ? undefined
             : projectPlace(currentPlace()),
     ),
+    // The approvals inbox, which shows when no session or project is open.
+    [inbox, setInbox] = useState(
+      () =>
+        !linkedProject &&
+        !linkedSession &&
+        !localStorage.getItem("selected-session") &&
+        currentPlace()?.page === "approvals",
+    ),
     [error, setError] = useState(""),
     [dialog, setDialog] = useState<
       "launch" | "settings" | "project" | "quota" | null
@@ -1157,8 +1170,14 @@ export default function App() {
   // Without an open session, the place is a project's page or the overview.
   useEffect(() => {
     if (!selected)
-      visit(opened ? { project: opened.id, panel: opened.tab } : {});
-  }, [selected, opened?.id, opened?.tab]);
+      visit(
+        inbox
+          ? { page: "approvals" }
+          : opened
+            ? { project: opened.id, panel: opened.tab }
+            : {},
+      );
+  }, [selected, opened?.id, opened?.tab, inbox]);
   // Viewing a session's project makes it the one new work starts in.
   useEffect(() => {
     if (view && view.session.id === selected)
@@ -1201,6 +1220,7 @@ export default function App() {
         setNavOpen(false);
         setComposing(undefined);
         setOpened(place.session ? undefined : projectPlace(place));
+        setInbox(!place.session && place.page === "approvals");
         if (place.session === selectedRef.current) return;
         if (place.session && place.panel !== undefined) {
           const { session, ...shown } = place;
@@ -1331,6 +1351,7 @@ export default function App() {
     if (cached) setView(cached);
     setSelected(id);
     setOpened(undefined);
+    setInbox(false);
     setDialog(null);
     setNavOpen(false);
     setComposing(undefined);
@@ -1344,9 +1365,37 @@ export default function App() {
     clearTimeout(prefetchTimer.current);
     setSelected(undefined);
     setOpened({ id, tab });
+    setInbox(false);
     setDialog(null);
     setNavOpen(false);
     setComposing(undefined);
+  }
+  /** Opens the approvals inbox. */
+  function openInbox() {
+    clearTimeout(prefetchTimer.current);
+    setSelected(undefined);
+    setOpened(undefined);
+    setInbox(true);
+    setDialog(null);
+    setNavOpen(false);
+    setComposing(undefined);
+  }
+  /** Opens where an approval is applied: its proposal card, or its batch. */
+  function openApproval(a: ApprovalView) {
+    if (a.opens.kind === "operations")
+      return openProject(a.opens.projectId, "operations");
+    const { sessionId, artifactId, versionId } = a.opens;
+    localStorage.setItem(
+      `session:${sessionId}`,
+      JSON.stringify({
+        ...readMemory(sessionId),
+        panel: "artifacts",
+        artifactKey: artifactId,
+        artifactVersionId: versionId,
+        mobile: "panel",
+      }),
+    );
+    choose(sessionId);
   }
   /** Opens the launcher, or a phone's new session, starting new work in the given project. */
   function launch(id?: string) {
@@ -1519,6 +1568,7 @@ export default function App() {
               onClick={() => {
                 setSelected(undefined);
                 setOpened(undefined);
+                setInbox(false);
                 setComposing(undefined);
                 setNavOpen(false);
               }}
@@ -1562,6 +1612,25 @@ export default function App() {
               <kbd>{launchKey}</kbd>
             </button>
           )}
+          <button
+            className={`inbox-button ${inbox && !selected ? "selected" : ""}`}
+            aria-current={inbox && !selected ? "page" : undefined}
+            aria-label={
+              state?.approvalsWaiting
+                ? `Approvals, ${state.approvalsWaiting} waiting`
+                : "Approvals"
+            }
+            title="Approvals: what agents proposed, waiting for you"
+            onClick={openInbox}
+          >
+            <Icon icon={Inbox} />
+            <span className="sidebar-text">Approvals</span>
+            {!!state?.approvalsWaiting && (
+              <span className="inbox-count" aria-hidden="true">
+                {state.approvalsWaiting}
+              </span>
+            )}
+          </button>
           <nav
             aria-label="Projects and sessions"
             onKeyDown={(e) => {
@@ -1756,6 +1825,14 @@ export default function App() {
               }
               start={start}
               onClose={() => setComposing(undefined)}
+              nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
+            />
+          ) : !selected && inbox && state ? (
+            <Approvals
+              cursor={state.cursor}
+              projects={state.projects}
+              open={openApproval}
+              action={action}
               nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
             />
           ) : !selected && opened ? (
@@ -5184,8 +5261,12 @@ function Proposal({
                 ? "The target changed. Ask Workspace for an updated proposal."
                 : proposal.status === "superseded"
                   ? "A newer version replaces this proposal."
-                  : (proposal.message ??
-                    "This proposal needs a new validated version before it can be applied.")}
+                  : proposal.status === "discarded"
+                    ? "Discarded from Approvals. Ask Workspace again if you want it."
+                    : proposal.status === "expired"
+                      ? "This proposal expired after a week. Ask Workspace again if you still want it."
+                      : (proposal.message ??
+                        "This proposal needs a new validated version before it can be applied.")}
         </p>
       )}
     </div>

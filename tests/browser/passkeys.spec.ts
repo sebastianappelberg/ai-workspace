@@ -288,6 +288,23 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
     await expect(card).toContainText("Waiting for Apply");
     await expect(card).toContainText("2 of these can't be undone");
     await expect(card).toContainText("Reason: Checked by hand");
+    // The inbox lists it beside the Workspace's proposals and opens it here.
+    await page.getByRole("button", { name: "Approvals, 1 waiting" }).click();
+    const row = page.locator(".approval-row");
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(/2 decisions on Possible duplicates in \S/);
+    await expect(row).toContainText("Proposed by you");
+    await expect(row).toContainText("Needs your passkey");
+    await expect(row).toContainText("Merge: Kant lecture / Lecture on Kant");
+    await row.getByRole("button", { name: "Review" }).click();
+    await expect(
+      page.getByRole("tab", { name: "Operations", exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+    await panel
+      .getByRole("navigation", { name: "Operations views" })
+      .getByRole("button", { name: /Queues/ })
+      .click();
+    await expect(card).toContainText("Waiting for Apply");
     const apply = card.getByRole("button", {
       name: "Apply 2 with passkey (2 can't be undone)",
     });

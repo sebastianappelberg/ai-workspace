@@ -1021,3 +1021,88 @@ test("migrations 12 and 13 give every origin its kind and make fixing failed upd
   assert.equal("fixFailedUpdates" in raw("settings", "settings"), false);
   store.close();
 });
+
+test("migration 15 names the resource of batches and reads from before connections, so the inbox shows it", async () => {
+  const store = new Store();
+  const domain = new Domain(store);
+  const app = domain.createProject("local-owner", "Agora");
+  const old = (kind: string, value: Record<string, unknown>) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(kind, String(value.id), JSON.stringify(value));
+  const at = new Date(Date.now() - 3 * 24 * 3600_000).toISOString();
+  // As the operations code before connections (data version 13) wrote them.
+  const fields = {
+    createdAt: at,
+    updatedAt: at,
+    ownerId: "local-owner",
+    projectId: app.id,
+    connectionId: "agora-app",
+    connectionName: "Agora app",
+  };
+  old("opsBatches", {
+    ...fields,
+    id: "batch",
+    kind: "queue",
+    queue: "duplicates",
+    queueTitle: "Possible duplicates",
+    baseUrl: "https://agora.example/ops",
+    items: [
+      {
+        itemId: "pair-1",
+        title: "Kant lecture",
+        action: "merge",
+        actionLabel: "Merge",
+        status: "done",
+      },
+    ],
+    status: "done",
+    proposedBy: { kind: "owner" },
+    finishedAt: at,
+    expiresAt: at,
+  });
+  old("opsReads", {
+    ...fields,
+    id: "read",
+    operation: "stats",
+    title: "Stats",
+    input: {},
+    requestedBy: { kind: "owner" },
+    status: "done",
+  });
+  store.db.exec("PRAGMA user_version=13");
+  migrate(store);
+  assert.equal(dataVersion(store), migrations.length);
+  for (const kind of ["opsBatches", "opsReads"] as const) {
+    const record = store.require(
+      kind,
+      kind === "opsBatches" ? "batch" : "read",
+    );
+    assert.equal(record.resourceName, "Agora app");
+    assert.equal(record.resourceId, "agora-app");
+    assert.ok(!("connectionName" in record));
+  }
+  // Data that step 14 already moved, with the name still under its old key.
+  const moved = { ...store.require("opsBatches", "batch") } as any;
+  delete moved.resourceName;
+  store.db
+    .prepare("UPDATE records SET data=? WHERE kind='opsBatches' AND id='batch'")
+    .run(JSON.stringify({ ...moved, connectionName: "Agora app" }));
+  store.db.exec("PRAGMA user_version=14");
+  migrate(store);
+  const named = store.require("opsBatches", "batch");
+  assert.equal(named.resourceName, "Agora app");
+  assert.ok(!("connectionName" in named));
+  assert.equal(named.updatedAt, moved.updatedAt, "Rewritten in place");
+
+  const request = ownerApi(store);
+  const decided = await request("/api/approvals?status=decided");
+  assert.equal(decided.status, 200, JSON.stringify(decided.body));
+  assert.equal(decided.body.length, 1);
+  assert.equal(
+    decided.body[0].title,
+    "1 decision on Possible duplicates in Agora app",
+  );
+  assert.equal(decided.body[0].status, "applied");
+  store.close();
+});

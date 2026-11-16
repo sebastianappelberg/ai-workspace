@@ -78,10 +78,8 @@ export function createActions(
   github?: GitHubConnection,
   operationsData = new OperationsData(),
 ) {
-  const { operations, platforms, reads, batches, jobs } = createConnections(
-    connectionsHost(store, domain),
-    operationsData,
-  );
+  const { operations, platforms, reads, batches, approvals, jobs } =
+    createConnections(connectionsHost(store, domain), operationsData);
   const automations = createAutomations(store, domain);
   const snippets = createSnippets(store);
   const env = (s: Session) => store.require("environments", s.id);
@@ -519,6 +517,7 @@ export function createActions(
     operations,
     platforms,
     batches,
+    approvals,
     reads,
     jobs,
     env,

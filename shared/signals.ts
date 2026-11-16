@@ -117,6 +117,17 @@ const kinds = [
     }),
   }),
   z.object({
+    kind: z.literal("approval.waiting"),
+    ...base,
+    facts: z.object({
+      approvalId: id,
+      provider: z.enum(["workspace", "connections"]),
+      kind: z.enum(["action", "queue", "write", "access"]),
+      needs: z.enum(["apply", "passkey"]),
+      resourceId: id.optional(),
+    }),
+  }),
+  z.object({
     kind: z.literal("account.needs_sign_in"),
     ...base,
     facts: z.object({ connectionId: id, watched: z.number().int().min(0) }),
@@ -161,6 +172,7 @@ export const signalLabels: Record<SignalKind, string> = {
   "ops.connection_blocked": "An app stopped accepting the workbench",
   "ops.production_failed": "A production build failed",
   "ops.batch_finished": "An operations batch finished",
+  "approval.waiting": "Something waits for your approval",
   "account.needs_sign_in": "A platform connection needs signing in",
   "host.update_failed": "A workbench update failed",
   "schedule.fired": "On a schedule",

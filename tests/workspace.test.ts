@@ -16,8 +16,10 @@ import type { Gateway } from "../server/gateway.ts";
 import type { GitHubConnection } from "../server/github.ts";
 import type { GitHubConnectionState } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
+import { signals } from "../server/signals.ts";
 import type { Job } from "../shared/types.ts";
 import { config, configured } from "./fixtures.ts";
+import { proposalLifetimeMs } from "../contract/approvals.ts";
 const owner = "local-owner";
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
 function setup(github?: GitHubConnection) {
@@ -2794,5 +2796,230 @@ test("a Workspace automation run's delegated work proposes definitions, and its 
   assert.equal(
     store.list("deliveries", { sessionId: run.sessionId! }).length,
     0,
+  );
+});
+
+test("one approvals inbox lists Workspace proposals and agent batches, newest first, and discards either", async () => {
+  const { turn, store, domain, operationsData, request, approve, project } =
+    setup();
+  const waiting: any[] = [];
+  signals(store).subscribe("inbox-test", (signal) => {
+    if (signal.kind === "approval.waiting") waiting.push(signal);
+  });
+  const agora = domain.createProject(owner, "Agora");
+  const c = putResource(store, {
+    ownerId: owner,
+    projectId: agora.id,
+    name: "Agora app",
+    adapter: "ops-app",
+    baseUrl: "https://agora.example/ops",
+    origin: "owner",
+    capabilities: ["health", "queues"],
+    status: "connected",
+    checks: {},
+    queues: {
+      okAt: new Date().toISOString(),
+      list: [
+        {
+          id: "duplicates",
+          title: "Possible duplicates",
+          open: 1,
+          collected: 1,
+        },
+      ],
+    },
+  });
+  operationsData.queues.replace(
+    c.id,
+    [
+      {
+        id: "duplicates",
+        items: [
+          {
+            id: "pair-1",
+            title: "Kant lecture",
+            fields: [],
+            sections: [],
+            actions: [{ id: "merge", label: "Merge", reversible: false }],
+          },
+        ],
+      },
+    ],
+    new Date().toISOString(),
+  );
+  const { act, finish } = turn("Tidy up");
+  const proposed = await act("update_project", {
+    projectId: project.id,
+    instructions: "Reviewed instructions",
+  });
+  assert.equal(proposed.body.status, "proposed");
+  const batch = await act("operations_propose", {
+    projectId: agora.id,
+    queue: "duplicates",
+    items: [{ itemId: "pair-1", action: "merge", reason: "Same lecture" }],
+  });
+  assert.equal(batch.status, 200, JSON.stringify(batch.body));
+  finish("Proposed both.");
+  const artifactId = store.require("artifacts", proposed.body.id).artifactId;
+
+  // Both wait, the newest first, each saying how it's applied and where.
+  const open = (await request("/api/approvals?status=open")).body;
+  assert.deepEqual(
+    open.map((a: any) => [a.provider, a.kind, a.needs, a.status]),
+    [
+      ["connections", "queue", "passkey", "pending"],
+      ["workspace", "action", "apply", "pending"],
+    ],
+  );
+  const [queued, action] = open;
+  assert.equal(queued.id, batch.body.batchId);
+  assert.equal(queued.title, "1 decision on Possible duplicates in Agora app");
+  assert.equal(queued.projectId, agora.id);
+  assert.deepEqual(queued.items, [
+    { label: "Merge: Kant lecture", detail: "Same lecture" },
+  ]);
+  assert.equal(queued.proposedBy.kind, "workspace");
+  assert.deepEqual(queued.opens, { kind: "operations", projectId: agora.id });
+  assert.ok(queued.expiresAt);
+  assert.equal(action.id, artifactId);
+  assert.equal(action.title, `Update project — ${project.name}`);
+  assert.equal(action.projectId, project.id);
+  assert.deepEqual(action.items, [{ label: "Sets instructions" }]);
+  assert.deepEqual(action.opens, {
+    kind: "artifact",
+    sessionId: store.require("artifacts", proposed.body.id).sessionId,
+    artifactId,
+    versionId: proposed.body.id,
+  });
+  assert.equal((await request("/api/state")).body.approvalsWaiting, 2);
+  assert.deepEqual(
+    (await request(`/api/approvals?projectId=${agora.id}`)).body.map(
+      (a: any) => a.id,
+    ),
+    [queued.id],
+  );
+  assert.equal(
+    (await request(`/api/approvals?status=open&limit=1&offset=1`)).body[0].id,
+    artifactId,
+  );
+  // Only the agent's batch asks for the passkey with a push.
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].facts.approvalId, queued.id);
+  assert.match(
+    waiting[0].summary,
+    /A decision on Possible duplicates in Agora app waits for your passkey/,
+  );
+
+  // Discarding a proposal means it can't be applied, here or on its card.
+  const discarded = await request(
+    `/api/approvals/${artifactId}/discard`,
+    "POST",
+  );
+  assert.equal(discarded.status, 200, JSON.stringify(discarded.body));
+  assert.equal(discarded.body.status, "discarded");
+  assert.ok(discarded.body.decidedAt);
+  assert.equal(
+    (await request(`/api/artifacts/${proposed.body.id}/proposal`)).body.status,
+    "discarded",
+  );
+  assert.equal((await approve(proposed)).status, 409);
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    project.instructions,
+  );
+  assert.equal(
+    (await request(`/api/approvals/${artifactId}/discard`, "POST")).status,
+    409,
+  );
+  // A batch is discarded through its own provider.
+  assert.equal(
+    (await request(`/api/approvals/${queued.id}/discard`, "POST")).body.status,
+    "discarded",
+  );
+  assert.equal(store.require("opsBatches", queued.id).status, "discarded");
+  assert.equal((await request("/api/approvals/missing")).status, 404);
+
+  // An applied proposal and one whose target changed are decided.
+  const next = turn("Rename");
+  const applied = await next.act("update_project", {
+    projectId: project.id,
+    instructions: "Applied instructions",
+  });
+  const stale = await next.act("update_project", {
+    projectId: agora.id,
+    instructions: "Outdated",
+  });
+  next.finish("Proposed two.");
+  assert.equal((await approve(applied)).status, 200);
+  await request(`/api/projects/${agora.id}`, "PATCH", {
+    instructions: "Owner wrote this",
+  });
+  assert.equal((await request("/api/approvals?status=open")).body.length, 0);
+  assert.equal((await request("/api/state")).body.approvalsWaiting, 0);
+  const decided = (await request("/api/approvals?status=decided")).body;
+  assert.deepEqual(decided.map((a: any) => a.status).sort(), [
+    "applied",
+    "discarded",
+    "discarded",
+    "expired",
+  ]);
+  assert.equal(
+    decided.find((a: any) => a.status === "applied").id,
+    store.require("artifacts", applied.body.id).artifactId,
+  );
+  assert.equal(
+    decided.find((a: any) => a.status === "expired").id,
+    store.require("artifacts", stale.body.id).artifactId,
+  );
+
+  // A proposal left a week expires like a batch: out of Waiting, into
+  // Decided at its expiry, and Apply and Discard refuse it.
+  const late = turn("Later");
+  const old = await late.act("update_project", {
+    projectId: project.id,
+    instructions: "Forgotten",
+  });
+  late.finish("Proposed.");
+  const oldId = store.require("artifacts", old.body.id).artifactId;
+  const fresh = (await request(`/api/approvals/${oldId}`)).body;
+  assert.equal(fresh.status, "pending");
+  assert.equal(
+    Date.parse(fresh.expiresAt) - Date.parse(fresh.createdAt),
+    proposalLifetimeMs,
+  );
+  const published = new Date(
+    Date.now() - proposalLifetimeMs - 60_000,
+  ).toISOString();
+  store.put("proposals", {
+    ...store.require("proposals", old.body.id),
+    createdAt: published,
+  });
+  assert.equal((await request("/api/state")).body.approvalsWaiting, 0);
+  const expired = (await request(`/api/approvals/${oldId}`)).body;
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.expiresAt, undefined);
+  assert.equal(
+    expired.decidedAt,
+    new Date(Date.parse(published) + proposalLifetimeMs).toISOString(),
+  );
+  assert.ok(
+    (await request("/api/approvals?status=decided")).body.some(
+      (a: any) => a.id === oldId,
+    ),
+  );
+  assert.equal(
+    (await request(`/api/artifacts/${old.body.id}/proposal`)).body.status,
+    "expired",
+  );
+  const refused = await approve(old);
+  assert.equal(refused.status, 409);
+  assert.match(JSON.stringify(refused.body), /expired/);
+  assert.equal(
+    store.require("projects", project.id).instructions,
+    "Applied instructions",
+  );
+  assert.equal(
+    (await request(`/api/approvals/${oldId}/discard`, "POST")).status,
+    409,
   );
 });

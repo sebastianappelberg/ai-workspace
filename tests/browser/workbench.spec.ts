@@ -6837,9 +6837,14 @@ test.describe("keyboard", () => {
       "aria-labelledby",
       (await activity.getAttribute("id"))!,
     );
-    // The sidebar is one Tab stop too: the open session, then the arrows.
+    // The sidebar is one Tab stop too, after Search and Approvals: the open
+    // session, then the arrows.
     const nav = page.getByRole("navigation", { name: "Projects and sessions" });
     await page.getByRole("button", { name: "Search or start" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(
+      page.getByRole("button", { name: "Approvals", exact: true }),
+    ).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(
       nav.getByRole("button", { name: "Think through a writing tool" }),
@@ -8279,4 +8284,202 @@ test("a snippet set up in Settings completes after {{ and is filled in when the 
       preview: "Answer in one short paragraph.",
     }),
   ]);
+});
+
+test("the approvals inbox shows more than a page, and keeps them through a refresh", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! },
+    worker = { Authorization: "Bearer browser-worker" };
+  const state = await (await request.get("/api/state")).json();
+  const workspace = state.projects.find((p: any) => p.scope === "workspace");
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Many proposals" },
+    })
+  ).json();
+  // A turn may make 30 proposals, so two turns make them.
+  const count = 55;
+  for (let turn = 0, made = 0; made < count; turn++) {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: workspace.id,
+          prompt: "Propose many changes",
+          mode: "build",
+          requestId: `inbox-many-${turn}`,
+        },
+      })
+    ).json();
+    const execution = await (
+      await request.post("/api/test/lease", {
+        headers,
+        data: { sessionId: session.id },
+      })
+    ).json();
+    for (const end = Math.min(count, made + 30); made < end; made++) {
+      const r = await request.post(
+        `/api/worker/executions/${execution.id}/workspace`,
+        {
+          headers: worker,
+          data: {
+            leaseToken: execution.leaseToken,
+            action: "update_project",
+            input: {
+              projectId: project.id,
+              instructions: `Proposal ${made}`,
+              requestId: `many-${made}`,
+            },
+          },
+        },
+      );
+      expect(r.ok(), await r.text()).toBe(true);
+    }
+  }
+
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: `Approvals, ${count} waiting` })
+    .click();
+  const rows = page.locator(".approval-row");
+  await expect(rows).toHaveCount(50);
+  const more = page.getByRole("button", { name: "Show more" });
+  await more.click();
+  await expect(rows).toHaveCount(count);
+  await expect(more).toHaveCount(0);
+  // A change elsewhere reloads the list without dropping the rows shown.
+  await rows
+    .first()
+    .getByRole("button", { name: /^Discard / })
+    .click();
+  await expect(
+    page.getByRole("button", { name: `Approvals, ${count - 1} waiting` }),
+  ).toBeVisible();
+  await expect(rows).toHaveCount(count - 1);
+  await page.getByRole("tab", { name: "Decided" }).click();
+  await expect(rows).toHaveCount(1);
+  await page.getByRole("tab", { name: "Waiting" }).click();
+  await expect(rows).toHaveCount(count - 1);
+});
+
+test("the approvals inbox counts what waits, opens a Workspace proposal to apply it, and discards one", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! },
+    worker = { Authorization: "Bearer browser-worker" };
+  const state = await (await request.get("/api/state")).json();
+  const workspace = state.projects.find((p: any) => p.scope === "workspace");
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Inbox target" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: workspace.id,
+        prompt: "Propose two changes",
+        mode: "build",
+        requestId: "inbox-session",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const propose = async (requestId: string, instructions: string) =>
+    (
+      await request.post(`/api/worker/executions/${execution.id}/workspace`, {
+        headers: worker,
+        data: {
+          leaseToken: execution.leaseToken,
+          action: "update_project",
+          input: { projectId: project.id, instructions, requestId },
+        },
+      })
+    ).json();
+  await propose("first", "Applied from the inbox");
+  await propose("second", "Discarded from the inbox");
+
+  await page.goto("/");
+  const inbox = page.getByRole("button", { name: "Approvals, 2 waiting" });
+  await expect(inbox).toBeVisible();
+  await inbox.click();
+  await expect(page.getByRole("heading", { name: "Approvals" })).toBeVisible();
+  const rows = page.locator(".approval-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("Update project — Inbox target");
+  await expect(rows.first()).toContainText(
+    "Inbox target · Proposed by Workspace",
+  );
+  await expect(rows.first()).toContainText("Needs Apply");
+  await expect(rows.first()).toContainText("Sets instructions");
+
+  // Discard the newest: it leaves Waiting and shows under Decided.
+  await rows
+    .first()
+    .getByRole("button", { name: "Discard Update project — Inbox target" })
+    .click();
+  await expect(rows).toHaveCount(1);
+  await expect(
+    page.getByRole("button", { name: "Approvals, 1 waiting" }),
+  ).toBeVisible();
+
+  // Review opens the proposal's own card, where Apply is.
+  await rows.first().getByRole("button", { name: "Review" }).click();
+  const card = page.locator(".proposal");
+  await expect(card).toContainText("Applied from the inbox");
+  await card.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Applied." }),
+  ).toBeVisible();
+  // Back returns to the inbox, now with nothing waiting.
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Approvals" })).toBeVisible();
+  await expect(page.getByText("Nothing waits for you")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Approvals", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Decided" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.filter({ hasText: "Applied" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "Discarded" })).toHaveCount(1);
+  // The discarded proposal's card says so, and offers no Apply.
+  await rows
+    .filter({ hasText: "Discarded" })
+    .getByRole("button", { name: "Open" })
+    .click();
+  await expect(page.locator(".proposal")).toContainText(
+    "Discarded from Approvals",
+  );
+  await expect(
+    page.getByRole("button", { name: "Apply", exact: true }),
+  ).toHaveCount(0);
+  const current = await (await request.get("/api/state")).json();
+  expect(
+    current.projects.find((p: any) => p.id === project.id).instructions,
+  ).toBe("Applied from the inbox");
+
+  // At phone width the inbox opens from the menu and its rows fit.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Open menu" }).click();
+  await page.getByRole("button", { name: "Approvals", exact: true }).click();
+  await page.getByRole("tab", { name: "Decided" }).click();
+  await expect(rows).toHaveCount(2);
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
 });

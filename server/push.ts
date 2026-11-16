@@ -294,6 +294,20 @@ export function pushFor(
         url: signal.projectId ? operationsLink(signal.projectId) : "/",
       };
     }
+    case "approval.waiting": {
+      // Only batches wait for a passkey today. Its outcome later replaces
+      // this notice, under the same tag.
+      const b = store.get("opsBatches", signal.facts.approvalId);
+      if (!b) return;
+      return {
+        ownerId: b.ownerId,
+        projectId: b.projectId,
+        title: store.get("projects", b.projectId)?.name ?? b.resourceName,
+        body,
+        tag: operationsTag(b.resourceId, `batch:${b.id}`),
+        url: operationsLink(b.projectId),
+      };
+    }
     case "ops.batch_finished": {
       const b = store.get("opsBatches", signal.facts.batchId);
       if (!b) return;

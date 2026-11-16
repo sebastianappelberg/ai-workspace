@@ -10,6 +10,7 @@ import { createOperationsReads } from "./reads.ts";
 import { createPlatformOperations } from "./platforms.ts";
 import { createOperationsBatches } from "./batches.ts";
 import { createJobs } from "./jobs.ts";
+import { createConnectionApprovals } from "./approvals.ts";
 
 export type {
   Events,
@@ -22,7 +23,7 @@ export type {
 export { OperationsData, startOperationsRetention } from "./data.ts";
 export { OperationsLogs } from "./logs.ts";
 export { linkedProjects } from "./links.ts";
-export { summarize } from "./batches.ts";
+export { batchSent, summarize } from "./batches.ts";
 export { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
 export { batchProposalSchema, operationsProposalSchema } from "./batches.ts";
 export { readRequestSchema } from "./reads.ts";
@@ -31,8 +32,9 @@ export type Connections = ReturnType<typeof createConnections>;
 /**
  * The module's services, on the host's ports and its collected-data file:
  * resources and their collection (`operations`), connections and platform
- * resources (`platforms`), reads, approved writes (`batches`), and the
- * runner's `jobs`, which they hand out.
+ * resources (`platforms`), reads, approved writes (`batches`) and their
+ * place in the owner's inbox (`approvals`), and the runner's `jobs`, which
+ * they hand out.
  */
 export function createConnections(
   host: Ports,
@@ -63,5 +65,6 @@ export function createConnections(
   const batches = createOperationsBatches(ports, data, operations);
   const jobs = createJobs(ports.storage, operations, platforms, reads, batches);
   wake = jobs.wake;
-  return { operations, platforms, reads, batches, jobs };
+  const approvals = createConnectionApprovals(ports.storage, batches);
+  return { operations, platforms, reads, batches, approvals, jobs };
 }

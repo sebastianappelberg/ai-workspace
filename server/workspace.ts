@@ -44,12 +44,21 @@ import {
 } from "./automations.ts";
 import { snippetCreateSchema, snippetPatchSchema } from "./snippets.ts";
 import type { UntrustedPart } from "../shared/signals.ts";
+import {
+  approvalHistoryMs,
+  approvalPage,
+  proposalLifetimeMs,
+  type ApprovalProvider,
+  type ApprovalView,
+} from "../contract/approvals.ts";
+import { DomainError } from "../contract/errors.ts";
 import type {
   Execution,
   Model,
   Origin,
   Project,
   Session,
+  Tables,
   TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
@@ -1268,19 +1277,8 @@ export function createWorkspace(
       }),
     });
   }
-  function proposalView(owner: string, id: string) {
-    const a = store.require("artifacts", id);
-    domain.session(a.sessionId, owner);
-    const p = store.get("proposals", id);
-    if (!p)
-      return {
-        status: a.appliedAt ? "applied" : "legacy",
-        message: "This proposal needs a new version before it can be applied.",
-      };
-    const latest = store.latestArtifactVersion(a.sessionId, a.artifactId);
-    const consumed = store
-      .all("proposals", { sessionId: a.sessionId })
-      .find((x) => x.artifactId === a.artifactId && x.appliedAt);
+  /** What a proposal does, in workbench wording, and what to know first. */
+  function describe(owner: string, p: Tables["proposals"]) {
     const target = p.input.projectId
       ? domain.project(p.input.projectId as string, owner).name
       : undefined;
@@ -1309,6 +1307,51 @@ export function createWorkspace(
             : target
               ? `${p.action.replaceAll("_", " ")} — ${target}`
               : p.action.replaceAll("_", " ");
+    const warning =
+      p.action === "allow_container_engine" && p.input.allow
+        ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
+        : p.action === "reset_session_data"
+          ? "Its databases and file volumes are replaced. Code and checkpoints are kept."
+          : newRepository
+            ? `Applying creates the ${newRepository.private ? "private" : "public"} repository ${newRepository.name} on the connected GitHub account${newRepository.private ? "" : ", visible to everyone"}.`
+            : undefined;
+    return { title, warning };
+  }
+  /** When a proposal version stops being applicable, unapplied. */
+  const proposalExpiry = (p: Tables["proposals"]) =>
+    new Date(Date.parse(p.createdAt) + proposalLifetimeMs).toISOString();
+  /**
+   * Where a proposal artifact stands, from all its versions: applied once any
+   * version was; otherwise its latest version decides, and it expires a week
+   * after it was published, as batches do.
+   */
+  function proposalStatus(
+    owner: string,
+    p: Tables["proposals"],
+    versions: Tables["proposals"][],
+    latestId: string | undefined,
+  ) {
+    if (versions.some((x) => x.appliedAt)) return "applied";
+    if (latestId !== p.id) return "superseded";
+    if (p.discardedAt) return "discarded";
+    if (proposalExpiry(p) <= now()) return "expired";
+    return digest(proposalBefore(owner, p.action, p.input)) !== p.beforeHash
+      ? "stale"
+      : "pending";
+  }
+  function proposalView(owner: string, id: string) {
+    const a = store.require("artifacts", id);
+    domain.session(a.sessionId, owner);
+    const p = store.get("proposals", id);
+    if (!p)
+      return {
+        status: a.appliedAt ? "applied" : "legacy",
+        message: "This proposal needs a new version before it can be applied.",
+      };
+    const latest = store.latestArtifactVersion(a.sessionId, a.artifactId);
+    const versions = store
+      .all("proposals", { sessionId: a.sessionId })
+      .filter((x) => x.artifactId === a.artifactId);
     // This route is owner-authenticated. Approval must show the same complete
     // input Apply uses, including values masked in agent-readable artifacts.
     const before = proposalBefore(owner, p.action, p.input);
@@ -1316,24 +1359,10 @@ export function createWorkspace(
       id: a.id,
       artifactId: a.artifactId,
       action: p.action,
-      title,
-      warning:
-        p.action === "allow_container_engine" && p.input.allow
-          ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
-          : p.action === "reset_session_data"
-            ? "Its databases and file volumes are replaced. Code and checkpoints are kept."
-            : newRepository
-              ? `Applying creates the ${newRepository.private ? "private" : "public"} repository ${newRepository.name} on the connected GitHub account${newRepository.private ? "" : ", visible to everyone"}.`
-              : undefined,
+      ...describe(owner, p),
       before,
       after: p.input,
-      status: consumed
-        ? "applied"
-        : latest?.id !== id
-          ? "superseded"
-          : digest(before) !== p.beforeHash
-            ? "stale"
-            : "pending",
+      status: proposalStatus(owner, p, versions, latest?.id),
     };
   }
   function applyProposal(owner: string, id: string, raw: unknown) {
@@ -1353,6 +1382,7 @@ export function createWorkspace(
         "This action is no longer supported",
         409,
       );
+      ensure(!p.discardedAt, "This proposal was discarded", 409);
       const fingerprint = digest({ id, ...b });
       const saved = store.dedupe(`proposal-apply:${owner}`, b.requestId, () => {
         const consumed = store
@@ -1362,6 +1392,11 @@ export function createWorkspace(
         ensure(
           store.latestArtifactVersion(a.sessionId, a.artifactId)?.id === id,
           "Proposal was superseded",
+          409,
+        );
+        ensure(
+          proposalExpiry(p) > now(),
+          "This proposal expired; ask Workspace for a new one",
           409,
         );
         ensure(
@@ -1441,6 +1476,149 @@ export function createWorkspace(
       return saved.result;
     });
   }
+  // Workspace proposals in the owner's inbox: each proposal artifact once,
+  // under its artifact id, as its versions together stand. Applying stays
+  // Owner Apply on the latest version, in the session that published it.
+  const unread = new Set([
+    "projectId",
+    "sessionId",
+    "automationId",
+    "snippetId",
+  ]);
+  const ownersProject = (owner: string, id: unknown) => {
+    const p = typeof id === "string" ? store.get("projects", id) : undefined;
+    return p?.ownerId === owner ? p.id : undefined;
+  };
+  function proposalApproval(
+    owner: string,
+    versions: Tables["proposals"][],
+  ): ApprovalView | undefined {
+    const { sessionId, artifactId } = versions[0];
+    const latest = store.latestArtifactVersion(sessionId, artifactId);
+    const applied = versions.find((x) => x.appliedAt);
+    const p = applied ?? versions.find((x) => x.id === latest?.id);
+    if (!p) return;
+    // A target that's gone can't be applied any more, like one that changed.
+    let status: string, title: string, warning: string | undefined;
+    try {
+      status = proposalStatus(owner, p, versions, latest?.id);
+      ({ title, warning } = describe(owner, p));
+    } catch (e) {
+      if (!(e instanceof DomainError)) throw e;
+      status = applied ? "applied" : p.discardedAt ? "discarded" : "stale";
+      title = p.action.replaceAll("_", " ");
+    }
+    const input = p.input;
+    const automation =
+      typeof input.automationId === "string"
+        ? store.get("automations", input.automationId)
+        : undefined;
+    const target =
+      ownersProject(owner, input.projectId) ??
+      (typeof input.sessionId === "string"
+        ? ownersProject(
+            owner,
+            store.get("sessions", input.sessionId)?.projectId,
+          )
+        : undefined) ??
+      ownersProject(owner, automation?.projectId);
+    const fields = Object.keys(input).filter((k) => !unread.has(k));
+    const decidedAt =
+      status === "applied"
+        ? applied!.appliedAt
+        : status === "discarded"
+          ? p.discardedAt
+          : status === "expired"
+            ? proposalExpiry(p)
+            : undefined;
+    return {
+      id: artifactId,
+      provider: "workspace",
+      kind: "action",
+      title: title[0].toUpperCase() + title.slice(1),
+      ...(target && { projectId: target }),
+      proposedBy: {
+        kind: "workspace",
+        sessionId: p.sessionId,
+        executionId: p.executionId,
+      },
+      status:
+        status === "pending"
+          ? "pending"
+          : status === "applied"
+            ? "applied"
+            : status === "discarded"
+              ? "discarded"
+              : "expired",
+      needs: "apply",
+      items: [
+        {
+          label: fields.length
+            ? `Sets ${fields.join(", ")}`
+            : title[0].toUpperCase() + title.slice(1),
+          ...(warning && { detail: warning }),
+          ...(p.action === "reset_session_data" && { destructive: true }),
+        },
+      ],
+      opens: {
+        kind: "artifact",
+        sessionId: p.sessionId,
+        artifactId,
+        versionId: latest?.id ?? p.id,
+      },
+      createdAt: p.createdAt,
+      ...(decidedAt && { decidedAt }),
+      ...(status === "pending" && { expiresAt: proposalExpiry(p) }),
+    };
+  }
+  const versionsOf = (owner: string, artifactId: string) =>
+    store.all("proposals", { ownerId: owner, where: { artifactId } });
+  const approvals: ApprovalProvider = {
+    list(owner, filter = {}) {
+      const byArtifact = new Map<string, Tables["proposals"][]>();
+      for (const p of store.all("proposals", { ownerId: owner })) {
+        const versions = byArtifact.get(p.artifactId);
+        if (versions) versions.push(p);
+        else byArtifact.set(p.artifactId, [p]);
+      }
+      // Applied ones are decided for good: the inbox's count, which every
+      // state refresh reads, skips them, and history keeps only recent ones.
+      const since = new Date(Date.now() - approvalHistoryMs).toISOString();
+      const listed = [...byArtifact.values()].filter((versions) => {
+        const applied = versions.find((x) => x.appliedAt)?.appliedAt;
+        return !applied || (filter.status !== "open" && applied > since);
+      });
+      return approvalPage(
+        listed.flatMap((versions) => proposalApproval(owner, versions) ?? []),
+        filter,
+      );
+    },
+    get(owner, id) {
+      const versions = versionsOf(owner, id);
+      return versions.length ? proposalApproval(owner, versions) : undefined;
+    },
+    discard(owner, id) {
+      return store.transaction(() => {
+        const a = approvals.get(owner, id);
+        ensure(a, "Approval not found", 404);
+        ensure(
+          a.status === "pending",
+          "Only a proposal not yet applied can be discarded",
+          409,
+        );
+        const versionId = (a.opens as { versionId: string }).versionId;
+        const p = store.require("proposals", versionId);
+        store.put("proposals", { ...p, discardedAt: now() });
+        store.event(
+          "approval.discarded",
+          { id: versionId },
+          p.projectId,
+          p.sessionId,
+        );
+        return approvals.get(owner, id)!;
+      });
+    },
+  };
   domain.proposeDefinition = (e, definition) => {
     const via = workspaceVia(
       e.origin ?? store.get("messages", e.messageId)?.origin,
@@ -2357,6 +2535,7 @@ export function createWorkspace(
   return {
     proposalView,
     applyProposal,
+    approvals,
     run,
     undo,
     ask,

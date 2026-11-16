@@ -371,6 +371,143 @@ button.nav-toggle {
 .new-button kbd {
   margin-left: auto;
 }
+/* The approvals inbox: one row under Search, with what waits for the owner. */
+button.inbox-button {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  padding: 8px 12px;
+  margin-bottom: 20px;
+}
+.new-button + .inbox-button {
+  margin-top: -18px;
+}
+button.inbox-button:hover,
+button.inbox-button.selected {
+  background: var(--surface-hover);
+}
+.inbox-count {
+  margin-left: auto;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+}
+.sidebar.collapsed .inbox-button {
+  justify-content: center;
+  padding: 8px 4px;
+  position: relative;
+}
+.sidebar.collapsed .inbox-count {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  min-width: 16px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+.approval-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.approvals-more {
+  display: block;
+  margin: 12px auto 0;
+}
+.approval-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.approval-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.approval-main > small,
+.approval-items small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.approval-items {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.approval-items small {
+  display: block;
+}
+.approval-flag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 10px;
+}
+.approval-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.approval-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.approval-status .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+.approval-row.pending .approval-status {
+  color: var(--ink);
+}
+.approval-row:is(.failed, .unknown, .partial) .approval-status {
+  color: var(--warn);
+}
+.approval-actions {
+  display: flex;
+  gap: 6px;
+}
+@media (max-width: 720px) {
+  .approval-row {
+    flex-direction: column;
+  }
+  .approval-side {
+    align-items: stretch;
+    width: 100%;
+  }
+  .approval-actions > button:last-child {
+    flex: 1;
+  }
+}
 .sidebar nav {
   overflow: auto;
   flex: 1;

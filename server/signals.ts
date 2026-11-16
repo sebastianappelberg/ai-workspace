@@ -24,7 +24,7 @@ import {
 } from "../shared/notifications.ts";
 import { ciHeadline } from "../shared/ci.ts";
 import { filesChangedAfterReview } from "./delivery-machine.ts";
-import { linkedProjects, summarize } from "./connections/index.ts";
+import { batchSent, linkedProjects, summarize } from "./connections/index.ts";
 import { ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
 
@@ -343,7 +343,9 @@ export const batchSignals: Derivation<"opsBatches"> = (before, after) => {
       dedupeKey: `batch:${after.id}`,
       summary:
         after.status === "failed" && after.error
-          ? `A batch on ${after.queueTitle} didn't run: ${after.error.slice(0, 150)}`
+          ? batchSent(after)
+            ? `A batch on ${after.queueTitle} stopped: ${after.error.slice(0, 150)}. ${summarize(after)}.`
+            : `A batch on ${after.queueTitle} didn't run: ${after.error.slice(0, 150)}`
           : `Batch on ${after.queueTitle}: ${summarize(after)}.`,
       facts: {
         batchId: after.id,
@@ -354,12 +356,49 @@ export const batchSignals: Derivation<"opsBatches"> = (before, after) => {
   ];
 };
 
+/**
+ * An agent proposed a batch, which waits for the owner's passkey. The owner's
+ * own batches don't: they're applying it already.
+ */
+export const approvalSignals: Derivation<"opsBatches"> = (before, after) => {
+  if (
+    before ||
+    after.status !== "proposed" ||
+    after.proposedBy.kind === "owner"
+  )
+    return [];
+  const sent = after.items.filter((item) => item.action !== "leave").length;
+  const what =
+    after.kind === "operations"
+      ? `${sent === 1 ? "A write" : `${sent} writes`} to ${after.resourceName}`
+      : `${sent === 1 ? "A decision" : `${sent} decisions`} on ${after.queueTitle} in ${after.resourceName}`;
+  return [
+    {
+      kind: "approval.waiting",
+      ownerId: after.ownerId,
+      projectId: after.projectId,
+      dedupeKey: `approval:${after.id}`,
+      summary: `${what} ${sent === 1 ? "waits" : "wait"} for your passkey.`,
+      facts: {
+        approvalId: after.id,
+        provider: "connections",
+        kind: after.kind === "operations" ? "write" : "queue",
+        needs: "passkey",
+        resourceId: after.resourceId,
+      },
+    },
+  ];
+};
+
 const derivations: { [K in keyof Tables]?: Derivation<K> } = {
   sessions: sessionSignals,
   deliveries: deliverySignals,
   resources: resourceSignals,
   connections: connectionSignals,
-  opsBatches: batchSignals,
+  opsBatches: (before, after, view) => [
+    ...approvalSignals(before, after, view),
+    ...batchSignals(before, after, view),
+  ],
 };
 
 export type Subscriber = (signal: Signal) => void;
