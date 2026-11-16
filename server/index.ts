@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { previewDoors, previewGateway } from "./preview.ts";
 import { Store } from "./store.ts";
 import { migrate } from "./migrations.ts";
+import { acquireInstallation } from "./installation.ts";
 import { readConfig } from "./auth.ts";
 import { createApp } from "./app.ts";
 import { WorkerGateway } from "./gateway.ts";
@@ -20,11 +21,13 @@ import {
   startOperationsRetention,
 } from "./connections/index.ts";
 export const config = readConfig();
+const database = resolve(config.dataDir, "workbench.sqlite");
+const releaseInstallation = acquireInstallation(database);
+process.once("exit", releaseInstallation);
 // The installer shows this code to whoever set up the host.
 const setupCodePath = config.setup
   ? ensureSetupCode(config.dataDir)
   : undefined;
-const database = resolve(config.dataDir, "workbench.sqlite");
 export const store = new Store(database);
 const migrated = migrate(store, database);
 if (migrated.to !== migrated.from)

@@ -18,8 +18,10 @@ interface Module {
   files: string[];
   /** Repository paths, directories ending in "/", its files may import. */
   imports: string[];
-  /** npm packages its files may import. Node's built-ins are always allowed. */
+  /** npm packages its files may import. */
   packages: string[];
+  /** When present, only these Node built-ins are allowed (without node:). */
+  builtins?: string[];
   /**
    * What code outside it (other than tests) may import: "all", or nothing.
    * A module with a public entry lists that file.
@@ -59,6 +61,36 @@ const modules: Record<string, Module> = {
     packages: [],
     exposes: "all",
   },
+  machines: {
+    files: [
+      "server/delivery-machine.ts",
+      "server/follow-machine.ts",
+      "server/validation.ts",
+    ],
+    imports: [
+      "server/delivery-machine.ts",
+      "server/follow-machine.ts",
+      "server/validation.ts",
+      "shared/types.ts",
+    ],
+    packages: ["zod"],
+    builtins: ["crypto"],
+    exposes: "all",
+  },
+  installation: {
+    files: ["server/installation.ts"],
+    imports: [],
+    packages: [],
+    builtins: ["fs", "path", "sqlite"],
+    exposes: "all",
+  },
+  repositoryInstructions: {
+    files: ["server/repository-instructions.ts"],
+    imports: [],
+    packages: [],
+    builtins: ["fs", "path"],
+    exposes: "all",
+  },
 };
 
 const sourceFile = /\.(?:tsx?|mjs)$/;
@@ -76,11 +108,19 @@ function filesOf(entries: string[]) {
   );
 }
 /** Every module specifier a file names: static, re-exported or dynamic. */
-function specifiers(file: string) {
-  const source = readFileSync(resolve(root, file), "utf8");
-  return [
-    ...source.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g),
-  ].map((match) => match[1]);
+function specifiers(
+  file: string,
+  source = readFileSync(resolve(root, file), "utf8"),
+) {
+  const literals = [
+    ...source.matchAll(
+      /\b(?:from\s*["']([^"']+)["']|(?:import|require)\s*\(?\s*["'`]([^"'`]+)["'`])/g,
+    ),
+  ].map((match) => match[1] ?? match[2]);
+  const dynamic = [
+    ...source.matchAll(/\b(?:import|require)\s*\(\s*([^"'`\s])/g),
+  ].map(() => "<dynamic module>");
+  return [...literals, ...dynamic];
 }
 const resolved = (file: string, specifier: string) =>
   posix(relative(root, resolve(root, dirname(file), specifier)));
@@ -101,10 +141,13 @@ function violations(name: string) {
         const target = resolved(file, specifier);
         if (!inside(target, module.imports))
           found.push(`${file} imports ${target}`);
-      } else if (
-        !builtin(specifier) &&
-        !module.packages.includes(packageOf(specifier))
-      )
+      } else if (builtin(specifier)) {
+        if (
+          module.builtins &&
+          !module.builtins.includes(specifier.replace(/^node:/, ""))
+        )
+          found.push(`${file} imports the builtin ${specifier}`);
+      } else if (!module.packages.includes(packageOf(specifier)))
         found.push(`${file} imports the package ${specifier}`);
     }
   return found;
@@ -147,5 +190,51 @@ test("the allowlist catches an import it doesn't name", () => {
     );
   } finally {
     module.imports = saved;
+  }
+});
+
+test("module discovery covers side effects, reexports and dynamic imports", () => {
+  assert.deepEqual(
+    specifiers(
+      "fixture.ts",
+      `
+    import 'node:path';
+    export { readFile } from 'node:fs/promises';
+    import type { Store } from './store.ts';
+    const a = import(\`node:net\`);
+    const b = require('node:child_process');
+    const c = import(variable);
+  `,
+    ),
+    [
+      "node:path",
+      "node:fs/promises",
+      "./store.ts",
+      "node:net",
+      "node:child_process",
+      "<dynamic module>",
+    ],
+  );
+});
+
+test("the machine allowlist refuses I/O builtins and store imports", () => {
+  const machine = modules.machines;
+  const saved = machine.builtins;
+  // Its actual crypto import exercises the same rule as fs, net or process.
+  machine.builtins = [];
+  try {
+    assert.ok(
+      violations("machines").some((line) =>
+        line.includes("builtin node:crypto"),
+      ),
+    );
+    assert.ok(!inside("server/store.ts", machine.imports));
+    assert.ok(
+      !saved?.some((name) =>
+        ["fs", "net", "http", "child_process", "process"].includes(name),
+      ),
+    );
+  } finally {
+    machine.builtins = saved;
   }
 });

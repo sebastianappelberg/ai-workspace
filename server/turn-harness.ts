@@ -25,6 +25,7 @@ import {
   type ProviderResult,
 } from "./providers.ts";
 import { redact } from "../contract/redact.ts";
+import { repositoryInstructions } from "./repository-instructions.ts";
 import { formatTokens, usageLine } from "../shared/usage.ts";
 import type {
   EnvironmentDefinition,
@@ -107,6 +108,13 @@ export async function runHarness(
 ): Promise<HarnessRun> {
   const e = o.job.execution;
   const id = o.job.session.id;
+  // Claude's empty setting sources also turn off project memory. Supply only
+  // bounded text, without enabling repository hooks, plugins or settings.
+  if (e.harness === "claude")
+    writeFileSync(
+      resolve(o.context, "repository-instructions.md"),
+      repositoryInstructions(o.checkout.repo),
+    );
   // The conversation's log before the run separates it from earlier turns,
   // and for Codex is the baseline of the run's usage.
   const logBefore = native
@@ -183,7 +191,16 @@ export async function runHarness(
         "-w",
         "/repo",
         o.config.image,
-        ...harnessArgs({ ...e, sessionId: native }, prompt),
+        ...harnessArgs(
+          {
+            ...e,
+            sessionId: native,
+            ...(e.harness === "claude"
+              ? { instructionsFile: "/context/repository-instructions.md" }
+              : {}),
+          },
+          prompt,
+        ),
       ];
       const harnessStarted = Date.now();
       let firstActivity = false;

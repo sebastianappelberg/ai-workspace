@@ -54,6 +54,25 @@ test("Claude can continue beyond the old cap and retains native resume arguments
   assert.equal(args[args.indexOf("--resume") + 1], "native");
 });
 
+test("Claude receives refreshed repository guidance while filesystem settings stay disabled", () => {
+  const args = harnessArgs(
+    {
+      harness: "claude",
+      model: "opus",
+      effort: "low",
+      sessionId: "native",
+      instructionsFile: "/context/repository-instructions.md",
+    },
+    "Continue",
+  );
+  assert.equal(args[args.indexOf("--setting-sources") + 1], "");
+  assert.equal(
+    args[args.indexOf("--append-system-prompt-file") + 1],
+    "/context/repository-instructions.md",
+  );
+  assert.equal(args[args.indexOf("--system-prompt-snapshot") + 1], "off");
+});
+
 test("Claude failures preserve progress and extract the actual error without result metadata", () => {
   const result = parseProvider(
     "claude",

@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import {
+  readFileSync,
+  readdirSync,
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
 import {
   contrastWarning,
   exportTheme,
@@ -13,32 +22,123 @@ import {
   themeFormat,
 } from "../shared/theme.ts";
 
-test("workspace UI colors come only from the theme", () => {
+// Standard CSS named colors; transparent/currentColor remain semantic values.
+const namedColor = new RegExp(
+  `(?<![\\w-])(?:${[
+    "aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse",
+    "chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen",
+    "darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue",
+    "firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred",
+    "indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink",
+    "lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid",
+    "mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab",
+    "orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple",
+    "red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow",
+    "springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen",
+  ]
+    .join(" ")
+    .split(" ")
+    .join("|")})(?![\\w-])`,
+  "i",
+);
+
+function themeViolations(root = ".") {
   const files = [
     "index.html",
-    ...readdirSync("web").map((f) => `web/${f}`),
-  ].filter((f) => /\.(css|tsx?|html)$/.test(f));
+    ...readdirSync(resolve(root, "web"), {
+      recursive: true,
+      encoding: "utf8",
+    }).map((f) => `web/${f}`),
+  ].filter((f) => /\.(css|[jt]sx?|html|svg)$/.test(f));
   const raw =
-    /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(|(?<![\w-])(?:white|black)(?![\w-])/i;
-  const found = files.flatMap((file) =>
-    readFileSync(file, "utf8")
+    /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(|(?<![\w-])(?:white|black)(?![\w-])/i;
+  return files.flatMap((file) =>
+    readFileSync(resolve(root, file), "utf8")
       .split("\n")
       .map((line, i, lines) => ({ line, i, previous: lines[i - 1] || "" }))
-      .filter(
-        ({ line, previous }) =>
-          raw.test(line.replace(/\/\/.*$|\/\*.*?\*\//g, "")) &&
-          !previous.includes("theme-exempt"),
-      )
-      .map(({ line, i }) => `${file}:${i + 1}: ${line.trim()}`),
+      .flatMap(({ line, i, previous }) => {
+        const source = line.replace(/\/\/.*$|\/\*.*?\*\//g, "");
+        const location = `${file}:${i + 1}`;
+        const errors: string[] = [];
+        const declarations =
+          source.match(
+            /(?:[\w-]*[Cc]olor|color|background[\w-]*|border[\w-]*|outline[\w-]*|boxShadow|textShadow|fill|stroke)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^;}]+)/g,
+          ) ?? [];
+        if (
+          (raw.test(source) ||
+            declarations.some((value) => namedColor.test(value))) &&
+          !previous.includes("theme-exempt")
+        )
+          errors.push(`${location}: ${line.trim()}`);
+        for (const [, name] of source.matchAll(/var\(\s*--([a-z-]+)/g))
+          if (
+            !["mono", "display"].includes(name) &&
+            !themeColors.some((c) => c.name === name)
+          )
+            errors.push(`${location}: unknown theme color --${name}`);
+        return errors;
+      }),
   );
-  assert.deepEqual(found, []);
-  const css = readFileSync("web/style.css", "utf8");
-  for (const [, name] of css.matchAll(/var\(--([a-z-]+)/g))
-    assert.ok(
-      ["mono", "display"].includes(name) ||
-        themeColors.some((c) => c.name === name),
-      `style.css uses unknown color --${name}`,
+}
+
+test("workspace UI colors come only from the theme", () => {
+  assert.deepEqual(themeViolations(), []);
+});
+
+test("theme checks cover nested components, stylesheets, modern colors and variable references", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-theme-check-"));
+  try {
+    mkdirSync(resolve(root, "web/nested"), { recursive: true });
+    writeFileSync(resolve(root, "index.html"), "");
+    writeFileSync(
+      resolve(root, "web/nested/style.css"),
+      ".a { color: oklch(70% 0.2 10); background: var(--typo); }",
     );
+    writeFileSync(
+      resolve(root, "web/nested/Component.tsx"),
+      'const style = { color: "var(--missing)" };',
+    );
+    writeFileSync(
+      resolve(root, "web/nested/icon.svg"),
+      '<svg fill="color(display-p3 1 0 0)"/>',
+    );
+    const errors = themeViolations(root);
+    assert.equal(errors.length, 4);
+    assert.ok(
+      errors.some((e) => e.includes("style.css:1") && e.includes("oklch")),
+    );
+    assert.ok(errors.some((e) => e.includes("--typo")));
+    assert.ok(
+      errors.some(
+        (e) => e.includes("Component.tsx:1") && e.includes("--missing"),
+      ),
+    );
+    assert.ok(errors.some((e) => e.includes("icon.svg:1")));
+    writeFileSync(
+      resolve(root, "web/nested/style.css"),
+      ".a { color: var(--ink); background: var(--surface); }",
+    );
+    writeFileSync(
+      resolve(root, "web/nested/Component.tsx"),
+      'const style = { color: "var(--accent)" };',
+    );
+    writeFileSync(
+      resolve(root, "web/nested/icon.svg"),
+      '<svg fill="var(--ink)"/>',
+    );
+    assert.deepEqual(themeViolations(root), []);
+    writeFileSync(
+      resolve(root, "web/nested/style.css"),
+      ".a { color: rebeccapurple; }",
+    );
+    writeFileSync(
+      resolve(root, "web/nested/Component.tsx"),
+      'const label = "red";',
+    );
+    assert.equal(themeViolations(root).length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("default palettes keep text readable", () => {

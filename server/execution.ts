@@ -983,7 +983,13 @@ export const harnessCommands: Record<Provider, string[]> = {
   claude: ["/usr/local/bin/claude"],
 };
 export function harnessArgs(
-  run: { harness: Provider; model: string; effort: string; sessionId?: string },
+  run: {
+    harness: Provider;
+    model: string;
+    effort: string;
+    sessionId?: string;
+    instructionsFile?: string;
+  },
   prompt: string,
 ): string[] {
   if (run.harness === "codex")
@@ -1023,6 +1029,14 @@ export function harnessArgs(
     "--disable-slash-commands",
     "--disallowedTools",
     "Agent,Task",
+    ...(run.instructionsFile
+      ? [
+          "--append-system-prompt-file",
+          run.instructionsFile,
+          "--system-prompt-snapshot",
+          "off",
+        ]
+      : []),
     ...(run.sessionId ? ["--resume", run.sessionId] : []),
     "--",
     prompt,

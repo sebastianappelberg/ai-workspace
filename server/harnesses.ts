@@ -122,6 +122,7 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
     model: "probe",
     effort: "high",
     harness: "codex",
+    instructionsFile: "/tmp/repository-instructions.md",
   } as Parameters<typeof harnessArgs>[0];
   for (const sessionId of [undefined, "probe-session"]) {
     const args = harnessArgs({ ...run, harness: "codex", sessionId }, "--help");

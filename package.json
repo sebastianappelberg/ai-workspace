@@ -24,6 +24,7 @@
     "test:containers": "node --import tsx --test --test-concurrency=1 tests/containers/*.test.ts",
     "test:operations": "node --import tsx scripts/test-operations.ts",
     "check": "tsc --noEmit",
+    "verify": "npm run build && npm test",
     "format": "prettier --write server shared contract runner web tests *.ts package.json tsconfig.json index.html"
   },
   "dependencies": {
