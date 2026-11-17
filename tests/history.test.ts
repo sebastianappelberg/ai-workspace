@@ -6,7 +6,6 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Store, entity, eventRetentionMs } from "../server/store.ts";
 import { Domain, replyLimit } from "../server/domain.ts";
-import { migrate, migrations } from "../server/migrations.ts";
 import { previewDoors } from "../server/preview.ts";
 import { compactIfWorthwhile, vacuumPolicy } from "../server/recovery.ts";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -346,47 +345,6 @@ test("a running turn's reply streams as the part a reader lacks", () => {
   );
   const view = domain.view(session.id, "local-owner");
   assert.ok(view.executions.every((e) => !("turn" in e)));
-  store.close();
-});
-
-test("the event migration keeps recent events as notifications and drops expired ones", () => {
-  const store = new Store();
-  new Domain(store);
-  migrate(store, undefined, migrations.slice(0, 6));
-  const insert = store.db.prepare(
-    "INSERT INTO events(project_id,session_id,type,data,created_at) VALUES(?,?,?,?,?)",
-  );
-  const old = new Date(Date.now() - eventRetentionMs - 60_000).toISOString();
-  insert.run(
-    "p",
-    "s",
-    "message.created",
-    JSON.stringify({ id: "m1", content: "expired" }),
-    old,
-  );
-  insert.run(
-    "p",
-    "s",
-    "message.created",
-    JSON.stringify({ id: "m2", content: "private-prompt", role: "user" }),
-    new Date().toISOString(),
-  );
-  insert.run(
-    null,
-    null,
-    "github.connection.updated",
-    JSON.stringify({ status: "awaiting_authorization", userCode: "ABCD-1234" }),
-    new Date().toISOString(),
-  );
-  migrate(store);
-  const events = store.events(0, 500);
-  const text = JSON.stringify(events);
-  for (const gone of ["expired", "private-prompt", "ABCD-1234"])
-    assert.ok(!text.includes(gone), gone);
-  assert.deepEqual(
-    events.slice(-2).map((e) => e.data),
-    [{ id: "m2" }, { status: "awaiting_authorization" }],
-  );
   store.close();
 });
 

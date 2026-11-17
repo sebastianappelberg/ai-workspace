@@ -21,7 +21,7 @@ import {
   outputKey,
   seal,
   sealKeyThumbprint,
-} from "./seal.ts";
+} from "../contract/seal.ts";
 import {
   forgetOutputKey,
   keepOutputKey,

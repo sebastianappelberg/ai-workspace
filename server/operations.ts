@@ -5,7 +5,7 @@
 import { Store, entity, now } from "./store.ts";
 import { ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
-import { canonicalJson } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 import {
   grantLease,
   leaseExpired,

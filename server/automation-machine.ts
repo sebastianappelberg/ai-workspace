@@ -8,7 +8,6 @@ import type {
   Grant,
   Provider,
 } from "../shared/types.ts";
-import { grants } from "../shared/types.ts";
 
 /** Runs that still hold one of an automation's concurrent places. */
 export const runActive = (r: Pick<AutomationRun, "status">) =>
@@ -110,9 +109,6 @@ export function deliveryFor(
     ? grant
     : undefined;
 }
-export const grantAtLeast = (grant: Grant, needed: Grant) =>
-  grants.indexOf(grant) >= grants.indexOf(needed);
-
 export type Next =
   | { kind: "deliver"; mode: "review_fix" | "draft_pr" | "merge_main" }
   | { kind: "finish"; status: AutomationRun["status"]; reason?: string }

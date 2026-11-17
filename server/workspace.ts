@@ -14,12 +14,15 @@ import {
   queueQuerySchema,
   readRequestSchema,
 } from "./connections/index.ts";
+import { definitionSchema } from "./validation.ts";
 import {
   canonicalJson,
-  definitionSchema,
-  idSchema,
-  modelSchema,
-} from "./validation.ts";
+  approvalHistoryMs,
+  approvalPage,
+  proposalLifetimeMs,
+  type ApprovalProvider,
+  type ApprovalView,
+} from "../contract/approvals.ts";
 import {
   workspaceLimits,
   proposalActions,
@@ -44,13 +47,6 @@ import {
 } from "./automations.ts";
 import { snippetCreateSchema, snippetPatchSchema } from "./snippets.ts";
 import type { UntrustedPart } from "../shared/signals.ts";
-import {
-  approvalHistoryMs,
-  approvalPage,
-  proposalLifetimeMs,
-  type ApprovalProvider,
-  type ApprovalView,
-} from "../contract/approvals.ts";
 import { DomainError } from "../contract/errors.ts";
 import type {
   Execution,
@@ -63,6 +59,8 @@ import type {
   WorkspaceAction,
 } from "../shared/types.ts";
 import {
+  idSchema,
+  modelSchema,
   baseBranch,
   defaultDefinition,
   grants,

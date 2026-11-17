@@ -57,13 +57,13 @@ import { previewOwnerToken } from "./auth.ts";
 import { revisionLabel as agentRevisionLabel } from "./harnesses.ts";
 import {
   builtinCaches,
-  canonicalJson,
   dataVolumes,
   definitionSchema,
   engineOf,
-  idSchema,
   toolchainBin,
 } from "./validation.ts";
+import { idSchema } from "../shared/types.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
 export interface RuntimeState {

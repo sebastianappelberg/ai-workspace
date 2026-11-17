@@ -12,7 +12,7 @@ import type { ApprovalKind, ApprovedItem } from "./approvals.ts";
 import type { AccessPrincipal, AccessScope } from "./access.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 9;
+export const runnerProtocol = 10;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
 const check = z.object({
@@ -214,7 +214,7 @@ const sealKey = z.object({
  */
 export const sealedOutputsBytes = 1024 * 1024;
 /** A sealed value: JWE compact serialisation, checked in full by its reader. */
-const sealed = z
+export const sealedSchema = z
   .string()
   .max(sealedOutputsBytes)
   .regex(/^[\w-]+\.\.[\w-]+\.[\w-]*\.[\w-]+$/);
@@ -333,7 +333,7 @@ export const jobOutputs = {
       outputClipped: z.boolean().optional(),
       /** Secret outputs as the app sealed them to the approving device. */
       sealed: z
-        .record(z.string().max(64), sealed)
+        .record(z.string().max(64), sealedSchema)
         .refine(
           (values) =>
             Object.values(values).reduce((n, v) => n + v.length, 0) <=
@@ -543,10 +543,9 @@ export const runnerClaimSchema = z.object({
   /** The public half of the key tokens are sealed to; not a secret. */
   intakeKey: z
     .object({
-      kty: z.literal("EC"),
-      crv: z.literal("P-256"),
+      kty: z.literal("OKP"),
+      crv: z.literal("X25519"),
       x: z.string().regex(/^[\w-]{43}$/),
-      y: z.string().regex(/^[\w-]{43}$/),
     })
     .optional(),
 });

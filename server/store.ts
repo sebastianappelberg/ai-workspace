@@ -129,6 +129,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS project_events ON events(project_id,cursor);
       CREATE INDEX IF NOT EXISTS event_times ON events(created_at);
       CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,key TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,key));
+      CREATE INDEX IF NOT EXISTS artifact_versions ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.artifactId'));
+      CREATE INDEX IF NOT EXISTS artifact_streams ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.stream'));
+      CREATE INDEX IF NOT EXISTS workspace_proposal_identity ON records(kind,json_extract(data,'$.artifactId'));
       CREATE INDEX IF NOT EXISTS artifact_metadata ON records(kind,${meta.sessionId},${meta.kind},${meta.artifactId},${meta.name},${meta.version},${meta.executionId},${meta.createdAt},${meta.mime},${meta.contentLength},id) WHERE kind='artifacts';`);
   }
   /** Whether a transaction is open, so writes commit together. */

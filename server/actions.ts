@@ -20,12 +20,9 @@ import { createConnections, OperationsData } from "./connections/index.ts";
 import { connectionsHost } from "./connections-host.ts";
 import { createAutomations } from "./automations.ts";
 import { createSnippets, ensureFits, filledLimits } from "./snippets.ts";
-import {
-  canonicalJson,
-  idSchema,
-  modelSchema,
-  projectPatch,
-} from "./validation.ts";
+import { projectPatch } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
+import { idSchema, modelSchema } from "../shared/types.ts";
 import type {
   DefinitionValidation,
   Delivery,

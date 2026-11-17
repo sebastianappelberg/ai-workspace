@@ -3,7 +3,7 @@ import {
   type ArtifactContent,
   type ArtifactWrite,
 } from "../shared/artifacts.ts";
-import { canonicalJson } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 import { createHash } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import type {

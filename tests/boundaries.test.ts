@@ -72,6 +72,7 @@ const modules: Record<string, Module> = {
       "server/follow-machine.ts",
       "server/validation.ts",
       "shared/types.ts",
+      "contract/approvals.ts",
     ],
     packages: ["zod"],
     builtins: ["crypto"],

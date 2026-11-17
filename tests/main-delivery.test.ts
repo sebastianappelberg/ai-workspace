@@ -6,6 +6,7 @@ import {
   writeFileSync,
   readFileSync,
   rmSync,
+  mkdtempDisposableSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -224,37 +225,34 @@ test("the base branch comes from the remote's HEAD, then the recorded branch, th
     "master",
   );
   assert.equal(symrefBranch(`${"a".repeat(40)}\tHEAD\n`), undefined);
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-branch-"));
-  try {
-    const runtime = new Runtime({
-      root,
-      repositoryRoot: root,
-      image: "unused",
-    });
-    let advertised = "";
-    const runner = runtime.run;
-    runtime.run = async (executable, args, options) =>
-      args.includes("ls-remote")
-        ? { code: 0, stdout: advertised, stderr: "" }
-        : runner(executable, args, options);
-    const resolveWith = (known?: string) =>
-      resolveBaseBranch(runtime, "session", "remote", "token", known);
-    advertised = `${"a".repeat(40)}\tHEAD\n`;
-    assert.equal(await resolveWith("trunk"), "trunk");
-    assert.equal(await resolveWith(), "main");
-    advertised = `ref: refs/heads/release/1.x\tHEAD\n`;
-    assert.equal(await resolveWith("trunk"), "release/1.x");
-    advertised = `ref: refs/heads/bad..name\tHEAD\n`;
-    await assert.rejects(resolveWith(), /invalid default branch/);
-    runtime.run = async () => ({
-      code: 128,
-      stdout: "",
-      stderr: "fatal: could not read token from remote",
-    });
-    await assert.rejects(resolveWith(), /could not read \[redacted\]/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-branch-"));
+  const root = rootDir.path;
+  const runtime = new Runtime({
+    root,
+    repositoryRoot: root,
+    image: "unused",
+  });
+  let advertised = "";
+  const runner = runtime.run;
+  runtime.run = async (executable, args, options) =>
+    args.includes("ls-remote")
+      ? { code: 0, stdout: advertised, stderr: "" }
+      : runner(executable, args, options);
+  const resolveWith = (known?: string) =>
+    resolveBaseBranch(runtime, "session", "remote", "token", known);
+  advertised = `${"a".repeat(40)}\tHEAD\n`;
+  assert.equal(await resolveWith("trunk"), "trunk");
+  assert.equal(await resolveWith(), "main");
+  advertised = `ref: refs/heads/release/1.x\tHEAD\n`;
+  assert.equal(await resolveWith("trunk"), "release/1.x");
+  advertised = `ref: refs/heads/bad..name\tHEAD\n`;
+  await assert.rejects(resolveWith(), /invalid default branch/);
+  runtime.run = async () => ({
+    code: 128,
+    stdout: "",
+    stderr: "fatal: could not read token from remote",
+  });
+  await assert.rejects(resolveWith(), /could not read \[redacted\]/);
 });
 
 test("main integration preserves unresolved conflicts until an explicit scoped resolution and records both parents", async () => {

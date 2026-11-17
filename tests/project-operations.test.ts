@@ -386,7 +386,7 @@ test("make operable waits for the key, then starts a Build session holding the k
   ).toString();
   assert.match(contract, /workbench-ops\/1/);
   assert.match(contract, /schemas\/health\.json/);
-  assert.match(contract, /reference\/server\.go/);
+  assert.match(contract, /reference\/server\.ts/);
   // Without an address there's nothing to check yet.
   assert.deepEqual(await t.claim(), []);
   // A second app connection for the project isn't offered.

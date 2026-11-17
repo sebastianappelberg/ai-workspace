@@ -23,7 +23,7 @@ import type { Passkeys } from "../runner/passkeys.ts";
 import { createVault } from "../runner/vault.ts";
 import { runnerProtocol, type Job } from "../contract/runner-protocol.ts";
 import type { Platform } from "../runner/adapters/token.ts";
-import { sealSecret, openSecret } from "../contract/seal.ts";
+import { sealContext, sealSecret, openSecret } from "../contract/seal.ts";
 import {
   githubRepository,
   type DeploymentView,
@@ -120,15 +120,26 @@ test("a sealed token opens only in the runner, for its own request and platform"
     openSecret(intake.privateJwk, sealed, "req-2", "cloudflare"),
   );
   await assert.rejects(openSecret(intake.privateJwk, sealed, "req-1", "other"));
-  const data = Buffer.from(sealed.data, "base64url");
+  const parts = sealed.split(".");
+  const data = Buffer.from(parts[3], "base64url");
   data[0] ^= 1;
+  parts[3] = data.toString("base64url");
   await assert.rejects(
-    openSecret(
-      intake.privateJwk,
-      { ...sealed, data: data.toString("base64url") },
-      "req-1",
-      "cloudflare",
-    ),
+    openSecret(intake.privateJwk, parts.join("."), "req-1", "cloudflare"),
+  );
+  // Its header names the request, but rewriting that header breaks the seal.
+  const header = JSON.parse(
+    Buffer.from(sealed.split(".")[0], "base64url").toString(),
+  );
+  const moved = [
+    Buffer.from(
+      JSON.stringify({ ...header, ctx: sealContext("req-2", "cloudflare") }),
+    ).toString("base64url"),
+    ...sealed.split(".").slice(1),
+  ].join(".");
+  await assert.rejects(
+    openSecret(intake.privateJwk, moved, "req-2", "cloudflare"),
+    /doesn't open/,
   );
   const other = await createVault(
     mkdtempSync(resolve(tmpdir(), "ops-seal-")),
@@ -802,11 +813,7 @@ test("one token connects each project's sites by itself, and nothing else holds 
   const early = await w.owned("/api/connections", "POST", {
     requestId: randomUUID(),
     adapter: "cloudflare",
-    sealed: {
-      epk: { kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) },
-      iv: "A".repeat(16),
-      data: "AAAA",
-    },
+    sealed: `${"A".repeat(40)}..${"A".repeat(16)}.AAAA.${"A".repeat(22)}`,
   });
   assert.equal(early.status, 409);
   const { site, api, docs, sharedA, sharedB } = await connectAll(w);

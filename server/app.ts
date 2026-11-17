@@ -52,14 +52,11 @@ import {
 } from "./protocol.ts";
 import { WorkerGateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
+import { definitionSchema, projectPatch } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 import {
-  canonicalJson,
-  definitionSchema,
-  projectPatch,
   modelSchema,
   idSchema,
-} from "./validation.ts";
-import {
   binaryArtifact,
   workspaceVia,
   type HarnessLoginState,

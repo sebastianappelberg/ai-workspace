@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { harnessArgs } from "../server/execution.ts";
-import { executionContextSchema } from "../server/validation.ts";
+import { executionContextSchema } from "../shared/types.ts";
 import {
   activityEvents,
   claudeConversation,

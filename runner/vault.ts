@@ -77,7 +77,9 @@ export function createVault(directory: string) {
     /** The key tokens are sealed to, created the first time. */
     intake(): Promise<Intake> {
       intake ??= (async () => {
-        const path = resolve(directory, "intake.json");
+        // intake.json holds the P-256 key of releases before X25519 sealing,
+        // left for a rollback to them.
+        const path = resolve(directory, "intake-x25519.json");
         const known = read<Intake>(path);
         if (known) return known;
         write(path, await createIntakeKey(), true);

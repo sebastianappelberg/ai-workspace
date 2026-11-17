@@ -14,6 +14,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  mkdtempDisposableSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -741,75 +742,20 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
   assert.equal(new Set(cursors).size, cursors.length);
 });
 
-test("the Go reference implementation passes the checker", async (t) => {
-  let go: string | undefined;
-  try {
-    go = execFileSync("sh", ["-c", "command -v go"]).toString().trim();
-  } catch {}
-  if (!go) return t.skip("Go isn't installed here");
-  const key = generateKey();
-  const probe = createServer();
-  const port = await listen(probe);
-  await close(probe);
-  const base = `http://127.0.0.1:${port}/ops`;
-  const directory = mkdtempSync(resolve(tmpdir(), "ops-reference-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const child = spawn(
-    go,
-    ["run", resolve(root, "docs/operations/reference/server.go")],
-    {
-      env: {
-        ...process.env,
-        HOST: "127.0.0.1",
-        PORT: String(port),
-        OPS_PUBLIC_KEYS: key.x,
-        OPS_BASE_URL: base,
-        OPS_LOG_FILE: resolve(directory, "logs.jsonl"),
-        OPS_STATE_FILE: resolve(directory, "state.json"),
-        OPS_SEAL_KEY_FILE: resolve(directory, "seal-key.json"),
-      },
-      stdio: "ignore",
-      detached: true,
-    },
-  );
-  t.after(() => process.kill(-child.pid!));
-  await until(
-    "the reference server",
-    () =>
-      fetch(base).then(
-        () => true,
-        () => false,
-      ),
-    90_000,
-  );
-  const result = await checkContract({ base, key, writes: true });
-  assert.deepEqual(result.problems, []);
-  assert.deepEqual(result.notes, undefined);
-  assert.deepEqual(result.contract?.capabilities, [
-    "health",
-    "logs",
-    "queues",
-    "operations",
-  ]);
-});
-
 test("check.mjs runs from the command line, including after being copied", () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "ops-check-"));
-  try {
-    const copy = resolve(directory, "check.mjs");
-    execFileSync("cp", [resolve(root, "docs/operations/check.mjs"), copy]);
-    const keyFile = resolve(directory, "dev-key.json");
-    const printed = execFileSync(process.execPath, [
-      copy,
-      "keygen",
-      keyFile,
-    ]).toString();
-    assert.match(printed, /Public key to trust in development: [\w-]{43}/);
-    assert.equal(statSync(keyFile).mode & 0o777, 0o600);
-    assert.ok(!printed.includes(JSON.parse(readFileSync(keyFile, "utf8")).d));
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  using directoryDir = mkdtempDisposableSync(resolve(tmpdir(), "ops-check-"));
+  const directory = directoryDir.path;
+  const copy = resolve(directory, "check.mjs");
+  execFileSync("cp", [resolve(root, "docs/operations/check.mjs"), copy]);
+  const keyFile = resolve(directory, "dev-key.json");
+  const printed = execFileSync(process.execPath, [
+    copy,
+    "keygen",
+    keyFile,
+  ]).toString();
+  assert.match(printed, /Public key to trust in development: [\w-]{43}/);
+  assert.equal(statSync(keyFile).mode & 0o777, 0o600);
+  assert.ok(!printed.includes(JSON.parse(readFileSync(keyFile, "utf8")).d));
 });
 
 test("the egress guard refuses what the runner may not reach", async () => {
@@ -914,48 +860,45 @@ test("the egress guard refuses off-origin redirects, follows same-origin ones an
 });
 
 test("a runner with a lost key reports it rather than making a new one", async () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "ops-vault-"));
-  try {
-    const vault = createVault(directory);
-    assert.deepEqual(
-      await runWork(
-        {
-          adapter: "ops-app",
-          operation: "health",
-          credential: "p",
-          input: { baseUrl: "https://example.com" },
-        },
-        vault,
-        {},
-      ),
-      { outcome: "credential_missing" },
-    );
-    assert.equal(vault.key("p"), undefined);
-    const made = await runWork(
+  using directoryDir = mkdtempDisposableSync(resolve(tmpdir(), "ops-vault-"));
+  const directory = directoryDir.path;
+  const vault = createVault(directory);
+  assert.deepEqual(
+    await runWork(
+      {
+        adapter: "ops-app",
+        operation: "health",
+        credential: "p",
+        input: { baseUrl: "https://example.com" },
+      },
+      vault,
+      {},
+    ),
+    { outcome: "credential_missing" },
+  );
+  assert.equal(vault.key("p"), undefined);
+  const made = await runWork(
+    { adapter: "ops-app", operation: "key", credential: "p", input: {} },
+    vault,
+    {},
+  );
+  assert.ok(made && "publicKey" in made && made.keyId);
+  const file = resolve(directory, "keys/p.json");
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(statSync(resolve(directory, "keys")).mode & 0o777, 0o700);
+  // The private half isn't in what leaves the runner.
+  const stored = JSON.parse(readFileSync(file, "utf8"));
+  assert.ok(!JSON.stringify(made).includes(stored.d));
+  assert.deepEqual(
+    await runWork(
       { adapter: "ops-app", operation: "key", credential: "p", input: {} },
       vault,
       {},
-    );
-    assert.ok(made && "publicKey" in made && made.keyId);
-    const file = resolve(directory, "keys/p.json");
-    assert.equal(statSync(file).mode & 0o777, 0o600);
-    assert.equal(statSync(resolve(directory, "keys")).mode & 0o777, 0o700);
-    // The private half isn't in what leaves the runner.
-    const stored = JSON.parse(readFileSync(file, "utf8"));
-    assert.ok(!JSON.stringify(made).includes(stored.d));
-    assert.deepEqual(
-      await runWork(
-        { adapter: "ops-app", operation: "key", credential: "p", input: {} },
-        vault,
-        {},
-      ),
-      made,
-      "Asking again returns the same key",
-    );
-    assert.throws(() => vault.key("../escape"), /Invalid key name/);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+    ),
+    made,
+    "Asking again returns the same key",
+  );
+  assert.throws(() => vault.key("../escape"), /Invalid key name/);
 });
 
 test("a probe reports a challenge, a missing marker and a failure in words", async () => {
@@ -1317,7 +1260,7 @@ test("end to end: a real runner process connects an app by itself, with no sessi
   );
   assert.ok(
     readdirSync(directory).every((name) =>
-      ["keys", "passkeys", "intake.json"].includes(name),
+      ["keys", "passkeys", "intake-x25519.json"].includes(name),
     ),
     "The runner keeps nothing but its keys, its intake key and the owner's passkeys",
   );
@@ -1571,36 +1514,33 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
 });
 
 test("a job for an adapter the runner doesn't have says so", async () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "ops-unknown-"));
-  try {
-    const vault = createVault(directory);
-    assert.deepEqual(
-      await runWork(
-        {
-          adapter: "elsewhere",
-          operation: "connect",
-          credential: "acct",
-          input: { requestId: "r", credentialVersion: 1 },
-        },
-        vault,
-        {},
-      ),
-      { ok: false, error: "This runner doesn't know elsewhere." },
-    );
-    // An operation with no sensible answer fails, and its lease runs out.
-    await assert.rejects(
-      runWork(
-        {
-          adapter: "ops-app",
-          operation: "probe",
-          input: { url: "https://example.com/" },
-        },
-        vault,
-        {},
-      ),
-      /can't run ops-app probe: update it/,
-    );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  using directoryDir = mkdtempDisposableSync(resolve(tmpdir(), "ops-unknown-"));
+  const directory = directoryDir.path;
+  const vault = createVault(directory);
+  assert.deepEqual(
+    await runWork(
+      {
+        adapter: "elsewhere",
+        operation: "connect",
+        credential: "acct",
+        input: { requestId: "r", credentialVersion: 1 },
+      },
+      vault,
+      {},
+    ),
+    { ok: false, error: "This runner doesn't know elsewhere." },
+  );
+  // An operation with no sensible answer fails, and its lease runs out.
+  await assert.rejects(
+    runWork(
+      {
+        adapter: "ops-app",
+        operation: "probe",
+        input: { url: "https://example.com/" },
+      },
+      vault,
+      {},
+    ),
+    /can't run ops-app probe: update it/,
+  );
 });

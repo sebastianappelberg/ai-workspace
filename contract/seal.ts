@@ -1,136 +1,200 @@
-// Sealing a token so only the operations runner can read it: the browser
-// encrypts to the runner's intake key (ECDH P-256, HKDF-SHA-256, AES-GCM), and
-// the application only ever stores the result. The same code runs in browsers
-// and in Node, through WebCrypto.
-/** A token as only the runner can read it (ECDH P-256, HKDF, AES-GCM). */
-export interface SealedSecret {
-  /** The browser's one-off public key. */
-  epk: { kty: "EC"; crv: "P-256"; x: string; y: string };
-  iv: string;
-  /** Ciphertext with its tag, base64url. */
-  data: string;
-}
+// Secrets that only their recipient can read, with WebCrypto alone, so the
+// same code runs in browsers and in Node: JWE compact serialisation, ECDH-ES
+// with A256GCM on X25519 (RFC 7516, 7518, 8037), no apu, apv or zip. The
+// owner's browser seals platform tokens to the runner's intake key and
+// secrets to an app's key; apps seal secret outputs to a one-time key of the
+// approving device. The workbench's servers only ever carry the ciphertext.
+import { thumbprintInput, type SealKey } from "./operations.ts";
+
+/** A value sealed as JWE compact serialisation. */
+export type SealedSecret = string;
+/** The public half of the runner's intake key. */
+export type IntakeKey = { kty: "OKP"; crv: "X25519"; x: string };
 export const sealInfo = "workbench-intake/1";
 /** Binds a sealed token to its one request, so it can't be moved to another. */
 export const sealContext = (requestId: string, platform: string) =>
   `${sealInfo}|${requestId}|${platform}`;
 
-export type IntakeKey = { kty: "EC"; crv: "P-256"; x: string; y: string };
-const curve = { name: "ECDH", namedCurve: "P-256" } as const;
 const encoder = new TextEncoder();
-const b64url = (bytes: ArrayBuffer | Uint8Array) => {
-  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+export const b64u = (value: ArrayBuffer | Uint8Array) => {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
   let text = "";
-  for (const byte of view) text += String.fromCharCode(byte);
+  for (const byte of bytes) text += String.fromCharCode(byte);
   return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
-const unb64url = (text: string) => {
-  const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-  const bytes = new Uint8Array(plain.length);
-  for (let i = 0; i < plain.length; i++) bytes[i] = plain.charCodeAt(i);
-  return bytes;
+export const fromB64u = (value: string) =>
+  Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
+    c.charCodeAt(0),
+  );
+const subtle = () => globalThis.crypto.subtle;
+export const sha256 = async (text: string) =>
+  b64u(await subtle().digest("SHA-256", encoder.encode(text)));
+export const sealKeyThumbprint = (key: Pick<SealKey, "crv" | "kty" | "x">) =>
+  sha256(thumbprintInput(key));
+const lengthPrefixed = (bytes: Uint8Array) => {
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, bytes.length);
+  out.set(bytes, 4);
+  return out;
 };
-async function aesKey(
+/** Concat KDF for ECDH-ES direct with A256GCM: one round of SHA-256. */
+async function contentKey(shared: ArrayBuffer, usage: KeyUsage) {
+  const parts = [
+    new Uint8Array([0, 0, 0, 1]),
+    new Uint8Array(shared),
+    lengthPrefixed(encoder.encode("A256GCM")),
+    lengthPrefixed(new Uint8Array()),
+    lengthPrefixed(new Uint8Array()),
+    new Uint8Array([0, 0, 1, 0]),
+  ];
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    all.set(part, at);
+    at += part.length;
+  }
+  const key = await subtle().digest("SHA-256", all);
+  return subtle().importKey("raw", key, "AES-GCM", false, [usage]);
+}
+const publicKey = (x: string) =>
+  subtle().importKey("raw", fromB64u(x), { name: "X25519" }, true, []);
+/**
+ * Seals UTF-8 text to a public key, naming its kid. A `context` goes in the
+ * protected header, which the ciphertext authenticates, and must be named
+ * again to open it.
+ */
+export async function seal(
+  to: { x: string; kid?: string },
+  plaintext: string,
+  context?: string,
+): Promise<SealedSecret> {
+  const ephemeral = (await subtle().generateKey({ name: "X25519" }, true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  const shared = await subtle().deriveBits(
+    { name: "X25519", public: await publicKey(to.x) },
+    ephemeral.privateKey,
+    256,
+  );
+  const epk = b64u(await subtle().exportKey("raw", ephemeral.publicKey));
+  const header = b64u(
+    encoder.encode(
+      JSON.stringify({
+        alg: "ECDH-ES",
+        enc: "A256GCM",
+        ...(to.kid && { kid: to.kid }),
+        ...(context !== undefined && { ctx: context }),
+        epk: { kty: "OKP", crv: "X25519", x: epk },
+      }),
+    ),
+  );
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(
+    await subtle().encrypt(
+      { name: "AES-GCM", iv, additionalData: encoder.encode(header) },
+      await contentKey(shared, "encrypt"),
+      encoder.encode(plaintext),
+    ),
+  );
+  const tag = sealed.slice(sealed.length - 16);
+  return `${header}..${b64u(iv)}.${b64u(sealed.slice(0, -16))}.${b64u(tag)}`;
+}
+/**
+ * Opens a value sealed to one of this device's keys, for `context` if it was
+ * sealed for one. Only the one allowed shape opens; anything else throws, and
+ * is never taken as plaintext.
+ */
+export async function open(
   privateKey: CryptoKey,
-  publicKey: CryptoKey,
-  context: string,
-  usage: "encrypt" | "decrypt",
-) {
-  const shared = await crypto.subtle.deriveBits(
-    { name: "ECDH", public: publicKey },
+  value: string,
+  context?: string,
+): Promise<string> {
+  const parts = value.split(".");
+  if (parts.length !== 5 || parts[1] !== "")
+    throw new Error("This isn't a sealed value");
+  const header = JSON.parse(new TextDecoder().decode(fromB64u(parts[0])));
+  if (
+    header?.alg !== "ECDH-ES" ||
+    header.enc !== "A256GCM" ||
+    header.zip !== undefined ||
+    header.epk?.kty !== "OKP" ||
+    header.epk?.crv !== "X25519"
+  )
+    throw new Error("This value is sealed some other way");
+  if (header.ctx !== context)
+    throw new Error("This value was sealed for something else");
+  const shared = await subtle().deriveBits(
+    { name: "X25519", public: await publicKey(header.epk.x) },
     privateKey,
     256,
   );
-  const base = await crypto.subtle.importKey("raw", shared, "HKDF", false, [
-    "deriveKey",
-  ]);
-  return crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: encoder.encode(sealInfo),
-      info: encoder.encode(context),
-    },
-    base,
-    { name: "AES-GCM", length: 256 },
-    false,
-    [usage],
-  );
+  const ciphertext = fromB64u(parts[3]),
+    tag = fromB64u(parts[4]);
+  const joined = new Uint8Array(ciphertext.length + tag.length);
+  joined.set(ciphertext);
+  joined.set(tag, ciphertext.length);
+  try {
+    return new TextDecoder().decode(
+      await subtle().decrypt(
+        {
+          name: "AES-GCM",
+          iv: fromB64u(parts[2]),
+          additionalData: encoder.encode(parts[0]),
+        },
+        await contentKey(shared, "decrypt"),
+        joined,
+      ),
+    );
+  } catch {
+    throw new Error("The sealed value doesn't open");
+  }
 }
-/** Encrypts a secret for the runner, bound to one request on one platform. */
-export async function sealSecret(
+/**
+ * A one-time key for a write's secret outputs. Its private half can't be
+ * exported, even by this page; only its public half is sent, as `seal`.
+ */
+export async function outputKey() {
+  const pair = (await subtle().generateKey({ name: "X25519" }, false, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  const x = b64u(await subtle().exportKey("raw", pair.publicKey));
+  return {
+    privateKey: pair.privateKey,
+    seal: { kty: "OKP" as const, crv: "X25519" as const, x },
+  };
+}
+
+/** Encrypts a token for the runner, bound to one request on one platform. */
+export const sealSecret = (
   intake: IntakeKey,
   secret: string,
   requestId: string,
   platform: string,
-): Promise<SealedSecret> {
-  const context = sealContext(requestId, platform);
-  const runner = await crypto.subtle.importKey(
-    "jwk",
-    { kty: "EC", crv: "P-256", x: intake.x, y: intake.y },
-    curve,
-    false,
-    [],
-  );
-  const own = (await crypto.subtle.generateKey(curve, true, [
-    "deriveBits",
-  ])) as CryptoKeyPair;
-  const key = await aesKey(own.privateKey, runner, context, "encrypt");
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const data = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: encoder.encode(context) },
-    key,
-    encoder.encode(secret),
-  );
-  const epk = (await crypto.subtle.exportKey("jwk", own.publicKey)) as {
-    x: string;
-    y: string;
-  };
-  return {
-    epk: { kty: "EC", crv: "P-256", x: epk.x, y: epk.y },
-    iv: b64url(iv),
-    data: b64url(data),
-  };
-}
-/** Opens a sealed secret with the runner's private key; throws if altered or moved. */
+) => seal(intake, secret, sealContext(requestId, platform));
+/** Opens a sealed token with the runner's private key; throws if altered or moved. */
 export async function openSecret(
   privateJwk: JsonWebKey,
   sealed: SealedSecret,
   requestId: string,
   platform: string,
-): Promise<string> {
-  const context = sealContext(requestId, platform);
-  const own = await crypto.subtle.importKey("jwk", privateJwk, curve, false, [
-    "deriveBits",
-  ]);
-  const sender = await crypto.subtle.importKey(
+) {
+  const key = await subtle().importKey(
     "jwk",
-    { kty: "EC", crv: "P-256", x: sealed.epk.x, y: sealed.epk.y },
-    curve,
+    privateJwk,
+    { name: "X25519" },
     false,
-    [],
+    ["deriveBits"],
   );
-  const key = await aesKey(own, sender, context, "decrypt");
-  const plain = await crypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv: unb64url(sealed.iv),
-      additionalData: encoder.encode(context),
-    },
-    key,
-    unb64url(sealed.data),
-  );
-  return new TextDecoder().decode(plain);
+  return open(key, sealed, sealContext(requestId, platform));
 }
 /** A new intake key pair, as the runner keeps it. */
 export async function createIntakeKey() {
-  const pair = (await crypto.subtle.generateKey(curve, true, [
+  const pair = (await subtle().generateKey({ name: "X25519" }, true, [
     "deriveBits",
   ])) as CryptoKeyPair;
-  const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
-  const { x, y } = privateJwk as { x: string; y: string };
+  const privateJwk = await subtle().exportKey("jwk", pair.privateKey);
   return {
     privateJwk,
-    publicKey: { kty: "EC", crv: "P-256", x, y } as IntakeKey,
+    publicKey: { kty: "OKP", crv: "X25519", x: privateJwk.x! } as IntakeKey,
   };
 }

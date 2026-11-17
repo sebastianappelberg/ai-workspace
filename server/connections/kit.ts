@@ -20,7 +20,6 @@ export function operationsKit() {
     block("schemas/queue-page.json", "json"),
     block("schemas/operations.json", "json"),
     block("reference/server.ts", "ts"),
-    block("reference/server.go", "go"),
   ].join("");
   return [
     {

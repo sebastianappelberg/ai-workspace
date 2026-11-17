@@ -22,11 +22,6 @@ import type {
  * for plain site checks.
  */
 export type Adapter = "cloudflare" | "ops-app" | "site";
-export const adapterNames: Record<string, string> = {
-  cloudflare: "Cloudflare",
-  "ops-app": "App",
-  site: "Site checks",
-};
 /** Adapters signed into with a token the owner pastes. */
 export const tokenAdapters = new Set(["cloudflare"]);
 

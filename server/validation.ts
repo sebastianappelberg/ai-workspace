@@ -1,10 +1,5 @@
 import { z } from "zod";
-export const modelSchema = z.object({
-  harness: z.enum(["codex", "claude"]),
-  model: z.string().trim().max(200),
-  effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
-});
-export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
+import { idSchema } from "../shared/types.ts";
 /** A Git branch name as a repository's default branch (checked again by Git). */
 export const branchNameSchema = z
   .string()
@@ -60,17 +55,6 @@ export const builtinCaches = [
     variable: "WORKBENCH_TOOLCHAINS",
   },
 ];
-/** JSON for comparing values regardless of key order. */
-export const canonicalJson = (value: unknown): string =>
-  Array.isArray(value)
-    ? `[${value.map(canonicalJson).join(",")}]`
-    : value && typeof value === "object"
-      ? `{${Object.entries(value)
-          .filter(([, v]) => v !== undefined)
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
-          .join(",")}}`
-      : JSON.stringify(value);
 export const definitionSchema = z
   .object({
     version: z.number().int().positive(),
@@ -266,89 +250,4 @@ export const hostNoticeSchema = z.object({
   log: z.string().max(20_000).optional(),
   /** The session started to fix a failed update. */
   sessionId: z.string().max(100).optional(),
-});
-
-export const previewStateSchema = z.object({
-  status: z.enum(["none", "starting", "ready", "failed"]),
-  attempt: z.string().max(100).optional(),
-  error: z.string().max(5000).optional(),
-});
-export const definitionValidationSchema = z.object({
-  proposal: z.object({ id: idSchema, artifactId: idSchema }).optional(),
-  id: z.string().max(100).optional(),
-  status: z.enum(["running", "passed", "failed", "flagged"]),
-  step: z.enum(["setup", "start", "test"]).optional(),
-  exitCode: z.number().int().optional(),
-  output: z.string().max(5000).optional(),
-  reason: z.string().max(1000).optional(),
-  by: z.enum(["agent", "owner"]).optional(),
-  revision: z
-    .string()
-    .regex(/^[0-9a-f]{7,64}$/)
-    .optional(),
-  at: z.string().max(100),
-});
-export const startupTimingSchema = z.object({
-  startedAt: z.string().datetime(),
-  steps: z
-    .array(
-      z.object({
-        name: z.string().max(200),
-        elapsedMs: z.number().nonnegative(),
-      }),
-    )
-    .max(40),
-  workspaceMs: z.number().nonnegative().optional(),
-  previewMs: z.number().nonnegative().optional(),
-});
-const tokens = z.number().int().nonnegative().max(1e12);
-export const tokenUsageSchema = z.object({
-  input: tokens,
-  cacheRead: tokens,
-  cacheWrite: tokens,
-  output: tokens,
-  reasoning: tokens,
-  calls: tokens.optional(),
-  peakContext: tokens.optional(),
-  closing: tokens.optional(),
-  opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
-});
-const contextPart = z.object({
-  name: z.string().max(300),
-  bytes: tokens,
-  calls: tokens.optional(),
-});
-const conversationPart = z.object({
-  name: z.string().max(300),
-  when: z.enum(["earlier", "current"]),
-  tokens,
-});
-export const freshReasonSchema = z.enum([
-  "merged",
-  "provider",
-  "cold",
-  "build",
-  "recovered",
-  "repair",
-]);
-export const executionContextSchema = z.object({
-  bytes: tokens,
-  promptBytes: tokens,
-  resumed: z.boolean(),
-  freshStart: freshReasonSchema.optional(),
-  messages: tokens,
-  artifacts: tokens,
-  sections: z.array(contextPart).max(50).optional(),
-  largest: z.array(contextPart).max(50).optional(),
-  conversation: z
-    .object({
-      system: tokens.optional(),
-      parts: z.array(conversationPart.extend({ items: tokens })).max(100),
-      largest: z.array(conversationPart).max(20),
-      compacted: z.boolean().optional(),
-      compaction: z
-        .object({ count: tokens, preTokens: tokens.optional() })
-        .optional(),
-    })
-    .optional(),
 });

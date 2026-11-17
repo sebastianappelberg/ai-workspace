@@ -46,6 +46,9 @@ import {
   type HostingRow,
   type ProductionSummary,
   type ResourcePlacement,
+  type Deployment,
+  type PlatformArea,
+  type PlatformDomain,
 } from "../../contract/platforms.ts";
 import {
   linkId,
@@ -62,12 +65,8 @@ import {
   resourceChanged,
   resourcesInUse,
 } from "./links.ts";
-import {
-  type Deployment,
-  type PlatformArea,
-  type PlatformDomain,
-} from "../../contract/platforms.ts";
 import type { IntakeKey } from "../../contract/seal.ts";
+import { sealedSchema } from "../../contract/runner-protocol.ts";
 
 const discoverEvery = 60 * 60_000,
   deploymentsEvery = 5 * 60_000,
@@ -78,11 +77,6 @@ const discoverEvery = 60 * 60_000,
 const after = (ms: number) => new Date(Date.now() + ms).toISOString();
 const clip = (value: string | undefined, max = 500) =>
   value ? redact(value).slice(0, max) : undefined;
-const b64url = z
-  .string()
-  .regex(/^[\w-]+$/)
-  .max(8000);
-const point = z.string().regex(/^[\w-]{43}$/);
 export const connectionInputSchema = z
   .object({
     requestId: z.string().uuid(),
@@ -90,16 +84,8 @@ export const connectionInputSchema = z
     /** Replaces the token of a connection already made. */
     connectionId: z.string().max(100).optional(),
     name: z.string().trim().max(100).optional(),
-    sealed: z.object({
-      epk: z.object({
-        kty: z.literal("EC"),
-        crv: z.literal("P-256"),
-        x: point,
-        y: point,
-      }),
-      iv: z.string().regex(/^[\w-]{16}$/),
-      data: b64url,
-    }),
+    /** The token, sealed to the runner's intake key for this request. */
+    sealed: sealedSchema.max(12_000),
   })
   .strict();
 export const linkSchema = z.object({ projectId: z.string().min(1).max(100) });

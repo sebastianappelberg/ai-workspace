@@ -54,7 +54,6 @@ export interface Deployment {
 export const platformNames: Record<string, string> = {
   cloudflare: "Cloudflare",
 };
-export type ResourceType = "pages-project" | "worker";
 export const resourceNames: Record<string, string> = {
   "pages-project": "Pages project",
   worker: "Worker",

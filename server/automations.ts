@@ -20,7 +20,6 @@ import {
 } from "./automation-machine.ts";
 import { effectiveOrigin } from "./authority.ts";
 import { ensureWorkspace } from "./workspace-project.ts";
-import { idSchema, modelSchema } from "./validation.ts";
 import { normalizeRemote } from "./supervisor.ts";
 import {
   signalLabels,
@@ -37,7 +36,7 @@ import type {
   Provider,
   TurnMode,
 } from "../shared/types.ts";
-import { grants } from "../shared/types.ts";
+import { idSchema, modelSchema, grants } from "../shared/types.ts";
 import { ensureFits, filledLimits } from "./snippets.ts";
 
 const limitsSchema = z
@@ -772,4 +771,3 @@ export function createAutomations(store: Store, domain: Domain) {
   };
 }
 export type Automations = ReturnType<typeof createAutomations>;
-export const grantRank = (g: Grant) => grants.indexOf(g);

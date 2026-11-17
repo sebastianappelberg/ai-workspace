@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { harnessCatalogs, parseClaudeModels } from "../server/harnesses.ts";
@@ -137,26 +137,25 @@ test("catalog discovery probes the installed Claude CLI in isolation without sen
 });
 
 test("catalog discovery reports a timed-out probe instead of a generic Docker failure", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-catalog-"));
-  try {
-    await assert.rejects(
-      harnessCatalogs(
-        { root, repositoryRoot: root, image: "test-image" },
-        async (_executable, args) =>
-          args[0] === "image"
-            ? {
-                code: 0,
-                stdout: JSON.stringify({
-                  "workspace.codex-version": "1",
-                  "workspace.claude-version": "2",
-                }),
-                stderr: "",
-              }
-            : { code: 1, stdout: "", stderr: "", timedOut: true },
-      ),
-      /^Error: docker run timed out after 45s$/,
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-catalog-"),
+  );
+  const root = rootDir.path;
+  await assert.rejects(
+    harnessCatalogs(
+      { root, repositoryRoot: root, image: "test-image" },
+      async (_executable, args) =>
+        args[0] === "image"
+          ? {
+              code: 0,
+              stdout: JSON.stringify({
+                "workspace.codex-version": "1",
+                "workspace.claude-version": "2",
+              }),
+              stderr: "",
+            }
+          : { code: 1, stdout: "", stderr: "", timedOut: true },
+    ),
+    /^Error: docker run timed out after 45s$/,
+  );
 });

@@ -5,7 +5,7 @@
 // `afterFollow` in the one that records what the worker reported; the worker
 // calls `gitPlan` with the Git facts it read. None of them touch Git or the store.
 import { createHash } from "node:crypto";
-import { canonicalJson } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 import type {
   Delivery,
   Environment,
@@ -24,18 +24,6 @@ export const definitionHash = (d: EnvironmentDefinition) =>
 
 /** After this many failed updates to one main commit, wait for main to move. */
 export const maxFollowFailures = 3;
-
-/** Topology fields: changing one recreates containers (Runtime.configure). */
-export const topologyFields = [
-  "image",
-  "build",
-  "ports",
-  "services",
-  "variables",
-  "volumes",
-  "caches",
-  "engine",
-] as const;
 
 /** The definition fields that differ, for timeline lines and context. */
 export function changedFields(

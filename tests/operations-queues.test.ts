@@ -31,7 +31,7 @@ import {
   type ContractKey,
   type OperationSpec,
 } from "../docs/operations/check.mjs";
-import { open, outputKey, seal } from "../web/seal.ts";
+import { open, outputKey, seal } from "../contract/seal.ts";
 import { canonicalJson } from "../contract/approvals.ts";
 import { statementOf } from "../runner/approvals.ts";
 import {

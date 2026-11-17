@@ -7,6 +7,7 @@ import {
   mkdirSync,
   symlinkSync,
   rmSync,
+  mkdtempDisposableSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,113 +27,106 @@ import {
 import { credentials, returnCredentials } from "../server/execution.ts";
 import { ignoredByUi, uiHost } from "../server/dev-ui.ts";
 test("local startup requires Docker and the image, while subscription setup can happen in the UI", async () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-checks-"));
-  try {
-    const config = loadLocal(root);
-    let dockerAvailable = true;
-    let imageAvailable = true;
-    const run: Parameters<typeof localChecks>[1] = async (_command, args) => ({
-      code:
-        args[0] === "info" ? (dockerAvailable ? 0 : 1) : imageAvailable ? 0 : 1,
-      stdout: args[0] === "info" ? "fixture-version" : "",
-      stderr: "",
-    });
-    const requiredFailures = async () =>
-      (await localChecks(config, run)).filter(
-        (check) => check.required && !check.ok,
-      );
-    assert.deepEqual(await requiredFailures(), []);
-    const subscriptions = (await localChecks(config, run)).filter((check) =>
-      check.name.endsWith("subscription"),
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-local-checks-"),
+  );
+  const root = rootDir.path;
+  const config = loadLocal(root);
+  let dockerAvailable = true;
+  let imageAvailable = true;
+  const run: Parameters<typeof localChecks>[1] = async (_command, args) => ({
+    code:
+      args[0] === "info" ? (dockerAvailable ? 0 : 1) : imageAvailable ? 0 : 1,
+    stdout: args[0] === "info" ? "fixture-version" : "",
+    stderr: "",
+  });
+  const requiredFailures = async () =>
+    (await localChecks(config, run)).filter(
+      (check) => check.required && !check.ok,
     );
-    assert.equal(subscriptions.length, 2);
-    for (const check of subscriptions) {
-      assert.equal(check.ok, false);
-      assert.match(check.detail, /Settings → Subscriptions/);
-    }
-    // Using just one provider must work too.
-    writeFileSync(
-      config.codexAuthFile,
-      JSON.stringify({ tokens: { access_token: "fixture-token" } }),
-    );
-    assert.deepEqual(await requiredFailures(), []);
-    imageAvailable = false;
-    assert.deepEqual(
-      (await requiredFailures()).map((check) => check.name),
-      ["Agent image"],
-    );
-    dockerAvailable = false;
-    assert.deepEqual(
-      (await requiredFailures()).map((check) => check.name),
-      ["Docker", "Agent image"],
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+  assert.deepEqual(await requiredFailures(), []);
+  const subscriptions = (await localChecks(config, run)).filter((check) =>
+    check.name.endsWith("subscription"),
+  );
+  assert.equal(subscriptions.length, 2);
+  for (const check of subscriptions) {
+    assert.equal(check.ok, false);
+    assert.match(check.detail, /Settings → Subscriptions/);
   }
+  // Using just one provider must work too.
+  writeFileSync(
+    config.codexAuthFile,
+    JSON.stringify({ tokens: { access_token: "fixture-token" } }),
+  );
+  assert.deepEqual(await requiredFailures(), []);
+  imageAvailable = false;
+  assert.deepEqual(
+    (await requiredFailures()).map((check) => check.name),
+    ["Agent image"],
+  );
+  dockerAvailable = false;
+  assert.deepEqual(
+    (await requiredFailures()).map((check) => check.name),
+    ["Docker", "Agent image"],
+  );
 });
 
 test("fresh launcher profiles and child environments exclude ambient infrastructure credentials", () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-"));
-  try {
-    const c = loadLocal(root);
-    assert.equal(c.dataDir, resolve(root, ".local/workbench-data"));
-    assert.equal(c.executionDir, resolve(root, ".local/workbench-runtime"));
-    const env = localEnvironments(c, {
-      PATH: "/bin",
-      HOME: "/home/owner",
-      OPENAI_API_KEY: "paid",
-      GH_TOKEN: "github",
-      AWS_SECRET_ACCESS_KEY: "cloud",
-      DOCKER_HOST: "unix:///socket",
-    });
-    assert.equal(env.app.OPENAI_API_KEY, undefined);
-    assert.equal(env.worker.AWS_SECRET_ACCESS_KEY, undefined);
-    assert.equal(env.app.GH_TOKEN, undefined);
-    assert.equal(env.worker.DOCKER_HOST, "unix:///socket");
-    assert.equal(env.app.DOCKER_HOST, undefined);
-    for (const provider of ["codex", "claude"] as const) {
-      const args = loginArgs(c, provider, false).join(" ");
-      assert.ok(!args.includes("WORKER_TOKEN"));
-      assert.ok(!args.includes(c.executionDir));
-      assert.ok(args.includes(c.loginHome));
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-local-"));
+  const root = rootDir.path;
+  const c = loadLocal(root);
+  assert.equal(c.dataDir, resolve(root, ".local/workbench-data"));
+  assert.equal(c.executionDir, resolve(root, ".local/workbench-runtime"));
+  const env = localEnvironments(c, {
+    PATH: "/bin",
+    HOME: "/home/owner",
+    OPENAI_API_KEY: "paid",
+    GH_TOKEN: "github",
+    AWS_SECRET_ACCESS_KEY: "cloud",
+    DOCKER_HOST: "unix:///socket",
+  });
+  assert.equal(env.app.OPENAI_API_KEY, undefined);
+  assert.equal(env.worker.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(env.app.GH_TOKEN, undefined);
+  assert.equal(env.worker.DOCKER_HOST, "unix:///socket");
+  assert.equal(env.app.DOCKER_HOST, undefined);
+  for (const provider of ["codex", "claude"] as const) {
+    const args = loginArgs(c, provider, false).join(" ");
+    assert.ok(!args.includes("WORKER_TOKEN"));
+    assert.ok(!args.includes(c.executionDir));
+    assert.ok(args.includes(c.loginHome));
   }
 });
 test("provider homes cannot use a symlink to redirect credential adoption or writes", () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-auth-"));
-  try {
-    const source = resolve(root, "source.json"),
-      home = resolve(root, "home"),
-      outside = resolve(root, "outside");
-    mkdirSync(home);
-    mkdirSync(outside);
-    const original = {
-      tokens: { access_token: "fixture-token", account_id: "fixture-account" },
-      last_refresh: new Date(Date.now() - 10000).toISOString(),
-    };
-    writeFileSync(source, JSON.stringify(original));
-    writeFileSync(
-      resolve(outside, "auth.json"),
-      JSON.stringify({ ...original, last_refresh: new Date().toISOString() }),
-    );
-    symlinkSync(outside, resolve(home, ".codex"));
-    const config = {
-      root,
-      repositoryRoot: root,
-      image: "fixture",
-      codexAuthFile: source,
-    };
-    returnCredentials(config, "codex", home);
-    assert.equal(readFileSync(source, "utf8"), JSON.stringify(original));
-    assert.throws(
-      () => credentials(config, "codex", home),
-      /Unsafe provider credential path/,
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-auth-"));
+  const root = rootDir.path;
+  const source = resolve(root, "source.json"),
+    home = resolve(root, "home"),
+    outside = resolve(root, "outside");
+  mkdirSync(home);
+  mkdirSync(outside);
+  const original = {
+    tokens: { access_token: "fixture-token", account_id: "fixture-account" },
+    last_refresh: new Date(Date.now() - 10000).toISOString(),
+  };
+  writeFileSync(source, JSON.stringify(original));
+  writeFileSync(
+    resolve(outside, "auth.json"),
+    JSON.stringify({ ...original, last_refresh: new Date().toISOString() }),
+  );
+  symlinkSync(outside, resolve(home, ".codex"));
+  const config = {
+    root,
+    repositoryRoot: root,
+    image: "fixture",
+    codexAuthFile: source,
+  };
+  returnCredentials(config, "codex", home);
+  assert.equal(readFileSync(source, "utf8"), JSON.stringify(original));
+  assert.throws(
+    () => credentials(config, "codex", home),
+    /Unsafe provider credential path/,
+  );
 });
 test("development reload restarts only the service whose source graph changed", () => {
   const graph = (entry: string) => sourceGraph(resolve(entry));
@@ -144,23 +138,20 @@ test("development reload restarts only the service whose source graph changed", 
   assert.ok(!app.has(resolve("server/runtime.ts")));
   for (const shared of [app, worker])
     assert.ok(shared.has(resolve("shared/types.ts")));
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-graph-"));
-  try {
-    mkdirSync(resolve(root, "lib"));
-    writeFileSync(
-      resolve(root, "entry.ts"),
-      'import type { B } from "./lib/b.ts";\nconst c = await import("./c.ts");\nimport "node:fs";\n',
-    );
-    writeFileSync(resolve(root, "lib/b.ts"), 'export * from "../entry.ts";\n');
-    writeFileSync(resolve(root, "c.ts"), "export {};\n");
-    writeFileSync(resolve(root, "unused.ts"), "export {};\n");
-    assert.deepEqual(
-      [...sourceGraph(resolve(root, "entry.ts"))].sort(),
-      ["c.ts", "entry.ts", "lib/b.ts"].map((f) => resolve(root, f)).sort(),
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-graph-"));
+  const root = rootDir.path;
+  mkdirSync(resolve(root, "lib"));
+  writeFileSync(
+    resolve(root, "entry.ts"),
+    'import type { B } from "./lib/b.ts";\nconst c = await import("./c.ts");\nimport "node:fs";\n',
+  );
+  writeFileSync(resolve(root, "lib/b.ts"), 'export * from "../entry.ts";\n');
+  writeFileSync(resolve(root, "c.ts"), "export {};\n");
+  writeFileSync(resolve(root, "unused.ts"), "export {};\n");
+  assert.deepEqual(
+    [...sourceGraph(resolve(root, "entry.ts"))].sort(),
+    ["c.ts", "entry.ts", "lib/b.ts"].map((f) => resolve(root, f)).sort(),
+  );
 });
 test("the host follows origin/main only from a clean main checkout it can fast-forward", () => {
   const checkout = (patch: Partial<HostCheckout> = {}): HostCheckout => ({
@@ -318,49 +309,47 @@ test("the launcher opens the workspace with each platform's own browser opener",
 });
 
 test("the local launcher validates and forwards profile and shell container pids limits", () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-local-pids-"));
-  try {
-    const defaults = loadLocal(root, {});
-    const profile = readFileSync(defaults.envFile, "utf8");
-    const environments = (parent: NodeJS.ProcessEnv = {}) =>
-      localEnvironments(loadLocal(root, parent), parent);
-    assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "1024");
-    assert.equal(environments().app.CONTAINER_PIDS_LIMIT, undefined);
-    writeFileSync(defaults.envFile, profile + "\nCONTAINER_PIDS_LIMIT=2048\n");
-    assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "2048");
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-local-pids-"),
+  );
+  const root = rootDir.path;
+  const defaults = loadLocal(root, {});
+  const profile = readFileSync(defaults.envFile, "utf8");
+  const environments = (parent: NodeJS.ProcessEnv = {}) =>
+    localEnvironments(loadLocal(root, parent), parent);
+  assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "1024");
+  assert.equal(environments().app.CONTAINER_PIDS_LIMIT, undefined);
+  writeFileSync(defaults.envFile, profile + "\nCONTAINER_PIDS_LIMIT=2048\n");
+  assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "2048");
+  assert.equal(
+    environments({ CONTAINER_PIDS_LIMIT: "4096" }).worker.CONTAINER_PIDS_LIMIT,
+    "4096",
+  );
+  for (const value of [
+    "0",
+    "-1",
+    "1.5",
+    "NaN",
+    "Infinity",
+    "9007199254740992",
+    "bad",
+  ]) {
+    assert.throws(
+      () => environments({ CONTAINER_PIDS_LIMIT: value }),
+      /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
+    );
+    writeFileSync(
+      defaults.envFile,
+      profile + `\nCONTAINER_PIDS_LIMIT=${value}\n`,
+    );
+    assert.throws(
+      () => environments(),
+      /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
+    );
     assert.equal(
       environments({ CONTAINER_PIDS_LIMIT: "4096" }).worker
         .CONTAINER_PIDS_LIMIT,
       "4096",
     );
-    for (const value of [
-      "0",
-      "-1",
-      "1.5",
-      "NaN",
-      "Infinity",
-      "9007199254740992",
-      "bad",
-    ]) {
-      assert.throws(
-        () => environments({ CONTAINER_PIDS_LIMIT: value }),
-        /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
-      );
-      writeFileSync(
-        defaults.envFile,
-        profile + `\nCONTAINER_PIDS_LIMIT=${value}\n`,
-      );
-      assert.throws(
-        () => environments(),
-        /CONTAINER_PIDS_LIMIT must be a positive safe integer/,
-      );
-      assert.equal(
-        environments({ CONTAINER_PIDS_LIMIT: "4096" }).worker
-          .CONTAINER_PIDS_LIMIT,
-        "4096",
-      );
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
 });

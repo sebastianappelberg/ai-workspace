@@ -20,7 +20,7 @@ import {
   sealThumbprint,
   sealValue,
 } from "../docs/operations/check.mjs";
-import { open, outputKey, seal, sealKeyThumbprint } from "../web/seal.ts";
+import { open, outputKey, seal, sealKeyThumbprint } from "../contract/seal.ts";
 import { jobOutputs } from "../contract/runner-protocol.ts";
 
 const root = resolve(import.meta.dirname, "..");

@@ -1,14 +1,17 @@
+import { z } from "zod";
 import type { Entity } from "../contract/records.ts";
 import type { ConnectionTables } from "../contract/connections.ts";
 import type { Signal, TriggerKind, UntrustedPart } from "./signals.ts";
 export type Provider = "codex" | "claude";
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
-export interface Model {
-  harness: Provider;
-  model: string;
-  effort: Effort;
-}
+export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
+export const modelSchema = z.object({
+  harness: z.enum(["codex", "claude"]),
+  model: z.string().trim().max(200),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
+});
+export type Model = z.infer<typeof modelSchema>;
 interface Service {
   name: string;
   image: string;
@@ -56,23 +59,27 @@ export interface EnvironmentDefinition {
  * A definition's proof: setup and start in the session, then its test command
  * exactly as post-turn validation runs it.
  */
-export interface DefinitionValidation {
+export const definitionValidationSchema = z.object({
   /** Proof succeeded locally, but promoting this default needs owner Apply. */
-  proposal?: { id: string; artifactId: string };
+  proposal: z.object({ id: idSchema, artifactId: idSchema }).optional(),
   /** The owner's proof this record belongs to. */
-  id?: string;
-  status: "running" | "passed" | "failed" | "flagged";
+  id: z.string().max(100).optional(),
+  status: z.enum(["running", "passed", "failed", "flagged"]),
   /** The step that failed. */
-  step?: "setup" | "start" | "test";
-  exitCode?: number;
+  step: z.enum(["setup", "start", "test"]).optional(),
+  exitCode: z.number().int().optional(),
   /** The end of the failing step's output. */
-  output?: string;
+  output: z.string().max(5000).optional(),
   /** Why a definition whose test fails was saved anyway. */
-  reason?: string;
-  by?: "agent" | "owner";
-  revision?: string;
-  at: string;
-}
+  reason: z.string().max(1000).optional(),
+  by: z.enum(["agent", "owner"]).optional(),
+  revision: z
+    .string()
+    .regex(/^[0-9a-f]{7,64}$/)
+    .optional(),
+  at: z.string().max(100),
+});
+export type DefinitionValidation = z.infer<typeof definitionValidationSchema>;
 interface ProjectTuning {
   by: "agent" | "owner";
   at: string;
@@ -261,19 +268,28 @@ export interface Message extends Entity {
    */
   replyGeneration?: number;
 }
-export interface PreviewState {
-  status: "none" | "starting" | "ready" | "failed";
+export const previewStateSchema = z.object({
+  status: z.enum(["none", "starting", "ready", "failed"]),
   /** Identifies one start, including restarts within the same generation. */
-  attempt?: string;
-  error?: string;
-}
-export interface StartupTiming {
-  startedAt: string;
+  attempt: z.string().max(100).optional(),
+  error: z.string().max(5000).optional(),
+});
+export type PreviewState = z.infer<typeof previewStateSchema>;
+export const startupTimingSchema = z.object({
+  startedAt: z.string().datetime(),
   /** Start milestones, measured from preparation (parallel steps can overlap). */
-  steps: { name: string; elapsedMs: number }[];
-  workspaceMs?: number;
-  previewMs?: number;
-}
+  steps: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        elapsedMs: z.number().nonnegative(),
+      }),
+    )
+    .max(40),
+  workspaceMs: z.number().nonnegative().optional(),
+  previewMs: z.number().nonnegative().optional(),
+});
+export type StartupTiming = z.infer<typeof startupTimingSchema>;
 /**
  * How a session follows its repository's default branch (server/follow-machine.ts).
  * The application records what the worker reported at the last safe point.
@@ -428,69 +444,84 @@ export interface RepositoryCreation extends Entity, RepositoryCreationState {
   leaseToken?: string;
   leaseExpiresAt?: string;
 }
+const tokens = z.number().int().nonnegative().max(1e12);
 /** Tokens a harness reported, in one shape for both providers. */
-export interface TokenUsage {
+export const tokenUsageSchema = z.object({
   /** Prompt tokens neither read from nor written to the prompt cache. */
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
+  input: tokens,
+  cacheRead: tokens,
+  cacheWrite: tokens,
   /** Includes reasoning tokens. */
-  output: number;
-  reasoning: number;
+  output: tokens,
+  reasoning: tokens,
   /** Model requests, when the harness reports them. */
-  calls?: number;
+  calls: tokens.optional(),
   /** The largest prompt of a single request. */
-  peakContext?: number;
+  peakContext: tokens.optional(),
   /** The last request's prompt: how full the conversation ended. */
-  closing?: number;
+  closing: tokens.optional(),
   /** The first request's prompt and how much of it the cache served. */
-  opening?: { prompt: number; cacheRead: number };
-}
+  opening: z.object({ prompt: tokens, cacheRead: tokens }).optional(),
+});
+export type TokenUsage = z.infer<typeof tokenUsageSchema>;
 /** Why a turn began a new native conversation in a continuing session. */
-export type FreshReason =
-  "merged" | "provider" | "cold" | "build" | "recovered" | "repair";
-export interface ExecutionContext {
-  /** Size of /context/context.json. */
-  bytes: number;
-  promptBytes: number;
-  /** Continued the provider's native conversation instead of starting fresh. */
-  resumed: boolean;
-  /** Why a continuing session started a new conversation here. */
-  freshStart?: FreshReason;
-  messages: number;
-  artifacts: number;
-  /** context.json's top-level sections, largest first. */
-  sections?: ContextPart[];
-  /** context.json's largest single items, such as one artifact. */
-  largest?: ContextPart[];
-  /** What the native conversation held after the run, from the harness's log. */
-  conversation?: ConversationLog;
-}
-/** One source of a conversation's tokens, before this run or during it. */
-export interface ConversationPart {
-  name: string;
-  when: "earlier" | "current";
-  /** Estimated tokens. */
-  tokens: number;
-  items: number;
-}
-export interface ConversationLog {
-  /** The harness system prompt sent with every request, when its log has it. */
-  system?: number;
-  parts: ConversationPart[];
-  /** The largest single items, such as one tool result. */
-  largest: { name: string; when: "earlier" | "current"; tokens: number }[];
-  /** The harness compacted the conversation; only what followed is counted. */
-  compacted?: boolean;
-  /** Compactions during this turn, and the context size before the latest. */
-  compaction?: { count: number; preTokens?: number };
-}
-export interface ContextPart {
-  name: string;
-  bytes: number;
+export const freshReasonSchema = z.enum([
+  "merged",
+  "provider",
+  "cold",
+  "build",
+  "recovered",
+  "repair",
+]);
+export type FreshReason = z.infer<typeof freshReasonSchema>;
+const contextPartSchema = z.object({
+  name: z.string().max(300),
+  bytes: tokens,
   /** Tool calls that returned these bytes. */
-  calls?: number;
-}
+  calls: tokens.optional(),
+});
+export type ContextPart = z.infer<typeof contextPartSchema>;
+const conversationItem = z.object({
+  name: z.string().max(300),
+  when: z.enum(["earlier", "current"]),
+  /** Estimated tokens. */
+  tokens,
+});
+/** One source of a conversation's tokens, before this run or during it. */
+const conversationPartSchema = conversationItem.extend({ items: tokens });
+export type ConversationPart = z.infer<typeof conversationPartSchema>;
+const conversationLogSchema = z.object({
+  /** The harness system prompt sent with every request, when its log has it. */
+  system: tokens.optional(),
+  parts: z.array(conversationPartSchema).max(100),
+  /** The largest single items, such as one tool result. */
+  largest: z.array(conversationItem).max(20),
+  /** The harness compacted the conversation; only what followed is counted. */
+  compacted: z.boolean().optional(),
+  /** Compactions during this turn, and the context size before the latest. */
+  compaction: z
+    .object({ count: tokens, preTokens: tokens.optional() })
+    .optional(),
+});
+export type ConversationLog = z.infer<typeof conversationLogSchema>;
+export const executionContextSchema = z.object({
+  /** Size of /context/context.json. */
+  bytes: tokens,
+  promptBytes: tokens,
+  /** Continued the provider's native conversation instead of starting fresh. */
+  resumed: z.boolean(),
+  /** Why a continuing session started a new conversation here. */
+  freshStart: freshReasonSchema.optional(),
+  messages: tokens,
+  artifacts: tokens,
+  /** context.json's top-level sections, largest first. */
+  sections: z.array(contextPartSchema).max(50).optional(),
+  /** context.json's largest single items, such as one artifact. */
+  largest: z.array(contextPartSchema).max(50).optional(),
+  /** What the native conversation held after the run, from the harness's log. */
+  conversation: conversationLogSchema.optional(),
+});
+export type ExecutionContext = z.infer<typeof executionContextSchema>;
 export type ActivityKind =
   "thinking" | "message" | "tool" | "output" | "error" | "event";
 /** One harness stream event, as the agent reported it while working. */

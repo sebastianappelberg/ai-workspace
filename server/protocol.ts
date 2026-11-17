@@ -8,9 +8,8 @@ import {
   artifactWriteSchema,
   systemArtifactSchema,
 } from "../shared/artifacts.ts";
+import { branchNameSchema, definitionSchema } from "./validation.ts";
 import {
-  branchNameSchema,
-  definitionSchema,
   definitionValidationSchema,
   executionContextSchema,
   freshReasonSchema,
@@ -18,7 +17,7 @@ import {
   previewStateSchema,
   startupTimingSchema,
   tokenUsageSchema,
-} from "./validation.ts";
+} from "../shared/types.ts";
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";

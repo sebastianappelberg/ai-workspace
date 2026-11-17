@@ -3,10 +3,9 @@ import assert from "node:assert/strict";
 import {
   readFileSync,
   readdirSync,
-  mkdtempSync,
   mkdirSync,
   writeFileSync,
-  rmSync,
+  mkdtempDisposableSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -86,59 +85,58 @@ test("workspace UI colors come only from the theme", () => {
 });
 
 test("theme checks cover nested components, stylesheets, modern colors and variable references", () => {
-  const root = mkdtempSync(resolve(tmpdir(), "workbench-theme-check-"));
-  try {
-    mkdirSync(resolve(root, "web/nested"), { recursive: true });
-    writeFileSync(resolve(root, "index.html"), "");
-    writeFileSync(
-      resolve(root, "web/nested/style.css"),
-      ".a { color: oklch(70% 0.2 10); background: var(--typo); }",
-    );
-    writeFileSync(
-      resolve(root, "web/nested/Component.tsx"),
-      'const style = { color: "var(--missing)" };',
-    );
-    writeFileSync(
-      resolve(root, "web/nested/icon.svg"),
-      '<svg fill="color(display-p3 1 0 0)"/>',
-    );
-    const errors = themeViolations(root);
-    assert.equal(errors.length, 4);
-    assert.ok(
-      errors.some((e) => e.includes("style.css:1") && e.includes("oklch")),
-    );
-    assert.ok(errors.some((e) => e.includes("--typo")));
-    assert.ok(
-      errors.some(
-        (e) => e.includes("Component.tsx:1") && e.includes("--missing"),
-      ),
-    );
-    assert.ok(errors.some((e) => e.includes("icon.svg:1")));
-    writeFileSync(
-      resolve(root, "web/nested/style.css"),
-      ".a { color: var(--ink); background: var(--surface); }",
-    );
-    writeFileSync(
-      resolve(root, "web/nested/Component.tsx"),
-      'const style = { color: "var(--accent)" };',
-    );
-    writeFileSync(
-      resolve(root, "web/nested/icon.svg"),
-      '<svg fill="var(--ink)"/>',
-    );
-    assert.deepEqual(themeViolations(root), []);
-    writeFileSync(
-      resolve(root, "web/nested/style.css"),
-      ".a { color: rebeccapurple; }",
-    );
-    writeFileSync(
-      resolve(root, "web/nested/Component.tsx"),
-      'const label = "red";',
-    );
-    assert.equal(themeViolations(root).length, 1);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-theme-check-"),
+  );
+  const root = rootDir.path;
+  mkdirSync(resolve(root, "web/nested"), { recursive: true });
+  writeFileSync(resolve(root, "index.html"), "");
+  writeFileSync(
+    resolve(root, "web/nested/style.css"),
+    ".a { color: oklch(70% 0.2 10); background: var(--typo); }",
+  );
+  writeFileSync(
+    resolve(root, "web/nested/Component.tsx"),
+    'const style = { color: "var(--missing)" };',
+  );
+  writeFileSync(
+    resolve(root, "web/nested/icon.svg"),
+    '<svg fill="color(display-p3 1 0 0)"/>',
+  );
+  const errors = themeViolations(root);
+  assert.equal(errors.length, 4);
+  assert.ok(
+    errors.some((e) => e.includes("style.css:1") && e.includes("oklch")),
+  );
+  assert.ok(errors.some((e) => e.includes("--typo")));
+  assert.ok(
+    errors.some(
+      (e) => e.includes("Component.tsx:1") && e.includes("--missing"),
+    ),
+  );
+  assert.ok(errors.some((e) => e.includes("icon.svg:1")));
+  writeFileSync(
+    resolve(root, "web/nested/style.css"),
+    ".a { color: var(--ink); background: var(--surface); }",
+  );
+  writeFileSync(
+    resolve(root, "web/nested/Component.tsx"),
+    'const style = { color: "var(--accent)" };',
+  );
+  writeFileSync(
+    resolve(root, "web/nested/icon.svg"),
+    '<svg fill="var(--ink)"/>',
+  );
+  assert.deepEqual(themeViolations(root), []);
+  writeFileSync(
+    resolve(root, "web/nested/style.css"),
+    ".a { color: rebeccapurple; }",
+  );
+  writeFileSync(
+    resolve(root, "web/nested/Component.tsx"),
+    'const label = "red";',
+  );
+  assert.equal(themeViolations(root).length, 1);
 });
 
 test("default palettes keep text readable", () => {

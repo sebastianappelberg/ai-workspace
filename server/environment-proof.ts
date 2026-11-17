@@ -8,7 +8,8 @@ import type {
   Session,
 } from "../shared/types.ts";
 import type { RuntimeState, ValidationRun } from "./runtime.ts";
-import { canonicalJson, definitionSchema } from "./validation.ts";
+import { definitionSchema } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 /** Fix rounds after the agent finishes, before the turn ends asking the owner. */
 export const maxFixRounds = 2;
 /** Failed definition proofs per turn before the agent must flag or stop. */

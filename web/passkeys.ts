@@ -15,19 +15,9 @@ import {
   itemOperation,
   type ConnectionApprovalView,
 } from "../contract/operations.ts";
-import { sha256 } from "./seal.ts";
+import { b64u, fromB64u, sha256 } from "../contract/seal.ts";
 import { accessStatement, type AccessScope } from "../contract/access.ts";
 
-const b64u = (value: ArrayBuffer | Uint8Array) => {
-  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-  let text = "";
-  for (const byte of bytes) text += String.fromCharCode(byte);
-  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
-const fromB64u = (value: string) =>
-  Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
-    c.charCodeAt(0),
-  );
 export const passkeysSupported = () =>
   typeof window !== "undefined" &&
   !!window.PublicKeyCredential &&

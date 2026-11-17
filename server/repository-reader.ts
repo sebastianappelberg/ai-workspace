@@ -9,7 +9,7 @@ import {
   remoteGitError,
 } from "./git-credentials.ts";
 import { redact } from "../contract/redact.ts";
-import { canonicalJson } from "./validation.ts";
+import { canonicalJson } from "../contract/approvals.ts";
 import {
   codeQuerySchema,
   repositoryReadOperationSchema,
