@@ -45,6 +45,7 @@ store.put("settings", {
     claude: { harness: "claude", model: "fixture-claude", effort: "high" },
   },
   review: { harness: "claude", model: "fixture-review", effort: "high" },
+  automation: { harness: "codex", model: "fixture-codex", effort: "high" },
 });
 store.put("harnesses", {
   id: "codex",

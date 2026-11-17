@@ -1,4 +1,5 @@
-import test from "node:test";
+import { OperationsData } from "../server/connections/data.ts";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -29,10 +30,10 @@ import {
 } from "../shared/types.ts";
 import type { OperationOutcome } from "../server/operations.ts";
 import type { Config } from "../server/auth.ts";
-import { config, configured, model } from "./fixtures.ts";
+import { config, configured, model, closeAfterTest } from "./fixtures.ts";
 const ownerCookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-function setup() {
-  const domain = new Domain(new Store()),
+function setup(t: TestContext) {
+  const domain = new Domain(closeAfterTest(t, new Store())),
     store = configured(domain.store),
     project = domain.createProject("local-owner", "Test"),
     session = domain.createSession("local-owner", {
@@ -68,7 +69,16 @@ function setup() {
       return { ok: true };
     },
   };
-  const app = createApp(store, config, gateway);
+  const operationsData = closeAfterTest(t, new OperationsData());
+  const app = createApp(
+    store,
+    config,
+    gateway,
+    undefined,
+    undefined,
+    fetch,
+    operationsData,
+  );
   // Plays the worker's part for claimed environment operations: each one
   // reaches `calls` and completes with what `operate` returns for it.
   const worker = {
@@ -135,8 +145,8 @@ function setup() {
     runOperations,
   };
 }
-test("Resume recovers an expired turn without a worker and diagnostics agree that its worker is offline", async () => {
-  const { store, domain, session, project, request } = setup();
+test("Resume recovers an expired turn without a worker and diagnostics agree that its worker is offline", async (t) => {
+  const { store, domain, session, project, request } = setup(t);
   try {
     const job = domain.claim()!;
     assert.equal(
@@ -187,8 +197,8 @@ test("Resume recovers an expired turn without a worker and diagnostics agree tha
   }
 });
 
-test("owner mutations require origin and worker routes require a distinct credential", async () => {
-  const { request } = setup();
+test("owner mutations require origin and worker routes require a distinct credential", async (t) => {
+  const { request } = setup(t);
   assert.equal(
     (
       await request(
@@ -213,8 +223,8 @@ test("owner mutations require origin and worker routes require a distinct creden
     200,
   );
 });
-test("cross-owner reads and writes are hidden, cross-project docs are rejected", async () => {
-  const { request, domain, session } = setup();
+test("cross-owner reads and writes are hidden, cross-project docs are rejected", async (t) => {
+  const { request, domain, session } = setup(t);
   const p = domain.createProject("other-owner", "Secret");
   const s = domain.createSession("other-owner", {
     projectId: p.id,
@@ -231,8 +241,8 @@ test("cross-owner reads and writes are hidden, cross-project docs are rejected",
     400,
   );
 });
-test("manual writes require handoff, and checkpoints fence editing periods", async () => {
-  const { request, session, calls, store } = setup();
+test("manual writes require handoff, and checkpoints fence editing periods", async (t) => {
+  const { request, session, calls, store } = setup(t);
   assert.equal(
     (
       await request(`/api/sessions/${session.id}/file`, "PUT", {
@@ -265,8 +275,8 @@ test("manual writes require handoff, and checkpoints fence editing periods", asy
   assert.equal(store.list("checkpoints", { sessionId: session.id }).length, 2);
   assert.equal(calls.filter((c) => c.op === "write").length, 1);
 });
-test("the read-only lock cannot close a held terminal, but can always be lifted", async () => {
-  const { request, session, store } = setup();
+test("the read-only lock cannot close a held terminal, but can always be lifted", async (t) => {
+  const { request, session, store } = setup(t);
   await request(`/api/sessions/${session.id}/control`, "POST");
   const lock = await request(`/api/sessions/${session.id}`, "PATCH", {
     readOnly: true,
@@ -293,8 +303,8 @@ test("the read-only lock cannot close a held terminal, but can always be lifted"
     200,
   );
 });
-test("taking manual control prepares the runtime before checkpointing and keeps setup errors visible", async () => {
-  const { request, session, calls, store, gateway } = setup();
+test("taking manual control prepares the runtime before checkpointing and keeps setup errors visible", async (t) => {
+  const { request, session, calls, store, gateway } = setup(t);
   try {
     const original = gateway.call.bind(gateway);
     gateway.call = async (op, s, e, input) => {
@@ -332,8 +342,8 @@ test("taking manual control prepares the runtime before checkpointing and keeps 
     store.close();
   }
 });
-test("preview tokens bind a session and port, expire, and use separate hosts", async () => {
-  const { request, session, store, app, runOperations } = setup();
+test("preview tokens bind a session and port, expire, and use separate hosts", async (t) => {
+  const { request, session, store, app, runOperations } = setup(t);
   await request(`/api/sessions/${session.id}/environment/prepare`, "POST");
   await runOperations();
   const r = await request(`/api/sessions/${session.id}/preview`, "POST", {
@@ -364,15 +374,15 @@ test("preview tokens bind a session and port, expire, and use separate hosts", a
   });
   assert.equal(previewAccess(store, session.id, 5173, kept), false);
 });
-test("development authentication never permits a preview to call workspace APIs", async () => {
-  const { app, session } = setup();
+test("development authentication never permits a preview to call workspace APIs", async (t) => {
+  const { app, session } = setup(t);
   const u = previewHost(config, session.id, 5173);
   u.pathname = "/api/state";
   const r = await app.request(u.toString());
   assert.ok([403, 404].includes(r.status));
 });
-test("environment schemas reject injected mounts, infrastructure variables and duplicate services", async () => {
-  const { request, project } = setup();
+test("environment schemas reject injected mounts, infrastructure variables and duplicate services", async (t) => {
+  const { request, project } = setup(t);
   for (const definition of [
     { ...defaultDefinition(), variables: { WORKER_TOKEN: "bad" } },
     {
@@ -416,8 +426,8 @@ test("environment schemas reject injected mounts, infrastructure variables and d
       400,
     );
 });
-test("only a leased writable agent turn saves an environment definition to its project", async () => {
-  const { request, domain, session, project, store } = setup();
+test("only a leased writable agent turn saves an environment definition to its project", async (t) => {
+  const { request, domain, session, project, store } = setup(t);
   const worker = { Authorization: "Bearer worker-test-secret" };
   const definition = {
     ...defaultDefinition(),
@@ -483,8 +493,8 @@ test("only a leased writable agent turn saves an environment definition to its p
   await evidence({ status: "ready", services: [] });
   assert.equal(store.require("environments", session.id).error, undefined);
 });
-test("paginated reads are bounded and session view never includes a lease", async () => {
-  const { request, domain, session } = setup();
+test("paginated reads are bounded and session view never includes a lease", async (t) => {
+  const { request, domain, session } = setup(t);
   const job = domain.claim()!;
   const r = await request(`/api/sessions/${session.id}`),
     body = await r.text();
@@ -494,8 +504,8 @@ test("paginated reads are bounded and session view never includes a lease", asyn
     400,
   );
 });
-test("review-and-fix APIs enforce ownership, writer locks, request deduplication and read-only mode", async () => {
-  const { request, domain, session, store } = setup();
+test("review-and-fix APIs enforce ownership, writer locks, request deduplication and read-only mode", async (t) => {
+  const { request, domain, session, store } = setup(t);
   const job = domain.claim()!;
   const path = `/api/sessions/${session.id}/review-fix`;
   assert.equal(
@@ -548,8 +558,8 @@ test("review-and-fix APIs enforce ownership, writer locks, request deduplication
   );
   assert.equal(store.list("deliveries").length, 0);
 });
-test("only an explicitly requested delivery can claim publication and stale reviews cannot publish", async () => {
-  const { request, domain, session, store } = setup();
+test("only an explicitly requested delivery can claim publication and stale reviews cannot publish", async (t) => {
+  const { request, domain, session, store } = setup(t);
   const j = domain.claim()!;
   domain.complete(j.execution.id, j.execution.leaseToken!, {
     status: "succeeded",
@@ -605,8 +615,8 @@ test("only an explicitly requested delivery can claim publication and stale revi
   const view = await (await request(`/api/sessions/${session.id}`)).json();
   assert.equal(view.delivery.leaseToken, undefined);
 });
-test("project documents keep immutable revisions and reject duplicate identities", async () => {
-  const { request, project } = setup();
+test("project documents keep immutable revisions and reject duplicate identities", async (t) => {
+  const { request, project } = setup(t);
   const document = {
     id: "document",
     name: "Notes",
@@ -650,8 +660,8 @@ test("project documents keep immutable revisions and reject duplicate identities
   );
 });
 
-test("manual turn modes control permissions through both owner APIs and never override the session lock", async () => {
-  const { store, project, request } = setup();
+test("manual turn modes control permissions through both owner APIs and never override the session lock", async (t) => {
+  const { store, project, request } = setup(t);
   try {
     const created = await request("/api/sessions", "POST", {
       projectId: project.id,
@@ -728,8 +738,8 @@ test("manual turn modes control permissions through both owner APIs and never ov
   }
 });
 
-test("only the authenticated worker reports quota; failed refreshes preserve snapshots and publish durable updates", async () => {
-  const { store, request } = setup();
+test("only the authenticated worker reports quota; failed refreshes preserve snapshots and publish durable updates", async (t) => {
+  const { store, request } = setup(t);
   const checkedAt = "2026-10-06T09:00:00.000Z";
   const report = {
     provider: "codex",
@@ -809,8 +819,8 @@ test("only the authenticated worker reports quota; failed refreshes preserve sna
   }
 });
 
-test("release continues queued work without a separate resume, and PR summary updates do not publish unreviewed code", async () => {
-  const { request, domain, store, session } = setup();
+test("release continues queued work without a separate resume, and PR summary updates do not publish unreviewed code", async (t) => {
+  const { request, domain, store, session } = setup(t);
   const initial = domain.claim()!;
   domain.complete(initial.execution.id, initial.execution.leaseToken!, {
     status: "succeeded",
@@ -885,7 +895,7 @@ test("release continues queued work without a separate resume, and PR summary up
   );
 });
 
-test("releasing manual control checkpoints and resumes queued work without refreshing an unprepared preview", async () => {
+test("releasing manual control checkpoints and resumes queued work without refreshing an unprepared preview", async (t) => {
   for (const status of [
     "new",
     "failed",
@@ -893,7 +903,7 @@ test("releasing manual control checkpoints and resumes queued work without refre
     "preparing",
     "ready",
   ] as const) {
-    const { request, domain, store, session, calls } = setup();
+    const { request, domain, store, session, calls } = setup(t);
     try {
       const initial = domain.claim()!;
       domain.complete(initial.execution.id, initial.execution.leaseToken!, {
@@ -949,7 +959,7 @@ test("releasing manual control checkpoints and resumes queued work without refre
   }
 });
 
-test("a failed preview rebuild never traps a session in manual control, but a conflict still stops the release", async () => {
+test("a failed preview rebuild never traps a session in manual control, but a conflict still stops the release", async (t) => {
   for (const failure of [
     new DomainError(
       "Preview rebuild failed:\nError response from daemon: No such container",
@@ -959,7 +969,7 @@ test("a failed preview rebuild never traps a session in manual control, but a co
       409,
     ),
   ]) {
-    const { request, domain, store, session, gateway } = setup();
+    const { request, domain, store, session, gateway } = setup(t);
     try {
       const initial = domain.claim()!;
       domain.complete(initial.execution.id, initial.execution.leaseToken!, {
@@ -1006,8 +1016,8 @@ test("a failed preview rebuild never traps a session in manual control, but a co
     }
   }
 });
-test("explicit preview refresh reaches the worker and rejects active execution", async () => {
-  const { request, domain, session, calls, runOperations } = setup();
+test("explicit preview refresh reaches the worker and rejects active execution", async (t) => {
+  const { request, domain, session, calls, runOperations } = setup(t);
   const job = domain.claim()!;
   assert.equal(
     (await request(`/api/sessions/${session.id}/environment/refresh`, "POST"))
@@ -1034,8 +1044,8 @@ test("explicit preview refresh reaches the worker and rejects active execution",
   assert.equal(calls.at(-1)!.input.force, true);
 });
 
-test("prepare waits for agent and delivery writers but stays available under manual control", async () => {
-  const { request, store, session } = setup();
+test("prepare waits for agent and delivery writers but stays available under manual control", async (t) => {
+  const { request, store, session } = setup(t);
   const path = `/api/sessions/${session.id}/environment/prepare`;
   const claimed = store.require("sessions", session.id);
   for (const writer of ["agent", "delivery"] as const) {
@@ -1054,8 +1064,8 @@ test("prepare waits for agent and delivery writers but stays available under man
   assert.equal(store.require("environments", session.id).status, "preparing");
 });
 
-test("publication renews its lease, and PR summary updates never change delivery status or writer", async () => {
-  const { request, domain, session, store } = setup();
+test("publication renews its lease, and PR summary updates never change delivery status or writer", async (t) => {
+  const { request, domain, session, store } = setup(t);
   const worker = { Authorization: "Bearer worker-test-secret" };
   const j = domain.claim()!;
   domain.complete(j.execution.id, j.execution.leaseToken!, {
@@ -1130,8 +1140,8 @@ test("publication renews its lease, and PR summary updates never change delivery
   );
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
 });
-test("new sessions start with the model of the configured default provider", async () => {
-  const { request, store, project } = setup();
+test("new sessions start with the model of the configured default provider", async (t) => {
+  const { request, store, project } = setup(t);
   store.put("settings", {
     ...store.require("settings", "settings"),
     providers: {
@@ -1170,8 +1180,56 @@ test("new sessions start with the model of the configured default provider", asy
     400,
   );
 });
-test("archived sessions leave the workspace list, reject new turns and can be restored", async () => {
-  const { request, domain, session } = setup();
+
+test("automation settings round-trip independently and older settings clients preserve them", async (t) => {
+  const { request, store } = setup(t);
+  const before = store.require("settings", "settings");
+  const automation = {
+    harness: "claude",
+    model: "automation-model",
+    effort: "max",
+  };
+  const body = {
+    providers: before.providers,
+    review: before.review,
+    capacity: before.capacity,
+  };
+  assert.equal(
+    (await request("/api/settings", "PATCH", { ...body, automation })).status,
+    200,
+  );
+  assert.deepEqual(
+    store.require("settings", "settings").automation,
+    automation,
+  );
+  assert.equal(
+    (
+      await request("/api/settings", "PATCH", {
+        ...body,
+        defaultProvider: "claude",
+      })
+    ).status,
+    200,
+  );
+  const state = await (await request("/api/state")).json();
+  assert.deepEqual(state.settings.automation, automation);
+  assert.deepEqual(state.settings.providers, before.providers);
+  assert.deepEqual(state.settings.review, before.review);
+  for (const bad of [
+    { ...automation, harness: "unknown" },
+    { ...automation, effort: "ultra" },
+    { ...automation, model: 42 },
+    null,
+  ])
+    assert.equal(
+      (await request("/api/settings", "PATCH", { ...body, automation: bad }))
+        .status,
+      400,
+    );
+});
+
+test("archived sessions leave the workspace list, reject new turns and can be restored", async (t) => {
+  const { request, domain, session } = setup(t);
   const path = `/api/sessions/${session.id}`;
   const job = domain.claim()!;
   assert.equal((await request(path + "/archive", "POST")).status, 409);
@@ -1211,8 +1269,8 @@ test("archived sessions leave the workspace list, reject new turns and can be re
   );
   assert.deepEqual(await (await request("/api/sessions/archived")).json(), []);
 });
-test("a project's sessions list only its own, filtered by archived", async () => {
-  const { request, domain, store, project, session } = setup();
+test("a project's sessions list only its own, filtered by archived", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   domain.complete(
     domain.claim()!.execution.id,
     store.list("executions", { sessionId: session.id, limit: 5 }).at(-1)!
@@ -1246,8 +1304,8 @@ test("a project's sessions list only its own, filtered by archived", async () =>
   assert.deepEqual(await ids("?archived=false"), [session.id]);
   assert.deepEqual(await ids("?archived=true"), []);
 });
-test("archived projects hide their sessions, reject new work and restore them unchanged", async () => {
-  const { request, domain, store, project, session } = setup();
+test("archived projects hide their sessions, reject new work and restore them unchanged", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   const path = `/api/projects/${project.id}`;
   const job = domain.claim()!;
   assert.equal((await request(path + "/archive", "POST")).status, 409);
@@ -1324,8 +1382,8 @@ test("archived projects hide their sessions, reject new work and restore them un
     [other.id],
   );
 });
-test("workers record plans but no longer diffs, and the view lists each result once", async () => {
-  const { request, domain, session } = setup();
+test("workers record plans but no longer diffs, and the view lists each result once", async (t) => {
+  const { request, domain, session } = setup(t);
   const job = domain.claim()!;
   const evidence = (artifact: object) =>
     request(
@@ -1376,8 +1434,8 @@ test("workers record plans but no longer diffs, and the view lists each result o
     ],
   );
 });
-test("preview owner credentials are redacted from stored evidence and diagnostics", async () => {
-  const { request, domain, store, project, session } = setup();
+test("preview owner credentials are redacted from stored evidence and diagnostics", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   const job = domain.claim()!;
   const credential = previewOwnerToken(config.workerToken!, session.id);
   const content = [
@@ -1424,8 +1482,8 @@ test("preview owner credentials are redacted from stored evidence and diagnostic
     check(await response.text());
   }
 });
-test("harness activity is recorded in order, redacted, bounded and readable only within its session", async () => {
-  const { request, domain, store, project, session } = setup();
+test("harness activity is recorded in order, redacted, bounded and readable only within its session", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   const job = domain.claim()!;
   const worker = { Authorization: "Bearer worker-test-secret" };
   const heartbeat = (activity: unknown[]) =>
@@ -1501,8 +1559,8 @@ test("harness activity is recorded in order, redacted, bounded and readable only
     5000,
   );
 });
-test("local development trusts the launcher's owner cookie, never a localhost Host header", async () => {
-  const { app } = setup();
+test("local development trusts the launcher's owner cookie, never a localhost Host header", async (t) => {
+  const { app } = setup(t);
   const state = (headers: Record<string, string> = {}) =>
     app.request(config.origin + "/api/state", { headers });
   assert.equal((await state({ host: "localhost:3080" })).status, 401);
@@ -1546,8 +1604,8 @@ test("local development trusts the launcher's owner cookie, never a localhost Ho
   assert.equal((await state({ cookie: cookie.split(";")[0] })).status, 200);
   assert.equal((await app.request(url)).status, 403);
 });
-test("inside a workbench preview, the enclosing workbench's owner header signs in", async () => {
-  const { store } = setup();
+test("inside a workbench preview, the enclosing workbench's owner header signs in", async (t) => {
+  const { store } = setup(t);
   const vouched = createApp(store, {
     ...config,
     previewOwner: "session-owner",
@@ -1608,7 +1666,7 @@ test("inside a workbench preview, the enclosing workbench's owner header signs i
     true,
   );
   // Without an enclosing workbench the header means nothing.
-  const { app } = setup();
+  const { app } = setup(t);
   assert.equal(
     (
       await app.request(config.origin + "/api/state", {
@@ -1618,8 +1676,8 @@ test("inside a workbench preview, the enclosing workbench's owner header signs i
     401,
   );
 });
-test("open in tab sends the owner through the workbench to the session's own address", async () => {
-  const { store, session, request } = setup();
+test("open in tab sends the owner through the workbench to the session's own address", async (t) => {
+  const { store, session, request } = setup(t);
   const home = `http://s-${session.id}.localhost:41000`;
   store.put("environments", {
     ...store.require("environments", session.id),
@@ -1698,8 +1756,8 @@ test("open in tab sends the owner through the workbench to the session's own add
     "visitor",
   );
 });
-test("hosted preview tabs and shares use the HTTPS gateway even with local engine addresses", async () => {
-  const { store, session, gateway } = setup();
+test("hosted preview tabs and shares use the HTTPS gateway even with local engine addresses", async (t) => {
+  const { store, session, gateway } = setup(t);
   const hosted: Config = {
     ...config,
     origin: "https://work.example.com",
@@ -1774,9 +1832,9 @@ test("hosted preview tabs and shares use the HTTPS gateway even with local engin
   );
 });
 
-test("project data and the container engine are owner settings agents cannot change", async () => {
+test("project data and the container engine are owner settings agents cannot change", async (t) => {
   const { request, domain, session, project, store, calls, runOperations } =
-    setup();
+    setup(t);
   const worker = { Authorization: "Bearer worker-test-secret" };
   assert.equal(
     (
@@ -1882,8 +1940,8 @@ test("project data and the container engine are owner settings agents cannot cha
   );
   assert.equal(store.require("environments", session.id).status, "ready");
 });
-test("the overview reports the launcher's latest update of its checkout", async () => {
-  const { request, store } = setup();
+test("the overview reports the launcher's latest update of its checkout", async (t) => {
+  const { request, store } = setup(t);
   assert.equal(
     (await (await request("/api/state")).json()).hostUpdate,
     undefined,
@@ -1914,8 +1972,8 @@ test("the preview gateway proxies only to published loopback or engine ports", (
   );
   assert.equal(previewTarget("http://127.0.0.1:41000/path", config), false);
 });
-test("the worker sees archive state and engine permission, and its storage report reaches diagnostics", async () => {
-  const { request, store, project, session } = setup();
+test("the worker sees archive state and engine permission, and its storage report reaches diagnostics", async (t) => {
+  const { request, store, project, session } = setup(t);
   const worker = { Authorization: "Bearer worker-test-secret" };
   store.put("projects", {
     ...store.require("projects", project.id),
@@ -1980,8 +2038,8 @@ test("the worker sees archive state and engine permission, and its storage repor
     "draining",
   );
 });
-test("files of a session that was never prepared explain why they are missing", async () => {
-  const { request, store, session } = setup();
+test("files of a session that was never prepared explain why they are missing", async (t) => {
+  const { request, store, session } = setup(t);
   const path = `/api/sessions/${session.id}`;
   for (const url of [path + "/files", path + "/file?path=README.md"]) {
     const response = await request(url);
@@ -1996,8 +2054,8 @@ test("files of a session that was never prepared explain why they are missing", 
   assert.equal((await request(path + "/file?path=README.md")).status, 200);
 });
 
-test("preview readiness is reported separately and only the current worker start can update it", async () => {
-  const { store, session, request, domain } = setup();
+test("preview readiness is reported separately and only the current worker start can update it", async (t) => {
+  const { store, session, request, domain } = setup(t);
   const environment = store.require("environments", session.id);
   store.put("environments", {
     ...environment,
@@ -2066,8 +2124,8 @@ test("preview readiness is reported separately and only the current worker start
   );
   store.close();
 });
-test("the worker names new sessions after their opening request unless the owner renamed them", async () => {
-  const { request, domain, project, session } = setup();
+test("the worker names new sessions after their opening request unless the owner renamed them", async (t) => {
+  const { request, domain, project, session } = setup(t);
   const worker = { Authorization: "Bearer worker-test-secret" };
   const renamed = domain.createSession("local-owner", {
     projectId: project.id,
@@ -2128,8 +2186,8 @@ test("the worker names new sessions after their opening request unless the owner
   );
 });
 
-test("owner edits settle a project's definition and re-tuning hands it back to the next Build turn", async () => {
-  const { request, store, project } = setup();
+test("owner edits settle a project's definition and re-tuning hands it back to the next Build turn", async (t) => {
+  const { request, store, project } = setup(t);
   assert.equal(store.require("projects", project.id).tuned, undefined);
   // Saving other settings with the same definition does not settle it.
   await request(`/api/projects/${project.id}`, "PATCH", {
@@ -2149,7 +2207,7 @@ test("owner edits settle a project's definition and re-tuning hands it back to t
     "npm run dev",
   );
 });
-test("an owner's save reaches the project only once it proves itself; a failure starts a fix turn and a flagged save is recorded", async () => {
+test("an owner's save reaches the project only once it proves itself; a failure starts a fix turn and a flagged save is recorded", async (t) => {
   const {
     request,
     domain,
@@ -2159,7 +2217,7 @@ test("an owner's save reaches the project only once it proves itself; a failure 
     worker,
     calls,
     runOperations,
-  } = setup();
+  } = setup(t);
   try {
     const job = domain.claim()!;
     domain.complete(job.execution.id, job.execution.leaseToken!, {
@@ -2263,8 +2321,8 @@ test("an owner's save reaches the project only once it proves itself; a failure 
     store.close();
   }
 });
-test("an agent's saved definition records its validation, and a turn whose validation it could not fix asks the owner", async () => {
-  const { request, domain, session, project, store } = setup();
+test("an agent's saved definition records its validation, and a turn whose validation it could not fix asks the owner", async (t) => {
+  const { request, domain, session, project, store } = setup(t);
   try {
     const worker = { Authorization: "Bearer worker-test-secret" };
     const discuss = domain.claim()!;
@@ -2342,9 +2400,9 @@ test("an agent's saved definition records its validation, and a turn whose valid
   }
 });
 
-test("an owner's proof holds the session: turns wait, environment changes are refused, and stale or superseded results save nothing", async () => {
+test("an owner's proof holds the session: turns wait, environment changes are refused, and stale or superseded results save nothing", async (t) => {
   const { request, domain, session, project, store, worker, runOperations } =
-    setup();
+    setup(t);
   try {
     const first = domain.claim()!;
     domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -2503,7 +2561,7 @@ test("an owner's proof holds the session: turns wait, environment changes are re
     store.close();
   }
 });
-test("under manual control, an owner's proof blocks every manual change until it finishes, and its result reports a changed checkout", async () => {
+test("under manual control, an owner's proof blocks every manual change until it finishes, and its result reports a changed checkout", async (t) => {
   const {
     request,
     domain,
@@ -2513,7 +2571,7 @@ test("under manual control, an owner's proof blocks every manual change until it
     gateway,
     worker,
     runOperations,
-  } = setup();
+  } = setup(t);
   try {
     const first = domain.claim()!;
     domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -2598,8 +2656,8 @@ test("under manual control, an owner's proof blocks every manual change until it
   }
 });
 
-test("Plan turns explicitly revise identities, reject stale writes, and deduplicate publication retries", async () => {
-  const { request, domain, store, session, project } = setup();
+test("Plan turns explicitly revise identities, reject stale writes, and deduplicate publication retries", async (t) => {
+  const { request, domain, store, session, project } = setup(t);
   const job = domain.claim()!;
   assert.equal(job.execution.editable, false);
   const headers = { Authorization: "Bearer worker-test-secret" };
@@ -2738,8 +2796,8 @@ test("Plan turns explicitly revise identities, reject stale writes, and deduplic
   assert.equal((await renameOnly.json()).artifact.name, "Extended plan");
 });
 
-test("artifact discovery pages past recent contents and reads complete exact versions within its session", async () => {
-  const { request, domain, store, session, project } = setup();
+test("artifact discovery pages past recent contents and reads complete exact versions within its session", async (t) => {
+  const { request, domain, store, session, project } = setup(t);
   const old = domain.artifact(session, {
     kind: "plan",
     name: "Older plan",
@@ -2820,15 +2878,16 @@ test("artifact discovery pages past recent contents and reads complete exact ver
   });
   assert.equal((await read({ action: "read", id: old.id })).status, 409);
 });
-test("session views stay small with large screenshots, whose content loads on demand", async () => {
-  const { request, domain, store, session } = setup();
-  const image = randomBytes(1_200_000);
-  // Six screenshots of about 1.6 MB each, every one with an older version.
-  const shots = Array.from({ length: 6 }, (_, i) => {
+test("session views stay small with large screenshots, whose content loads on demand", async (t) => {
+  const { request, domain, store, session } = setup(t);
+  // Each payload alone exceeds the 30 KB view budget. Two identities test
+  // ordering/version selection without storing megabytes of redundant images.
+  const image = randomBytes(48_000);
+  const shots = Array.from({ length: 2 }, (_, i) => {
     const first = domain.artifact(session, {
       kind: "screenshot",
       name: `Screen ${i}`,
-      content: randomBytes(1_200_000).toString("base64"),
+      content: randomBytes(48_000).toString("base64"),
       mime: "image/png",
     });
     return domain.artifact(session, {
@@ -2842,7 +2901,7 @@ test("session views stay small with large screenshots, whose content loads on de
   const attachment = domain.artifact(session, {
     kind: "attachment",
     name: "photo.png",
-    content: randomBytes(1_000_000).toString("base64"),
+    content: randomBytes(48_000).toString("base64"),
     mime: "image/png",
   });
   const long = domain.artifact(session, {
@@ -2903,7 +2962,7 @@ test("session views stay small with large screenshots, whose content loads on de
   // Pickers still list every version, without content.
   assert.equal(
     view.artifactIndex.filter((v: any) => v.kind === "screenshot").length,
-    12,
+    4,
   );
   assert.ok(view.artifactIndex.every((v: any) => !("content" in v)));
 
@@ -2965,8 +3024,8 @@ test("session views stay small with large screenshots, whose content loads on de
     image.toString("base64"),
   );
 });
-test("a running turn streams through the live route, and the event stream starts from now", async () => {
-  const { store, domain, session, project, request } = setup();
+test("a running turn streams through the live route, and the event stream starts from now", async (t) => {
+  const { store, domain, session, project, request } = setup(t);
   const job = domain.claim()!,
     id = job.execution.id;
   domain.heartbeat(id, job.execution.leaseToken!, "Writing", "Hello, world");
@@ -3015,8 +3074,8 @@ test("a running turn streams through the live route, and the event stream starts
   assert.doesNotMatch(text, /session\.created|message\.created/);
   await reader.cancel();
 });
-test("an authentication failure shows a notice until a later success, however many runs came before", async () => {
-  const { store, project, session, request } = setup();
+test("an authentication failure shows a notice until a later success, however many runs came before", async (t) => {
+  const { store, project, session, request } = setup(t);
   const run = (status: "succeeded" | "failed", error?: string) =>
     store.put("executions", {
       ...entity(),
@@ -3046,8 +3105,8 @@ test("an authentication failure shows a notice until a later success, however ma
   run("succeeded");
   assert.deepEqual(await notices(), []);
 });
-test("a turn's update notice commits with the follow report that moves the agent's baseline", async () => {
-  const { request, domain, store, project, session } = setup();
+test("a turn's update notice commits with the follow report that moves the agent's baseline", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
     repositories: [
@@ -3109,8 +3168,8 @@ test("a turn's update notice commits with the follow report that moves the agent
     main,
   );
 });
-test("claims carry the follow policy, and a follow report records upstream, the update checkpoints and invalidates reviews", async () => {
-  const { request, domain, store, project, session } = setup();
+test("claims carry the follow policy, and a follow report records upstream, the update checkpoints and invalidates reviews", async (t) => {
+  const { request, domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
     repositories: [
@@ -3188,8 +3247,8 @@ test("claims carry the follow policy, and a follow report records upstream, the 
   const d = store.all("deliveries", { sessionId: session.id })[0];
   assert.equal(d.reviewedRevision, undefined);
 });
-test("a draft PR's resolving step that ends without a question but leaves conflicts stays blocked, without an automatic retry", async () => {
-  const { domain, store, project, session } = setup();
+test("a draft PR's resolving step that ends without a question but leaves conflicts stays blocked, without an automatic retry", async (t) => {
+  const { domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
     repositories: [
@@ -3230,8 +3289,8 @@ test("a draft PR's resolving step that ends without a question but leaves confli
     0,
   );
 });
-test("an owner's own definition marks the session as tuned; returning to the project's clears it", async () => {
-  const { request, store, project, session } = setup();
+test("an owner's own definition marks the session as tuned; returning to the project's clears it", async (t) => {
+  const { request, store, project, session } = setup(t);
   const patch = (definition: object) =>
     request(`/api/sessions/${session.id}/environment`, "PATCH", { definition });
   const own = {
@@ -3254,8 +3313,8 @@ test("an owner's own definition marks the session as tuned; returning to the pro
     definitionHash(store.require("projects", project.id).definition),
   );
 });
-test("a draft PR with a conflicted update to main resolves it in a scoped step before its review", async () => {
-  const { domain, store, project, session } = setup();
+test("a draft PR with a conflicted update to main resolves it in a scoped step before its review", async (t) => {
+  const { domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
     repositories: [
@@ -3327,8 +3386,8 @@ test("a draft PR with a conflicted update to main resolves it in a scoped step b
   assert.equal(review.follow?.code, "skip");
 });
 
-test("automations: create, read, change, Run now and delete through the owner API", async () => {
-  const { store, project, request } = setup();
+test("automations: create, read, change, Run now and delete through the owner API", async (t) => {
+  const { store, project, request } = setup(t);
   try {
     const created = await request("/api/automations", "POST", {
       projectId: project.id,
@@ -3368,6 +3427,25 @@ test("automations: create, read, change, Run now and delete through the owner AP
       limits: { perDay: 2 },
     });
     assert.equal((await changed.json()).limits.perDay, 2);
+    const override = { ...model("claude"), effort: "max" };
+    const path = `/api/automations/${a.id}`;
+    assert.equal(
+      (await request(path, "PATCH", { action: { model: override } })).status,
+      200,
+    );
+    const kept = await request(path, "PATCH", {
+      action: { prompt: "Inspect again" },
+    });
+    assert.deepEqual((await kept.json()).action.model, override);
+    for (let i = 0; i < 2; i++) {
+      const cleared = await request(path, "PATCH", { action: { model: null } });
+      assert.equal(cleared.status, 200);
+      assert.ok(!("model" in (await cleared.json()).action));
+    }
+    assert.equal(
+      store.require("automations", a.id).action.prompt,
+      "Inspect again",
+    );
     const ran = await request(`/api/automations/${a.id}/run`, "POST", {
       requestId: "run-1",
     });
@@ -3405,8 +3483,8 @@ test("automations: create, read, change, Run now and delete through the owner AP
   }
 });
 
-test("an external signal from the worker raises once per key and starts matching automations", async () => {
-  const { store, project, app, request } = setup();
+test("an external signal from the worker raises once per key and starts matching automations", async (t) => {
+  const { store, project, app, request } = setup(t);
   try {
     const a = await (
       await request("/api/automations", "POST", {

@@ -8043,6 +8043,262 @@ test("automation: write one in the editor, Run now, and follow its run in the Ru
   await expect(runs.getByRole("list", { name: "Upcoming" })).toHaveCount(0);
 });
 
+test("automation: independent default is configured in Settings and inherited by new runs", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Model inheritance",
+        repositories: [
+          {
+            id: "repo",
+            name: "acme/models",
+            remote: "https://github.com/acme/models",
+          },
+        ],
+      },
+    })
+  ).json();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("tab", { name: "Automations", exact: true }).click();
+  const defaults = dialog.getByRole("region", {
+    name: "Default automation model",
+  });
+  await defaults
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await defaults
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-claude-fast");
+  await expect(
+    defaults.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+  await dialog.getByRole("button", { name: "Save settings" }).click();
+  await expect(dialog).toBeHidden();
+  const effective = {
+    harness: "claude",
+    model: "fixture-claude-fast",
+    effort: "low",
+  };
+  const state = await (await request.get("/api/state")).json();
+  expect(state.settings.automation).toEqual(effective);
+  expect(state.settings.providers.codex.model).toBe("fixture-codex");
+  expect(state.settings.defaultProvider).toBe("codex");
+  await page
+    .locator(".project-card", { hasText: "Model inheritance" })
+    .getByRole("button", { name: "Open Model inheritance" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const section = page.getByRole("region", {
+    name: "Automations",
+    exact: true,
+  });
+  await section.getByRole("button", { name: "New automation" }).click();
+  const editor = section.getByRole("form", { name: "New automation" });
+  await editor.getByLabel("Name", { exact: true }).fill("Inherited audit");
+  await editor
+    .getByLabel("Instructions for each run")
+    .fill("Inspect dependencies");
+  await expect(editor.getByLabel("Override model")).not.toBeChecked();
+  await expect(
+    editor.getByRole("region", { name: "Automation model" }),
+  ).toContainText("Claude · Haiku 4.5 · low");
+  await editor.getByRole("button", { name: "Create automation" }).click();
+  await expect(editor).toBeHidden();
+  const [saved] = await (
+    await request.get(`/api/automations?projectId=${project.id}`)
+  ).json();
+  expect(saved.action.model).toBeUndefined();
+  await section.getByRole("button", { name: "Run now" }).click();
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/runs?projectId=${project.id}`)).json())
+          .length,
+    )
+    .toBe(1);
+  const [run] = await (
+    await request.get(`/api/runs?projectId=${project.id}`)
+  ).json();
+  const session = await (
+    await request.get(`/api/sessions/${run.sessionId}`)
+  ).json();
+  expect(session.session.model).toEqual(effective);
+});
+
+test("automation: editor overrides persist across reload and clearing restores inheritance", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: {
+        name: "Override models",
+        repositories: [
+          {
+            id: "repo",
+            name: "acme/overrides",
+            remote: "https://github.com/acme/overrides",
+          },
+        ],
+      },
+    })
+  ).json();
+  const state = await (await request.get("/api/state")).json();
+  const inherited = {
+    harness: "claude",
+    model: "fixture-claude",
+    effort: "max",
+  };
+  await request.patch("/api/settings", {
+    headers,
+    data: { ...state.settings, automation: inherited },
+  });
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Override models" })
+    .getByRole("button", { name: "Open Override models" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const section = page.getByRole("region", {
+    name: "Automations",
+    exact: true,
+  });
+  await section.getByRole("button", { name: "New automation" }).click();
+  let editor = section.getByRole("form");
+  await editor.getByLabel("Name", { exact: true }).fill("Custom audit");
+  await editor
+    .getByLabel("Instructions for each run")
+    .fill("Audit dependencies");
+  await editor.getByLabel("Override model").check();
+  await editor
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("codex");
+  await editor
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-codex-fast");
+  await editor
+    .getByRole("combobox", { name: "Effort", exact: true })
+    .selectOption("medium");
+  await editor.getByRole("button", { name: "Create automation" }).click();
+  await expect(editor).toBeHidden();
+  const override = {
+    harness: "codex",
+    model: "fixture-codex-fast",
+    effort: "medium",
+  };
+  const [saved] = await (
+    await request.get(`/api/automations?projectId=${project.id}`)
+  ).json();
+  expect(saved.action.model).toEqual(override);
+  await page.reload();
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  editor = section.getByRole("form", { name: "Edit Custom audit" });
+  await expect(editor.getByLabel("Override model")).toBeChecked();
+  await expect(
+    editor.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("medium");
+  await editor
+    .getByLabel("Instructions for each run")
+    .fill("Audit more dependencies");
+  await editor.getByRole("button", { name: "Save automation" }).click();
+  await expect(editor).toBeHidden();
+  expect(
+    (
+      await (
+        await request.get(`/api/automations?projectId=${project.id}`)
+      ).json()
+    )[0].action.model,
+  ).toEqual(override);
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.getByLabel("Override model").uncheck();
+  await expect(
+    editor.getByRole("region", { name: "Automation model" }),
+  ).toContainText("Claude · Opus 4.6 · max");
+  await editor.getByRole("button", { name: "Save automation" }).click();
+  await expect(editor).toBeHidden();
+  expect(
+    (
+      await (
+        await request.get(`/api/automations?projectId=${project.id}`)
+      ).json()
+    )[0].action.model,
+  ).toBeUndefined();
+});
+
+test("automation: an override missing from the catalog stays visible and survives editing", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Saved model" },
+    })
+  ).json();
+  const selected = {
+    harness: "claude",
+    model: "saved-older-model",
+    effort: "max",
+  };
+  const automation = await (
+    await request.post("/api/automations", {
+      headers,
+      data: {
+        projectId: project.id,
+        name: "Saved selection",
+        trigger: { kind: "ops.check_down" },
+        action: { prompt: "Inspect", model: selected },
+      },
+    })
+  ).json();
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.harnesses = [];
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Saved model" })
+    .getByRole("button", { name: "Open Saved model" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const section = page.getByRole("region", {
+    name: "Automations",
+    exact: true,
+  });
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  const editor = section.getByRole("form", { name: "Edit Saved selection" });
+  const models = editor.getByRole("combobox", { name: "Model", exact: true });
+  await expect(models).toBeDisabled();
+  await expect(models.locator("option")).toHaveText([
+    "saved-older-model (saved selection)",
+  ]);
+  await editor.getByLabel("Instructions for each run").fill("Inspect again");
+  await editor.getByRole("button", { name: "Save automation" }).click();
+  await expect(editor).toBeHidden();
+  expect(
+    (
+      await (
+        await request.get(`/api/automations?projectId=${project.id}`)
+      ).json()
+    ).find((a: { id: string }) => a.id === automation.id).action.model,
+  ).toEqual(selected);
+});
+
 test("automation: Operations opens in one paint, with room between its sections", async ({
   baseURL,
   page,
@@ -8201,7 +8457,7 @@ test("automation: renaming one in the editor keeps what its trigger is filtered 
   await expect(
     editor.getByRole("group", { name: "Access on connections" }),
   ).toContainText("Only what's built in");
-  await expect(editor.getByLabel("Mode")).toHaveCount(0);
+  await expect(editor.getByLabel("Mode", { exact: true })).toHaveCount(0);
   await editor.getByLabel("Name").fill("Is it up");
   await editor.getByRole("button", { name: "Save automation" }).click();
   await expect(

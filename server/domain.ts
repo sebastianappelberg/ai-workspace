@@ -216,6 +216,11 @@ export class Domain {
             effort: "high",
           },
         },
+        automation: {
+          harness: "codex",
+          model: process.env.CODEX_MODEL || "",
+          effort: "high",
+        },
         review: {
           harness: "codex",
           model: process.env.CODEX_MODEL || "",
@@ -259,6 +264,7 @@ export class Domain {
         claude: fill(settings.providers.claude),
       },
       review: fill(settings.review),
+      automation: fill(settings.automation),
     };
     if (JSON.stringify(next) !== JSON.stringify(settings))
       this.store.put("settings", next);
@@ -266,6 +272,9 @@ export class Domain {
   defaultModel(): Model {
     const settings = this.store.require("settings", "settings");
     return settings.providers[settings.defaultProvider];
+  }
+  defaultAutomationModel(): Model {
+    return this.store.require("settings", "settings").automation;
   }
   // Turns that have not started never block archiving, so a session stuck in
   // the queue can always be put away; see held().

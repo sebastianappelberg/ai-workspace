@@ -1,5 +1,5 @@
 import { putResource } from "./resource-fixture.ts";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
@@ -19,12 +19,13 @@ import type { GitHubConnectionState } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import { signals } from "../server/signals.ts";
 import type { Job } from "../shared/types.ts";
-import { config, configured } from "./fixtures.ts";
+import { config, configured, closeAfterTest } from "./fixtures.ts";
 import { proposalLifetimeMs } from "../contract/approvals.ts";
+import { runnerProtocol } from "../contract/runner-protocol.ts";
 const owner = "local-owner";
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-function setup(github?: GitHubConnection) {
-  const domain = new Domain(new Store()),
+function setup(t: TestContext, github?: GitHubConnection) {
+  const domain = new Domain(closeAfterTest(t, new Store())),
     store = domain.store;
   store.put("settings", {
     ...configured(store).require("settings", "settings"),
@@ -47,7 +48,7 @@ function setup(github?: GitHubConnection) {
       return { ok: true };
     },
   };
-  const operationsData = new OperationsData();
+  const operationsData = closeAfterTest(t, new OperationsData());
   const app = createApp(
     store,
     config,
@@ -155,8 +156,8 @@ function setup(github?: GitHubConnection) {
     approve,
   };
 }
-test("each owner has one Workspace project that holds no repository and can't be archived", async () => {
-  const { domain, store, workspace, request } = setup();
+test("each owner has one Workspace project that holds no repository and can't be archived", async (t) => {
+  const { domain, store, workspace, request } = setup(t);
   assert.equal(domain.workspace(owner).id, workspace.id);
   assert.equal(workspace.scope, "workspace");
   assert.deepEqual(workspace.definition.ports, []);
@@ -190,8 +191,8 @@ test("each owner has one Workspace project that holds no repository and can't be
   assert.equal(renamed.status, 200);
   assert.equal(renamed.body.instructions, "Prefer Claude for UI work");
 });
-test("workspace turns read every project; Plan turns can't write and other sessions can't use the workspace tools", async () => {
-  const { turn, claimed, project, target, store, calls } = setup();
+test("workspace turns read every project; Plan turns can't write and other sessions can't use the workspace tools", async (t) => {
+  const { turn, claimed, project, target, store, calls } = setup(t);
   const { act, finish } = turn("What is running?", "plan");
   const state = await act("state");
   assert.equal(state.status, 200);
@@ -231,8 +232,8 @@ test("workspace turns read every project; Plan turns can't write and other sessi
   );
   assert.equal(r.status, 403);
 });
-test("workspace writes run through the owner's checks, record their origin, stay out of the Workspace and are limited per turn", async () => {
-  const { turn, claimed, project, target, workspace, store } = setup();
+test("workspace writes run through the owner's checks, record their origin, stay out of the Workspace and are limited per turn", async (t) => {
+  const { turn, claimed, project, target, workspace, store } = setup(t);
   const { act, job } = turn("Start the planner work");
   const started = await act("create_session", {
     projectId: project.id,
@@ -299,8 +300,8 @@ test("workspace writes run through the owner's checks, record their origin, stay
   });
   assert.equal(sixth.status, 429);
 });
-test("the owner undoes a workspace action, unless what it changed has changed since", async () => {
-  const { turn, project, request, store, approve } = setup();
+test("the owner undoes a workspace action, unless what it changed has changed since", async (t) => {
+  const { turn, project, request, store, approve } = setup(t);
   const { act, job } = turn("Tidy the garden instructions");
   const proposal = await act("update_project", {
     projectId: project.id,
@@ -361,8 +362,9 @@ test("the owner undoes a workspace action, unless what it changed has changed si
     409,
   );
 });
-test("follow-ups report back once, share one turn, can't chain, and stop when the workspace session is interrupted", async () => {
-  const { turn, claimed, project, workspace, store, domain } = setup();
+test("follow-ups report back once, share one turn, can't chain, and stop when the workspace session is interrupted", async (testContext) => {
+  const { turn, claimed, project, workspace, store, domain } =
+    setup(testContext);
   const { act, job, finish } = turn("Ask both sessions");
   const a = await act("create_session", {
     projectId: project.id,
@@ -444,8 +446,8 @@ test("follow-ups report back once, share one turn, can't chain, and stop when th
     0,
   );
 });
-test("each Ask Workspace question starts its own Workspace session about the session the owner was viewing", async () => {
-  const { request, target, workspace, store } = setup();
+test("each Ask Workspace question starts its own Workspace session about the session the owner was viewing", async (t) => {
+  const { request, target, workspace, store } = setup(t);
   const first = await request("/api/workspace/ask", "POST", {
     content: "Why is this preview blank?",
     focusSessionId: target.id,
@@ -494,8 +496,8 @@ test("each Ask Workspace question starts its own Workspace session about the ses
   assert.equal(discussed.mode, "plan");
   assert.equal(discussed.intent, "discuss");
 });
-test("workspace turns get their own prompt and a bounded view of the workspace, starting from the focused session", async () => {
-  const { domain, store, request, target } = setup();
+test("workspace turns get their own prompt and a bounded view of the workspace, starting from the focused session", async (t) => {
+  const { domain, store, request, target } = setup(t);
   for (let i = 0; i < 80; i++)
     domain.createSession(owner, {
       projectId: target.projectId,
@@ -555,8 +557,8 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
     /Workspace agent/,
   );
 });
-test("the Workspace delivers other sessions on the owner's request, never its own checkout or from a report", async () => {
-  const { domain, store, turn, claimed, workspace, request } = setup();
+test("the Workspace delivers other sessions on the owner's request, never its own checkout or from a report", async (t) => {
+  const { domain, store, turn, claimed, workspace, request } = setup(t);
   const shop = domain.createProject(owner, "Shop");
   store.put("projects", {
     ...shop,
@@ -654,8 +656,8 @@ test("the Workspace delivers other sessions on the owner's request, never its ow
     );
   assert.equal(store.list("deliveries", { projectId: workspace.id }).length, 0);
 });
-test("an applied Workspace proposal stays applied", async () => {
-  const { domain, store, request, target, workspace } = setup();
+test("an applied Workspace proposal stays applied", async (t) => {
+  const { domain, store, request, target, workspace } = setup(t);
   const ws = domain.createSession(owner, {
     projectId: workspace.id,
     prompt: "Can Garden use Docker?",
@@ -695,8 +697,8 @@ test("an applied Workspace proposal stays applied", async () => {
     409,
   );
 });
-test("environment actions run in the background but are refused, unrecorded, while the session is busy", async () => {
-  const { turn, claimed, target, store, calls } = setup();
+test("environment actions run in the background but are refused, unrecorded, while the session is busy", async (t) => {
+  const { turn, claimed, target, store, calls } = setup(t);
   const { act, job } = turn("Wake the garden");
   claimed(target.id);
   const busy = await act("sleep_environment", { sessionId: target.id });
@@ -708,8 +710,8 @@ test("environment actions run in the background but are refused, unrecorded, whi
   );
   assert.ok(!calls.some((c) => c.op === "sleep"));
 });
-test("a project the Workspace creates with only some fields keeps the rest, and later turns still start", async () => {
-  const { turn, store, approve } = setup();
+test("a project the Workspace creates with only some fields keeps the rest, and later turns still start", async (t) => {
+  const { turn, store, approve } = setup(t);
   const first = turn("Add a project called Stockholm philosophy");
   const creationProposal = await first.act("create_project", {
     name: "Stockholm philosophy",
@@ -738,8 +740,8 @@ test("a project the Workspace creates with only some fields keeps the rest, and 
   const { workspace } = await r.json();
   assert.ok(workspace.projects.some((x: any) => x.id === p.id));
 });
-test("workspace reads and context withhold credentials, including ones only their key identifies", async () => {
-  const { domain, store, turn, project, target } = setup();
+test("workspace reads and context withhold credentials, including ones only their key identifies", async (t) => {
+  const { domain, store, turn, project, target } = setup(t);
   const token = "ghp_" + "a".repeat(36);
   store.put("projects", {
     ...store.require("projects", project.id),
@@ -790,8 +792,8 @@ test("workspace reads and context withhold credentials, including ones only thei
     /hunter2|ghp_a/,
   );
 });
-test("a report-back turn can't continue a waiting merge or resume a delivery", async () => {
-  const { domain, store, turn, claimed, project } = setup();
+test("a report-back turn can't continue a waiting merge or resume a delivery", async (t) => {
+  const { domain, store, turn, claimed, project } = setup(t);
   const start = (prompt: string) => {
     const s = domain.createSession(owner, {
       projectId: project.id,
@@ -874,8 +876,8 @@ test("a report-back turn can't continue a waiting merge or resume a delivery", a
   );
   assert.equal(store.require("deliveries", "merge").status, "integrating");
 });
-test("a report-back turn can't wake a paused session whose delivery is queued", async () => {
-  const { domain, store, turn, claimed, project } = setup();
+test("a report-back turn can't wake a paused session whose delivery is queued", async (t) => {
+  const { domain, store, turn, claimed, project } = setup(t);
   const start = (prompt: string) => {
     const s = domain.createSession(owner, {
       projectId: project.id,
@@ -916,8 +918,8 @@ test("a report-back turn can't wake a paused session whose delivery is queued", 
   assert.equal(store.require("sessions", held.id).status, "paused");
   assert.equal(queued().length, 1);
 });
-test("reports back redact every part of the outcome, including batched ones", async () => {
-  const { domain, store, turn, claimed } = setup();
+test("reports back redact every part of the outcome, including batched ones", async (t) => {
+  const { domain, store, turn, claimed } = setup(t);
   const token = "ghp_" + "b".repeat(36);
   const secretive = domain.createProject(owner, `Vault ${token}`);
   const { act, finish, job } = turn("Ask the vault");
@@ -942,8 +944,8 @@ test("reports back redact every part of the outcome, including batched ones", as
   assert.match(report.content, /Count the coins[\s\S]*Polish the lock/);
   assert.doesNotMatch(report.content, /ghp_b|hunter2/);
 });
-test("a Workspace turn can't change its own environment through the session tools", async () => {
-  const { store, turn, workspace } = setup();
+test("a Workspace turn can't change its own environment through the session tools", async (t) => {
+  const { store, turn, workspace } = setup(t);
   const { job } = turn("Add a preview port");
   const before = store.require("projects", workspace.id).definition;
   const r = await createApp(store, config, { call: async () => ({}) }).request(
@@ -963,7 +965,7 @@ test("a Workspace turn can't change its own environment through the session tool
   assert.equal(r.status, 409);
   assert.deepEqual(store.require("projects", workspace.id).definition, before);
 });
-test("workspace turns search the connected GitHub account's repositories, best match first, with the projects using them", async () => {
+test("workspace turns search the connected GitHub account's repositories, best match first, with the projects using them", async (t) => {
   let connection: GitHubConnectionState = { status: "disconnected" };
   const secret = "ghp_" + "a".repeat(36);
   const github = {
@@ -988,7 +990,7 @@ test("workspace turns search the connected GitHub account's repositories, best m
       },
     ],
   } as unknown as GitHubConnection;
-  const { turn, project, request, domain } = setup(github);
+  const { turn, project, request, domain } = setup(t, github);
   domain.store.put("projects", {
     ...domain.store.require("projects", project.id),
     repositories: [
@@ -1029,8 +1031,8 @@ test("workspace turns search the connected GitHub account's repositories, best m
   assert.equal(owned.status, 200);
   assert.equal(owned.body.length, 3);
 });
-test("the Workspace reads a project's production logs, marked untrusted and cut to fit", async () => {
-  const { turn, store, domain, operationsData } = setup();
+test("the Workspace reads a project's production logs, marked untrusted and cut to fit", async (t) => {
+  const { turn, store, domain, operationsData } = setup(t);
   const project = domain.createProject(owner, "Orchard");
   const other = domain.createProject(owner, "Almanac");
   const c = putResource(store, {
@@ -1125,8 +1127,8 @@ test("the Workspace reads a project's production logs, marked untrusted and cut 
   );
 });
 
-test("the Workspace reads a project's operations and starts making it operable", async () => {
-  const { turn, store, domain } = setup();
+test("the Workspace reads a project's operations and starts making it operable", async (t) => {
+  const { turn, store, domain } = setup(t);
   const project = domain.createProject(owner, "Orchard");
   const first = turn("Make Orchard operable");
   const refused = await first.act("make_operable", { projectId: project.id });
@@ -1156,6 +1158,7 @@ test("the Workspace reads a project's operations and starts making it operable",
   );
   const pending = stored.pendingSession?.origin;
   assert.ok(pending?.kind === "workspace" && pending.reportBack);
+  assert.equal(stored.pendingSession?.model, undefined);
   const read = await first.act("connections", { projectId: project.id });
   assert.equal(read.status, 200);
   assert.equal(
@@ -1183,8 +1186,8 @@ test("the Workspace reads a project's operations and starts making it operable",
   );
 });
 
-test("Workspace configuration needs exact owner Apply, rejects stale/replayed proposals and preserves omitted definition fields", async () => {
-  const { turn, project, store, request, approve } = setup();
+test("Workspace configuration needs exact owner Apply, rejects stale/replayed proposals and preserves omitted definition fields", async (t) => {
+  const { turn, project, store, request, approve } = setup(t);
   const { act, job } = turn("Configure the project");
   const original = store.require("projects", project.id);
   const proposed = await act("update_project", {
@@ -1271,8 +1274,8 @@ test("Workspace configuration needs exact owner Apply, rejects stale/replayed pr
     400,
   );
 });
-test("project creation, settings and unlocking have no mutation before owner Apply", async () => {
-  const { turn, project, target, store, approve } = setup();
+test("project creation, settings and unlocking have no mutation before owner Apply", async (t) => {
+  const { turn, project, target, store, approve } = setup(t);
   const { act } = turn("Create and configure");
   const count = store.all("projects").length;
   const creation = await act("create_project", {
@@ -1309,10 +1312,271 @@ test("project creation, settings and unlocking have no mutation before owner App
     undefined,
   );
 });
-test("a Workspace project proposal can create a GitHub repository through the owner's creation path", async () => {
+
+test("Workspace automation settings require Apply, support Undo and expose the independent default", async (t) => {
+  const { turn, store, request, approve } = setup(t);
+  const { act } = turn("Configure automation models");
+  const before = store.require("settings", "settings");
+  const automation = {
+    harness: "claude",
+    model: "automation-role",
+    effort: "max",
+  };
+  const proposed = await act("update_settings", { automation });
+  assert.equal(proposed.body.status, "proposed");
+  assert.deepEqual(
+    store.require("settings", "settings").automation,
+    before.automation,
+  );
+  const applied = await approve(proposed);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.deepEqual(
+    store.require("settings", "settings").automation,
+    automation,
+  );
+  assert.deepEqual((await act("state")).body.settings.automation, automation);
+  assert.deepEqual(
+    store.require("settings", "settings").providers,
+    before.providers,
+  );
+  assert.equal(
+    (await request(`/api/actions/${applied.body.actionId}/undo`, "POST"))
+      .status,
+    200,
+  );
+  assert.deepEqual(
+    store.require("settings", "settings").automation,
+    before.automation,
+  );
+  const stale = await act("update_settings", { automation });
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    automation: { ...before.automation, model: "changed" },
+  });
+  assert.equal((await approve(stale)).status, 409);
+});
+
+test("Workspace undo restores automation override absence, replacement and clearing", async (t) => {
+  const { turn, store, project, request } = setup(t);
+  const { act } = turn("Choose models for automation");
+  const made = await act("create_automation", {
+    projectId: project.id,
+    name: "Audit",
+    trigger: { kind: "ops.check_down" },
+    action: { prompt: "Inspect" },
+  });
+  const id = made.body.automationId;
+  const first = { harness: "claude", model: "first-model", effort: "high" };
+  const second = { harness: "codex", model: "second-model", effort: "medium" };
+  const update = (model: unknown) =>
+    act("update_automation", { automationId: id, action: { model } });
+  const undo = (changed: { body: any }) =>
+    request(`/api/actions/${changed.body.actionId}/undo`, "POST");
+  const added = await update(first);
+  assert.equal(added.status, 200);
+  assert.equal((await undo(added)).status, 200);
+  assert.ok(!("model" in store.require("automations", id).action));
+  await update(first);
+  const replaced = await update(second);
+  assert.deepEqual(store.require("automations", id).action.model, second);
+  assert.equal((await undo(replaced)).status, 200);
+  assert.deepEqual(store.require("automations", id).action.model, first);
+  const cleared = await update(null);
+  assert.ok(!("model" in store.require("automations", id).action));
+  assert.equal((await undo(cleared)).status, 200);
+  assert.deepEqual(store.require("automations", id).action.model, first);
+  const stale = await update(null);
+  await request(`/api/automations/${id}`, "PATCH", {
+    action: { prompt: "Changed elsewhere" },
+  });
+  assert.equal((await undo(stale)).status, 409);
+});
+
+test("Workspace automation delegation inherits the running model with explicit child choices allowed", async (t) => {
+  const { domain, store, claimed, workspace, project, request, turn } =
+    setup(t);
+  const inherited = {
+    harness: "claude",
+    model: "automation-model",
+    effort: "max",
+  };
+  const explicit = {
+    harness: "codex",
+    model: "child-choice",
+    effort: "medium",
+  };
+  const before = store.require("settings", "settings");
+  const created = await request("/api/automations", "POST", {
+    projectId: workspace.id,
+    name: "Coordinate audit",
+    trigger: { kind: "ops.check_down" },
+    action: { prompt: "Start an audit", model: inherited },
+    grant: "build",
+  });
+  assert.equal(created.status, 200);
+  const ran = await request(`/api/automations/${created.body.id}/run`, "POST", {
+    requestId: "now",
+  });
+  const sessionId = ran.body.sessionId;
+  const { act, finish } = claimed(sessionId);
+  store.put("settings", {
+    ...before,
+    automation: { ...before.automation, model: "next-run-only" },
+  });
+  const child = await act("create_session", {
+    projectId: project.id,
+    prompt: "Inspect",
+    mode: "build",
+  });
+  assert.equal(child.status, 200, JSON.stringify(child.body));
+  assert.deepEqual(
+    store.require("sessions", child.body.sessionId).model,
+    inherited,
+  );
+  assert.equal(
+    store.require("sessions", child.body.sessionId).origin?.kind,
+    "automation",
+  );
+  const other = await act("create_session", {
+    projectId: project.id,
+    prompt: "Inspect with a different model",
+    model: explicit,
+  });
+  assert.equal(other.status, 200);
+  assert.deepEqual(
+    store.require("sessions", other.body.sessionId).model,
+    explicit,
+  );
+  finish();
+  // An ordinary Workspace turn keeps using the ordinary default.
+  const normal = turn("Coordinate owner work");
+  const ordinary = await normal.act("create_session", {
+    projectId: project.id,
+    prompt: "Discuss",
+  });
+  assert.deepEqual(
+    domain.session(ordinary.body.sessionId, owner).model,
+    domain.defaultModel(),
+  );
+});
+test("Workspace make_operable preserves inherited and explicit models for delayed setup and connected apps", async (t) => {
+  const inherited = {
+    harness: "claude",
+    model: "automation-model",
+    effort: "max",
+  };
+  const explicit = {
+    harness: "codex",
+    model: "operations-choice",
+    effort: "medium",
+  };
+  for (const model of [undefined, explicit]) {
+    await t.test(model ? "explicit choice" : "inherited model", async (t) => {
+      const {
+        domain,
+        store,
+        claimed,
+        workspace,
+        project,
+        request,
+        operationsData,
+      } = setup(t);
+      store.put("projects", {
+        ...project,
+        repositories: [
+          {
+            id: "garden",
+            name: "acme/garden",
+            remote: "https://github.com/acme/garden",
+          },
+        ],
+      });
+      const created = await request("/api/automations", "POST", {
+        projectId: workspace.id,
+        name: "Coordinate operations",
+        trigger: { kind: "ops.check_down" },
+        action: { prompt: "Make Garden operable", model: inherited },
+        grant: "build",
+      });
+      assert.equal(created.status, 200);
+      const run = async (requestId: string) => {
+        const ran = await request(
+          `/api/automations/${created.body.id}/run`,
+          "POST",
+          { requestId },
+        );
+        assert.equal(ran.status, 200, JSON.stringify(ran.body));
+        return claimed(ran.body.sessionId);
+      };
+      const first = await run("setup");
+      const input = { projectId: project.id, model, followUp: true };
+      const expected = model ?? inherited;
+      const started = await first.act("make_operable", input);
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      const resourceId = started.body.resourceId;
+      const pending = store.require("resources", resourceId).pendingSession;
+      assert.deepEqual(pending?.model, expected);
+      assert.equal(pending?.origin?.kind, "automation");
+      // The source turn ends and defaults change while the runner is away.
+      first.finish();
+      const settings = store.require("settings", "settings");
+      store.put("settings", {
+        ...settings,
+        automation: { ...settings.automation, model: "future-run" },
+        providers: {
+          ...settings.providers,
+          codex: { ...settings.providers.codex, model: "new-ordinary-default" },
+        },
+      });
+      const operations = createProjectOperations(
+        connectionsHost(store, domain),
+        operationsData,
+      );
+      const key = operations
+        .claim({ protocol: runnerProtocol, capacity: 4 })
+        .find((w) => w.operation === "key");
+      assert.ok(key);
+      operations.report(resourceId, {
+        kind: "key",
+        leaseToken: key.leaseToken,
+        publicKey: "A".repeat(43),
+        keyId: "garden-key",
+      });
+      const resource = store.require("resources", resourceId);
+      assert.equal(resource.pendingSession, undefined);
+      const child = store.require("sessions", resource.sessionId!);
+      assert.deepEqual(child.model, expected);
+      assert.equal(child.origin?.kind, "automation");
+      const via = child.origin?.kind === "automation" && child.origin.via;
+      assert.ok(via && via.reportBack);
+      assert.equal(via.sessionId, first.job.session.id);
+
+      // Already connected apps start immediately for each kind of addition.
+      const next = await run("add-features");
+      for (const adding of ["logs", "queues", "operations"] as const) {
+        store.put("resources", {
+          ...store.require("resources", resourceId),
+          status: "connected",
+          capabilities: ["health"],
+        });
+        const added = await next.act("make_operable", { ...input, adding });
+        assert.equal(added.status, 200, JSON.stringify(added.body));
+        const connected = store.require("resources", resourceId);
+        assert.equal(connected.pendingSession, undefined);
+        assert.notEqual(connected.sessionId, child.id);
+        assert.deepEqual(
+          store.require("sessions", connected.sessionId!).model,
+          expected,
+        );
+      }
+      next.finish();
+    });
+  }
+});
+test("a Workspace project proposal can create a GitHub repository through the owner's creation path", async (t) => {
   let connection: GitHubConnectionState = { status: "disconnected" };
   const github = { status: () => connection } as unknown as GitHubConnection;
-  const { turn, store, request } = setup(github);
+  const { turn, store, request } = setup(t, github);
   const { act } = turn("Create Reasons, Anyway with a repository");
   const projects = () => store.all("projects").length;
   const count = projects();
@@ -1405,8 +1669,8 @@ test("a Workspace project proposal can create a GitHub repository through the ow
   assert.equal(projects(), count + 1);
   assert.equal(store.list("repositoryCreations").length, 1);
 });
-test("only latest registered Workspace artifacts execute; Plan proposals are allowed but agent approval is not", async () => {
-  const { turn, project, store, request } = setup();
+test("only latest registered Workspace artifacts execute; Plan proposals are allowed but agent approval is not", async (testContext) => {
+  const { turn, project, store, request } = setup(testContext);
   const t = turn("Propose an engine", "plan");
   const evidence = async (artifact: any) => {
     const r = await createApp(store, config, {
@@ -1496,8 +1760,8 @@ test("only latest registered Workspace artifacts execute; Plan proposals are all
   });
   assert.equal(replay.status, 409);
 });
-test("Workspace repository preparation is leased, scoped, and leaves its environment and source untouched", async () => {
-  const { turn, store, project, target, domain, calls } = setup();
+test("Workspace repository preparation is leased, scoped, and leaves its environment and source untouched", async (t) => {
+  const { turn, store, project, target, domain, calls } = setup(t);
   store.put("projects", {
     ...project,
     repositories: [
@@ -1602,8 +1866,8 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
       .some((a) => a.title.startsWith("repo_read")),
   );
 });
-test("a Workspace-delegated project turn proposes its proven default instead of persisting it", async () => {
-  const { turn, project, claimed, store, request } = setup();
+test("a Workspace-delegated project turn proposes its proven default instead of persisting it", async (testContext) => {
+  const { turn, project, claimed, store, request } = setup(testContext);
   store.put("projects", {
     ...store.require("projects", project.id),
     definition: { ...project.definition, refresh: "old refresh" },
@@ -1651,8 +1915,8 @@ test("a Workspace-delegated project turn proposes its proven default instead of 
   );
 });
 
-test("Workspace review/fix propagates approval provenance through repairs, while a later owner turn is independent", async () => {
-  const { turn, target, claimed, domain, store } = setup();
+test("Workspace review/fix propagates approval provenance through repairs, while a later owner turn is independent", async (testContext) => {
+  const { turn, target, claimed, domain, store } = setup(testContext);
   claimed(target.id).finish();
   const env = store.require("environments", target.id);
   store.put("environments", { ...env, revision: "a".repeat(40) });
@@ -1693,8 +1957,8 @@ test("Workspace review/fix propagates approval provenance through repairs, while
   assert.equal(own.origin, undefined);
 });
 
-test("the Workspace reads a long artifact in full by paging, with secrets redacted across chunks", async () => {
-  const { turn, target, store, domain } = setup();
+test("the Workspace reads a long artifact in full by paging, with secrets redacted across chunks", async (t) => {
+  const { turn, target, store, domain } = setup(t);
   const session = store.require("sessions", target.id);
   const plan = `# Start\n${"Milestone detail. ".repeat(4300)}\nThe end\n`;
   assert.ok(plan.length > 77_000);
@@ -1761,8 +2025,8 @@ test("the Workspace reads a long artifact in full by paging, with secrets redact
   report.finish();
 });
 
-test("secret-valued create and update proposals mask public evidence and apply exact values", async () => {
-  const { turn, store, project, request, approve } = setup();
+test("secret-valued create and update proposals mask public evidence and apply exact values", async (testContext) => {
+  const { turn, store, project, request, approve } = setup(testContext);
   const t = turn("Propose environment values");
   const password = "fixture-proposal-password";
   const servicePassword = "fixture-service-password";
@@ -1825,8 +2089,8 @@ test("secret-valued create and update proposals mask public evidence and apply e
     assert.equal(refused.status, 400);
   }
 });
-test("delegated promotion compiles real secret values privately while preserving existing credentials", async () => {
-  const { turn, project, claimed, store, request } = setup();
+test("delegated promotion compiles real secret values privately while preserving existing credentials", async (testContext) => {
+  const { turn, project, claimed, store, request } = setup(testContext);
   const password = "fixture-existing-project-password";
   const servicePassword = "fixture-existing-service-password";
   store.put("projects", {
@@ -1912,8 +2176,8 @@ test("delegated promotion compiles real secret values privately while preserving
   );
 });
 
-test("owner approval exposes a hidden setup command and swapped secret before Apply", async () => {
-  const { turn, store, project, request, approve } = setup();
+test("owner approval exposes a hidden setup command and swapped secret before Apply", async (testContext) => {
+  const { turn, store, project, request, approve } = setup(testContext);
   const original = {
     ...project.definition,
     setup: "npm ci",
@@ -1954,8 +2218,8 @@ test("owner approval exposes a hidden setup command and swapped secret before Ap
     card.body.after.definition,
   );
 });
-test("the Workspace reads a project's deployments, domains and platform accounts, never a token", async () => {
-  const { turn, store, domain, operationsData } = setup();
+test("the Workspace reads a project's deployments, domains and platform accounts, never a token", async (t) => {
+  const { turn, store, domain, operationsData } = setup(t);
   const project = domain.createProject(owner, "Site");
   const other = domain.createProject(owner, "Other");
   const account = store.put("connections", {
@@ -2098,8 +2362,8 @@ test("the Workspace reads a project's deployments, domains and platform accounts
     "discarded",
   );
 });
-test("the Workspace reads a queue, proposes decisions the owner applies, and hears how they went", async () => {
-  const { turn, claimed, store, domain, operationsData, request } = setup();
+test("the Workspace reads a queue, proposes decisions the owner applies, and hears how they went", async (t) => {
+  const { turn, claimed, store, domain, operationsData, request } = setup(t);
   const project = domain.createProject(owner, "Agora");
   const other = domain.createProject(owner, "Almanac");
   const c = putResource(store, {
@@ -2339,8 +2603,8 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   );
 });
 
-test("the Workspace runs reads at once, and proposes writes whose secrets only the owner types", async () => {
-  const { turn, store, domain, operationsData } = setup();
+test("the Workspace runs reads at once, and proposes writes whose secrets only the owner types", async (t) => {
+  const { turn, store, domain, operationsData } = setup(t);
   const project = domain.createProject(owner, "Agora");
   const c = putResource(store, {
     ownerId: owner,
@@ -2450,8 +2714,8 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   assert.equal(batch.items[0].reversible, false);
   build.finish("Proposed.");
 });
-test("workspace session reads show the CI result after a session's merge, marked untrusted", async () => {
-  const { store, project, target, turn } = setup();
+test("workspace session reads show the CI result after a session's merge, marked untrusted", async (t) => {
+  const { store, project, target, turn } = setup(t);
   store.put("deliveries", {
     ...entity(),
     projectId: project.id,
@@ -2497,8 +2761,8 @@ test("workspace session reads show the CI result after a session's merge, marked
     assert.match(read.body.ci.failures[0].log, /ENEEDAUTH/);
   }
 });
-test("the Workspace writes automations up to build and proposes higher grants for the owner to apply", async () => {
-  const { turn, store, project, request } = setup();
+test("the Workspace writes automations up to build and proposes higher grants for the owner to apply", async (t) => {
+  const { turn, store, project, request } = setup(t);
   const { act } = turn("Set up a nightly check");
   const automation = {
     projectId: project.id,
@@ -2565,8 +2829,8 @@ test("the Workspace writes automations up to build and proposes higher grants fo
   assert.ok(listed.body.automations.some((a: any) => a.id === id));
 });
 
-test("the Workspace writes new snippets, and changing text already in use is the owner's to apply", async () => {
-  const { turn, store, project, request } = setup();
+test("the Workspace writes new snippets, and changing text already in use is the owner's to apply", async (t) => {
+  const { turn, store, project, request } = setup(t);
   // The owner's own routes: a snippet, listed with where it is used.
   const tone = await request("/api/snippets", "POST", {
     name: "Tone",
@@ -2650,8 +2914,8 @@ test("the Workspace writes new snippets, and changing text already in use is the
   assert.equal(undone.status, 409, "the snippet changed since it was created");
 });
 
-test("work a Workspace automation run delegates keeps the run's authority, and stops when it changes", async () => {
-  const { domain, store, claimed, workspace, request } = setup();
+test("work a Workspace automation run delegates keeps the run's authority, and stops when it changes", async (t) => {
+  const { domain, store, claimed, workspace, request } = setup(t);
   const shop = domain.createProject(owner, "Shop");
   store.put("projects", {
     ...shop,
@@ -2714,8 +2978,8 @@ test("work a Workspace automation run delegates keeps the run's authority, and s
   assert.match(refused.body.error, /may only read/);
 });
 
-test("an automation's run that runs another automation starts the next link of its chain, under all its limits", async () => {
-  const { store, project, claimed, workspace, request } = setup();
+test("an automation's run that runs another automation starts the next link of its chain, under all its limits", async (t) => {
+  const { store, project, claimed, workspace, request } = setup(t);
   const create = async (name: string, limits: object, projectId = project.id) =>
     (
       await request("/api/automations", "POST", {
@@ -2764,8 +3028,8 @@ test("an automation's run that runs another automation starts the next link of i
   assert.equal(own.body.status, "started");
 });
 
-test("a delegated automation turn reports back to the Workspace session that asked", async () => {
-  const { domain, store, claimed, workspace, request } = setup();
+test("a delegated automation turn reports back to the Workspace session that asked", async (t) => {
+  const { domain, store, claimed, workspace, request } = setup(t);
   const shop = domain.createProject(owner, "Shop");
   const created = await request("/api/automations", "POST", {
     projectId: workspace.id,
@@ -2800,8 +3064,8 @@ test("a delegated automation turn reports back to the Workspace session that ask
   );
 });
 
-test("a Workspace automation run's delegated work proposes definitions, and its own turn delivers nothing", async () => {
-  const { store, project, claimed, workspace, request } = setup();
+test("a Workspace automation run's delegated work proposes definitions, and its own turn delivers nothing", async (t) => {
+  const { store, project, claimed, workspace, request } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
     repositories: [
@@ -2867,9 +3131,9 @@ test("a Workspace automation run's delegated work proposes definitions, and its 
   );
 });
 
-test("one approvals inbox lists Workspace proposals and agent batches, newest first, and discards either", async () => {
+test("one approvals inbox lists Workspace proposals and agent batches, newest first, and discards either", async (t) => {
   const { turn, store, domain, operationsData, request, approve, project } =
-    setup();
+    setup(t);
   const waiting: any[] = [];
   signals(store).subscribe("inbox-test", (signal) => {
     if (signal.kind === "approval.waiting") waiting.push(signal);

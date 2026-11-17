@@ -1,6 +1,17 @@
 // What most application and domain tests start from.
 import type { Config } from "../server/auth.ts";
 import type { Store } from "../server/store.ts";
+import type { TestContext } from "node:test";
+
+/** Fixtures own their databases until this test ends, including on failure. */
+export function closeAfterTest<
+  T extends { db: { isOpen: boolean }; close(): void },
+>(t: TestContext, resource: T): T {
+  t.after(() => {
+    if (resource.db.isOpen) resource.close();
+  });
+  return resource;
+}
 
 export const config: Config = {
   origin: "http://localhost:3080",
@@ -20,6 +31,7 @@ export function configured(store: Store) {
     ...store.require("settings", "settings"),
     providers: { codex: model("codex"), claude: model("claude") },
     review: model(),
+    automation: model(),
   });
   return store;
 }

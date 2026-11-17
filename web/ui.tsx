@@ -1,3 +1,5 @@
+import type { ComponentProps } from "react";
+import { ChevronDown } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 /** An icon drawn at the workbench's size and stroke, hidden from assistive technology. */
@@ -101,4 +103,15 @@ export async function api<T = any>(
       Array.isArray(value?.fields) ? value.fields : undefined,
     );
   return value as T;
+}
+
+/** A native select with the workbench chevron, so it looks the same in every
+ *  browser instead of using each platform's own arrow. */
+export function Select({ className = "", ...props }: ComponentProps<"select">) {
+  return (
+    <span className={`select ${className}`}>
+      <select {...props} />
+      <Icon icon={ChevronDown} />
+    </span>
+  );
 }

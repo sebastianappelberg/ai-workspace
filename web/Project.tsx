@@ -3,6 +3,7 @@ import { Archive, ArchiveRestore, Orbit, Plus } from "lucide-react";
 import type { Project, Session } from "../shared/types.ts";
 import { api, Icon } from "./ui.tsx";
 import { Operations } from "./Operations.tsx";
+import type { AutomationModelOptions } from "./Models.tsx";
 
 /**
  * A project's page: everything about one project in one place. Each section is
@@ -39,6 +40,7 @@ const when = (at: string) =>
   });
 
 export function ProjectPage({
+  modelOptions,
   cursor,
   project,
   tab,
@@ -52,6 +54,7 @@ export function ProjectPage({
   settings,
   nav,
 }: {
+  modelOptions: AutomationModelOptions;
   /** The latest change the workspace knows of, so sections can reload. */
   cursor: number;
   project: Project;
@@ -148,7 +151,12 @@ export function ProjectPage({
           />
         )}
         {tab === "operations" && (
-          <Operations project={project} cursor={cursor} open={open} />
+          <Operations
+            project={project}
+            cursor={cursor}
+            open={open}
+            modelOptions={modelOptions}
+          />
         )}
         {/* Settings stay mounted, so edits survive a look at another section. */}
         <div hidden={tab !== "settings"}>{settings}</div>

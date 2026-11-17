@@ -31,6 +31,94 @@ test("a new database starts at the code's version, with nothing to back up", () 
   store.close();
 });
 
+test("automation migration copies the selected provider default without changing existing work", () => {
+  const provider = "claude" as const;
+  using dir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-automation-migrate-"),
+  );
+  const path = resolve(dir.path, "workbench.sqlite");
+  const store = new Store(path);
+  migrate(store, path, [], baseline);
+  const domain = new Domain(store);
+  const project = domain.createProject("owner", "Existing project");
+  const selected = {
+    harness: provider,
+    model: "chosen-model",
+    effort: "medium" as const,
+  };
+  const settings = store.require("settings", "settings");
+  // Simulate the settings JSON before this field existed.
+  const legacy: any = {
+    ...settings,
+    defaultProvider: provider,
+    providers: { ...settings.providers, [provider]: selected },
+  };
+  delete legacy.automation;
+  store.put("settings", legacy);
+  const session = domain.createSession("owner", {
+    projectId: project.id,
+    prompt: "Existing work",
+    requestId: "existing",
+  });
+  const automation = store.put("automations", {
+    ...entity(),
+    ownerId: "owner",
+    projectId: project.id,
+    name: "Existing automation",
+    enabled: true,
+    trigger: { kind: "ops.check_down" },
+    action: { prompt: "Inspect", mode: "build", model: selected },
+    grant: "build",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+  });
+  const run = store.put("runs", {
+    ...entity(),
+    ownerId: "owner",
+    projectId: project.id,
+    automationId: automation.id,
+    sessionId: session.id,
+    status: "started",
+    signal: {
+      kind: "manual.run",
+      ownerId: "owner",
+      dedupeKey: "old-run",
+      facts: { automationId: automation.id },
+    },
+  });
+  migrate(store, path);
+  assert.deepEqual(store.require("settings", "settings").automation, selected);
+  assert.deepEqual(store.require("automations", automation.id), automation);
+  assert.deepEqual(store.require("sessions", session.id), session);
+  assert.deepEqual(store.require("runs", run.id), run);
+  assert.ok(existsSync(`${path}.pre-v${baseline}`));
+  const saved = store.require("settings", "settings");
+  assert.deepEqual(migrate(store, path), {
+    from: baseline + migrations.length,
+    to: baseline + migrations.length,
+  });
+  assert.deepEqual(store.require("settings", "settings"), saved);
+  store.close();
+});
+
+test("automation migration preserves an existing independent choice", () => {
+  const store = new Store();
+  migrate(store, undefined, [], baseline);
+  new Domain(store);
+  const before = store.require("settings", "settings");
+  const automation = {
+    harness: "claude" as const,
+    model: "independent",
+    effort: "max" as const,
+  };
+  store.put("settings", { ...before, automation });
+  migrate(store);
+  assert.deepEqual(
+    store.require("settings", "settings").automation,
+    automation,
+  );
+  store.close();
+});
+
 test("data older than the baseline is refused, unchanged", () => {
   const store = new Store();
   new Domain(store);

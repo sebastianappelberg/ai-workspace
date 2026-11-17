@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,10 +8,125 @@ import { Domain } from "../server/domain.ts";
 import { createAutomations } from "../server/automations.ts";
 import { signals } from "../server/signals.ts";
 import type { Job } from "../shared/types.ts";
-import { configured, model } from "./fixtures.ts";
+import { configured, model, closeAfterTest } from "./fixtures.ts";
 
 const owner = "owner";
-function fixture(store = new Store()) {
+
+test("automation models inherit independently, override and clear for future runs", (t) => {
+  const f = fixture(t);
+  const inherited = {
+    harness: "claude" as const,
+    model: "automation-choice",
+    effort: "max" as const,
+  };
+  const override = {
+    ...model(),
+    model: "override-choice",
+    effort: "low" as const,
+  };
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    automation: inherited,
+  });
+  const a = f.create({
+    grant: "build",
+    action: { prompt: "Audit dependencies", mode: "build" },
+  });
+  const run = (requestId: string) => {
+    const r = f.automations.runNow(owner, a.id, requestId);
+    const session = f.store.require("sessions", r.sessionId!);
+    const job = f.domain.claim()!;
+    assert.equal(job.session.id, session.id);
+    assert.deepEqual(
+      {
+        harness: job.execution.harness,
+        model: job.execution.model,
+        effort: job.execution.effort,
+      },
+      session.model,
+    );
+    f.finish(job);
+    return session;
+  };
+  const original = run("inherited");
+  assert.deepEqual(original.model, inherited);
+  f.automations.update(owner, a.id, { action: { model: override } });
+  f.automations.update(owner, a.id, { action: { prompt: "Audit again" } });
+  assert.deepEqual(run("override").model, override);
+  f.automations.update(owner, a.id, { action: { model: null } });
+  assert.ok(!("model" in f.store.require("automations", a.id).action));
+  f.automations.update(owner, a.id, { action: { model: null } });
+  const next = {
+    ...inherited,
+    model: "new-automation-choice",
+    effort: "medium" as const,
+  };
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    automation: next,
+    defaultProvider: "codex",
+  });
+  assert.deepEqual(run("cleared").model, next);
+  assert.deepEqual(f.store.require("sessions", original.id).model, inherited);
+  assert.deepEqual(f.domain.defaultModel(), model());
+});
+
+test("an automation created before catalogs waits and resolves on its selected provider", (t) => {
+  const store = closeAfterTest(t, new Store());
+  const domain = new Domain(store);
+  const automations = createAutomations(store, domain);
+  const project = domain.createProject(owner, "Catalog wait");
+  const settings = store.require("settings", "settings");
+  const deferred = {
+    harness: "claude" as const,
+    model: "",
+    effort: "high" as const,
+  };
+  store.put("settings", { ...settings, automation: deferred });
+  const a = automations.create(owner, {
+    projectId: project.id,
+    name: "Audit",
+    trigger: { kind: "ops.check_down" },
+    action: { prompt: "Audit" },
+    grant: "read",
+  });
+  const run = automations.runNow(owner, a.id, "before-catalog");
+  assert.equal(domain.claim(), null);
+  store.put("harnesses", {
+    id: "claude",
+    createdAt: "",
+    updatedAt: "",
+    harness: "claude",
+    version: "test",
+    checkedAt: "",
+    models: [{ id: "opus", name: "Opus", efforts: ["low"] }],
+  });
+  domain.applyCatalogDefaults();
+  assert.deepEqual(domain.defaultAutomationModel(), {
+    harness: "claude",
+    model: "opus",
+    effort: "low",
+  });
+  const job = domain.claim()!;
+  assert.equal(job.session.id, run.sessionId);
+  assert.equal(job.execution.harness, "claude");
+  assert.equal(job.execution.model, "opus");
+  assert.equal(job.execution.effort, "low");
+  const explicit = {
+    harness: "codex" as const,
+    model: "saved-choice",
+    effort: "xhigh" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    automation: explicit,
+  });
+  domain.applyCatalogDefaults();
+  assert.deepEqual(domain.defaultAutomationModel(), explicit);
+  store.close();
+});
+function fixture(t: TestContext, store = new Store()) {
+  closeAfterTest(t, store);
   const domain = new Domain(store);
   configured(store);
   const automations = createAutomations(store, domain);
@@ -80,8 +195,8 @@ function fixture(store = new Store()) {
   return { store, domain, automations, project, finish, create, merge };
 }
 
-test("a scheduled merge_main automation runs end to end: new session, Build turn, delivery, merge", () => {
-  const f = fixture();
+test("a scheduled merge_main automation runs end to end: new session, Build turn, delivery, merge", (t) => {
+  const f = fixture(t);
   const a = f.create();
   assert.equal(a.nextAt !== undefined, true);
   // Nothing is due until the next slot.
@@ -122,8 +237,8 @@ test("a scheduled merge_main automation runs end to end: new session, Build turn
   assert.equal(f.store.require("runs", run.id).status, "succeeded");
 });
 
-test("a signal caused by an automation's merge is skipped with reason chain", () => {
-  const f = fixture();
+test("a signal caused by an automation's merge is skipped with reason chain", (t) => {
+  const f = fixture(t);
   const a = f.create();
   const watcher = f.create({
     name: "Fix CI",
@@ -189,8 +304,8 @@ test("a signal caused by an automation's merge is skipped with reason chain", ()
   assert.equal(origin?.kind === "automation" && origin.depth, 2);
 });
 
-test("lowering or disabling an automation stops deliveries of its runs in progress", () => {
-  const f = fixture();
+test("lowering or disabling an automation stops deliveries of its runs in progress", (t) => {
+  const f = fixture(t);
   const a = f.create();
   // Lowered once its merge is ready: the merge never publishes.
   const first = f.automations.runNow(owner, a.id, "first");
@@ -228,8 +343,8 @@ test("lowering or disabling an automation stops deliveries of its runs in progre
   assert.equal(own.status, "integrating");
 });
 
-test("revoking an automation during a claimed publication still frees the session when the lease ends", () => {
-  const f = fixture();
+test("revoking an automation during a claimed publication still frees the session when the lease ends", (t) => {
+  const f = fixture(t);
   const a = f.create();
   /** Runs a merge up to the worker's claim and returns the claim. */
   const claimed = (key: string) => {
@@ -310,8 +425,8 @@ test("revoking an automation during a claimed publication still frees the sessio
   );
 });
 
-test("work the workbench starts never infers intent from its wording", () => {
-  const f = fixture();
+test("work the workbench starts never infers intent from its wording", (t) => {
+  const f = fixture(t);
   const s = f.domain.createSession(owner, {
     projectId: f.project.id,
     prompt: "Start",
@@ -357,8 +472,8 @@ test("work the workbench starts never infers intent from its wording", () => {
   assert.equal(m.intent, "merge");
 });
 
-test("a run whose turn needs the owner waits, then continues after their reply", () => {
-  const f = fixture();
+test("a run whose turn needs the owner waits, then continues after their reply", (t) => {
+  const f = fixture(t);
   const a = f.create({ grant: "draft_pr" });
   const run = f.automations.runNow(owner, a.id, "now");
   f.finish(f.domain.claim()!, { question: true, output: "Which version?" });
@@ -380,8 +495,8 @@ test("a run whose turn needs the owner waits, then continues after their reply",
   );
 });
 
-test("limits, the pause and filters decide which signals start runs", () => {
-  const f = fixture();
+test("limits, the pause and filters decide which signals start runs", (t) => {
+  const f = fixture(t);
   const a = f.create({ limits: { perDay: 1 } });
   const later = (minutes: number) => new Date(Date.now() + minutes * 60_000);
   f.store.transaction(() => f.automations.tick(later(6)));
@@ -434,15 +549,15 @@ test("limits, the pause and filters decide which signals start runs", () => {
   assert.equal(m.mode, "plan");
 });
 
-test("a restart during a run continues it normally", () => {
+test("a restart during a run continues it normally", (t) => {
   const path = resolve(mkdtempSync(resolve(tmpdir(), "automation-")), "db");
-  const first = fixture(new Store(path));
+  const first = fixture(t, new Store(path));
   const a = first.create({ grant: "draft_pr" });
   const run = first.automations.runNow(owner, a.id, "now");
   const job = first.domain.claim()!;
   first.store.close();
   // The application restarts while the turn runs; its worker never reports.
-  const again = fixture(new Store(path));
+  const again = fixture(t, new Store(path));
   again.store.put("executions", {
     ...again.store.require("executions", job.execution.id),
     leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
@@ -457,8 +572,8 @@ test("a restart during a run continues it normally", () => {
   again.store.close();
 });
 
-test("limits count every active run and today's, however much history follows", () => {
-  const f = fixture();
+test("limits count every active run and today's, however much history follows", (t) => {
+  const f = fixture(t);
   const a = f.create({
     name: "Watch the shop",
     trigger: { kind: "ops.check_down" },
@@ -505,8 +620,8 @@ test("limits count every active run and today's, however much history follows", 
   assert.equal(shown.lastRun?.id, first.id);
 });
 
-test("a queued edit is held once its automation can no longer edit, and runs when it can", () => {
-  const f = fixture();
+test("a queued edit is held once its automation can no longer edit, and runs when it can", (t) => {
+  const f = fixture(t);
   const a = f.create({ grant: "merge_main" });
   const run = f.automations.runNow(owner, a.id, "now");
   f.automations.update(owner, a.id, { grant: "read" });
@@ -537,8 +652,8 @@ test("a queued edit is held once its automation can no longer edit, and runs whe
   assert.equal(f.store.require("runs", run.id).status, "succeeded");
 });
 
-test("a review-and-fix run needs the owner when its final review still finds problems", () => {
-  const f = fixture();
+test("a review-and-fix run needs the owner when its final review still finds problems", (t) => {
+  const f = fixture(t);
   const a = f.create({ grant: "review_fix" });
   /** A run whose first review fails, then its repair and a verification. */
   const cycle = (requestId: string, verified: boolean) => {
@@ -573,8 +688,8 @@ test("a review-and-fix run needs the owner when its final review still finds pro
   assert.equal(fixed.status, "succeeded");
 });
 
-test("a merge a run delegated to the owner's own session counts toward the chain", () => {
-  const f = fixture();
+test("a merge a run delegated to the owner's own session counts toward the chain", (t) => {
+  const f = fixture(t);
   const a = f.create();
   const watcher = f.create({
     name: "After merges",
@@ -604,8 +719,8 @@ test("a merge a run delegated to the owner's own session counts toward the chain
   assert.equal(skipped.reason, "chain");
 });
 
-test("the grant decides a run's mode, and Plan with a grant that builds is refused", () => {
-  const f = fixture();
+test("the grant decides a run's mode, and Plan with a grant that builds is refused", (t) => {
+  const f = fixture(t);
   assert.throws(
     () => f.create({ grant: "build", action: { prompt: "Fix", mode: "plan" } }),
     /Build mode/,
@@ -630,8 +745,8 @@ test("the grant decides a run's mode, and Plan with a grant that builds is refus
   assert.equal(f.store.require("runs", run.id).status, "succeeded");
 });
 
-test("changing other fields keeps a trigger's filter", () => {
-  const f = fixture();
+test("changing other fields keeps a trigger's filter", (t) => {
+  const f = fixture(t);
   const a = f.create({
     name: "Reachability",
     trigger: { kind: "ops.check_down", filter: { checkId: "reachable" } },

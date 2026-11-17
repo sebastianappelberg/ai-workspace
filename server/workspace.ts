@@ -171,6 +171,18 @@ const documentInput = z
  * automation's run is held to the automation's current grant.
  */
 type Context = { ws: Session; e: Execution; origin: Origin | undefined };
+/** New delegated work inherits the running automation's resolved selection. */
+function delegatedModel(
+  ctx: Context | undefined,
+  model?: Model,
+): Model | undefined {
+  return (
+    model ??
+    (ctx?.origin?.kind === "automation"
+      ? { harness: ctx.e.harness, model: ctx.e.model, effort: ctx.e.effort }
+      : undefined)
+  );
+}
 /** Refuses an action the acting Workspace turn may not take, saying why. */
 function allow(ctx: Context, action: Action) {
   const allowed = may(ctx.e, ctx.origin, action);
@@ -312,6 +324,7 @@ export function createWorkspace(
         .strict()
         .optional(),
       review: modelSchema.optional(),
+      automation: modelSchema.optional(),
       capacity: z.number().int().min(1).max(16).optional(),
       automationsPaused: z.boolean().optional(),
     })
@@ -532,6 +545,7 @@ export function createWorkspace(
           baseUrl: z.string().max(500).optional(),
           repositoryId: idSchema.optional(),
           adding: z.enum(["logs", "queues", "operations"]).optional(),
+          model: modelSchema.optional(),
           followUp: z.boolean().optional(),
         })
         .strict(),
@@ -541,6 +555,7 @@ export function createWorkspace(
           baseUrl: b.baseUrl,
           repositoryId: b.repositoryId,
           adding: b.adding,
+          model: delegatedModel(ctx, b.model),
           requestId: randomUUID(),
           origin: origin(ctx, b.followUp),
         });
@@ -705,7 +720,7 @@ export function createWorkspace(
           projectId: p.id,
           repositoryId: b.repositoryId,
           prompt: b.prompt,
-          model: b.model,
+          model: delegatedModel(ctx, b.model),
           mode,
           // Explicit, so wording in the prompt never requests a delivery.
           intent: mode === "plan" ? "discuss" : "edit",
@@ -859,6 +874,7 @@ export function createWorkspace(
         const next = settingsPatch.parse({
           providers: { ...settings.providers, ...b.providers },
           review: b.review ?? settings.review,
+          automation: b.automation ?? settings.automation,
           defaultProvider: b.defaultProvider ?? settings.defaultProvider,
           capacity: b.capacity ?? settings.capacity,
           automationsPaused: b.automationsPaused ?? settings.automationsPaused,
@@ -918,6 +934,12 @@ export function createWorkspace(
             (automationFields(before) as any)[k] ?? null,
           ]),
         );
+        // Action patches merge: omission cannot undo adding an override.
+        if (patch.action)
+          previous.action = {
+            ...before.action,
+            model: before.action.model ?? null,
+          };
         return {
           result: { automationId: a.id, updated: Object.keys(patch) },
           title: `Changed ${Object.keys(patch).join(", ")} of automation “${a.name}”`,
@@ -2053,6 +2075,7 @@ export function createWorkspace(
         settings: {
           providers: state.settings.providers,
           review: state.settings.review,
+          automation: state.settings.automation,
           defaultProvider: state.settings.defaultProvider,
           capacity: state.settings.capacity,
         },

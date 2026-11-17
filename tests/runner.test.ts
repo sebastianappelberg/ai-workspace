@@ -1187,6 +1187,8 @@ test("end to end: a real runner process connects an app by itself, with no sessi
     }
     await close(appServer);
     if (fake) await close(fake.server);
+    data.close();
+    store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   runner = start();
@@ -1335,6 +1337,7 @@ test("end to end: logs arrive in order with no duplicates, through restarts and 
     await close(w.appServer);
     for (const server of servers) await close(server);
     w.data.close();
+    store.close();
     rmSync(w.directory, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });
   });

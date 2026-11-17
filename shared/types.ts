@@ -738,6 +738,8 @@ export interface Settings extends Entity {
   providers: Record<Provider, Model>;
   /** Provider whose default model new sessions start with. */
   defaultProvider: Provider;
+  /** Model new automation runs inherit unless their action overrides it. */
+  automation: Model;
   review: Model;
   capacity: number;
   /** No automation starts new runs while set; runs in progress continue. */

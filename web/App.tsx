@@ -9,7 +9,6 @@ import {
   memo,
   lazy,
   Suspense,
-  type ComponentProps,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -134,7 +133,8 @@ import {
   type Place,
 } from "./places.ts";
 import { closeWatcher, reducedMotion, swipeTracker } from "./swipe.ts";
-import { api, ApiError, Icon } from "./ui.tsx";
+import { api, ApiError, Icon, Select } from "./ui.tsx";
+import { ModelFields, ModelSummary } from "./Models.tsx";
 import { createRefresher, type Parts } from "./refresh.ts";
 import { Approvals } from "./Approvals.tsx";
 import {
@@ -368,16 +368,6 @@ function attentionLabel(s: ListedSession) {
     : s.status === "review"
       ? "Ready to review"
       : "Work is blocked";
-}
-/** A native select with the workbench chevron, so it looks the same in every
- *  browser instead of using each platform's own arrow. */
-function Select({ className = "", ...props }: ComponentProps<"select">) {
-  return (
-    <span className={`select ${className}`}>
-      <select {...props} />
-      <Icon icon={ChevronDown} />
-    </span>
-  );
 }
 function ModeToggle({
   mode,
@@ -1849,6 +1839,11 @@ export default function App() {
             openedProject ? (
               <ProjectPage
                 cursor={state!.cursor}
+                modelOptions={{
+                  catalogs: state!.harnesses,
+                  defaults: state!.settings.providers,
+                  automation: state!.settings.automation,
+                }}
                 key={openedProject.id}
                 project={openedProject}
                 tab={opened.tab}
@@ -2842,147 +2837,6 @@ function NewSession({
           </form>
         </section>
       </div>
-    </div>
-  );
-}
-/** The model new work starts with; opens its fields to change it. */
-function ModelSummary({
-  model,
-  catalogs,
-  open,
-  onToggle,
-}: {
-  model: Model;
-  catalogs: HarnessCatalog[];
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const catalog = catalogs.find((c) => c.harness === model.harness);
-  const modelName =
-    catalog?.models.find((m) => m.id === model.model)?.name ||
-    modelDisplayName(model.model);
-  const harness = model.harness === "claude" ? "Claude" : "Codex";
-  return (
-    <button
-      type="button"
-      className="model-summary"
-      aria-expanded={open}
-      aria-label={`Model settings: ${harness} ${modelName} ${model.effort}`}
-      onClick={onToggle}
-    >
-      {harness} · {modelName} · {model.effort}
-      <Icon icon={ChevronDown} />
-    </button>
-  );
-}
-function ModelFields({
-  value,
-  onChange,
-  catalogs = [],
-  fixedProvider = false,
-  disabled = false,
-  defaults,
-}: {
-  value: Model;
-  onChange: (m: Model) => void;
-  catalogs?: HarnessCatalog[];
-  fixedProvider?: boolean;
-  disabled?: boolean;
-  /** Configured defaults to use when the provider changes. */
-  defaults?: Settings["providers"];
-}) {
-  const models =
-    catalogs.find((c) => c.harness === value.harness)?.models || [];
-  const selectedModel = models.find((m) => m.id === value.model);
-  const supportedEfforts = selectedModel?.efforts.length
-    ? selectedModel.efforts
-    : [value.effort];
-  function choose(harness: Model["harness"], model: string) {
-    const selected = catalogs
-      .find((c) => c.harness === harness)
-      ?.models.find((m) => m.id === model);
-    const available = selected?.efforts || [];
-    onChange({
-      harness,
-      model,
-      effort: available.includes(value.effort)
-        ? value.effort
-        : available.includes("high")
-          ? "high"
-          : available[0] || value.effort,
-    });
-  }
-  return (
-    <div className="model-fields">
-      <label>
-        Provider
-        <Select
-          value={value.harness}
-          disabled={fixedProvider || disabled}
-          onChange={(e) => {
-            const harness = e.target.value as Model["harness"];
-            if (defaults?.[harness].model) return onChange(defaults[harness]);
-            const alternatives =
-              catalogs.find((c) => c.harness === harness)?.models || [];
-            choose(harness, alternatives[0]?.id || "");
-          }}
-        >
-          <option value="codex">Codex</option>
-          <option value="claude">Claude</option>
-        </Select>
-      </label>
-      <label>
-        Model
-        <Select
-          value={value.model}
-          title={
-            value.harness === "claude"
-              ? "Each model follows Claude updates to its newest version."
-              : undefined
-          }
-          disabled={!models.length || disabled}
-          required
-          onChange={(e) => choose(value.harness, e.target.value)}
-        >
-          {!selectedModel && (
-            <option value={value.model} disabled>
-              {value.model
-                ? `${value.model} (saved selection)`
-                : "Select a model"}
-            </option>
-          )}
-          {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </Select>
-      </label>
-      {!models.length && (
-        <p className="hint">
-          Model choices will appear when the agent worker reports available
-          models.
-        </p>
-      )}
-      <label>
-        Effort
-        <Select
-          value={value.effort}
-          disabled={disabled}
-          onChange={(e) =>
-            onChange({ ...value, effort: e.target.value as Model["effort"] })
-          }
-        >
-          {!supportedEfforts.includes(value.effort) && (
-            <option value={value.effort} disabled>
-              {value.effort} (saved selection)
-            </option>
-          )}
-          {supportedEfforts.map((x) => (
-            <option key={x}>{x}</option>
-          ))}
-        </Select>
-      </label>
     </div>
   );
 }
@@ -4072,6 +3926,7 @@ function SettingsDialog({
             await api("/settings", "PATCH", {
               providers: settings.providers,
               review: settings.review,
+              automation: settings.automation,
               defaultProvider: settings.defaultProvider,
               capacity: settings.capacity,
               automationsPaused: !!settings.automationsPaused,
@@ -4310,6 +4165,24 @@ function SettingsDialog({
                 Automations start work by themselves; each project lists its own
                 under Operations.
               </p>
+              <section
+                className="settings-group"
+                aria-label="Default automation model"
+              >
+                <h4>Default automation model</h4>
+                <p className="hint">
+                  Automations without an override use this model. Existing
+                  sessions keep their selection.
+                </p>
+                <ModelFields
+                  catalogs={state.harnesses}
+                  defaults={settings.providers}
+                  value={settings.automation}
+                  onChange={(automation) =>
+                    setSettings({ ...settings, automation })
+                  }
+                />
+              </section>
               <label className="checkbox">
                 <input
                   type="checkbox"

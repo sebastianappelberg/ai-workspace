@@ -9,7 +9,7 @@ export const proposalActions = {
   update_project:
     "{projectId,name?,instructions?,documents?,repositories?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
   update_settings:
-    "{defaultProvider?,providers?,review?,capacity?,automationsPaused?}",
+    "{defaultProvider?,providers?,review?,automation?:{harness,model,effort},capacity?,automationsPaused?}",
   update_session:
     "{sessionId,readOnly:false,title?,model?,contextDocumentIds?}",
   allow_container_engine: "{projectId,allow:boolean}",
@@ -19,7 +19,7 @@ export const proposalActions = {
   create_automation:
     "{projectId,name,trigger:{kind,filter?},schedule?:{cron,tz},action:{prompt,mode?,model?},grant:review_fix|draft_pr|merge_main,limits?,enabled?} (grants above build)",
   update_automation:
-    "{automationId,name?,enabled?,trigger?,schedule?,action?,grant?,limits?} (when the grant is above build)",
+    "{automationId,name?,enabled?,trigger?,schedule?,action?:{prompt?,mode?,model?:{harness,model,effort}|null},grant?,limits?} (model:null restores the automation default; when the grant is above build)",
   enable_automation: "{automationId,enabled:true} (grant above build)",
   run_automation: "{automationId} (grant above build)",
   create_snippet:

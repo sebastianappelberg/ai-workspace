@@ -17,6 +17,7 @@ import { Activity, Queues } from "./OperationsQueues.tsx";
 import { Deployments, ProductionCard } from "./OperationsDeployments.tsx";
 import { Catalogue } from "./OperationsCatalogue.tsx";
 import { Automations } from "./Automations.tsx";
+import type { AutomationModelOptions } from "./Models.tsx";
 import {
   appIntegration,
   areaName,
@@ -776,10 +777,12 @@ type Loaded = {
     while a fresh one loads. */
 const lastLoaded = new Map<string, Loaded>();
 export function Operations({
+  modelOptions,
   project,
   cursor,
   open,
 }: {
+  modelOptions: AutomationModelOptions;
   project: Project;
   /** Moves with every change in the workspace, so a report shows at once. */
   cursor: number;
@@ -991,6 +994,7 @@ export function Operations({
           <div hidden={shown !== "overview"}>
             <Activity activity={overview.activity} />
             <Automations
+              modelOptions={modelOptions}
               project={project}
               automations={loaded!.automations}
               runs={loaded!.runs}

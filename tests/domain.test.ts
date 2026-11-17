@@ -1,10 +1,10 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
-import { configured, model } from "./fixtures.ts";
-function setup() {
-  const store = new Store(),
+import { configured, model, closeAfterTest } from "./fixtures.ts";
+function setup(t: TestContext) {
+  const store = closeAfterTest(t, new Store()),
     domain = new Domain(store),
     project = domain.createProject("local-owner", "Example");
   configured(store);
@@ -35,10 +35,10 @@ function finish(
     ...options,
   });
 }
-test("failed completion preserves streamed progress and records a separate redacted stop reason", () => {
+test("failed completion preserves streamed progress and records a separate redacted stop reason", (t) => {
   for (const status of ["paused", "failed"] as const) {
     for (const output of ["", "Connection lost"]) {
-      const { domain, store, session } = setup();
+      const { domain, store, session } = setup(t);
       try {
         const job = domain.claim()!;
         domain.heartbeat(
@@ -70,8 +70,8 @@ test("failed completion preserves streamed progress and records a separate redac
   }
 });
 
-test("failures without progress have a readable reply, and successful answers replace commentary", () => {
-  const { domain, store, session } = setup();
+test("failures without progress have a readable reply, and successful answers replace commentary", (t) => {
+  const { domain, store, session } = setup(t);
   try {
     const first = domain.claim()!;
     finish(domain, first, {
@@ -100,8 +100,8 @@ test("failures without progress have a readable reply, and successful answers re
     store.close();
   }
 });
-test("one conversation moves from exploration into implementation; follow-ups remain queued", () => {
-  const { domain, session, store } = setup();
+test("one conversation moves from exploration into implementation; follow-ups remain queued", (t) => {
+  const { domain, session, store } = setup(t);
   const a = domain.claim()!;
   assert.equal(a.execution.editable, false);
   domain.message(session.id, "local-owner", {
@@ -145,8 +145,8 @@ test("question wording stays exploratory and explicit code requests authorize ed
   assert.equal(inferIntent("Review this"), "review");
   assert.equal(inferIntent("Open a PR"), "deliver");
 });
-test("natural edit requests and implementation approvals create writable turns while the lock still fences edits", () => {
-  const { store, domain, project } = setup();
+test("natural edit requests and implementation approvals create writable turns while the lock still fences edits", (t) => {
+  const { store, domain, project } = setup(t);
   const session = domain.createSession("local-owner", {
     projectId: project.id,
     prompt: "I would like to add a filter for online events",
@@ -181,8 +181,8 @@ test("natural edit requests and implementation approvals create writable turns w
   );
   store.close();
 });
-test("create and send are idempotent, with atomic events and rollback", () => {
-  const { store, domain, project, session } = setup();
+test("create and send are idempotent, with atomic events and rollback", (t) => {
+  const { store, domain, project, session } = setup(t);
   assert.equal(
     domain.createSession("local-owner", {
       projectId: project.id,
@@ -216,8 +216,8 @@ test("create and send are idempotent, with atomic events and rollback", () => {
   assert.equal(store.require("projects", project.id).name, "Example");
   assert.equal(store.cursor(), cursor);
 });
-test("durable cursor resumes events without duplication", () => {
-  const { store, domain, session } = setup();
+test("durable cursor resumes events without duplication", (t) => {
+  const { store, domain, session } = setup(t);
   const initial = store.events(0, 500),
     cursor = initial.at(-1)!.cursor;
   domain.message(session.id, "local-owner", {
@@ -230,8 +230,8 @@ test("durable cursor resumes events without duplication", () => {
   assert.ok(later.every((x) => x.cursor > cursor));
   assert.deepEqual(store.events(later.at(-1)!.cursor), []);
 });
-test("ownership rejects cross-project sessions, context and attachments", () => {
-  const { store, domain, session, project } = setup();
+test("ownership rejects cross-project sessions, context and attachments", (t) => {
+  const { store, domain, session, project } = setup(t);
   const other = domain.createProject("different-owner", "Private");
   assert.throws(
     () => domain.session(session.id, "different-owner"),
@@ -264,8 +264,8 @@ test("ownership rejects cross-project sessions, context and attachments", () => 
   );
   assert.equal(store.list("executions", { sessionId: session.id }).length, 1);
 });
-test("multiple repositories need visible selection, single repository is automatic", () => {
-  const { store, domain, project } = setup();
+test("multiple repositories need visible selection, single repository is automatic", (t) => {
+  const { store, domain, project } = setup(t);
   const repo = {
     id: "repository",
     remote: "https://github.com/example/app",
@@ -300,8 +300,8 @@ test("multiple repositories need visible selection, single repository is automat
     }),
   );
 });
-test("interruption pauses only the agent and leaves environment ready", () => {
-  const { store, domain, session } = setup();
+test("interruption pauses only the agent and leaves environment ready", (t) => {
+  const { store, domain, session } = setup(t);
   store.put("environments", {
     ...store.require("environments", session.id),
     status: "ready",
@@ -319,8 +319,8 @@ test("interruption pauses only the agent and leaves environment ready", () => {
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.id, job.execution.id);
 });
-test("a session stuck in the queue can be stopped, archived and later resumed", () => {
-  const { store, domain, session } = setup();
+test("a session stuck in the queue can be stopped, archived and later resumed", (t) => {
+  const { store, domain, session } = setup(t);
   const queued = store
     .list("executions", { sessionId: session.id, limit: 5 })
     .at(-1)!;
@@ -342,8 +342,8 @@ test("a session stuck in the queue can be stopped, archived and later resumed", 
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.id, queued.id);
 });
-test("archiving a project holds its queued sessions", () => {
-  const { store, domain, project, session } = setup();
+test("archiving a project holds its queued sessions", (t) => {
+  const { store, domain, project, session } = setup(t);
   domain.archiveProject(project.id, "local-owner", true);
   assert.equal(store.require("sessions", session.id).status, "paused");
   assert.equal(domain.claim(), null);
@@ -351,8 +351,8 @@ test("archiving a project holds its queued sessions", () => {
   domain.resume(session.id, "local-owner");
   assert.ok(domain.claim());
 });
-test("handoff fences queued work until manual control is released", () => {
-  const { store, domain, session } = setup();
+test("handoff fences queued work until manual control is released", (t) => {
+  const { store, domain, session } = setup(t);
   const job = domain.claim()!;
   domain.interrupt(session.id, "local-owner", true);
   finish(domain, job, { status: "paused" });
@@ -360,8 +360,8 @@ test("handoff fences queued work until manual control is released", () => {
   assert.equal(domain.claim(), null);
   assert.throws(() => domain.resume(session.id, "local-owner"));
 });
-test("read-only lock prevents new implementation and delivery", () => {
-  const { store, domain, session } = setup();
+test("read-only lock prevents new implementation and delivery", (t) => {
+  const { store, domain, session } = setup(t);
   store.put("sessions", {
     ...store.require("sessions", session.id),
     readOnly: true,
@@ -375,8 +375,8 @@ test("read-only lock prevents new implementation and delivery", () => {
   );
   assert.throws(() => domain.requestDelivery(session.id, "local-owner"));
 });
-test("project capacity distributes slots across independent projects", () => {
-  const { domain, store, session } = setup();
+test("project capacity distributes slots across independent projects", (t) => {
+  const { domain, store, session } = setup(t);
   const p = domain.createProject("local-owner", "Other");
   domain.createSession("local-owner", {
     projectId: p.id,
@@ -389,8 +389,8 @@ test("project capacity distributes slots across independent projects", () => {
   assert.equal(domain.claim(), null);
   assert.equal(store.require("sessions", session.id).writer, "agent");
 });
-test("expired worker lease pauses recoverably and rejects stale completion", () => {
-  const { domain, store, session } = setup();
+test("expired worker lease pauses recoverably and rejects stale completion", (t) => {
+  const { domain, store, session } = setup(t);
   const job = domain.claim()!;
   store.put("executions", {
     ...store.require("executions", job.execution.id),
@@ -404,8 +404,8 @@ test("expired worker lease pauses recoverably and rejects stale completion", () 
   assert.equal(resumed.execution.id, job.execution.id);
   assert.notEqual(resumed.execution.leaseToken, job.execution.leaseToken);
 });
-test("background events do not reorder projects or sessions", () => {
-  const { domain, store, session, project } = setup();
+test("background events do not reorder projects or sessions", (t) => {
+  const { domain, store, session, project } = setup(t);
   const s2 = domain.createSession("local-owner", {
     projectId: project.id,
     prompt: "Second session",
@@ -431,8 +431,8 @@ test("background events do not reorder projects or sessions", () => {
   );
   assert.ok(order.includes(s2.id));
 });
-test("review alone produces findings and never requests publication", () => {
-  const { domain, store, session } = setup();
+test("review alone produces findings and never requests publication", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   domain.message(session.id, "local-owner", {
     content: "Review this",
@@ -448,8 +448,8 @@ test("review alone produces findings and never requests publication", () => {
     "review",
   );
 });
-test("requested delivery requires independent structured verdict on exact revision", () => {
-  const { domain, store, session } = setup();
+test("requested delivery requires independent structured verdict on exact revision", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   const review = domain.claim()!;
@@ -474,8 +474,8 @@ test("requested delivery requires independent structured verdict on exact revisi
   domain.invalidate(store.require("sessions", session.id));
   assert.equal(store.require("deliveries", d.id).reviewedRevision, undefined);
 });
-test("missing or inconsistent verdict stops delivery without spending a repair", () => {
-  const { domain, store, session } = setup();
+test("missing or inconsistent verdict stops delivery without spending a repair", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   spendAutomaticRetry(store, d.id);
@@ -494,8 +494,8 @@ test("missing or inconsistent verdict stops delivery without spending a repair",
   assert.equal(store.require("deliveries", d.id).repairs, 0);
   assert.equal(domain.claim(), null);
 });
-test("delivery allows one repair and verification, with an explicit repeatable cycle", () => {
-  const { domain, store, session } = setup();
+test("delivery allows one repair and verification, with an explicit repeatable cycle", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   spendAutomaticRetry(store, d.id);
@@ -559,8 +559,8 @@ test("delivery allows one repair and verification, with an explicit repeatable c
   );
   assert.equal(store.require("deliveries", d.id).status, "ready");
 });
-test("on-demand review and fix is repeatable, bounded, and never requests publication", () => {
-  const { domain, store, session } = setup();
+test("on-demand review and fix is repeatable, bounded, and never requests publication", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const message = domain.requestReviewFix(
     session.id,
@@ -617,8 +617,8 @@ test("on-demand review and fix is repeatable, bounded, and never requests public
     /read-only lock/,
   );
 });
-test("chat can request a review-and-fix cycle without changing exploratory review permissions", () => {
-  const { domain, store, session } = setup();
+test("chat can request a review-and-fix cycle without changing exploratory review permissions", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   assert.equal(
     inferIntent("Review this and fix blocking findings"),
@@ -647,8 +647,8 @@ test("chat can request a review-and-fix cycle without changing exploratory revie
     /Switch to Build/,
   );
 });
-test("diagnostics redact logs and exclude credentials and worker leases", () => {
-  const { domain, project } = setup();
+test("diagnostics redact logs and exclude credentials and worker leases", (t) => {
+  const { domain, project } = setup(t);
   const job = domain.claim()!;
   domain.heartbeat(
     job.execution.id,
@@ -660,8 +660,8 @@ test("diagnostics redact logs and exclude credentials and worker leases", () => 
   assert.ok(!d.includes("private-secret"));
   assert.ok(d.includes("[redacted]"));
 });
-test("persistent sessions page recent messages and exclude queued follow-ups from an earlier turn", () => {
-  const { domain, session } = setup();
+test("persistent sessions page recent messages and exclude queued follow-ups from an earlier turn", (t) => {
+  const { domain, session } = setup(t);
   for (let n = 0; n < 120; n++)
     domain.message(session.id, "local-owner", {
       content: "Discuss " + n,
@@ -675,8 +675,8 @@ test("persistent sessions page recent messages and exclude queued follow-ups fro
   const job = domain.claim()!;
   assert.equal(job.messages.filter((m) => m.role === "user").length, 1);
 });
-test("locking a session fences queued edits and delivery feedback repairs remain bounded", () => {
-  const { store, domain, session } = setup();
+test("locking a session fences queued edits and delivery feedback repairs remain bounded", (t) => {
+  const { store, domain, session } = setup(t);
   finish(domain, domain.claim()!);
   domain.message(session.id, "local-owner", {
     content: "Fix the bug",
@@ -718,8 +718,8 @@ test("preview owner credentials are redacted from environment, JSON and header o
   }
 });
 
-test("manual mode belongs to each queued turn, so a follow-up cannot change active write permissions", () => {
-  const { store, domain, session } = setup();
+test("manual mode belongs to each queued turn, so a follow-up cannot change active write permissions", (t) => {
+  const { store, domain, session } = setup(t);
   try {
     finish(domain, domain.claim()!);
     domain.message(session.id, "local-owner", {
@@ -753,8 +753,8 @@ test("manual mode belongs to each queued turn, so a follow-up cannot change acti
   }
 });
 
-test("Plan cannot publish, while an explicit Build PR request retains independent review requirements", () => {
-  const { store, domain, session } = setup();
+test("Plan cannot publish, while an explicit Build PR request retains independent review requirements", (t) => {
+  const { store, domain, session } = setup(t);
   try {
     finish(domain, domain.claim()!);
     domain.message(session.id, "local-owner", {
@@ -782,8 +782,8 @@ test("Plan cannot publish, while an explicit Build PR request retains independen
   }
 });
 
-test("releasing a handoff resumes precisely the interrupted turn, while idle handoffs never restart old failures", () => {
-  const { store, domain, session } = setup();
+test("releasing a handoff resumes precisely the interrupted turn, while idle handoffs never restart old failures", (t) => {
+  const { store, domain, session } = setup(t);
   const job = domain.claim()!;
   domain.interrupt(session.id, "local-owner", true);
   finish(domain, job, { status: "paused" });
@@ -815,8 +815,8 @@ test("releasing a handoff resumes precisely the interrupted turn, while idle han
   assert.equal(domain.claim(), null);
   assert.equal(store.require("executions", job.execution.id).status, "failed");
 });
-test("releasing control unblocks queued follow-ups and preserves explicit read-only locks", () => {
-  const { domain, store, session } = setup();
+test("releasing control unblocks queued follow-ups and preserves explicit read-only locks", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   domain.interrupt(session.id, "local-owner", true);
   store.put("sessions", {
@@ -847,8 +847,8 @@ test("releasing control unblocks queued follow-ups and preserves explicit read-o
   assert.equal(domain.claim(), null);
 });
 
-test("a paused current turn can be edited manually and continues on release", () => {
-  const { domain, store, session } = setup();
+test("a paused current turn can be edited manually and continues on release", (t) => {
+  const { domain, store, session } = setup(t);
   const job = domain.claim()!;
   domain.interrupt(session.id, "local-owner");
   finish(domain, job, { status: "paused" });
@@ -864,8 +864,8 @@ test("a paused current turn can be edited manually and continues on release", ()
   assert.equal(domain.claim()!.execution.id, job.execution.id);
 });
 
-test("edits after a merged delivery leave it merged and allow a new delivery", () => {
-  const { domain, store, session } = setup();
+test("edits after a merged delivery leave it merged and allow a new delivery", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const merged = domain.requestDelivery(session.id, "local-owner");
   finish(domain, domain.claim()!, { review: { passed: true, findings: [] } });
@@ -888,8 +888,8 @@ test("edits after a merged delivery leave it merged and allow a new delivery", (
   assert.equal(next.prNumber, undefined);
 });
 
-test("resume never replays a failure superseded by later work or a finished delivery", () => {
-  const { domain, store, session } = setup();
+test("resume never replays a failure superseded by later work or a finished delivery", (t) => {
+  const { domain, store, session } = setup(t);
   const failed = domain.claim()!;
   finish(domain, failed, { status: "failed", error: "boom" });
   domain.message(session.id, "local-owner", {
@@ -931,8 +931,8 @@ test("resume never replays a failure superseded by later work or a finished deli
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
   assert.equal(domain.claim()!.execution.id, review.execution.id);
 });
-test("a draft PR retries once by itself, repairing what its reviews left open", () => {
-  const { domain, store, session } = setup();
+test("a draft PR retries once by itself, repairing what its reviews left open", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   const failing = (issue: string) => ({
@@ -956,8 +956,8 @@ test("a draft PR retries once by itself, repairing what its reviews left open", 
   assert.match(stopped.error!, /still found 1 issue after one automatic retry/);
   assert.equal(domain.claim(), null, "it stops after the one retry");
 });
-test("a failed delivery step retries by itself and leaves the session queued", () => {
-  const { domain, store, session } = setup();
+test("a failed delivery step retries by itself and leaves the session queued", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   finish(domain, domain.claim()!, { status: "failed", error: "Crashed" });
@@ -974,7 +974,7 @@ test("a failed delivery step retries by itself and leaves the session queued", (
   });
   assert.equal(domain.claim()!.execution.kind, "repair");
 });
-test("a delivery does not retry by itself past the owner's stop, lock or queued work", () => {
+test("a delivery does not retry by itself past the owner's stop, lock or queued work", (t) => {
   const stopped: [string, (f: ReturnType<typeof setup>) => void][] = [
     [
       "read-only lock",
@@ -1005,7 +1005,7 @@ test("a delivery does not retry by itself past the owner's stop, lock or queued 
     ],
   ];
   for (const [name, arrange] of stopped) {
-    const f = setup();
+    const f = setup(t);
     finish(f.domain, f.domain.claim()!);
     const d = f.domain.requestDelivery(f.session.id, "local-owner");
     const review = f.domain.claim()!;
@@ -1016,8 +1016,8 @@ test("a delivery does not retry by itself past the owner's stop, lock or queued 
     assert.equal(after.autoRetry, undefined, name);
   }
 });
-test("the owner's retry after the automatic one gets a full round but no second automatic retry", () => {
-  const { domain, store, session } = setup();
+test("the owner's retry after the automatic one gets a full round but no second automatic retry", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   finish(domain, domain.claim()!, { status: "failed", error: "Crashed" });
@@ -1030,8 +1030,8 @@ test("the owner's retry after the automatic one gets a full round but no second 
   assert.equal(store.require("deliveries", d.id).status, "blocked");
   assert.equal(domain.claim(), null);
 });
-test("unset models default to the reported catalog without replacing explicit choices", () => {
-  const store = new Store(),
+test("unset models default to the reported catalog without replacing explicit choices", (t) => {
+  const store = closeAfterTest(t, new Store()),
     domain = new Domain(store),
     project = domain.createProject("local-owner", "Example");
   const unset = domain.createSession("local-owner", {
@@ -1066,6 +1066,11 @@ test("unset models default to the reported catalog without replacing explicit ch
     effort: "low",
   });
   assert.equal(settings.providers.claude.model, "opus");
+  assert.deepEqual(settings.automation, {
+    harness: "codex",
+    model: "codex-first",
+    effort: "low",
+  });
   assert.deepEqual(settings.review, {
     harness: "claude",
     model: "chosen",
@@ -1092,8 +1097,8 @@ test("unset models default to the reported catalog without replacing explicit ch
   assert.equal(review.execution.kind, "review");
   assert.equal(review.execution.model, "review-choice");
 });
-test("checkpoint history records each code state once", () => {
-  const { domain, store, session } = setup();
+test("checkpoint history records each code state once", (t) => {
+  const { domain, store, session } = setup(t);
   const start = domain.checkpoint(session, {
     revision: "a".repeat(40),
     label: "Session start",
@@ -1113,8 +1118,8 @@ test("checkpoint history records each code state once", () => {
     ["Session start", "Add default session model setting", "Restored"],
   );
 });
-test("the latest change summary stays visible and versioned behind many newer artifacts", () => {
-  const { domain, store, session } = setup();
+test("the latest change summary stays visible and versioned behind many newer artifacts", (t) => {
+  const { domain, store, session } = setup(t);
   const summary = (content: string) =>
     domain.systemArtifact(session, "summary", {
       kind: "summary",
@@ -1145,8 +1150,8 @@ test("the latest change summary stays visible and versioned behind many newer ar
   assert.equal(job.summary?.version, 2);
 });
 
-test("the view and turns keep the latest version of each named result, however many came after", () => {
-  const { domain, store, session } = setup();
+test("the view and turns keep the latest version of each named result, however many came after", (t) => {
+  const { domain, store, session } = setup(t);
   const add = (
     kind: "plan" | "document" | "test" | "diff",
     name: string,
@@ -1202,8 +1207,8 @@ test("the view and turns keep the latest version of each named result, however m
   assert.equal(job.artifacts.at(-1)?.id, second.id);
 });
 
-test("project diagnostics report the newest executions and evidence, not the first ones", () => {
-  const { domain, store, session, project } = setup();
+test("project diagnostics report the newest executions and evidence, not the first ones", (t) => {
+  const { domain, store, session, project } = setup(t);
   for (let i = 0; i < 520; i++)
     domain.artifact(session, {
       kind: "log",
@@ -1232,8 +1237,8 @@ test("startup logs and causal errors redact local owner sign-in links", () => {
   assert.match(safe, /Preview failed/);
   assert.match(safe, /More context/);
 });
-test("a run paused by a provider limit resumes on the model configured since", () => {
-  const { domain, store, session } = setup();
+test("a run paused by a provider limit resumes on the model configured since", (t) => {
+  const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
   const limited = {
@@ -1294,8 +1299,8 @@ test("a run paused by a provider limit resumes on the model configured since", (
   domain.resume(session.id, "local-owner");
   assert.equal(domain.claim()!.execution.harness, "claude");
 });
-test("a provider limit retries at the reported quota reset, else after the backoff", () => {
-  const { domain, store, session } = setup();
+test("a provider limit retries at the reported quota reset, else after the backoff", (t) => {
+  const { domain, store, session } = setup(t);
   const backoff = new Date(Date.now() + 3_600_000).toISOString(),
     reset = new Date(Date.now() + 3 * 3_600_000).toISOString(),
     later = new Date(Date.now() + 50 * 3_600_000).toISOString();
@@ -1345,8 +1350,8 @@ test("a provider limit retries at the reported quota reset, else after the backo
   });
   assert.equal(pause().retryAt, backoff);
 });
-test("a provider-reported reset sets the retry, unless the quota snapshot knows a later exhausted window", () => {
-  const { domain, store, session } = setup();
+test("a provider-reported reset sets the retry, unless the quota snapshot knows a later exhausted window", (t) => {
+  const { domain, store, session } = setup(t);
   const start = Date.now(),
     at = (h: number) => new Date(start + h * 3_600_000).toISOString();
   const pause = (options: object) => {
@@ -1381,8 +1386,8 @@ test("a provider-reported reset sets the retry, unless the quota snapshot knows 
   // A reported reset that already passed falls back to the snapshot.
   assert.equal(pause({ retryAt: at(1), resetAt: at(-1) }), at(2));
 });
-test("a run paused by a provider limit resumes by itself once the limit resets", () => {
-  const { domain, store, session } = setup();
+test("a run paused by a provider limit resumes by itself once the limit resets", (t) => {
+  const { domain, store, session } = setup(t);
   const past = new Date(Date.now() - 60_000).toISOString(),
     future = new Date(Date.now() + 3_600_000).toISOString();
   const job = domain.claim()!;
@@ -1426,8 +1431,8 @@ test("a run paused by a provider limit resumes by itself once the limit resets",
   assert.equal(domain.claim()!.execution.id, review.execution.id);
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
 });
-test("token usage adds up over attempts and appears in diagnostics with title usage", () => {
-  const { domain, store, session, project } = setup();
+test("token usage adds up over attempts and appears in diagnostics with title usage", (t) => {
+  const { domain, store, session, project } = setup(t);
   try {
     const run = {
       input: 100,
@@ -1511,8 +1516,8 @@ test("token usage adds up over attempts and appears in diagnostics with title us
   }
 });
 
-test("trusted evidence streams survive title changes without absorbing same-title agent artifacts", () => {
-  const { domain, session, store } = setup();
+test("trusted evidence streams survive title changes without absorbing same-title agent artifacts", (t) => {
+  const { domain, session, store } = setup(t);
   const content = {
     kind: "test" as const,
     name: "Initial checks",

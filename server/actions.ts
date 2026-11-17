@@ -52,6 +52,7 @@ export const sessionPatch = z.object({
 export const settingsPatch = z.object({
   providers: z.object({ codex: modelSchema, claude: modelSchema }),
   review: modelSchema,
+  automation: modelSchema.optional(),
   defaultProvider: z.enum(["codex", "claude"]).optional(),
   capacity: z.number().int().min(1).max(16),
   /** Stops new automation runs; runs in progress continue. */

@@ -6,8 +6,10 @@ import type {
   Automation,
   AutomationRun,
   Grant,
+  Model,
   Provider,
 } from "../shared/types.ts";
+import { automationModel } from "../shared/models.ts";
 
 /** Runs that still hold one of an automation's concurrent places. */
 export const runActive = (r: Pick<AutomationRun, "status">) =>
@@ -20,7 +22,7 @@ export interface MatchContext {
   paused?: boolean;
   /** Percent of the provider's quota left, when known. */
   quotaLeft?: (provider: Provider) => number | undefined;
-  defaultProvider: Provider;
+  defaultModel: Model;
   now: number;
 }
 export interface Matched {
@@ -69,7 +71,7 @@ export function match(
   for (const a of automations) {
     if (!listens(a, signal)) continue;
     const own = runs.filter((r) => r.automationId === a.id);
-    const provider = a.action.model?.harness ?? ctx.defaultProvider;
+    const provider = automationModel(a.action, ctx.defaultModel).harness;
     const left = ctx.quotaLeft?.(provider);
     // Run now is the owner's own request: only the pause and the chain hold
     // it. One an automation's run asked for is that chain's, under all limits.

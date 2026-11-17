@@ -1,0 +1,162 @@
+import { ChevronDown } from "lucide-react";
+import type { Model, Settings, HarnessCatalog } from "../shared/types.ts";
+import { modelDisplayName } from "../shared/models.ts";
+import { Icon, Select } from "./ui.tsx";
+
+export interface AutomationModelOptions {
+  catalogs: HarnessCatalog[];
+  defaults: Settings["providers"];
+  automation: Model;
+}
+
+export function modelLabel(model: Model, catalogs: HarnessCatalog[]) {
+  const name =
+    catalogs
+      .find((c) => c.harness === model.harness)
+      ?.models.find((m) => m.id === model.model)?.name ||
+    modelDisplayName(model.model) ||
+    "Awaiting model catalog";
+  return `${model.harness === "claude" ? "Claude" : "Codex"} · ${name} · ${model.effort}`;
+}
+
+/** The model new work starts with; opens its fields to change it. */
+export function ModelSummary({
+  model,
+  catalogs,
+  open,
+  onToggle,
+}: {
+  model: Model;
+  catalogs: HarnessCatalog[];
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const catalog = catalogs.find((c) => c.harness === model.harness);
+  const modelName =
+    catalog?.models.find((m) => m.id === model.model)?.name ||
+    modelDisplayName(model.model);
+  const harness = model.harness === "claude" ? "Claude" : "Codex";
+  return (
+    <button
+      type="button"
+      className="model-summary"
+      aria-expanded={open}
+      aria-label={`Model settings: ${harness} ${modelName} ${model.effort}`}
+      onClick={onToggle}
+    >
+      {harness} · {modelName} · {model.effort}
+      <Icon icon={ChevronDown} />
+    </button>
+  );
+}
+export function ModelFields({
+  value,
+  onChange,
+  catalogs = [],
+  fixedProvider = false,
+  disabled = false,
+  defaults,
+}: {
+  value: Model;
+  onChange: (m: Model) => void;
+  catalogs?: HarnessCatalog[];
+  fixedProvider?: boolean;
+  disabled?: boolean;
+  /** Configured defaults to use when the provider changes. */
+  defaults?: Settings["providers"];
+}) {
+  const models =
+    catalogs.find((c) => c.harness === value.harness)?.models || [];
+  const selectedModel = models.find((m) => m.id === value.model);
+  const supportedEfforts = selectedModel?.efforts.length
+    ? selectedModel.efforts
+    : [value.effort];
+  function choose(harness: Model["harness"], model: string) {
+    const selected = catalogs
+      .find((c) => c.harness === harness)
+      ?.models.find((m) => m.id === model);
+    const available = selected?.efforts || [];
+    onChange({
+      harness,
+      model,
+      effort: available.includes(value.effort)
+        ? value.effort
+        : available.includes("high")
+          ? "high"
+          : available[0] || value.effort,
+    });
+  }
+  return (
+    <div className="model-fields">
+      <label>
+        Provider
+        <Select
+          value={value.harness}
+          disabled={fixedProvider || disabled}
+          onChange={(e) => {
+            const harness = e.target.value as Model["harness"];
+            if (defaults?.[harness].model) return onChange(defaults[harness]);
+            const alternatives =
+              catalogs.find((c) => c.harness === harness)?.models || [];
+            choose(harness, alternatives[0]?.id || "");
+          }}
+        >
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+        </Select>
+      </label>
+      <label>
+        Model
+        <Select
+          value={value.model}
+          title={
+            value.harness === "claude"
+              ? "Each model follows Claude updates to its newest version."
+              : undefined
+          }
+          disabled={!models.length || disabled}
+          required
+          onChange={(e) => choose(value.harness, e.target.value)}
+        >
+          {!selectedModel && (
+            <option value={value.model} disabled>
+              {value.model
+                ? `${value.model} (saved selection)`
+                : "Select a model"}
+            </option>
+          )}
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </Select>
+      </label>
+      {!models.length && (
+        <p className="hint">
+          Model choices will appear when the agent worker reports available
+          models.
+        </p>
+      )}
+      <label>
+        Effort
+        <Select
+          value={value.effort}
+          disabled={disabled}
+          onChange={(e) =>
+            onChange({ ...value, effort: e.target.value as Model["effort"] })
+          }
+        >
+          {!supportedEfforts.includes(value.effort) && (
+            <option value={value.effort} disabled>
+              {value.effort} (saved selection)
+            </option>
+          )}
+          {supportedEfforts.map((x) => (
+            <option key={x}>{x}</option>
+          ))}
+        </Select>
+      </label>
+    </div>
+  );
+}

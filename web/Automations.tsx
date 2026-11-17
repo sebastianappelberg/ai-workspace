@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type {
   AutomationView,
   Grant,
+  Model,
   Project,
   RunView,
 } from "../shared/types.ts";
@@ -15,6 +16,12 @@ import {
 } from "../shared/signals.ts";
 import { api } from "./ui.tsx";
 import { SnippetTextarea } from "./Snippets.tsx";
+import { automationModel } from "../shared/models.ts";
+import {
+  ModelFields,
+  modelLabel,
+  type AutomationModelOptions,
+} from "./Models.tsx";
 import type { AccessGrantView } from "../contract/access.ts";
 
 const grantLabels: Record<Grant, string> = {
@@ -37,6 +44,7 @@ function when(at?: string) {
 }
 
 type Draft = {
+  model?: Model;
   name: string;
   trigger: TriggerKind;
   cron: string;
@@ -50,6 +58,7 @@ type Draft = {
   quotaFloor: string;
 };
 const draftOf = (a?: AutomationView): Draft => ({
+  model: a?.action.model,
   name: a?.name ?? "",
   trigger: a?.trigger.kind ?? "schedule.fired",
   cron: a?.schedule?.cron ?? "0 9 * * 1-5",
@@ -127,10 +136,12 @@ function AutomationAccess({ automationId }: { automationId: string }) {
   );
 }
 function Editor({
+  modelOptions,
   automation,
   save,
   cancel,
 }: {
+  modelOptions: AutomationModelOptions;
   automation?: AutomationView;
   save: (body: Record<string, unknown>) => Promise<boolean>;
   cancel: () => void;
@@ -162,7 +173,14 @@ function Editor({
               schedule: { cron: d.cron, tz: d.tz },
             }),
           // The grant decides the mode: Plan to read, Build for the rest.
-          action: { prompt: d.prompt },
+          action: {
+            prompt: d.prompt,
+            ...(d.model
+              ? { model: d.model }
+              : automation
+                ? { model: null }
+                : {}),
+          },
           grant: d.grant,
           limits: {
             concurrent: d.concurrent,
@@ -245,6 +263,35 @@ function Editor({
           ))}
         </select>
       </label>
+      <section aria-label="Automation model">
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={!!d.model}
+            onChange={(e) =>
+              set({
+                model: e.target.checked
+                  ? automationModel(d, modelOptions.automation)
+                  : undefined,
+              })
+            }
+          />
+          Override model
+        </label>
+        {d.model ? (
+          <ModelFields
+            value={d.model}
+            onChange={(model) => set({ model })}
+            catalogs={modelOptions.catalogs}
+            defaults={modelOptions.defaults}
+          />
+        ) : (
+          <p className="hint">
+            Uses default automation model:{" "}
+            {modelLabel(modelOptions.automation, modelOptions.catalogs)}.
+          </p>
+        )}
+      </section>
       {automation && <AutomationAccess automationId={automation.id} />}
       <fieldset className="automation-limits">
         <legend>Limits</legend>
@@ -408,12 +455,14 @@ function Runs({
 }
 
 export function Automations({
+  modelOptions,
   project,
   automations,
   runs,
   reload,
   open,
 }: {
+  modelOptions: AutomationModelOptions;
   project: Project;
   /** Loaded with the rest of Operations, so the page appears in one paint. */
   automations: AutomationView[];
@@ -455,6 +504,7 @@ export function Automations({
               editing === a.id ? (
                 <li key={a.id}>
                   <Editor
+                    modelOptions={modelOptions}
                     automation={a}
                     cancel={() => setEditing(undefined)}
                     save={(body) =>
@@ -528,6 +578,7 @@ export function Automations({
         )}
         {editing === "new" ? (
           <Editor
+            modelOptions={modelOptions}
             cancel={() => setEditing(undefined)}
             save={(body) =>
               act("/automations", "POST", {

@@ -36,7 +36,39 @@ const run = (
   status: AutomationRun["status"],
   createdAt = "2026-11-14T08:00:00Z",
 ) => ({ automationId: "a", status, createdAt }) as AutomationRun;
-const ctx = { defaultProvider: "codex" as const, now };
+const ctx = {
+  defaultModel: {
+    harness: "codex" as const,
+    model: "test-model",
+    effort: "high" as const,
+  },
+  now,
+};
+
+test("quota follows the automation default provider unless the action overrides it", () => {
+  const inherited = automation({
+    limits: { concurrent: 1, perDay: 2, maxDepth: 1, quotaFloor: 20 },
+  });
+  const queried: string[] = [];
+  const context = {
+    ...ctx,
+    defaultModel: { ...ctx.defaultModel, harness: "claude" as const },
+    quotaLeft: (provider: string) => {
+      queried.push(provider);
+      return provider === "claude" ? 10 : 80;
+    },
+  };
+  assert.equal(
+    match(signal(), [inherited], [], context).skip[0].reason,
+    "quota",
+  );
+  const overridden = {
+    ...inherited,
+    action: { ...inherited.action, model: ctx.defaultModel },
+  };
+  assert.equal(match(signal(), [overridden], [], context).start.length, 1);
+  assert.deepEqual(queried, ["claude", "codex"]);
+});
 
 test("match: who listens, and why a match may not run", () => {
   const cases: [

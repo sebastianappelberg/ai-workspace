@@ -11,7 +11,16 @@ export type Migration = (store: Store) => void;
  */
 export const baseline = 16;
 /** Steps after the baseline: `migrations[0]` brings data to `baseline + 1`. */
-export const migrations: Migration[] = [];
+export const migrations: Migration[] = [
+  (store) => {
+    const settings = store.get("settings", "settings");
+    if (settings && !settings.automation)
+      store.put("settings", {
+        ...settings,
+        automation: { ...settings.providers[settings.defaultProvider] },
+      });
+  },
+];
 
 export const dataVersion = (store: Store) =>
   Number(store.db.prepare("PRAGMA user_version").get()!.user_version);

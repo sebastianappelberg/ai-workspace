@@ -28,10 +28,12 @@ import {
   type UntrustedPart,
 } from "../shared/signals.ts";
 import { dueSlot, nextSlot, parseCron, validTimeZone } from "../shared/cron.ts";
+import { automationModel } from "../shared/models.ts";
 import type {
   Automation,
   AutomationRun,
   Grant,
+  Model,
   Origin,
   Provider,
   TurnMode,
@@ -89,7 +91,12 @@ export const automationPatchSchema = z
     enabled: fields.enabled.optional(),
     trigger: fields.trigger.optional(),
     schedule: fields.schedule.nullable().optional(),
-    action: fields.action.partial().optional(),
+    action: fields.action
+      .partial()
+      .extend({
+        model: modelSchema.nullable().optional(),
+      })
+      .optional(),
     grant: fields.grant.optional(),
     limits: limitsSchema.partial().optional(),
   })
@@ -197,6 +204,7 @@ export type AskWorkspace = (
     content: string;
     requestId: string;
     mode?: TurnMode;
+    model?: Model;
     origin?: Origin;
     untrusted?: UntrustedPart[];
   },
@@ -324,6 +332,7 @@ export function createAutomations(store: Store, domain: Domain) {
     ];
     const reading = a.grant === "read";
     const mode = modeFor(a.grant);
+    const model = automationModel(a.action, domain.defaultAutomationModel());
     const where = target(a, signal);
     const intro = describeSignal(signal, a);
     const requestId = `automation:${run.id}`;
@@ -335,6 +344,7 @@ export function createAutomations(store: Store, domain: Domain) {
         content,
         requestId,
         mode,
+        model,
         origin,
         untrusted,
       }).sessionId;
@@ -360,7 +370,7 @@ export function createAutomations(store: Store, domain: Domain) {
                 repositoryId: where.repositoryId,
               }),
               prompt: `${intro}\n\n${a.action.prompt}`,
-              ...(a.action.model && { model: a.action.model }),
+              model,
               mode,
               // Explicit, so no wording in the prompt becomes a delivery.
               intent: reading ? "discuss" : "edit",
@@ -513,7 +523,7 @@ export function createAutomations(store: Store, domain: Domain) {
       {
         paused: !!settings.automationsPaused,
         quotaLeft,
-        defaultProvider: settings.defaultProvider,
+        defaultModel: settings.automation,
         now: at,
       },
     );
@@ -638,6 +648,10 @@ export function createAutomations(store: Store, domain: Domain) {
     );
     return store.transaction(() => {
       const { schedule, ...rest } = b;
+      const { model, ...actionPatch } = b.action ?? {};
+      const action = { ...a.action, ...actionPatch };
+      if (model === null) delete action.model;
+      else if (model !== undefined) action.model = model;
       const nextSchedule =
         schedule === null
           ? undefined
@@ -666,7 +680,7 @@ export function createAutomations(store: Store, domain: Domain) {
               ? { ...b.trigger, filter: a.trigger.filter }
               : (b.trigger ?? a.trigger),
           schedule: nextSchedule,
-          action: { ...a.action, ...b.action },
+          action,
           limits: { ...a.limits, ...b.limits },
           ...(b.enabled === true &&
             !a.enabled &&
