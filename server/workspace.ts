@@ -79,6 +79,7 @@ const automationActions = new Set([
   "update_automation",
   "enable_automation",
   "run_automation",
+  "delete_automation",
 ]);
 /** Snippet writes: the owner applies those that change text in use. */
 const snippetActions = new Set(["create_snippet", "update_snippet"]);
@@ -222,6 +223,34 @@ export function createWorkspace(
     );
     return p;
   }
+  /** Whether a project is the owner's Workspace. */
+  const isWorkspace = (owner: string, id: string) =>
+    !!domain.project(id, owner).scope;
+  /**
+   * Where an automation write may act. The Workspace's own automations are
+   * the one exception to "never the Workspace itself": the owner applies
+   * those changes (no acting turn: Apply or Undo), and only turning one off
+   * or deleting one no access names acts at once (`immediate`).
+   */
+  function automationProject(
+    owner: string,
+    id: string,
+    ctx: Context | undefined,
+    immediate = false,
+  ) {
+    const p = domain.project(id, owner);
+    if (p.scope && (!ctx || immediate)) return p;
+    return project(owner, id);
+  }
+  /** Active or pending access grants that name an automation. */
+  const grantsNaming = (owner: string, automationId: string) =>
+    actions.access
+      .list(owner)
+      .filter(
+        (g) =>
+          (g.status === "active" || g.status === "verifying") &&
+          g.scope.to.automations.includes(automationId),
+      );
   function session(owner: string, id: string) {
     const s = domain.session(id, owner);
     project(owner, s.projectId);
@@ -582,7 +611,12 @@ export function createWorkspace(
       schema: z.union([
         // Asking the owner for access, which only their passkey grants.
         accessRequestSchema
-          .extend({ projectId: idSchema, kind: z.literal("access") })
+          .extend({
+            projectId: idSchema,
+            kind: z.literal("access"),
+            // For one of the Workspace's automations, rather than this turn.
+            automationId: idSchema.optional(),
+          })
           .strict(),
         batchProposalSchema
           .omit({ requestId: true })
@@ -597,28 +631,57 @@ export function createWorkspace(
         ensure(ctx, "Only a workspace turn can propose", 409);
         const p = project(owner, b.projectId);
         if ("kind" in b && b.kind === "access") {
-          const { projectId: _p, kind: _k, ...asked } = b;
+          const { projectId: _p, kind: _k, automationId: named, ...asked } = b;
           // For the work that asks: the automation run it works for, or
-          // this project's turns.
+          // this project's turns. The owner's own Workspace turn may ask for
+          // one of the Workspace's automations, which only reach connections
+          // through Workspace sessions; a run asks only for its own.
+          const running =
+            ctx.origin?.kind === "automation"
+              ? ctx.origin.automationId
+              : undefined;
+          ensure(
+            !named || !running || named === running,
+            "An automation's run asks for access only for its own automation",
+            409,
+          );
+          const forAutomation = named
+            ? actions.automations.get(owner, named)
+            : undefined;
+          ensure(
+            !forAutomation || isWorkspace(owner, forAutomation.projectId),
+            "Only Workspace automations reach connections: name one of the Workspace's automations",
+            409,
+          );
+          const automationId = forAutomation?.id ?? running;
           const r = actions.access.request(
             owner,
             p.id,
             asked,
-            {
-              projectId: p.id,
-              ...(ctx.origin?.kind === "automation" && {
-                automationId: ctx.origin.automationId,
-              }),
-            },
+            { projectId: p.id, ...(automationId && { automationId }) },
             origin(ctx),
           );
+          const a = automationId
+            ? store.get("automations", automationId)
+            : undefined;
           return {
             result: {
               requestId: r.id,
               status: r.status,
-              note: "Asked. It covers nothing until the owner signs it with a passkey in the Approvals inbox, as asked or changed; until then, anything outside built-in access is refused.",
+              note: `Asked. It covers nothing until the owner signs it with a passkey in the Approvals inbox, as asked or changed; until then, anything outside built-in access is refused.${
+                forAutomation
+                  ? ` It covers only the runs of automation “${forAutomation.name}”, not this project's turns; writes run on their own only while it's on with a grant of at least build.${
+                      !forAutomation.enabled
+                        ? " It is off now."
+                        : grants.indexOf(forAutomation.grant) <
+                            grants.indexOf("build")
+                          ? " Its grant is read only now."
+                          : ""
+                    }`
+                  : ""
+              }`,
             },
-            title: `Asked for access to ${r.connectionName} for ${p.name}`,
+            title: `Asked for access to ${r.connectionName} for ${a ? `automation “${a.name}”` : p.name}`,
             target: { projectId: p.id },
             undo: {
               action: "connection_discard",
@@ -901,11 +964,13 @@ export function createWorkspace(
       },
     },
     // Automations: the Workspace writes those that may go as far as build;
-    // higher grants are proposals the owner applies (see needsOwner).
+    // higher grants, and every change to the Workspace's own automations
+    // but turning one off or deleting it, are proposals the owner applies
+    // (see needsOwner).
     create_automation: {
       schema: automationCreateSchema,
-      run(owner, b) {
-        const p = project(owner, b.projectId);
+      run(owner, b, ctx) {
+        const p = automationProject(owner, b.projectId, ctx);
         const a = actions.automations.create(owner, b);
         return {
           result: { automationId: a.id, enabled: a.enabled },
@@ -922,10 +987,10 @@ export function createWorkspace(
     },
     update_automation: {
       schema: automationPatchSchema.extend({ automationId: idSchema }).strict(),
-      run(owner, b) {
+      run(owner, b, ctx) {
         const { automationId, ...patch } = b;
         const before = actions.automations.get(owner, automationId);
-        project(owner, before.projectId);
+        automationProject(owner, before.projectId, ctx);
         ensure(Object.keys(patch).length, "Nothing to update");
         const a = actions.automations.update(owner, automationId, patch);
         const previous = Object.fromEntries(
@@ -965,9 +1030,16 @@ export function createWorkspace(
       schema: z
         .object({ automationId: idSchema, enabled: z.boolean() })
         .strict(),
-      run(owner, b) {
+      run(owner, b, ctx) {
         const before = actions.automations.get(owner, b.automationId);
-        project(owner, before.projectId);
+        // Turning one off takes nothing away the owner can't undo; the
+        // built-in, the owner's own safety net, stays theirs to turn off.
+        automationProject(
+          owner,
+          before.projectId,
+          ctx,
+          !b.enabled && !before.builtIn,
+        );
         const a = actions.automations.update(owner, b.automationId, {
           enabled: b.enabled,
         });
@@ -989,9 +1061,16 @@ export function createWorkspace(
     },
     delete_automation: {
       schema: z.object({ automationId: idSchema }).strict(),
-      run(owner, b) {
+      run(owner, b, ctx) {
         const a = actions.automations.get(owner, b.automationId);
-        project(owner, a.projectId);
+        // Undo can't bring back the access that names it, so deleting one
+        // that access names is the owner's to apply.
+        automationProject(
+          owner,
+          a.projectId,
+          ctx,
+          !grantsNaming(owner, a.id).length,
+        );
         actions.automations.remove(owner, a.id);
         const {
           id: _,
@@ -1022,7 +1101,7 @@ export function createWorkspace(
       schema: z.object({ automationId: idSchema }).strict(),
       run(owner, b, ctx) {
         const a = actions.automations.get(owner, b.automationId);
-        project(owner, a.projectId);
+        automationProject(owner, a.projectId, ctx);
         // Work for an automation's run starts the next run in its chain,
         // under that automation's limits, not as the owner's own Run now.
         const run = actions.automations.runNow(
@@ -1202,7 +1281,11 @@ export function createWorkspace(
         ...store.require("settings", "settings").providers,
         ...b.providers,
       };
-    if (b.projectId) project(owner, b.projectId);
+    // The Workspace's own automations are the owner's to apply here.
+    if (b.projectId)
+      if (action === "create_automation")
+        automationProject(owner, b.projectId, undefined);
+      else project(owner, b.projectId);
     if (b.sessionId) session(owner, b.sessionId);
     return b;
   }
@@ -1330,7 +1413,10 @@ export function createWorkspace(
   }
   /**
    * Automation changes that would let runs go past build (a review, a PR or
-   * a merge) are the owner's to apply: the Workspace proposes them.
+   * a merge) are the owner's to apply: the Workspace proposes them. So is
+   * every change to the Workspace's own automations, whatever their grant,
+   * but turning one off or deleting one no access names: their runs are
+   * Workspace sessions, which act across every project.
    */
   function needsOwner(owner: string, action: string, input: unknown) {
     if (snippetActions.has(action)) return snippetInUse(owner, input);
@@ -1341,6 +1427,19 @@ export function createWorkspace(
         ? store.get("automations", b.automationId)
         : undefined;
     if (known && known.ownerId !== owner) return false;
+    const where =
+      action === "create_automation" ? b.projectId : known?.projectId;
+    const own =
+      typeof where === "string" &&
+      store.get("projects", where)?.ownerId === owner &&
+      !!store.get("projects", where)?.scope;
+    if (own) {
+      if (action === "enable_automation")
+        return b.enabled !== false || !!known?.builtIn;
+      if (action === "delete_automation")
+        return !!known && grantsNaming(owner, known.id).length > 0;
+      return true;
+    }
     const grant: Grant =
       b.grant ??
       known?.grant ??
@@ -1385,6 +1484,21 @@ export function createWorkspace(
         ? (p.input.newRepository as
             { name: string; private: boolean } | undefined)
         : undefined;
+    // An automation it names, and whether it's one of the Workspace's own.
+    const automation =
+      typeof p.input.automationId === "string"
+        ? store.get("automations", p.input.automationId)
+        : undefined;
+    const automationProjectId =
+      p.action === "create_automation"
+        ? (p.input.projectId as string)
+        : automation?.ownerId === owner
+          ? automation.projectId
+          : undefined;
+    const ownAutomation =
+      automationActions.has(p.action) &&
+      !!automationProjectId &&
+      isWorkspace(owner, automationProjectId);
     const title =
       p.action === "allow_container_engine"
         ? `${p.input.allow ? "Allow" : "Stop allowing"} a container engine in ${target}’s sessions`
@@ -1396,9 +1510,11 @@ export function createWorkspace(
             }`
           : targetSession
             ? `${p.action.replaceAll("_", " ")} — ${sessionLabel}`
-            : target
-              ? `${p.action.replaceAll("_", " ")} — ${target}`
-              : p.action.replaceAll("_", " ");
+            : automation && automation.ownerId === owner
+              ? `${p.action.replaceAll("_", " ")} — “${automation.name}” in ${domain.project(automation.projectId, owner).name}`
+              : target
+                ? `${p.action.replaceAll("_", " ")} — ${target}`
+                : p.action.replaceAll("_", " ");
     const warning =
       p.action === "allow_container_engine" && p.input.allow
         ? "Locally the engine is a privileged container: code in those sessions effectively gets access to this computer."
@@ -1406,7 +1522,19 @@ export function createWorkspace(
           ? "Its databases and file volumes are replaced. Code and checkpoints are kept."
           : newRepository
             ? `Applying creates the ${newRepository.private ? "private" : "public"} repository ${newRepository.name} on the connected GitHub account${newRepository.private ? "" : ", visible to everyone"}.`
-            : undefined;
+            : p.action === "delete_automation" && automation
+              ? `It leaves the access that names it (${
+                  grantsNaming(owner, automation.id)
+                    .map((g) => g.connectionName)
+                    .join(", ") || "none now"
+                }); undo creates it again without that access.`
+              : ownAutomation &&
+                  p.action !== "enable_automation" &&
+                  p.action !== "delete_automation"
+                ? "Its runs are Workspace sessions: within its grant they can read and propose operations on every project's connections, start and message sessions, and create automations up to build, without asking."
+                : ownAutomation && p.input.enabled
+                  ? "Once on, its runs are Workspace sessions that act across every project within its grant."
+                  : undefined;
     return { title, warning };
   }
   /** When a proposal version stops being applicable, unapplied. */

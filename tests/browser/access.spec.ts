@@ -130,6 +130,25 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
       ],
     });
 
+    // A Workspace automation, which access names as the Workspace's.
+    const { projects } = await (await request.get("/api/state")).json();
+    const workspaceId = projects.find((p: { scope?: string }) => p.scope).id;
+    expect(
+      (
+        await request.post("/api/automations", {
+          headers,
+          data: {
+            projectId: workspaceId,
+            name: "Pantry rounds",
+            trigger: { kind: "schedule.fired" },
+            schedule: { cron: "0 6 * * *", tz: "UTC" },
+            action: { prompt: "Check the shelves" },
+            grant: "build",
+          },
+        })
+      ).status(),
+    ).toBe(200);
+
     // Settings: a passkey first, which the runner verifies.
     await page.goto("/");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -161,6 +180,9 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
       form.getByLabel("Run Empty a shelf without asking"),
     ).toBeDisabled();
     await expect(form).toContainText("Destructive: always asks you");
+    await expect(
+      form.getByLabel("Workspace automation Pantry rounds"),
+    ).not.toBeChecked();
     await form.getByLabel("Turns in Larder").check();
     await form.getByRole("button", { name: "Sign with passkey" }).click();
     // The runner checks the signature over exactly what was signed.

@@ -32,6 +32,16 @@ interface AccessConnection {
   reads: { id: string; title: string }[];
   writes: { id: string; title: string; alwaysAsks?: string }[];
 }
+/** Which automation, and where its runs work: the Workspace's work across projects. */
+function automationLabel(
+  a: { name: string; projectId: string },
+  projects: Project[],
+) {
+  const p = projects.find((x) => x.id === a.projectId);
+  return p?.scope
+    ? `Workspace automation ${a.name}`
+    : `Automation ${a.name}${p ? ` in ${p.name}` : ""}`;
+}
 interface AccessState {
   connections: AccessConnection[];
   automations: { id: string; name: string; projectId: string }[];
@@ -349,7 +359,7 @@ function AccessForm({
                 })
               }
             />
-            Automation {a.name}
+            {automationLabel(a, projects)}
           </label>
         ))}
       </fieldset>

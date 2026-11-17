@@ -544,6 +544,12 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
   assert.match(prompt, /connection_logs \{projectId/);
   assert.match(prompt, /create_project \{[^}]*newRepository\?:\{name/);
   assert.match(prompt, /normally get a new private GitHub repository/);
+  // Its own automations are the one exception to never steering itself.
+  assert.match(
+    prompt,
+    /never target the Workspace itself, except its own automations/,
+  );
+  assert.match(prompt, /kind:"access",automationId/);
   assert.doesNotMatch(prompt, /operation summary/);
   const plan = promptFor({
     ...job,
@@ -1409,7 +1415,7 @@ test("Workspace automation delegation inherits the running model with explicit c
   const created = await request("/api/automations", "POST", {
     projectId: workspace.id,
     name: "Coordinate audit",
-    trigger: { kind: "ops.check_down" },
+    trigger: { kind: "manual.run" },
     action: { prompt: "Start an audit", model: inherited },
     grant: "build",
   });
@@ -1494,7 +1500,7 @@ test("Workspace make_operable preserves inherited and explicit models for delaye
       const created = await request("/api/automations", "POST", {
         projectId: workspace.id,
         name: "Coordinate operations",
-        trigger: { kind: "ops.check_down" },
+        trigger: { kind: "manual.run" },
         action: { prompt: "Make Garden operable", model: inherited },
         grant: "build",
       });
@@ -2829,6 +2835,263 @@ test("the Workspace writes automations up to build and proposes higher grants fo
   assert.ok(listed.body.automations.some((a: any) => a.id === id));
 });
 
+test("the Workspace's own automations are the owner's to create, change, turn on and run; turning one off or deleting it acts at once", async (t) => {
+  const { turn, store, workspace, request, approve, claimed } = setup(t);
+  const { act } = turn("Review the events every morning");
+  const daily = {
+    projectId: workspace.id,
+    name: "Daily event review",
+    trigger: { kind: "schedule.fired" },
+    schedule: { cron: "0 7 * * *", tz: "Europe/Stockholm" },
+    action: { prompt: "Review events due for review and propose corrections" },
+  };
+  const named = (name: string) =>
+    store.all("automations").filter((a) => a.name === name);
+  // Whatever the grant, creating one in the Workspace is proposed.
+  for (const grant of ["read", "build"]) {
+    const made = await act("create_automation", { ...daily, grant });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    assert.equal(made.body.status, "proposed");
+  }
+  assert.equal(named(daily.name).length, 0);
+  const proposed = await act("create_automation", {
+    ...daily,
+    grant: "build",
+  });
+  const card = await request(`/api/artifacts/${proposed.body.id}/proposal`);
+  assert.equal(card.body.status, "pending");
+  assert.match(card.body.title, /create automation — Workspace/);
+  assert.match(card.body.warning, /Workspace sessions/);
+  assert.equal((await approve(proposed)).status, 200);
+  const [made] = named(daily.name);
+  assert.equal(made.projectId, workspace.id);
+  assert.equal(made.grant, "build");
+  const id = made.id;
+  // Changing it and turning it on are proposed too.
+  const renamed = await act("update_automation", {
+    automationId: id,
+    name: "Morning review",
+  });
+  assert.equal(renamed.body.status, "proposed");
+  assert.equal(store.require("automations", id).name, daily.name);
+  assert.match(
+    (await request(`/api/artifacts/${renamed.body.id}/proposal`)).body.title,
+    /update automation — “Daily event review” in Workspace/,
+  );
+  // Turning it off acts at once, and the owner can undo it.
+  const off = await act("enable_automation", {
+    automationId: id,
+    enabled: false,
+  });
+  assert.equal(off.status, 200, JSON.stringify(off.body));
+  assert.equal(off.body.undoable, true);
+  assert.equal(store.require("automations", id).enabled, false);
+  assert.equal(
+    (await request(`/api/actions/${off.body.actionId}/undo`, "POST")).status,
+    200,
+  );
+  assert.equal(store.require("automations", id).enabled, true);
+  await act("enable_automation", { automationId: id, enabled: false });
+  const on = await act("enable_automation", {
+    automationId: id,
+    enabled: true,
+  });
+  assert.equal(on.body.status, "proposed");
+  assert.equal(store.require("automations", id).enabled, false);
+  assert.equal((await approve(on)).status, 200);
+  assert.equal(store.require("automations", id).enabled, true);
+  // Running it is proposed; applied, it is the owner's Run now, in the Workspace.
+  const run = await act("run_automation", { automationId: id });
+  assert.equal(run.body.status, "proposed");
+  assert.equal(store.all("runs", { automationId: id }).length, 0);
+  const ran = await approve(run);
+  assert.equal(ran.status, 200, JSON.stringify(ran.body));
+  assert.equal(ran.body.status, "started");
+  const session = store.require("sessions", ran.body.sessionId);
+  assert.equal(session.projectId, workspace.id);
+  // Its own run changing it is proposed as well.
+  const own = claimed(session.id);
+  const raise = await own.act("update_automation", {
+    automationId: id,
+    limits: { perDay: 50 },
+  });
+  assert.equal(raise.body.status, "proposed", JSON.stringify(raise.body));
+  assert.equal(store.require("automations", id).limits.perDay, 5);
+  own.finish("Reviewed.");
+  // Deleting one no access names acts at once, and undo makes it again.
+  const deleted = await act("delete_automation", { automationId: id });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+  assert.equal(store.get("automations", id), undefined);
+  assert.equal(
+    (await request(`/api/actions/${deleted.body.actionId}/undo`, "POST"))
+      .status,
+    200,
+  );
+  const [again] = named(daily.name);
+  assert.equal(again.projectId, workspace.id);
+  // Once access names it, deleting it is the owner's: undo couldn't restore that.
+  const scope = {
+    resources: "*" as const,
+    reads: ["events.unreviewed"],
+    writes: ["events.review"],
+    autoApprove: ["events.review"],
+    to: { projects: [], automations: [again.id] },
+  };
+  store.put("accessGrants", {
+    ...entity(),
+    ownerId: owner,
+    connectionId: "conn",
+    connectionName: "Philosophy",
+    adapter: "ops-app",
+    credential: "key",
+    signed: scope,
+    scope,
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    assertion: {
+      credentialId: "c",
+      clientDataJSON: "d",
+      authenticatorData: "a",
+      signature: "s",
+    },
+    status: "active",
+    version: 1,
+    runnerVersion: 1,
+  } as any);
+  const guarded = await act("delete_automation", { automationId: again.id });
+  assert.equal(guarded.body.status, "proposed", JSON.stringify(guarded));
+  assert.ok(store.get("automations", again.id));
+  assert.match(
+    (await request(`/api/artifacts/${guarded.body.id}/proposal`)).body.warning,
+    /Philosophy/,
+  );
+  // The built-in is the owner's safety net: turning it off is proposed.
+  const builtIn = (await request("/api/automations")).body.find(
+    (a: any) => a.builtIn === "fix-failed-updates",
+  );
+  const quiet = await act("enable_automation", {
+    automationId: builtIn.id,
+    enabled: false,
+  });
+  assert.equal(quiet.body.status, "proposed");
+  assert.equal(store.require("automations", builtIn.id).enabled, true);
+  // Every other write still never targets the Workspace.
+  const steer = await act("create_session", {
+    projectId: workspace.id,
+    prompt: "Do it yourself",
+  });
+  assert.equal(steer.status, 409);
+  assert.match(steer.body.error, /not the Workspace itself/);
+});
+test("a Workspace automation runs on a schedule or with Run now only", async (t) => {
+  const { workspace, project, request } = setup(t);
+  const body = (projectId: string, kind: string) => ({
+    projectId,
+    name: `On ${kind}`,
+    trigger: { kind },
+    action: { prompt: "Look around" },
+    grant: "build",
+  });
+  const ci = await request(
+    "/api/automations",
+    "POST",
+    body(workspace.id, "ci.failed_after_merge"),
+  );
+  assert.equal(ci.status, 400);
+  assert.match(ci.body.error, /schedule or with Run now/);
+  const manual = await request(
+    "/api/automations",
+    "POST",
+    body(workspace.id, "manual.run"),
+  );
+  assert.equal(manual.status, 200, JSON.stringify(manual.body));
+  const changed = await request(`/api/automations/${manual.body.id}`, "PATCH", {
+    trigger: { kind: "ops.check_down" },
+  });
+  assert.equal(changed.status, 400);
+  // A project's own automations keep every trigger.
+  assert.equal(
+    (
+      await request(
+        "/api/automations",
+        "POST",
+        body(project.id, "ci.failed_after_merge"),
+      )
+    ).status,
+    200,
+  );
+});
+test("the owner's Workspace turn asks for access for one of the Workspace's automations, and a run only for its own", async (t) => {
+  const { turn, claimed, store, domain, workspace, project, request } =
+    setup(t);
+  const site = domain.createProject(owner, "Site");
+  const account = store.put("connections", {
+    ...entity(),
+    ownerId: owner,
+    adapter: "cloudflare",
+    name: "Cloudflare",
+    status: "connected",
+    accounts: [{ id: "acc1", name: "Acme" }],
+    proven: ["pages"],
+    missing: [],
+    credentialVersion: 1,
+  });
+  const create = async (name: string, projectId: string) =>
+    (
+      await request("/api/automations", "POST", {
+        projectId,
+        name,
+        trigger: { kind: "schedule.fired" },
+        schedule: { cron: "0 6 * * *", tz: "UTC" },
+        action: { prompt: `${name}: look after the sites` },
+        grant: "build",
+      })
+    ).body.id as string;
+  const keeper = await create("Keeper", workspace.id);
+  const sweeper = await create("Sweeper", workspace.id);
+  const local = await create("Local", project.id);
+  const ask = (act: (a: string, i?: unknown) => Promise<any>, id?: string) =>
+    act("connection_propose", {
+      projectId: site.id,
+      kind: "access",
+      connectionId: account.id,
+      reads: ["deployments"],
+      reason: "To follow the builds",
+      ...(id && { automationId: id }),
+    });
+  const { act } = turn("Give Keeper what it needs");
+  const asked = await ask(act, keeper);
+  assert.equal(asked.status, 200, JSON.stringify(asked.body));
+  assert.equal(asked.body.status, "pending");
+  assert.match(asked.body.note, /only the runs of automation “Keeper”/);
+  const r = store.require("accessRequests", asked.body.requestId);
+  assert.deepEqual(r.scope.to, { projects: [], automations: [keeper] });
+  assert.equal(r.proposedBy?.kind, "workspace");
+  assert.match(
+    store.require("actions", asked.body.actionId).title,
+    /for automation “Keeper”/,
+  );
+  // Only the Workspace's automations reach connections.
+  const outside = await ask(act, local);
+  assert.equal(outside.status, 409);
+  assert.match(outside.body.error, /Only Workspace automations/);
+  assert.equal((await ask(act, crypto.randomUUID())).status, 404);
+  // A run asks for its own automation, never another's.
+  const ran = await request(`/api/automations/${sweeper}/run`, "POST", {
+    requestId: "now",
+  });
+  const run = claimed(store.require("runs", ran.body.id).sessionId!);
+  const other = await ask(run.act, keeper);
+  assert.equal(other.status, 409);
+  assert.match(other.body.error, /only for its own/);
+  for (const id of [sweeper, undefined]) {
+    const mine = await ask(run.act, id);
+    assert.equal(mine.status, 200, JSON.stringify(mine.body));
+    assert.deepEqual(
+      store.require("accessRequests", mine.body.requestId).scope.to,
+      { projects: [], automations: [sweeper] },
+    );
+  }
+});
 test("the Workspace writes new snippets, and changing text already in use is the owner's to apply", async (t) => {
   const { turn, store, project, request } = setup(t);
   // The owner's own routes: a snippet, listed with where it is used.

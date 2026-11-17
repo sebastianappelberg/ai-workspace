@@ -194,6 +194,15 @@ export const triggerKinds = [
   "ops.production_failed",
 ] as const satisfies readonly SignalKind[];
 export type TriggerKind = (typeof triggerKinds)[number];
+/**
+ * What a Workspace automation may be started by. Other signals belong to a
+ * project and only reach that project's automations, so they never fire one
+ * in the Workspace; its built-in keeps the update failure it was made for.
+ */
+export const workspaceTriggers = [
+  "schedule.fired",
+  "manual.run",
+] as const satisfies readonly TriggerKind[];
 /** Signals the worker may report from outside the application. */
 export const externalKinds = [
   "host.update_failed",

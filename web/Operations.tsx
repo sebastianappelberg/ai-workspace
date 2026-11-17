@@ -883,6 +883,38 @@ export function Operations({
     (b) => b.status === "proposed",
   ).length;
   const waiting = waitingQueues + waitingActions;
+  // The Workspace runs nothing in production of its own: its Operations are
+  // its automations, whose runs maintain the other projects.
+  if (project.scope)
+    return (
+      <div className="operations">
+        {(actionError || error) && (
+          <p role="alert" className="error-text">
+            {actionError || error}
+          </p>
+        )}
+        {!loaded ? (
+          !error && <p className="hint">Loading automations…</p>
+        ) : (
+          <>
+            <p className="hint">
+              Each run of these automations is a Workspace session that works
+              across your projects, held to its grant. What it proposes on a
+              project's connections waits in that project's Operations, unless
+              access you signed for the automation lets it run on its own.
+            </p>
+            <Automations
+              modelOptions={modelOptions}
+              project={project}
+              automations={loaded.automations}
+              runs={loaded.runs}
+              reload={load}
+              open={open}
+            />
+          </>
+        )}
+      </div>
+    );
   return (
     <div className="operations">
       {(actionError || error) && (

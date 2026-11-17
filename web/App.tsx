@@ -4163,7 +4163,8 @@ function SettingsDialog({
               <h3>Automations</h3>
               <p className="hint">
                 Automations start work by themselves; each project lists its own
-                under Operations.
+                under Operations. The Workspace's, under its Operations, run on
+                a schedule and maintain your projects.
               </p>
               <section
                 className="settings-group"

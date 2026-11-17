@@ -12,6 +12,7 @@ import { grants } from "../shared/types.ts";
 import {
   signalLabels,
   triggerKinds,
+  workspaceTriggers,
   type TriggerKind,
 } from "../shared/signals.ts";
 import { api } from "./ui.tsx";
@@ -30,6 +31,14 @@ const grantLabels: Record<Grant, string> = {
   review_fix: "Build, then review and fix",
   draft_pr: "Build, then open a draft PR",
   merge_main: "Build, then merge to main",
+};
+/** In the Workspace, a run builds nothing itself: it coordinates. */
+const workspaceGrantLabels: Record<Grant, string> = {
+  read: "Read and report",
+  build: "Coordinate: propose operations, start and message sessions",
+  review_fix: "Coordinate, and have the sessions it starts reviewed and fixed",
+  draft_pr: "Coordinate, and open draft PRs of the sessions it starts",
+  merge_main: "Coordinate, and merge the sessions it starts to main",
 };
 const statusLabels: Record<RunView["status"], string> = {
   pending: "Starting",
@@ -138,17 +147,34 @@ function AutomationAccess({ automationId }: { automationId: string }) {
 function Editor({
   modelOptions,
   automation,
+  workspace,
   save,
   cancel,
 }: {
   modelOptions: AutomationModelOptions;
   automation?: AutomationView;
+  /** One of the Workspace's own, whose runs work across projects. */
+  workspace?: boolean;
   save: (body: Record<string, unknown>) => Promise<boolean>;
   cancel: () => void;
 }) {
   const [d, setD] = useState(() => draftOf(automation));
   const set = (patch: Partial<Draft>) => setD({ ...d, ...patch });
   const builtIn = !!automation?.builtIn;
+  // Other signals belong to a project and never reach the Workspace; one
+  // saved before keeps showing what it is.
+  const triggers: readonly TriggerKind[] = workspace
+    ? [
+        ...workspaceTriggers,
+        ...(automation &&
+        !(workspaceTriggers as readonly string[]).includes(
+          automation.trigger.kind,
+        )
+          ? [automation.trigger.kind]
+          : []),
+      ]
+    : triggerKinds;
+  const labels = workspace ? workspaceGrantLabels : grantLabels;
   // The editor has no field for a trigger's filter: it keeps the one set
   // through the API or the Workspace while the trigger stays the same.
   const filter =
@@ -207,7 +233,7 @@ function Editor({
             value={d.trigger}
             onChange={(e) => set({ trigger: e.target.value as TriggerKind })}
           >
-            {triggerKinds.map((kind) => (
+            {triggers.map((kind) => (
               <option key={kind} value={kind}>
                 {signalLabels[kind]}
               </option>
@@ -258,11 +284,18 @@ function Editor({
         >
           {grants.map((g) => (
             <option key={g} value={g}>
-              {grantLabels[g]}
+              {labels[g]}
             </option>
           ))}
         </select>
       </label>
+      {workspace && (
+        <p className="hint">
+          Each run is a Workspace session working across your projects. To
+          propose operations it needs Coordinate or more, and access you sign in
+          Settings → Accounts → Access that names this automation.
+        </p>
+      )}
       <section aria-label="Automation model">
         <label className="checkbox">
           <input
@@ -506,6 +539,7 @@ export function Automations({
                   <Editor
                     modelOptions={modelOptions}
                     automation={a}
+                    workspace={!!project.scope}
                     cancel={() => setEditing(undefined)}
                     save={(body) =>
                       act(`/automations/${a.id}`, "PATCH", body).then(
@@ -525,7 +559,12 @@ export function Automations({
                       {a.schedule
                         ? ` (${a.schedule.cron}, ${a.schedule.tz})`
                         : ""}{" "}
-                      · {grantLabels[a.grant]}
+                      ·{" "}
+                      {
+                        (project.scope ? workspaceGrantLabels : grantLabels)[
+                          a.grant
+                        ]
+                      }
                       {!a.enabled && " · Off"}
                     </span>
                     <small className="operations-actions">
@@ -579,6 +618,7 @@ export function Automations({
         {editing === "new" ? (
           <Editor
             modelOptions={modelOptions}
+            workspace={!!project.scope}
             cancel={() => setEditing(undefined)}
             save={(body) =>
               act("/automations", "POST", {

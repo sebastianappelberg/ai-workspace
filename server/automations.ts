@@ -25,6 +25,7 @@ import {
   signalLabels,
   triggerKinds,
   type Signal,
+  workspaceTriggers,
   type UntrustedPart,
 } from "../shared/signals.ts";
 import { dueSlot, nextSlot, parseCron, validTimeZone } from "../shared/cron.ts";
@@ -118,6 +119,14 @@ function checked(a: Automation): Automation {
   // The grant decides the mode: a run that may only read discusses in Plan,
   // and one allowed to build or more works in Build, which edits need.
   return { ...a, action: { ...a.action, mode: modeFor(a.grant) } };
+}
+/** A Workspace automation starts only from `workspaceTriggers`. */
+function fitsWorkspace(a: Pick<Automation, "trigger" | "builtIn">) {
+  ensure(
+    a.builtIn ||
+      (workspaceTriggers as readonly string[]).includes(a.trigger.kind),
+    "A Workspace automation runs on a schedule or with Run now: other signals belong to a project and never reach the Workspace",
+  );
 }
 /** The mode a run works in, by its automation's grant. */
 export const modeFor = (grant: Grant): TurnMode =>
@@ -616,6 +625,7 @@ export function createAutomations(store: Store, domain: Domain) {
     consistent(b.grant, b.action.mode);
     const p = domain.project(b.projectId, owner);
     ensure(!p.archivedAt, "Restore this project to add automations to it", 409);
+    if (p.scope) fitsWorkspace(b);
     fitsWithSnippets(owner, b.action.prompt);
     return store.transaction(() => {
       const a = store.put(
@@ -646,6 +656,8 @@ export function createAutomations(store: Store, domain: Domain) {
       "A built-in automation keeps its trigger",
       409,
     );
+    if (b.trigger && store.get("projects", a.projectId)?.scope)
+      fitsWorkspace({ trigger: b.trigger, builtIn: a.builtIn });
     return store.transaction(() => {
       const { schedule, ...rest } = b;
       const { model, ...actionPatch } = b.action ?? {};

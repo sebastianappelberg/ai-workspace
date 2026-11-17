@@ -8043,6 +8043,41 @@ test("automation: write one in the editor, Run now, and follow its run in the Ru
   await expect(runs.getByRole("list", { name: "Upcoming" })).toHaveCount(0);
 });
 
+test("automation: the Workspace's Operations list only its automations, which run on a schedule or with Run now", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("navigation", { name: "Projects and sessions" })
+    .getByTitle("Workspace: sessions that see and act on every project")
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const panel = page.getByRole("tabpanel");
+  await expect(panel).toContainText("works across your projects");
+  // Nothing of a project's own production: the Workspace has none.
+  await expect(panel.getByRole("region", { name: "Resources" })).toHaveCount(0);
+  await expect(panel.getByRole("region", { name: "Overview" })).toHaveCount(0);
+  const section = panel.getByRole("region", { name: "Automations" });
+  await section.getByRole("button", { name: "New automation" }).click();
+  const editor = section.getByRole("form", { name: "New automation" });
+  const starts = editor.getByLabel("Starts when").locator("option");
+  await expect(starts).toHaveCount(2);
+  await editor.getByLabel("Name").fill("Event review");
+  await editor.getByLabel(/Schedule/).fill("0 7 * * *");
+  await editor.getByLabel("Time zone").fill("UTC");
+  await editor
+    .getByLabel("Instructions for each run")
+    .fill("Review events due for review and propose corrections");
+  await expect(editor.getByLabel("Each run may")).toContainText(
+    "Coordinate: propose operations",
+  );
+  await expect(editor).toContainText("access you sign");
+  await editor.getByRole("button", { name: "Create automation" }).click();
+  const list = section.getByRole("list", { name: "Automations" });
+  await expect(list).toContainText("Event review");
+  await expect(list).toContainText("Coordinate");
+});
+
 test("automation: independent default is configured in Settings and inherited by new runs", async ({
   baseURL,
   page,

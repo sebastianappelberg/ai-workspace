@@ -17,11 +17,15 @@ export const proposalActions = {
   save_project_data: "{sessionId}",
   reset_session_data: "{sessionId}",
   create_automation:
-    "{projectId,name,trigger:{kind,filter?},schedule?:{cron,tz},action:{prompt,mode?,model?},grant:review_fix|draft_pr|merge_main,limits?,enabled?} (grants above build)",
+    "{projectId,name,trigger:{kind,filter?},schedule?:{cron,tz},action:{prompt,mode?,model?},grant?,limits?,enabled?} (grants above build, or any grant in the Workspace)",
   update_automation:
-    "{automationId,name?,enabled?,trigger?,schedule?,action?:{prompt?,mode?,model?:{harness,model,effort}|null},grant?,limits?} (model:null restores the automation default; when the grant is above build)",
-  enable_automation: "{automationId,enabled:true} (grant above build)",
-  run_automation: "{automationId} (grant above build)",
+    "{automationId,name?,enabled?,trigger?,schedule?,action?:{prompt?,mode?,model?:{harness,model,effort}|null},grant?,limits?} (model:null restores the automation default; when the grant is above build, or one of the Workspace's)",
+  enable_automation:
+    "{automationId,enabled} (on: grant above build or one of the Workspace's; off: the built-in)",
+  run_automation:
+    "{automationId} (grant above build, or one of the Workspace's)",
+  delete_automation:
+    "{automationId} (one of the Workspace's that access names)",
   create_snippet:
     "{name,text} (when project or automation instructions already say {{name}})",
   update_snippet: "{snippetId,name?,text?} (when the snippet is in use)",
