@@ -387,11 +387,35 @@ export const approvalSignals: Derivation<"approvals"> = (before, after) => {
   ];
 };
 
+/** Work asked the owner for access, which only their passkey grants. */
+export const accessRequestSignals: Derivation<"accessRequests"> = (
+  before,
+  after,
+) => {
+  if (before || after.status !== "pending") return [];
+  return [
+    {
+      kind: "approval.waiting",
+      ownerId: after.ownerId,
+      projectId: after.projectId,
+      dedupeKey: `access-request:${after.id}`,
+      summary: `Work asks for access to ${after.connectionName}: ${after.reason.slice(0, 150)}`,
+      facts: {
+        approvalId: after.id,
+        provider: "connections",
+        kind: "access",
+        needs: "passkey",
+      },
+    },
+  ];
+};
+
 const derivations: { [K in keyof Tables]?: Derivation<K> } = {
   sessions: sessionSignals,
   deliveries: deliverySignals,
   resources: resourceSignals,
   connections: connectionSignals,
+  accessRequests: accessRequestSignals,
   approvals: (before, after, view) => [
     ...approvalSignals(before, after, view),
     ...batchSignals(before, after, view),

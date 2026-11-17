@@ -8,10 +8,26 @@ export interface ContractKey {
   d: string;
   kid: string;
 }
+/**
+ * A key whose private half stays where it is: it signs a token itself. Any
+ * call taking a key takes one, as the workbench's runner passes it.
+ */
+export interface ContractSigner {
+  x: string;
+  kid: string;
+  token(
+    audience: string,
+    options?: {
+      claims?: Record<string, unknown>;
+      header?: Record<string, unknown>;
+      at?: number;
+    },
+  ): string;
+}
 export function keyId(publicKey: string): string;
 export function generateKey(): ContractKey;
 export function signToken(
-  key: ContractKey,
+  key: ContractKey | ContractSigner,
   audience: string,
   options?: {
     claims?: Record<string, unknown>;
@@ -21,7 +37,7 @@ export function signToken(
 ): string;
 export function bodyHash(body: string | Uint8Array): string;
 export function signWrite(
-  key: ContractKey,
+  key: ContractKey | ContractSigner,
   audience: string,
   path: string,
   idempotencyKey: string,
@@ -83,7 +99,7 @@ export function logLines(
   | undefined;
 export function checkContract(options: {
   base: string;
-  key: ContractKey;
+  key: ContractKey | ContractSigner;
   fetcher?: (
     url: string,
     init: { method?: string; headers: Record<string, string>; body?: string },

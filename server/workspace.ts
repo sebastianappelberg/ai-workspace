@@ -8,6 +8,7 @@ import { Domain, ensure, redact } from "./domain.ts";
 import { secretKey } from "../contract/redact.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
 import {
+  accessRequestSchema,
   batchProposalSchema,
   logsQuerySchema,
   operationsProposalSchema,
@@ -38,6 +39,12 @@ import {
   type RepositoryReadSnapshot,
 } from "./protocol.ts";
 import { matchRepositories } from "../shared/repositories.ts";
+import { describe as integration } from "../integrations/index.ts";
+import { declaredOperations } from "../contract/integration.ts";
+import {
+  platformReads,
+  type PlatformRead,
+} from "../contract/profiles/platform.ts";
 import { contextSummary } from "../shared/usage.ts";
 import { effectiveOrigin, may, type Action } from "./authority.ts";
 import { causeOf } from "./signals.ts";
@@ -556,8 +563,12 @@ export function createWorkspace(
     // batch with a passkey, and the runner checks it before sending anything.
     // Writes to an app: queue decisions, or operations with their input.
     // Secret fields stay empty for the owner, who fills them in when applying.
-    operations_propose: {
+    connection_propose: {
       schema: z.union([
+        // Asking the owner for access, which only their passkey grants.
+        accessRequestSchema
+          .extend({ projectId: idSchema, kind: z.literal("access") })
+          .strict(),
         batchProposalSchema
           .omit({ requestId: true })
           .extend({ projectId: idSchema, requestId: idSchema.optional() })
@@ -570,6 +581,36 @@ export function createWorkspace(
       run(owner, b, ctx) {
         ensure(ctx, "Only a workspace turn can propose", 409);
         const p = project(owner, b.projectId);
+        if ("kind" in b && b.kind === "access") {
+          const { projectId: _p, kind: _k, ...asked } = b;
+          // For the work that asks: the automation run it works for, or
+          // this project's turns.
+          const r = actions.access.request(
+            owner,
+            p.id,
+            asked,
+            {
+              projectId: p.id,
+              ...(ctx.origin?.kind === "automation" && {
+                automationId: ctx.origin.automationId,
+              }),
+            },
+            origin(ctx),
+          );
+          return {
+            result: {
+              requestId: r.id,
+              status: r.status,
+              note: "Asked. It covers nothing until the owner signs it with a passkey in the Approvals inbox, as asked or changed; until then, anything outside built-in access is refused.",
+            },
+            title: `Asked for access to ${r.connectionName} for ${p.name}`,
+            target: { projectId: p.id },
+            undo: {
+              action: "connection_discard",
+              input: { requestId: r.id },
+            },
+          };
+        }
         const { projectId: _p, ...input } = b;
         // The proposing work's origin: the Workspace's turn, or the
         // automation run it works for.
@@ -616,16 +657,27 @@ export function createWorkspace(
           // One already approved by access runs at once: there's nothing to undo.
           ...(!automatic && {
             undo: {
-              action: "operations_discard",
+              action: "connection_discard",
               input: { batchId: batch.id },
             },
           }),
         };
       },
     },
-    operations_discard: {
-      schema: z.object({ batchId: idSchema }).strict(),
+    connection_discard: {
+      schema: z.union([
+        z.object({ batchId: idSchema }).strict(),
+        z.object({ requestId: idSchema }).strict(),
+      ]),
       run(owner, b) {
+        if ("requestId" in b) {
+          const r = actions.access.discardRequest(owner, b.requestId);
+          return {
+            result: { requestId: r.id, status: r.status },
+            title: `Withdrew the request for access to ${r.connectionName}`,
+            target: { projectId: r.projectId },
+          };
+        }
         const batch = actions.batches.discard(owner, b.batchId);
         return {
           result: { batchId: batch.id, status: batch.status },
@@ -1832,6 +1884,97 @@ export function createWorkspace(
     return safe;
   }
   // Text collected from production is untrusted, whichever read returns it.
+  /** Whose work a read is, by the access it may run under. */
+  const readPrincipal = (projectId: string, o?: Origin) => ({
+    projectId,
+    ...(o?.kind === "automation" && { automationId: o.automationId }),
+  });
+  /**
+   * A project's resources whose integration lists its own operations in its
+   * description, answered here from what its profiles collect.
+   */
+  const describedResources = (owner: string, projectId: string) =>
+    actions.operations.overview(owner, projectId).resources.flatMap((r) => {
+      const description = integration(r.adapter);
+      const listed = description?.operations;
+      if (!description || !Array.isArray(listed)) return [];
+      const offered = declaredOperations(description);
+      const operations = listed.filter(
+        (o) =>
+          o.kind === "read" &&
+          o.id in platformReads &&
+          offered.has(platformReads[o.id as PlatformRead]),
+      );
+      return operations.length
+        ? [{ resource: r, description, operations }]
+        : [];
+    });
+  /** A read an integration's description lists, answered from the profile. */
+  function describedRead(
+    owner: string,
+    projectId: string,
+    resourceId: string,
+    operation: PlatformRead,
+    input: Record<string, unknown> = {},
+  ) {
+    if (operation === "deployments") {
+      const b = z
+        .object({ limit: z.number().int().min(1).max(50).default(20) })
+        .strict()
+        .parse(input);
+      const { sources, deployments } = actions.platforms.deployments(
+        owner,
+        projectId,
+        { limit: b.limit, resourceId },
+      );
+      return { status: "done", output: { sources, deployments } };
+    }
+    const b = z
+      .object({ deploymentId: z.string().max(200).optional() })
+      .strict()
+      .parse(input);
+    const { deployments } = actions.platforms.deployments(owner, projectId, {
+      limit: 50,
+      resourceId,
+    });
+    // The one named, or the newest failed production build's.
+    const wanted =
+      deployments.find((d) => d.id === b.deploymentId) ??
+      (b.deploymentId
+        ? undefined
+        : deployments.find(
+            (d) => d.environment === "production" && d.status === "failed",
+          ));
+    if (!wanted)
+      return {
+        status: "failed",
+        error: b.deploymentId
+          ? "No such deployment on this resource."
+          : "No failed production build to show a log for.",
+      };
+    const log = wanted.hasLog
+      ? actions.platforms.buildLog(owner, projectId, resourceId, wanted.id).log
+      : undefined;
+    return {
+      status: "done",
+      output: log
+        ? {
+            deploymentId: wanted.id,
+            error: log.error,
+            truncated: log.truncated,
+            ...(log.incomplete && { incomplete: true }),
+            lines: log.lines.slice(-400).map((l) => ({
+              ...l,
+              line: clip(l.line, 1_000),
+            })),
+          }
+        : {
+            deploymentId: wanted.id,
+            missing:
+              "No log has been collected for it yet; the owner can fetch it from Deployments.",
+          },
+    };
+  }
   const operationsRead = (owner: string, projectId: string) => {
     const {
       runner,
@@ -2133,13 +2276,13 @@ export function createWorkspace(
         content: redact(clip(String(value?.content ?? ""), 100_000)),
       };
     },
-    // The connected GitHub account's repositories, to create projects from.
-    operations(owner, input) {
+    // A project's resources on its connections, their signals and the runner.
+    connections(owner, input) {
       const b = projectInput.parse(input);
       return operationsRead(owner, b.projectId);
     },
     // Production text, so marked untrusted; long lines are cut to fit a turn.
-    operations_logs(owner, input) {
+    connection_logs(owner, input) {
       const { projectId, ...query } = logsQuerySchema
         .omit({ after: true })
         .extend({
@@ -2160,7 +2303,7 @@ export function createWorkspace(
       };
     },
     // What each app's queues hold: production text, so marked untrusted.
-    operations_queue(owner, input) {
+    connection_queue(owner, input) {
       const { projectId, ...query } = queueQuerySchema
         .extend({
           projectId: idSchema,
@@ -2177,7 +2320,7 @@ export function createWorkspace(
       };
     },
     // Platforms the owner connected, and what each token was seen to read.
-    operations_connections(owner, input) {
+    connections_list(owner, input) {
       z.object({})
         .strict()
         .parse(input ?? {});
@@ -2198,64 +2341,8 @@ export function createWorkspace(
         resources,
       };
     },
-    // A project's deployments on its platforms, with a build's log on request.
-    operations_deployments(owner, input) {
-      const b = z
-        .object({
-          projectId: idSchema,
-          limit: z.number().int().min(1).max(100).default(20),
-          includeLog: z.boolean().optional(),
-          deploymentId: z.string().max(200).optional(),
-        })
-        .strict()
-        .parse(input);
-      const { sources, deployments } = actions.platforms.deployments(
-        owner,
-        b.projectId,
-        { limit: b.limit },
-      );
-      // The newest failed production build's log, or the one named.
-      const wanted =
-        b.includeLog &&
-        (deployments.find((d) => d.id === b.deploymentId) ??
-          deployments.find(
-            (d) => d.environment === "production" && d.status === "failed",
-          ));
-      const log =
-        wanted && wanted.hasLog
-          ? actions.platforms.buildLog(
-              owner,
-              b.projectId,
-              wanted.resourceId,
-              wanted.id,
-            ).log
-          : undefined;
-      return {
-        untrusted: true,
-        sources,
-        deployments,
-        ...(wanted && {
-          log: log
-            ? {
-                deploymentId: wanted.id,
-                error: log.error,
-                truncated: log.truncated,
-                ...(log.incomplete && { incomplete: true }),
-                lines: log.lines.slice(-400).map((l) => ({
-                  ...l,
-                  line: clip(l.line, 1_000),
-                })),
-              }
-            : {
-                deploymentId: wanted.id,
-                missing:
-                  "No log has been collected for it yet; the owner can fetch it from Deployments.",
-              },
-        }),
-      };
-    },
     // Batches proposed and applied, with each decision's outcome.
-    operations_history(owner, input) {
+    connection_history(owner, input) {
       const b = projectInput.parse(input);
       return {
         untrusted: true,
@@ -2263,18 +2350,29 @@ export function createWorkspace(
         reads: actions.reads.history(owner, b.projectId, 30),
       };
     },
-    // What each app offers to be done: reads to run, and writes to propose.
-    operations_catalogue(owner, input) {
+    // What each resource offers to be done, whatever its integration: an
+    // app's own catalogue, or the reads its integration's description lists.
+    connection_catalogue(owner, input) {
       const b = z
         .object({ projectId: idSchema, resourceId: idSchema.optional() })
         .strict()
         .parse(input);
+      const apps = actions.operations
+        .catalogues(owner, b.projectId)
+        .map(({ sealKey: _s, ...c }) => c);
+      const described = describedResources(owner, b.projectId).map((x) => ({
+        resourceId: x.resource.id,
+        name: x.resource.name,
+        integration: x.description.name,
+        state: "ok" as const,
+        count: x.operations.length,
+        operations: x.operations,
+      }));
       return {
         untrusted: true,
-        resources: actions.operations
-          .catalogues(owner, b.projectId)
-          .filter((c) => !b.resourceId || c.resourceId === b.resourceId)
-          .map(({ sealKey: _s, ...c }) => c),
+        resources: [...apps, ...described].filter(
+          (c) => !b.resourceId || c.resourceId === b.resourceId,
+        ),
       };
     },
     async github_repositories(owner, input) {
@@ -2339,13 +2437,43 @@ export function createWorkspace(
     }
     // Running a read on an app: it changes nothing there, so any turn may,
     // and it's recorded as this session's. Its output is untrusted data.
-    if (action === "operations_read") {
+    if (action === "connection_read") {
       const b = z
         .union([
           readRequestSchema.extend({ projectId: idSchema }).strict(),
           z.object({ readId: idSchema }).strict(),
         ])
         .parse(input ?? {});
+      // A read the resource's integration describes is answered here.
+      if (!("readId" in b)) {
+        const p = project(ws.ownerId, b.projectId);
+        const found = describedResources(ws.ownerId, p.id).find(
+          (x) =>
+            (!b.resourceId || x.resource.id === b.resourceId) &&
+            x.operations.some((o) => o.id === b.operation),
+        );
+        if (found) {
+          actions.access.forRead(
+            ws.ownerId,
+            found.resource,
+            b.operation,
+            readPrincipal(p.id, e.origin),
+            platformReads[b.operation as PlatformRead],
+          );
+          return redactDeep({
+            untrusted: true,
+            resourceId: found.resource.id,
+            operation: b.operation,
+            ...describedRead(
+              ws.ownerId,
+              p.id,
+              found.resource.id,
+              b.operation as PlatformRead,
+              b.input as Record<string, unknown> | undefined,
+            ),
+          });
+        }
+      }
       const asked =
         "readId" in b
           ? b
@@ -2359,6 +2487,7 @@ export function createWorkspace(
                   input: b.input,
                 },
                 { kind: "workspace", sessionId: ws.id, executionId: e.id },
+                readPrincipal(b.projectId, e.origin),
               ).id,
             };
       const r = await actions.reads.settle(ws.ownerId, asked.readId);
@@ -2367,7 +2496,7 @@ export function createWorkspace(
         ...r,
         ...(r.status !== "done" &&
           r.status !== "failed" && {
-            note: "Still running. Ask again with operations_read {readId}.",
+            note: "Still running. Ask again with connection_read {readId}.",
           }),
       });
     }
@@ -2560,7 +2689,7 @@ export function createWorkspace(
     context,
     reads: [
       ...Object.keys(reads),
-      "operations_read",
+      "connection_read",
       "repo_prepare",
       "repo_status",
       "repo_tree",

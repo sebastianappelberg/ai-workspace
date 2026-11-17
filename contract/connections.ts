@@ -5,7 +5,7 @@
 import type { Entity } from "./records.ts";
 import type { PlatformArea } from "./platforms.ts";
 import type { SealedSecret } from "./seal.ts";
-import type { AccessGrant } from "./access.ts";
+import type { AccessGrant, AccessRequest } from "./access.ts";
 import type {
   ApprovalInputs,
   ConnectionApproval,
@@ -16,18 +16,10 @@ import type {
   Resource,
 } from "./operations.ts";
 
-/**
- * Who answers a connection's resources: a hosting platform such as
- * `cloudflare`, an `ops-app` implementing the operations contract, or `site`
- * for plain site checks.
- */
-export type Adapter = "cloudflare" | "ops-app" | "site";
-/** Adapters signed into with a token the owner pastes. */
-export const tokenAdapters = new Set(["cloudflare"]);
-
 export interface Connection extends Entity {
   ownerId: string;
-  adapter: Adapter | string;
+  /** Its integration's id (integrations/index.ts). */
+  adapter: string;
   name: string;
   status: "connecting" | "connected" | "needs_sign_in" | "failing";
   /** A token's: the platform's own accounts it reaches; not secrets. */
@@ -101,6 +93,7 @@ export interface ConnectionTables {
   opsActivity: OpsActivity;
   passkeyRequests: PasskeyRequest;
   accessGrants: AccessGrant;
+  accessRequests: AccessRequest;
   /** Single values by key, such as the runner's last report. */
   meta: Entity & { value: string };
 }

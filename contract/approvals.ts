@@ -156,7 +156,17 @@ export type ApprovalPlace =
       artifactId: string;
       versionId: string;
     }
-  | { kind: "operations"; projectId: string };
+  | { kind: "operations"; projectId: string }
+  /**
+   * Settings → Connections → Access, on one connection: a request to sign
+   * (prefilled with what it asks), or a grant to renew.
+   */
+  | {
+      kind: "access";
+      connectionId: string;
+      requestId?: string;
+      grantId?: string;
+    };
 export interface ApprovalView {
   id: string;
   provider: "workspace" | "connections";

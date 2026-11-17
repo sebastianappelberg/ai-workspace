@@ -10,66 +10,28 @@ import { z } from "zod";
 import type { SealedSecret } from "./seal.ts";
 import type { ApprovalKind, ApprovedItem } from "./approvals.ts";
 import type { AccessPrincipal, AccessScope } from "./access.ts";
+import { profileOutputs } from "./profiles/index.ts";
+import { platformAccounts } from "./profiles/platform.ts";
+export {
+  batchItemResult,
+  sealedOutputsBytes,
+  sealedSchema,
+} from "./profiles/actions.ts";
+export {
+  deploymentSchema,
+  platformArea,
+  platformDomainSchema,
+  platformOutcome,
+  platformResourceSchema,
+  runnerOutcome,
+  type PlatformResourceReport,
+} from "./profiles/platform.ts";
 
 /** Raised when the two sides stop understanding each other. */
 export const runnerProtocol = 10;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
-const check = z.object({
-  id: z.string().regex(/^[\w.:-]{1,64}$/),
-  status: z.enum(["pass", "warn", "fail"]),
-  value: z.union([z.string().max(200), z.number()]).optional(),
-  unit: z.string().max(40).optional(),
-  output: z.string().max(2000).optional(),
-});
-const contract = z.object({
-  format: z.string().max(100).optional(),
-  app: z.string().max(200).optional(),
-  build: z.string().max(200).optional(),
-  capabilities: z.array(z.string().max(50)).max(20).optional(),
-});
-const logLine = z.object({
-  cursor: z.string().min(1).max(200),
-  time: z.string().max(100),
-  severity: z.number().int().min(0).max(24),
-  severityText: z.string().max(20).optional(),
-  body: z.string().max(8192),
-  attributes: z.record(z.string().max(64), z.string().max(500)).optional(),
-});
 const leased = { leaseToken: z.string().min(1).max(200) };
-const actionId = z.string().regex(/^[\w.:-]{1,64}$/);
-const field = z.object({
-  label: z.string().max(100),
-  value: z.string().max(500),
-  kind: z.enum(["text", "url", "time"]).optional(),
-});
-const queueItem = z.object({
-  id: z.string().min(1).max(200),
-  title: z.string().max(300),
-  summary: z.string().max(1000).optional(),
-  updatedAt: z.string().max(100).optional(),
-  fields: z.array(field).max(10),
-  sections: z
-    .array(
-      z.object({ title: z.string().max(200), fields: z.array(field).max(20) }),
-    )
-    .max(4),
-  actions: z
-    .array(
-      z.object({
-        id: actionId,
-        label: z.string().max(100),
-        reversible: z.boolean(),
-      }),
-    )
-    .max(8),
-});
-const queue = z.object({
-  id: actionId,
-  title: z.string().max(200),
-  open: z.number().int().min(0),
-  items: z.array(queueItem).max(500),
-});
 const b64url = (max: number) =>
   z
     .string()
@@ -93,139 +55,6 @@ export const passkeyRegistrationSchema = z.object({
   authenticatorData: b64url(8000),
   transports: passkeyTransportsSchema.optional(),
 });
-const text = (max: number) => z.string().max(max);
-const name = z.string().min(1).max(200);
-export const platformArea = z.enum(["pages", "workers", "builds"]);
-export const platformDomainSchema = z.object({
-  host: z
-    .string()
-    .min(1)
-    .max(253)
-    .regex(/^[a-z0-9.*-]+$/),
-  kind: z.enum(["custom", "platform"]),
-  status: text(40).optional(),
-  message: text(500).optional(),
-  zone: text(253).optional(),
-});
-const deploymentStatus = z.enum([
-  "queued",
-  "building",
-  "deploying",
-  "live",
-  "failed",
-  "canceled",
-  "superseded",
-]);
-export const deploymentSchema = z.object({
-  id: name,
-  environment: z.enum(["production", "preview"]),
-  status: deploymentStatus,
-  stage: text(100).optional(),
-  branch: text(200).optional(),
-  commit: z
-    .string()
-    .regex(/^[0-9a-f]{7,64}$/i)
-    .optional(),
-  message: text(500).optional(),
-  url: text(500).optional(),
-  createdOn: text(40),
-  source: text(100).optional(),
-  versions: z
-    .array(
-      z.object({
-        id: name,
-        percentage: z.number().min(0).max(100),
-        commit: z
-          .string()
-          .regex(/^[0-9a-f]{7,64}$/i)
-          .optional(),
-        build: name.optional(),
-      }),
-    )
-    .max(10)
-    .optional(),
-  build: name.optional(),
-});
-export const platformResourceSchema = z.object({
-  type: z.enum(["pages-project", "worker"]),
-  externalAccountId: z.string().min(1).max(64),
-  externalAccountName: text(200).optional(),
-  name,
-  tag: text(64).optional(),
-  repository: z.object({ provider: text(40), owner: name, name }).optional(),
-  productionBranch: text(200).optional(),
-  domains: z.array(platformDomainSchema).max(50),
-  details: z.object({
-    framework: text(100).optional(),
-    usesFunctions: z.boolean().optional(),
-    hasAssets: z.boolean().optional(),
-    deployedFrom: text(100).optional(),
-    modifiedOn: text(40).optional(),
-  }),
-});
-export type PlatformResourceReport = z.infer<typeof platformResourceSchema>;
-/** What a platform answered, from a resource's point of view. */
-export const platformOutcome = z.enum([
-  "ok",
-  "unauthorized",
-  "unreachable",
-  "invalid",
-  "credential_missing",
-  "not_found",
-]);
-const fieldError = z.object({
-  field: z.string().max(64).optional(),
-  message: z.string().max(500),
-});
-// A catalogue's operations as the runner normalised them with check.mjs. The
-// shapes are checked loosely here and in full where they're read.
-const operationField = z
-  .object({
-    name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
-    kind: z.enum(["string", "integer", "number", "boolean", "enum", "array"]),
-    required: z.boolean(),
-    title: z.string().max(100).optional(),
-    description: z.string().max(500).optional(),
-    secret: z.boolean().optional(),
-  })
-  .passthrough();
-const operationSpec = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,63}$/),
-  title: z.string().max(100),
-  description: z.string().max(500).optional(),
-  kind: z.enum(["read", "write"]),
-  group: z.string().max(60).optional(),
-  reversible: z.boolean().optional(),
-  destructive: z.boolean().optional(),
-  external: z.boolean().optional(),
-  fields: z.array(operationField).max(50),
-  secretOutputs: z.array(z.string().max(64)).max(20).optional(),
-  unavailable: z.string().max(300).optional(),
-});
-const sealKey = z.object({
-  kty: z.literal("OKP"),
-  crv: z.literal("X25519"),
-  kid: z.string().regex(/^[\w.:-]{1,64}$/),
-  x: z.string().regex(/^[\w-]{43}$/),
-});
-/**
- * How much an item's sealed outputs may hold, together: the contract's limit
- * for a write's whole output, which they're part of.
- */
-export const sealedOutputsBytes = 1024 * 1024;
-/** A sealed value: JWE compact serialisation, checked in full by its reader. */
-export const sealedSchema = z
-  .string()
-  .max(sealedOutputsBytes)
-  .regex(/^[\w-]+\.\.[\w-]+\.[\w-]*\.[\w-]+$/);
-export const runnerOutcome = z.enum([
-  "ok",
-  "unauthorized",
-  "clock_skew",
-  "unreachable",
-  "invalid",
-  "credential_missing",
-]);
 const passkeyView = z.object({
   credentialId: z.string().max(1400),
   name: z.string().max(100),
@@ -233,21 +62,11 @@ const passkeyView = z.object({
   lastUsedAt: z.string().max(40).optional(),
   transports: passkeyTransportsSchema.optional(),
 });
-export const batchItemResult = z.enum([
-  "done",
-  "already_done",
-  "conflict",
-  "refused",
-  "unknown",
-  "failed",
-]);
-const accounts = z
-  .array(z.object({ id: z.string().min(1).max(64), name: text(200) }))
-  .max(50);
+const accounts = platformAccounts;
 /** What a token change came to: stored with the accounts it reaches, or not. */
 const credentialOutput = z.object({
   ok: z.boolean(),
-  error: text(500).optional(),
+  error: z.string().max(500).optional(),
   accounts: accounts.optional(),
 });
 /** What came of recording an access grant or its narrowing. */
@@ -262,139 +81,20 @@ const passkeyOutput = z.object({
   passkeys: z.array(passkeyView).max(50),
 });
 
-/** Each operation's output, by name; names are unique across adapters. */
-export const jobOutputs = {
-  // ops-app: an app implementing workbench-ops/1, signed with the project's key.
+/**
+ * The runner's own operations: a credential's, by how its integration signs
+ * in (a project's key, a token), and its passkeys and access grants. They
+ * belong to no profile, and the core runs them for every integration alike.
+ */
+export const internalOutputs = {
+  /** Makes the project's key, or answers the one it already has. */
   key: z.object({
     publicKey: z.string().regex(/^[\w-]{43}$/),
     keyId: z.string().regex(/^[\w-]{1,64}$/),
   }),
-  health: z.object({
-    outcome: runnerOutcome,
-    message: z.string().max(2000).optional(),
-    latencyMs: z.number().nonnegative().optional(),
-    status: z.enum(["pass", "warn", "fail"]).optional(),
-    version: z.string().max(200).optional(),
-    checks: z.array(check).max(50).optional(),
-  }),
-  conformance: z.object({
-    outcome: runnerOutcome,
-    /** The app answered at all, so its problems are worth reporting. */
-    reachable: z.boolean(),
-    problems: z.array(z.string().max(500)).max(50),
-    contract: contract.optional(),
-  }),
-  logs: z.object({
-    outcome: runnerOutcome,
-    message: z.string().max(2000).optional(),
-    lines: z.array(logLine).max(500).optional(),
-    gap: z.boolean().optional(),
-    /** The app has more lines ready, so ask again without waiting. */
-    more: z.boolean().optional(),
-  }),
-  queues: z.object({
-    outcome: runnerOutcome,
-    message: z.string().max(2000).optional(),
-    queues: z.array(queue).max(10).optional(),
-  }),
-  catalogue: z.object({
-    outcome: runnerOutcome,
-    message: z.string().max(2000).optional(),
-    sealKey: sealKey.optional(),
-    operations: z.array(operationSpec).max(200).optional(),
-  }),
-  /** A read's output, or why there's none. */
-  read: z.object({
-    outcome: z.enum([
-      "ok",
-      "invalid_input",
-      "not_found",
-      "unauthorized",
-      "clock_skew",
-      "unreachable",
-      "invalid",
-      "credential_missing",
-    ]),
-    message: z.string().max(500).optional(),
-    errors: z.array(fieldError).max(50).optional(),
-    output: z.record(z.string(), z.unknown()).optional(),
-    outputBytes: z.number().int().nonnegative().optional(),
-  }),
-  /** An approval's items: each one's outcome as it happens, then the end. */
-  apply: z.discriminatedUnion("kind", [
-    z.object({
-      kind: z.literal("item"),
-      index: z.number().int().min(0).max(1000),
-      status: batchItemResult,
-      message: z.string().max(500).optional(),
-      errors: z.array(fieldError).max(50).optional(),
-      /** What the app answered, without secrets, clipped to what's kept. */
-      output: z.record(z.string(), z.unknown()).optional(),
-      outputClipped: z.boolean().optional(),
-      /** Secret outputs as the app sealed them to the approving device. */
-      sealed: z
-        .record(z.string().max(64), sealedSchema)
-        .refine(
-          (values) =>
-            Object.values(values).reduce((n, v) => n + v.length, 0) <=
-            sealedOutputsBytes,
-          `Sealed outputs are limited to ${sealedOutputsBytes} characters together`,
-        )
-        .optional(),
-    }),
-    z.object({
-      kind: z.literal("finished"),
-      /** Refused: the runner wouldn't run it, so nothing was sent. */
-      outcome: z.enum(["ok", "refused"]),
-      message: z.string().max(500).optional(),
-    }),
-  ]),
-  // site: a plain request to a public address.
-  probe: z.object({
-    ok: z.boolean(),
-    status: z.number().int().optional(),
-    latencyMs: z.number().nonnegative().optional(),
-    tlsExpiresAt: z.string().max(100).optional(),
-    message: z.string().max(2000).optional(),
-  }),
-  // Token platforms, such as cloudflare.
   /** A token stored once the platform accepts it, or a stored one forgotten. */
   connect: credentialOutput,
   disconnect: credentialOutput,
-  /** Everything one token can see, with named fields only. */
-  resources: z.object({
-    /** The token it used, so a report about a replaced one is ignored. */
-    credentialVersion: z.number().int().min(0),
-    outcome: platformOutcome,
-    message: text(2000).optional(),
-    accounts,
-    proven: z.array(platformArea).max(3),
-    missing: z.array(platformArea).max(3),
-    resources: z.array(platformResourceSchema).max(500),
-    /** Areas listed in full, whose resources not listed are gone. */
-    complete: z.array(platformArea).max(3),
-  }),
-  deployments: z.object({
-    outcome: platformOutcome,
-    message: text(2000).optional(),
-    deployments: z.array(deploymentSchema).max(50).optional(),
-    /** The deployment serving production, where the platform says. */
-    live: name.optional(),
-    domains: z.array(platformDomainSchema).max(50).optional(),
-    /** Areas the token was refused, such as builds. */
-    missing: z.array(platformArea).max(3).optional(),
-  }),
-  "build-log": z.object({
-    deploymentId: name,
-    outcome: platformOutcome,
-    message: text(2000).optional(),
-    lines: z
-      .array(z.object({ ts: text(40).optional(), line: text(2000) }))
-      .max(2000)
-      .optional(),
-    truncated: z.boolean().optional(),
-    incomplete: z.boolean().optional(),
-  }),
   // passkeys: the runner's own list of the owner's passkeys.
   register: passkeyOutput,
   try: passkeyOutput,
@@ -404,6 +104,13 @@ export const jobOutputs = {
   /** A narrowing or revocation, recorded so the runner applies it. */
   narrow: accessOutput,
 };
+/**
+ * Each operation's output, by name: a profile's (contract/profiles/) or the
+ * runner's own. Integration-defined operations run as an actions profile's
+ * `read` or `apply`, so a name is only unique within its integration.
+ */
+export const jobOutputs = { ...profileOutputs, ...internalOutputs };
+export type InternalOperation = keyof typeof internalOutputs;
 export type JobOperation = keyof typeof jobOutputs;
 export type JobOutput<O extends JobOperation = JobOperation> = z.infer<
   (typeof jobOutputs)[O]

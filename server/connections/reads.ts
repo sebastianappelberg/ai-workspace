@@ -17,6 +17,8 @@ import {
 import type { OperationsData } from "./data.ts";
 import { jobId, type Leased } from "./jobs.ts";
 import type { ProjectOperations } from "./project-operations.ts";
+import type { ConnectionAccess } from "./access.ts";
+import { accessCovers, type AccessPrincipal } from "../../contract/access.ts";
 import type { JobOf } from "../../contract/runner-protocol.ts";
 import { inputProblems, operationQuery } from "../../docs/operations/check.mjs";
 import { outputKeptBytes } from "../../contract/runner-protocol.ts";
@@ -49,6 +51,7 @@ export function createOperationsReads(
   ports: Ports,
   data: OperationsData,
   operations: ProjectOperations,
+  access: Pick<ConnectionAccess, "forRead" | "jobAccess">,
 ) {
   const { storage, events, projects } = ports;
   const changed = (r: OpsRead) =>
@@ -82,6 +85,8 @@ export function createOperationsReads(
     projectId: string,
     input: z.input<typeof readRequestSchema>,
     requestedBy: OpsRead["requestedBy"],
+    /** Whose work it is: this project's turns unless it says otherwise. */
+    principal: AccessPrincipal = { projectId },
   ) {
     const p = projectOf(projects, owner, projectId);
     ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
@@ -103,6 +108,7 @@ export function createOperationsReads(
         `${c.name} isn't connected right now, so nothing can be read from it`,
         409,
       );
+      const grant = access.forRead(owner, c, spec.id, principal);
       const wrong = inputProblems(spec.fields, b.input);
       if (wrong.length)
         throw new DomainError(
@@ -140,6 +146,7 @@ export function createOperationsReads(
         title: spec.title,
         input: b.input,
         requestedBy,
+        ...(grant && { access: { accessId: grant.id, principal } }),
         status: "queued",
       });
       operations.activity({
@@ -223,13 +230,34 @@ export function createOperationsReads(
         });
         continue;
       }
+      // Under access: it must still cover the read when the runner takes it.
+      const g = r.access && storage.get("accessGrants", r.access.accessId);
+      if (
+        r.access &&
+        (!g ||
+          g.status !== "active" ||
+          Date.parse(g.expiresAt) <= Date.now() ||
+          accessCovers(g.scope, {
+            resourceId: c.id,
+            address: c.baseUrl,
+            kind: "read",
+            operations: [r.operation],
+            principal: r.access.principal,
+          }) !== true)
+      ) {
+        finish(r, {
+          status: "failed",
+          error: "Its access was narrowed, revoked or expired before it ran",
+        });
+        continue;
+      }
       // A read the runner took and lost is run again: reads change nothing.
       const lease = grantLease();
       storage.put("opsReads", { ...r, ...lease, status: "running" });
       work.push({
         id: jobId("read", r.id),
         leaseToken: lease.leaseToken,
-        adapter: "ops-app",
+        adapter: c.adapter,
         operation: "read",
         credential: keyNameOf(storage, c) ?? "",
         input: {
@@ -237,6 +265,10 @@ export function createOperationsReads(
           operation: r.operation,
           query: operationQuery(r.input),
         },
+        ...(g &&
+          r.access && {
+            access: access.jobAccess(g, c.id, r.access.principal),
+          }),
       });
     }
     return work;

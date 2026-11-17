@@ -31,7 +31,7 @@ import {
   addressBlocked,
   guardedFetch,
 } from "../runner/egress.ts";
-import { adaptersFor, runJob, startRunner } from "../runner/core.ts";
+import { integrationsFor, runJob, startRunner } from "../runner/core.ts";
 import type { Passkeys } from "../runner/passkeys.ts";
 import type { Job } from "../contract/runner-protocol.ts";
 import { createVault } from "../runner/vault.ts";
@@ -64,7 +64,7 @@ const runWork = (
     vault,
     passkeys: {} as Passkeys,
     egress,
-    adapters: adaptersFor(),
+    integrations: integrationsFor(),
   });
 
 const root = resolve(import.meta.dirname, "..");

@@ -8197,6 +8197,10 @@ test("automation: renaming one in the editor keeps what its trigger is filtered 
   await section.getByRole("button", { name: "Edit" }).click();
   const editor = section.getByRole("form", { name: "Edit Reachability" });
   await expect(editor).toContainText("Only when checkId is reachable");
+  // What it may do on connections on its own: nothing beyond what's built in.
+  await expect(
+    editor.getByRole("group", { name: "Access on connections" }),
+  ).toContainText("Only what's built in");
   await expect(editor.getByLabel("Mode")).toHaveCount(0);
   await editor.getByLabel("Name").fill("Is it up");
   await editor.getByRole("button", { name: "Save automation" }).click();

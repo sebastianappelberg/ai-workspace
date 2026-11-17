@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import type { Project } from "../shared/types.ts";
+import type { ResourcePlacement } from "../contract/platforms.ts";
+import type { IntegrationDescription } from "../contract/integration.ts";
 import {
-  areaNames,
-  platformNames,
-  resourceNames,
-  type ResourcePlacement,
-} from "../contract/platforms.ts";
+  areaName,
+  describe,
+  resourceTypeName,
+  tokenIntegrations,
+} from "../integrations/index.ts";
 import type {
   ConnectionView,
   CredentialRequest,
@@ -19,7 +21,6 @@ type RequestView = Omit<
 >;
 interface ConnectionsState {
   intakeKey?: IntakeKey;
-  templates: Record<string, string>;
   connections: ConnectionView[];
   requests: RequestView[];
   resources: ResourcePlacement[];
@@ -52,13 +53,16 @@ async function verdict(id: string, ms = 90_000) {
 const sealingWorks = () =>
   typeof crypto !== "undefined" && !!crypto.subtle && window.isSecureContext;
 
+/** The "Add …" form, drawn from how an integration's description signs in. */
 function TokenForm({
+  integration,
   state,
   replacing,
   started,
   done,
   cancel,
 }: {
+  integration: IntegrationDescription;
   state: ConnectionsState;
   replacing?: ConnectionView;
   /** Keeps the form open while the runner checks the token. */
@@ -69,7 +73,9 @@ function TokenForm({
   const [token, setToken] = useState(""),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const adapter = replacing?.adapter ?? "cloudflare";
+  const adapter = integration.id;
+  const auth = integration.auth;
+  if (auth.type !== "token") return null;
   const submit = async () => {
     setError("");
     if (!state.intakeKey)
@@ -100,7 +106,7 @@ function TokenForm({
       done(
         replacing
           ? `Replaced the token for ${replacing.name}.`
-          : `Connected ${platformNames[adapter] ?? adapter}. Looking for your sites…`,
+          : `Connected ${integration.name}. Looking for your sites…`,
       );
     } catch (e) {
       setError((e as Error).message);
@@ -114,23 +120,34 @@ function TokenForm({
       className="operations-form"
       role="form"
       aria-label={
-        replacing ? `Replace ${replacing.name}'s token` : "Add Cloudflare"
+        replacing
+          ? `Replace ${replacing.name}'s token`
+          : `Add ${integration.name}`
       }
     >
+      {auth.setup.steps.map((step, i) => (
+        <p className="hint" key={i}>
+          {step.text}
+          {step.link && (
+            <>
+              {" "}
+              <a href={step.link.url} target="_blank" rel="noreferrer">
+                {step.link.label}
+              </a>
+              .
+            </>
+          )}
+        </p>
+      ))}
       <p className="hint">
-        Create a <strong>user</strong> API token in Cloudflare (My Profile → API
-        Tokens) with read access to Pages and Workers. To see builds made by
-        Workers Builds, also add read access to Workers CI (Workers Builds).{" "}
-        <a href={state.templates[adapter]} target="_blank" rel="noreferrer">
-          Open Cloudflare with these permissions filled in
-        </a>
-        . The token is sealed in this browser so only the operations runner can
+        The token is sealed in this browser so only the operations runner can
         read it; the workbench never stores it readably.
       </p>
       <label>
-        API token
+        {auth.setup.field.label}
         <input
           type="password"
+          placeholder={auth.setup.field.placeholder}
           autoComplete="off"
           spellCheck={false}
           value={token}
@@ -198,7 +215,7 @@ function Resources({
             <div className="operations-row">
               <strong>{r.name}</strong>
               <small>
-                {resourceNames[r.type] ?? r.type}
+                {resourceTypeName(r.type)}
                 {r.externalAccountName && ` · ${r.externalAccountName}`}
               </small>
               {r.projects.length ? (
@@ -269,7 +286,7 @@ export function ConnectionSettings({ projects }: { projects: Project[] }) {
   const [state, setState] = useState<ConnectionsState>(),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
-    [adding, setAdding] = useState(false),
+    [adding, setAdding] = useState<string>(),
     [replacing, setReplacing] = useState<string>();
   const load = () =>
     api<ConnectionsState>("/connections").then(
@@ -286,7 +303,7 @@ export function ConnectionSettings({ projects }: { projects: Project[] }) {
   }, []);
   const changed = (message: string) => {
     setNotice(message);
-    setAdding(false);
+    setAdding(undefined);
     setReplacing(undefined);
     void load();
   };
@@ -357,12 +374,14 @@ export function ConnectionSettings({ projects }: { projects: Project[] }) {
               </div>
               {!!a.proven.length && (
                 <div className="operations-detail">
-                  Can read {a.proven.map((x) => areaNames[x]).join(" · ")}
+                  Can read{" "}
+                  {a.proven.map((x) => areaName(a.adapter, x)).join(" · ")}
                 </div>
               )}
               {!!a.missing.length && (
                 <div className="operations-detail">
-                  Can't read {a.missing.map((x) => areaNames[x]).join(" · ")}
+                  Can't read{" "}
+                  {a.missing.map((x) => areaName(a.adapter, x)).join(" · ")}
                 </div>
               )}
               {a.lastError && (
@@ -370,8 +389,9 @@ export function ConnectionSettings({ projects }: { projects: Project[] }) {
                   {a.lastError}
                 </div>
               )}
-              {replacing === a.id && state && (
+              {replacing === a.id && state && describe(a.adapter) && (
                 <TokenForm
+                  integration={describe(a.adapter)!}
                   state={state}
                   replacing={a}
                   done={changed}
@@ -383,24 +403,40 @@ export function ConnectionSettings({ projects }: { projects: Project[] }) {
         </ul>
       ) : null}
       {state &&
-        (adding || !state.connections.length ? (
-          <TokenForm
-            state={state}
-            started={() => setAdding(true)}
-            done={changed}
-            cancel={
-              state.connections.some((a) => a.status !== "connecting")
-                ? () => setAdding(false)
-                : undefined
-            }
-          />
-        ) : (
-          <div className="operations-buttons">
-            <button type="button" onClick={() => setAdding(true)}>
-              Add Cloudflare
-            </button>
-          </div>
-        ))}
+        (() => {
+          // With nothing connected and one way to connect, its form is open.
+          const open =
+            adding ??
+            (!state.connections.length && tokenIntegrations.length === 1
+              ? tokenIntegrations[0].id
+              : undefined);
+          const integration = open ? describe(open) : undefined;
+          return integration ? (
+            <TokenForm
+              integration={integration}
+              state={state}
+              started={() => setAdding(integration.id)}
+              done={changed}
+              cancel={
+                state.connections.some((a) => a.status !== "connecting")
+                  ? () => setAdding(undefined)
+                  : undefined
+              }
+            />
+          ) : (
+            <div className="operations-buttons">
+              {tokenIntegrations.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => setAdding(d.id)}
+                >
+                  Add {d.name}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
       {state && (
         <Resources
           resources={state.resources}

@@ -145,7 +145,7 @@ import {
 } from "./Project.tsx";
 import { OperationsDot } from "./Operations.tsx";
 import type { OperationsHealth } from "../contract/operations.ts";
-import type { ApprovalView } from "../contract/approvals.ts";
+import type { ApprovalPlace, ApprovalView } from "../contract/approvals.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
 type State = {
@@ -833,6 +833,9 @@ export default function App() {
     [dialog, setDialog] = useState<
       "launch" | "settings" | "project" | "quota" | null
     >(null),
+    // The access an approval opened Settings at: a request, or a renewal.
+    [accessFocus, setAccessFocus] =
+      useState<Extract<ApprovalPlace, { kind: "access" }>>(),
     [projectId, setProjectId] = useState<string>(),
     [connected, setConnected] = useState(false),
     [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -1385,6 +1388,12 @@ export default function App() {
   function openApproval(a: ApprovalView) {
     if (a.opens.kind === "operations")
       return openProject(a.opens.projectId, "operations");
+    // Access is signed in Settings, on its connection.
+    if (a.opens.kind === "access") {
+      setAccessFocus(a.opens);
+      setDialog("settings");
+      return;
+    }
     const { sessionId, artifactId, versionId } = a.opens;
     localStorage.setItem(
       `session:${sessionId}`,
@@ -2114,7 +2123,11 @@ export default function App() {
         {dialog === "settings" && state && (
           <SettingsDialog
             state={state}
-            onClose={() => setDialog(null)}
+            accessFocus={accessFocus}
+            onClose={() => {
+              setDialog(null);
+              setAccessFocus(undefined);
+            }}
             action={action}
           />
         )}
@@ -3989,10 +4002,13 @@ function useSettingsSwipe(
 }
 function SettingsDialog({
   state,
+  accessFocus,
   onClose,
   action,
 }: {
   state: State;
+  /** Opens on Accounts, at this access to sign. */
+  accessFocus?: Extract<ApprovalPlace, { kind: "access" }>;
   onClose: () => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
@@ -4007,7 +4023,7 @@ function SettingsDialog({
     [githubError, setGithubError] = useState(""),
     // A phone starts on the list of categories; a wider screen on the first.
     [category, setCategory] = useState<SettingsCategory | undefined>(() =>
-      narrowScreen.matches ? undefined : "accounts",
+      accessFocus || !narrowScreen.matches ? "accounts" : undefined,
     );
   const form = useRef<HTMLFormElement>(null);
   useSettingsSwipe(form, category, setCategory, onClose);
@@ -4222,7 +4238,7 @@ function SettingsDialog({
               )}
             </section>
             <ConnectionSettings projects={state.projects} />
-            <AccessSettings projects={state.projects} />
+            <AccessSettings projects={state.projects} focus={accessFocus} />
             <PasskeySettings />
           </div>
           <div hidden={category !== "agents"}>

@@ -10,7 +10,8 @@ import { runJob } from "../runner/core.ts";
 import { createVault } from "../runner/vault.ts";
 import { createPasskeys } from "../runner/passkeys.ts";
 import { statementOf } from "../runner/approvals.ts";
-import type { Adapter } from "../runner/adapters/adapter.ts";
+import type { Adapter } from "../contract/integration.ts";
+import { fakeIntegration } from "./integration-fake.ts";
 import type {
   Job,
   JobApproval,
@@ -35,7 +36,6 @@ function setup(t: test.TestContext) {
   const ran: { index: number; input: unknown }[] = [];
   const fake: Adapter = {
     id: "fake",
-    auth: "token",
     run: {
       async apply(input, ctx) {
         for (const index of input.pending) {
@@ -52,7 +52,7 @@ function setup(t: test.TestContext) {
     vault: createVault(directory),
     passkeys,
     egress: {},
-    adapters: { fake },
+    integrations: { fake: fakeIntegration(fake) },
     report: async (o: JobOutput) => void reports.push(o),
   };
   const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
@@ -133,15 +133,15 @@ test("a write runs only under a passkey approval of exactly what runs, for any a
 test("an approval interrupted before it finished resumes with no second prompt", async (t) => {
   const { env, ran, unsigned, sign, job } = setup(t);
   const approval = sign(unsigned);
-  const fake = env.adapters.fake.run.apply!;
+  const fake = env.integrations.fake.adapter.run.apply!;
   // The first run loses its lease after one item.
-  env.adapters.fake.run.apply = async (_input, ctx) => {
+  env.integrations.fake.adapter.run.apply = async (_input, ctx) => {
     const item = ctx.approval!.items[0];
     ran.push({ index: item.index, input: item.input });
     throw new Error("The lease is no longer valid");
   };
   await assert.rejects(runJob(job(approval), env), /lease/);
-  env.adapters.fake.run.apply = fake;
+  env.integrations.fake.adapter.run.apply = fake;
   // The application hands out what's still pending, under the same signature.
   assert.deepEqual(await runJob(job(approval, [1]), env), {
     kind: "finished",

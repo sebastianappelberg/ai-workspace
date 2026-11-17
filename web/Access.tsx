@@ -10,8 +10,10 @@ import {
   scopeWithin,
   scopeWords,
   type AccessGrantView,
+  type AccessRequest,
   type AccessScope,
 } from "../contract/access.ts";
+import type { ApprovalPlace } from "../contract/approvals.ts";
 import type { PasskeyView } from "../contract/approvals.ts";
 import {
   passkeyError,
@@ -34,6 +36,8 @@ interface AccessState {
   connections: AccessConnection[];
   automations: { id: string; name: string; projectId: string }[];
   grants: AccessGrantView[];
+  /** What work asked for, waiting for the owner's passkey. */
+  requests: AccessRequest[];
 }
 const statusWords: Record<AccessGrantView["status"], string> = {
   verifying: "Checking signature",
@@ -73,6 +77,7 @@ function AccessForm({
   passkeys,
   existing,
   renew,
+  request,
   done,
   cancel,
 }: {
@@ -84,18 +89,21 @@ function AccessForm({
   existing?: AccessGrantView;
   /** Sign the same access again for longer. */
   renew?: boolean;
+  /** What work asked for: the form starts from it, and signing answers it. */
+  request?: AccessRequest;
   done: (message: string) => void;
   cancel: () => void;
 }) {
   const operable = projects.filter((p) => !p.scope && !p.archivedAt);
   const [scope, setScope] = useState<AccessScope>(
-    existing?.scope ?? {
-      resources: "*",
-      reads: "*",
-      writes: [],
-      autoApprove: [],
-      to: { projects: [], automations: [] },
-    },
+    request?.scope ??
+      existing?.scope ?? {
+        resources: "*",
+        reads: "*",
+        writes: [],
+        autoApprove: [],
+        to: { projects: [], automations: [] },
+      },
   );
   const [days, setDays] = useState(accessDefaultMs / 86400_000);
   const [prepared, setPrepared] = useState<Prepared>();
@@ -143,6 +151,7 @@ function AccessForm({
         expiresAt: prepared.expiresAt,
         assertion,
         ...(existing && { replaces: existing.id }),
+        ...(request && { request: request.id }),
       });
       const g = await verdict(accessId);
       if (g.status !== "active")
@@ -161,6 +170,14 @@ function AccessForm({
       className="access-form"
       aria-label={`Access on ${connection.name}`}
     >
+      {request && (
+        <p className="hint">
+          Asked for by work in{" "}
+          {projects.find((p) => p.id === request.projectId)?.name ??
+            "a project"}
+          : {request.reason} Change anything before you sign it.
+        </p>
+      )}
       {connection.resources.length > 1 && (
         <fieldset>
           <legend>Resources</legend>
@@ -384,14 +401,31 @@ function AccessForm({
  * Each connection's access: what work may use without asking you, signed
  * with your passkey and checked by the runner on every job.
  */
-export function AccessSettings({ projects }: { projects: Project[] }) {
+export function AccessSettings({
+  projects,
+  focus,
+}: {
+  projects: Project[];
+  /** Access an approval opened: a request to sign, or a grant to renew. */
+  focus?: Extract<ApprovalPlace, { kind: "access" }>;
+}) {
   const [state, setState] = useState<AccessState>(),
     [passkeys, setPasskeys] = useState<PasskeyView[]>([]),
-    [editing, setEditing] = useState<{
-      connectionId: string;
-      grantId?: string;
-      renew?: boolean;
-    }>(),
+    [editing, setEditing] = useState<
+      | {
+          connectionId: string;
+          grantId?: string;
+          renew?: boolean;
+          requestId?: string;
+        }
+      | undefined
+    >(
+      focus && {
+        connectionId: focus.connectionId,
+        ...(focus.requestId && { requestId: focus.requestId }),
+        ...(focus.grantId && { grantId: focus.grantId, renew: true }),
+      },
+    ),
     [notice, setNotice] = useState(""),
     [error, setError] = useState("");
   const load = () =>
@@ -411,6 +445,13 @@ export function AccessSettings({ projects }: { projects: Project[] }) {
     const timer = setInterval(() => void load(), 10_000);
     return () => clearInterval(timer);
   }, []);
+  // The access an approval opened is in view once it's drawn.
+  useEffect(() => {
+    if (focus && state)
+      document
+        .querySelector(`[data-access-connection="${focus.connectionId}"]`)
+        ?.scrollIntoView({ block: "start" });
+  }, [focus, !!state]);
   if (!state?.connections.length) return null;
   const names = (id: string) =>
     projects.find((p) => p.id === id)?.name ??
@@ -448,15 +489,17 @@ export function AccessSettings({ projects }: { projects: Project[] }) {
                 g.status === "verifying" ||
                 Date.parse(g.updatedAt) > Date.now() - 7 * 86400_000),
           );
+          const asked = state.requests.filter((r) => r.connectionId === c.id);
           const form = editing?.connectionId === c.id && (
             <AccessForm
-              key={`${editing.grantId ?? "new"}:${editing.renew ?? ""}`}
+              key={`${editing.grantId ?? editing.requestId ?? "new"}:${editing.renew ?? ""}`}
               connection={c}
               state={state}
               projects={projects}
               passkeys={passkeys}
               existing={grants.find((g) => g.id === editing.grantId)}
               renew={editing.renew}
+              request={asked.find((r) => r.id === editing.requestId)}
               done={(message) => {
                 setNotice(message);
                 setEditing(undefined);
@@ -466,7 +509,7 @@ export function AccessSettings({ projects }: { projects: Project[] }) {
             />
           );
           return (
-            <li key={c.id}>
+            <li key={c.id} data-access-connection={c.id}>
               <div className="operations-row">
                 <strong>{c.name}</strong>
                 <small>
@@ -484,6 +527,43 @@ export function AccessSettings({ projects }: { projects: Project[] }) {
                   </button>
                 </div>
               </div>
+              {asked.map((r) => (
+                <div
+                  key={r.id}
+                  className="operations-detail access-grant"
+                  aria-label={`Request ${r.id}`}
+                >
+                  <span className="operations-state">Asked for</span>
+                  <span>
+                    {r.reason} · {scopeWords(r.scope, names).join(" · ")}
+                  </span>
+                  <span className="operations-actions">
+                    <button
+                      type="button"
+                      disabled={!passkeys.length}
+                      onClick={() =>
+                        setEditing({ connectionId: c.id, requestId: r.id })
+                      }
+                    >
+                      Review and sign
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        api(`/approvals/${r.id}/discard`, "POST").then(
+                          () => {
+                            setNotice(`Turned down the request on ${c.name}.`);
+                            void load();
+                          },
+                          (e) => setError((e as Error).message),
+                        )
+                      }
+                    >
+                      Turn down
+                    </button>
+                  </span>
+                </div>
+              ))}
               {grants.map((g) => (
                 <div
                   key={g.id}

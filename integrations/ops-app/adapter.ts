@@ -2,7 +2,6 @@
 // signed with the project's key, which the app trusts. Only named fields of an
 // answer go further (docs/operations/check.mjs reads them).
 import { redact } from "../../contract/redact.ts";
-import { guardedFetch, type EgressOptions } from "../egress.ts";
 import {
   outputKeptBytes,
   sealedOutputsBytes,
@@ -38,12 +37,16 @@ import {
   queueItemsKept,
   queueList,
   queuePageLimit,
-  signToken,
   signWrite,
-  type ContractKey,
 } from "../../docs/operations/check.mjs";
-import type { Approved } from "../approvals.ts";
-import type { Adapter, Context } from "./adapter.ts";
+import type {
+  Adapter,
+  AdapterContext,
+  Api,
+  ApiInit,
+  Approved,
+  Signer,
+} from "../../contract/integration.ts";
 
 /** What a page of logs may be, coming in and going on to the application. */
 const logResponseBytes = 5 * 1024 * 1024;
@@ -54,35 +57,29 @@ const queueReportBytes = 4 * 1024 * 1024;
 const actionAttempts = 3;
 const clip = (value: unknown, max = 500) =>
   redact(String((value as Error)?.message ?? value)).slice(0, max);
-const keyOf = (ctx: Context) =>
-  ctx.credential ? ctx.vault.key(ctx.credential) : undefined;
+/** The handle with a lower limit on what one answer may be. */
+const limited = (api: Api, maxBytes: number): Api => ({
+  hasCredential: api.hasCredential,
+  fetch: (url, init, options) => api.fetch(url, init, { ...options, maxBytes }),
+});
 
-export const opsApp: Adapter = {
+export const adapter: Adapter = {
   id: "ops-app",
-  auth: "key",
-  // Its checks, logs, queues, catalogue and reads, as before grants.
-  builtIn: "*",
   automatic: (approval, ctx) => automatic(approval, ctx),
   run: {
-    /** Makes the project's key, or returns the one it already has. */
-    key(_input, ctx) {
-      const key = ctx.vault.ensureKey(ctx.credential ?? "");
-      return { publicKey: key.x, keyId: key.kid };
-    },
-    health: (input, ctx) => readHealth(input, keyOf(ctx), ctx.egress),
-    conformance: (input, ctx) =>
-      checkConformance(input, keyOf(ctx), ctx.egress),
-    logs: (input, ctx) => readLogs(input, keyOf(ctx), ctx.egress),
-    queues: (input, ctx) => readQueues(input, keyOf(ctx), ctx.egress),
-    catalogue: (input, ctx) => readOperations(input, keyOf(ctx), ctx.egress),
-    read: (input, ctx) => runRead(input, keyOf(ctx), ctx.egress),
+    health: (input, ctx) => readHealth(input, ctx.signer, ctx.api),
+    conformance: (input, ctx) => checkConformance(input, ctx.signer, ctx.api),
+    logs: (input, ctx) => readLogs(input, ctx.signer, ctx.api),
+    queues: (input, ctx) => readQueues(input, ctx.signer, ctx.api),
+    catalogue: (input, ctx) => readOperations(input, ctx.signer, ctx.api),
+    read: (input, ctx) => runRead(input, ctx.signer, ctx.api),
     apply: (input, ctx) => runBatch(input, ctx),
   },
 };
 async function checkConformance(
   work: JobInputs["conformance"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
 ): Promise<JobOutput<"conformance">> {
   if (!key)
     return {
@@ -94,7 +91,8 @@ async function checkConformance(
     const result = await checkContract({
       base: work.baseUrl,
       key,
-      fetcher: guardedFetch(egress) as typeof fetch,
+      fetcher: ((url: string, init?: ApiInit) =>
+        api.fetch(url, init)) as typeof fetch,
     });
     return {
       outcome: result.outcome,
@@ -112,8 +110,8 @@ async function checkConformance(
 }
 async function readHealth(
   work: JobInputs["health"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
 ): Promise<JobOutput<"health">> {
   if (!key)
     return {
@@ -124,7 +122,7 @@ async function readHealth(
       `${work.baseUrl.replace(/\/+$/, "")}/health`,
       work.baseUrl,
       key,
-      egress,
+      api,
     );
     if (refused)
       return {
@@ -160,17 +158,12 @@ async function readHealth(
   }
 }
 /** One signed request to an app, and how it answered. */
-async function signedGet(
-  url: string,
-  audience: string,
-  key: ContractKey,
-  egress: EgressOptions,
-) {
+async function signedGet(url: string, audience: string, key: Signer, api: Api) {
   const started = performance.now();
-  const response = await guardedFetch(egress)(url, {
+  const response = await api.fetch(url, {
     headers: {
       Accept: "application/json",
-      Authorization: `Bearer ${signToken(key, audience)}`,
+      Authorization: `Bearer ${key.token(audience)}`,
     },
   });
   const latencyMs = performance.now() - started;
@@ -200,8 +193,8 @@ async function signedGet(
 /** Reads the page after the cursor it was given. Only named fields go further. */
 async function readLogs(
   work: JobInputs["logs"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
   limit = logPageLimit,
 ): Promise<JobOutput<"logs">> {
   if (!key) return { outcome: "credential_missing" };
@@ -214,7 +207,7 @@ async function readLogs(
       `${work.baseUrl.replace(/\/+$/, "")}/logs?${query}`,
       work.baseUrl,
       key,
-      { ...egress, maxBytes: logResponseBytes },
+      limited(api, logResponseBytes),
     );
     if (refused) return { outcome: refused.outcome, ...refused.detail };
     if (status !== 200)
@@ -249,7 +242,7 @@ async function readLogs(
     // Long lines can make a page too big to read, which would stop the stream
     // for good, so ask for fewer of them.
     if (limit > 1 && /larger than/.test(String(error)))
-      return readLogs(work, key, egress, Math.max(1, Math.floor(limit / 10)));
+      return readLogs(work, key, api, Math.max(1, Math.floor(limit / 10)));
     return { outcome: "unreachable", message: clip(error) };
   }
 }
@@ -260,17 +253,19 @@ async function readLogs(
  */
 async function readQueues(
   work: JobInputs["queues"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
 ): Promise<JobOutput<"queues">> {
   if (!key) return { outcome: "credential_missing" };
   const base = work.baseUrl.replace(/\/+$/, "");
   // A page of 100 full items can be larger than a health answer.
   const get = (path: string) =>
-    signedGet(`${base}${path}`, work.baseUrl, key, {
-      ...egress,
-      maxBytes: logResponseBytes,
-    });
+    signedGet(
+      `${base}${path}`,
+      work.baseUrl,
+      key,
+      limited(api, logResponseBytes),
+    );
   try {
     const listed = await get("/queues");
     if (listed.refused)
@@ -352,15 +347,15 @@ async function readQueues(
  */
 async function automatic(
   approval: JobApproval,
-  ctx: Context,
+  ctx: AdapterContext,
 ): Promise<true | string> {
-  const key = keyOf(ctx);
+  const key = ctx.signer;
   if (!key || !approval.address)
     return "The runner can't read this app's operations, so nothing ran without your approval.";
   const current = await readOperations(
     { baseUrl: approval.address },
     key,
-    ctx.egress,
+    ctx.api,
   );
   if (current.outcome !== "ok" || !current.operations)
     return "The runner couldn't read the app's operations to confirm they're safe, so nothing ran. Approve it yourself or try again.";
@@ -380,8 +375,8 @@ async function automatic(
 /** Reads the catalogue, normalised by check.mjs: only what a form can draw. */
 async function readOperations(
   work: JobInputs["catalogue"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
 ): Promise<JobOutput<"catalogue">> {
   if (!key) return { outcome: "credential_missing" };
   try {
@@ -389,7 +384,7 @@ async function readOperations(
       `${work.baseUrl.replace(/\/+$/, "")}/operations`,
       work.baseUrl,
       key,
-      { ...egress, maxBytes: catalogueBytes },
+      limited(api, catalogueBytes),
     );
     if (answer.refused)
       return {
@@ -433,8 +428,8 @@ const fieldErrors = (value: unknown) =>
 /** Runs one read. Its output goes to the application whole, up to 1 MB. */
 async function runRead(
   work: JobInputs["read"],
-  key: ContractKey | undefined,
-  egress: EgressOptions,
+  key: Signer | undefined,
+  api: Api,
 ): Promise<JobOutput<"read">> {
   if (!key) return { outcome: "credential_missing" };
   try {
@@ -443,7 +438,7 @@ async function runRead(
       `${work.baseUrl.replace(/\/+$/, "")}${path}`,
       work.baseUrl,
       key,
-      { ...egress, maxBytes: outputBytes + 1024 },
+      limited(api, outputBytes + 1024),
     );
     if (answer.refused)
       return { outcome: answer.refused.outcome, ...answer.refused.detail };
@@ -558,8 +553,8 @@ function requestOf(
 async function sendRequest(
   approval: Approved,
   request: Request,
-  key: ContractKey,
-  egress: EgressOptions,
+  key: Signer,
+  api: Api,
   retryMs: number,
 ): Promise<ActionOutcome> {
   const baseUrl = approval.address ?? "";
@@ -572,19 +567,19 @@ async function sendRequest(
     if (attempt)
       await new Promise((done) => setTimeout(done, retryMs * attempt));
     try {
-      const response = await guardedFetch({
-        ...egress,
-        maxBytes: outputBytes + 64 * 1024,
-      })(`${baseUrl.replace(/\/+$/, "")}${request.path}`, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotency,
-          Authorization: `Bearer ${signWrite(key, baseUrl, request.path, idempotency, request.body)}`,
+      const response = await limited(api, outputBytes + 64 * 1024).fetch(
+        `${baseUrl.replace(/\/+$/, "")}${request.path}`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotency,
+            Authorization: `Bearer ${signWrite(key, baseUrl, request.path, idempotency, request.body)}`,
+          },
+          body: request.body,
         },
-        body: request.body,
-      });
+      );
       let body: any;
       try {
         body = JSON.parse(await response.text());
@@ -684,9 +679,9 @@ function answered(request: Request, body: any): Partial<ActionOutcome> {
  */
 async function runBatch(
   work: ApplyInput,
-  ctx: Context,
+  ctx: AdapterContext,
 ): Promise<JobOutput<"apply">> {
-  const { egress, retryMs } = ctx;
+  const { api: api, retryMs } = ctx;
   const approval = ctx.approval;
   if (!approval || !approval.address)
     return {
@@ -694,7 +689,7 @@ async function runBatch(
       outcome: "refused",
       message: "No approval names the app's address, so nothing was sent.",
     };
-  const key = ctx.credential ? ctx.vault.key(ctx.credential) : undefined;
+  const key = ctx.signer;
   // Secrets were sealed to the key the owner's browser was shown. Before the
   // first send, the runner reads the app's key itself: if it changed, the app
   // couldn't open them, so nothing is sent and the owner types them again.
@@ -702,7 +697,7 @@ async function runBatch(
     const current = await readOperations(
       { baseUrl: approval.address },
       key,
-      egress,
+      api,
     );
     const thumbprint = current.sealKey
       ? sealThumbprint(current.sealKey)
@@ -727,7 +722,7 @@ async function runBatch(
       ? { status: "failed", message: "This item can't be sent to an app." }
       : stopped
         ? { status: "failed", message: stopped }
-        : await sendRequest(approval, request, key!, egress, retryMs);
+        : await sendRequest(approval, request, key!, api, retryMs);
     if (outcome.stop) stopped = outcome.message;
     const { stop: _stop, ...result } = outcome;
     await ctx.report({ kind: "item", index, ...result });

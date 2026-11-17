@@ -4,7 +4,7 @@ import type { Entity, HostOrigin } from "./records.ts";
 import type { AccessPrincipal } from "./access.ts";
 import type { PlatformArea, PlatformDomain } from "./platforms.ts";
 import type { PlatformDetails, ProductionSummary } from "./platforms.ts";
-import type { Adapter, ProjectLink } from "./connections.ts";
+import type { ProjectLink } from "./connections.ts";
 import type {
   ApprovalKind,
   PasskeyAssertion,
@@ -73,8 +73,9 @@ export interface Resource extends Entity {
   ownerId: string;
   connectionId: string;
   /** Its connection's adapter, so work can be chosen without reading it. */
-  adapter: Adapter | string;
-  /** `site`, `app`, or the platform's kind, such as `pages-project`. */
+  /** Its integration's id. */
+  adapter: string;
+  /** One of the resource types its integration describes. */
   type: string;
   name: string;
   /** The only origin its requests may reach. */
@@ -428,9 +429,9 @@ export function operationsNotification(
   if (
     before?.status !== after.status &&
     (after.status === "needs_sign_in" || after.status === "clock_skew") &&
-    // Only an app signs in this way; a platform's connection tells the owner
-    // once, for all its resources.
-    after.adapter === "ops-app"
+    // A resource that signs in itself, as an app does; a platform's
+    // connection tells the owner once, for all its resources.
+    !after.platform
   )
     notices.push({
       key: "sign-in",
@@ -719,6 +720,11 @@ export interface OpsRead extends Entity {
   requestedBy:
     | { kind: "owner" }
     | { kind: "workspace"; sessionId: string; executionId: string };
+  /**
+   * The access grant it runs under, when the read isn't built in, and whose
+   * work it is: checked again when the runner takes it.
+   */
+  access?: { accessId: string; principal: AccessPrincipal };
   status: "queued" | "running" | "done" | "failed";
   error?: string;
   errors?: FieldError[];

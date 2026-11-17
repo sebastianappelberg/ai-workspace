@@ -2,9 +2,6 @@ import { useEffect, useState } from "react";
 import type { Project } from "../shared/types.ts";
 import type { SignalState } from "../contract/operations.ts";
 import {
-  areaNames,
-  platformNames,
-  resourceNames,
   type BuildLog,
   type DeploymentView,
   type DomainRow,
@@ -15,6 +12,13 @@ import {
   type PlatformArea,
 } from "../contract/platforms.ts";
 import { api } from "./ui.tsx";
+import {
+  appType,
+  areaName,
+  checkType,
+  integrationName,
+  resourceTypeName,
+} from "../integrations/index.ts";
 
 function ago(at?: string, moment = Date.now()) {
   if (!at) return "never";
@@ -59,11 +63,11 @@ const domainClass = (status?: string) =>
         ? "down"
         : "degraded";
 const servedWords = (kind: string) =>
-  kind === "app"
+  kind === appType
     ? "App"
-    : kind === "site"
+    : kind === checkType
       ? "Site check only"
-      : (resourceNames[kind] ?? kind);
+      : resourceTypeName(kind);
 const short = (commit?: string) => commit?.slice(0, 7);
 
 function Commit({
@@ -148,7 +152,7 @@ export function ProductionCard({
                   d.servedBy.length
                     ? `Served by ${d.servedBy
                         .map((s) =>
-                          `${servedWords(s.kind)} ${s.kind === "site" ? "" : s.name}`.trim(),
+                          `${servedWords(s.kind)} ${s.kind === checkType ? "" : s.name}`.trim(),
                         )
                         .join(", ")}`
                     : undefined,
@@ -160,7 +164,7 @@ export function ProductionCard({
               </div>
               {d.problem && (
                 <div className="operations-detail">
-                  {platformNames.cloudflare} says: {d.problem}
+                  {d.problemFrom ?? "The platform"} says: {d.problem}
                 </div>
               )}
             </li>
@@ -174,14 +178,13 @@ export function ProductionCard({
               <div className="operations-row">
                 <strong>{h.name}</strong>
                 <small>
-                  {platformNames[h.platform] ?? h.platform}{" "}
-                  {resourceNames[h.type] ?? h.type}
+                  {integrationName(h.platform)} {resourceTypeName(h.type)}
                   {h.account && ` · ${h.account}`}
                 </small>
                 {h.dashboardUrl && (
                   <div className="operations-actions">
                     <a href={h.dashboardUrl} target="_blank" rel="noreferrer">
-                      Open in {platformNames[h.platform] ?? h.platform}
+                      Open in {integrationName(h.platform)}
                     </a>
                   </div>
                 )}
@@ -238,6 +241,7 @@ interface DeploymentsState {
     resourceId: string;
     name: string;
     type?: string;
+    platform?: string;
     status: string;
     okAt?: string;
     error?: string;
@@ -368,7 +372,7 @@ export function Deployments({
           {s.state === "stale" && " · stale"}
           {s.error && ` · ${s.error}`}
           {!!s.missing?.length &&
-            ` · Can't read ${s.missing.map((m) => areaNames[m]).join(", ")}`}
+            ` · Can't read ${s.missing.map((m) => areaName(s.platform ?? "", m)).join(", ")}`}
         </p>
       ))}
       <div className="operations-log-filters">

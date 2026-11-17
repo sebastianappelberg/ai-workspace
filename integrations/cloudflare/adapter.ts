@@ -10,7 +10,12 @@ import {
   type PlatformArea,
   type PlatformDomain,
 } from "../../contract/platforms.ts";
-import { PlatformError, type Platform, type PlatformApi } from "./token.ts";
+import {
+  PlatformError,
+  tokenAdapter,
+  type Platform,
+  type PlatformApi,
+} from "../shared/token.ts";
 
 /** Areas of Cloudflare's API, for telling the owner what a token can't read. */
 const areaOf = (path: string): PlatformArea | undefined =>
@@ -238,11 +243,7 @@ async function workerBuilds(
 }
 
 export const cloudflare: Platform = {
-  id: "cloudflare",
   name: "Cloudflare",
-  auth: "token",
-  apiBase: "https://api.cloudflare.com/client/v4",
-  authorize: (token) => ({ Authorization: `Bearer ${token}` }),
   areaOf: (path) => areaOf(path),
   async verify(api) {
     const verified = await api.get("/user/tokens/verify");
@@ -749,3 +750,5 @@ export const cloudflare: Platform = {
     };
   },
 };
+
+export const adapter = tokenAdapter("cloudflare", cloudflare);

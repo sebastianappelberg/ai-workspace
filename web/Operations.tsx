@@ -15,13 +15,14 @@ import { logFloors, logLevelName } from "../contract/operations.ts";
 import { api } from "./ui.tsx";
 import { Activity, Queues } from "./OperationsQueues.tsx";
 import { Deployments, ProductionCard } from "./OperationsDeployments.tsx";
-import {
-  areaNames,
-  platformNames,
-  resourceNames,
-} from "../contract/platforms.ts";
 import { Catalogue } from "./OperationsCatalogue.tsx";
 import { Automations } from "./Automations.tsx";
+import {
+  appIntegration,
+  areaName,
+  integrationName,
+  resourceTypeName,
+} from "../integrations/index.ts";
 
 const healthWords: Record<OperationsHealth, string> = {
   ok: "Production healthy",
@@ -141,7 +142,7 @@ function ResourceRow({
 }) {
   const [address, setAddress] = useState(c.baseUrl ?? ""),
     [editing, setEditing] = useState(false);
-  const contract = c.adapter === "ops-app";
+  const contract = c.adapter === appIntegration;
   const platform = !!c.platform;
   return (
     <li>
@@ -149,7 +150,7 @@ function ResourceRow({
         <strong>{c.name}</strong>
         <small>
           {platform
-            ? `${platformNames[c.adapter] ?? c.adapter} ${resourceNames[c.type] ?? c.type}`
+            ? `${integrationName(c.adapter)} ${resourceTypeName(c.type)}`
             : contract
               ? "App contract"
               : "Site check"}
@@ -250,8 +251,8 @@ function ResourceRow({
       {!!c.platform?.missing?.length && (
         <div className="operations-detail">
           The token can't read{" "}
-          {c.platform.missing.map((m) => areaNames[m]).join(", ")}, so that part
-          is missing.
+          {c.platform.missing.map((m) => areaName(c.adapter, m)).join(", ")}, so
+          that part is missing.
         </div>
       )}
       {c.contract?.conformance === "fail" && !!c.contract.problems?.length && (
@@ -838,7 +839,7 @@ export function Operations({
       return false;
     }
   };
-  const app = overview?.resources.find((c) => c.adapter === "ops-app");
+  const app = overview?.resources.find((c) => c.adapter === appIntegration);
   // Set up, without logs yet: a session can add them, with no new resource.
   const settled =
     !!app && app.status !== "awaiting_key" && app.status !== "awaiting_deploy";

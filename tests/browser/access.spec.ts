@@ -196,15 +196,90 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
     await report(narrowed, runAccess("narrow", narrowed.input, access));
     await expect(grant).not.toContainText("Without asking");
 
+    // A Workspace turn asks for access; the owner signs it from the inbox.
+    const state = await (await request.get("/api/state")).json();
+    const workspace = state.projects.find((p: any) => p.scope === "workspace");
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: workspace.id,
+          prompt: "Ask for access",
+          mode: "build",
+          requestId: "access-ask",
+        },
+      })
+    ).json();
+    const execution = await (
+      await request.post("/api/test/lease", {
+        headers,
+        data: { sessionId: session.id },
+      })
+    ).json();
+    const asked = await request.post(
+      `/api/worker/executions/${execution.id}/workspace`,
+      {
+        headers: { Authorization: "Bearer browser-worker" },
+        data: {
+          leaseToken: execution.leaseToken,
+          action: "connection_propose",
+          input: {
+            projectId: created.id,
+            kind: "access",
+            connectionId: made.connectionId,
+            writes: ["shelf.label"],
+            autoApprove: ["shelf.label"],
+            reason: "To label new shelves as they arrive.",
+          },
+        },
+      },
+    );
+    expect(asked.ok(), await asked.text()).toBe(true);
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Approvals, 1 waiting" }).click();
+    const waiting = page
+      .locator(".approval-row")
+      .filter({ hasText: "Access to" });
+    await expect(waiting).toContainText("To label new shelves");
+    await expect(waiting).toContainText("Needs your passkey");
+    await waiting.getByRole("button", { name: "Review" }).click();
+    // Settings opens at the request, ready to sign as asked or changed.
+    const askedForm = page
+      .getByRole("region", { name: "Access" })
+      .getByRole("form", { name: "Access on Larder" });
+    await expect(askedForm).toContainText("Asked for by work in Larder");
+    await expect(
+      askedForm.getByLabel("Run Label a shelf without asking"),
+    ).toBeChecked();
+    await askedForm.getByRole("button", { name: "Sign with passkey" }).click();
+    const answered = await claim(
+      (w) => w.adapter === "passkeys" && w.operation === "grant",
+    );
+    expect(answered.input.grant.scope.autoApprove).toEqual(["shelf.label"]);
+    await report(answered, runAccess("grant", answered.input, access));
+    await expect(section.getByRole("status")).toContainText(
+      "Access on Larder is active.",
+      { timeout: 15_000 },
+    );
+    await expect(section.getByText("Asked for", { exact: true })).toHaveCount(
+      0,
+    );
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Approvals", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+
     // Revoking needs no passkey either.
+    const newest = row.locator(".access-grant").first();
     page.once("dialog", (d) => void d.accept());
-    await grant.getByRole("button", { name: "Revoke" }).click();
+    await newest.getByRole("button", { name: "Revoke" }).click();
     const revoked = await claim(
       (w) => w.adapter === "passkeys" && w.operation === "narrow",
     );
     expect(revoked.input.revoked).toBe(true);
     await report(revoked, runAccess("narrow", revoked.input, access));
-    await expect(grant).toContainText("Revoked", { timeout: 15_000 });
+    await expect(newest).toContainText("Revoked", { timeout: 15_000 });
   } finally {
     rmSync(vault, { recursive: true, force: true });
   }

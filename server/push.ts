@@ -295,8 +295,21 @@ export function pushFor(
       };
     }
     case "approval.waiting": {
-      // Only connection approvals wait for a passkey today. Its outcome
-      // later replaces this notice, under the same tag.
+      // Work asking for access: the owner signs it from the inbox.
+      if (signal.facts.kind === "access") {
+        const r = store.get("accessRequests", signal.facts.approvalId);
+        if (!r) return;
+        return {
+          ownerId: r.ownerId,
+          projectId: r.projectId,
+          title: store.get("projects", r.projectId)?.name ?? r.connectionName,
+          body,
+          tag: `access-request:${r.id}`,
+          url: "/",
+        };
+      }
+      // Connection approvals wait for a passkey. Its outcome later replaces
+      // this notice, under the same tag.
       const b = store.get("approvals", signal.facts.approvalId);
       if (!b) return;
       return {

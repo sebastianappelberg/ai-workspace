@@ -1,33 +1,42 @@
 // What the operations runner does; runner/main.ts starts it. It holds the
 // credentials and makes every external call, claiming jobs from the application
 // over HTTP and reporting back. It has no database, opens no port, runs no agent
-// or repository code and imports only the contract (tests/boundaries.test.ts
-// holds it to that), so it can run beside the workbench or on its own server,
-// with only its URL and token changed.
+// or repository code and imports only the contract and the integrations'
+// adapters (tests/boundaries.test.ts holds it to that), so it can run beside
+// the workbench or on its own server, with only its URL and token changed.
 //
-// Every job is one adapter's operation (runner/adapters/): `ops-app` for apps
-// implementing the operations contract, `site` for site checks, one adapter per
-// token platform such as `cloudflare`, and the runner's own `passkeys`.
+// Every job is one integration's operation (integrations/adapters.ts), or one
+// of the runner's own: a credential's (a project's key, a token) or its
+// passkeys'. The core checks each job before its adapter runs, and gives the
+// adapter a handle that adds the credential and reaches only the hosts its
+// description declares, so no adapter ever holds a credential.
 import { redact } from "../contract/redact.ts";
-import type { EgressOptions } from "./egress.ts";
+import { openSecret } from "../contract/seal.ts";
+import { guardedFetch, type EgressOptions } from "./egress.ts";
 import {
   claimWaitMs,
   runnerProtocol,
   type Job,
   type JobApproval,
+  type JobInputs,
   type JobOutput,
   type RunnerClaimResult,
 } from "../contract/runner-protocol.ts";
+import {
+  declaredOperations,
+  type AdapterContext,
+  type Api,
+  type Integration,
+  type IntegrationDescription,
+  type Signer,
+} from "../contract/integration.ts";
+import { signToken, type ContractKey } from "../docs/operations/check.mjs";
+import { integrations as registered } from "../integrations/adapters.ts";
 import { createVault, type Vault } from "./vault.ts";
 import { createPasskeys, PasskeyRefused, type Passkeys } from "./passkeys.ts";
 import { createAccess, type Access } from "./access.ts";
 import { statementOf } from "./approvals.ts";
-import type { Adapter } from "./adapters/adapter.ts";
-import { opsApp } from "./adapters/ops-app.ts";
-import { site } from "./adapters/site.ts";
-import { passkeysAdapter } from "./adapters/passkeys.ts";
-import { cloudflare } from "./adapters/cloudflare.ts";
-import { tokenAdapter, type Platform } from "./adapters/token.ts";
+import { runInternal, internalAdapter } from "./adapters/passkeys.ts";
 
 /** Jobs running at once, across all connections. */
 const capacity = 4;
@@ -40,30 +49,23 @@ const leaseLost = (error: unknown) =>
 const clip = (value: unknown, max = 500) =>
   redact(String((value as Error)?.message ?? value)).slice(0, max);
 
-/** The token platforms this runner knows. */
-export const platforms: Record<string, Platform> = { cloudflare };
-/** Where each platform's API is, and which platforms this runner knows. */
-export interface PlatformConfig {
-  platforms?: Record<string, Platform>;
+/** What the runner runs, and where a test points a service's API. */
+export interface RunnerConfig {
+  /** Integrations besides the registered ones: only for tests. */
+  integrations?: Integration[];
   /** Only for tests and local development, beside allow-private. */
   apiBases?: Record<string, string>;
 }
-/** Every adapter, by id. */
-export function adaptersFor(
-  config: PlatformConfig = {},
-): Record<string, Adapter> {
-  const known = { ...platforms, ...config.platforms };
-  return {
-    [opsApp.id]: opsApp,
-    [site.id]: site,
-    [passkeysAdapter.id]: passkeysAdapter,
-    ...Object.fromEntries(
-      Object.values(known).map((p) => [
-        p.id,
-        tokenAdapter(p, config.apiBases?.[p.id]),
-      ]),
-    ),
-  };
+/** Every integration this runner runs, by id. */
+export function integrationsFor(
+  config: RunnerConfig = {},
+): Record<string, Integration> {
+  return Object.fromEntries(
+    [...registered, ...(config.integrations ?? [])].map((i) => [
+      i.description.id,
+      i,
+    ]),
+  );
 }
 export interface RunnerEnv {
   vault: Vault;
@@ -71,55 +73,165 @@ export interface RunnerEnv {
   /** The owner's access grants; without them, only built-in work runs. */
   access?: Access;
   egress: EgressOptions;
-  adapters: Record<string, Adapter>;
+  integrations: Record<string, Integration>;
+  /** Where a test's stand-in for a service's API is, beside allow-private. */
+  apiBases?: Record<string, string>;
   /** Reports output as it goes, for an operation such as `apply`. */
   report?: (output: JobOutput) => Promise<void>;
   retryMs?: number;
 }
-/** The runner's own adapters, which no grant is about. */
-const internal = new Set([passkeysAdapter.id]);
 /** What a job reads, by the name a grant lists it under. */
 const readName = (job: Job) =>
   job.operation === "read" ? job.input.operation : job.operation;
 /** Where a job goes, when its resource has an address. */
 const addressOf = (job: Job) => {
   const input = job.input as { baseUrl?: unknown; url?: unknown };
-  const at = input.baseUrl ?? input.url;
+  const at = input.baseUrl ?? input.url ?? job.approval?.address;
   return typeof at === "string" ? at : undefined;
 };
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host.toLowerCase();
+  } catch {
+    return undefined;
+  }
+};
+/** The token's own value never goes back, even if a service echoed it. */
+function scrubbed<T>(value: T, token?: string): T {
+  if (!token || token.length < 8 || value === undefined) return value;
+  const text = JSON.stringify(value);
+  return text.includes(token)
+    ? JSON.parse(text.split(token).join("[redacted]"))
+    : value;
+}
 /**
- * Runs one job through its adapter. It answers the operation's output, or
- * nothing when the operation reported as it went. Before the adapter runs,
- * the core checks it's allowed, whatever the adapter: built in, or under an
- * access grant that covers it, and a write under the owner's approval.
+ * An integration's handle on its service: relative paths go to its API, the
+ * credential is added as its description says, and a host it doesn't
+ * declare is refused before anything is sent. `{address}` is the job's own
+ * resource address, so an app reaches only itself.
+ */
+export function apiFor(
+  d: IntegrationDescription,
+  env: Pick<RunnerEnv, "egress" | "apiBases">,
+  address: string | undefined,
+  token: string | undefined,
+): Api {
+  const override = env.egress.allowPrivate ? env.apiBases?.[d.id] : undefined;
+  const base = override ?? d.api;
+  const named = new Set(d.hosts.filter((h) => h !== "{address}"));
+  const overridden = override ? hostOf(override) : undefined;
+  const own =
+    d.hosts.includes("{address}") && address ? hostOf(address) : undefined;
+  return {
+    hasCredential: d.auth.type !== "token" || !!token,
+    async fetch(url, init = {}, options = {}) {
+      const absolute = /^https?:\/\//i.test(url);
+      if (!absolute && !base)
+        throw new Error(`${d.name} has no API address to send ${url} to`);
+      const target = new URL(
+        absolute ? url : `${base!.replace(/\/+$/, "")}${url}`,
+      );
+      const host = target.host.toLowerCase();
+      if (
+        !named.has(target.hostname.toLowerCase()) &&
+        host !== overridden &&
+        host !== own
+      )
+        throw new Error(
+          `${d.name} may only reach the hosts it declares, not ${target.hostname}`,
+        );
+      const headers = { ...init.headers };
+      if (d.auth.type === "token" && token)
+        headers[d.auth.header] = d.auth.scheme
+          ? `${d.auth.scheme} ${token}`
+          : token;
+      return guardedFetch({ ...env.egress, ...options })(target.toString(), {
+        ...init,
+        headers,
+      });
+    },
+  };
+}
+/** The project's key as a signer: it signs, and keeps its private half. */
+const signerOf = (key: ContractKey): Signer => ({
+  kid: key.kid,
+  x: key.x,
+  token: (audience, options) => signToken(key, audience, options),
+});
+/** What an adapter is given for one job: never the credential itself. */
+function contextFor(
+  job: Job,
+  integration: Integration,
+  env: RunnerEnv,
+): { ctx: AdapterContext; scrub: <T>(value: T) => T; version?: number } {
+  const d = integration.description;
+  const stored =
+    d.auth.type === "token" && job.credential
+      ? env.vault.credential(job.credential)
+      : undefined;
+  const key =
+    d.auth.type === "key" && job.credential
+      ? env.vault.key(job.credential)
+      : undefined;
+  const scrub = <T>(value: T) => scrubbed(value, stored?.token);
+  const report = env.report ?? (async () => {});
+  return {
+    ctx: {
+      api: apiFor(d, env, addressOf(job), stored?.token),
+      ...(key && { signer: signerOf(key) }),
+      report: (output) => report(scrub(output)),
+      retryMs: env.retryMs ?? 2_000,
+    },
+    scrub,
+    version: stored?.version,
+  };
+}
+/**
+ * Runs one job through its integration's adapter, or the runner's own. It
+ * answers the operation's output, or nothing when the operation reported as
+ * it went. Before the adapter runs, the core checks it's allowed, whatever
+ * the integration: one its description declares, built in or under an access
+ * grant that covers it, and a write under the owner's approval.
  */
 export async function runJob(
   job: Job,
   env: RunnerEnv,
 ): Promise<JobOutput | void> {
-  const adapter = env.adapters[job.adapter];
-  const handler = adapter?.run[job.operation] as
-    ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined;
   if (job.approval && job.operation !== "apply")
     throw new Error(`${job.operation} doesn't run under an approval`);
+  if (job.adapter === internalAdapter) return runInternal(job, env);
+  const integration = env.integrations[job.adapter];
+  if (!integration) return unsupported(job, env.vault);
+  const { description: d, adapter } = integration;
+  switch (job.operation) {
+    case "key": {
+      if (d.auth.type !== "key")
+        throw new Error(`${d.name} doesn't sign in with a project's key`);
+      const key = env.vault.ensureKey(job.credential ?? "");
+      return { publicKey: key.x, keyId: key.kid };
+    }
+    case "connect":
+      return inTurn(env.vault, job.credential ?? "", () =>
+        connect(job.input, job.credential ?? "", integration, env),
+      );
+    case "disconnect":
+      return inTurn(env.vault, job.credential ?? "", async () => {
+        if (job.credential) env.vault.forgetCredential(job.credential);
+        return { ok: true };
+      });
+  }
+  const handler = (
+    declaredOperations(d).has(job.operation)
+      ? adapter.run[job.operation as keyof typeof adapter.run]
+      : undefined
+  ) as
+    ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined;
   if (!handler && job.operation !== "apply") return unsupported(job, env.vault);
-  const ctx = {
-    vault: env.vault,
-    passkeys: env.passkeys,
-    access: env.access,
-    egress: env.egress,
-    credential: job.credential,
-    report: env.report ?? (async () => {}),
-    retryMs: env.retryMs ?? 2_000,
-  };
+  const { ctx, scrub, version } = contextFor(job, integration, env);
   if (job.operation === "apply")
-    return runApproved(job, env, ctx, adapter, handler);
-  const free = adapter?.builtIn;
-  if (
-    !internal.has(job.adapter) &&
-    free !== "*" &&
-    !free?.includes(readName(job))
-  )
+    return runApproved(job, env, ctx, integration, handler, scrub);
+  const free = d.builtIn;
+  if (free !== "*" && !free.includes(readName(job)))
     try {
       if (!job.access)
         throw new PasskeyRefused(
@@ -141,7 +253,99 @@ export async function runJob(
       if (!(error instanceof PasskeyRefused)) throw error;
       return refuse(job, clip(error.message));
     }
-  return handler!(job.input, ctx);
+  const output = scrub(await handler!(job.input, ctx));
+  // What a token can see is about the token the runner holds, so a report
+  // about one since replaced is ignored.
+  if (job.operation === "resources" && output && version !== undefined)
+    return {
+      ...(output as JobOutput<"resources">),
+      credentialVersion: version,
+    };
+  return output;
+}
+/** Each vault's token changes still running, by connection. */
+const credentialQueues = new WeakMap<Vault, Map<string, Promise<unknown>>>();
+/** One connection's token changes run one after another, in arrival order. */
+function inTurn<T>(
+  vault: Vault,
+  connectionId: string,
+  change: () => Promise<T>,
+) {
+  let queues = credentialQueues.get(vault);
+  if (!queues) credentialQueues.set(vault, (queues = new Map()));
+  const before = queues.get(connectionId) ?? Promise.resolve();
+  const run = before.then(change);
+  const settled = run.catch(() => {});
+  queues.set(connectionId, settled);
+  settled.then(() => {
+    if (queues.get(connectionId) === settled) queues.delete(connectionId);
+  });
+  return run;
+}
+/**
+ * Stores a sealed token once its service accepts it: opened only here, for
+ * its own request and integration, and checked by the adapter's `verify`
+ * through a handle that adds it, before it's kept.
+ */
+async function connect(
+  input: JobInputs["connect"],
+  connectionId: string,
+  { description: d, adapter }: Integration,
+  env: RunnerEnv,
+): Promise<JobOutput<"connect">> {
+  if (d.auth.type !== "token")
+    return { ok: false, error: `${d.name} doesn't sign in with a token.` };
+  if (!input.sealed) return { ok: false, error: "No token was sent." };
+  let token: string;
+  try {
+    token = (
+      await openSecret(
+        (await env.vault.intake()).privateJwk,
+        input.sealed,
+        input.requestId,
+        d.id,
+      )
+    ).trim();
+  } catch {
+    return {
+      ok: false,
+      error:
+        "The runner couldn't open the token: it was sealed for another request or changed on the way. Paste it again.",
+    };
+  }
+  if (!/^[!-~]{8,1000}$/.test(token))
+    return { ok: false, error: "That doesn't look like a token." };
+  if (!adapter.verify)
+    return { ok: false, error: `This runner can't check a ${d.name} token.` };
+  try {
+    const accounts = await adapter.verify({
+      api: apiFor(d, env, undefined, token),
+      report: async () => {},
+      retryMs: env.retryMs ?? 2_000,
+    });
+    const kept = env.vault.storeCredential(connectionId, {
+      platform: d.id,
+      token,
+      version: input.credentialVersion,
+      storedAt: new Date().toISOString(),
+    });
+    if (!kept)
+      return {
+        ok: false,
+        error:
+          "A newer token or a disconnect came first, so this one wasn't kept.",
+      };
+    return scrubbed({ ok: true, accounts }, token);
+  } catch (error) {
+    const message = scrubbed(clip(error, 440), token);
+    return {
+      ok: false,
+      error:
+        (error as { outcome?: string })?.outcome === "unauthorized"
+          ? `The platform didn't accept this token: ${message}`
+          : message,
+    };
+  }
 }
 /** A job its grant doesn't cover: answered as refused where it can be. */
 function refuse(job: Job, message: string): JobOutput {
@@ -150,9 +354,9 @@ function refuse(job: Job, message: string): JobOutput {
 }
 /**
  * Runs a write only under an unused, unexpired approval that covers it, for
- * any adapter: the passkey's signature is checked over exactly what would
- * run, by the runner, before the adapter starts. One with no signature runs
- * only if its access grant lets every item run without asking, and the
+ * any integration: the passkey's signature is checked over exactly what
+ * would run, by the runner, before the adapter starts. One with no signature
+ * runs only if its access grant lets every item run without asking, and the
  * service says none of them is destructive. The adapter reports each item as
  * it goes; its end is recorded as used before it's reported, so it can never
  * run again.
@@ -160,10 +364,11 @@ function refuse(job: Job, message: string): JobOutput {
 async function runApproved(
   job: Extract<Job, { operation: "apply" }>,
   env: RunnerEnv,
-  ctx: Parameters<NonNullable<Adapter["run"]["apply"]>>[1],
-  adapter: Adapter | undefined,
+  ctx: AdapterContext,
+  integration: Integration,
   handler:
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined,
+  scrub: <T>(value: T) => T,
 ): Promise<JobOutput<"apply">> {
   const { passkeys } = env;
   const refused = (message: string): JobOutput<"apply"> => ({
@@ -186,7 +391,7 @@ async function runApproved(
         expiresAt: a.expiresAt,
       });
     else {
-      await automatic(job, a, env, ctx, adapter);
+      await automatic(job, a, env, ctx, integration);
       state = passkeys.approveAutomatically(a.id, statement, a.expiresAt);
     }
     // Finished already: everything ran and was reported, so a pending item
@@ -201,10 +406,12 @@ async function runApproved(
   }
   // Its end was lost on the way: report it again, and run nothing.
   if (state === "finished") return { kind: "finished", outcome: "ok" };
-  const output = (await handler(job.input, {
-    ...ctx,
-    approval: { ...a, state },
-  })) as JobOutput<"apply"> | void;
+  const output = scrub(
+    (await handler(job.input, {
+      ...ctx,
+      approval: { ...a, state },
+    })) as JobOutput<"apply"> | void,
+  );
   passkeys.finish(a.id, statement, a.expiresAt);
   return output ?? { kind: "finished", outcome: "ok" };
 }
@@ -218,8 +425,8 @@ async function automatic(
   job: Extract<Job, { operation: "apply" }>,
   a: JobApproval,
   env: RunnerEnv,
-  ctx: Parameters<NonNullable<Adapter["run"]["apply"]>>[1],
-  adapter: Adapter | undefined,
+  ctx: AdapterContext,
+  { adapter }: Integration,
 ) {
   const access = job.access;
   if (!access)
@@ -248,7 +455,7 @@ async function automatic(
     },
     job.credential,
   );
-  const vet = adapter?.automatic;
+  const vet = adapter.automatic;
   if (!vet)
     throw new PasskeyRefused(
       `${job.adapter} can't confirm a write is safe to run without your approval`,
@@ -303,13 +510,13 @@ export function startRunner(
     retryMs?: number;
     /** How long a claim waits for a job; 0 asks without waiting. */
     waitMs?: number;
-  } & PlatformConfig,
+  } & RunnerConfig,
 ) {
   const vault = createVault(config.directory);
   const passkeys = createPasskeys(config.directory, config.origin);
   const access = createAccess(config.directory, passkeys);
   const egress: EgressOptions = { allowPrivate: config.allowPrivate };
-  const adapters = adaptersFor(config);
+  const integrations = integrationsFor(config);
   const running = new Set<Promise<unknown>>();
   const stopping = new AbortController();
   let stopped = false;
@@ -383,7 +590,8 @@ export function startRunner(
         passkeys,
         access,
         egress,
-        adapters,
+        integrations,
+        apiBases: config.apiBases,
         report,
         retryMs: config.retryMs ?? 2_000,
       });

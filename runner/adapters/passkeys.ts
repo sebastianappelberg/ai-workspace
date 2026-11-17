@@ -10,7 +10,7 @@ import type {
 } from "../../contract/runner-protocol.ts";
 import { PasskeyRefused, type Passkeys } from "../passkeys.ts";
 import type { Access } from "../access.ts";
-import type { Adapter } from "./adapter.ts";
+import type { Job } from "../../contract/runner-protocol.ts";
 
 function change(passkeys: Passkeys, apply: () => void): JobOutput<"register"> {
   try {
@@ -78,14 +78,24 @@ export function runAccess(
     return { ok: false, error: redact(error.message).slice(0, 500) };
   }
 }
-export const passkeysAdapter: Adapter = {
-  id: "passkeys",
-  auth: "none",
-  run: {
-    register: (work, { passkeys }) => runPasskey("register", work, passkeys),
-    try: (work, { passkeys }) => runPasskey("try", work, passkeys),
-    remove: (work, { passkeys }) => runPasskey("remove", work, passkeys),
-    grant: (work, { access }) => runAccess("grant", work, access),
-    narrow: (work, { access }) => runAccess("narrow", work, access),
-  },
-};
+/** The runner's own jobs' adapter name: no integration is called this. */
+export const internalAdapter = "passkeys";
+/** Runs one of the runner's own jobs, which no grant is about. */
+export function runInternal(
+  job: Job,
+  env: { passkeys: Passkeys; access?: Access },
+): JobOutput {
+  switch (job.operation) {
+    case "register":
+    case "try":
+    case "remove":
+      return runPasskey(job.operation, job.input, env.passkeys);
+    case "grant":
+    case "narrow":
+      return runAccess(job.operation, job.input, env.access);
+    default:
+      throw new Error(
+        `This runner can't run ${internalAdapter} ${job.operation}: update it`,
+      );
+  }
+}

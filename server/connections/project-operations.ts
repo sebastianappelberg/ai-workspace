@@ -71,6 +71,12 @@ import {
   resourcesInUse,
   siteConnection,
 } from "./links.ts";
+import {
+  appIntegration,
+  appType,
+  checkIntegration,
+  checkType,
+} from "../../integrations/index.ts";
 
 const probeInterval = 60_000,
   healthInterval = 60_000,
@@ -456,7 +462,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
         .all("resources", { ownerId: owner })
         .find(
           (r) =>
-            r.adapter === "site" &&
+            r.adapter === checkIntegration &&
             r.baseUrl === b.url &&
             (r.expectText ?? "") === (b.expectText ?? ""),
         );
@@ -469,8 +475,8 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
         ...entity(),
         ownerId: owner,
         connectionId: siteConnection(storage, owner).id,
-        adapter: "site",
-        type: "site",
+        adapter: checkIntegration,
+        type: checkType,
         name: b.name || new URL(b.url).host,
         baseUrl: b.url,
         capabilities: ["health"],
@@ -565,7 +571,9 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
       "Select a repository",
     );
     return storage.dedupe(`make-operable:${projectId}`, b.requestId, () => {
-      const open = resourcesOf(projectId).find((c) => c.adapter === "ops-app");
+      const open = resourcesOf(projectId).find(
+        (c) => c.adapter === appIntegration,
+      );
       if (open) {
         // Still being set up: its session is working on the contract already.
         ensure(
@@ -618,8 +626,8 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
         ...entity(),
         ownerId: owner,
         connectionId: appConnection(storage, owner, projectId, p.name).id,
-        adapter: "ops-app",
-        type: "app",
+        adapter: appIntegration,
+        type: appType,
         name: p.name,
         ...(b.baseUrl && { baseUrl: b.baseUrl }),
         capabilities: ["health"],
@@ -642,7 +650,9 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
   function setContractUrl(sessionId: string, projectId: string, url: string) {
     const value = contractUrl.parse(url);
     return storage.transaction(() => {
-      const c = resourcesOf(projectId).find((x) => x.adapter === "ops-app");
+      const c = resourcesOf(projectId).find(
+        (x) => x.adapter === appIntegration,
+      );
       ensure(
         c && c.sessionId === sessionId,
         "Only the session making this app operable records its address",
@@ -675,7 +685,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
   function setUrl(owner: string, id: string, url: string) {
     const c = owned(id, owner);
     const value =
-      c.adapter === "ops-app"
+      c.adapter === appIntegration
         ? contractUrl.parse(url)
         : connectionUrl.parse(url);
     // Work already out was for the old address: its report no longer counts,
@@ -696,7 +706,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
       testRequestedAt: now(),
       nextDueAt: now(),
       errors: 0,
-      ...(c.adapter === "ops-app" && {
+      ...(c.adapter === appIntegration && {
         contract: undefined,
         lastError: undefined,
         ...(c.status === "paused"
@@ -757,9 +767,9 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     if (c.status === "awaiting_key") return "key";
     if (!c.baseUrl) return;
     const due = (value?: string) => !value || Date.parse(value) <= at;
-    if (c.adapter === "site")
+    if (c.adapter === checkIntegration)
       return due(c.nextDueAt) || c.testRequestedAt ? "probe" : undefined;
-    if (c.adapter !== "ops-app") return;
+    if (c.adapter !== appIntegration) return;
     if (
       c.testRequestedAt ||
       (c.status === "awaiting_deploy"
@@ -839,7 +849,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
           id: jobId("resource", c.id),
           leaseToken: lease.leaseToken,
         };
-        const app = { ...base, adapter: "ops-app", credential: keyName! };
+        const app = { ...base, adapter: appIntegration, credential: keyName! };
         const baseUrl = c.baseUrl!;
         work.push(
           kind === "key"
@@ -847,7 +857,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
             : kind === "probe"
               ? {
                   ...base,
-                  adapter: "site",
+                  adapter: checkIntegration,
                   operation: kind,
                   input: {
                     url: baseUrl,

@@ -1,10 +1,13 @@
-// Hosting platforms, such as Cloudflare: what the runner reports about them
+// Hosting platforms: what the runner reports about them
 // (named fields only), what the workbench collects about the resources on a
 // platform connection, and how the Production card shows it. Shared by the
 // runner, the connections module and the UI.
 import type { CheckState, SignalState } from "./operations.ts";
-/** What a token was seen to read; platforms rarely report permissions. */
-export type PlatformArea = "pages" | "workers" | "builds";
+/**
+ * A part of a service a token was seen to read, by the id its integration's
+ * description gives it; platforms rarely report permissions.
+ */
+export type PlatformArea = string;
 export interface PlatformDomain {
   host: string;
   /** `custom` is the owner's; `platform` the platform's own address. */
@@ -51,18 +54,6 @@ export interface Deployment {
   /** A build that the platform can return a log for. */
   build?: string;
 }
-export const platformNames: Record<string, string> = {
-  cloudflare: "Cloudflare",
-};
-export const resourceNames: Record<string, string> = {
-  "pages-project": "Pages project",
-  worker: "Worker",
-};
-export const areaNames: Record<PlatformArea, string> = {
-  pages: "Pages",
-  workers: "Workers",
-  builds: "Workers builds",
-};
 /** What a platform says about a resource, besides its domains: not secrets. */
 export interface PlatformDetails {
   framework?: string;
@@ -100,13 +91,16 @@ export interface DomainRow {
   host: string;
   url: string;
   servedBy: {
-    kind: "pages-project" | "worker" | "app" | "site" | string;
+    /** The resource type serving it, as its integration names it. */
+    kind: string;
     name: string;
     resourceId: string;
   }[];
   /** The platform's status, where a platform serves it. */
   status?: string;
   problem?: string;
+  /** Who said it: the platform's name. */
+  problemFrom?: string;
   /** From a site check, when one watches it. */
   reachable?: SignalState;
   tls?: { state: SignalState; output?: string };

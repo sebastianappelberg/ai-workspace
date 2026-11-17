@@ -1,0 +1,179 @@
+// One structure for every integration: each registered one has a valid
+// description and an adapter implementing exactly what it declares; the
+// runner lets an adapter reach only the hosts its description names; and no
+// core code names an integration, so adding one changes only its folder and
+// one line in each registry.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createServer } from "node:http";
+import {
+  declaredOperations,
+  integrationDescriptionSchema,
+} from "../contract/integration.ts";
+import { platformReads } from "../contract/profiles/platform.ts";
+import { descriptions } from "../integrations/index.ts";
+import { integrations } from "../integrations/adapters.ts";
+import { apiFor, integrationsFor, runJob } from "../runner/core.ts";
+import { createVault } from "../runner/vault.ts";
+import type { Passkeys } from "../runner/passkeys.ts";
+import type { Job } from "../contract/runner-protocol.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const root = resolve(import.meta.dirname, "..");
+
+test("every registered integration has a valid description and an adapter for exactly what it declares", () => {
+  const folders = readdirSync(resolve(root, "integrations"), {
+    withFileTypes: true,
+  })
+    .filter((e) => e.isDirectory() && e.name !== "shared")
+    .map((e) => e.name)
+    .sort();
+  assert.deepEqual(
+    descriptions.map((d) => d.id).sort(),
+    folders,
+    "Each folder is registered once, under its own id",
+  );
+  assert.deepEqual(
+    integrations.map((i) => i.description.id).sort(),
+    folders,
+    "The runner's registry has the same integrations",
+  );
+  for (const { description, adapter } of integrations) {
+    const parsed = integrationDescriptionSchema.safeParse(description);
+    assert.ok(parsed.success, `${description.id}: ${parsed.error?.message}`);
+    assert.equal(adapter.id, description.id);
+    assert.deepEqual(
+      Object.keys(adapter.run).sort(),
+      [...declaredOperations(description)].sort(),
+      `${description.id} implements exactly the operations it declares`,
+    );
+    assert.ok(description.hosts.length, `${description.id} declares hosts`);
+    if (description.auth.type === "token")
+      assert.ok(adapter.verify, `${description.id} can check a token`);
+    const listed = Array.isArray(description.operations)
+      ? description.operations
+      : [];
+    // Its own reads are ones the core can answer from what it collects.
+    for (const op of listed)
+      assert.ok(
+        op.kind === "read" &&
+          op.id in platformReads &&
+          declaredOperations(description).has(
+            platformReads[op.id as keyof typeof platformReads],
+          ),
+        `${description.id}'s ${op.id} is a read its profiles answer`,
+      );
+    for (const r of description.resources)
+      if (r.area)
+        assert.ok(
+          description.areas?.some((a) => a.id === r.area),
+          `${description.id}'s ${r.type} names a known area`,
+        );
+  }
+});
+
+test("no core code names an integration", () => {
+  const ids = descriptions.map((d) => d.id);
+  const literal = new RegExp(
+    `["'\`](?:${ids.map((id) => id.replace(/[-]/g, "\\-")).join("|")})["'\`:]`,
+  );
+  const named = new RegExp(
+    `\\b(?:${ids.map((i) => i.replace(/-/g, "\\-")).join("|")})\\b`,
+    "i",
+  );
+  const found: string[] = [];
+  for (const dir of ["server", "runner", "web", "contract", "shared"])
+    for (const name of readdirSync(resolve(root, dir), {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      if (!/\.(?:tsx?|mjs)$/.test(name)) continue;
+      const file = `${dir}/${name}`;
+      // Stored data from before integrations had folders: frozen as it was.
+      if (file === "server/migrations.ts") continue;
+      readFileSync(resolve(root, file), "utf8")
+        .split("\n")
+        .forEach((line, i) => {
+          // A quoted id, or a service's name outside a comment.
+          const code = line.replace(/\/\/.*$|^\s*\*.*$/, "");
+          if (
+            literal.test(code) ||
+            (/cloudflare/i.test(code) && named.test(code))
+          )
+            found.push(`${file}:${i + 1}`);
+        });
+    }
+  assert.deepEqual(found, []);
+});
+
+test("an adapter reaches only the hosts its description declares, with the credential added by the runner", async (t) => {
+  const seen: { host?: string; auth?: string }[] = [];
+  const server = createServer((req, res) => {
+    seen.push({ host: req.headers.host, auth: req.headers.authorization });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const [cloudflare] = descriptions.filter((d) => d.auth.type === "token");
+  const egress = { allowPrivate: true };
+  // Its API, as a test points it: the token is added there and nowhere else.
+  const api = apiFor(
+    cloudflare,
+    { egress, apiBases: { [cloudflare.id]: `http://127.0.0.1:${port}` } },
+    undefined,
+    "secret-token-123",
+  );
+  await api.fetch("/user");
+  assert.equal(seen[0].auth, "Bearer secret-token-123");
+  await assert.rejects(
+    api.fetch("http://localhost:1/steal"),
+    /only reach the hosts it declares/,
+  );
+  await assert.rejects(
+    api.fetch("https://evil.example/steal"),
+    /only reach the hosts it declares/,
+  );
+  // One that reaches its own address reaches that address and no other.
+  const app = descriptions.find((d) => d.hosts.includes("{address}"))!;
+  const own = apiFor(
+    app,
+    { egress },
+    `http://127.0.0.1:${port}/ops`,
+    undefined,
+  );
+  await own.fetch(`http://127.0.0.1:${port}/ops/health`);
+  await assert.rejects(
+    own.fetch(`http://localhost:${port}/ops/health`),
+    /only reach the hosts it declares/,
+  );
+  assert.equal(seen.length, 2, "Nothing refused was sent");
+});
+
+test("the runner refuses an operation its integration doesn't declare", async (t) => {
+  const directory = mkdtempSync(resolve(tmpdir(), "integrations-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const site = descriptions.find((d) => !declaredOperations(d).has("health"))!;
+  await assert.rejects(
+    runJob(
+      {
+        id: "job",
+        leaseToken: "l",
+        adapter: site.id,
+        operation: "health",
+        input: { baseUrl: "https://example.com" },
+      } as Job,
+      {
+        vault: createVault(directory),
+        passkeys: {} as Passkeys,
+        egress: {},
+        integrations: integrationsFor(),
+      },
+    ),
+    /can't run/,
+  );
+});

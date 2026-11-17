@@ -4,7 +4,7 @@
 // on every job that isn't built in, so a changed application can't widen
 // what anyone may reach. Narrowing or revoking takes nothing away from the
 // owner, so it needs no passkey: the runner intersects what it's told.
-import type { Entity } from "./records.ts";
+import type { Entity, HostOrigin } from "./records.ts";
 import type { PasskeyAssertion } from "./approvals.ts";
 
 /** How long a new grant lasts unless the owner picks otherwise. */
@@ -225,6 +225,8 @@ export interface AccessGrant extends Entity {
   error?: string;
   /** The grant this one renews or widens, revoked once this one is verified. */
   replaces?: string;
+  /** The request from work this answers, granted once this one is verified. */
+  request?: string;
   /** Raised by each narrowing; the runner is told until it has caught up. */
   version: number;
   /** The version the runner last confirmed: a narrowing or a revocation. */
@@ -232,6 +234,8 @@ export interface AccessGrant extends Entity {
   /** The version the job out now tells the runner. */
   leaseVersion?: number;
   verifiedAt?: string;
+  /** The owner turned down the inbox's offer to renew it. */
+  renewalDismissedAt?: string;
   narrowedAt?: string;
   revokedAt?: string;
   leaseToken?: string;
@@ -265,6 +269,34 @@ export function accessGrantView({
       status === "active" &&
       Date.parse(g.expiresAt) - Date.now() < accessRenewMs,
   };
+}
+/**
+ * Work asking the owner for access: what it would like to use on one
+ * connection, and why. Only the owner's passkey makes it a grant; until then
+ * it covers nothing. It waits 7 days, as other proposals do.
+ */
+export interface AccessRequest extends Entity {
+  ownerId: string;
+  connectionId: string;
+  connectionName: string;
+  /** The project whose work asked. */
+  projectId: string;
+  /** The turn or run that asked, as the host recorded it. */
+  proposedBy?: HostOrigin;
+  /** What it asks for: a scope for the work that asked, which the owner may change. */
+  scope: AccessScope;
+  reason: string;
+  status: "pending" | "granted" | "discarded" | "expired";
+  expiresAt: string;
+  /** The grant the owner signed for it. */
+  grantId?: string;
+  decidedAt?: string;
+}
+/** A request as it's shown: past its expiry, it's expired. */
+export function accessRequestView(r: AccessRequest): AccessRequest {
+  return r.status === "pending" && Date.parse(r.expiresAt) <= Date.now()
+    ? { ...r, status: "expired", decidedAt: r.expiresAt }
+    : r;
 }
 /** Words for a scope, for lists and agents. */
 export function scopeWords(s: AccessScope, names: (id: string) => string) {

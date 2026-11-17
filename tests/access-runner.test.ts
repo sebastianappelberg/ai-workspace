@@ -13,7 +13,8 @@ import { createVault } from "../runner/vault.ts";
 import { createPasskeys } from "../runner/passkeys.ts";
 import { createAccess } from "../runner/access.ts";
 import { runAccess } from "../runner/adapters/passkeys.ts";
-import type { Adapter } from "../runner/adapters/adapter.ts";
+import type { Adapter } from "../contract/integration.ts";
+import { fakeIntegration } from "./integration-fake.ts";
 import {
   accessStatement,
   scopeMeet,
@@ -59,7 +60,6 @@ function setup(t: test.TestContext) {
   const destructive = new Set(["trash"]);
   const drive: Adapter = {
     id: "drive",
-    auth: "token",
     run: {
       read: async (input) => {
         ran.push(`read ${input.operation}`);
@@ -87,7 +87,10 @@ function setup(t: test.TestContext) {
     passkeys,
     access,
     egress: {},
-    adapters: { drive, open: { ...drive, id: "open", builtIn: "*" as const } },
+    integrations: {
+      drive: fakeIntegration(drive),
+      open: fakeIntegration({ ...drive, id: "open" }, { builtIn: "*" }),
+    },
     report: async (o: JobOutput) => void reports.push(o),
   };
   /** A grant as the owner's browser signs it. */
@@ -139,7 +142,7 @@ function setup(t: test.TestContext) {
       } as JobAccess,
     }),
   });
-  return { env, ran, reports, sign, read, phone, access, destructive };
+  return { env, drive, ran, reports, sign, read, phone, access, destructive };
 }
 
 test("a job that isn't built in runs only inside a signed grant, as far as it reaches", async (t) => {
@@ -301,7 +304,7 @@ test("once told of a narrowing or revocation, the runner applies it whatever the
 });
 
 test("a write runs without the owner's passkey only when its grant lets it, never a destructive one", async (t) => {
-  const { env, ran, reports, sign, destructive } = setup(t);
+  const { env, drive, ran, reports, sign, destructive } = setup(t);
   const grant = sign(
     scope({ autoApprove: ["rename", "trash"], writes: ["rename", "trash"] }),
   );
@@ -401,7 +404,9 @@ test("a write runs without the owner's passkey only when its grant lets it, neve
   destructive.clear();
   const blind = {
     ...env,
-    adapters: { drive: { ...env.adapters.drive, automatic: undefined } },
+    integrations: {
+      drive: fakeIntegration({ ...drive, automatic: undefined }),
+    },
   };
   const answer = (await runJob(
     job(approval(["rename"])),

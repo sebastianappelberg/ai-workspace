@@ -8,6 +8,8 @@ import {
   type ProjectLink,
 } from "../../contract/connections.ts";
 import type { Resource } from "../../contract/operations.ts";
+import { integrationName } from "../../integrations/index.ts";
+import { appIntegration, checkIntegration } from "../../integrations/index.ts";
 
 /** The projects a resource is linked to, oldest link first. */
 export function linkedProjects(
@@ -76,14 +78,14 @@ export function keyNameOf(
 }
 /** The owner's one connection for site checks, which needs no credential. */
 export function siteConnection(storage: Storage, ownerId: string): Connection {
-  const id = `site:${ownerId}`;
+  const id = `${checkIntegration}:${ownerId}`;
   return (
     storage.get("connections", id) ??
     storage.put("connections", {
       ...entity(id),
       ownerId,
-      adapter: "site",
-      name: "Site checks",
+      adapter: checkIntegration,
+      name: integrationName(checkIntegration),
       status: "connected",
       accounts: [],
       proven: [],
@@ -103,13 +105,13 @@ export function appConnection(
   projectId: string,
   name: string,
 ): Connection {
-  const id = `ops-app:${projectId}`;
+  const id = `${appIntegration}:${projectId}`;
   return (
     storage.get("connections", id) ??
     storage.put("connections", {
       ...entity(id),
       ownerId,
-      adapter: "ops-app",
+      adapter: appIntegration,
       name,
       status: "connected",
       accounts: [],

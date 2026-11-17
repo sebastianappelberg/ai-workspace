@@ -18,11 +18,12 @@ import { createApp } from "../server/app.ts";
 import { OperationsData } from "../server/connections/data.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Config } from "../server/auth.ts";
-import { adaptersFor, runJob, type PlatformConfig } from "../runner/core.ts";
+import { integrationsFor, runJob, type RunnerConfig } from "../runner/core.ts";
 import type { Passkeys } from "../runner/passkeys.ts";
 import { createVault } from "../runner/vault.ts";
 import { runnerProtocol, type Job } from "../contract/runner-protocol.ts";
-import type { Platform } from "../runner/adapters/token.ts";
+import { tokenAdapter, type Platform } from "../integrations/shared/token.ts";
+import { fakeIntegration } from "./integration-fake.ts";
 import { sealContext, sealSecret, openSecret } from "../contract/seal.ts";
 import {
   githubRepository,
@@ -59,7 +60,7 @@ async function fakeCloudflare(t: test.TestContext) {
   const directory = mkdtempSync(resolve(tmpdir(), "ops-platforms-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const vault = createVault(directory);
-  const platformConfig: PlatformConfig = {
+  const platformConfig: RunnerConfig = {
     apiBases: { cloudflare: `http://127.0.0.1:${port}/client/v4` },
   };
   return { state, vault, platformConfig, directory };
@@ -77,13 +78,14 @@ const run = (
   job: Omit<Job, "id" | "leaseToken"> & { id?: string; leaseToken?: string },
   vault: ReturnType<typeof createVault>,
   egress: { allowPrivate?: boolean },
-  platformConfig: PlatformConfig,
+  platformConfig: RunnerConfig,
 ): Promise<any> =>
   runJob({ id: "job", leaseToken: "l", ...job } as Job, {
     vault,
     passkeys: {} as Passkeys,
     egress,
-    adapters: adaptersFor(platformConfig),
+    integrations: integrationsFor(platformConfig),
+    apiBases: platformConfig.apiBases,
   });
 const address = (
   resourceType: string,
@@ -494,12 +496,8 @@ test("a second platform plugs in through its own module only", async (t) => {
   const port = await listen(server);
   t.after(() => close(server));
   const other: Platform = {
-    id: "other",
     name: "Other",
-    auth: "token",
     areaOf: () => undefined,
-    apiBase: `http://127.0.0.1:${port}`,
-    authorize: (token) => ({ "X-API-Key": token }),
     async verify(api) {
       await api.get("/me");
       return [{ id: "team", name: "Team" }];
@@ -549,7 +547,24 @@ test("a second platform plugs in through its own module only", async (t) => {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const vault = createVault(directory);
   const intake = await vault.intake();
-  const platformConfig = { platforms: { other } };
+  const platformConfig: RunnerConfig = {
+    integrations: [
+      fakeIntegration(tokenAdapter("other", other), {
+        name: "Other",
+        auth: {
+          type: "token",
+          header: "X-API-Key",
+          setup: {
+            steps: [{ text: "Make a token." }],
+            field: { label: "Token", placeholder: "Paste it" },
+          },
+        },
+        api: `http://127.0.0.1:${port}`,
+        hosts: ["127.0.0.1"],
+        builtIn: "*",
+      }),
+    ],
+  };
   const requestId = randomUUID();
   const added = await run(
     {
@@ -1854,7 +1869,7 @@ test("end to end: a real runner takes a sealed token, and no application file ev
         RUNNER_DIR: vaultDir,
         RUNNER_APP_ORIGIN: config.origin,
         RUNNER_ALLOW_PRIVATE_ADDRESSES: "true",
-        RUNNER_CLOUDFLARE_API: `http://127.0.0.1:${apiPort}/client/v4`,
+        RUNNER_API_CLOUDFLARE: `http://127.0.0.1:${apiPort}/client/v4`,
       },
       stdio: "ignore",
     },

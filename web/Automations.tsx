@@ -15,6 +15,7 @@ import {
 } from "../shared/signals.ts";
 import { api } from "./ui.tsx";
 import { SnippetTextarea } from "./Snippets.tsx";
+import type { AccessGrantView } from "../contract/access.ts";
 
 const grantLabels: Record<Grant, string> = {
   read: "Read and report",
@@ -66,6 +67,65 @@ const draftOf = (a?: AutomationView): Draft => ({
     a?.limits.quotaFloor === undefined ? "" : String(a.limits.quotaFloor),
 });
 
+/** One active grant's part for an automation, in words. */
+function accessWords(g: AccessGrantView) {
+  const s = g.scope;
+  const reads =
+    s.reads === "*" ? "every read" : s.reads.length ? s.reads.join(", ") : "";
+  const parts = [
+    reads && `reads ${reads}`,
+    s.writes.length &&
+      `proposes ${s.writes.filter((w) => !s.autoApprove.includes(w)).join(", ") || "nothing else"}`,
+    s.autoApprove.length && `${s.autoApprove.join(", ")} without asking`,
+  ].filter(Boolean);
+  return `${g.connectionName}: ${parts.join("; ") || "nothing"}`;
+}
+/**
+ * What an automation may do on connections on its own: each active access
+ * grant that names it. Access is changed in Settings, with a passkey.
+ */
+function AutomationAccess({ automationId }: { automationId: string }) {
+  const [grants, setGrants] = useState<AccessGrantView[]>();
+  useEffect(() => {
+    let live = true;
+    void api<{ grants: AccessGrantView[] }>("/access").then(
+      (a) => live && setGrants(a.grants),
+      () => live && setGrants([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [automationId]);
+  if (!grants) return null;
+  const mine = grants.filter(
+    (g) =>
+      g.status === "active" && g.scope.to.automations.includes(automationId),
+  );
+  return (
+    <div
+      role="group"
+      className="automation-access"
+      aria-label="Access on connections"
+    >
+      <strong>On connections</strong>
+      {mine.length ? (
+        <ul>
+          {mine.map((g) => (
+            <li key={g.id}>
+              {accessWords(g)} · until{" "}
+              {new Date(g.expiresAt).toLocaleDateString()}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="hint">
+          Only what's built in. Access you sign in Settings → Accounts → Access
+          can name this automation.
+        </p>
+      )}
+    </div>
+  );
+}
 function Editor({
   automation,
   save,
@@ -185,6 +245,7 @@ function Editor({
           ))}
         </select>
       </label>
+      {automation && <AutomationAccess automationId={automation.id} />}
       <fieldset className="automation-limits">
         <legend>Limits</legend>
         <label>

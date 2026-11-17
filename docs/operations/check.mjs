@@ -55,6 +55,9 @@ export function signToken(
   audience,
   { claims = {}, header = {}, at } = {},
 ) {
+  // A signer keeps its private half and signs itself, as the runner's does.
+  if (typeof key.token === "function")
+    return key.token(audience, { claims, header, at });
   const issued = Math.floor((at ?? Date.now()) / 1000);
   const body = `${b64(
     JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: key.kid, ...header }),

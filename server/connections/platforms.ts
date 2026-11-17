@@ -38,8 +38,6 @@ import {
   deploymentActive,
   githubRepository,
   hostOf,
-  platformNames,
-  resourceNames,
   settleCheck,
   type DeploymentView,
   type DomainRow,
@@ -47,12 +45,10 @@ import {
   type ProductionSummary,
   type ResourcePlacement,
   type Deployment,
-  type PlatformArea,
   type PlatformDomain,
 } from "../../contract/platforms.ts";
 import {
   linkId,
-  tokenAdapters,
   type Connection,
   type ConnectionView,
   type CredentialRequest,
@@ -67,6 +63,19 @@ import {
 } from "./links.ts";
 import type { IntakeKey } from "../../contract/seal.ts";
 import { sealedSchema } from "../../contract/runner-protocol.ts";
+import { fillTemplate } from "../../contract/integration.ts";
+import {
+  describe,
+  integrationName,
+  resourceTypeName,
+  signsInWithToken,
+} from "../../integrations/index.ts";
+import {
+  appIntegration,
+  appType,
+  checkIntegration,
+  checkType,
+} from "../../integrations/index.ts";
 
 const discoverEvery = 60 * 60_000,
   deploymentsEvery = 5 * 60_000,
@@ -80,7 +89,10 @@ const clip = (value: string | undefined, max = 500) =>
 export const connectionInputSchema = z
   .object({
     requestId: z.string().uuid(),
-    adapter: z.enum(["cloudflare"]),
+    /** An integration that signs in with a token. */
+    adapter: z.string().max(40).refine(signsInWithToken, {
+      message: "Not something to connect with a token",
+    }),
     /** Replaces the token of a connection already made. */
     connectionId: z.string().max(100).optional(),
     name: z.string().trim().max(100).optional(),
@@ -101,37 +113,25 @@ export const resourceKey = (
     .update(JSON.stringify([connectionId, r.type, r.externalAccountId, r.name]))
     .digest("hex")
     .slice(0, 32)}`;
-const areaOf: Record<string, PlatformArea> = {
-  "pages-project": "pages",
-  worker: "workers",
-};
+/** The area of its service a resource type is in, as its description says. */
+const areaOf = (r: { adapter: string; type: string }) =>
+  describe(r.adapter)?.resources.find((t) => t.type === r.type)?.area;
 const okDomain = new Set(["active", "enabled"]);
 const badDomain = new Set(["error", "blocked", "deactivated", "disabled"]);
-/** Where the platform's own dashboard shows a resource. */
+/** Where the service's own site shows a resource, from its description. */
 const dashboardUrl = (r: {
   platform: string;
   type: string;
   externalAccountId: string;
   name: string;
-}) =>
-  r.platform !== "cloudflare"
-    ? undefined
-    : r.type === "pages-project"
-      ? `https://dash.cloudflare.com/${encodeURIComponent(r.externalAccountId)}/pages/view/${encodeURIComponent(r.name)}`
-      : `https://dash.cloudflare.com/${encodeURIComponent(r.externalAccountId)}/workers/services/view/${encodeURIComponent(r.name)}/production`;
-/** The token template: read-only Pages and Workers, every account, no zones. */
-export const templateUrl = (platform: string) =>
-  platform === "cloudflare"
-    ? `https://dash.cloudflare.com/profile/api-tokens?${new URLSearchParams({
-        permissionGroupKeys: JSON.stringify([
-          { key: "page", type: "read" },
-          { key: "workers_scripts", type: "read" },
-        ]),
-        accountId: "*",
-        zoneId: "all",
-        name: "Workbench operations (read)",
-      })}`
+}) => {
+  const link = describe(r.platform)?.resources.find(
+    (t) => t.type === r.type,
+  )?.link;
+  return link
+    ? fillTemplate(link, { account: r.externalAccountId, name: r.name })
     : undefined;
+};
 
 export type PlatformOperations = ReturnType<typeof createPlatformOperations>;
 export function createPlatformOperations(
@@ -163,7 +163,7 @@ export function createPlatformOperations(
   const ownedConnection = (owner: string, id: string) => {
     const a = storage.get("connections", id);
     ensure(
-      a && a.ownerId === owner && tokenAdapters.has(a.adapter),
+      a && a.ownerId === owner && signsInWithToken(a.adapter),
       "Connection not found",
       404,
     );
@@ -193,12 +193,11 @@ export function createPlatformOperations(
   function connections(owner: string) {
     const list = storage
       .all("connections", { ownerId: owner })
-      .filter((a) => tokenAdapters.has(a.adapter))
+      .filter((a) => signsInWithToken(a.adapter))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return {
       /** Whether the runner has said where to seal tokens. */
       intakeKey: intake(),
-      templates: { cloudflare: templateUrl("cloudflare")! },
       connections: list.map(connectionView),
       requests: storage
         .list("credentialRequests", { ownerId: owner, newest: true, limit: 5 })
@@ -241,7 +240,7 @@ export function createPlatformOperations(
           ...entity(),
           ownerId: owner,
           adapter: b.adapter,
-          name: b.name || platformNames[b.adapter] || b.adapter,
+          name: b.name || integrationName(b.adapter),
           status: "connecting" as const,
           accounts: [],
           proven: [],
@@ -389,7 +388,7 @@ export function createPlatformOperations(
     project: ProjectRef,
     origin: ProjectLink["origin"],
   ) {
-    const kind = resourceNames[r.type] ?? r.type;
+    const kind = resourceTypeName(r.type);
     // Collected from now on, if no project was using it.
     if (!linkedProjects(storage, r.id).length)
       storage.put("resources", { ...r, nextDeploymentsAt: now() });
@@ -397,7 +396,7 @@ export function createPlatformOperations(
     // Site checks on its own domains, or its platform address without any.
     const probed = new Set(
       projectResources(storage, project.id)
-        .filter((x) => x.resource.adapter === "site")
+        .filter((x) => x.resource.adapter === checkIntegration)
         .map((x) => hostOf(x.resource.baseUrl)),
     );
     const usable = (r.platform?.domains ?? []).filter(
@@ -423,8 +422,8 @@ export function createPlatformOperations(
       kind: "resource.linked",
       title:
         origin === "discovered"
-          ? `Found the ${kind} ${r.name} on ${platformNames[r.adapter] ?? r.adapter} and started monitoring it.`
-          : `Linked the ${kind} ${r.name} on ${platformNames[r.adapter] ?? r.adapter}.`,
+          ? `Found the ${kind} ${r.name} on ${integrationName(r.adapter)} and started monitoring it.`
+          : `Linked the ${kind} ${r.name} on ${integrationName(r.adapter)}.`,
       refs: { resourceId: r.id },
     });
     changed(r);
@@ -587,7 +586,7 @@ export function createPlatformOperations(
       }
       for (const a of storage.all("connections")) {
         if (work.length >= b.capacity) break;
-        if (!tokenAdapters.has(a.adapter)) continue;
+        if (!signsInWithToken(a.adapter)) continue;
         if (a.leaseToken && !leaseExpired(a)) continue;
         if (a.status === "connecting" || changing.has(a.id)) continue;
         if (!a.discoverRequestedAt && !due(a.nextCheckAt)) continue;
@@ -734,7 +733,7 @@ export function createPlatformOperations(
         const message = clip(
           b.message ??
             (signIn
-              ? `${platformNames[a.adapter] ?? a.adapter} no longer accepts the token.`
+              ? `${integrationName(a.adapter)} no longer accepts the token.`
               : "The platform couldn't be reached."),
         );
         const next = storage.put("connections", {
@@ -815,7 +814,7 @@ export function createPlatformOperations(
       for (const r of platformResources(a.id))
         if (
           !seen.has(r.id) &&
-          b.complete.includes(areaOf[r.type]) &&
+          b.complete.includes(areaOf(r) ?? "") &&
           !linkedProjects(storage, r.id).length
         )
           forgetResource(r);
@@ -973,7 +972,7 @@ export function createPlatformOperations(
         const message = clip(
           b.message ??
             (b.outcome === "not_found"
-              ? `${c.name} wasn't found on ${platformNames[c.adapter] ?? c.adapter}.`
+              ? `${c.name} wasn't found on ${integrationName(c.adapter)}.`
               : "The platform couldn't be reached."),
         );
         next = {
@@ -1054,6 +1053,7 @@ export function createPlatformOperations(
         resourceId: c.id,
         name: c.name,
         type: c.type,
+        platform: c.adapter,
         status: c.status,
         okAt: c.platform?.okAt,
         error: c.platform?.error ?? c.lastError,
@@ -1158,7 +1158,10 @@ export function createPlatformOperations(
           resourceId: c.id,
         });
         if (d.status) target.status = d.status;
-        if (d.message) target.problem = d.message;
+        if (d.message) {
+          target.problem = d.message;
+          target.problemFrom = integrationName(c.adapter);
+        }
         if (d.zone) target.zone = d.zone;
         order.set(
           d.host,
@@ -1208,14 +1211,14 @@ export function createPlatformOperations(
       const host = hostOf(c.baseUrl);
       if (!host) continue;
       const target = row(host);
-      if (c.adapter === "ops-app") {
+      if (c.adapter === appIntegration) {
         target.servedBy.unshift({
-          kind: "app",
+          kind: appType,
           name: c.name,
           resourceId: c.id,
         });
         order.set(host, Math.min(order.get(host) ?? 9, 2));
-      } else if (c.adapter === "site") {
+      } else if (c.adapter === checkIntegration) {
         const reachable = c.checks.reachable;
         if (reachable) target.reachable = signalState(c, reachable);
         if (c.checks.tls)
@@ -1225,7 +1228,7 @@ export function createPlatformOperations(
           };
         if (!target.servedBy.length)
           target.servedBy.push({
-            kind: "site",
+            kind: checkType,
             name: c.name,
             resourceId: c.id,
           });

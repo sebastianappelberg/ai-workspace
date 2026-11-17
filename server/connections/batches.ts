@@ -886,7 +886,7 @@ export function createOperationsBatches(
         work.push({
           id: jobId("batch", batch.id),
           leaseToken: lease.leaseToken,
-          adapter: "ops-app",
+          adapter: c.adapter,
           operation: "apply",
           credential: keyNameOf(storage, c) ?? "",
           input: {

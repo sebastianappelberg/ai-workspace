@@ -539,7 +539,7 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
   assert.match(prompt, /Workspace agent/);
   assert.match(prompt, /"operation":"workspace"/);
   assert.match(prompt, /followUp:true/);
-  assert.match(prompt, /operations_logs \{projectId/);
+  assert.match(prompt, /connection_logs \{projectId/);
   assert.match(prompt, /create_project \{[^}]*newRepository\?:\{name/);
   assert.match(prompt, /normally get a new private GitHub repository/);
   assert.doesNotMatch(prompt, /operation summary/);
@@ -1063,7 +1063,7 @@ test("the Workspace reads a project's production logs, marked untrusted and cut 
     ],
   });
   const plan = turn("How is production?", "plan");
-  const read = await plan.act("operations_logs", { projectId: project.id });
+  const read = await plan.act("connection_logs", { projectId: project.id });
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.equal(
     read.body.untrusted,
@@ -1073,30 +1073,30 @@ test("the Workspace reads a project's production logs, marked untrusted and cut 
   assert.equal(read.body.lines.length, 3);
   assert.equal(read.body.sources[0].state, "live");
   assert.ok(read.body.lines[1].body.length < 2100, "Long lines are cut");
-  const errors = await plan.act("operations_logs", {
+  const errors = await plan.act("connection_logs", {
     projectId: project.id,
     severity: "error",
   });
   assert.equal(errors.body.lines.length, 1);
-  const found = await plan.act("operations_logs", {
+  const found = await plan.act("connection_logs", {
     projectId: project.id,
     q: "vault",
   });
   assert.equal(found.body.lines.length, 1);
-  const window = await plan.act("operations_logs", {
+  const window = await plan.act("connection_logs", {
     projectId: project.id,
     from: time(2),
     to: time(2),
   });
   assert.equal(window.body.lines.length, 1);
-  const older = await plan.act("operations_logs", {
+  const older = await plan.act("connection_logs", {
     projectId: project.id,
     limit: 1,
   });
   assert.equal(older.body.more, true);
   assert.equal(
     (
-      await plan.act("operations_logs", {
+      await plan.act("connection_logs", {
         projectId: project.id,
         before: older.body.lines[0].id,
         limit: 1,
@@ -1107,12 +1107,12 @@ test("the Workspace reads a project's production logs, marked untrusted and cut 
   );
   // Another project's read holds only its own lines, and limits hold.
   assert.deepEqual(
-    (await plan.act("operations_logs", { projectId: other.id })).body.lines,
+    (await plan.act("connection_logs", { projectId: other.id })).body.lines,
     [],
   );
   assert.equal(
     (
-      await plan.act("operations_logs", {
+      await plan.act("connection_logs", {
         projectId: project.id,
         limit: 500,
       })
@@ -1120,7 +1120,7 @@ test("the Workspace reads a project's production logs, marked untrusted and cut 
     400,
   );
   assert.equal(
-    (await plan.act("operations_logs", { projectId: "nobody" })).status,
+    (await plan.act("connection_logs", { projectId: "nobody" })).status,
     404,
   );
 });
@@ -1156,7 +1156,7 @@ test("the Workspace reads a project's operations and starts making it operable",
   );
   const pending = stored.pendingSession?.origin;
   assert.ok(pending?.kind === "workspace" && pending.reportBack);
-  const read = await first.act("operations", { projectId: project.id });
+  const read = await first.act("connections", { projectId: project.id });
   assert.equal(read.status, 200);
   assert.equal(
     read.body.untrusted,
@@ -1174,7 +1174,7 @@ test("the Workspace reads a project's operations and starts making it operable",
   // Reads work in a Plan turn; writes don't.
   const plan = turn("How is production?", "plan");
   assert.equal(
-    (await plan.act("operations", { projectId: project.id })).status,
+    (await plan.act("connections", { projectId: project.id })).status,
     200,
   );
   assert.equal(
@@ -2014,34 +2014,89 @@ test("the Workspace reads a project's deployments, domains and platform accounts
     lines: [{ line: "Error: missing script build" }],
   });
   const plan = turn("Why did the build fail?", "plan");
-  const read = await plan.act("operations_deployments", {
+  // The platform's reads are in the catalogue, from its integration's description.
+  const catalogue = await plan.act("connection_catalogue", {
     projectId: project.id,
-    includeLog: true,
+  });
+  assert.equal(catalogue.status, 200, JSON.stringify(catalogue.body));
+  const listedOps = catalogue.body.resources.find(
+    (r: { resourceId: string }) => r.resourceId === c.id,
+  );
+  assert.deepEqual(
+    listedOps.operations.map((o: { id: string }) => o.id),
+    ["deployments", "build_log"],
+  );
+  const read = await plan.act("connection_read", {
+    projectId: project.id,
+    operation: "deployments",
   });
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.equal(read.body.untrusted, true);
+  assert.equal(read.body.resourceId, c.id);
   assert.deepEqual(
-    read.body.deployments.map((d: { id: string }) => d.id),
+    read.body.output.deployments.map((d: { id: string }) => d.id),
     ["dep-2", "dep-1"],
   );
-  assert.equal(read.body.log.deploymentId, "dep-2");
-  assert.deepEqual(read.body.log.lines, [
+  const log = await plan.act("connection_read", {
+    projectId: project.id,
+    resourceId: c.id,
+    operation: "build_log",
+  });
+  assert.equal(log.status, 200, JSON.stringify(log.body));
+  assert.equal(log.body.output.deploymentId, "dep-2");
+  assert.deepEqual(log.body.output.lines, [
     { line: "Error: missing script build" },
   ]);
+  // An input its catalogue doesn't list is refused.
+  assert.equal(
+    (
+      await plan.act("connection_read", {
+        projectId: project.id,
+        operation: "deployments",
+        input: { everything: true },
+      })
+    ).status,
+    400,
+  );
   assert.deepEqual(
-    (await plan.act("operations_deployments", { projectId: other.id })).body
-      .deployments,
+    (await plan.act("connection_catalogue", { projectId: other.id })).body
+      .resources,
     [],
     "Another project sees only its own",
   );
-  const overview = await plan.act("operations", { projectId: project.id });
+  const overview = await plan.act("connections", { projectId: project.id });
   assert.equal(overview.body.production.primaryHost, "site.example");
   assert.equal(overview.body.production.hosting[0].repository, "acme/site");
-  const listed = await plan.act("operations_connections", {});
+  const listed = await plan.act("connections_list", {});
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.deepEqual(listed.body.connections[0].missing, ["builds"]);
   assert.deepEqual(listed.body.connections[0].accounts, ["Acme"]);
   assert.ok(!("credentialVersion" in listed.body.connections[0]));
+  // Asking for access is a proposal: it waits for the owner's passkey.
+  const build = turn("Ask for access to the deployments", "build");
+  const asked = await build.act("connection_propose", {
+    projectId: project.id,
+    kind: "access",
+    connectionId: account.id,
+    reads: ["deployments"],
+    reason: "To follow the build",
+  });
+  assert.equal(asked.status, 200, JSON.stringify(asked.body));
+  assert.equal(asked.body.status, "pending");
+  const request = store.require("accessRequests", asked.body.requestId);
+  assert.deepEqual(request.scope.to, {
+    projects: [project.id],
+    automations: [],
+  });
+  assert.equal(request.proposedBy?.kind, "workspace");
+  const withdrawn = await build.act("connection_discard", {
+    requestId: asked.body.requestId,
+  });
+  assert.equal(withdrawn.status, 200, JSON.stringify(withdrawn.body));
+  assert.equal(
+    store.require("accessRequests", asked.body.requestId).status,
+    "discarded",
+  );
 });
 test("the Workspace reads a queue, proposes decisions the owner applies, and hears how they went", async () => {
   const { turn, claimed, store, domain, operationsData, request } = setup();
@@ -2094,13 +2149,13 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   );
   // A plan turn reads, marked untrusted, but can't propose.
   const plan = turn("Any duplicates?", "plan");
-  const read = await plan.act("operations_queue", { projectId: project.id });
+  const read = await plan.act("connection_queue", { projectId: project.id });
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.equal(read.body.untrusted, true);
   assert.equal(read.body.items.length, 2);
   assert.equal(read.body.sources[0].queues[0].id, "duplicates");
   assert.deepEqual(
-    (await plan.act("operations_queue", { projectId: other.id })).body.items,
+    (await plan.act("connection_queue", { projectId: other.id })).body.items,
     [],
     "Another project's read reaches only its own connections",
   );
@@ -2112,14 +2167,14 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
       { itemId: "pair-2", action: "leave", reason: "Unsure" },
     ],
   };
-  assert.equal((await plan.act("operations_propose", proposal)).status, 409);
+  assert.equal((await plan.act("connection_propose", proposal)).status, 409);
   plan.finish("Two pairs open.");
 
   const build = turn("Handle the duplicates");
   // Only actions the item offers, and every item needs a reason.
   assert.equal(
     (
-      await build.act("operations_propose", {
+      await build.act("connection_propose", {
         ...proposal,
         items: [{ itemId: "pair-1", action: "rescore", reason: "x" }],
       })
@@ -2128,14 +2183,14 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   );
   assert.equal(
     (
-      await build.act("operations_propose", {
+      await build.act("connection_propose", {
         ...proposal,
         items: [{ itemId: "pair-1", action: "merge" }],
       })
     ).status,
     400,
   );
-  const proposed = await build.act("operations_propose", proposal);
+  const proposed = await build.act("connection_propose", proposal);
   assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
   assert.equal(proposed.body.undoable, true);
   const batchId = proposed.body.batchId;
@@ -2147,7 +2202,7 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   );
   assert.equal(undone.status, 200, JSON.stringify(undone.body));
   assert.equal(store.require("approvals", batchId).status, "discarded");
-  const again = await build.act("operations_propose", proposal);
+  const again = await build.act("connection_propose", proposal);
   const id = again.body.batchId;
   // Only the owner applies; here the runner's part is played directly.
   // Kept as the proposing work's origin: the Workspace's turn.
@@ -2233,11 +2288,11 @@ test("the Workspace reads a queue, proposes decisions the owner applies, and hea
   // That turn can read, but neither propose nor act.
   const told = claimed(ws.sessionId);
   assert.equal(
-    (await told.act("operations_history", { projectId: project.id })).body
+    (await told.act("connection_history", { projectId: project.id })).body
       .batches[0].status,
     "done",
   );
-  const chained = await told.act("operations_propose", proposal);
+  const chained = await told.act("connection_propose", proposal);
   assert.equal(chained.status, 409);
   assert.match(chained.body.error, /report-back turn can't/);
   told.finish("Reported.");
@@ -2304,7 +2359,7 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   operationsData.catalogues.replace(c.id, catalogue!, new Date().toISOString());
   // A plan turn reads the catalogue, marked untrusted, without the seal key.
   const plan = turn("What can Agora do?", "plan");
-  const listed = await plan.act("operations_catalogue", {
+  const listed = await plan.act("connection_catalogue", {
     projectId: project.id,
   });
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
@@ -2317,8 +2372,9 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
     ports,
     operationsData,
     createProjectOperations(ports, operationsData),
+    createConnectionAccess(ports, operationsData),
   );
-  const pending = plan.act("operations_read", {
+  const pending = plan.act("connection_read", {
     projectId: project.id,
     operation: "notes.search",
     input: { q: "kant" },
@@ -2348,7 +2404,7 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   // A write isn't a read, and a plan turn can't propose one.
   assert.equal(
     (
-      await plan.act("operations_read", {
+      await plan.act("connection_read", {
         projectId: project.id,
         operation: "settings.greeting",
         input: { greeting: "x" },
@@ -2366,11 +2422,11 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
       },
     ],
   };
-  assert.equal((await plan.act("operations_propose", proposal)).status, 409);
+  assert.equal((await plan.act("connection_propose", proposal)).status, 409);
   plan.finish("Listed.");
   // A Build turn proposes, with the secret left out; filling one in is refused.
   const build = turn("Create maria", "build");
-  const filled = await build.act("operations_propose", {
+  const filled = await build.act("connection_propose", {
     ...proposal,
     items: [
       { ...proposal.items[0], input: { username: "maria", password: "x" } },
@@ -2378,12 +2434,12 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   });
   assert.equal(filled.status, 422);
   assert.match(filled.body.error, /secret/);
-  const unreasoned = await build.act("operations_propose", {
+  const unreasoned = await build.act("connection_propose", {
     ...proposal,
     items: [{ operation: "accounts.create", input: { username: "maria" } }],
   });
   assert.equal(unreasoned.status, 400);
-  const proposed = await build.act("operations_propose", proposal);
+  const proposed = await build.act("connection_propose", proposal);
   assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
   assert.match(proposed.body.note, /secret fields, which you never see/);
   const batch = store.require("approvals", proposed.body.batchId);
@@ -2865,7 +2921,7 @@ test("one approvals inbox lists Workspace proposals and agent batches, newest fi
     instructions: "Reviewed instructions",
   });
   assert.equal(proposed.body.status, "proposed");
-  const batch = await act("operations_propose", {
+  const batch = await act("connection_propose", {
     projectId: agora.id,
     queue: "duplicates",
     items: [{ itemId: "pair-1", action: "merge", reason: "Same lecture" }],

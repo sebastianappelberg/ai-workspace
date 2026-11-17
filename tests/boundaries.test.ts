@@ -29,6 +29,31 @@ interface Module {
   exposes: "all" | string[];
 }
 
+/**
+ * Each integration's folder: it imports only the contract and the shared
+ * helpers, never another integration or the core, and only the registries
+ * reach it.
+ */
+function integrationModules(): Record<string, Module> {
+  return Object.fromEntries(
+    readdirSync(resolve(root, "integrations"), { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name !== "shared")
+      .map((e) => [
+        `integrations/${e.name}`,
+        {
+          files: [`integrations/${e.name}/`],
+          imports: [
+            `integrations/${e.name}/`,
+            "integrations/shared/",
+            "contract/",
+            opsKit,
+          ],
+          packages: ["zod"],
+          exposes: [],
+        },
+      ]),
+  );
+}
 const modules: Record<string, Module> = {
   // Schemas and statements only, shared by every side, depending on nothing.
   contract: {
@@ -37,10 +62,11 @@ const modules: Record<string, Module> = {
     packages: ["zod"],
     exposes: "all",
   },
-  // The operations runner: a separate service that speaks only the contract.
+  // The operations runner: a separate service that speaks only the contract,
+  // and runs the integrations' adapters from their registry.
   runner: {
     files: ["runner/"],
-    imports: ["runner/", "contract/", opsKit],
+    imports: ["runner/", "contract/", opsKit, "integrations/adapters.ts"],
     packages: ["zod"],
     exposes: [],
   },
@@ -49,10 +75,32 @@ const modules: Record<string, Module> = {
   // is a dependency-free library it uses.
   connections: {
     files: ["server/connections/"],
-    imports: ["server/connections/", "contract/", opsKit, "server/leases.ts"],
+    imports: [
+      "server/connections/",
+      "contract/",
+      opsKit,
+      "server/leases.ts",
+      "integrations/index.ts",
+    ],
     packages: ["zod"],
     exposes: ["server/connections/index.ts"],
   },
+  // The integrations' registries: descriptions for the application and the
+  // UI, and adapters for the runner alone.
+  registries: {
+    files: ["integrations/index.ts", "integrations/adapters.ts"],
+    imports: ["integrations/", "contract/"],
+    packages: [],
+    exposes: ["integrations/index.ts"],
+  },
+  // Code shared by integrations, such as what token platforms have in common.
+  "integrations/shared": {
+    files: ["integrations/shared/"],
+    imports: ["integrations/shared/", "contract/", opsKit],
+    packages: ["zod"],
+    exposes: [],
+  },
+  ...integrationModules(),
   // The lease helper, a library the connections module uses: it must stay
   // free of the application to go along with it.
   leases: {

@@ -12,20 +12,24 @@ import {
   accessCovers,
   accessGrantView,
   accessMaxMs,
+  accessRequestView,
   normalScope,
   scopeWithin,
   type AccessAsk,
   type AccessGrant,
   type AccessPrincipal,
+  type AccessRequest,
   type AccessScope,
 } from "../../contract/access.ts";
+import { proposalLifetimeMs } from "../../contract/approvals.ts";
+import type { HostOrigin } from "../../contract/records.ts";
 import {
   passkeyAssertionSchema,
   type JobAccess,
   type JobOf,
 } from "../../contract/runner-protocol.ts";
 import type { Connection } from "../../contract/connections.ts";
-import type { OperationSpec } from "../../contract/operations.ts";
+import type { OperationSpec, Resource } from "../../contract/operations.ts";
 import {
   grantLease,
   leaseExpired,
@@ -36,6 +40,7 @@ import {
 import { entity, now, type Ports } from "./ports.ts";
 import { jobId, type Leased } from "./jobs.ts";
 import type { OperationsData } from "./data.ts";
+import { describe } from "../../integrations/index.ts";
 
 const opId = z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,63}$/);
 const ops = z.array(opId).max(200);
@@ -77,6 +82,23 @@ export const accessGrantSchema = z
     assertion: passkeyAssertionSchema,
     /** An active grant this one renews or widens: revoked once it's verified. */
     replaces: z.string().uuid().optional(),
+    /** The request from work this answers. */
+    request: z.string().uuid().optional(),
+  })
+  .strict();
+/**
+ * What work may ask for on a connection: some of its resources (all, by
+ * default), reads, writes, and which writes run without asking. It's always
+ * for the work that asks, and the owner may change it before signing.
+ */
+export const accessRequestSchema = z
+  .object({
+    connectionId: z.string().min(1).max(100),
+    resourceIds: z.array(z.string().min(1).max(100)).max(50).optional(),
+    reads: z.union([z.literal("*"), ops]).default([]),
+    writes: ops.default([]),
+    autoApprove: ops.default([]),
+    reason: z.string().trim().min(1).max(500),
   })
   .strict();
 export const accessNarrowSchema = z
@@ -85,7 +107,7 @@ export const accessNarrowSchema = z
 const clip = (value: string, max = 500) => redact(value).slice(0, max);
 /** The vault entry a connection's jobs run with: what a grant is bound to. */
 export const credentialOf = (c: Connection) =>
-  c.adapter === "site" ? "" : (c.keyName ?? c.id);
+  describe(c.adapter)?.auth.type === "none" ? "" : (c.keyName ?? c.id);
 /**
  * Whether a write could ever run without asking: one the service says isn't
  * destructive or external, and that takes and gives no secrets. The runner asks the
@@ -229,6 +251,21 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
         );
       }
       const scope = checked(owner, c, b.scope);
+      if (b.request) {
+        const r = ownedRequest(owner, b.request);
+        ensure(
+          r.connectionId === c.id,
+          "That request is for another connection",
+        );
+        ensure(r.status === "pending", "That request was already decided", 409);
+        // It's answered only once the runner verifies the signature: a
+        // refused one leaves it waiting, to sign again.
+        ensure(
+          !answering(owner, r.id),
+          "A signature for that request is being checked",
+          409,
+        );
+      }
       const g = storage.put("accessGrants", {
         ...entity(b.id),
         ownerId: owner,
@@ -242,11 +279,123 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
         assertion: b.assertion,
         status: "verifying",
         ...(b.replaces && { replaces: b.replaces }),
+        ...(b.request && { request: b.request }),
         version: 0,
         runnerVersion: 0,
       });
       changed(g);
       return accessGrantView(g);
+    });
+  }
+  const requestChanged = (r: AccessRequest) =>
+    events.event("access.updated", { id: r.id, status: r.status });
+  /** The grant whose signature the runner is checking for a request. */
+  const answering = (owner: string, requestId: string) =>
+    storage
+      .all("accessGrants", { ownerId: owner, status: "verifying" })
+      .find((g) => g.request === requestId);
+  /** A verified grant answers the request it was signed for. */
+  function answered(g: AccessGrant) {
+    if (!g.request) return;
+    const r = storage.get("accessRequests", g.request);
+    // Signed while it waited; discarded meanwhile, it stays discarded.
+    if (!r || r.status !== "pending") return;
+    requestChanged(
+      storage.put("accessRequests", {
+        ...r,
+        status: "granted",
+        grantId: g.id,
+        decidedAt: now(),
+      }),
+    );
+  }
+  /**
+   * Work asks the owner for access. It covers nothing until the owner signs
+   * it, which only the owner's passkey can; this checks it names only what
+   * exists and could ever be granted, so the owner never signs one that
+   * would be refused.
+   */
+  function request(
+    owner: string,
+    projectId: string,
+    input: z.input<typeof accessRequestSchema>,
+    principal: AccessPrincipal,
+    proposedBy?: HostOrigin,
+  ) {
+    const b = accessRequestSchema.parse(input);
+    return storage.transaction(() => {
+      const c = connectionOf(owner, b.connectionId);
+      ensure(
+        describe(c.adapter)?.auth.type !== "none",
+        `${c.name} needs no access: everything on it is built in`,
+        409,
+      );
+      const mine = resourcesOf(c);
+      const scope = checked(owner, c, {
+        resources: b.resourceIds
+          ? b.resourceIds.map((id) => {
+              const r = mine.find((x) => x.id === id);
+              ensure(r, `${c.name} has no resource ${id}`, 404);
+              return { id, ...(r.baseUrl && { address: r.baseUrl }) };
+            })
+          : "*",
+        reads: b.reads,
+        writes: b.writes,
+        autoApprove: b.autoApprove,
+        to: principal.automationId
+          ? { projects: [], automations: [principal.automationId] }
+          : { projects: [projectId], automations: [] },
+      });
+      const r = storage.put("accessRequests", {
+        ...entity(),
+        ownerId: owner,
+        connectionId: c.id,
+        connectionName: c.name,
+        projectId,
+        ...(proposedBy && { proposedBy }),
+        scope,
+        reason: clip(b.reason),
+        status: "pending",
+        expiresAt: new Date(Date.now() + proposalLifetimeMs).toISOString(),
+      });
+      requestChanged(r);
+      return r;
+    });
+  }
+  const ownedRequest = (owner: string, id: string) => {
+    const r = storage.get("accessRequests", id);
+    ensure(r && r.ownerId === owner, "Request not found", 404);
+    return accessRequestView(r);
+  };
+  function requests(owner: string) {
+    return storage
+      .all("accessRequests", { ownerId: owner })
+      .map(accessRequestView);
+  }
+  /** Turns a request down: what it asked for is never granted by it. */
+  function discardRequest(owner: string, id: string) {
+    return storage.transaction(() => {
+      const r = ownedRequest(owner, id);
+      ensure(r.status === "pending", "This request was already decided", 409);
+      const next = storage.put("accessRequests", {
+        ...r,
+        status: "discarded",
+        decidedAt: now(),
+      });
+      requestChanged(next);
+      return next;
+    });
+  }
+  /** The owner doesn't want to be offered renewing this grant again. */
+  function dismissRenewal(owner: string, id: string) {
+    return storage.transaction(() => {
+      const g = owned(owner, id);
+      const next = storage.put("accessGrants", {
+        ...g,
+        renewalDismissedAt: now(),
+      });
+      changed(next);
+      return next;
     });
   }
   /** Takes away part of a grant, at once here and in the runner by a job. */
@@ -355,6 +504,34 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
       .sort((a, b) => (b.verifiedAt ?? "").localeCompare(a.verifiedAt ?? ""))
       .find((g) => accessCovers(g.scope, ask) === true);
   }
+  /**
+   * The grant a read runs under, or nothing when its integration builds it
+   * in. A read that's neither is refused before any job is made, saying how
+   * to ask; the runner checks it again on the job.
+   */
+  function forRead(
+    owner: string,
+    r: Resource,
+    operation: string,
+    principal: AccessPrincipal,
+    builtInAs = operation,
+  ): AccessGrant | undefined {
+    const free = describe(r.adapter)?.builtIn;
+    if (free === "*" || free?.includes(builtInAs)) return undefined;
+    const g = covering(owner, r.connectionId, {
+      resourceId: r.id,
+      address: r.baseUrl,
+      kind: "read",
+      operations: [operation],
+      principal,
+    });
+    if (!g)
+      throw new DomainError(
+        `Nothing grants access to read "${operation}" on ${r.name}. Ask the owner for it with connection_propose {kind:"access"}.`,
+        403,
+      );
+    return g;
+  }
   /** What a job carries to run under a grant: as signed, and for whom. */
   const jobAccess = (
     g: AccessGrant,
@@ -380,9 +557,13 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
   const get = (owner: string, id: string) => accessGrantView(owned(owner, id));
   /** Everything the owner can grant access to, with what's granted now. */
   function overview(owner: string) {
+    // One being signed waits for the runner, and comes back if it's refused.
+    const asked = requests(owner).filter(
+      (r) => r.status === "pending" && !answering(owner, r.id),
+    );
     const connections = storage
       .all("connections", { ownerId: owner })
-      .filter((c) => c.adapter !== "site")
+      .filter((c) => describe(c.adapter)?.auth.type !== "none")
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map((c) => {
         const offered = [...operationsOf(c).values()];
@@ -412,6 +593,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
       connections,
       automations: authority.automations(owner),
       grants: list(owner),
+      requests: asked,
     };
   }
 
@@ -519,6 +701,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
                 error: clip(r.error ?? "The runner refused the signature"),
               },
         );
+        if (r.ok) answered(next);
         if (r.ok && g.replaces) {
           const old = storage.get("accessGrants", g.replaces);
           if (old && (old.status === "active" || old.status === "verifying"))
@@ -540,11 +723,17 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
   }
   return {
     grant,
+    request,
+    requests,
+    getRequest: ownedRequest,
+    discardRequest,
+    dismissRenewal,
     narrow,
     revoke,
     forgetAutomation,
     forgetConnection,
     covering,
+    forRead,
     jobAccess,
     list,
     get,

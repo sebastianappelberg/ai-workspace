@@ -29,7 +29,7 @@ export { batchSent, summarize } from "./batches.ts";
 export { logsQuerySchema, queueQuerySchema } from "./project-operations.ts";
 export { batchProposalSchema, operationsProposalSchema } from "./batches.ts";
 export { readRequestSchema } from "./reads.ts";
-export { accessScopeSchema } from "./access.ts";
+export { accessRequestSchema, accessScopeSchema } from "./access.ts";
 
 export type Connections = ReturnType<typeof createConnections>;
 /**
@@ -56,7 +56,6 @@ export function createConnections(
     },
   };
   const operations = createProjectOperations(ports, data);
-  const reads = createOperationsReads(ports, data, operations);
   const platforms = createPlatformOperations(ports, data, operations);
   operations.usePlatforms(platforms.reportResource);
   // Overview also says where the project is served and what's live there.
@@ -66,6 +65,7 @@ export function createConnections(
     return { ...overview(owner, projectId), ...(production && { production }) };
   };
   const access = createConnectionAccess(ports, data);
+  const reads = createOperationsReads(ports, data, operations, access);
   // A disconnected connection's grants end when it's disconnected.
   const removeConnection = platforms.removeConnection;
   platforms.removeConnection = (owner, id) =>
@@ -84,6 +84,6 @@ export function createConnections(
     access,
   );
   wake = jobs.wake;
-  const approvals = createConnectionApprovals(ports.storage, batches);
+  const approvals = createConnectionApprovals(ports.storage, batches, access);
   return { operations, platforms, reads, batches, approvals, access, jobs };
 }
