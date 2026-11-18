@@ -23,11 +23,9 @@ import {
   followMain,
   recoveryFollow,
 } from "../server/follow-main.ts";
-import {
-  forgetRemoteHeads,
-  integrateMain,
-  remoteHead,
-} from "../server/main-delivery.ts";
+import { integrateMain } from "../server/main-delivery.ts";
+import { fixedAccess, forgetRemoteHeads } from "../server/sources.ts";
+import { sourceFor } from "./source-fixture.ts";
 import { runTool } from "../server/agent-tools.ts";
 import { crashDuringUpdate, type CrashPoint } from "./update-crash.ts";
 import { Store, entity } from "../server/store.ts";
@@ -94,7 +92,7 @@ async function fixture() {
     lastInteractionAt: new Date().toISOString(),
   };
   const runtime = new Runtime({ root, repositoryRoot: root, image: "unused" });
-  const base = await runtime.initialize("session", project, "repo");
+  const base = await runtime.initialize("session", sourceFor(runtime, project));
   runtime.save("session", {
     definition,
     baseRevision: base,
@@ -157,7 +155,7 @@ async function fixture() {
         environment: env,
         follow: { code: "follow", conflicts: "resolve", ...f },
       },
-      "",
+      sourceFor(runtime, project),
       { point, resume },
     );
   const head = () => runtime.git("session", ["rev-parse", "HEAD"]);
@@ -462,7 +460,12 @@ test("an untuned session adopts the project's definition before the first prepar
       } as FollowJob,
     };
     void env;
-    const r = await followMain(f.runtime, target, "", { point: "turn" });
+    const r = await followMain(
+      f.runtime,
+      target,
+      sourceFor(f.runtime, target.project, target.session.repositoryId),
+      { point: "turn" },
+    );
     assert.deepEqual(r.report?.definition, {
       basis: definitionHash(definition),
       changed: ["test"],
@@ -692,7 +695,7 @@ test("a main integration finishes an update following left conflicted, then merg
           environment: f.environment(),
           delivery,
         },
-        "",
+        sourceFor(f.runtime, f.project),
       );
       // The integration's target is the main it read, not the update's.
       assert.equal(integration.mainRevision, M2, kind);
@@ -1010,11 +1013,8 @@ test("a cached main older than one already fetched never rewinds the session", a
   try {
     const A = await f.upstream("a.txt", "a\n", "Add a");
     // ls-remote answers A, then main advances to B before the mirror fetch.
-    const head = await remoteHead(
-      f.runtime,
-      "session",
-      f.project.repositories[0].remote,
-      "",
+    const head = await sourceFor(f.runtime, f.project)!.head(
+      f.runtime.directory("session"),
     );
     assert.equal(head.revision, A);
     writeFileSync(resolve(f.source, "b.txt"), "b\n");
@@ -1910,7 +1910,7 @@ test("taking manual control recovers an interrupted replay first, and nothing re
     });
     const deps = {
       runtime: f.runtime,
-      githubToken: async () => undefined,
+      access: fixedAccess(),
     } as unknown as EnvironmentDeps;
     await operate(
       deps,
@@ -2007,7 +2007,7 @@ test("a worker killed mid-update leaves it for the next wake to recover, with th
           environment: f.environment(),
           follow: { code: "follow", conflicts: "defer" },
         },
-        "",
+        sourceFor(f.runtime, f.project),
         { point: "wake" },
       );
       // The session's own work is in the checkout either way.
@@ -2075,7 +2075,7 @@ function controlApp(
     runtime,
     terminals: { close: async () => {} },
     app: async () => ({}),
-    githubToken: async () => undefined,
+    access: fixedAccess(),
     interruptSession: async () => {},
   } as unknown as EnvironmentDeps;
   const gateway: Gateway = {

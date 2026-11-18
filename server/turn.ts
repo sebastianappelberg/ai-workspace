@@ -58,6 +58,7 @@ import {
   type TurnState,
 } from "./protocol.ts";
 import { addUsage, freshStartLine } from "../shared/usage.ts";
+import { sessionSource, type AccessProvider } from "./sources.ts";
 import type {
   DefinitionValidation,
   ExecutionContext,
@@ -76,7 +77,8 @@ export interface TurnDeps {
   /** Labels this worker's containers. */
   scope: string;
   agentPath: () => Promise<string[]>;
-  githubToken: () => Promise<string | undefined>;
+  /** Access to a project's source, which the application answers. */
+  access: AccessProvider;
   /** The worker is shutting down. */
   stopping: () => boolean;
   refreshQuota: () => Promise<unknown> | undefined;
@@ -319,7 +321,12 @@ async function runTurn(
       prepared = true;
       progress(title, "event", detail);
     };
-    const token = await deps.githubToken();
+    const source = sessionSource(
+      runtime,
+      job.project,
+      job.session.repositoryId,
+      deps.access,
+    );
     // Turns that only read code need the checkout, not a running application.
     const light = withoutRuntime(job);
     // A safe point: the session follows its default branch before the agent
@@ -337,7 +344,7 @@ async function runTurn(
         environment: job.environment,
         follow,
       };
-      const followed = await followMain(runtime, target, token, {
+      const followed = await followMain(runtime, target, source, {
         point: "turn",
         intent: (update) =>
           turn.save({ update: { ...update, status: "merging" } }),
@@ -414,8 +421,7 @@ async function runTurn(
           state: await runtime.checkout(
             job.session,
             job.environment,
-            job.project,
-            token,
+            source,
             phase,
           ),
           // An earlier failure stays visible for the agent to explain.
@@ -424,7 +430,7 @@ async function runTurn(
               ? job.environment.error
               : undefined,
         }
-      : await runtime.prepareChecked(job, token, phase, {
+      : await runtime.prepareChecked(job, source, phase, {
           deferPreview: true,
         });
     if (environmentError && !light)
@@ -461,7 +467,7 @@ async function runTurn(
           project: job.project,
           environment: job.environment,
         },
-        (await deps.githubToken()) ?? "",
+        source,
       );
       job.delivery = {
         ...job.delivery,

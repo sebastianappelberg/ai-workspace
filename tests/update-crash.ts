@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { Runtime } from "../server/runtime.ts";
 import { followMain, type FollowTarget } from "../server/follow-main.ts";
+import { sourceFor } from "./source-fixture.ts";
 
 export type CrashPoint = "merge" | "replay";
 const after: Record<CrashPoint, (args: string[]) => boolean> = {
@@ -56,7 +57,12 @@ if (
     return result;
   };
   const runtime = new Runtime(crash.config);
-  await followMain(runtime, crash.target, "", { point: "turn" });
+  await followMain(
+    runtime,
+    crash.target,
+    sourceFor(runtime, crash.target.project, crash.target.session.repositoryId),
+    { point: "turn" },
+  );
   // Reaching here means the crash point never came.
   console.error(`The update finished without reaching ${crash.at}`);
   process.exit(3);

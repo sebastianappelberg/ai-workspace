@@ -29,6 +29,7 @@ import { defaultDefinition } from "../shared/types.ts";
 import { definitionSchema } from "../server/validation.ts";
 import { previewOwnerToken } from "../server/auth.ts";
 import { fakeDocker, fixtureSession } from "./runtime-fixture.ts";
+import { sourceFor } from "./source-fixture.ts";
 
 // Setup orchestration uses a file-service double, just as it uses fake Docker.
 // The real openat helper and its security boundary run in test:containers.
@@ -47,9 +48,8 @@ test("checkpoints restore code without resetting backing database state", async 
     resolve(tmpdir(), "workbench-checkpoints-"),
   );
   const root = rootDir.path;
-  const r = new Runtime({ root, repositoryRoot: root, image: "test" }),
-    project = { repositories: [] } as any;
-  const base = await r.initialize("session", project);
+  const r = new Runtime({ root, repositoryRoot: root, image: "test" });
+  const base = await r.initialize("session");
   r.save("session", {
     definition: defaultDefinition(),
     baseRevision: base,
@@ -86,10 +86,9 @@ test("scratch checkout initialization resumes after interruption without losing 
         return command(cmd, args, options);
       },
     );
-    const project = { repositories: [] } as any;
-    await assert.rejects(r.initialize(step, project), /Worker stopped/);
+    await assert.rejects(r.initialize(step), /Worker stopped/);
     writeFileSync(resolve(r.repo(step), "notes.txt"), "keep this\n");
-    const revision = await r.initialize(step, project);
+    const revision = await r.initialize(step);
     assert.match(revision, /^[a-f0-9]{40}$/);
     assert.equal(
       await r.git(step, ["branch", "--show-current"]),
@@ -100,7 +99,7 @@ test("scratch checkout initialization resumes after interruption without losing 
       "keep this\n",
     );
     writeFileSync(resolve(r.repo(step), "README.md"), "owner edits\n");
-    assert.equal(await r.initialize(step, project), revision);
+    assert.equal(await r.initialize(step), revision);
     assert.equal(
       readFileSync(resolve(r.repo(step), "README.md"), "utf8"),
       "owner edits\n",
@@ -173,7 +172,7 @@ test("repository checkout runs host git without needing sh on PATH", async () =>
         { id: "repo", name: "source", remote: pathToFileURL(source).href },
       ],
     } as any;
-    await r.initialize("session", project, "repo", "token");
+    await r.initialize("session", sourceFor(r, project, "repo", "token"));
     assert.equal(
       readFileSync(resolve(r.repo("session"), "hello.txt"), "utf8"),
       "from source\n",
@@ -208,16 +207,15 @@ test("environment failures after checkout are reported, while a failed checkout 
   assert.equal(r.state("session")?.status, "failed");
   assert.ok(reported.state.baseRevision);
   assert.match(reported.error!, /preview container failed/);
+  const missing = target("missing", [
+    {
+      id: "repo",
+      name: "missing",
+      remote: pathToFileURL(resolve(root, "missing")).href,
+    },
+  ]);
   await assert.rejects(
-    r.prepareChecked(
-      target("missing", [
-        {
-          id: "repo",
-          name: "missing",
-          remote: pathToFileURL(resolve(root, "missing")).href,
-        },
-      ]),
-    ),
+    r.prepareChecked(missing, sourceFor(r, missing.project)),
   );
   assert.equal(r.state("missing"), undefined);
 });
@@ -309,7 +307,7 @@ for (const failure of ["network inspect", "network create", "ready inspect"]) {
       },
     );
     const definition = defaultDefinition();
-    const base = await r.initialize("session", { repositories: [] } as any);
+    const base = await r.initialize("session");
     mkdirSync(r.repo("session"), { recursive: true });
     r.save("session", {
       definition,
@@ -374,7 +372,7 @@ test("independent review uses an immutable snapshot when the live application ch
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-review-"));
   const root = rootDir.path;
   const r = new Runtime({ root, repositoryRoot: root, image: "fixture" }),
-    base = await r.initialize("session", { repositories: [] } as any);
+    base = await r.initialize("session");
   r.save("session", {
     definition: defaultDefinition(),
     baseRevision: base,
@@ -408,7 +406,7 @@ test("source listing respects Git ignores, retains untracked source and tracked 
   );
   const root = rootDir.path;
   const r = new Runtime({ root, repositoryRoot: root, image: "fixture" });
-  await r.initialize("session", { repositories: [] } as any);
+  await r.initialize("session");
   writeFileSync(resolve(r.repo("session"), ".gitignore"), "tmp/\n");
   mkdirSync(resolve(r.repo("session"), "tmp"));
   writeFileSync(resolve(r.repo("session"), "tmp", "cache"), "noise");
@@ -432,7 +430,7 @@ test("unchanged checkpoints retain the revision while real edits get descriptive
   );
   const root = rootDir.path;
   const r = new Runtime({ root, repositoryRoot: root, image: "fixture" });
-  const base = await r.initialize("session", { repositories: [] } as any);
+  const base = await r.initialize("session");
   r.save("session", {
     definition: defaultDefinition(),
     baseRevision: base,
@@ -468,7 +466,7 @@ test("checkpoints on Windows hosts keep executable modes the filesystem cannot s
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     const r = new Runtime({ root, repositoryRoot: root, image: "fixture" });
-    const base = await r.initialize("session", { repositories: [] } as any);
+    const base = await r.initialize("session");
     r.save("session", {
       definition: defaultDefinition(),
       baseRevision: base,
@@ -513,7 +511,7 @@ test("Git inside runtimes on Windows hosts ignores executable bits, including ex
       (
         await r.gitResult("s", ["config", "--local", "core.fileMode"])
       ).stdout.trim();
-    await r.initialize("s", { repositories: [] } as any);
+    await r.initialize("s");
     const unset = await r.gitResult("s", [
       "config",
       "--unset",
@@ -538,7 +536,7 @@ test("a retried review snapshot follows newer revisions without stale files", as
   );
   const root = rootDir.path;
   const r = new Runtime({ root, repositoryRoot: root, image: "fixture" }),
-    base = await r.initialize("session", { repositories: [] } as any);
+    base = await r.initialize("session");
   r.save("session", {
     definition: defaultDefinition(),
     baseRevision: base,
@@ -565,7 +563,7 @@ test("checkpoints are labelled by the commit they create, or by the moment when 
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-labels-"));
   const root = rootDir.path;
   const r = new Runtime({ root, repositoryRoot: root, image: "test" });
-  const base = await r.initialize("session", { repositories: [] } as any);
+  const base = await r.initialize("session");
   r.save("session", {
     definition: defaultDefinition(),
     baseRevision: base,
@@ -687,9 +685,9 @@ test("new sessions clone a shared mirror and fetch only upstream changes", async
   const project = {
     repositories: [{ id: "repo", name: "s", remote }],
   } as any;
-  await r.initialize("first", project, "repo", "token");
+  await r.initialize("first", sourceFor(r, project, "repo", "token"));
   await commit("second.txt");
-  await r.initialize("second", project, "repo", "token");
+  await r.initialize("second", sourceFor(r, project, "repo", "token"));
   assert.equal(
     calls.filter((a) => a.includes("clone") && a.includes(remote)).length,
     1,
@@ -708,7 +706,7 @@ test("new sessions clone a shared mirror and fetch only upstream changes", async
   assert.ok(!existsSync(resolve(r.repo("first"), "second.txt")));
   // A mirror whose clone never completed is replaced, not trusted.
   rmSync(resolve(r.mirror(remote), "workbench-complete"));
-  await r.initialize("third", project, "repo", "token");
+  await r.initialize("third", sourceFor(r, project, "repo", "token"));
   assert.equal(
     calls.filter((a) => a.includes("clone") && a.includes(remote)).length,
     2,
@@ -1468,7 +1466,7 @@ test("archived sessions give back installed dependencies but keep source, tracke
     fakeDocker().run,
   );
   const definition = { ...defaultDefinition(), ports: [], setup: "npm ci" };
-  const base = await r.initialize("s", { repositories: [] } as any);
+  const base = await r.initialize("s");
   const repo = r.repo("s");
   const file = (path: string, content = "x") => {
     mkdirSync(resolve(repo, path, ".."), { recursive: true });
@@ -1941,7 +1939,7 @@ test("setup snapshots reuse ignored dependencies only for the same project, imag
     setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
   };
   const initialize = async (id: string, lock = "v1") => {
-    const base = await r.initialize(id, { repositories: [] } as any);
+    const base = await r.initialize(id);
     writeFileSync(resolve(r.repo(id), "lock.txt"), lock);
     r.save(id, {
       definition,
@@ -2058,7 +2056,7 @@ test("setup cache rejects tracked source and unsafe inputs and never caches a fa
     setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
   };
   try {
-    const base = await r.initialize("s", { repositories: [] } as any);
+    const base = await r.initialize("s");
     writeFileSync(resolve(r.repo("s"), "lock.txt"), "v1");
     r.save("s", {
       definition,

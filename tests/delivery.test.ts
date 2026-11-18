@@ -393,11 +393,9 @@ test("a published PR's feedback cycle waits for the owner instead of retrying by
 test("publication requires a requested, independently reviewed revision and exclusive writer", async () => {
   const { target: t } = target();
   await assert.rejects(
-    publish(
-      { revision: async () => t.delivery.reviewedRevision } as any,
-      t,
-      "fixture",
-    ),
+    publish({ revision: async () => t.delivery.reviewedRevision } as any, t, {
+      access: async () => "fixture",
+    } as any),
     /independently reviewed|writer/,
   );
   await assert.rejects(
@@ -408,7 +406,7 @@ test("publication requires a requested, independently reviewed revision and excl
         session: { ...t.session, writer: "delivery" },
         delivery: { ...t.delivery, status: "ready" },
       },
-      "fixture",
+      { access: async () => "fixture" } as any,
     ),
     /changed after independent review/,
   );

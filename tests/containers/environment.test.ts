@@ -507,7 +507,7 @@ test("agents can use a prepared runtime before its delayed preview opens, and ne
   const ids = [`startup-one-${Date.now()}`, `startup-two-${Date.now()}`];
   try {
     for (const id of ids) {
-      await r.initialize(id, project);
+      await r.initialize(id);
       writeFileSync(resolve(r.repo(id), "lock.txt"), "same-input");
     }
     const one = fixture(ids[0], definition, project);

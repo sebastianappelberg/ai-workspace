@@ -48,6 +48,7 @@ import type {
 } from "../shared/types.ts";
 import { DomainError, ensure, redact } from "./domain.ts";
 import { gitPlan, type GitFacts, type GitPlan } from "./follow-machine.ts";
+import type { SourceTransport } from "./sources.ts";
 import {
   localGitEnvironment,
   remoteGit,
@@ -447,22 +448,17 @@ export class Runtime {
     this.clonedBranches.delete(id);
     return defaultBranch ? { defaultBranch } : {};
   }
-  async initialize(
-    id: string,
-    project: Project,
-    repositoryId?: string,
-    token?: string,
-  ) {
+  /** The session's checkout: a clone of its source, or an empty one without. */
+  async initialize(id: string, source?: SourceTransport) {
     const root = this.directory(id),
       repo = this.repo(id),
       git = resolve(root, "git");
     mkdirSync(repo, { recursive: true, mode: 0o755 });
     mkdirSync(resolve(repo, ".git"), { recursive: true });
-    const source = project.repositories.find((r) => r.id === repositoryId);
     const existing = existsSync(resolve(git, "HEAD"));
     if (!existing) {
       if (source) {
-        await this.withMirror(source.remote, token, async (mirror) => {
+        await source.mirror(async (mirror) => {
           // A local clone hard-links the mirror's immutable objects.
           const clone = await this.run(
             "git",
@@ -501,7 +497,7 @@ export class Runtime {
         resolve(git, "config"),
         "[core]\n repositoryformatversion = 0\n bare = false\n" +
           (source
-            ? `[remote "origin"]\n url = ${source.remote}\n fetch = +refs/heads/*:refs/remotes/origin/*\n`
+            ? `[remote "origin"]\n url = ${source.target.remote}\n fetch = +refs/heads/*:refs/remotes/origin/*\n`
             : ""),
       );
       if (source) {
@@ -559,25 +555,15 @@ export class Runtime {
   async checkout(
     session: Session,
     environment: Environment,
-    project: Project,
-    token?: string,
+    source?: SourceTransport,
     phase: PreparePhase = () => {},
   ) {
     return this.lock(session.id, async () => {
       const id = session.id;
       let state = this.state(id);
       if (!state?.baseRevision) {
-        phase(
-          project.repositories.some((r) => r.id === session.repositoryId)
-            ? "Cloning the repository"
-            : "Creating an empty checkout",
-        );
-        const base = await this.initialize(
-          id,
-          project,
-          session.repositoryId,
-          token,
-        );
+        phase(source ? "Cloning the repository" : "Creating an empty checkout");
+        const base = await this.initialize(id, source);
         if (process.platform === "win32")
           await this.git(id, ["config", "core.fileMode", "false"]);
         state = this.save(id, {
@@ -605,7 +591,7 @@ export class Runtime {
     session: Session,
     environment: Environment,
     project: Project,
-    token?: string,
+    source?: SourceTransport,
     phase: PreparePhase = () => {},
     { fullPreviewWait = false, deferPreview = false } = {},
   ) {
@@ -668,14 +654,8 @@ export class Runtime {
       };
       // Sessions without a repository start from an empty checkout.
       if (!state?.baseRevision)
-        phase(
-          project.repositories.some((r) => r.id === session.repositoryId)
-            ? "Cloning the repository"
-            : "Creating an empty checkout",
-        );
-      const base =
-        state?.baseRevision ??
-        (await this.initialize(id, project, session.repositoryId, token));
+        phase(source ? "Cloning the repository" : "Creating an empty checkout");
+      const base = state?.baseRevision ?? (await this.initialize(id, source));
       // Git inside the runtime reads the session config, not the host's -c
       // flags; without this, Windows checkouts list every file as a mode change.
       if (process.platform === "win32")
@@ -2487,7 +2467,7 @@ export class Runtime {
   // agent can repair the environment instead of the turn being blocked.
   async prepareChecked(
     target: { session: Session; environment: Environment; project: Project },
-    token?: string,
+    source?: SourceTransport,
     phase?: PreparePhase,
     options?: { fullPreviewWait?: boolean; deferPreview?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }> {
@@ -2497,7 +2477,7 @@ export class Runtime {
           target.session,
           target.environment,
           target.project,
-          token,
+          source,
           phase,
           options,
         ),
@@ -2514,7 +2494,7 @@ export class Runtime {
    * existing shell usable when setup failed, so the owner can repair it. */
   async prepareManual(
     target: { session: Session; environment: Environment; project: Project },
-    token?: string,
+    source?: SourceTransport,
   ): Promise<{ state: RuntimeState; error?: string }> {
     const state = this.state(target.session.id);
     if (state?.baseRevision) {
@@ -2527,7 +2507,7 @@ export class Runtime {
       if (!alive.code && alive.stdout.trim() === "true")
         return { state, error: target.environment.error };
     }
-    return this.prepareChecked(target, token, undefined, {
+    return this.prepareChecked(target, source, undefined, {
       deferPreview: true,
     });
   }

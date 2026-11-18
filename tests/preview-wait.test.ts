@@ -224,9 +224,7 @@ describe("preview waits", { concurrency: true }, () => {
             start: "preview",
             ports: services.map((s) => s.port),
           };
-          const base = await runtime.initialize("s", {
-            repositories: [],
-          } as any);
+          const base = await runtime.initialize("s");
           runtime.save("s", {
             definition,
             baseRevision: base,

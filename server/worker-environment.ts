@@ -28,12 +28,18 @@ import {
   inspectRepository,
   prepareRepositoryRead,
 } from "./repository-reader.ts";
+import {
+  sessionSource,
+  type AccessProvider,
+  type SourceTransport,
+} from "./sources.ts";
 
 export interface EnvironmentDeps {
   runtime: Runtime;
   terminals: Terminals;
   app: AppCall;
-  githubToken: () => Promise<string | undefined>;
+  /** Access to a project's source, which the application answers. */
+  access: AccessProvider;
   /** Stops the session's running agents and waits for them to finish. */
   interruptSession: (id: string) => Promise<void>;
 }
@@ -58,8 +64,13 @@ const handlers: Handlers = {
     await terminals.close(session.id);
     return environmentReport(await runtime.configure(session.id, definition));
   },
-  async prepareManual({ runtime, githubToken }, target) {
-    const token = await githubToken();
+  async prepareManual({ runtime, access }, target) {
+    const source = sessionSource(
+      runtime,
+      target.project,
+      target.session.repositoryId,
+      access,
+    );
     // Manual control is granted only after this returns. An update an
     // interruption left unfinished is recovered now, before the owner
     // edits: under manual control nothing may reset the checkout.
@@ -70,7 +81,7 @@ const handlers: Handlers = {
     );
     const follow = recovery
       ? (
-          await followMain(runtime, { ...target, follow: recovery }, token, {
+          await followMain(runtime, { ...target, follow: recovery }, source, {
             point: "wake",
           })
         ).report
@@ -87,7 +98,7 @@ const handlers: Handlers = {
         "An interrupted update to main could not be finished; retry manual control",
         409,
       );
-    const { state, error } = await runtime.prepareManual(target, token);
+    const { state, error } = await runtime.prepareManual(target, source);
     // What the recovery did (a landed update's checkpoint, the moved base)
     // is recorded like any safe point's report.
     return { ...environmentReport(state), error, ...(follow && { follow }) };
@@ -187,30 +198,40 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
   );
 
   /** A wake follows the default branch first; conflicts wait for a Build turn. */
-  async function wake(token: string | undefined) {
+  async function wake(source: SourceTransport | undefined) {
     const policy =
       job.follow && job.follow.code !== "skip"
         ? job.follow
         : recoveryFollow(runtime, job.session, job.follow);
     if (!policy) return;
     const target = { ...job, follow: policy };
-    const followed = await followMain(runtime, target, token, {
+    const followed = await followMain(runtime, target, source, {
       point: "wake",
     });
     job.environment = target.environment;
     follow = followed.report;
   }
   async function perform(): Promise<OperationOutcome> {
-    const token = await deps.githubToken();
+    const source = sessionSource(
+      runtime,
+      job.project,
+      job.session.repositoryId,
+      deps.access,
+    );
     switch (op.kind) {
       case "repository-read":
         return {
           status: "succeeded",
-          result: await prepareRepositoryRead(runtime, op.input, token, op.id),
+          result: await prepareRepositoryRead(
+            runtime,
+            op.input,
+            deps.access,
+            op.id,
+          ),
         };
       case "prepare": {
-        await wake(token);
-        const { state, error } = await runtime.prepareChecked(job, token);
+        await wake(source);
+        const { state, error } = await runtime.prepareChecked(job, source);
         return error
           ? { status: "failed", error, environment: environmentReport(state) }
           : { status: "succeeded", environment: environmentReport(state) };
@@ -225,7 +246,10 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
         const { state, proof } = await proveUnchanged(
           () => runtime.workTree(id),
           () =>
-            proveDefinition(runtime, job, definition, { apply: false, token }),
+            proveDefinition(runtime, job, definition, {
+              apply: false,
+              source,
+            }),
         );
         return {
           status: "succeeded",
@@ -257,8 +281,8 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
         await terminals.close(id);
         await runtime.sleep(id);
         await runtime.resetData(id);
-        await wake(token);
-        const { state, error } = await runtime.prepareChecked(job, token);
+        await wake(source);
+        const { state, error } = await runtime.prepareChecked(job, source);
         return error
           ? { status: "failed", error, environment: environmentReport(state) }
           : { status: "succeeded", environment: environmentReport(state) };

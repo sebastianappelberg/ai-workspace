@@ -6,7 +6,8 @@
 // agent's context. It never pushes or delivers, and a failure never fails
 // the turn or wake: the session continues on its current code and says so.
 import { redact } from "../contract/redact.ts";
-import { remoteHead, syncMain } from "./main-delivery.ts";
+import { syncMain } from "./main-delivery.ts";
+import type { SourceTransport } from "./sources.ts";
 import { changedFields, retryable } from "./follow-machine.ts";
 import { dataVolumes } from "./validation.ts";
 import { safeDiff, type FollowUpdate, type Runtime } from "./runtime.ts";
@@ -146,7 +147,8 @@ async function adoptedCommits(
 export async function followMain(
   runtime: Runtime,
   target: FollowTarget,
-  token: string | undefined,
+  /** The session's source; none for a session without one. */
+  source: SourceTransport | undefined,
   options: {
     point: "turn" | "wake";
     intent?: (update: {
@@ -163,10 +165,13 @@ export async function followMain(
   const follow = target.follow;
   const none: Followed = { checkpoints: [] };
   if (!follow || follow.code === "skip") return none;
-  const { session, project } = target;
+  const { session } = target;
   const id = session.id;
-  const repo = project.repositories.find((r) => r.id === session.repositoryId);
-  if (!repo) return none;
+  if (!source) return none;
+  const repo = {
+    id: source.target.sourceId,
+    defaultBranch: source.target.defaultBranch,
+  };
   const previous =
     target.environment.upstream?.repositoryId === repo.id
       ? target.environment.upstream
@@ -335,14 +340,7 @@ export async function followMain(
     recovered ? { ...f, recovered } : f;
   let head: { branch: string; revision?: string; cached?: boolean };
   try {
-    head = await remoteHead(
-      runtime,
-      id,
-      repo.remote,
-      token ?? "",
-      repo.defaultBranch,
-      true,
-    );
+    head = await source.head(runtime.directory(id), { cached: true });
   } catch (error) {
     return settled(
       base(
@@ -357,14 +355,7 @@ export async function followMain(
   }
   let M: string;
   try {
-    M = await syncMain(
-      runtime,
-      id,
-      repo.remote,
-      token ?? "",
-      head.branch,
-      head.revision,
-    );
+    M = await syncMain(runtime, id, source, head.branch, head.revision);
   } catch (error) {
     return settled(
       base({
@@ -386,21 +377,8 @@ export async function followMain(
       .code !== 0
   ) {
     try {
-      head = await remoteHead(
-        runtime,
-        id,
-        repo.remote,
-        token ?? "",
-        repo.defaultBranch,
-      );
-      M = await syncMain(
-        runtime,
-        id,
-        repo.remote,
-        token ?? "",
-        head.branch,
-        head.revision,
-      );
+      head = await source.head(runtime.directory(id));
+      M = await syncMain(runtime, id, source, head.branch, head.revision);
     } catch (error) {
       return settled(
         base({

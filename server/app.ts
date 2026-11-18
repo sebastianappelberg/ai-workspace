@@ -1855,7 +1855,16 @@ export function createApp(
       return value.data;
     }),
   );
-  worker("githubToken", async () => ({ token: await github?.token() }));
+  // Today every source is a repository that Connect GitHub's token reaches.
+  worker("sourceAccess", async (b, projectId) => {
+    const p = store.get("projects", projectId);
+    ensure(
+      p?.repositories.some((r) => r.id === b.sourceId),
+      "The project has no such source",
+      404,
+    );
+    return { token: await github?.token() };
+  });
   worker("repositoryCredentials", async (b, id) => {
     const op = domain.repositoryCreations.leased(id, b.leaseToken);
     ensure(

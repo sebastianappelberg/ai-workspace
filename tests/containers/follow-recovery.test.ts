@@ -13,7 +13,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Runtime } from "../../server/runtime.ts";
 import { command } from "../../server/execution.ts";
-import { forgetRemoteHeads } from "../../server/main-delivery.ts";
+import { fixedAccess, forgetRemoteHeads } from "../../server/sources.ts";
+import { sourceFor } from "../source-fixture.ts";
 import { definitionHash } from "../../server/follow-machine.ts";
 import {
   runOperation,
@@ -90,7 +91,7 @@ async function scenario(at: CrashPoint) {
   };
   const config = { root, repositoryRoot: root, image };
   const r = new Runtime(config);
-  const base = await r.initialize(id, project, "repo");
+  const base = await r.initialize(id, sourceFor(r, project));
   r.save(id, {
     definition,
     baseRevision: base,
@@ -180,7 +181,7 @@ async function wake(s: Awaited<ReturnType<typeof scenario>>) {
       calls.push({ name, body });
       return { ok: true };
     },
-    githubToken: async () => undefined,
+    access: fixedAccess(),
     interruptSession: async () => {},
   } as unknown as EnvironmentDeps;
   await runOperation(deps, {

@@ -10,6 +10,7 @@ import type {
 import type { RuntimeState, ValidationRun } from "./runtime.ts";
 import { definitionSchema } from "./validation.ts";
 import { canonicalJson } from "../contract/approvals.ts";
+import type { SourceTransport } from "./sources.ts";
 /** Fix rounds after the agent finishes, before the turn ends asking the owner. */
 export const maxFixRounds = 2;
 /** Failed definition proofs per turn before the agent must flag or stop. */
@@ -36,7 +37,7 @@ export interface ProofRuntime {
   configure(id: string, definition: EnvironmentDefinition): Promise<unknown>;
   prepareChecked(
     target: { session: Session; environment: Environment; project: Project },
-    token?: string,
+    source?: SourceTransport,
     phase?: (title: string, detail?: string) => void,
     options?: { fullPreviewWait?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }>;
@@ -67,7 +68,8 @@ export async function proveDefinition(
   definition: EnvironmentDefinition,
   options: {
     apply?: boolean;
-    token?: string;
+    /** The session's source, for a checkout that doesn't exist yet. */
+    source?: SourceTransport;
     phase?: (title: string, detail?: string) => void;
   } = {},
 ): Promise<{ state: RuntimeState; proof: Proof }> {
@@ -75,7 +77,7 @@ export async function proveDefinition(
     await runtime.configure(target.session.id, definition);
   const { state, error } = await runtime.prepareChecked(
     target,
-    options.token,
+    options.source,
     options.phase,
     { fullPreviewWait: true },
   );

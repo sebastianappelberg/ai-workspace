@@ -812,7 +812,11 @@ export const appCalls = {
     "/projects/:id/data",
     savedDataSchema,
   ),
-  githubToken: call<{ token?: string }>()("/github/token", empty),
+  /** Access to one of the project's sources, for reading or writing it. */
+  sourceAccess: call<{ token?: string; expiresAt?: string }>()(
+    "/projects/:id/sources/access",
+    z.object({ sourceId: idSchema, access: z.enum(["read", "write"]) }),
+  ),
   repositoryCredentials: call<{ token: string }>()(
     "/repository-creations/:id/credentials",
     z.object(leased),

@@ -2,124 +2,33 @@ import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
-import { remoteGit, remoteGitError } from "./git-credentials.ts";
+import type { SourceTransport } from "./sources.ts";
 import { reviewVerdict } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
 const mainRef = "refs/remotes/workbench/main";
-const repository = (target: DeliveryTarget) => {
-  const repo = target.project.repositories.find(
-    (r) => r.id === target.session.repositoryId,
-  );
-  ensure(repo, "Select a repository before merging into main");
-  return repo;
-};
 const trustedConfig = "[core]\n repositoryformatversion = 0\n bare = true\n";
-/** Used when the remote does not advertise its default branch. */
-const fallbackBranch = "main";
-/** The branch `git ls-remote --symref <remote> HEAD` reports as the default. */
-export function symrefBranch(output: string) {
-  return /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(output)?.[1];
-}
-/** The commit `git ls-remote --symref <remote> HEAD` reports for HEAD. */
-export function symrefRevision(output: string) {
-  return /^([0-9a-f]{40,64})\tHEAD$/m.exec(output)?.[1];
-}
-/** Recent answers per remote, so a burst of safe points asks GitHub once. */
-const remoteHeads = new Map<
-  string,
-  { at: number; branch: string; revision?: string; error?: string }
->();
-export const remoteHeadCache = { okMs: 30_000, failedMs: 5 * 60_000 };
-/** Forgets cached remote answers (tests, and after a push moved main). */
-export const forgetRemoteHeads = (remote?: string) =>
-  remote ? remoteHeads.delete(remote) : remoteHeads.clear();
 /**
- * Records a commit actually fetched for `branch`, so a later cached answer
- * never reports an older main than one a session already followed.
- */
-function observeRemoteHead(remote: string, branch: string, revision: string) {
-  const hit = remoteHeads.get(remote);
-  if (hit && !hit.error && hit.branch === branch && hit.revision !== revision)
-    remoteHeads.set(remote, { at: Date.now(), branch, revision });
-}
-/**
- * The remote's default branch and its current commit, in one round trip.
- * `maxAge` reuses a recent answer, including a recent failure, so sessions
- * waking together after one push, or while GitHub is unreachable, pay once.
- */
-export async function remoteHead(
-  runtime: Runtime,
-  id: string,
-  remote: string,
-  token: string,
-  known?: string,
-  cached = false,
-) {
-  const hit = remoteHeads.get(remote);
-  if (
-    cached &&
-    hit &&
-    Date.now() - hit.at <
-      (hit.error ? remoteHeadCache.failedMs : remoteHeadCache.okMs)
-  ) {
-    ensure(!hit.error, hit.error!);
-    return { branch: hit.branch, revision: hit.revision, cached: true };
-  }
-  const result = await remoteGit(runtime.run, runtime.directory(id), token, [
-    "ls-remote",
-    "--symref",
-    remote,
-    "HEAD",
-  ]);
-  if (result.code !== 0) {
-    const error = remoteGitError(result, token);
-    remoteHeads.set(remote, { at: Date.now(), branch: "", error });
-    throw new Error(error);
-  }
-  const branch = symrefBranch(result.stdout) ?? known ?? fallbackBranch;
-  // The name becomes part of a refspec; refuse anything Git would not accept.
-  const valid =
-    !branch.startsWith("-") &&
-    (await runtime.run("git", ["check-ref-format", `refs/heads/${branch}`]))
-      .code === 0;
-  ensure(valid, `GitHub reported an invalid default branch name`);
-  const revision = symrefRevision(result.stdout);
-  remoteHeads.set(remote, { at: Date.now(), branch, revision });
-  return { branch, revision };
-}
-/**
- * The remote's current default branch (e.g. `master`), which a main merge
- * integrates and pushes to. A remote that does not advertise it falls back
- * to the branch recorded on the repository, then to `main`.
+ * The source's current default branch (e.g. `master`), which a main merge
+ * integrates and pushes to. A source that does not advertise it falls back
+ * to the branch recorded on it, then to `main`.
  */
 export async function resolveBaseBranch(
   runtime: Runtime,
   id: string,
-  remote: string,
-  token: string,
-  known?: string,
+  source: SourceTransport,
 ) {
-  return (await remoteHead(runtime, id, remote, token, known)).branch;
+  return (await source.head(runtime.directory(id))).branch;
 }
 async function fetchMain(
   runtime: Runtime,
   id: string,
   git: string,
-  remote: string,
-  token: string,
+  source: SourceTransport,
   branch: string,
 ) {
-  const result = await remoteGit(runtime.run, runtime.directory(id), token, [
-    "--git-dir",
-    git,
-    "fetch",
-    "--no-tags",
-    remote,
-    `+refs/heads/${branch}:${mainRef}`,
-  ]);
-  ensure(result.code === 0, remoteGitError(result, token));
+  await source.fetch(runtime.directory(id), git, branch, mainRef);
   const head = await runtime.run("git", [
     "--git-dir",
     git,
@@ -134,7 +43,7 @@ async function fetchMain(
 export async function integrateMain(
   runtime: Runtime,
   target: DeliveryTarget,
-  token: string,
+  source: SourceTransport | undefined,
 ) {
   ensure(
     target.delivery.mode === "merge_main" &&
@@ -143,7 +52,7 @@ export async function integrateMain(
     "No writer-authorized merge request",
     409,
   );
-  const repo = repository(target);
+  ensure(source, "Select a repository before merging into main");
   const id = target.session.id;
   // An update to main that following left pending is not this
   // integration's merge: it is finished first (mergeMain), and the main
@@ -156,23 +65,12 @@ export async function integrateMain(
       ...(await runtime.mergeMain(id, pending, target.delivery.baseBranch)),
       baseBranch: target.delivery.baseBranch,
     };
-  const head = await remoteHead(
-    runtime,
-    id,
-    repo.remote,
-    token,
-    target.delivery.baseBranch ?? repo.defaultBranch,
-  );
+  const head = await source.head(runtime.directory(id), {
+    known: target.delivery.baseBranch ?? source.target.defaultBranch,
+  });
   const mainRevision =
     pending ||
-    (await syncMain(
-      runtime,
-      id,
-      repo.remote,
-      token,
-      head.branch,
-      head.revision,
-    ));
+    (await syncMain(runtime, id, source, head.branch, head.revision));
   return {
     ...(await runtime.mergeMain(id, mainRevision, head.branch)),
     baseBranch: head.branch,
@@ -180,10 +78,10 @@ export async function integrateMain(
 }
 
 /**
- * Brings the remote's `branch` into the session as refs/remotes/workbench/main
+ * Brings the source's `branch` into the session as refs/remotes/workbench/main
  * and returns its commit. When the session already holds `expected` (the
- * commit ls-remote reported) nothing is fetched. Otherwise the trusted bare
- * mirror fetches from GitHub, shared by every session of the remote, and the
+ * commit its head reported) nothing is fetched. Otherwise the trusted bare
+ * mirror fetches from the source, shared by every session of it, and the
  * session fetches from that local mirror without credentials. Credentials
  * never reach the session's own Git config. Only the mirror lock is held,
  * never the session's.
@@ -191,8 +89,7 @@ export async function integrateMain(
 export async function syncMain(
   runtime: Runtime,
   id: string,
-  remote: string,
-  token: string,
+  source: SourceTransport,
   branch: string,
   expected?: string,
 ) {
@@ -203,7 +100,7 @@ export async function syncMain(
     await runtime.git(id, ["update-ref", mainRef, expected]);
     return expected;
   }
-  await runtime.withMirror(remote, token, async (mirror) => {
+  await source.mirror(async (mirror) => {
     await runtime.git(id, [
       "fetch",
       "--no-tags",
@@ -220,7 +117,7 @@ export async function syncMain(
   ensure(!head.code, `GitHub branch ${branch} is unavailable`);
   const fetched = head.stdout.trim();
   // Main moved after ls-remote answered: the cache must not keep the older one.
-  if (fetched !== expected) observeRemoteHead(remote, branch, fetched);
+  if (fetched !== expected) source.observe(branch, fetched);
   return fetched;
 }
 
@@ -281,7 +178,7 @@ export type Squash = NonNullable<DeliveryTarget["delivery"]["squash"]>;
 export async function publishMain(
   runtime: Runtime,
   target: DeliveryTarget,
-  token: string,
+  source: SourceTransport | undefined,
   record: (squash: Squash) => Promise<unknown>,
 ) {
   const { delivery: d, session: s } = target;
@@ -312,17 +209,10 @@ export async function publishMain(
     "Files changed after independent review",
     409,
   );
-  const repo = repository(target);
+  ensure(source, "Select a repository before merging into main");
   // Push to the branch the reviewed code was integrated with.
   const branch =
-    d.baseBranch ??
-    (await resolveBaseBranch(
-      runtime,
-      s.id,
-      repo.remote,
-      token,
-      repo.defaultBranch,
-    ));
+    d.baseBranch ?? (await resolveBaseBranch(runtime, s.id, source));
   const git = resolve(runtime.directory(s.id), "main-delivery.git");
   rmSync(git, { recursive: true, force: true });
   try {
@@ -346,23 +236,16 @@ export async function publishMain(
       (await bare(["rev-parse", `${revision}^{tree}`])).stdout.trim();
     const merged = async (revision: string) => {
       // Main moved (or was confirmed); later safe points must ask GitHub again.
-      forgetRemoteHeads(repo.remote);
+      source.forget();
       await adoptMain(runtime, s.id, git, revision, d.id);
       return {
         status: "merged" as const,
         revision,
         // Compare against the main it replaced so the link shows the delivered change.
-        commitUrl: `${repo.remote.replace(/\.git$/, "")}/compare/${mainRevision}...${revision}`,
+        commitUrl: `${source.target.remote.replace(/\.git$/, "")}/compare/${mainRevision}...${revision}`,
       };
     };
-    let remoteHead = await fetchMain(
-      runtime,
-      s.id,
-      git,
-      repo.remote,
-      token,
-      branch,
-    );
+    let remoteHead = await fetchMain(runtime, s.id, git, source, branch);
     // Reconcile a push whose response was lost, including later commits on main.
     if (
       d.squash?.reviewedRevision === reviewedRevision &&
@@ -435,26 +318,18 @@ export async function publishMain(
       date,
       message,
     });
-    const push = await remoteGit(runtime.run, runtime.directory(s.id), token, [
-      "--git-dir",
+    const push = await source.push(
+      runtime.directory(s.id),
       git,
-      "push",
-      repo.remote,
-      `${revision}:refs/heads/${branch}`,
-    ]);
-    // A normal push rejects concurrent divergent updates; never overwrite the branch.
-    remoteHead = await fetchMain(
-      runtime,
-      s.id,
-      git,
-      repo.remote,
-      token,
+      revision,
       branch,
     );
+    // A normal push rejects concurrent divergent updates; never overwrite the branch.
+    remoteHead = await fetchMain(runtime, s.id, git, source, branch);
     if (await ancestry(revision, remoteHead)) return await merged(revision);
     if (remoteHead !== mainRevision)
       return { status: "integrating" as const, mainRevision: remoteHead };
-    ensure(push.code === 0, remoteGitError(push, token));
+    if (!push.ok) ensure(false, push.error);
     throw new Error("GitHub did not retain the reviewed merge revision");
   } finally {
     rmSync(git, { recursive: true, force: true });

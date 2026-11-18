@@ -18,8 +18,9 @@ import {
   publishMain,
   resolveBaseBranch,
   reusableMainReview,
-  symrefBranch,
 } from "../server/main-delivery.ts";
+import { fixedAccess, gitTransport, symrefBranch } from "../server/sources.ts";
+import { sourceFor } from "./source-fixture.ts";
 import { Domain, inferIntent } from "../server/domain.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import { Store, entity } from "../server/store.ts";
@@ -28,6 +29,14 @@ import type { DeliveryTarget } from "../server/protocol.ts";
 import type { Squash } from "../server/main-delivery.ts";
 import { configured, model } from "./fixtures.ts";
 
+// The fixture session's repository, with the token Git sees.
+const src = (f: { runtime: Runtime; target: DeliveryTarget }) =>
+  sourceFor(
+    f.runtime,
+    f.target.project,
+    f.target.session.repositoryId,
+    "fixture",
+  );
 async function fixture(branch = "main") {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
   const source = resolve(root, "source"),
@@ -68,7 +77,7 @@ async function fixture(branch = "main") {
     lastInteractionAt: new Date().toISOString(),
   };
   const runtime = new Runtime({ root, repositoryRoot: root, image: "unused" });
-  const base = await runtime.initialize("session", project, "repo");
+  const base = await runtime.initialize("session", sourceFor(runtime, project));
   runtime.save("session", {
     definition: project.definition,
     baseRevision: base,
@@ -142,7 +151,7 @@ test("a master-default repository prepares, integrates and publishes on master, 
     writeFileSync(resolve(f.runtime.repo("session"), "feature.txt"), "new\n");
     await f.runtime.checkpoint("session", "Feature");
     const theirs = await f.upstream("other.txt", "upstream\n");
-    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
     assert.equal(integration.baseBranch, "master");
     assert.equal(integration.mainRevision, theirs);
     assert.deepEqual(integration.conflicts, []);
@@ -165,12 +174,7 @@ test("a master-default repository prepares, integrates and publishes on master, 
         refspecs.push(args.at(-1)!);
       return runner(executable, args, options);
     };
-    const result = await publishMain(
-      f.runtime,
-      ready,
-      "fixture",
-      async () => {},
-    );
+    const result = await publishMain(f.runtime, ready, src(f), async () => {});
     assert.equal(result.status, "merged");
     const revision = result.status === "merged" ? result.revision : "";
     assert.ok(refspecs.includes(`${revision}:refs/heads/master`));
@@ -205,8 +209,7 @@ test("a new session's checkout records the default branch it was cloned from", a
         sessionId: "fresh",
         branch: "workbench/fresh",
       },
-      f.target.project,
-      "fixture",
+      sourceFor(f.runtime, f.target.project, "repo", "fixture"),
     );
     assert.equal(state.defaultBranch, "master");
     assert.equal(f.runtime.state("fresh")!.defaultBranch, "master");
@@ -239,7 +242,20 @@ test("the base branch comes from the remote's HEAD, then the recorded branch, th
       ? { code: 0, stdout: advertised, stderr: "" }
       : runner(executable, args, options);
   const resolveWith = (known?: string) =>
-    resolveBaseBranch(runtime, "session", "remote", "token", known);
+    resolveBaseBranch(
+      runtime,
+      "session",
+      gitTransport(
+        runtime,
+        {
+          projectId: "p",
+          sourceId: "r",
+          remote: "remote",
+          defaultBranch: known,
+        },
+        fixedAccess("token"),
+      ),
+    );
   advertised = `${"a".repeat(40)}\tHEAD\n`;
   assert.equal(await resolveWith("trunk"), "trunk");
   assert.equal(await resolveWith(), "main");
@@ -264,7 +280,7 @@ test("main integration preserves unresolved conflicts until an explicit scoped r
     );
     const ours = await f.runtime.checkpoint("session", "Feature");
     const theirs = await f.upstream("code.txt", "upstream change\n");
-    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
     assert.deepEqual(integration.conflicts, ["code.txt"]);
     assert.equal(integration.mainRevision, theirs);
     assert.equal(await f.runtime.revision("session"), undefined);
@@ -337,7 +353,7 @@ test("main is fetched with credentials only through trusted config, never the se
       readFileSync(config, "utf8") +
         `[url "${pathToFileURL(decoy).href}"]\n insteadOf = ${f.target.project.repositories[0].remote}\n`,
     );
-    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
     assert.equal(integration.mainRevision, theirs);
     assert.equal(
       await f.runtime.git("session", [
@@ -382,7 +398,7 @@ test("review reuse follows code contents, rejects changed code and a newer faili
     );
     await f.git(["commit", "--allow-empty", "-m", "History only"]);
     await f.git(["push", f.remote, "main"]);
-    await integrateMain(f.runtime, f.target, "fixture");
+    await integrateMain(f.runtime, f.target, src(f));
     const after = await f.runtime.checkpoint("session", "Merge history");
     assert.notEqual(after.revision, before.revision);
     assert.equal(
@@ -453,7 +469,7 @@ test("review reuse recognizes equivalent main code but rechecks resolutions that
         discard ? "code.txt" : "feature.txt",
         discard ? "new upstream behavior\n" : "reviewed feature\n",
       );
-      const integration = await integrateMain(f.runtime, f.target, "fixture");
+      const integration = await integrateMain(f.runtime, f.target, src(f));
       await f.runtime.checkpoint("session", "Integration");
       if (discard)
         writeFileSync(resolve(f.runtime.repo("session"), "code.txt"), "base\n");
@@ -492,7 +508,7 @@ test("trusted direct publication pushes one reviewed squash commit and reconcile
       "feature\n",
     );
     await f.runtime.checkpoint("session", "Feature");
-    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
     const candidate = await f.runtime.checkpoint("session", "Integration");
     const ready: DeliveryTarget = {
       ...f.target,
@@ -521,10 +537,10 @@ test("trusted direct publication pushes one reviewed squash commit and reconcile
       return runner(executable, args, options);
     };
     await assert.rejects(
-      publishMain(f.runtime, f.target, "fixture", record),
+      publishMain(f.runtime, f.target, src(f), record),
       /reviewed/,
     );
-    const result = await publishMain(f.runtime, ready, "fixture", record);
+    const result = await publishMain(f.runtime, ready, src(f), record);
     assert.equal(result.status, "merged");
     const squash = recorded[0];
     assert.equal(
@@ -581,7 +597,7 @@ test("trusted direct publication pushes one reviewed squash commit and reconcile
     const retried = await publishMain(
       f.runtime,
       { ...ready, delivery: { ...ready.delivery, squash } },
-      "fixture",
+      src(f),
       record,
     );
     assert.equal(retried.status, "merged");
@@ -604,7 +620,7 @@ test("trusted direct publication pushes one reviewed squash commit and reconcile
       publishMain(
         f.runtime,
         { ...ready, delivery: { ...ready.delivery, squash } },
-        "fixture",
+        src(f),
         record,
       ),
       /changed after independent review/,
@@ -622,7 +638,7 @@ test("a merge retried after its commit was recorded but not pushed recreates the
       "feature\n",
     );
     await f.runtime.checkpoint("session", "Feature");
-    const integration = await integrateMain(f.runtime, f.target, "fixture");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
     const candidate = await f.runtime.checkpoint("session", "Integration");
     const ready: DeliveryTarget = {
       ...f.target,
@@ -644,7 +660,7 @@ test("a merge retried after its commit was recorded but not pushed recreates the
       return runner(executable, args, options);
     };
     await assert.rejects(
-      publishMain(f.runtime, ready, "fixture", async (s) => recorded.push(s)),
+      publishMain(f.runtime, ready, src(f), async (s) => recorded.push(s)),
       /network unreachable/,
     );
     failPush = false;
@@ -656,7 +672,7 @@ test("a merge retried after its commit was recorded but not pushed recreates the
         delivery: { ...ready.delivery, squash: recorded[0] },
         commit: { subject: "Something else", body: "Changed" },
       },
-      "fixture",
+      src(f),
       async (s) => recorded.push(s),
     );
     assert.equal(result.status, "merged");
@@ -679,7 +695,7 @@ test("main advancing before or during a push returns to integration and never ov
         "feature\n",
       );
       await f.runtime.checkpoint("session", "Feature");
-      const integration = await integrateMain(f.runtime, f.target, "fixture");
+      const integration = await integrateMain(f.runtime, f.target, src(f));
       const candidate = await f.runtime.checkpoint("session", "Integration");
       const ready = {
         ...f.target,
@@ -703,7 +719,7 @@ test("main advancing before or during a push returns to integration and never ov
       const result = await publishMain(
         f.runtime,
         ready,
-        "fixture",
+        src(f),
         async () => {},
       );
       assert.equal(result.status, "integrating");

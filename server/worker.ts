@@ -38,6 +38,7 @@ import {
 } from "./delivery.ts";
 import { ciDue, ciWatch, followCi, repoPath } from "./ci.ts";
 import { publishMain } from "./main-delivery.ts";
+import { sessionSource, type AccessProvider } from "./sources.ts";
 import { harnessCatalogs, updateAgentImage } from "./harnesses.ts";
 import { generateTitle } from "./titles.ts";
 import {
@@ -90,8 +91,18 @@ const runtime = new Runtime(config),
   app = createAppClient(url, token),
   workerId = randomUUID(),
   scope = hash(config.root).slice(0, 16);
-const githubToken = async () =>
-  config.deliveryToken || (await app("githubToken")).token;
+// Access to a project's source, per source and per use. The application
+// answers it; DELIVERY_TOKEN, when set, answers every source.
+const access: AccessProvider = async (target, kind) =>
+  config.deliveryToken
+    ? { token: config.deliveryToken }
+    : app(
+        "sourceAccess",
+        { sourceId: target.sourceId, access: kind },
+        target.projectId,
+      );
+const sourceOf = (target: Pick<DeliveryTarget, "project" | "session">) =>
+  sessionSource(runtime, target.project, target.session.repositoryId, access);
 // The agent image's PATH, read once: rebuilds keep the same definition.
 let agentPath: Promise<string[]> | undefined;
 // Subscription sign-ins the owner starts in the workspace (server/logins.ts).
@@ -131,7 +142,7 @@ const environmentDeps: EnvironmentDeps = {
   runtime,
   terminals,
   app,
-  githubToken,
+  access,
   interruptSession,
 };
 const publishPreview = (id: string, state: RuntimeState) =>
@@ -152,7 +163,7 @@ const turnDeps: TurnDeps = {
   toolsUrl,
   scope,
   agentPath: () => (agentPath ??= runtime.pathArgs(config.image)),
-  githubToken,
+  access,
   stopping: () => stopping,
   refreshQuota: () => refreshQuota(),
   publishPreview,
@@ -496,15 +507,15 @@ async function maintenance() {
  * recorded and retried; it never changes the merged delivery's status.
  */
 async function followMerge(target: DeliveryTarget) {
-  const { delivery: d, project: p, session: s } = target;
+  const { delivery: d } = target;
   if (!d.ci || !ciDue(d.ci)) return;
-  const remote = p.repositories.find((r) => r.id === s.repositoryId)?.remote;
+  const source = sourceOf(target);
   let report: CiReport;
   try {
-    const secret = await githubToken();
+    ensure(source, "The session's repository is no longer configured");
+    const secret = await source.access("read");
     ensure(secret, "Connect GitHub to follow CI after the merge");
-    ensure(remote, "The session's repository is no longer configured");
-    report = await followCi(repoPath(remote), d.ci, secret);
+    report = await followCi(repoPath(source.target.remote), d.ci, secret);
   } catch (error) {
     const at = new Date().toISOString();
     const expired =
@@ -534,7 +545,11 @@ async function deliver(target: DeliveryTarget) {
   if (d.ciWatching && d.status === "merged") return followMerge(target);
   let lease: string | undefined;
   try {
-    const secret = await githubToken();
+    const source = sourceOf(target);
+    ensure(source, "The session's repository is no longer configured");
+    const secret = await source.access(
+      d.descriptionUpdateRequested || d.status === "ready" ? "write" : "read",
+    );
     ensure(secret, "Connect GitHub to deliver or follow a pull request");
     if (d.descriptionUpdateRequested) {
       await updateDescription(target, secret);
@@ -555,12 +570,14 @@ async function deliver(target: DeliveryTarget) {
         30_000,
       );
       try {
+        // The claim's project is current: its source may have changed.
+        const claimedSource = sourceOf(claimed);
         const result =
           claimed.delivery.mode === "merge_main"
-            ? await publishMain(runtime, claimed, secret, (squash) =>
+            ? await publishMain(runtime, claimed, claimedSource, (squash) =>
                 app("deliverySquash", { leaseToken, squash }, d.id),
               )
-            : await publish(runtime, claimed, secret);
+            : await publish(runtime, claimed, claimedSource);
         await app("deliveryUpdate", { leaseToken, ...result }, d.id);
         if (
           claimed.delivery.mode === "merge_main" &&

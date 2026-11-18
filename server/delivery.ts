@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { command } from "./execution.ts";
 import { ensure, redact } from "./domain.ts";
-import { remoteGit, remoteGitError } from "./git-credentials.ts";
+import type { SourceTransport } from "./sources.ts";
 import type { Delivery, Session } from "../shared/types.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import { formatFailures, readCi, redactCi } from "./ci.ts";
@@ -49,10 +49,10 @@ export async function updateDescription(
 export async function publish(
   runtime: Runtime,
   target: DeliveryTarget,
-  token: string,
+  source: SourceTransport | undefined,
   fetcher = fetch,
 ) {
-  const { delivery: d, session: s, project: p } = target;
+  const { delivery: d, session: s } = target;
   ensure(
     d.mode !== "merge_main" &&
       d.requestedBy === s.ownerId &&
@@ -66,8 +66,9 @@ export async function publish(
     "Delivery must hold the session writer",
     409,
   );
-  const repository = p.repositories.find((r) => r.id === s.repositoryId);
-  ensure(repository, "Select a GitHub repository before delivery");
+  ensure(source, "Select a GitHub repository before delivery");
+  const token = await source.access("write");
+  ensure(token, "Connect GitHub to deliver or follow a pull request");
   ensure(
     (await runtime.revision(s.id)) === d.reviewedRevision,
     "Files changed after independent review",
@@ -90,15 +91,14 @@ export async function publish(
     resolve(temp, "config"),
     "[core]\n repositoryformatversion = 0\n bare = true\n",
   );
-  const push = await remoteGit(command, runtime.directory(s.id), token, [
-    "--git-dir",
+  const push = await source.push(
+    runtime.directory(s.id),
     temp,
-    "push",
-    repository.remote,
-    `${d.reviewedRevision}:refs/heads/${target.environment.branch}`,
-  ]);
-  ensure(push.code === 0, remoteGitError(push, token));
-  const repo = repository.remote
+    d.reviewedRevision!,
+    target.environment.branch,
+  );
+  if (!push.ok) ensure(false, push.error);
+  const repo = source.target.remote
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");
   const info = await githubRequest(`/repos/${repo}`, token, undefined, fetcher);

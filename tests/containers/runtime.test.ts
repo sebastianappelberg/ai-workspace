@@ -39,7 +39,7 @@ test("conflicts can be edited inside the runtime while only the trusted host can
     lastInteractionAt: new Date().toISOString(),
   };
   try {
-    const initial = await r.initialize(id, project);
+    const initial = await r.initialize(id);
     r.save(id, {
       definition,
       baseRevision: initial,
@@ -133,7 +133,7 @@ test("an update to main leaves conflicts editable in the runtime, and only the t
     lastInteractionAt: new Date().toISOString(),
   };
   try {
-    const initial = await r.initialize(id, project);
+    const initial = await r.initialize(id);
     r.save(id, {
       definition,
       baseRevision: initial,
@@ -282,7 +282,7 @@ test("Vite hot reload observes atomic editor saves through a warm runtime", asyn
   };
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   try {
-    await r.initialize(id, project);
+    await r.initialize(id);
     writeFileSync(
       resolve(r.repo(id), "package.json"),
       JSON.stringify({
@@ -482,7 +482,7 @@ test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume an
     };
     const states = [];
     for (const id of ids) {
-      await r.initialize(id, project);
+      await r.initialize(id);
       cpSync("examples/database", r.repo(id), { recursive: true });
       const session = {
         ...entity(id),
@@ -717,7 +717,7 @@ test("terminal shell survives reconnect and manual release terminates it", async
       lastUsedAt: new Date().toISOString(),
       generation: 0,
     };
-    await r.checkout(s, environment, project);
+    await r.checkout(s, environment);
     assert.notEqual((await command("docker", ["inspect", r.name(id)])).code, 0);
     await r.prepareManual({ session: s, environment, project });
     sockets.on("connection", (ws) => terminals.attach(id, ws));
@@ -882,7 +882,7 @@ test("compiled preview refresh serves edited source without recreating runtime o
       repositories: [],
       definition,
     } as any;
-    await r.initialize(id, project);
+    await r.initialize(id);
     writeFileSync(resolve(r.repo(id), ".gitignore"), "tmp/\n");
     writeFileSync(resolve(r.repo(id), "label.txt"), "Online only");
     writeFileSync(

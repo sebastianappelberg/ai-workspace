@@ -3,11 +3,8 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DomainError, ensure } from "../contract/errors.ts";
-import {
-  localGitEnvironment,
-  remoteGit,
-  remoteGitError,
-} from "./git-credentials.ts";
+import { localGitEnvironment } from "./git-credentials.ts";
+import { gitTransport, type AccessProvider } from "./sources.ts";
 import { redact } from "../contract/redact.ts";
 import { canonicalJson } from "../contract/approvals.ts";
 import {
@@ -128,70 +125,71 @@ const text = async (dir: string, args: string[]) => {
 export async function prepareRepositoryRead(
   runtime: Runtime,
   raw: unknown,
-  token: string | undefined,
+  access: AccessProvider,
   id: string,
 ): Promise<RepositoryReadSnapshot> {
   const input = repositoryReadOperationSchema.parse(raw);
-  return runtime.withMirror(
-    input.remote,
-    token,
-    async (dir) => {
-      let ref: string;
-      if (input.ref.kind === "default") {
-        const result = await remoteGit(
-          (exe, args, options) =>
-            runtime.run(exe, args, { ...options, timeout: 30_000 }),
-          dir,
-          token,
-          ["ls-remote", "--symref", input.remote, "HEAD"],
-        );
-        ensure(result.code === 0, remoteGitError(result, token), 502);
-        const found = /^ref: (refs\/heads\/[^\r\n]+)\s+HEAD$/m.exec(
-          result.stdout,
-        );
-        ensure(found, "Repository has no default branch commit", 404);
-        ref = found[1];
-      } else if (input.ref.kind === "commit") ref = input.ref.sha;
-      else {
-        ensure(
-          !/[\0\r\n]/.test(input.ref.name) && !input.ref.name.startsWith("-"),
-          "Invalid repository ref",
-        );
-        ref = `refs/${input.ref.kind === "branch" ? "heads" : "tags"}/${input.ref.name}`;
-        ensure(
-          (await git(dir, ["check-ref-format", ref])).code === 0,
-          "Invalid repository ref",
-        );
-      }
-      const commitSha = await text(dir, [
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        `${ref}^{commit}`,
-      ]);
-      if (input.ref.kind === "commit") {
-        const refs = await text(dir, [
-          "for-each-ref",
-          `--contains=${commitSha}`,
-          "--format=%(refname)",
-          "refs/heads",
-          "refs/tags",
-        ]);
-        ensure(refs, "Commit is not reachable in this repository", 403);
-      }
-      const rootTreeSha = await text(dir, ["rev-parse", `${commitSha}^{tree}`]);
-      await text(dir, ["update-ref", `refs/workbench/reads/${id}`, commitSha]);
-      return {
-        projectId: input.projectId,
-        repositoryId: input.repositoryId,
-        remote: input.remote,
-        commitSha,
-        rootTreeSha,
-        fetchedAt: new Date().toISOString(),
-      };
+  const source = gitTransport(
+    runtime,
+    {
+      projectId: input.projectId,
+      sourceId: input.repositoryId,
+      remote: input.remote,
     },
-    120_000,
+    access,
   );
+  return source.mirror(async (dir) => {
+    let ref: string;
+    if (input.ref.kind === "default") {
+      const head = await source
+        .head(dir, { timeout: 30_000 })
+        .catch((error: unknown) => {
+          throw new DomainError(
+            String(error).replace(/^(?:Domain)?Error: /, ""),
+            502,
+          );
+        });
+      ensure(head.revision, "Repository has no default branch commit", 404);
+      ref = `refs/heads/${head.branch}`;
+    } else if (input.ref.kind === "commit") ref = input.ref.sha;
+    else {
+      ensure(
+        !/[\0\r\n]/.test(input.ref.name) && !input.ref.name.startsWith("-"),
+        "Invalid repository ref",
+      );
+      ref = `refs/${input.ref.kind === "branch" ? "heads" : "tags"}/${input.ref.name}`;
+      ensure(
+        (await git(dir, ["check-ref-format", ref])).code === 0,
+        "Invalid repository ref",
+      );
+    }
+    const commitSha = await text(dir, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${ref}^{commit}`,
+    ]);
+    if (input.ref.kind === "commit") {
+      const refs = await text(dir, [
+        "for-each-ref",
+        `--contains=${commitSha}`,
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/tags",
+      ]);
+      ensure(refs, "Commit is not reachable in this repository", 403);
+    }
+    const rootTreeSha = await text(dir, ["rev-parse", `${commitSha}^{tree}`]);
+    await text(dir, ["update-ref", `refs/workbench/reads/${id}`, commitSha]);
+    return {
+      projectId: input.projectId,
+      repositoryId: input.repositoryId,
+      remote: input.remote,
+      commitSha,
+      rootTreeSha,
+      fetchedAt: new Date().toISOString(),
+    };
+  }, 120_000);
 }
 interface Entry {
   path: string;

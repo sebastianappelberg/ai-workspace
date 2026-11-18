@@ -19,11 +19,12 @@ import {
   inspectRepository,
   prepareRepositoryRead,
 } from "../server/repository-reader.ts";
+import { fixedAccess } from "../server/sources.ts";
 
 async function fixture() {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-code-read-"));
   const runtime = new Runtime({ root, repositoryRoot: root, image: "fixture" });
-  const base = await runtime.initialize("session", { repositories: [] } as any);
+  const base = await runtime.initialize("session");
   runtime.save("session", {
     baseRevision: base,
     revision: base,
@@ -202,7 +203,7 @@ test("remote reads resolve non-default branches and exact commits through the ex
     const snapshot = await prepareRepositoryRead(
       f.runtime,
       input,
-      "fixture-token",
+      fixedAccess("fixture-token"),
       "read1",
     );
     assert.equal(snapshot.commitSha, feature.revision);
@@ -217,14 +218,14 @@ test("remote reads resolve non-default branches and exact commits through the ex
     const exact = await prepareRepositoryRead(
       f.runtime,
       { ...input, ref: { kind: "commit", sha: before.revision } },
-      "fixture-token",
+      fixedAccess("fixture-token"),
       "read2",
     );
     assert.equal(exact.commitSha, before.revision);
     const defaultRead = await prepareRepositoryRead(
       f.runtime,
       { ...input, ref: { kind: "default" } },
-      "fixture-token",
+      fixedAccess("fixture-token"),
       "read3",
     );
     assert.equal(defaultRead.commitSha, before.revision);
@@ -232,7 +233,7 @@ test("remote reads resolve non-default branches and exact commits through the ex
       prepareRepositoryRead(
         f.runtime,
         { ...input, ref: { kind: "branch", name: "../HEAD" } },
-        "fixture-token",
+        fixedAccess("fixture-token"),
         "invalid",
       ),
     );
