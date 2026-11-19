@@ -542,30 +542,93 @@ export function createAutomations(store: Store, domain: Domain) {
       start(automation, signal, depth);
   });
 
-  /** The recovery tick: due schedule slots fire, missed ones coalesced. */
+  /**
+   * The recovery tick: due schedule slots fire, missed ones coalesced. Each
+   * automation fires in its own savepoint, so one that fails leaves the
+   * others firing; a slot that fires no run leaves a skipped run saying why,
+   * never nothing.
+   */
   function tick(at = new Date()) {
     if (store.get("settings", "settings")?.automationsPaused) return;
     for (const a of store.all("automations")) {
       if (!a.enabled || a.trigger.kind !== "schedule.fired" || !a.schedule)
         continue;
+      const schedule = a.schedule;
       let slot: string | undefined;
       try {
-        slot = dueSlot(a.schedule.cron, a.schedule.tz, a.schedule.lastSlot, at);
-      } catch {
+        slot = dueSlot(schedule.cron, schedule.tz, schedule.lastSlot, at);
+      } catch (error) {
+        scheduleSkipped(
+          a,
+          "schedule",
+          `The schedule can't be read: ${(error as Error).message}`,
+        );
         continue;
       }
       if (!slot) continue;
-      store.put("automations", {
-        ...a,
-        schedule: { ...a.schedule, lastSlot: slot },
-      });
-      bus.emit({
-        kind: "schedule.fired",
+      const fired = {
+        kind: "schedule.fired" as const,
         ownerId: a.ownerId,
         projectId: a.projectId,
         dedupeKey: `${a.id}:${slot}`,
         facts: { automationId: a.id, slot },
+      };
+      try {
+        store.savepoint(() => {
+          store.put("automations", {
+            ...a,
+            schedule: { ...schedule, lastSlot: slot },
+          });
+          bus.emit(fired);
+        });
+      } catch (error) {
+        // The slot stays due and is tried again on the next tick.
+        scheduleSkipped(
+          a,
+          slot,
+          `The scheduled slot couldn't fire: ${(error as Error).message}`,
+        );
+        continue;
+      }
+      // Subscribers' own failures are only logged by the bus: the slot is
+      // spent, so its run, or the reason there is none, is recorded here.
+      if (!runsFor(a.id, fired.dedupeKey).length)
+        scheduleSkipped(
+          a,
+          slot,
+          "The scheduled slot fired but started no run; see the server log",
+        );
+    }
+  }
+  /** A schedule that couldn't fire: recorded once per slot and reason. */
+  function scheduleSkipped(a: Automation, slot: string, why: string) {
+    const reason = redact(why).slice(0, 500);
+    try {
+      store.savepoint(() => {
+        const latest = newestRun(a.id);
+        if (
+          latest?.status === "skipped" &&
+          latest.signal.dedupeKey === `${a.id}:${slot}` &&
+          latest.reason === reason
+        )
+          return;
+        console.error(`Automation schedule "${a.name}" (${a.id}): ${reason}`);
+        skip(
+          a,
+          {
+            kind: "schedule.fired",
+            ownerId: a.ownerId,
+            projectId: a.projectId,
+            dedupeKey: `${a.id}:${slot}`,
+            facts: { automationId: a.id, slot },
+          },
+          reason,
+        );
       });
+    } catch (error) {
+      console.error(
+        `Automation schedule "${a.name}" (${a.id}): ${reason}; the skip could not be recorded: ${redact((error as Error).message)}`,
+      );
     }
   }
   domain.tick = (at) => tick(at);

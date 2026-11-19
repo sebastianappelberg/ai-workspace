@@ -36,7 +36,6 @@ const database = resolve(root, "workbench.sqlite");
 const store = new Store(database);
 migrate(store, database);
 const domain = new Domain(store);
-const stopLeaseRecovery = startLeaseRecovery(domain, 1000);
 const settings = store.require("settings", "settings");
 store.put("settings", {
   ...settings,
@@ -437,6 +436,8 @@ const operationTimer = setInterval(async () => {
   }
 }, 50);
 const app = createApp(store, config, gateway, github, doors.listening);
+// Recovery on the application's Domain, which fires due schedules.
+const stopLeaseRecovery = startLeaseRecovery(app.domain, 1000);
 const repositoryApp: AppCall = (async (
   name: keyof typeof appCalls,
   input: unknown = {},

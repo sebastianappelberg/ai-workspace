@@ -11,7 +11,6 @@ import { readConfig } from "./auth.ts";
 import { createApp } from "./app.ts";
 import { WorkerGateway } from "./gateway.ts";
 import { createGitHubConnection } from "./github.ts";
-import { Domain } from "./domain.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
 import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
@@ -60,7 +59,9 @@ const app = createApp(
     fetch,
     operationsData,
   ),
-  domain = new Domain(store);
+  // The application's own Domain: automations installed the schedule tick
+  // on it, so recovery fires due schedules. A second Domain would not.
+  { domain } = app;
 const stopLeaseRecovery = startLeaseRecovery(domain),
   stopEventRetention = startEventRetention(store),
   stopOperationsRetention = startOperationsRetention(operationsData);

@@ -2023,7 +2023,9 @@ export function createApp(
   worker("deliveryUpdate", (b, id) => domain.updateDelivery(id, b));
   // Updates of the installation itself (server/index.ts relays them).
   const hostNotice = createHostNotices(store, () => installationOwner(config));
-  return Object.assign(app, { hostNotice });
+  // The server's recovery runs on this Domain: automations installed the
+  // schedule tick on it (server/recovery.ts).
+  return Object.assign(app, { hostNotice, domain });
 }
 function page(c: any) {
   const n = (name: string, fallback: number, max: number) =>

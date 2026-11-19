@@ -6,6 +6,7 @@ import { entity, eventRetentionMs, type Store } from "./store.ts";
  * the same tick fires due automation schedules.
  */
 export function startLeaseRecovery(domain: Domain, intervalMs = 5000) {
+  let untimed = false;
   const recover = () => {
     try {
       domain.store.transaction(() => domain.recover());
@@ -13,8 +14,15 @@ export function startLeaseRecovery(domain: Domain, intervalMs = 5000) {
       console.error(`Execution recovery: ${redact(String(error))}`);
     }
     try {
-      // Due automation schedules fire on the same tick.
+      // Due automation schedules fire on the same tick. Automations install
+      // it on the application's Domain; recovery on any other fires nothing.
       if (domain.tick) domain.store.transaction(() => domain.tick!());
+      else if (!untimed) {
+        untimed = true;
+        console.error(
+          "Automation schedules: no schedule tick is installed on this Domain, so scheduled automations will not fire; start recovery on the application's Domain.",
+        );
+      }
     } catch (error) {
       console.error(`Automation schedules: ${redact(String(error))}`);
     }
