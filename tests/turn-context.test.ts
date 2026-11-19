@@ -172,6 +172,10 @@ test("the running change summary is always in context and only writable turns ar
     );
   }
   assert.match(promptFor(j), /operation summary/);
+  assert.match(
+    promptFor(j),
+    /even if listed under open items, also pass remaining/,
+  );
   j.execution.editable = false;
   assert.doesNotMatch(promptFor(j), /operation summary/);
   j.execution.kind = "review";

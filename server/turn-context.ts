@@ -243,7 +243,7 @@ function summaryHint(job: Job) {
   const merged = job.summaryMerged
     ? " context.summary.merged means that summary describes work already merged: write the new one only about what has changed since."
     : "";
-  return ` Also call operation summary with content: the complete updated running summary, in Markdown, of everything this session has changed relative to environment.baseRevision. Start from summary in the context and rewrite it rather than appending a log. Cover what changed and why, key decisions, validation actually observed, and open items; keep it concise and understandable without the conversation.${merged} If work the owner requested or an agreed plan includes is still undone, also pass remaining: one line naming it, in every summary until it is done; the session then stays open after a merge. Omit remaining when nothing is left.`;
+  return ` Also call operation summary with content: the complete updated running summary, in Markdown, of everything this session has changed relative to environment.baseRevision. Start from summary in the context and rewrite it rather than appending a log. Cover what changed and why, key decisions, validation actually observed, and open items; keep it concise and understandable without the conversation.${merged} If work the owner requested or an agreed plan includes is still undone, even if listed under open items, also pass remaining: one line naming it, in every summary until it is done; without it the session is archived after a merge. Omit remaining when nothing is left.`;
 }
 const olderMessagesHint =
   " context.transcript, when present, means older messages exist: page them from the start with operation messages {offset?,limit?}, following nextOffset.";
