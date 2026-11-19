@@ -17,7 +17,7 @@ const ref = (p: Project): ProjectRef => ({
   name: p.name,
   workspace: !!p.scope,
   archived: !!p.archivedAt,
-  repositories: p.repositories.map((r) => ({ id: r.id, remote: r.remote })),
+  sources: p.sources.map((r) => ({ id: r.id, remote: r.remote })),
 });
 
 export function connectionsHost(store: Store, domain: Domain): Ports {

@@ -17,7 +17,7 @@ export function setup() {
     name: "Garden",
     workspace: false,
     archived: false,
-    repositories: [{ id: "repo-1", remote: "https://github.com/acme/garden" }],
+    sources: [{ id: "repo-1", remote: "https://github.com/acme/garden" }],
   };
   const known = new Map([[garden.id, garden]]);
   const started: { ownerId: string; projectId: string; prompt: string }[] = [];

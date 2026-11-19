@@ -53,10 +53,11 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
       headers,
       data: {
         name: "Almanac Site",
-        repositories: [
+        sources: [
           {
             id: "almanac-site",
             name: "acme/almanac-site",
+            profile: "git_source",
             remote: "https://github.com/acme/almanac-site",
           },
         ],

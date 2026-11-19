@@ -173,7 +173,7 @@ export async function followMain(
     defaultBranch: source.target.defaultBranch,
   };
   const previous =
-    target.environment.upstream?.repositoryId === repo.id
+    target.environment.upstream?.sourceId === repo.id
       ? target.environment.upstream
       : undefined;
   const at = () => new Date().toISOString();
@@ -198,14 +198,14 @@ export async function followMain(
   // Checkpoints a local recovery recorded before the remote was read.
   let carried: Followed["checkpoints"] = [];
   const base = (
-    report: Omit<FollowReport, "repositoryId" | "at" | "reported">,
+    report: Omit<FollowReport, "sourceId" | "at" | "reported">,
     main: Partial<MainContext> = {},
     own: Followed["checkpoints"] = [],
   ): Followed => {
     const checkpoints = [...carried, ...own];
     return {
       report: {
-        repositoryId: repo.id,
+        sourceId: repo.id,
         at: at(),
         // Only a turn whose context described main up to seenRevision moves
         // the agent's baseline; an outage or a local recovery keeps it.
@@ -536,11 +536,11 @@ export function recoveryFollow(
  * records the update's checkpoint and moves the base, as a safe point would.
  */
 export function landedReport(
-  repositoryId: string,
+  sourceId: string,
   landed: NonNullable<Awaited<ReturnType<Runtime["finishUpdate"]>>>,
 ): FollowReport {
   return {
-    repositoryId,
+    sourceId,
     branch: landed.update.branch,
     status: "current",
     seenRevision: landed.baseRevision,

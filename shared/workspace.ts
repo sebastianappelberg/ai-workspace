@@ -5,9 +5,9 @@ export const proposalMime = "application/vnd.workbench.action+json";
 export const proposalFormat = "workbench-action/2";
 export const proposalActions = {
   create_project:
-    "{name,instructions?,documents?,repositories?,definition?,newRepository?:{name,description?,private?} (creates a GitHub repository on the connected account, private unless private:false; not with repositories)}",
+    "{name,instructions?,documents?,sources?,definition?,newRepository?:{name,description?,private?} (creates a GitHub repository on the connected account, private unless private:false; not with sources)}",
   update_project:
-    "{projectId,name?,instructions?,documents?,repositories?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
+    "{projectId,name?,instructions?,documents?,sources?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
   update_settings:
     "{defaultProvider?,providers?,review?,automation?:{harness,model,effort},capacity?,automationsPaused?}",
   update_session:

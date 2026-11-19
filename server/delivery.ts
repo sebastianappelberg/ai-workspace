@@ -24,7 +24,7 @@ export async function updateDescription(
     "No owner-requested published PR to describe",
     409,
   );
-  const repository = p.repositories.find((r) => r.id === s.repositoryId);
+  const repository = p.sources.find((r) => r.id === s.sourceId);
   ensure(repository, "Select a repository");
   const repo = repository.remote
     .replace("https://github.com/", "")
@@ -191,7 +191,7 @@ export async function observe(
   cache?: FeedbackCache,
 ) {
   const { delivery: d, project: p, session: s } = target;
-  const repository = p.repositories.find((r) => r.id === s.repositoryId)!;
+  const repository = p.sources.find((r) => r.id === s.sourceId)!;
   const repo = repository.remote
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");

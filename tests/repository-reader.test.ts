@@ -196,7 +196,7 @@ test("remote reads resolve non-default branches and exact commits through the ex
     };
     const input = {
       projectId: "project",
-      repositoryId: "repo",
+      sourceId: "repo",
       remote,
       ref: { kind: "branch", name: "feature" },
     };

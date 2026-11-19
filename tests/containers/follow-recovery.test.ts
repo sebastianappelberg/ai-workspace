@@ -83,8 +83,13 @@ async function scenario(at: CrashPoint) {
     name: "Follow crash",
     instructions: "",
     documents: [],
-    repositories: [
-      { id: "repo", name: "owner/test", remote: pathToFileURL(remote).href },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/test",
+        profile: "git_source",
+        remote: pathToFileURL(remote).href,
+      },
     ],
     definition,
     lastInteractionAt: new Date().toISOString(),
@@ -105,7 +110,7 @@ async function scenario(at: CrashPoint) {
     ...entity(id),
     ownerId: "owner",
     projectId: project.id,
-    repositoryId: "repo",
+    sourceId: "repo",
     title: "Follow crash",
     status: "idle",
     model: { harness: "codex", model: "fixture", effort: "high" },

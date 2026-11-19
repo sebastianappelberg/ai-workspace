@@ -16,9 +16,11 @@ const definition = defaultDefinition();
 const input = (over: Partial<PolicyInput> = {}): PolicyInput => ({
   point: "turn",
   execution: { kind: "turn", editable: true },
-  session: { readOnly: false, repositoryId: "repo" },
+  session: { readOnly: false, sourceId: "repo" },
   project: {
-    repositories: [{ id: "repo", name: "o/r", remote: "https://x" }],
+    sources: [
+      { id: "repo", name: "o/r", profile: "git_source", remote: "https://x" },
+    ],
     definition,
   },
   environment: {
@@ -43,7 +45,7 @@ test("Build turns follow and resolve conflicts; Plan turns, wakes and the read-o
   assert.deepEqual([wake.code, wake.conflicts], ["follow", "defer"]);
   const locked = followPolicy(
     input({
-      session: { readOnly: true, repositoryId: "repo" },
+      session: { readOnly: true, sourceId: "repo" },
       execution: { kind: "turn", editable: false },
     }),
   );
@@ -81,7 +83,7 @@ test("delivery steps, Workspace sessions and sessions without a repository never
     "skip",
   );
   assert.equal(
-    followPolicy(input({ session: { readOnly: false, repositoryId: "gone" } }))
+    followPolicy(input({ session: { readOnly: false, sourceId: "gone" } }))
       .code,
     "skip",
   );
@@ -214,7 +216,7 @@ test("gitPlan covers every combination of facts", () => {
 test("afterFollow records the move, counts failures per main commit and invalidates only moved code", () => {
   const a = "a".repeat(40),
     b = "b".repeat(40);
-  const base = { repositoryId: "repo", branch: "main", at: "t1" };
+  const base = { sourceId: "repo", branch: "main", at: "t1" };
   const moved = afterFollow(undefined, {
     ...base,
     status: "current",
@@ -256,7 +258,7 @@ test("afterFollow records the move, counts failures per main commit and invalida
   // Another repository starts over.
   const other = afterFollow(upstream, {
     ...base,
-    repositoryId: "other",
+    sourceId: "other",
     status: "current",
   });
   assert.equal(other.upstream.revision, undefined);
@@ -268,7 +270,7 @@ test("a draft PR's repair step only resolves a conflicted update; other delivery
     definitionBasis: definitionHash(definition),
     status: "ready" as const,
     upstream: {
-      repositoryId: "repo",
+      sourceId: "repo",
       branch: "main",
       status: "conflicted" as const,
       conflictPaths: ["a.txt"],
@@ -290,7 +292,7 @@ test("a draft PR's repair step only resolves a conflicted update; other delivery
     {
       execution: { kind: "review" as const, editable: false, deliveryId: "d" },
     },
-    { session: { readOnly: true, repositoryId: "repo" } },
+    { session: { readOnly: true, sourceId: "repo" } },
   ])
     assert.equal(followPolicy({ ...repair, ...over }).code, "skip");
 });
@@ -302,10 +304,17 @@ test("a wake under manual control, a handoff or a publication moves neither code
       input({
         point: "wake",
         execution: undefined,
-        session: { readOnly: false, repositoryId: "repo", writer },
+        session: { readOnly: false, sourceId: "repo", writer },
         environment: { definition, definitionBasis: "", status: "sleeping" },
         project: {
-          repositories: [{ id: "repo", name: "o/r", remote: "https://x" }],
+          sources: [
+            {
+              id: "repo",
+              name: "o/r",
+              profile: "git_source",
+              remote: "https://x",
+            },
+          ],
           definition: other,
         },
       }),
@@ -317,7 +326,7 @@ test("a wake under manual control, a handoff or a publication moves neither code
 
 test("afterFollow keeps the agent's baseline when a reported turn conveyed no revision", () => {
   const previous = afterFollow(undefined, {
-    repositoryId: "repo",
+    sourceId: "repo",
     branch: "main",
     status: "current",
     seenRevision: "a".repeat(40),
@@ -325,7 +334,7 @@ test("afterFollow keeps the agent's baseline when a reported turn conveyed no re
     at: "2026-01-01T00:00:00.000Z",
   }).upstream;
   const { upstream } = afterFollow(previous, {
-    repositoryId: "repo",
+    sourceId: "repo",
     branch: "main",
     status: "unreachable",
     reported: true,

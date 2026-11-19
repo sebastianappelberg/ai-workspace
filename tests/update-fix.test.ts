@@ -42,9 +42,10 @@ function setup(t: TestContext) {
   const project = domain.createProject(owner, "Workbench");
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
+    sources: [
       {
         id: "repo",
+        profile: "git_source",
         remote: "git@github.com:owner/workbench.git",
         name: "owner/workbench",
       },
@@ -76,7 +77,7 @@ test("a failed update starts one Build session in the installation's project", (
   assert.equal(rest.length, 0);
   assert.equal(s.id, id);
   assert.equal(s.projectId, project.id);
-  assert.equal(s.repositoryId, "repo");
+  assert.equal(s.sourceId, "repo");
   const [message] = store.list("messages", { sessionId: s.id });
   assert.equal(message.mode, "build");
   assert.match(

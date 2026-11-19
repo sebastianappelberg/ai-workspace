@@ -82,10 +82,11 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
         headers,
         data: {
           name: "Agora",
-          repositories: [
+          sources: [
             {
               id: "agora",
               name: "acme/agora",
+              profile: "git_source",
               remote: "https://github.com/acme/agora",
             },
           ],

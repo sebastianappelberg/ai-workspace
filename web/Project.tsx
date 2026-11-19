@@ -26,8 +26,8 @@ export function repositorySummary(p: Project) {
     return p.repositoryCreation.status === "failed"
       ? "Repository setup needs attention"
       : "Creating repository…";
-  return p.repositories.length
-    ? p.repositories.map((r) => r.name).join(", ")
+  return p.sources.length
+    ? p.sources.map((r) => r.name).join(", ")
     : "No repository connected";
 }
 

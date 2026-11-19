@@ -35,14 +35,19 @@ function setup(workspace = false) {
     ? domain.workspace(owner)
     : domain.createProject(owner, "Project");
   if (!workspace) {
-    project.repositories = [
-      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    project.sources = [
+      {
+        id: "repo",
+        name: "owner/app",
+        profile: "git_source",
+        remote: "https://github.com/owner/app",
+      },
     ];
     store.put("projects", project);
   }
   const session = domain.createSession(owner, {
     projectId: project.id,
-    ...(workspace ? {} : { repositoryId: "repo" }),
+    ...(workspace ? {} : { sourceId: "repo" }),
     prompt: "Start",
     requestId: "start",
     model: model("claude"),

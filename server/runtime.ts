@@ -3496,16 +3496,18 @@ export class Runtime {
    * before anything moves the checkout, so an update interrupted before its
    * report reached the application is still described from there.
    */
-  followBaseline(id: string, repositoryId: string): string | undefined {
+  followBaseline(id: string, sourceId: string): string | undefined {
     const file = resolve(this.directory(id), "follow.baseline.json");
     if (!existsSync(file)) return;
     try {
       const b = JSON.parse(readFileSync(file, "utf8")) as {
+        sourceId?: string;
+        /** Written before sources were named so (data version 18). */
         repositoryId?: string;
         revision?: string;
       };
       if (
-        b.repositoryId === repositoryId &&
+        (b.sourceId ?? b.repositoryId) === sourceId &&
         typeof b.revision === "string" &&
         /^[a-f0-9]{40,64}$/.test(b.revision)
       )
@@ -3514,9 +3516,9 @@ export class Runtime {
       /* An unreadable record is treated as absent. */
     }
   }
-  keepFollowBaseline(id: string, repositoryId: string, revision: string) {
+  keepFollowBaseline(id: string, sourceId: string, revision: string) {
     const file = resolve(this.directory(id), "follow.baseline.json");
-    writeFileSync(`${file}.tmp`, JSON.stringify({ repositoryId, revision }));
+    writeFileSync(`${file}.tmp`, JSON.stringify({ sourceId, revision }));
     renameSync(`${file}.tmp`, file);
   }
   forgetFollowBaseline(id: string) {

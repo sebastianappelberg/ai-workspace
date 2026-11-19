@@ -92,7 +92,7 @@ export interface Resource extends Entity {
   sessionId?: string;
   pendingSession?: {
     requestId: string;
-    repositoryId?: string;
+    sourceId?: string;
     model?: unknown;
     origin?: HostOrigin;
   };

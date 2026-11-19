@@ -194,10 +194,11 @@ test("project creation provisions a private README repository with main without 
     );
     await f.run();
     assert.equal(f.project(p.id).repositoryCreation?.status, "succeeded");
-    assert.deepEqual(f.project(p.id).repositories, [
+    assert.deepEqual(f.project(p.id).sources, [
       {
         id: "10",
         name: "fixture-owner/orchard",
+        profile: "git_source",
         remote: "https://github.com/fixture-owner/orchard",
       },
     ]);
@@ -238,10 +239,11 @@ test("project input is validated atomically and disconnected accounts create no 
         ],
       },
       {
-        repositories: [
+        sources: [
           {
             id: "old",
             name: "owner/repo",
+            profile: "git_source",
             remote: "https://github.com/owner/repo",
           },
         ],
@@ -276,11 +278,16 @@ test("project input is validated atomically and disconnected accounts create no 
     );
     const existing = await f.owner("/api/projects", {
       name: "Existing",
-      repositories: [
-        { id: "repo", name: "a/b", remote: "https://github.com/a/b" },
+      sources: [
+        {
+          id: "repo",
+          name: "a/b",
+          profile: "git_source",
+          remote: "https://github.com/a/b",
+        },
       ],
     });
-    assert.equal(existing.body.repositories[0].name, "a/b");
+    assert.equal(existing.body.sources[0].name, "a/b");
   } finally {
     f.store.close();
   }
@@ -349,10 +356,7 @@ test("public creation reports GitHub permission failures and retries with correc
       202,
     );
     await f.run();
-    assert.equal(
-      f.project(p.id).repositories[0].name,
-      "fixture-owner/new-name",
-    );
+    assert.equal(f.project(p.id).sources[0].name, "fixture-owner/new-name");
     assert.equal(f.project(p.id).repositoryCreation?.status, "succeeded");
     assert.equal(f.store.list("projects").length, 1);
   } finally {
@@ -392,10 +396,11 @@ test("a same-name existing repository is never silently adopted", async () => {
         await f.owner(
           `/api/projects/${p.id}`,
           {
-            repositories: [
+            sources: [
               {
                 id: "old",
                 name: "fixture-owner/orchard",
+                profile: "git_source",
                 remote: "https://github.com/fixture-owner/orchard",
               },
             ],

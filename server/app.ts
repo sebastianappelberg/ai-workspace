@@ -651,7 +651,7 @@ export function createApp(
     const b = z
       .object({
         projectId: idSchema,
-        repositoryId: idSchema.optional(),
+        sourceId: idSchema.optional(),
         prompt: z.string().trim().min(1).max(100_000),
         model: modelSchema.optional(),
         readOnly: z.boolean().optional(),
@@ -1654,7 +1654,7 @@ export function createApp(
   // The repository remembers its default branch for labels and later merges.
   function learnDefaultBranch(s: Session, branch: string, current: boolean) {
     const p = store.require("projects", s.projectId);
-    const repository = p.repositories.find((r) => r.id === s.repositoryId);
+    const repository = p.sources.find((r) => r.id === s.sourceId);
     if (
       !repository ||
       repository.defaultBranch === branch ||
@@ -1663,7 +1663,7 @@ export function createApp(
       return;
     store.put("projects", {
       ...p,
-      repositories: p.repositories.map((r) =>
+      sources: p.sources.map((r) =>
         r === repository ? { ...r, defaultBranch: branch } : r,
       ),
     });
@@ -1859,7 +1859,7 @@ export function createApp(
   worker("sourceAccess", async (b, projectId) => {
     const p = store.get("projects", projectId);
     ensure(
-      p?.repositories.some((r) => r.id === b.sourceId),
+      p?.sources.some((r) => r.id === b.sourceId),
       "The project has no such source",
       404,
     );

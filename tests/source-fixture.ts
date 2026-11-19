@@ -10,7 +10,7 @@ import type { Project } from "../shared/types.ts";
 
 export const sourceFor = (
   runtime: Runtime,
-  project: Pick<Project, "id" | "repositories">,
+  project: Pick<Project, "id" | "sources">,
   sourceId: string | undefined = "repo",
   token?: string,
 ): SourceTransport | undefined =>

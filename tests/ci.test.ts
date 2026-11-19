@@ -721,13 +721,18 @@ function draftTarget() {
   const domain = new Domain(new Store());
   const store = configured(domain.store);
   const project = domain.createProject("owner", "App");
-  project.repositories = [
-    { id: "repo", name: repo, remote: `https://github.com/${repo}` },
+  project.sources = [
+    {
+      id: "repo",
+      name: repo,
+      profile: "git_source",
+      remote: `https://github.com/${repo}`,
+    },
   ];
   store.put("projects", project);
   const session = domain.createSession("owner", {
     projectId: project.id,
-    repositoryId: "repo",
+    sourceId: "repo",
     prompt: "Discuss",
     requestId: "one",
   });
@@ -762,13 +767,18 @@ function mergedMain() {
   const domain = new Domain(new Store());
   const store = configured(domain.store);
   const project = domain.createProject("owner", "App");
-  project.repositories = [
-    { id: "repo", name: repo, remote: `https://github.com/${repo}` },
+  project.sources = [
+    {
+      id: "repo",
+      name: repo,
+      profile: "git_source",
+      remote: `https://github.com/${repo}`,
+    },
   ];
   store.put("projects", project);
   const session = domain.createSession("owner", {
     projectId: project.id,
-    repositoryId: "repo",
+    sourceId: "repo",
     prompt: "Release workflow setup",
     requestId: "one",
   });

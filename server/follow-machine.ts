@@ -47,9 +47,9 @@ export interface PolicyInput {
     Execution,
     "kind" | "editable" | "deliveryId" | "reviewAndFix"
   >;
-  session: Pick<Session, "readOnly" | "repositoryId"> &
+  session: Pick<Session, "readOnly" | "sourceId"> &
     Partial<Pick<Session, "writer">>;
-  project: Pick<Project, "scope" | "repositories" | "definition">;
+  project: Pick<Project, "scope" | "sources" | "definition">;
   /** The session's latest delivery that is neither merged nor closed. */
   delivery?: Pick<Delivery, "mode" | "status">;
   environment: Pick<
@@ -86,7 +86,7 @@ export function followPolicy(input: PolicyInput): FollowJob {
   });
   if (p.scope === "workspace")
     return skip("Workspace sessions have no repository");
-  if (!s.repositoryId || !p.repositories.some((r) => r.id === s.repositoryId))
+  if (!s.sourceId || !p.sources.some((r) => r.id === s.sourceId))
     return skip("The session has no repository");
   // Under manual control (or while handing it back) the owner is editing,
   // and a publication writes exact code: neither the code nor the
@@ -206,7 +206,7 @@ export function gitPlan(f: GitFacts): GitPlan {
 
 /** What the worker reports after a safe point. */
 export interface FollowOutcome {
-  repositoryId: string;
+  sourceId: string;
   branch: string;
   status: UpstreamStatus;
   /** The default-branch commit observed upstream. */
@@ -235,13 +235,13 @@ export function afterFollow(
   previous: Upstream | undefined,
   o: FollowOutcome,
 ): { upstream: Upstream; invalidate: boolean } {
-  const same = previous?.repositoryId === o.repositoryId ? previous : undefined;
+  const same = previous?.sourceId === o.sourceId ? previous : undefined;
   const failed = o.status === "failed";
   const failures = failed
     ? (same?.failedRevision === o.seenRevision ? (same?.failures ?? 0) : 0) + 1
     : undefined;
   const upstream: Upstream = {
-    repositoryId: o.repositoryId,
+    sourceId: o.sourceId,
     branch: o.branch,
     status: o.status,
     checkedAt: o.at,

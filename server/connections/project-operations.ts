@@ -117,7 +117,7 @@ export const probeSchema = z.object({
 });
 export const makeOperableSchema = z.object({
   baseUrl: contractUrl.optional(),
-  repositoryId: z.string().optional(),
+  sourceId: z.string().optional(),
   requestId: z.string().min(1).max(100),
   /** For an app already connected: what to add. Without it, the first missing. */
   adding: z.enum(["logs", "queues", "operations"]).optional(),
@@ -510,7 +510,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     try {
       const s = sessions.start(c.ownerId, {
         projectId,
-        repositoryId: pending.repositoryId,
+        sourceId: pending.sourceId,
         prompt:
           adding === "logs"
             ? addLogsPrompt({ projectName: p.name, baseUrl: c.baseUrl })
@@ -559,15 +559,14 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     const p = operable(owner, projectId);
     const b = makeOperableSchema.parse(input);
     ensure(
-      p.repositories.length > 0,
+      p.sources.length > 0,
       "Connect a repository first: this adds code to the app",
       409,
     );
-    const repositoryId =
-      b.repositoryId ??
-      (p.repositories.length === 1 ? p.repositories[0].id : undefined);
+    const sourceId =
+      b.sourceId ?? (p.sources.length === 1 ? p.sources[0].id : undefined);
     ensure(
-      repositoryId && p.repositories.some((r) => r.id === repositoryId),
+      sourceId && p.sources.some((r) => r.id === sourceId),
       "Select a repository",
     );
     return storage.dedupe(`make-operable:${projectId}`, b.requestId, () => {
@@ -610,7 +609,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
               ...open,
               pendingSession: {
                 requestId: b.requestId,
-                repositoryId,
+                sourceId,
                 ...(input.model !== undefined && { model: input.model }),
                 ...(input.origin && { origin: input.origin }),
               },
@@ -635,7 +634,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
         checks: {},
         pendingSession: {
           requestId: b.requestId,
-          repositoryId,
+          sourceId,
           ...(input.model !== undefined && { model: input.model }),
           ...(input.origin && { origin: input.origin }),
         },

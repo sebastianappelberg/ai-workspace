@@ -85,8 +85,13 @@ async function fixture() {
     name: "Test",
     instructions: "",
     documents: [],
-    repositories: [
-      { id: "repo", name: "owner/test", remote: pathToFileURL(remote).href },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/test",
+        profile: "git_source",
+        remote: pathToFileURL(remote).href,
+      },
     ],
     definition,
     lastInteractionAt: new Date().toISOString(),
@@ -106,7 +111,7 @@ async function fixture() {
     ...entity("session"),
     ownerId: "owner",
     projectId: project.id,
-    repositoryId: "repo",
+    sourceId: "repo",
     title: "Feature",
     status: "working",
     model: { harness: "codex", model: "test", effort: "high" },
@@ -211,7 +216,7 @@ test("a session without its own changes moves to the new main, checkpointed, wit
     const again = await f.follow({}, "turn", {
       ...f.environment(),
       upstream: {
-        repositoryId: "repo",
+        sourceId: "repo",
         branch: "main",
         status: "current",
         revision: M,
@@ -334,7 +339,7 @@ test("a held session observes main without moving; an unreachable remote never f
       } as Job),
       /draft pull request is open/,
     );
-    f.project.repositories[0].remote = pathToFileURL(
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     forgetRemoteHeads();
@@ -363,10 +368,10 @@ test("an unchanged main is not fetched again, and sessions fetch through the sha
     const fetches = () => calls.filter((a) => a.includes("fetch"));
     assert.ok(
       fetches().some((a) =>
-        a.includes(f.runtime.mirror(f.project.repositories[0].remote)),
+        a.includes(f.runtime.mirror(f.project.sources[0].remote)),
       ),
     );
-    assert.ok(existsSync(f.runtime.mirror(f.project.repositories[0].remote)));
+    assert.ok(existsSync(f.runtime.mirror(f.project.sources[0].remote)));
     calls.length = 0;
     // The cached ls-remote answer and the commit already present: no network at all.
     await f.follow();
@@ -463,7 +468,7 @@ test("an untuned session adopts the project's definition before the first prepar
     const r = await followMain(
       f.runtime,
       target,
-      sourceFor(f.runtime, target.project, target.session.repositoryId),
+      sourceFor(f.runtime, target.project, target.session.sourceId),
       { point: "turn" },
     );
     assert.deepEqual(r.report?.definition, {
@@ -611,14 +616,14 @@ test("a draft PR's resolving step finishes the pending update without reading th
     await f.edit("code.txt", "ours\n");
     const M = await f.upstream("code.txt", "theirs\n");
     await f.follow();
-    f.project.repositories[0].remote = pathToFileURL(
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     forgetRemoteHeads();
     const env = {
       ...f.environment(),
       upstream: {
-        repositoryId: "repo",
+        sourceId: "repo",
         branch: "main",
         status: "conflicted" as const,
         seenRevision: M,
@@ -923,8 +928,8 @@ test("resuming an interrupted replay recovers locally even when GitHub is unreac
       before: own.revision,
       oldBase,
     };
-    const remote = f.project.repositories[0].remote;
-    f.project.repositories[0].remote = pathToFileURL(
+    const remote = f.project.sources[0].remote;
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     forgetRemoteHeads();
@@ -934,7 +939,7 @@ test("resuming an interrupted replay recovers locally even when GitHub is unreac
     assert.equal(f.read("feature.txt"), "feature\n");
     assert.equal(f.runtime.state("session")!.baseRevision, oldBase);
     // Once GitHub answers again, the next safe point rebases as usual.
-    f.project.repositories[0].remote = remote;
+    f.project.sources[0].remote = remote;
     forgetRemoteHeads();
     const up = await f.follow();
     assert.equal(up.report?.status, "current", JSON.stringify(up.report));
@@ -952,7 +957,7 @@ test("a new turn claims conflicts an earlier turn left even while GitHub is unre
     const M = await f.upstream("code.txt", "theirs\n");
     const first = await f.follow();
     assert.equal(first.report?.status, "conflicted");
-    f.project.repositories[0].remote = pathToFileURL(
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     forgetRemoteHeads();
@@ -1163,8 +1168,8 @@ test("a turn that couldn't reach GitHub keeps the agent's baseline, so the next 
     assert.equal(await f.head(), A);
     assert.equal(upstream.reportedRevision, f.base);
     // GitHub is unreachable for the next turn.
-    const remote = f.project.repositories[0].remote;
-    f.project.repositories[0].remote = pathToFileURL(
+    const remote = f.project.sources[0].remote;
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     forgetRemoteHeads();
@@ -1174,7 +1179,7 @@ test("a turn that couldn't reach GitHub keeps the agent's baseline, so the next 
     upstream = afterFollow(upstream, outage.report!).upstream;
     assert.equal(upstream.reportedRevision, f.base);
     // Once it answers, the turn is told about the commit the wake took.
-    f.project.repositories[0].remote = remote;
+    f.project.sources[0].remote = remote;
     forgetRemoteHeads();
     const turn = await f.follow({}, "turn", { ...f.environment(), upstream });
     assert.equal(turn.main?.commits, 1, JSON.stringify(turn.main));
@@ -2143,7 +2148,7 @@ test("taking manual control through the application recovers an unfinished updat
       // The owner edits the session's own work, never a half-applied update.
       assert.equal(f.read("feature.txt"), "mine\n", at);
       const environment = c.store.require("environments", "session");
-      assert.equal(environment.upstream?.repositoryId, "repo", at);
+      assert.equal(environment.upstream?.sourceId, "repo", at);
       const labels = c.store
         .all("checkpoints", { sessionId: "session" })
         .map((cp) => cp.label);
@@ -2220,7 +2225,7 @@ test("a delivery step that doesn't follow still restores work an interrupted rep
     const policy = recoveryFollow(f.runtime, { id: "session" }, skip);
     assert.deepEqual(policy, { code: "resolve", conflicts: "resolve" });
     // The remote is unreachable: recovery is local only.
-    f.project.repositories[0].remote = pathToFileURL(
+    f.project.sources[0].remote = pathToFileURL(
       resolve(f.root, "missing.git"),
     ).href;
     await f.follow(policy!);

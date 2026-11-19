@@ -137,10 +137,11 @@ function fixture(t: TestContext, store = new Store()) {
     project = domain.createProject(owner, "Shop");
     store.put("projects", {
       ...project,
-      repositories: [
+      sources: [
         {
           id: "repo",
           name: "owner/shop",
+          profile: "git_source",
           remote: "https://github.com/owner/shop",
         },
       ],

@@ -60,6 +60,7 @@ import type {
   Model,
   Origin,
   Project,
+  ProjectSource,
   Session,
   Tables,
   TurnMode,
@@ -126,7 +127,7 @@ const projectSummary = (p: Project) => ({
   name: p.name,
   ...(p.scope && { scope: p.scope }),
   archived: !!p.archivedAt,
-  repositories: p.repositories.map((r) => ({ id: r.id, name: r.name })),
+  sources: p.sources.map((r) => ({ id: r.id, name: r.name })),
   instructions: clip(p.instructions, 300),
   documents: p.documents.map((d) => ({ id: d.id, name: d.name })),
   allowContainerEngine: !!p.allowContainerEngine,
@@ -153,7 +154,8 @@ const sessionSummary = (s: Session) => ({
 });
 const sessionInput = z.object({ sessionId: idSchema }).strict();
 const projectInput = z.object({ projectId: idSchema }).strict();
-const repositoryInput = z
+/** A Git source: a GitHub repository by URL or owner/name. */
+const sourceInput = z
   .object({
     id: idSchema.optional(),
     remote: z.string().trim().min(1).max(300),
@@ -258,8 +260,8 @@ export function createWorkspace(
   }
   const docs = (p: Project) =>
     p.documents.map((d) => ({ id: d.id, name: d.name, content: d.content }));
-  const repos = (p: Project) =>
-    p.repositories.map((r) => ({ id: r.id, name: r.name, remote: r.remote }));
+  const sourcesOf = (p: Project) =>
+    p.sources.map((r) => ({ id: r.id, name: r.name, remote: r.remote }));
   // The values undo compares, read the same way the action recorded them.
   function current(owner: string, applied: Applied) {
     if (applied.kind === "settings")
@@ -276,7 +278,7 @@ export function createWorkspace(
     return {
       ...p,
       documents: docs(p),
-      repositories: repos(p),
+      sources: sourcesOf(p),
       archived: !!p.archivedAt,
     };
   }
@@ -304,9 +306,10 @@ export function createWorkspace(
       ? { ...ctx.origin, via }
       : { kind: "workspace", ...via };
   }
-  function repository(
+  /** A source as the tools take it, matched to the project's by id or remote. */
+  function sourceFields(
     p: Project | undefined,
-    r: z.infer<typeof repositoryInput>,
+    r: z.infer<typeof sourceInput>,
   ) {
     let url = r.remote.replace(/\.git$/, "");
     if (!url.startsWith("https://github.com/"))
@@ -317,10 +320,14 @@ export function createWorkspace(
       `Use a GitHub URL or owner/repository: ${r.remote}`,
     );
     const known =
-      p?.repositories.find((x) => x.id === r.id) ??
-      p?.repositories.find((x) => x.remote === url);
+      p?.sources.find((x) => x.id === r.id) ??
+      p?.sources.find((x) => x.remote === url);
     return { id: known?.id ?? r.id ?? randomUUID(), name, remote: url };
   }
+  const gitSource = (
+    p: Project | undefined,
+    r: z.infer<typeof sourceInput>,
+  ): ProjectSource => ({ ...sourceFields(p, r), profile: "git_source" });
   function document(p: Project, d: z.infer<typeof documentInput>) {
     const known =
       p.documents.find((x) => x.id === d.id) ??
@@ -338,7 +345,7 @@ export function createWorkspace(
       name: z.string().trim().min(1).max(100).optional(),
       instructions: z.string().max(100_000).optional(),
       documents: z.array(documentInput).max(100).optional(),
-      repositories: z.array(repositoryInput).max(30).optional(),
+      sources: z.array(sourceInput).max(30).optional(),
       definition: definitionSchema.optional(),
     })
     .strict();
@@ -480,13 +487,13 @@ export function createWorkspace(
           name: z.string().trim().min(1).max(100),
           instructions: z.string().max(100_000).optional(),
           documents: z.array(documentInput).max(100).optional(),
-          repositories: z.array(repositoryInput).max(30).optional(),
+          sources: z.array(sourceInput).max(30).optional(),
           definition: definitionSchema.optional(),
           newRepository: newRepositorySchema.optional(),
         })
         .strict()
         .refine(
-          (b) => !b.newRepository || !b.repositories?.length,
+          (b) => !b.newRepository || !b.sources?.length,
           "Creating a repository cannot also select existing repositories",
         ),
       // Applied the way the owner's dialog creates a project, so a new
@@ -501,10 +508,8 @@ export function createWorkspace(
               document({ documents: [] } as unknown as Project, d),
             ),
           }),
-          ...(b.repositories && {
-            repositories: b.repositories.map((r: any) =>
-              repository(undefined, r),
-            ),
+          ...(b.sources && {
+            sources: b.sources.map((r: any) => gitSource(undefined, r)),
           }),
         });
         const repo = p.repositoryCreation;
@@ -531,7 +536,7 @@ export function createWorkspace(
         const patch = {
           ...fields,
           documents: fields.documents?.map((d: any) => document(p, d)),
-          repositories: fields.repositories?.map((r: any) => repository(p, r)),
+          sources: fields.sources?.map((r: any) => gitSource(p, r)),
         };
         for (const k of Object.keys(patch))
           if ((patch as any)[k] === undefined) delete (patch as any)[k];
@@ -572,7 +577,7 @@ export function createWorkspace(
         .object({
           projectId: idSchema,
           baseUrl: z.string().max(500).optional(),
-          repositoryId: idSchema.optional(),
+          sourceId: idSchema.optional(),
           adding: z.enum(["logs", "queues", "operations"]).optional(),
           model: modelSchema.optional(),
           followUp: z.boolean().optional(),
@@ -582,7 +587,7 @@ export function createWorkspace(
         const p = project(owner, b.projectId);
         const c = actions.operations.makeOperable(owner, p.id, {
           baseUrl: b.baseUrl,
-          repositoryId: b.repositoryId,
+          sourceId: b.sourceId,
           adding: b.adding,
           model: delegatedModel(ctx, b.model),
           requestId: randomUUID(),
@@ -768,7 +773,7 @@ export function createWorkspace(
       schema: z
         .object({
           projectId: idSchema,
-          repositoryId: idSchema.optional(),
+          sourceId: idSchema.optional(),
           prompt: z.string().trim().min(1).max(100_000),
           mode: z.enum(["plan", "build"]).optional(),
           model: modelSchema.optional(),
@@ -781,7 +786,7 @@ export function createWorkspace(
         const mode = b.mode ?? "plan";
         const s = domain.createSession(owner, {
           projectId: p.id,
-          repositoryId: b.repositoryId,
+          sourceId: b.sourceId,
           prompt: b.prompt,
           model: delegatedModel(ctx, b.model),
           mode,
@@ -1250,8 +1255,8 @@ export function createWorkspace(
             return value;
           }),
         }),
-        ...(b.repositories && {
-          repositories: b.repositories.map((r) => repository(p, r)),
+        ...(b.sources && {
+          sources: b.sources.map((r) => sourceFields(p, r)),
         }),
         ...((b.definition || removeDefinitionFields?.length) && {
           definition: definitionSchema.parse(definition),
@@ -1271,9 +1276,7 @@ export function createWorkspace(
           );
           return value;
         }),
-        repositories: (b.repositories ?? []).map((r: any) =>
-          repository(undefined, r),
-        ),
+        sources: (b.sources ?? []).map((r: any) => sourceFields(undefined, r)),
         definition: b.definition ?? defaultDefinition(),
       };
     if (action === "update_settings" && b.providers)
@@ -1889,8 +1892,8 @@ export function createWorkspace(
     );
     const p = domain.project(op.input.projectId as string, ws.ownerId);
     ensure(
-      p.repositories.some(
-        (r) => r.id === op.input.repositoryId && r.remote === op.input.remote,
+      p.sources.some(
+        (r) => r.id === op.input.sourceId && r.remote === op.input.remote,
       ) && op.input.connectionKey === connectionKey(),
       "Source configuration or GitHub connection changed; prepare a new read",
       409,
@@ -1909,7 +1912,7 @@ export function createWorkspace(
     if (action === "repo_prepare") {
       const b = repositoryPrepareSchema.parse(raw),
         p = domain.project(b.source.projectId, ws.ownerId);
-      const r = p.repositories.find((r) => r.id === b.source.repositoryId);
+      const r = p.sources.find((r) => r.id === b.source.sourceId);
       ensure(r, "Repository does not belong to this project", 404);
       const input = {
           ...b.source,
@@ -1961,7 +1964,7 @@ export function createWorkspace(
             readId: op.id,
             provenance: {
               projectId: snapshot.projectId,
-              repositoryId: snapshot.repositoryId,
+              sourceId: snapshot.sourceId,
               commitSha: snapshot.commitSha,
               rootTreeSha: snapshot.rootTreeSha,
               fetchedAt: snapshot.fetchedAt,
@@ -1992,7 +1995,7 @@ export function createWorkspace(
         identity = {
           projectId: target.projectId,
           sessionId: target.id,
-          repositoryId: target.repositoryId,
+          sourceId: target.sourceId,
         };
       } else {
         const { op, p } = readOperation(ws, source.readId);
@@ -2011,7 +2014,7 @@ export function createWorkspace(
           fetchedAt: snapshot.fetchedAt,
           readId: op.id,
         };
-        identity = { projectId: p.id, repositoryId: snapshot.repositoryId };
+        identity = { projectId: p.id, sourceId: snapshot.sourceId };
       }
       const value = await actions.call(target, "repositoryInspect", {
         source: workerSource,
@@ -2024,7 +2027,7 @@ export function createWorkspace(
         ...value,
         provenance: { ...(value.provenance as object), ...identity },
       };
-      title = `${action} ${String(identity.sessionId ?? identity.repositoryId)} ${query.path}`;
+      title = `${action} ${String(identity.sessionId ?? identity.sourceId)} ${query.path}`;
     }
     const safe = redactDeep(result) as Record<string, unknown>;
     if (canonicalJson(safe) !== canonicalJson(result)) safe.redacted = true;
@@ -2236,7 +2239,7 @@ export function createWorkspace(
           version: d.version,
           content: clip(d.content, 20_000),
         })),
-        repositories: repos(p),
+        sources: sourcesOf(p),
         definition: redactDeep(p.definition),
       };
     },
@@ -2252,7 +2255,7 @@ export function createWorkspace(
       return {
         session: {
           ...sessionSummary(s),
-          repositoryId: s.repositoryId,
+          sourceId: s.sourceId,
           contextDocumentIds: s.contextDocumentIds,
         },
         project: { id: p.id, name: p.name },
@@ -2547,7 +2550,7 @@ export function createWorkspace(
           ...r,
           description: r.description && clip(r.description, 300),
           projects: projects
-            .filter((p) => p.repositories.some((x) => x.remote === r.remote))
+            .filter((p) => p.sources.some((x) => x.remote === r.remote))
             .map((p) => ({ id: p.id, name: p.name })),
         })),
       };

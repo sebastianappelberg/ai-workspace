@@ -101,6 +101,21 @@ export interface ProjectData {
   savedAt?: string;
   savedFrom?: string;
 }
+/**
+ * Where a project's files come from, by profile. A Git source is a GitHub
+ * repository, cloned and pushed directly; the UI calls it a repository.
+ */
+export interface ProjectSource {
+  id: string;
+  name: string;
+  profile: "git_source";
+  remote: string;
+  /**
+   * The remote's default branch, which main merges integrate and push to.
+   * Learned when a merge resolves it; absent until then ("main" is shown).
+   */
+  defaultBranch?: string;
+}
 export interface Project extends Entity {
   ownerId: string;
   name: string;
@@ -111,16 +126,8 @@ export interface Project extends Entity {
   scope?: "workspace";
   instructions: string;
   documents: { id: string; name: string; content: string; version: number }[];
-  repositories: {
-    id: string;
-    remote: string;
-    name: string;
-    /**
-     * The remote's default branch, which main merges integrate and push to.
-     * Learned when a merge resolves it; absent until then ("main" is shown).
-     */
-    defaultBranch?: string;
-  }[];
+  /** Where the project's code comes from; a session works on one of them. */
+  sources: ProjectSource[];
   /** Owner-requested GitHub provisioning, independent of development sessions. */
   repositoryCreation?: RepositoryCreationState;
   definition: EnvironmentDefinition;
@@ -140,7 +147,7 @@ export type SessionStatus =
 export interface Session extends Entity {
   ownerId: string;
   projectId: string;
-  repositoryId?: string;
+  sourceId?: string;
   title: string;
   /** The worker is still to name the session after its opening request. */
   titlePending?: boolean;
@@ -295,7 +302,7 @@ export type StartupTiming = z.infer<typeof startupTimingSchema>;
  * The application records what the worker reported at the last safe point.
  */
 export interface Upstream {
-  repositoryId: string;
+  sourceId: string;
   /** The resolved default branch (main, master, ...). */
   branch: string;
   /** The default-branch commit the session is based on. */
@@ -1129,11 +1136,10 @@ export const workspaceDefinition = (): EnvironmentDefinition => ({
  * branch, else the repository's learned default branch, else "main".
  */
 export const baseBranch = (
-  project: Pick<Project, "repositories">,
-  session: Pick<Session, "repositoryId">,
+  project: Pick<Project, "sources">,
+  session: Pick<Session, "sourceId">,
   delivery?: Pick<Delivery, "baseBranch">,
 ) =>
   delivery?.baseBranch ??
-  project.repositories?.find((r) => r.id === session.repositoryId)
-    ?.defaultBranch ??
+  project.sources?.find((r) => r.id === session.sourceId)?.defaultBranch ??
   "main";

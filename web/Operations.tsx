@@ -337,14 +337,14 @@ function MakeOperable({
   adding?: "logs" | "queues" | "operations";
   start: (body: {
     baseUrl?: string;
-    repositoryId?: string;
+    sourceId?: string;
     requestId: string;
     adding?: "logs" | "queues" | "operations";
   }) => Promise<void>;
   cancel: () => void;
 }) {
   const [baseUrl, setBaseUrl] = useState(""),
-    [repositoryId, setRepositoryId] = useState(project.repositories[0]?.id),
+    [sourceId, setSourceId] = useState(project.sources[0]?.id),
     [requestId] = useState(() => crypto.randomUUID());
   return (
     <form
@@ -353,7 +353,7 @@ function MakeOperable({
         event.preventDefault();
         void start({
           ...(baseUrl.trim() && { baseUrl: baseUrl.trim() }),
-          repositoryId,
+          sourceId,
           requestId,
           ...(adding && { adding }),
         });
@@ -398,14 +398,14 @@ function MakeOperable({
           </label>
         </>
       )}
-      {project.repositories.length > 1 && (
+      {project.sources.length > 1 && (
         <label>
           Repository
           <select
-            value={repositoryId}
-            onChange={(event) => setRepositoryId(event.target.value)}
+            value={sourceId}
+            onChange={(event) => setSourceId(event.target.value)}
           >
-            {project.repositories.map((r) => (
+            {project.sources.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.name}
               </option>
@@ -1088,7 +1088,7 @@ export function Operations({
                 {canAddLogs && (
                   <button
                     type="button"
-                    disabled={!project.repositories.length}
+                    disabled={!project.sources.length}
                     onClick={() => setAdding("logs")}
                   >
                     Add logs
@@ -1097,7 +1097,7 @@ export function Operations({
                 {canAddQueues && (
                   <button
                     type="button"
-                    disabled={!project.repositories.length}
+                    disabled={!project.sources.length}
                     onClick={() => setAdding("queues")}
                   >
                     Add queues
@@ -1106,7 +1106,7 @@ export function Operations({
                 {canAddOperations && (
                   <button
                     type="button"
-                    disabled={!project.repositories.length}
+                    disabled={!project.sources.length}
                     onClick={() => setAdding("operations")}
                   >
                     Add actions
@@ -1115,9 +1115,9 @@ export function Operations({
                 {!app && (
                   <button
                     type="button"
-                    disabled={!project.repositories.length}
+                    disabled={!project.sources.length}
                     title={
-                      project.repositories.length
+                      project.sources.length
                         ? undefined
                         : "Connect a repository first"
                     }

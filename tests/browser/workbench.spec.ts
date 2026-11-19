@@ -477,10 +477,11 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
   await request.patch(`/api/projects/${project.id}`, {
     headers,
     data: {
-      repositories: [
+      sources: [
         {
           id: "repo",
           name: "fixture/app",
+          profile: "git_source",
           remote: "https://github.com/fixture/app",
         },
       ],
@@ -492,7 +493,7 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
         headers,
         data: {
           projectId: project.id,
-          repositoryId: "repo",
+          sourceId: "repo",
           prompt: legacy ? "Stuck repair" : "Interrupted repair",
           requestId: `interrupted-${legacy}`,
         },
@@ -598,10 +599,11 @@ test("Retry merge repairs the findings the last review left open, after the auto
   await request.patch(`/api/projects/${project.id}`, {
     headers,
     data: {
-      repositories: [
+      sources: [
         {
           id: "repo",
           name: "fixture/app",
+          profile: "git_source",
           remote: "https://github.com/fixture/app",
         },
       ],
@@ -612,7 +614,7 @@ test("Retry merge repairs the findings the last review left open, after the auto
       headers,
       data: {
         projectId: project.id,
-        repositoryId: "repo",
+        sourceId: "repo",
         prompt: "Retry with open findings",
         requestId: "retry-findings",
       },
@@ -720,10 +722,11 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
   await request.patch(`/api/projects/${project.id}`, {
     headers,
     data: {
-      repositories: [
+      sources: [
         {
           id: "repo",
           name: "fixture/app",
+          profile: "git_source",
           remote: "https://github.com/fixture/app",
         },
       ],
@@ -734,7 +737,7 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
       headers,
       data: {
         projectId: project.id,
-        repositoryId: "repo",
+        sourceId: "repo",
         prompt: "Stop and retry",
         requestId: "stopped-merge",
       },
@@ -835,10 +838,11 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
   const configured = await request.patch(`/api/projects/${project.id}`, {
     headers,
     data: {
-      repositories: [
+      sources: [
         {
           id: "repo",
           name: "fixture/app",
+          profile: "git_source",
           remote: "https://github.com/fixture/app",
         },
       ],
@@ -851,7 +855,7 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
         headers,
         data: {
           projectId: project.id,
-          repositoryId: "repo",
+          sourceId: "repo",
           prompt: conflict ? "Resolve main conflict" : "Merge reviewed changes",
           requestId: `main-${conflict}`,
         },
@@ -1326,10 +1330,11 @@ test("a connected GitHub account's repositories create a project from the keyboa
   await request.patch(`/api/projects/${site.id}`, {
     headers,
     data: {
-      repositories: [
+      sources: [
         {
           id: "site",
           name: "fixture-owner/website",
+          profile: "git_source",
           remote: "https://github.com/fixture-owner/website",
         },
       ],
@@ -6435,7 +6440,7 @@ test("new repository errors retain fields and retry the same project after reope
     );
     expect(matching).toHaveLength(1);
     expect(matching[0].id).toBe(before.id);
-    expect(matching[0].repositories[0].name).toBe(
+    expect(matching[0].sources[0].name).toBe(
       "fixture-owner/recovered-repository",
     );
   } finally {
@@ -7010,10 +7015,11 @@ test.describe("keyboard", () => {
     await request.patch(`/api/projects/${project.id}`, {
       headers,
       data: {
-        repositories: [
+        sources: [
           {
             id: "repo",
             name: "fixture/app",
+            profile: "git_source",
             remote: "https://github.com/fixture/app",
           },
         ],
@@ -7024,7 +7030,7 @@ test.describe("keyboard", () => {
         headers,
         data: {
           projectId: project.id,
-          repositoryId: "repo",
+          sourceId: "repo",
           prompt: "Merge from the keyboard",
           requestId: "merge-key",
         },
@@ -7192,10 +7198,11 @@ test("operations logs: read, search, follow live and stay honest through an outa
       headers,
       data: {
         name: "Logbook",
-        repositories: [
+        sources: [
           {
             id: "logbook",
             name: "acme/logbook",
+            profile: "git_source",
             remote: "https://github.com/acme/logbook",
           },
         ],
@@ -7437,10 +7444,11 @@ test("operations shows a project's production health, with no token anywhere", a
       headers,
       data: {
         name: "Almanac",
-        repositories: [
+        sources: [
           {
             id: "almanac",
             name: "acme/almanac",
+            profile: "git_source",
             remote: "https://github.com/acme/almanac",
           },
         ],
@@ -7949,7 +7957,7 @@ test("a session that follows main shows where it stands, a quiet timeline line a
       ],
       revision: to,
       upstream: {
-        repositoryId: "repo",
+        sourceId: "repo",
         branch: "main",
         status: "conflicted",
         conflictPaths: ["a.ts", "b.ts"],
@@ -7987,10 +7995,11 @@ test("automation: write one in the editor, Run now, and follow its run in the Ru
     headers,
     data: {
       name: "Greenhouse",
-      repositories: [
+      sources: [
         {
           id: "greenhouse",
           name: "acme/greenhouse",
+          profile: "git_source",
           remote: "https://github.com/acme/greenhouse",
         },
       ],
@@ -8089,10 +8098,11 @@ test("automation: independent default is configured in Settings and inherited by
       headers,
       data: {
         name: "Model inheritance",
-        repositories: [
+        sources: [
           {
             id: "repo",
             name: "acme/models",
+            profile: "git_source",
             remote: "https://github.com/acme/models",
           },
         ],
@@ -8179,10 +8189,11 @@ test("automation: editor overrides persist across reload and clearing restores i
       headers,
       data: {
         name: "Override models",
-        repositories: [
+        sources: [
           {
             id: "repo",
             name: "acme/overrides",
+            profile: "git_source",
             remote: "https://github.com/acme/overrides",
           },
         ],
@@ -8345,10 +8356,11 @@ test("automation: Operations opens in one paint, with room between its sections"
       headers,
       data: {
         name: "Orchard",
-        repositories: [
+        sources: [
           {
             id: "orchard",
             name: "acme/orchard",
+            profile: "git_source",
             remote: "https://github.com/acme/orchard",
           },
         ],
@@ -8455,10 +8467,11 @@ test("automation: renaming one in the editor keeps what its trigger is filtered 
       headers,
       data: {
         name: "Meadow",
-        repositories: [
+        sources: [
           {
             id: "meadow",
             name: "acme/meadow",
+            profile: "git_source",
             remote: "https://github.com/acme/meadow",
           },
         ],

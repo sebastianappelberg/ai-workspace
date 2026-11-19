@@ -60,7 +60,7 @@ if (
   await followMain(
     runtime,
     crash.target,
-    sourceFor(runtime, crash.target.project, crash.target.session.repositoryId),
+    sourceFor(runtime, crash.target.project, crash.target.session.sourceId),
     { point: "turn" },
   );
   // Reaching here means the crash point never came.

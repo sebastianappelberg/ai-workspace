@@ -172,9 +172,8 @@ export function createOperations(store: Store, domain: Domain) {
         if (
           !p ||
           p.ownerId !== s.ownerId ||
-          !p.repositories.some(
-            (r) =>
-              r.id === op.input.repositoryId && r.remote === op.input.remote,
+          !p.sources.some(
+            (r) => r.id === op.input.sourceId && r.remote === op.input.remote,
           )
         ) {
           finish(op, {
@@ -252,7 +251,7 @@ export function createOperations(store: Store, domain: Domain) {
         const result = repositoryReadSnapshotSchema.parse(outcome.result);
         ensure(
           result.projectId === op.input.projectId &&
-            result.repositoryId === op.input.repositoryId &&
+            result.sourceId === op.input.sourceId &&
             result.remote === op.input.remote,
           "Repository read result does not match its source",
           409,

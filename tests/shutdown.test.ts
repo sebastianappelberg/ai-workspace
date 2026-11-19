@@ -365,7 +365,7 @@ describe("stopping services", { concurrency: true }, () => {
           name: "Fixture",
           documents: [],
           instructions: "",
-          repositories: [],
+          sources: [],
           definition,
         },
         artifacts: [],

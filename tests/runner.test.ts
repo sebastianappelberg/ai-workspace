@@ -1093,9 +1093,10 @@ async function liveWorkbench(dataPath?: string) {
     const p = domain.createProject("local-owner", name);
     store.put("projects", {
       ...store.require("projects", p.id),
-      repositories: [
+      sources: [
         {
           id: crypto.randomUUID(),
+          profile: "git_source",
           remote: `acme/${name.toLowerCase()}`,
           name: `acme/${name.toLowerCase()}`,
         },

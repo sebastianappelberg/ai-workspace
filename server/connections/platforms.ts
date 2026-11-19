@@ -348,8 +348,8 @@ export function createPlatformOperations(
     const byRepo = new Map<string, ProjectRef[]>(),
       byHost = new Map<string, ProjectRef[]>();
     for (const p of projects)
-      for (const repo of p.repositories) {
-        const name = githubRepository(repo.remote);
+      for (const source of p.sources) {
+        const name = source.remote && githubRepository(source.remote);
         if (name) byRepo.set(name, [...(byRepo.get(name) ?? []), p]);
       }
     const byId = new Map(projects.map((p) => [p.id, p]));

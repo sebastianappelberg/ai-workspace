@@ -268,7 +268,7 @@ type NewSessionDraft = {
   mode?: TurnMode;
   model?: Model;
   projectId?: string;
-  repositoryId?: string;
+  sourceId?: string;
 };
 const draftKey = "new-session-draft";
 const readDraft = (): NewSessionDraft => {
@@ -285,7 +285,7 @@ type LaunchRequest = {
   prompt: string;
   mode: TurnMode;
   model: Model;
-  repositoryId?: string;
+  sourceId?: string;
 };
 // Sessions the owner viewed, newest first, and the project they last used.
 const recentKey = "recent-sessions",
@@ -1479,7 +1479,7 @@ export default function App() {
           })
         : await api<Session>("/sessions", "POST", {
             projectId: b.projectId,
-            repositoryId: b.repositoryId,
+            sourceId: b.sourceId,
             prompt: b.prompt,
             model: b.model,
             mode: b.mode,
@@ -1487,8 +1487,10 @@ export default function App() {
           }).then((s) => ({ sessionId: s.id }));
       localStorage.removeItem(draftKey);
       localStorage.setItem(lastProjectKey, b.projectId);
-      if (b.repositoryId)
-        localStorage.setItem(`last-repository:${b.projectId}`, b.repositoryId);
+      if (b.sourceId) {
+        localStorage.setItem(`last-source:${b.projectId}`, b.sourceId);
+        localStorage.removeItem(`last-repository:${b.projectId}`);
+      }
       localStorage.setItem(
         `session:${sessionId}`,
         JSON.stringify({ ...defaults, mode: b.mode }),
@@ -2288,7 +2290,7 @@ function useNewSessionDraft(state: State, projectId?: string) {
           state.projects[0]
         )?.id || "",
     ),
-    [chosenRepository, setRepository] = useState(draft.repositoryId),
+    [chosenRepository, setRepository] = useState(draft.sourceId),
     [text, setText] = useState(draft.prompt || ""),
     [chosenMode, setMode] = useState(draft.mode),
     [model, setModel] = useState(
@@ -2296,13 +2298,16 @@ function useNewSessionDraft(state: State, projectId?: string) {
     );
   const target = known(pid);
   const mode = chosenMode ?? defaultMode(!!target?.scope);
-  const repositories = target?.repositories || [];
-  // A project with several repositories starts where the owner last started.
-  const repositoryId = (
+  const repositories = target?.sources || [];
+  // A project with several repositories starts where the owner last started
+  // (saved as last-repository before sources were named so).
+  const sourceId = (
     repositories.find(
       (r) =>
         r.id ===
-        (chosenRepository ?? localStorage.getItem(`last-repository:${pid}`)),
+        (chosenRepository ??
+          localStorage.getItem(`last-source:${pid}`) ??
+          localStorage.getItem(`last-repository:${pid}`)),
     ) || repositories[0]
   )?.id;
   useEffect(() => {
@@ -2314,7 +2319,7 @@ function useNewSessionDraft(state: State, projectId?: string) {
           mode: chosenMode,
           model,
           projectId: pid,
-          repositoryId: chosenRepository,
+          sourceId: chosenRepository,
         }),
       );
     } else localStorage.removeItem(draftKey);
@@ -2331,7 +2336,7 @@ function useNewSessionDraft(state: State, projectId?: string) {
     pick,
     target,
     repositories,
-    repositoryId,
+    sourceId,
     setRepository,
     text,
     setText,
@@ -2369,7 +2374,7 @@ function Launcher({
     pick,
     target,
     repositories,
-    repositoryId,
+    sourceId,
     setRepository,
     text,
     setText,
@@ -2454,7 +2459,7 @@ function Launcher({
         prompt: query,
         mode: chosenMode ?? defaultMode(!!project.scope),
         model,
-        repositoryId: project.id === pid ? repositoryId : undefined,
+        sourceId: project.id === pid ? sourceId : undefined,
       });
     } finally {
       setBusy(false);
@@ -2538,7 +2543,7 @@ function Launcher({
         {repositories.length > 1 && (
           <Select
             aria-label="Repository"
-            value={repositoryId}
+            value={sourceId}
             onChange={(e) => setRepository(e.target.value)}
           >
             {repositories.map((r) => (
@@ -2612,7 +2617,7 @@ function Launcher({
                   <small>
                     {p.scope
                       ? "Every project"
-                      : p.repositories.map((r) => r.name).join(", ") ||
+                      : p.sources.map((r) => r.name).join(", ") ||
                         "No repository connected"}
                   </small>
                 </span>
@@ -2624,7 +2629,7 @@ function Launcher({
                       ? "Workspace sees every project and the session you’re viewing."
                       : [
                           mode === "plan" ? "Plan" : "Build",
-                          repositories.find((r) => r.id === repositoryId)?.name,
+                          repositories.find((r) => r.id === sourceId)?.name,
                         ]
                           .filter(Boolean)
                           .join(" · ")}
@@ -2680,7 +2685,7 @@ function NewSession({
   const {
     target,
     repositories,
-    repositoryId,
+    sourceId,
     setRepository,
     text,
     setText,
@@ -2724,7 +2729,7 @@ function NewSession({
         prompt,
         mode,
         model,
-        repositoryId,
+        sourceId,
       });
     } finally {
       setBusy(false);
@@ -2770,7 +2775,7 @@ function NewSession({
               <label className="new-session-repository">
                 Repository
                 <Select
-                  value={repositoryId}
+                  value={sourceId}
                   onChange={(e) => setRepository(e.target.value)}
                 >
                   {repositories.map((r) => (
@@ -2844,7 +2849,7 @@ function NewSession({
 const projectFields = (p?: Project) => ({
   name: p?.name || "",
   instructions: p?.instructions || "",
-  repos: p?.repositories || [],
+  repos: p?.sources || [],
   definition: JSON.stringify(p?.definition || defaultDefinition(), null, 2),
   docs: p?.documents || [],
   promote: p?.data?.promoteOnMerge ?? false,
@@ -3023,11 +3028,14 @@ function ProjectSetup({
   const usedBy = (remote: string) =>
     projects
       .filter((p) => p.id !== project?.id && !p.scope)
-      .filter((p) => p.repositories.some((r) => r.remote === remote))
+      .filter((p) => p.sources.some((r) => r.remote === remote))
       .map((p) => p.name)
       .join(", ");
   function pick(r: { name: string; remote: string }) {
-    setRepos([...repos, { id: uuid(), name: r.name, remote: r.remote }]);
+    setRepos([
+      ...repos,
+      { id: uuid(), name: r.name, profile: "git_source", remote: r.remote },
+    ]);
     // A new project is named after its first repository unless already named.
     if (!project && !name.trim() && !repos.length)
       setName(r.name.split("/")[1]);
@@ -3076,7 +3084,7 @@ function ProjectSetup({
         : {
             name,
             instructions,
-            repositories:
+            sources:
               repositoryMode === "none" || repositoryMode === "new"
                 ? []
                 : repos,
@@ -6387,10 +6395,9 @@ function Workbench({
                         </details>
                       )}
                       <p className="hint">
-                        {s.repositoryId
-                          ? project.repositories.find(
-                              (r) => r.id === s.repositoryId,
-                            )?.name
+                        {s.sourceId
+                          ? project.sources.find((r) => r.id === s.sourceId)
+                              ?.name
                           : "Workspace without a repository"}
                       </p>
                     </>
@@ -7626,7 +7633,7 @@ function mergeAvailability(view: SessionView, project: Project) {
   const recovery = deliveryRecovery(view);
   const blocked = s.readOnly
     ? "The session is locked read-only"
-    : !s.repositoryId
+    : !s.sourceId
       ? "The session has no repository"
       : mergedToMain(view) === "current"
         ? `Already on ${branch}; make new changes to merge again`

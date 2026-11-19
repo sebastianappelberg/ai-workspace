@@ -66,7 +66,7 @@ export const projectCreateSchema = projectPatch
     newRepository: newRepositorySchema.optional(),
   })
   .refine(
-    (b) => !b.newRepository || (!!b.requestId && !b.repositories?.length),
+    (b) => !b.newRepository || (!!b.requestId && !b.sources?.length),
     "Creating a repository needs a requestId and cannot also select existing repositories",
   );
 export function createActions(
@@ -320,7 +320,7 @@ export function createActions(
   ) {
     const p = domain.project(id, owner);
     ensure(
-      !patch.repositories ||
+      !patch.sources ||
         !p.repositoryCreation ||
         p.repositoryCreation.status === "succeeded",
       "Finish repository setup before changing this project's repositories",
@@ -332,7 +332,7 @@ export function createActions(
     ) as typeof patch;
     // The Workspace has no repository, application or data of its own.
     if (p.scope) {
-      ensure(!b.repositories?.length, "The Workspace holds no repositories");
+      ensure(!b.sources?.length, "The Workspace holds no repositories");
       ensure(
         b.allowContainerEngine === undefined && b.data === undefined,
         "The Workspace has no container engine or project data",
@@ -381,9 +381,9 @@ export function createActions(
         });
       }
       // A repository keeps the default branch a merge learned for its remote.
-      if (b.repositories)
-        b.repositories = b.repositories.map((r) => {
-          const known = p.repositories.find(
+      if (b.sources)
+        b.sources = b.sources.map((r) => {
+          const known = p.sources.find(
             (x) => x.remote === r.remote,
           )?.defaultBranch;
           return known ? { ...r, defaultBranch: known } : r;

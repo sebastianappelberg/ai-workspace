@@ -102,7 +102,7 @@ const access: AccessProvider = async (target, kind) =>
         target.projectId,
       );
 const sourceOf = (target: Pick<DeliveryTarget, "project" | "session">) =>
-  sessionSource(runtime, target.project, target.session.repositoryId, access);
+  sessionSource(runtime, target.project, target.session.sourceId, access);
 // The agent image's PATH, read once: rebuilds keep the same definition.
 let agentPath: Promise<string[]> | undefined;
 // Subscription sign-ins the owner starts in the workspace (server/logins.ts).
@@ -595,8 +595,8 @@ async function deliver(target: DeliveryTarget) {
           // The local launcher updates itself when this was its own origin.
           process.send?.({
             type: "main-published",
-            remote: claimed.project.repositories.find(
-              (r) => r.id === claimed.session.repositoryId,
+            remote: claimed.project.sources.find(
+              (r) => r.id === claimed.session.sourceId,
             )?.remote,
           });
         }

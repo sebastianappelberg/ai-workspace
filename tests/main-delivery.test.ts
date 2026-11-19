@@ -31,12 +31,7 @@ import { configured, model } from "./fixtures.ts";
 
 // The fixture session's repository, with the token Git sees.
 const src = (f: { runtime: Runtime; target: DeliveryTarget }) =>
-  sourceFor(
-    f.runtime,
-    f.target.project,
-    f.target.session.repositoryId,
-    "fixture",
-  );
+  sourceFor(f.runtime, f.target.project, f.target.session.sourceId, "fixture");
 async function fixture(branch = "main") {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-main-"));
   const source = resolve(root, "source"),
@@ -70,8 +65,13 @@ async function fixture(branch = "main") {
     name: "Test",
     instructions: "",
     documents: [],
-    repositories: [
-      { id: "repo", name: "owner/test", remote: pathToFileURL(remote).href },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/test",
+        profile: "git_source" as const,
+        remote: pathToFileURL(remote).href,
+      },
     ],
     definition: { ...defaultDefinition(), ports: [] },
     lastInteractionAt: new Date().toISOString(),
@@ -93,7 +93,7 @@ async function fixture(branch = "main") {
       ...entity("session"),
       ownerId: "owner",
       projectId: project.id,
-      repositoryId: "repo",
+      sourceId: "repo",
       title: "Feature",
       status: "working",
       model: { harness: "codex", model: "test", effort: "high" },
@@ -147,7 +147,7 @@ test("a master-default repository prepares, integrates and publishes on master, 
       "base\n",
     );
     // A stale recorded branch gives way to the remote's actual default.
-    f.target.project.repositories[0].defaultBranch = "main";
+    f.target.project.sources[0].defaultBranch = "main";
     writeFileSync(resolve(f.runtime.repo("session"), "feature.txt"), "new\n");
     await f.runtime.checkpoint("session", "Feature");
     const theirs = await f.upstream("other.txt", "upstream\n");
@@ -351,7 +351,7 @@ test("main is fetched with credentials only through trusted config, never the se
     writeFileSync(
       config,
       readFileSync(config, "utf8") +
-        `[url "${pathToFileURL(decoy).href}"]\n insteadOf = ${f.target.project.repositories[0].remote}\n`,
+        `[url "${pathToFileURL(decoy).href}"]\n insteadOf = ${f.target.project.sources[0].remote}\n`,
     );
     const integration = await integrateMain(f.runtime, f.target, src(f));
     assert.equal(integration.mainRevision, theirs);
@@ -740,10 +740,11 @@ function domainFixture() {
   const project = domain.createProject("owner", "Project");
   store.put("projects", {
     ...project,
-    repositories: [
+    sources: [
       {
         id: "repo",
         name: "owner/test",
+        profile: "git_source",
         remote: "https://github.com/owner/test",
       },
     ],
@@ -764,7 +765,7 @@ function domainFixture() {
   finish(domain.claim()!);
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   return { store, domain, project, session, finish };
 }

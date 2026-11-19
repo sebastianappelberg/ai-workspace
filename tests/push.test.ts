@@ -722,13 +722,18 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
   const project = store.require("projects", session.projectId);
   store.put("projects", {
     ...project,
-    repositories: [
-      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/app",
+        profile: "git_source",
+        remote: "https://github.com/owner/app",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const finish = (result: object = {}) => {
     const job = domain.claim()!;
@@ -808,13 +813,18 @@ test("a follow-up turn on an open draft PR reports its own end, not a failed del
   const project = store.require("projects", session.projectId);
   store.put("projects", {
     ...project,
-    repositories: [
-      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/app",
+        profile: "git_source",
+        remote: "https://github.com/owner/app",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const d = domain.requestDelivery(session.id, "local-owner");
   finish({ review: { passed: true, findings: [] } });
@@ -863,13 +873,18 @@ test("a merge pushes a link to the session, once, even when it archives the sess
   const project = store.require("projects", session.projectId);
   store.put("projects", {
     ...project,
-    repositories: [
-      { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+    sources: [
+      {
+        id: "repo",
+        name: "owner/app",
+        profile: "git_source",
+        remote: "https://github.com/owner/app",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const d = domain.requestDelivery(session.id, "local-owner");
   const review = domain.claim()!;

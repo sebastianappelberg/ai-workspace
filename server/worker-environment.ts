@@ -68,7 +68,7 @@ const handlers: Handlers = {
     const source = sessionSource(
       runtime,
       target.project,
-      target.session.repositoryId,
+      target.session.sourceId,
       access,
     );
     // Manual control is granted only after this returns. An update an
@@ -215,7 +215,7 @@ export async function runOperation(deps: EnvironmentDeps, job: OperationJob) {
     const source = sessionSource(
       runtime,
       job.project,
-      job.session.repositoryId,
+      job.session.sourceId,
       deps.access,
     );
     switch (op.kind) {

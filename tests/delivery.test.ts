@@ -8,13 +8,18 @@ function target() {
   const domain = new Domain(new Store()),
     store = configured(domain.store),
     project = domain.createProject("owner", "App");
-  project.repositories = [
-    { id: "repo", name: "owner/app", remote: "https://github.com/owner/app" },
+  project.sources = [
+    {
+      id: "repo",
+      name: "owner/app",
+      profile: "git_source",
+      remote: "https://github.com/owner/app",
+    },
   ];
   store.put("projects", project);
   const session = domain.createSession("owner", {
       projectId: project.id,
-      repositoryId: "repo",
+      sourceId: "repo",
       prompt: "Discuss",
       requestId: "one",
     }),

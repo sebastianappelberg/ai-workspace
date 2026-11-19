@@ -371,7 +371,7 @@ export class Domain {
         name,
         instructions: "",
         documents: [],
-        repositories: [],
+        sources: [],
         definition: defaultDefinition(),
         lastInteractionAt: now(),
       });
@@ -394,7 +394,7 @@ export class Domain {
     owner: string,
     input: {
       projectId: string;
-      repositoryId?: string;
+      sourceId?: string;
       prompt: string;
       model?: Model;
       readOnly?: boolean;
@@ -421,20 +421,19 @@ export class Domain {
       "Finish repository setup in Project setup before starting a session",
       409,
     );
-    const repositoryId =
-      input.repositoryId ??
-      (p.repositories.length === 1 ? p.repositories[0].id : undefined);
+    const sourceId =
+      input.sourceId ?? (p.sources.length === 1 ? p.sources[0].id : undefined);
     ensure(
-      !repositoryId || p.repositories.some((r) => r.id === repositoryId),
+      !sourceId || p.sources.some((r) => r.id === sourceId),
       "Repository does not belong to this project",
     );
-    ensure(p.repositories.length < 2 || !!repositoryId, "Select a repository");
+    ensure(p.sources.length < 2 || !!sourceId, "Select a repository");
     return this.store.dedupe(`new-session:${owner}`, input.requestId, () => {
       const s = this.store.put("sessions", {
         ...entity(),
         ownerId: owner,
         projectId: p.id,
-        repositoryId,
+        sourceId,
         title: withSnippets(this.store, owner, input.prompt).slice(0, 90),
         titlePending: true,
         status: "idle",
@@ -853,8 +852,8 @@ export class Domain {
     if (mode === "merge_main") {
       this.ensureReviewAvailable(s);
       ensure(
-        this.project(s.projectId, owner).repositories.some(
-          (r) => r.id === s.repositoryId,
+        this.project(s.projectId, owner).sources.some(
+          (r) => r.id === s.sourceId,
         ),
         "Select a repository before merging into main",
       );

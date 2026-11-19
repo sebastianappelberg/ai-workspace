@@ -34,7 +34,7 @@ test("conflicts can be edited inside the runtime while only the trusted host can
     name: "Merge",
     instructions: "",
     documents: [],
-    repositories: [],
+    sources: [],
     definition,
     lastInteractionAt: new Date().toISOString(),
   };
@@ -128,7 +128,7 @@ test("an update to main leaves conflicts editable in the runtime, and only the t
     name: "Follow",
     instructions: "",
     documents: [],
-    repositories: [],
+    sources: [],
     definition,
     lastInteractionAt: new Date().toISOString(),
   };
@@ -248,7 +248,7 @@ test("Vite hot reload observes atomic editor saves through a warm runtime", asyn
     name: "Vite",
     instructions: "",
     documents: [],
-    repositories: [],
+    sources: [],
     definition,
     lastInteractionAt: new Date().toISOString(),
   };
@@ -476,7 +476,7 @@ test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume an
       name: "Acceptance",
       instructions: "",
       documents: [],
-      repositories: [],
+      sources: [],
       definition,
       lastInteractionAt: new Date().toISOString(),
     };
@@ -685,7 +685,7 @@ test("terminal shell survives reconnect and manual release terminates it", async
       name: "Shell",
       instructions: "",
       documents: [],
-      repositories: [],
+      sources: [],
       definition,
       lastInteractionAt: new Date().toISOString(),
     };
@@ -786,7 +786,7 @@ test("refresh-only changes are validated during preparation in a running contain
     const target = {
       session: { id } as any,
       environment: { definition, branch: "workbench/" + id } as any,
-      project: { id: "refresh-project", repositories: [] } as any,
+      project: { id: "refresh-project", sources: [] } as any,
     };
     const initial = await r.prepareChecked(target);
     assert.equal(initial.error, undefined);
@@ -850,7 +850,7 @@ test("programs built in /tmp run in the runtime, through setup, commands and the
     const prepared = await r.prepareChecked({
       session: { id } as any,
       environment: { definition, branch: "workbench/" + id } as any,
-      project: { id: "exec-tmp-project", repositories: [] } as any,
+      project: { id: "exec-tmp-project", sources: [] } as any,
     });
     assert.equal(prepared.error, undefined);
     const run = await r.exec(id, buildAndRun);
@@ -879,7 +879,7 @@ test("compiled preview refresh serves edited source without recreating runtime o
     };
     const project = {
       ...entity("project"),
-      repositories: [],
+      sources: [],
       definition,
     } as any;
     await r.initialize(id);
@@ -892,7 +892,7 @@ test("compiled preview refresh serves edited source without recreating runtime o
     const session = {
       id,
       projectId: "project",
-      repositoryId: undefined,
+      sourceId: undefined,
     } as any;
     const environment = { definition, branch: "workbench/" + id } as any;
     const state = await r.prepare(session, environment, project);

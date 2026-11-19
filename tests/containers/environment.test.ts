@@ -67,7 +67,7 @@ const projectFor = (
   name: "Environment",
   instructions: "",
   documents: [],
-  repositories: [],
+  sources: [],
   definition,
   lastInteractionAt: new Date().toISOString(),
   ...extra,

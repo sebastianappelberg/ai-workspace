@@ -219,3 +219,148 @@ test("an undo recorded for an action this code no longer has is refused", async 
   assert.equal(store.require("actions", "gone").undoneAt, undefined);
   store.close();
 });
+
+test("migration 18 turns repositories into sources and repositoryId into sourceId, keeping ids", () => {
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-sources-"));
+  const path = resolve(dir.path, "workbench.sqlite");
+  const store = new Store(path);
+  migrate(store, path, migrations.slice(0, 1), baseline);
+  assert.equal(dataVersion(store), 17);
+  new Domain(store);
+  const at = "2026-11-01T00:00:00.000Z";
+  // Records as version 17 stored them, written as raw JSON.
+  const put = (kind: string, value: Record<string, unknown>) =>
+    store.db
+      .prepare("INSERT INTO records(kind,id,data) VALUES(?,?,?)")
+      .run(
+        kind,
+        value.id as string,
+        JSON.stringify({ createdAt: at, updatedAt: at, ...value }),
+      );
+  const repository = {
+    id: "repo",
+    remote: "https://github.com/acme/shop",
+    name: "acme/shop",
+    defaultBranch: "trunk",
+  };
+  put("projects", {
+    id: "shop",
+    ownerId: owner,
+    name: "Shop",
+    instructions: "",
+    documents: [],
+    repositories: [repository],
+    definition: {},
+    lastInteractionAt: at,
+  });
+  put("sessions", { id: "s1", projectId: "shop", repositoryId: "repo" });
+  put("sessions", { id: "s2", projectId: "shop" });
+  put("environments", {
+    id: "s1",
+    upstream: { repositoryId: "repo", branch: "trunk", status: "current" },
+  });
+  put("resources", {
+    id: "r1",
+    pendingSession: { requestId: "x", repositoryId: "repo" },
+  });
+  const read = {
+    projectId: "shop",
+    repositoryId: "repo",
+    remote: repository.remote,
+  };
+  put("operations", {
+    id: "o1",
+    kind: "repository-read",
+    input: { ...read, ref: { kind: "default" } },
+    result: { ...read, commitSha: "a".repeat(40) },
+  });
+  put("operations", { id: "o2", kind: "prepare", input: { repositoryId: 1 } });
+  put("proposals", {
+    id: "p1",
+    action: "create_project",
+    input: {
+      name: "New",
+      repositories: [{ id: "n", name: "a/b", remote: "x" }],
+    },
+  });
+  put("proposals", {
+    id: "p2",
+    action: "create_session",
+    input: { projectId: "shop", repositoryId: "repo", prompt: "Go" },
+  });
+  put("actions", {
+    id: "a1",
+    action: "update_project",
+    undo: {
+      action: "update_project",
+      input: { projectId: "shop", repositories: [] },
+    },
+    applied: { kind: "project", id: "shop", fields: { repositories: [] } },
+  });
+  const settings = store.require("settings", "settings");
+  migrate(store, path);
+  assert.equal(dataVersion(store), 18);
+  assert.ok(existsSync(`${path}.pre-v17`));
+  const raw = (kind: string, id: string) =>
+    JSON.parse(
+      (
+        store.db
+          .prepare("SELECT data FROM records WHERE kind=? AND id=?")
+          .get(kind, id) as { data: string }
+      ).data,
+    );
+  const p = raw("projects", "shop");
+  assert.equal(p.repositories, undefined);
+  assert.deepEqual(p.sources, [
+    {
+      id: "repo",
+      name: "acme/shop",
+      profile: "git_source",
+      remote: "https://github.com/acme/shop",
+      defaultBranch: "trunk",
+    },
+  ]);
+  // Renaming changes nothing that happened.
+  assert.equal(p.updatedAt, at);
+  assert.deepEqual(raw("sessions", "s1"), {
+    createdAt: at,
+    updatedAt: at,
+    id: "s1",
+    projectId: "shop",
+    sourceId: "repo",
+  });
+  assert.equal(raw("sessions", "s2").sourceId, undefined);
+  assert.deepEqual(raw("environments", "s1").upstream, {
+    branch: "trunk",
+    status: "current",
+    sourceId: "repo",
+  });
+  assert.deepEqual(raw("resources", "r1").pendingSession, {
+    requestId: "x",
+    sourceId: "repo",
+  });
+  const op = raw("operations", "o1");
+  assert.equal(op.input.sourceId, "repo");
+  assert.equal(op.result.sourceId, "repo");
+  assert.equal(op.input.repositoryId, undefined);
+  // Only repository reads name a source.
+  assert.deepEqual(raw("operations", "o2").input, { repositoryId: 1 });
+  assert.deepEqual(raw("proposals", "p1").input.sources, [
+    { id: "n", name: "a/b", remote: "x" },
+  ]);
+  assert.equal(raw("proposals", "p2").input.sourceId, "repo");
+  const action = raw("actions", "a1");
+  assert.deepEqual(action.undo.input, { projectId: "shop", sources: [] });
+  assert.deepEqual(action.applied.fields, { sources: [] });
+  assert.deepEqual(store.require("settings", "settings"), settings);
+  // The migrated project works as one this code made: its one source is the
+  // session's, and merges target the branch it learned.
+  const domain = new Domain(store);
+  const session = domain.createSession(owner, {
+    projectId: "shop",
+    prompt: "Continue",
+    requestId: "after-migration",
+  });
+  assert.equal(session.sourceId, "repo");
+  store.close();
+});

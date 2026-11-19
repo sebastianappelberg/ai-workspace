@@ -174,7 +174,14 @@ test("each owner has one Workspace project that holds no repository and can't be
   assert.equal(archive.status, 409);
   assert.match(archive.body.error, /can't be archived/);
   const repos = await request(`/api/projects/${workspace.id}`, "PATCH", {
-    repositories: [{ id: "r1", name: "a/b", remote: "https://github.com/a/b" }],
+    sources: [
+      {
+        id: "r1",
+        name: "a/b",
+        profile: "git_source",
+        remote: "https://github.com/a/b",
+      },
+    ],
   });
   assert.equal(repos.status, 400);
   assert.equal(
@@ -568,8 +575,13 @@ test("the Workspace delivers other sessions on the owner's request, never its ow
   const shop = domain.createProject(owner, "Shop");
   store.put("projects", {
     ...shop,
-    repositories: [
-      { id: "repo", name: "acme/shop", remote: "https://github.com/acme/shop" },
+    sources: [
+      {
+        id: "repo",
+        name: "acme/shop",
+        profile: "git_source",
+        remote: "https://github.com/acme/shop",
+      },
     ],
   });
   const cart = domain.createSession(owner, {
@@ -721,14 +733,14 @@ test("a project the Workspace creates with only some fields keeps the rest, and 
   const first = turn("Add a project called Stockholm philosophy");
   const creationProposal = await first.act("create_project", {
     name: "Stockholm philosophy",
-    repositories: [{ remote: "acme/stockholm-philosophy" }],
+    sources: [{ remote: "acme/stockholm-philosophy" }],
   });
   const created = await approve(creationProposal);
   assert.equal(created.status, 200);
   first.finish();
   const p = store.require("projects", created.body.projectId);
   assert.deepEqual(p.documents, []);
-  assert.equal(p.repositories[0].name, "acme/stockholm-philosophy");
+  assert.equal(p.sources[0].name, "acme/stockholm-philosophy");
   // The next turn builds its workspace context from that project.
   const next = turn("Add an online versus in person filter to that project");
   const r = await createApp(store, config, { call: async () => ({}) }).request(
@@ -999,10 +1011,11 @@ test("workspace turns search the connected GitHub account's repositories, best m
   const { turn, project, request, domain } = setup(t, github);
   domain.store.put("projects", {
     ...domain.store.require("projects", project.id),
-    repositories: [
+    sources: [
       {
         id: "orchard",
         name: "acme/orchard",
+        profile: "git_source",
         remote: "https://github.com/acme/orchard",
       },
     ],
@@ -1141,10 +1154,11 @@ test("the Workspace reads a project's operations and starts making it operable",
   assert.equal(refused.status, 409, "Adding code needs a repository");
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
+    sources: [
       {
         id: "orchard",
         name: "acme/orchard",
+        profile: "git_source",
         remote: "https://github.com/acme/orchard",
       },
     ],
@@ -1201,7 +1215,7 @@ test("Workspace configuration needs exact owner Apply, rejects stale/replayed pr
     instructions: "Reviewed instructions",
     definition: { test: "npm test" },
     documents: [{ name: "Brief", content: "Context" }],
-    repositories: [{ remote: "acme/garden" }],
+    sources: [{ remote: "acme/garden" }],
   });
   assert.equal(proposed.status, 200);
   assert.equal(proposed.body.status, "proposed");
@@ -1217,7 +1231,7 @@ test("Workspace configuration needs exact owner Apply, rejects stale/replayed pr
   assert.equal(view.body.status, "pending");
   assert.equal(view.body.after.definition.start, original.definition.start);
   assert.equal(
-    view.body.after.repositories[0].remote,
+    view.body.after.sources[0].remote,
     "https://github.com/acme/garden",
   );
   assert.ok(view.body.after.documents[0].id);
@@ -1287,16 +1301,30 @@ test("project creation, settings and unlocking have no mutation before owner App
   const creation = await act("create_project", {
     name: "New project",
     instructions: "Instructions",
-    repositories: [{ remote: "acme/new" }],
+    sources: [{ remote: "acme/new" }],
   });
   assert.equal(creation.body.projectId, undefined);
   assert.equal(store.all("projects").length, count);
   const created = await approve(creation);
   assert.equal(created.status, 200);
-  assert.equal(
-    store.require("projects", created.body.projectId).instructions,
-    "Instructions",
+  const made = store.require("projects", created.body.projectId);
+  assert.equal(made.instructions, "Instructions");
+  assert.deepEqual(
+    made.sources.map(({ id, ...s }) => s),
+    [
+      {
+        name: "acme/new",
+        profile: "git_source",
+        remote: "https://github.com/acme/new",
+      },
+    ],
   );
+  // Sources are the only name: the old field is refused, not dropped.
+  const renamed = await act("create_project", {
+    name: "Old name",
+    repositories: [{ remote: "acme/old" }],
+  });
+  assert.equal(renamed.status, 400);
   const capacity = store.require("settings", "settings").capacity;
   const setting = await act("update_settings", { capacity: 2 });
   assert.equal(store.require("settings", "settings").capacity, capacity);
@@ -1489,10 +1517,11 @@ test("Workspace make_operable preserves inherited and explicit models for delaye
       } = setup(t);
       store.put("projects", {
         ...project,
-        repositories: [
+        sources: [
           {
             id: "garden",
             name: "acme/garden",
+            profile: "git_source",
             remote: "https://github.com/acme/garden",
           },
         ],
@@ -1588,7 +1617,7 @@ test("a Workspace project proposal can create a GitHub repository through the ow
   const count = projects();
   const combined = await act("create_project", {
     name: "Reasons, Anyway",
-    repositories: [{ remote: "acme/reasons" }],
+    sources: [{ remote: "acme/reasons" }],
     newRepository: { name: "reasons-anyway" },
   });
   assert.equal(combined.status, 400);
@@ -1633,7 +1662,7 @@ test("a Workspace project proposal can create a GitHub repository through the ow
   const p = store.require("projects", applied.body.projectId);
   assert.equal(p.name, "Reasons, Anyway");
   assert.equal(p.instructions, "Essays");
-  assert.deepEqual(p.repositories, []);
+  assert.deepEqual(p.sources, []);
   assert.deepEqual(
     (({ owner, name, description, private: hidden, status }) => ({
       owner,
@@ -1662,7 +1691,7 @@ test("a Workspace project proposal can create a GitHub repository through the ow
     name: "Reasons, Anyway",
     instructions: "Essays",
     documents: [],
-    repositories: [],
+    sources: [],
     definition: p.definition,
     newRepository: {
       name: "reasons-anyway",
@@ -1770,10 +1799,11 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
   const { turn, store, project, target, domain, calls } = setup(t);
   store.put("projects", {
     ...project,
-    repositories: [
+    sources: [
       {
         id: "repo",
         name: "acme/garden",
+        profile: "git_source",
         remote: "https://github.com/acme/garden",
       },
     ],
@@ -1784,7 +1814,7 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
     requestId: "source",
     source: {
       projectId: project.id,
-      repositoryId: "repo",
+      sourceId: "repo",
       ref: { kind: "branch", name: "feature" },
     },
   };
@@ -1798,7 +1828,7 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
     (
       await act("repo_prepare", {
         ...input,
-        source: { ...input.source, repositoryId: "wrong" },
+        source: { ...input.source, sourceId: "wrong" },
       })
     ).status,
     404,
@@ -1808,7 +1838,7 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
   assert.equal(op.operation.kind, "repository-read");
   const result = {
     projectId: project.id,
-    repositoryId: "repo",
+    sourceId: "repo",
     remote: "https://github.com/acme/garden",
     commitSha: "a".repeat(40),
     rootTreeSha: "b".repeat(40),
@@ -1855,7 +1885,7 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
   );
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [],
+    sources: [],
   });
   assert.equal(
     (
@@ -3182,8 +3212,13 @@ test("work a Workspace automation run delegates keeps the run's authority, and s
   const shop = domain.createProject(owner, "Shop");
   store.put("projects", {
     ...shop,
-    repositories: [
-      { id: "repo", name: "acme/shop", remote: "https://github.com/acme/shop" },
+    sources: [
+      {
+        id: "repo",
+        name: "acme/shop",
+        profile: "git_source",
+        remote: "https://github.com/acme/shop",
+      },
     ],
   });
   const cart = domain.createSession(owner, {
@@ -3331,10 +3366,11 @@ test("a Workspace automation run's delegated work proposes definitions, and its 
   const { store, project, claimed, workspace, request } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
+    sources: [
       {
         id: "repo",
         name: "acme/garden",
+        profile: "git_source",
         remote: "https://github.com/acme/garden",
       },
     ],

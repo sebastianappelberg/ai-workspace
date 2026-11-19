@@ -133,7 +133,7 @@ export async function prepareRepositoryRead(
     runtime,
     {
       projectId: input.projectId,
-      sourceId: input.repositoryId,
+      sourceId: input.sourceId,
       remote: input.remote,
     },
     access,
@@ -183,7 +183,7 @@ export async function prepareRepositoryRead(
     await text(dir, ["update-ref", `refs/workbench/reads/${id}`, commitSha]);
     return {
       projectId: input.projectId,
-      repositoryId: input.repositoryId,
+      sourceId: input.sourceId,
       remote: input.remote,
       commitSha,
       rootTreeSha,

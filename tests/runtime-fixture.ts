@@ -42,6 +42,6 @@ export function fixtureSession(id: string, definition: any, project: any = {}) {
   return {
     session: { id } as any,
     environment: { definition, branch: `workbench/${id}` } as any,
-    project: { id: "project-1", repositories: [], ...project } as any,
+    project: { id: "project-1", sources: [], ...project } as any,
   };
 }

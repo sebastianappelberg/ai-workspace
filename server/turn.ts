@@ -324,7 +324,7 @@ async function runTurn(
     const source = sessionSource(
       runtime,
       job.project,
-      job.session.repositoryId,
+      job.session.sourceId,
       deps.access,
     );
     // Turns that only read code need the checkout, not a running application.
@@ -479,10 +479,7 @@ async function runTurn(
       // its own checkpoint.
       if ("landed" in integration && integration.landed) {
         await evidence({
-          follow: landedReport(
-            job.session.repositoryId ?? "",
-            integration.landed,
-          ),
+          follow: landedReport(job.session.sourceId ?? "", integration.landed),
         });
         if (turn.state.update)
           await turn.save({

@@ -20,7 +20,7 @@ export function ensureWorkspace(store: Store, owner: string): Project {
       scope: "workspace",
       instructions: "",
       documents: [],
-      repositories: [],
+      sources: [],
       definition: workspaceDefinition(),
       lastInteractionAt: now(),
     });

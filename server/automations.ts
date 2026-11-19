@@ -312,9 +312,9 @@ export function createAutomations(store: Store, domain: Domain) {
         .list("projects", { ownerId: a.ownerId, archived: false, limit: 500 })
         .filter((p) => !p.scope)
         .flatMap((p) =>
-          p.repositories
+          p.sources
             .filter((r) => normalizeRemote(r.remote) === remote)
-            .map((r) => ({ projectId: p.id, repositoryId: r.id })),
+            .map((r) => ({ projectId: p.id, sourceId: r.id })),
         )[0];
     return found || { projectId: a.projectId };
   }
@@ -375,8 +375,8 @@ export function createAutomations(store: Store, domain: Domain) {
           () =>
             domain.createSession(a.ownerId, {
               projectId: where.projectId,
-              ...("repositoryId" in where && {
-                repositoryId: where.repositoryId,
+              ...("sourceId" in where && {
+                sourceId: where.sourceId,
               }),
               prompt: `${intro}\n\n${a.action.prompt}`,
               model,

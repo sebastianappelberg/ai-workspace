@@ -208,11 +208,12 @@ export const projectPatch = z.object({
     )
     .max(100)
     .optional(),
-  repositories: z
+  sources: z
     .array(
       z.object({
         id: idSchema,
         name: z.string().min(1).max(100),
+        profile: z.literal("git_source"),
         remote: z
           .string()
           .regex(

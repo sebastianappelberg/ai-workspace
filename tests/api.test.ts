@@ -3109,13 +3109,18 @@ test("a turn's update notice commits with the follow report that moves the agent
   const { request, domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
-      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    sources: [
+      {
+        id: "repo",
+        name: "o/r",
+        profile: "git_source",
+        remote: "https://github.com/o/r",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const job = domain.claim()!;
   const a = "a".repeat(40),
@@ -3130,7 +3135,7 @@ test("a turn's update notice commits with the follow report that moves the agent
     status: "updated" as const,
   };
   const follow = {
-    repositoryId: "repo",
+    sourceId: "repo",
     branch: "main",
     status: "current",
     seenRevision: b,
@@ -3172,13 +3177,18 @@ test("claims carry the follow policy, and a follow report records upstream, the 
   const { request, domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
-      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    sources: [
+      {
+        id: "repo",
+        name: "o/r",
+        profile: "git_source",
+        remote: "https://github.com/o/r",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const job = domain.claim()!;
   // The opening message is a Plan turn: it follows, deferring conflicts.
@@ -3203,7 +3213,7 @@ test("claims carry the follow policy, and a follow report records upstream, the 
     {
       leaseToken: job.execution.leaseToken,
       follow: {
-        repositoryId: "repo",
+        sourceId: "repo",
         branch: "trunk",
         status: "current",
         seenRevision: b,
@@ -3240,7 +3250,7 @@ test("claims carry the follow policy, and a follow report records upstream, the 
   assert.equal(cp.baseRevision, b);
   // The repository learned its default branch from the remote.
   assert.equal(
-    store.require("projects", project.id).repositories[0].defaultBranch,
+    store.require("projects", project.id).sources[0].defaultBranch,
     "trunk",
   );
   // Moved code means the reviewed delivery no longer matches.
@@ -3251,13 +3261,18 @@ test("a draft PR's resolving step that ends without a question but leaves confli
   const { domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
-      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    sources: [
+      {
+        id: "repo",
+        name: "o/r",
+        profile: "git_source",
+        remote: "https://github.com/o/r",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const j = domain.claim()!;
   domain.complete(j.execution.id, j.execution.leaseToken!, {
@@ -3267,7 +3282,7 @@ test("a draft PR's resolving step that ends without a question but leaves confli
   store.put("environments", {
     ...store.require("environments", session.id),
     upstream: {
-      repositoryId: "repo",
+      sourceId: "repo",
       branch: "main",
       status: "conflicted",
       conflictPaths: ["code.txt"],
@@ -3317,13 +3332,18 @@ test("a draft PR with a conflicted update to main resolves it in a scoped step b
   const { domain, store, project, session } = setup(t);
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
-      { id: "repo", name: "o/r", remote: "https://github.com/o/r" },
+    sources: [
+      {
+        id: "repo",
+        name: "o/r",
+        profile: "git_source",
+        remote: "https://github.com/o/r",
+      },
     ],
   });
   store.put("sessions", {
     ...store.require("sessions", session.id),
-    repositoryId: "repo",
+    sourceId: "repo",
   });
   const j = domain.claim()!;
   domain.complete(j.execution.id, j.execution.leaseToken!, {
@@ -3335,12 +3355,12 @@ test("a draft PR with a conflicted update to main resolves it in a scoped step b
       ...store.require("environments", session.id),
       upstream: paths
         ? {
-            repositoryId: "repo",
+            sourceId: "repo",
             branch: "main",
             status: "conflicted",
             conflictPaths: paths,
           }
-        : { repositoryId: "repo", branch: "main", status: "current" },
+        : { sourceId: "repo", branch: "main", status: "current" },
     });
   conflicted(["code.txt"]);
   const d = domain.requestDelivery(session.id, "local-owner");

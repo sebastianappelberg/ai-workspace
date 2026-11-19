@@ -156,7 +156,15 @@ export function createRepositoryOperations(store: Store) {
         const p = store.require("projects", op.projectId);
         store.put("projects", {
           ...p,
-          repositories: [...p.repositories, op.repository],
+          sources: [
+            ...p.sources,
+            {
+              id: op.repository.id,
+              name: op.repository.name,
+              profile: "git_source",
+              remote: op.repository.remote,
+            },
+          ],
         });
       }
       save({

@@ -86,8 +86,13 @@ function setup() {
   const project = domain.createProject(owner, "Garden");
   store.put("projects", {
     ...store.require("projects", project.id),
-    repositories: [
-      { id: crypto.randomUUID(), remote: "acme/garden", name: "acme/garden" },
+    sources: [
+      {
+        id: crypto.randomUUID(),
+        profile: "git_source",
+        remote: "acme/garden",
+        name: "acme/garden",
+      },
     ],
   });
   /** Makes everything due now, in place of waiting out its interval. */
@@ -407,7 +412,7 @@ test("a session that can no longer start says why instead of retrying", async ()
   );
   t.store.put("projects", {
     ...t.store.require("projects", t.project.id),
-    repositories: [],
+    sources: [],
   });
   const [work] = await t.claim();
   assert.equal(
@@ -1318,8 +1323,13 @@ test("each project reads only its own logs, and a removed connection's are gone"
   const other = t.domain.createProject(owner, "Almanac");
   t.store.put("projects", {
     ...t.store.require("projects", other.id),
-    repositories: [
-      { id: "almanac", remote: "acme/almanac", name: "acme/almanac" },
+    sources: [
+      {
+        id: "almanac",
+        profile: "git_source",
+        remote: "acme/almanac",
+        name: "acme/almanac",
+      },
     ],
   });
   await t.owned(`/api/projects/${other.id}/operations/make-operable`, "POST", {

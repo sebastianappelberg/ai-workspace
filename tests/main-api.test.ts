@@ -15,10 +15,11 @@ function fixture() {
   const project = domain.createProject("local-owner", "Test");
   store.put("projects", {
     ...project,
-    repositories: [
+    sources: [
       {
         id: "repo",
         name: "owner/test",
+        profile: "git_source",
         remote: "https://github.com/owner/test",
       },
     ],
@@ -374,7 +375,7 @@ test("a failed integration on a master repository leaves turns runnable, and the
   try {
     f.store.put("sessions", {
       ...f.store.require("sessions", f.session.id),
-      repositoryId: "repo",
+      sourceId: "repo",
     });
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
     f.store.put("deliveries", {
@@ -425,7 +426,7 @@ test("a failed integration on a master repository leaves turns runnable, and the
       /integrating and pushing to GitHub master\./,
     );
     assert.equal(
-      f.store.require("projects", f.project.id).repositories[0].defaultBranch,
+      f.store.require("projects", f.project.id).sources[0].defaultBranch,
       "master",
     );
     // Editing the project's repositories keeps the learned branch.
@@ -435,10 +436,11 @@ test("a failed integration on a master repository leaves turns runnable, and the
         method: "PATCH",
         headers: f.headers,
         body: JSON.stringify({
-          repositories: [
+          sources: [
             {
               id: "repo",
               name: "owner/test",
+              profile: "git_source",
               remote: "https://github.com/owner/test",
             },
           ],
@@ -447,7 +449,7 @@ test("a failed integration on a master repository leaves turns runnable, and the
     );
     assert.equal(patched.status, 200);
     assert.equal(
-      f.store.require("projects", f.project.id).repositories[0].defaultBranch,
+      f.store.require("projects", f.project.id).sources[0].defaultBranch,
       "master",
     );
     f.finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
@@ -490,10 +492,10 @@ test("a cloned default branch fills in an unknown repository branch, and only a 
   try {
     f.store.put("sessions", {
       ...f.store.require("sessions", f.session.id),
-      repositoryId: "repo",
+      sourceId: "repo",
     });
     const branch = () =>
-      f.store.require("projects", f.project.id).repositories[0].defaultBranch;
+      f.store.require("projects", f.project.id).sources[0].defaultBranch;
     f.domain.message(f.session.id, "local-owner", {
       content: "Look around",
       attachments: [],

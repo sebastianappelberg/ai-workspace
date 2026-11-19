@@ -268,21 +268,22 @@ test("multiple repositories need visible selection, single repository is automat
   const { store, domain, project } = setup(t);
   const repo = {
     id: "repository",
+    profile: "git_source" as const,
     remote: "https://github.com/example/app",
     name: "app",
   };
-  store.put("projects", { ...project, repositories: [repo] });
+  store.put("projects", { ...project, sources: [repo] });
   assert.equal(
     domain.createSession("local-owner", {
       projectId: project.id,
       prompt: "Discuss",
       requestId: "one",
-    }).repositoryId,
+    }).sourceId,
     repo.id,
   );
   store.put("projects", {
     ...project,
-    repositories: [repo, { ...repo, id: "other" }],
+    sources: [repo, { ...repo, id: "other" }],
   });
   assert.throws(() =>
     domain.createSession("local-owner", {
@@ -294,7 +295,7 @@ test("multiple repositories need visible selection, single repository is automat
   assert.throws(() =>
     domain.createSession("local-owner", {
       projectId: project.id,
-      repositoryId: "not-in-project",
+      sourceId: "not-in-project",
       prompt: "Discuss",
       requestId: "three",
     }),

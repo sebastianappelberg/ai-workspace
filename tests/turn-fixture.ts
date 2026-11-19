@@ -119,7 +119,7 @@ if(args[0]==='exec' && args.includes('validate')) {
       name: "Fixture",
       documents: [],
       instructions: "",
-      repositories: [],
+      sources: [],
       definition,
       ...(tuned && { tuned: { by: "agent", at: new Date().toISOString() } }),
     },

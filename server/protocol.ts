@@ -107,7 +107,7 @@ export const repositoryPrepareSchema = z
     source: z
       .object({
         projectId: idSchema,
-        repositoryId: idSchema,
+        sourceId: idSchema,
         ref: repositoryRefSchema,
       })
       .strict(),
@@ -150,7 +150,7 @@ export type CodeResult = Record<string, unknown>;
 export const repositoryReadOperationSchema = z
   .object({
     projectId: idSchema,
-    repositoryId: idSchema,
+    sourceId: idSchema,
     remote: z
       .string()
       .regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/),
@@ -160,7 +160,7 @@ export const repositoryReadOperationSchema = z
   .strict();
 export interface RepositoryReadSnapshot {
   projectId: string;
-  repositoryId: string;
+  sourceId: string;
   remote: string;
   commitSha: string;
   rootTreeSha: string;
@@ -169,7 +169,7 @@ export interface RepositoryReadSnapshot {
 export const repositoryReadSnapshotSchema = z
   .object({
     projectId: idSchema,
-    repositoryId: idSchema,
+    sourceId: idSchema,
     remote: repositoryReadOperationSchema.shape.remote,
     commitSha: revision,
     rootTreeSha: revision,
@@ -263,7 +263,7 @@ const checkpointReportSchema = z.object({
 });
 /** What following the default branch did at a safe point (server/follow-main.ts). */
 export const followReportSchema = z.object({
-  repositoryId: z.string().min(1).max(200),
+  sourceId: z.string().min(1).max(200),
   branch: branchNameSchema,
   status: z.enum([
     "current",

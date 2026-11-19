@@ -68,10 +68,11 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
         headers,
         data: {
           name: "Larder",
-          repositories: [
+          sources: [
             {
               id: "larder",
               name: "acme/larder",
+              profile: "git_source",
               remote: "https://github.com/acme/larder",
             },
           ],

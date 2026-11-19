@@ -734,8 +734,9 @@ async function workbench(t: test.TestContext) {
     const p = domain.createProject(owner, name);
     return store.put("projects", {
       ...store.require("projects", p.id),
-      repositories: remotes.map((remote) => ({
+      sources: remotes.map((remote) => ({
         id: randomUUID(),
+        profile: "git_source" as const,
         remote,
         name: remote,
       })),
@@ -1912,8 +1913,13 @@ test("end to end: a real runner takes a sealed token, and no application file ev
   const site = domain.createProject(owner, "Site");
   store.put("projects", {
     ...store.require("projects", site.id),
-    repositories: [
-      { id: "r", remote: "https://github.com/acme/site", name: "acme/site" },
+    sources: [
+      {
+        id: "r",
+        profile: "git_source",
+        remote: "https://github.com/acme/site",
+        name: "acme/site",
+      },
     ],
   });
   // The browser's part: the runner's intake key, then the token sealed to it.

@@ -50,7 +50,7 @@ export interface ProjectRef {
   /** The Workspace project, which has no production to operate. */
   workspace: boolean;
   archived: boolean;
-  repositories: { id: string; remote: string }[];
+  sources: { id: string; remote?: string }[];
 }
 export interface Projects {
   /** The owner's project, or nothing if there's no such project of theirs. */
@@ -74,7 +74,7 @@ export interface Sessions {
     ownerId: string,
     input: {
       projectId: string;
-      repositoryId?: string;
+      sourceId?: string;
       prompt: string;
       model?: unknown;
       requestId: string;

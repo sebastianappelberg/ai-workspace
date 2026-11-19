@@ -78,11 +78,11 @@ export interface SourceTransport {
 
 /** The project's source a session works on, if it still has it. */
 export function projectSource(
-  project: Pick<Project, "id" | "repositories">,
+  project: Pick<Project, "id" | "sources">,
   sourceId: string | undefined,
 ): SourceTarget | undefined {
   const r = sourceId
-    ? project.repositories?.find((x) => x.id === sourceId)
+    ? project.sources?.find((x) => x.id === sourceId)
     : undefined;
   return (
     r && {
@@ -227,7 +227,7 @@ export function gitTransport(
 /** The transport for a session's source, or none for a session without one. */
 export function sessionSource(
   runtime: Runtime,
-  project: Pick<Project, "id" | "repositories">,
+  project: Pick<Project, "id" | "sources">,
   sourceId: string | undefined,
   provider: AccessProvider,
 ): SourceTransport | undefined {

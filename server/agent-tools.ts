@@ -94,7 +94,7 @@ export async function runTool(
         {
           leaseToken: lease,
           environment: environmentReport(runtime.state(s.id)!),
-          follow: landedReport(s.repositoryId ?? "", landed),
+          follow: landedReport(s.sourceId ?? "", landed),
         },
         e.id,
       );

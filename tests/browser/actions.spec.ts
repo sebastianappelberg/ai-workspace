@@ -75,10 +75,11 @@ test("operations actions: a read runs from its form, and a passkey applies write
         headers,
         data: {
           name: "Lyceum",
-          repositories: [
+          sources: [
             {
               id: "lyceum",
               name: "acme/lyceum",
+              profile: "git_source",
               remote: "https://github.com/acme/lyceum",
             },
           ],

@@ -168,8 +168,13 @@ test("repository checkout runs host git without needing sh on PATH", async () =>
         .filter((dir) => dir && !existsSync(resolve(dir, "sh.exe")))
         .join(";");
     const project = {
-      repositories: [
-        { id: "repo", name: "source", remote: pathToFileURL(source).href },
+      sources: [
+        {
+          id: "repo",
+          name: "source",
+          profile: "git_source",
+          remote: pathToFileURL(source).href,
+        },
       ],
     } as any;
     await r.initialize("session", sourceFor(r, project, "repo", "token"));
@@ -194,13 +199,13 @@ test("environment failures after checkout are reported, while a failed checkout 
         ? { code: 1, stdout: "", stderr: "preview container failed" }
         : command(cmd, args, options),
   );
-  const target = (id: string, repositories: any[] = []) => ({
-    session: { id, repositoryId: "repo" } as any,
+  const target = (id: string, sources: any[] = []) => ({
+    session: { id, sourceId: "repo" } as any,
     environment: {
       definition: defaultDefinition(),
       branch: `workbench/${id}`,
     } as any,
-    project: { repositories } as any,
+    project: { sources } as any,
   });
   const reported = await r.prepareChecked(target("session"));
   assert.equal(reported.state.status, "failed");
@@ -261,7 +266,7 @@ for (const start of ["preview", ""]) {
     const target = {
       session: { id: "session" } as any,
       environment: { definition, branch: "workbench/session" } as any,
-      project: { repositories: [] } as any,
+      project: { sources: [] } as any,
     };
     await r.configure("session", definition);
     assert.equal((await r.prepareChecked(target)).state.status, "ready");
@@ -321,7 +326,7 @@ for (const failure of ["network inspect", "network create", "ready inspect"]) {
     const target = {
       session: { id: "session" } as any,
       environment: { definition, branch: "workbench/session" } as any,
-      project: { repositories: [] } as any,
+      project: { sources: [] } as any,
     };
     if (failure !== "ready inspect") {
       await assert.rejects(
@@ -683,7 +688,7 @@ test("new sessions clone a shared mirror and fetch only upstream changes", async
   await commit("first.txt");
   const remote = pathToFileURL(source).href;
   const project = {
-    repositories: [{ id: "repo", name: "s", remote }],
+    sources: [{ id: "repo", name: "s", remote }],
   } as any;
   await r.initialize("first", sourceFor(r, project, "repo", "token"));
   await commit("second.txt");
@@ -2588,7 +2593,7 @@ test("a ready runtime whose preview was built from another tree rebuilds it on p
   const target = {
     session: { id: "session" } as any,
     environment: { definition, branch: "workbench/session" } as any,
-    project: { repositories: [] } as any,
+    project: { sources: [] } as any,
   };
   // Unchanged tree: the ready runtime is reused as it is.
   assert.equal((await r.prepareChecked(target)).state.status, "ready");

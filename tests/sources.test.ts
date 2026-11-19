@@ -22,14 +22,14 @@ import type { GitHubConnection } from "../server/github.ts";
 import type { DeliveryTarget } from "../server/protocol.ts";
 import { defaultDefinition, type Project } from "../shared/types.ts";
 
-const project = (id: string, repositories: Project["repositories"]) => ({
+const project = (id: string, sources: Project["sources"]) => ({
   ...entity("project"),
   id,
   ownerId: "owner",
   name: id,
   instructions: "",
   documents: [],
-  repositories,
+  sources,
   definition: { ...defaultDefinition(), ports: [] },
   lastInteractionAt: new Date().toISOString(),
 });
@@ -50,7 +50,12 @@ test("the application answers access to a project's own source, and to nothing e
   store.put(
     "projects",
     project("shop", [
-      { id: "web", name: "owner/web", remote: "https://github.com/owner/web" },
+      {
+        id: "web",
+        name: "owner/web",
+        profile: "git_source",
+        remote: "https://github.com/owner/web",
+      },
     ]),
   );
   store.put("projects", project("blog", []));
@@ -244,7 +249,7 @@ test("a session clones, integrates and merges through a transport that isn't a G
       id: "session",
       ownerId: "owner",
       projectId: p.id,
-      repositoryId: "vault",
+      sourceId: "vault",
       title: "Ideas",
       status: "working",
       model: { harness: "codex", model: "test", effort: "high" },
