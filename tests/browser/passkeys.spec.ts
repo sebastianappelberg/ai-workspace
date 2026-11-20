@@ -286,10 +286,8 @@ test("operations queues: a passkey from Settings applies decisions, and the runn
     await expect(
       page.getByRole("tab", { name: "Operations", exact: true }),
     ).toHaveAttribute("aria-selected", "true");
-    await panel
-      .getByRole("navigation", { name: "Operations views" })
-      .getByRole("button", { name: /Queues/ })
-      .click();
+    await expect(card).toBeFocused();
+    await expect(card).toBeInViewport();
     await expect(card).toContainText("Waiting for Apply");
     const apply = card.getByRole("button", {
       name: "Apply 2 with passkey (2 can't be undone)",

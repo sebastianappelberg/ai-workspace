@@ -1,3 +1,4 @@
+import type { OperationsView } from "./Operations.tsx";
 import {
   Fragment,
   useEffect,
@@ -587,7 +588,12 @@ function projectSummary(sessions: ListedSession[]) {
 function projectPlace(place?: Place) {
   if (!place?.project || place.session) return undefined;
   const tab: ProjectTab = isProjectTab(place.panel) ? place.panel : "sessions";
-  return { id: place.project, tab };
+  return {
+    id: place.project,
+    tab,
+    operationsView: place.operationsView,
+    batchId: place.batchId,
+  };
 }
 function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   return (
@@ -798,18 +804,25 @@ export default function App() {
     ),
     [view, setView] = useState<SessionView>(),
     // The project whose page shows when no session is open.
-    [opened, setOpened] = useState<{ id: string; tab: ProjectTab } | undefined>(
-      () =>
-        linkedProject
-          ? {
-              id: linkedProject.id,
-              tab: isProjectTab(linkedProject.panel)
-                ? linkedProject.panel
-                : "sessions",
-            }
-          : linkedSession || localStorage.getItem("selected-session")
-            ? undefined
-            : projectPlace(currentPlace()),
+    [opened, setOpened] = useState<
+      | {
+          id: string;
+          tab: ProjectTab;
+          operationsView?: OperationsView;
+          batchId?: string;
+        }
+      | undefined
+    >(() =>
+      linkedProject
+        ? {
+            id: linkedProject.id,
+            tab: isProjectTab(linkedProject.panel)
+              ? linkedProject.panel
+              : "sessions",
+          }
+        : linkedSession || localStorage.getItem("selected-session")
+          ? undefined
+          : projectPlace(currentPlace()),
     ),
     // The approvals inbox, which shows when no session or project is open.
     [inbox, setInbox] = useState(
@@ -1168,10 +1181,22 @@ export default function App() {
         inbox
           ? { page: "approvals" }
           : opened
-            ? { project: opened.id, panel: opened.tab }
+            ? {
+                project: opened.id,
+                panel: opened.tab,
+                operationsView: opened.operationsView,
+                batchId: opened.batchId,
+              }
             : {},
       );
-  }, [selected, opened?.id, opened?.tab, inbox]);
+  }, [
+    selected,
+    opened?.id,
+    opened?.tab,
+    opened?.operationsView,
+    opened?.batchId,
+    inbox,
+  ]);
   // Viewing a session's project makes it the one new work starts in.
   useEffect(() => {
     if (view && view.session.id === selected)
@@ -1355,10 +1380,19 @@ export default function App() {
     openProject(id, isProjectTab(panel) ? panel : "sessions"),
   );
   /** Opens a project's page, on its sessions unless another section is named. */
-  function openProject(id: string, tab: ProjectTab = "sessions") {
+  function openProject(
+    id: string,
+    tab: ProjectTab = "sessions",
+    operations?: { view: OperationsView; batchId: string },
+  ) {
     clearTimeout(prefetchTimer.current);
     setSelected(undefined);
-    setOpened({ id, tab });
+    setOpened({
+      id,
+      tab,
+      operationsView: operations?.view,
+      batchId: operations?.batchId,
+    });
     setInbox(false);
     setDialog(null);
     setNavOpen(false);
@@ -1377,7 +1411,10 @@ export default function App() {
   /** Opens where an approval is applied: its proposal card, or its batch. */
   function openApproval(a: ApprovalView) {
     if (a.opens.kind === "operations")
-      return openProject(a.opens.projectId, "operations");
+      return openProject(a.opens.projectId, "operations", {
+        view: a.kind === "write" ? "actions" : "queues",
+        batchId: a.id,
+      });
     // Access is signed in Settings, on its connection.
     if (a.opens.kind === "access") {
       setAccessFocus(a.opens);
@@ -1850,6 +1887,11 @@ export default function App() {
                 project={openedProject}
                 tab={opened.tab}
                 setTab={(tab) => setOpened({ id: openedProject.id, tab })}
+                operationsView={opened.operationsView}
+                batchId={opened.batchId}
+                setOperationsView={(operationsView) =>
+                  setOpened({ ...opened, operationsView, batchId: undefined })
+                }
                 active={state!.sessions.filter(
                   (s) => s.projectId === openedProject.id,
                 )}

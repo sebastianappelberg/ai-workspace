@@ -776,12 +776,21 @@ type Loaded = {
 /** The last load of each project, shown at once when its page opens again
     while a fresh one loads. */
 const lastLoaded = new Map<string, Loaded>();
+export type OperationsView =
+  "overview" | "deployments" | "logs" | "queues" | "actions";
+
 export function Operations({
   modelOptions,
   project,
   cursor,
   open,
+  showing,
+  setShowing,
+  batchId,
 }: {
+  showing: OperationsView;
+  setShowing: (view: OperationsView) => void;
+  batchId?: string;
   modelOptions: AutomationModelOptions;
   project: Project;
   /** Moves with every change in the workspace, so a report shows at once. */
@@ -794,10 +803,7 @@ export function Operations({
     [actionError, setActionError] = useState(""),
     [adding, setAdding] = useState<
       "probe" | "operable" | "logs" | "queues" | "operations"
-    >(),
-    [showing, setShowing] = useState<
-      "overview" | "deployments" | "logs" | "queues" | "actions"
-    >("overview");
+    >();
   const showingProject = useRef(project.id);
   showingProject.current = project.id;
   const load = () => {
@@ -824,7 +830,6 @@ export function Operations({
   const overview = loaded?.overview;
   useEffect(() => {
     setLoaded(lastLoaded.get(project.id));
-    setShowing("overview");
     void load();
     const timer = setInterval(() => void load(), refreshMs);
     return () => clearInterval(timer);
@@ -855,11 +860,15 @@ export function Operations({
     !canAddQueues &&
     !app!.capabilities.includes("operations");
   const hasLogs = !!overview?.logs.length;
-  const hasQueues = !!overview?.queues.length;
+  const queueBatches =
+    overview?.batches.filter((b) => b.kind !== "write") ?? [];
+  const actionBatches =
+    overview?.batches.filter((b) => b.kind === "write") ?? [];
+  const hasQueues = !!overview?.queues.length || !!queueBatches.length;
   const hasDeployments = !!overview?.resources.some((c) =>
     c.capabilities.includes("deployments"),
   );
-  const hasActions = !!overview?.catalogues.length;
+  const hasActions = !!overview?.catalogues.length || !!actionBatches.length;
   const views = (
     ["overview", "deployments", "logs", "queues", "actions"] as const
   ).filter(
@@ -872,10 +881,6 @@ export function Operations({
   );
   const primary = overview?.production?.primaryHost;
   const shown = views.includes(showing as never) ? showing : "overview";
-  const queueBatches =
-    overview?.batches.filter((b) => b.kind !== "write") ?? [];
-  const actionBatches =
-    overview?.batches.filter((b) => b.kind === "write") ?? [];
   const waitingQueues = queueBatches.filter(
     (b) => b.status === "proposed",
   ).length;
@@ -970,6 +975,7 @@ export function Operations({
               project={project}
               sources={overview.queues}
               batches={queueBatches}
+              batchId={batchId}
               open={open}
               changed={() => void load()}
             />
@@ -979,6 +985,7 @@ export function Operations({
               project={project}
               sources={overview.catalogues}
               batches={actionBatches}
+              batchId={batchId}
               open={open}
               changed={() => void load()}
             />

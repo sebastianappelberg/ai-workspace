@@ -196,8 +196,40 @@ test("operations actions: a read runs from its form, and a passkey applies write
     await mint.getByLabel(/^account/).fill("1");
     await mint.getByRole("button", { name: "Add to batch" }).click();
     await actions.getByRole("button", { name: "Review 2 writes" }).click();
-    const card = panel.getByRole("listitem", { name: "Actions for Lyceum" });
+    const card = panel
+      .getByRole("listitem", { name: "Actions for Lyceum" })
+      .filter({ hasText: "maria" });
     await expect(card).toContainText("Type the secret fields to apply");
+
+    // Review targets this batch even with another waiting on the same app.
+    await mint.getByLabel(/^account/).fill("2");
+    await mint.getByRole("button", { name: "Add to batch" }).click();
+    await actions
+      .getByRole("button", { name: "Review 1 write", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Approvals, 2 waiting" }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .locator(".approval-row")
+      .filter({ hasText: "2 operations on Lyceum" })
+      .getByRole("button", { name: "Review" })
+      .click();
+    await expect(card).toBeFocused();
+    await expect(card).toBeInViewport();
+    await page.goBack();
+    await expect(
+      page.getByRole("heading", { name: "Approvals" }),
+    ).toBeVisible();
+    await page.goForward();
+    await expect(card).toBeFocused();
+    await page.reload();
+    await expect(card).toBeFocused();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await panel
+      .getByRole("listitem", { name: "Actions for Lyceum" })
+      .filter({ hasText: "1 action for Lyceum" })
+      .getByRole("button", { name: "Discard", exact: true })
+      .click();
     const apply = card.getByRole("button", {
       name: "Apply 2 with passkey (1 can't be undone)",
     });

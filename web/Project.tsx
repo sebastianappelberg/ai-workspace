@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type ReactNode } from "react";
 import { Archive, ArchiveRestore, Orbit, Plus } from "lucide-react";
 import type { Project, Session } from "../shared/types.ts";
 import { api, Icon } from "./ui.tsx";
-import { Operations } from "./Operations.tsx";
+import { Operations, type OperationsView } from "./Operations.tsx";
 import type { AutomationModelOptions } from "./Models.tsx";
 
 /**
@@ -45,6 +45,9 @@ export function ProjectPage({
   project,
   tab,
   setTab,
+  operationsView,
+  batchId,
+  setOperationsView,
   active,
   changed,
   dot,
@@ -60,6 +63,9 @@ export function ProjectPage({
   project: Project;
   tab: ProjectTab;
   setTab: (tab: ProjectTab) => void;
+  operationsView?: OperationsView;
+  batchId?: string;
+  setOperationsView: (view: OperationsView) => void;
   /** The project's active sessions the workbench state already holds. */
   active: Session[];
   /** Changes whenever the project's active sessions do, so lists reload. */
@@ -152,6 +158,9 @@ export function ProjectPage({
         )}
         {tab === "operations" && (
           <Operations
+            showing={operationsView ?? "overview"}
+            setShowing={setOperationsView}
+            batchId={batchId}
             project={project}
             cursor={cursor}
             open={open}

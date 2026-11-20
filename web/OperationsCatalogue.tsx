@@ -297,12 +297,14 @@ export function Catalogue({
   project,
   sources,
   batches,
+  batchId,
   open,
   changed,
 }: {
   project: Project;
   sources: CatalogueSource[];
   batches: ConnectionApprovalView[];
+  batchId?: string;
   open: (sessionId: string) => void;
   changed: () => void;
 }) {
@@ -360,6 +362,7 @@ export function Catalogue({
     <BatchCard
       key={b.id}
       batch={b}
+      focused={b.id === batchId}
       passkeys={passkeys}
       sealKey={sealKeyOf(b.resourceId)}
       open={open}

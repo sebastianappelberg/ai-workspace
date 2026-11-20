@@ -104,12 +104,14 @@ export function Queues({
   project,
   sources,
   batches,
+  batchId,
   open,
   changed,
 }: {
   project: Project;
   sources: QueueSource[];
   batches: ConnectionApprovalView[];
+  batchId?: string;
   open: (sessionId: string) => void;
   changed: () => void;
 }) {
@@ -194,6 +196,7 @@ export function Queues({
               <BatchCard
                 key={b.id}
                 batch={b}
+                focused={b.id === batchId}
                 passkeys={passkeys}
                 open={open}
                 changed={changed}
@@ -294,6 +297,7 @@ export function Queues({
               <BatchCard
                 key={b.id}
                 batch={b}
+                focused={b.id === batchId}
                 passkeys={passkeys}
                 open={open}
                 changed={changed}

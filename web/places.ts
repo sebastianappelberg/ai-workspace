@@ -1,3 +1,5 @@
+import type { OperationsView } from "./Operations.tsx";
+
 /**
  * Back and forward through the owner's recent moves, on the browser's own
  * history: each session opened and each panel, result or file shown in it is
@@ -15,6 +17,8 @@ export type Place = {
   /** A project's page; its tab is the panel. */
   project?: string;
   panel?: string;
+  operationsView?: OperationsView;
+  batchId?: string;
   artifactKey?: string;
   artifactVersionId?: string;
   file?: string;
@@ -26,6 +30,8 @@ const fields = [
   "page",
   "project",
   "panel",
+  "operationsView",
+  "batchId",
   "artifactKey",
   "artifactVersionId",
   "file",

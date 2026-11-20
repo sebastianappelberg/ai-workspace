@@ -181,12 +181,14 @@ function SecretOutputs({
  */
 export function BatchCard({
   batch: b,
+  focused = false,
   passkeys,
   sealKey,
   open,
   changed,
 }: {
   batch: ConnectionApprovalView;
+  focused?: boolean;
   passkeys?: Allowed[];
   /** The app's key secrets are sealed to, from its catalogue. */
   sealKey?: SealKey;
@@ -204,6 +206,12 @@ export function BatchCard({
     [error, setError] = useState(""),
     [preparing, setPreparing] = useState(""),
     [secrets, setSecrets] = useState<Record<string, string>>({});
+  const card = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!focused) return;
+    card.current?.focus({ preventScroll: true });
+    card.current?.scrollIntoView({ block: "center" });
+  }, [focused]);
   const proposed = b.status === "proposed";
   const operations = b.kind === "write";
   // The Workspace session that proposed it, for the Workspace itself or for
@@ -330,6 +338,8 @@ export function BatchCard({
   return (
     <li
       className="operations-batch"
+      ref={card}
+      tabIndex={focused ? -1 : undefined}
       aria-label={
         operations
           ? `Actions for ${b.resourceName}`
