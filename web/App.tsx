@@ -110,6 +110,7 @@ import {
   ThemeArtifact,
   isThemeArtifact,
 } from "./Appearance.tsx";
+import { FileDiff } from "./FileDiff.tsx";
 import { PasskeySettings } from "./Passkeys.tsx";
 import { ConnectionSettings } from "./Connections.tsx";
 import { AccessSettings } from "./Access.tsx";
@@ -7989,13 +7990,17 @@ function Changes({
         </button>
       </div>
       <ChangeSummary view={view} />
-      <pre className="diff">
-        {diff === undefined
-          ? "Loading changes…"
-          : diff === null
-            ? "Couldn’t read the current changes. Refresh to try again."
-            : diff || "No changes captured yet."}
-      </pre>
+      {diff ? (
+        <FileDiff content={diff} />
+      ) : (
+        <pre className="diff">
+          {diff === undefined
+            ? "Loading changes…"
+            : diff === null
+              ? "Couldn’t read the current changes. Refresh to try again."
+              : "No changes captured yet."}
+        </pre>
+      )}
       <details className="checkpoints">
         <summary>Code checkpoints ({view.checkpoints.length})</summary>
         <button

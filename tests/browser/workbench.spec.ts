@@ -4603,6 +4603,68 @@ test("screenshots and long results load when shown, not with the session view", 
     .poll(() => image.evaluate((i: HTMLImageElement) => i.naturalWidth))
     .toBe(1);
 });
+test("Changes groups the live diff by file and highlights wrapped edits", async ({
+  page,
+}) => {
+  const longLine = "veryLongSettingName".repeat(10);
+  let content = [
+    "diff --git a/src/settings.ts b/src/settings.ts",
+    "--- a/src/settings.ts",
+    "+++ b/src/settings.ts",
+    "@@ -1,2 +1,2 @@",
+    " const settings = {",
+    `-  ${longLine}: 30,`,
+    `+  ${longLine}: 60,`,
+    "diff --git a/old notes.md b/new notes.md",
+    "similarity index 100%",
+    "rename from old notes.md",
+    "rename to new notes.md",
+    "New file: docs/example.md",
+  ].join("\n");
+  await page.route("**/api/sessions/*/diff", (route) =>
+    route.fulfill({ json: { content } }),
+  );
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Changes", exact: true }).click();
+  const panel = page.locator(".changes-panel");
+  await expect(panel.getByText("3 changed files")).toBeVisible();
+  const settings = panel
+    .locator("details")
+    .filter({ has: page.getByText("src/settings.ts", { exact: true }) });
+  await expect(settings.locator("summary")).toContainText("+1−1");
+  const added = settings.locator(".diff-row.added");
+  const removed = settings.locator(".diff-row.removed");
+  await expect(added).toContainText(`+  ${longLine}: 60,`);
+  await expect(removed).toContainText(`−  ${longLine}: 30,`);
+  const context = settings.locator(".diff-row.context");
+  expect(await added.evaluate((el) => el.clientHeight)).toBeGreaterThan(
+    await context.evaluate((el) => el.clientHeight),
+  );
+  expect(
+    await added.evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).not.toBe(
+    await removed.evaluate((el) => getComputedStyle(el).backgroundColor),
+  );
+  await expect(panel.getByText("docs/example.md").locator("..")).toHaveText(
+    "docs/example.mdNew file",
+  );
+  const rename = panel.locator("summary").filter({ hasText: "new notes.md" });
+  await expect(panel.getByText("rename from old notes.md")).toBeHidden();
+  await rename.focus();
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("rename from old notes.md")).toBeVisible();
+  content += "\nNew file: README.md";
+  await panel.getByRole("button", { name: "Refresh" }).click();
+  await expect(panel.getByText("4 changed files")).toBeVisible();
+  await expect(panel.getByText("rename from old notes.md")).toBeVisible();
+});
 test("Changes shows the running change summary and notes when code moved past it", async ({
   baseURL,
   page,

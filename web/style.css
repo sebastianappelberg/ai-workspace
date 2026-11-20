@@ -1953,6 +1953,103 @@ div.archived-bar {
   font-size: 11px;
   color: var(--muted);
 }
+.diff-files {
+  padding: 0 12px 16px;
+}
+.diff-files > p {
+  margin: 16px 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.diff-file {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.diff-file > summary,
+.diff-untracked {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--surface-muted);
+  overflow-wrap: anywhere;
+}
+.diff-file > summary::-webkit-details-marker {
+  display: none;
+}
+.diff-file > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  align-self: center;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.diff-file[open] > summary::before {
+  transform: rotate(45deg);
+}
+.diff-file > summary:focus-visible {
+  outline-offset: -2px;
+}
+.diff-counts,
+.diff-untracked small {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.diff-counts {
+  display: flex;
+  gap: 6px;
+  font: 12px var(--mono);
+}
+.diff-counts > :first-child,
+.diff-row.added .diff-sign {
+  color: var(--success);
+}
+.diff-counts > :last-child,
+.diff-row.removed .diff-sign {
+  color: var(--danger);
+}
+.diff-untracked small {
+  font-weight: 400;
+  color: var(--muted);
+}
+.diff-rows {
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
+}
+.diff-row {
+  display: grid;
+  grid-template-columns: 25px minmax(0, 1fr);
+  padding-right: 9px;
+  min-height: 1lh;
+  font: 12px/1.65 var(--mono);
+  color: var(--ink);
+}
+.diff-row code {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-sign {
+  text-align: center;
+  font-weight: 600;
+}
+.diff-row.meta {
+  color: var(--muted);
+}
+.diff-row.added {
+  background: var(--success-soft);
+}
+.diff-row.removed {
+  background: var(--danger-soft);
+}
 .checkpoints {
   margin: 0 16px;
   font-size: 11px;
