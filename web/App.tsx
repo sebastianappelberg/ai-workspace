@@ -72,6 +72,7 @@ import type {
   Delivery,
   AutomationView,
   SnippetName,
+  ReviewFinding,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import {
@@ -88,6 +89,7 @@ import {
   testExitCode,
 } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
+import { blocks, findingLine } from "../shared/review.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
   quotaWindowLabel,
@@ -437,7 +439,13 @@ const Review = memo(function Review({ content }: { content: string }) {
       typeof value.passed === "boolean" &&
       Array.isArray(value.findings) &&
       value.findings.every((finding: unknown) => typeof finding === "string")
-    )
+    ) {
+      // Rated items below the bar: shown so they aren't lost.
+      const recorded: string[] = Array.isArray(value.items)
+        ? (value.items as ReviewFinding[])
+            .filter((f) => !blocks(f))
+            .map(findingLine)
+        : [];
       return (
         <section aria-label="Independent review">
           <p>
@@ -459,6 +467,18 @@ const Review = memo(function Review({ content }: { content: string }) {
               ))}
             </ul>
           )}
+          {recorded.length > 0 && (
+            <>
+              <p>Recorded, not blocking</p>
+              <ul>
+                {recorded.map((line, index) => (
+                  <li key={index}>
+                    <Markdown content={line} />
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {((Array.isArray(value.notes) && value.notes.length > 0) ||
             (Array.isArray(value.validation) &&
               value.validation.length > 0)) && (
@@ -473,6 +493,7 @@ const Review = memo(function Review({ content }: { content: string }) {
           )}
         </section>
       );
+    }
   } catch {
     /* Incomplete streamed verdicts retain their readable response. */
   }

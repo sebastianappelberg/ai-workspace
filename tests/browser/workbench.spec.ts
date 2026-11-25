@@ -3840,6 +3840,12 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   const step = async (review?: {
     passed: boolean;
     findings: string[];
+    items?: {
+      id: string;
+      severity: string;
+      introduced: boolean;
+      text: string;
+    }[];
     notes?: string[];
   }) => {
     const response = await request.post("/api/test/review-step", {
@@ -3892,9 +3898,18 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await reviewMenu.click();
   await expect(reviewFix).toBeDisabled();
   await page.keyboard.press("Escape");
+  // A verdict as the host derives it from rated items: P2 doesn't block.
   await step({
     passed: true,
     findings: [],
+    items: [
+      {
+        id: "F1",
+        severity: "P2",
+        introduced: true,
+        text: "app.ts:12: slow filter",
+      },
+    ],
     notes: ["All checks passed; optional owner decision remains"],
   });
   await expect(
@@ -3908,6 +3923,13 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   const supporting = page.getByLabel("Supporting panel", { exact: true });
   await expect(
     supporting.getByText("Independent review passed", { exact: true }),
+  ).toBeVisible();
+  // Items below the bar stay visible instead of vanishing.
+  await expect(
+    supporting.getByText("Recorded, not blocking", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    supporting.getByText("F1 (P2): app.ts:12: slow filter", { exact: true }),
   ).toBeVisible();
   await supporting
     .getByText("Review notes and validation", { exact: true })

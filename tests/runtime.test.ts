@@ -373,6 +373,61 @@ test("provider adapters preserve continuation and fail closed on absent review v
     },
   );
 });
+test("rated review items decide what blocks, and a derived verdict parses to itself", () => {
+  const item = (id: string, severity: string, introduced: boolean) => ({
+    id,
+    severity,
+    introduced,
+    text: `server/x.ts:1: ${id}`,
+  });
+  const output = JSON.stringify({
+    // The reviewer's own passed/findings are ignored: the bar derives them.
+    passed: true,
+    findings: [],
+    items: [
+      item("F1", "P0", false),
+      item("F2", "P1", true),
+      item("F3", "P1", false),
+      item("F4", "P2", true),
+      item("F5", "P3", true),
+    ],
+    notes: ["Owner question"],
+  });
+  const verdict = reviewVerdict(output);
+  assert.equal(verdict?.passed, false);
+  assert.deepEqual(verdict?.findings, [
+    "F1 (P0, pre-existing): server/x.ts:1: F1",
+    "F2 (P1): server/x.ts:1: F2",
+  ]);
+  assert.equal(verdict?.items?.length, 5);
+  assert.deepEqual(verdict?.notes, ["Owner question"]);
+  // Stored verdicts are parsed again to reuse a passing review.
+  assert.deepEqual(reviewVerdict(JSON.stringify(verdict)), verdict);
+  // Only items below the bar: the review passes and keeps them.
+  const below = reviewVerdict(
+    JSON.stringify({
+      passed: false,
+      items: [item("F1", "P1", false), item("F2", "P2", true)],
+    }),
+  );
+  assert.equal(below?.passed, true);
+  assert.deepEqual(below?.findings, []);
+  assert.equal(below?.items?.length, 2);
+  assert.deepEqual(reviewVerdict('{"items":[]}'), {
+    passed: true,
+    findings: [],
+    items: [],
+  });
+  // A malformed item makes the whole verdict malformed.
+  for (const bad of [
+    item("F1", "P4", true),
+    { ...item("F1", "P1", true), introduced: "yes" },
+    { ...item("F1", "P1", true), text: " " },
+    { ...item("F1", "P1", true), id: "" },
+  ])
+    assert.equal(reviewVerdict(JSON.stringify({ items: [bad] })), undefined);
+  assert.equal(reviewVerdict('{"items":{}}'), undefined);
+});
 test("independent review uses an immutable snapshot when the live application changes files", async () => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-review-"));
   const root = rootDir.path;

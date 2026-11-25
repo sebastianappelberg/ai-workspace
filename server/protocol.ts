@@ -21,6 +21,7 @@ import {
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";
+import { reviewLimits, severities } from "../shared/review.ts";
 import type {
   Artifact,
   ArtifactVersion,
@@ -311,6 +312,18 @@ export type FollowReport = z.infer<typeof followReportSchema>;
 const reviewSchema = z.object({
   passed: z.boolean(),
   findings: z.array(z.string().min(1).max(5000)).max(100),
+  // Rated items the verdict was derived from, kept for the owner and later rounds.
+  items: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(reviewLimits.id),
+        severity: z.enum(severities),
+        introduced: z.boolean(),
+        text: z.string().min(1).max(reviewLimits.text),
+      }),
+    )
+    .max(reviewLimits.items)
+    .optional(),
   notes: z.array(z.string().max(5000)).max(100).optional(),
   summary: z.string().min(1).max(12000).optional(),
   validation: z.array(z.string().max(5000)).max(30).optional(),

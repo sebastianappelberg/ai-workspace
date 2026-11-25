@@ -130,10 +130,7 @@ test("commit subjects describe the request and PR reviews produce reusable summa
   j.execution.kind = "review";
   assert.match(promptFor(j), /self-contained/);
   assert.match(promptFor(j), /"validation"/);
-  assert.match(
-    promptFor(j),
-    /report every blocking defect you find, not only the first/,
-  );
+  assert.match(promptFor(j), /Report every item you find, not only the first/);
   j.execution.kind = "turn";
   assert.doesNotMatch(promptFor(j), /not only the first/);
 });
@@ -433,4 +430,22 @@ test("identity grouping handles renamed plans and keeps independent same-title p
     promptFor(j),
     /If product decisions are necessary.*necessary concise questions for the owner/,
   );
+});
+
+test("reviews are given the review bar and return rated items", () => {
+  const j = job();
+  j.execution.kind = "review";
+  const prompt = promptFor(j);
+  assert.match(prompt, /"items":\[\{"id":"F1","severity":"P0\|P1\|P2\|P3"/);
+  assert.match(
+    prompt,
+    /P0 always blocks delivery and P1 blocks when introduced/,
+  );
+  assert.match(prompt, /recover from any single fault at any point/);
+  assert.match(
+    prompt,
+    /guarantees, failure model and design expectations the repository guidance states/,
+  );
+  j.execution.kind = "turn";
+  assert.doesNotMatch(promptFor(j), /P0 always blocks/);
 });

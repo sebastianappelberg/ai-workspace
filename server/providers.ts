@@ -3,8 +3,16 @@ import type {
   ConversationLog,
   ConversationPart,
   Provider,
+  ReviewFinding,
+  ReviewVerdict,
   TokenUsage,
 } from "../shared/types.ts";
+import {
+  blocks,
+  findingLine,
+  reviewLimits,
+  severities,
+} from "../shared/review.ts";
 import { addUsage, estimateTokens, promptTokens } from "../shared/usage.ts";
 export interface ProviderResult {
   output: string;
@@ -891,33 +899,67 @@ export function activityEvents(
     },
   ];
 }
-export function reviewVerdict(
-  output: string,
-): import("../shared/types.ts").ReviewVerdict | undefined {
+const strings = (v: unknown) =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+const nonEmpty = (v: unknown) => typeof v === "string" && !!v.trim();
+const isFinding = (f: any): f is ReviewFinding =>
+  !!f &&
+  nonEmpty(f.id) &&
+  f.id.trim().length <= reviewLimits.id &&
+  (severities as readonly unknown[]).includes(f.severity) &&
+  typeof f.introduced === "boolean" &&
+  nonEmpty(f.text);
+/**
+ * A reviewer's JSON verdict, or undefined when it is missing or malformed.
+ * With rated `items`, `passed` and `findings` are derived from the review bar,
+ * so the verdict can't contradict itself; parsing a derived verdict again
+ * gives the same verdict. Without items, the legacy shape must agree with
+ * itself: passed exactly when there are no findings.
+ */
+export function reviewVerdict(output: string): ReviewVerdict | undefined {
   try {
     const text = output.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
     const v = JSON.parse(text);
     if (
+      !v ||
+      (v.notes !== undefined && !strings(v.notes)) ||
+      (v.summary !== undefined && !nonEmpty(v.summary)) ||
+      (v.validation !== undefined && !strings(v.validation))
+    )
+      return;
+    const rest = {
+      ...(v.notes === undefined ? {} : { notes: v.notes }),
+      ...(v.summary === undefined ? {} : { summary: v.summary }),
+      ...(v.validation === undefined ? {} : { validation: v.validation }),
+    };
+    if (v.items !== undefined) {
+      if (
+        !Array.isArray(v.items) ||
+        v.items.length > reviewLimits.items ||
+        !v.items.every(isFinding)
+      )
+        return;
+      // Long texts are cut to fit the protocol rather than losing the verdict.
+      const clip = (text: string) =>
+        text.length > reviewLimits.text
+          ? `${text.slice(0, reviewLimits.text - 1)}…`
+          : text;
+      const items: ReviewFinding[] = v.items.map((f: ReviewFinding) => ({
+        id: f.id.trim(),
+        severity: f.severity,
+        introduced: f.introduced,
+        text: clip(f.text.trim()),
+      }));
+      const findings = items.filter(blocks).map(findingLine);
+      return { passed: !findings.length, findings, items, ...rest };
+    }
+    if (
       typeof v.passed === "boolean" &&
       Array.isArray(v.findings) &&
-      v.findings.every((x: unknown) => typeof x === "string" && x.trim()) &&
-      (v.notes === undefined ||
-        (Array.isArray(v.notes) &&
-          v.notes.every((x: unknown) => typeof x === "string"))) &&
-      v.passed === (v.findings.length === 0) &&
-      (v.summary === undefined ||
-        (typeof v.summary === "string" && v.summary.trim())) &&
-      (v.validation === undefined ||
-        (Array.isArray(v.validation) &&
-          v.validation.every((x: unknown) => typeof x === "string")))
+      v.findings.every(nonEmpty) &&
+      v.passed === (v.findings.length === 0)
     )
-      return {
-        passed: v.passed,
-        findings: v.findings,
-        ...(v.notes === undefined ? {} : { notes: v.notes }),
-        ...(v.summary === undefined ? {} : { summary: v.summary }),
-        ...(v.validation === undefined ? {} : { validation: v.validation }),
-      };
+      return { passed: v.passed, findings: v.findings, ...rest };
   } catch {}
   return;
 }

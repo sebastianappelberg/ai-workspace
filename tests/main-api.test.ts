@@ -4,6 +4,8 @@ import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { createApp } from "../server/app.ts";
 import { promptFor } from "../server/turn-context.ts";
+import { reviewVerdict } from "../server/providers.ts";
+import { turnStateSchema } from "../server/protocol.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Job } from "../shared/types.ts";
 import { configured } from "./fixtures.ts";
@@ -775,6 +777,60 @@ test("a retry without open findings integrates and reviews as before, and handle
     );
     f.finish(integration, { ...clean, revision: "b".repeat(40) });
     assert.equal(f.domain.claim()!.execution.kind, "review");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a review's rated items survive the worker's completion and saved turn state", async () => {
+  const f = fixture();
+  try {
+    const requested = await f.request(
+      `/api/sessions/${f.session.id}/review-fix`,
+      { requestId: "rated" },
+    );
+    assert.equal(requested.status, 201);
+    const review = f.domain.claim()!;
+    assert.equal(review.execution.kind, "review");
+    // What the worker parses from the reviewer's output, as it sends it.
+    const verdict = reviewVerdict(
+      JSON.stringify({
+        items: [
+          {
+            id: "F1",
+            severity: "P2",
+            introduced: true,
+            text: `app.ts:3: ${"slow ".repeat(2000)}`,
+          },
+        ],
+        notes: ["Checks passed"],
+      }),
+    )!;
+    assert.equal(verdict.passed, true);
+    assert.equal(verdict.items![0].text.length, 4800);
+    const result = {
+      status: "succeeded",
+      output: "{}",
+      revision: "a".repeat(40),
+      review: verdict,
+    };
+    // A recovered attempt reuses its saved result, so the turn state keeps it.
+    assert.deepEqual(
+      turnStateSchema.parse({ result }).result?.review?.items,
+      verdict.items,
+    );
+    const complete = await f.request(
+      `/api/worker/executions/${review.execution.id}/complete`,
+      { leaseToken: review.execution.leaseToken, ...result },
+      true,
+    );
+    assert.equal(complete.status, 200);
+    const stored = f.store
+      .latestArtifacts(f.session.id)
+      .filter((a) => a.kind === "review")
+      .at(-1)!;
+    assert.deepEqual(JSON.parse(stored.content).items, verdict.items);
+    assert.deepEqual(reviewVerdict(stored.content), verdict);
   } finally {
     f.store.close();
   }
