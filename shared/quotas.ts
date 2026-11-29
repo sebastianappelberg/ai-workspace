@@ -13,6 +13,65 @@ export function quotaRemaining(
   if (window.resetsAt && Date.parse(window.resetsAt) <= now) return undefined;
   return Math.round(Math.max(0, Math.min(100, 100 - window.usedPercent)));
 }
+/** How long a quota snapshot counts as current. */
+export const quotaStaleAfter = 5 * 60_000;
+/** Whether a provider's snapshot is no longer current: failed, missing or old. */
+export function quotaStale(
+  quota: ProviderQuota | undefined,
+  now = Date.now(),
+): boolean {
+  return (
+    !!quota?.error ||
+    !quota?.checkedAt ||
+    now - Date.parse(quota.checkedAt) > quotaStaleAfter
+  );
+}
+/**
+ * The next moment what the quotas show changes without a new snapshot: a
+ * window resets, its countdown passes a minute, or a snapshot goes out of
+ * date. Undefined when nothing will change on its own.
+ */
+export function quotaNextChange(
+  quotas: ProviderQuota[] | undefined,
+  now = Date.now(),
+): number | undefined {
+  let next = Infinity;
+  for (const quota of quotas ?? []) {
+    const checked = quota.checkedAt ? Date.parse(quota.checkedAt) : NaN;
+    if (!quota.error && checked + quotaStaleAfter >= now)
+      next = Math.min(next, checked + quotaStaleAfter + 1);
+    for (const bucket of quota.buckets)
+      for (const window of bucket.windows) {
+        const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+        if (!(resetsAt > now)) continue;
+        // The countdown rounds up to whole minutes, so it can change only
+        // when a whole number of minutes remains; it ends at the reset. A
+        // longer one, such as "3d 4h", changes at fewer of those minutes.
+        const shown = quotaResetIn(window, now);
+        let at = resetsAt - Math.floor((resetsAt - now - 1) / 60_000) * 60_000;
+        while (at < resetsAt && at < next && quotaResetIn(window, at) === shown)
+          at += 60_000;
+        next = Math.min(next, at);
+      }
+  }
+  return Number.isFinite(next) ? next : undefined;
+}
+/**
+ * How long until the quotas, as shown at `shownAt`, must render again; 0
+ * when a change after that moment is already due, such as a snapshot that
+ * went out of date between rendering and scheduling. Undefined when nothing
+ * will change on its own.
+ */
+export function quotaUpdateDelay(
+  quotas: ProviderQuota[] | undefined,
+  shownAt: number,
+  now = Date.now(),
+): number | undefined {
+  const at = quotaNextChange(quotas, shownAt);
+  return at === undefined
+    ? undefined
+    : Math.min(86_400_000, Math.max(0, at - now));
+}
 // Compact time until the window resets, e.g. "3d 4h", "2h 15m" or "45m".
 export function quotaResetIn(
   window: QuotaWindow,

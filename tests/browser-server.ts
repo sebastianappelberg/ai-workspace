@@ -10,7 +10,7 @@ import { resolve } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Store } from "../server/store.ts";
+import { Store, entity } from "../server/store.ts";
 import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
 import { startLeaseRecovery } from "../server/recovery.ts";
@@ -670,6 +670,26 @@ app.post("/api/test/worker-status", async (c) => {
 });
 // Announces a session change the way the application does, for journeys whose
 // records come from a routed fixture rather than the store.
+// Completed system notes, enough to push older messages out of a view's window.
+app.post("/api/test/messages", async (c) => {
+  const { sessionId, count } = await c.req.json();
+  const s = store.require("sessions", sessionId);
+  store.transaction(() => {
+    for (let i = 0; i < count; i++)
+      store.put("messages", {
+        ...entity(),
+        projectId: s.projectId,
+        sessionId: s.id,
+        role: "system",
+        content: `Note ${i + 1}`,
+        attachments: [],
+        state: "complete",
+        intent: "discuss",
+      });
+    store.event("session.updated", { id: s.id }, s.projectId, s.id);
+  });
+  return c.json({ ok: true });
+});
 app.post("/api/test/session-event", async (c) => {
   const { sessionId, type } = await c.req.json();
   const s = store.require("sessions", sessionId);

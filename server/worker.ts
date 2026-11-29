@@ -57,7 +57,12 @@ import {
   type EnvironmentDeps,
 } from "./worker-environment.ts";
 import { z } from "zod";
-import type { CiReport, HarnessModel, Job } from "../shared/types.ts";
+import type {
+  CiReport,
+  HarnessLoginState,
+  HarnessModel,
+  Job,
+} from "../shared/types.ts";
 
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
   token = process.env.WORKER_TOKEN;
@@ -106,12 +111,25 @@ const sourceOf = (target: Pick<DeliveryTarget, "project" | "session">) =>
 // The agent image's PATH, read once: rebuilds keep the same definition.
 let agentPath: Promise<string[]> | undefined;
 // Subscription sign-ins the owner starts in the workspace (server/logins.ts).
+// A report that failed is sent again shortly while it is still the latest;
+// status reports also carry the latest, so a lost one never strands a prompt.
+const reportLogin = (state: HarnessLoginState, attempt = 0): void =>
+  void app("logins", state).catch((e) => {
+    console.error(`Sign-in report: ${redact(String(e))}`);
+    if (attempt >= 3) return;
+    setTimeout(
+      () => {
+        const current = logins
+          .latest()
+          .find((s) => s.harness === state.harness);
+        if (current?.version === state.version) reportLogin(state, attempt + 1);
+      },
+      1_000 * 2 ** attempt,
+    ).unref();
+  });
 const logins = harnessLogins(
   { ...config, scope },
-  (state) =>
-    void app("logins", state).catch((e) =>
-      console.error(`Sign-in report: ${redact(String(e))}`),
-    ),
+  (state) => reportLogin(state),
   {
     signedIn: () => {
       void reportCatalogs();
@@ -432,6 +450,8 @@ function maintainAgentImage() {
     })
     .finally(() => (imageUpdate = undefined));
 }
+// Status reports this worker process sent, in order.
+let statusSequence = 0;
 const status = (value: "ready" | "draining" | "stopping") =>
   app("status", {
     id: workerId,
@@ -446,6 +466,10 @@ const status = (value: "ready" | "draining" | "stopping") =>
       },
       agentImage,
       activeLogins: logins.states().map((s) => s.harness),
+      logins: logins.latest(),
+      // When this sample was taken, so a delayed report can't undo a newer
+      // sign-in state.
+      loginSnapshot: { sequence: ++statusSequence, version: logins.version() },
     }),
     ...workerHealth(config.root),
   });

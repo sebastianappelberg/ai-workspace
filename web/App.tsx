@@ -95,6 +95,8 @@ import {
   quotaWindowLabel,
   quotaRemaining,
   quotaResetIn,
+  quotaStale,
+  quotaUpdateDelay,
 } from "../shared/quotas.ts";
 import {
   addUsage,
@@ -137,9 +139,23 @@ import {
   type Place,
 } from "./places.ts";
 import { closeWatcher, reducedMotion, swipeTracker } from "./swipe.ts";
-import { api, ApiError, Icon, Select } from "./ui.tsx";
+import {
+  api,
+  ApiError,
+  Icon,
+  readDeadline,
+  Select,
+  transient,
+  unreachable,
+  UnreadableAnswer,
+} from "./ui.tsx";
 import { ModelFields, ModelSummary } from "./Models.tsx";
-import { createRefresher, type Parts } from "./refresh.ts";
+import {
+  createRefresher,
+  PartsFailed,
+  type Covered,
+  type Parts,
+} from "./refresh.ts";
 import { Approvals } from "./Approvals.tsx";
 import {
   ProjectPage,
@@ -158,6 +174,8 @@ type State = {
   merges?: RecentMerge[];
   settings: Settings;
   cursor: number;
+  /** The application process that answered, which streams name too. */
+  instance?: string;
   github: GitHubConnectionState;
   harnesses: HarnessCatalog[];
   quotas?: ProviderQuota[];
@@ -331,6 +349,37 @@ const isMergeKey = (e: KeyboardEvent) =>
 const isArchiveKey = (e: KeyboardEvent) =>
   e.code === "Backspace" && command(e) && e.altKey && !e.shiftKey;
 /** Why a queued session has not started, when it is the worker holding it back. */
+/** A read of a session's view under way, and the replay position it was asked at. */
+type ViewRead = {
+  askedAt: number;
+  owner: boolean;
+  // When it started among reads of views: a read started later sees at
+  // least what it would have.
+  seq: number;
+  request?: unknown;
+};
+/** An automatic read of a view that waits for its session's retry instead. */
+class ViewWaiting extends Error {
+  constructor() {
+    super("The view is read again once its retry is due");
+  }
+}
+/** Runs `run` now in the foreground, or once the app is shown again. */
+function whenVisible(run: () => void) {
+  if (!document.hidden) return run();
+  const shown = () => {
+    if (document.hidden) return;
+    document.removeEventListener("visibilitychange", shown);
+    run();
+  };
+  document.addEventListener("visibilitychange", shown);
+}
+/** The list with `item` in place of the entry with its id, or added. */
+function upsert<T extends { id: string }>(list: T[], item: T) {
+  return list.some((x) => x.id === item.id)
+    ? list.map((x) => (x.id === item.id ? item : x))
+    : [...list, item];
+}
 function heldBy(worker: State["worker"]) {
   if (worker.status === "draining")
     return "The worker restarts with changed code once running turns finish. Queued sessions start after that.";
@@ -584,6 +633,8 @@ function Modal({
   );
 }
 const narrowScreen = window.matchMedia("(max-width: 600px)");
+/** The width up to which a session shows its conversation or its panel, as tabs (web/style.css). */
+const tabbedSession = window.matchMedia("(max-width: 850px)");
 /** A project card's line about its sessions in the overview. */
 function projectSummary(sessions: ListedSession[]) {
   if (!sessions.length) return "No active sessions";
@@ -813,6 +864,36 @@ function useDrawerSwipe(
     };
   }, [drawer, backdrop, enabled, open, setOpen]);
 }
+/**
+ * Reads a snapshot, refusing an answer that is not one: a gateway can send
+ * an empty or foreign body with a success status. Refused as unreadable,
+ * it is retried like a restarting workbench instead of breaking the view.
+ */
+function readSnapshot<T>(path: string, valid: (value: any) => boolean) {
+  return api<T>(path, "GET", undefined, { deadline: readDeadline }).then(
+    (value) => {
+      if (!valid(value)) throw new UnreadableAnswer(200);
+      return value;
+    },
+  );
+}
+const readView = (id: string) =>
+  readSnapshot<SessionView>(
+    `/sessions/${id}`,
+    (v) =>
+      typeof v?.cursor === "number" &&
+      v.session?.id === id &&
+      Array.isArray(v.messages) &&
+      Array.isArray(v.executions),
+  );
+const readState = () =>
+  readSnapshot<State>(
+    "/state",
+    (v) =>
+      typeof v?.cursor === "number" &&
+      Array.isArray(v.sessions) &&
+      Array.isArray(v.projects),
+  );
 export default function App() {
   const [state, setState] = useState<State>(),
     [selected, setSelected] = useState<string | undefined>(
@@ -890,15 +971,74 @@ export default function App() {
     backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
     selectedRef = useRef(selected),
-    following = useRef<{ busy: boolean; next?: [string, string] }>({
+    following = useRef<{
+      busy: boolean;
+      next?: [string, string, number];
+      // Each progress read asked for; a retry yields to a newer one.
+      asked: number;
+      retry?: ReturnType<typeof setTimeout>;
+    }>({
       busy: false,
+      asked: 0,
     }),
     cursor = useRef(0),
+    // The furthest a snapshot moved the replay position past events the
+    // stream had delivered: events up to it reached no view open since. A
+    // view read before it, such as a hover prefetch an opening reuses, may
+    // lack them.
+    skipped = useRef(0),
     watchTurns = useRef(turnWatcher(setSelected)),
     // Recently opened sessions, oldest first, shown at once when the owner
     // returns to them while a fresh view loads.
     views = useRef(new Map<string, SessionView>()),
-    loading = useRef(new Map<string, Promise<SessionView>>()),
+    // Per session, the turn whose progress was last streamed into its view,
+    // and the cursor of the progress event that asked for it.
+    streamed = useRef(new Map<string, { at: number; executionId: string }>()),
+    // Per session, the latest progress event, which a view loaded after it
+    // was sent may not show yet.
+    progressed = useRef(
+      new Map<string, { cursor: number; executionId: string }>(),
+    ),
+    // Per session, the cursor of the latest event that changed its full
+    // view: a view whose snapshot is older, such as one a hover prefetched
+    // before a turn completed, is read again when the session opens.
+    invalidated = useRef(new Map<string, number>()),
+    // The cursors the latest state and session view snapshots cover: an
+    // event they already show, such as one a reconnected stream replays
+    // after the reconnect's own reads, needs no read of its own.
+    snapshots = useRef({ state: 0, view: { id: "", cursor: 0 } }),
+    // The application process the latest state came from.
+    stateInstance = useRef<string | undefined>(undefined),
+    // Per session, its view's read under way, and the replay position when
+    // it was asked for: its snapshot covers at least that.
+    loading = useRef(
+      new Map<
+        string,
+        ViewRead & { request: Promise<SessionView> }
+      >(),
+    ),
+    // Reads of views started so far, and per session the latest started
+    // that loaded.
+    viewReads = useRef(0),
+    viewFresh = useRef(new Map<string, number>()),
+    // The first read that may follow the latest gap in the stream: one
+    // started before it can miss what the stream no longer replays, so it
+    // answers no caller afterwards.
+    viewGap = useRef(0),
+    // The open session's retry after its view failed to load, whichever
+    // read failed: one at a time, a little later each time, with the error
+    // it shows meanwhile. Only a read started at or after `from` answers
+    // it: one started after the reads that failed, and after the automatic
+    // reads asked for while it waits. Until `until`, none of those reads on
+    // its own.
+    viewRetry = useRef<{
+      id: string;
+      tries: number;
+      from: number;
+      until: number;
+      timer?: ReturnType<typeof setTimeout>;
+      shown?: string;
+    }>(undefined),
     prefetchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   selectedRef.current = selected;
   /** Caches a loaded view and shows it if its session is open, unless a newer one is known. */
@@ -906,6 +1046,25 @@ export default function App() {
     const id = next.session.id,
       known = views.current.get(id);
     if (known && known.cursor > next.cursor) return known;
+    // A full view taken before the progress event the latest streamed answer
+    // followed keeps that progress: the reply and turn as followed are newer
+    // than its own. One that covers the event already shows it, perhaps
+    // without the reply, which an unrelated later event may have put outside
+    // its message window: the answer's own cursor, moved on by that event,
+    // says nothing of this. Progress after the view is followed again.
+    const followed = streamed.current.get(id);
+    if (followed && known && next.cursor < followed.at) {
+      const replyId = `reply-${followed.executionId}`,
+        reply = known.messages.find((m) => m.id === replyId),
+        execution = known.executions.find((e) => e.id === followed.executionId);
+      next = {
+        ...next,
+        messages: reply ? upsert(next.messages, reply) : next.messages,
+        executions: execution
+          ? upsert(next.executions, execution)
+          : next.executions,
+      };
+    } else if (followed) streamed.current.delete(id);
     views.current.delete(id);
     views.current.set(id, next);
     // Only a few views stay cached; they carry messages and small artifacts.
@@ -915,16 +1074,148 @@ export default function App() {
     if (selectedRef.current === id) setView(next);
     return next;
   }
-  /** Loads a session's view, sharing a request already under way. */
-  function load(id: string) {
-    let request = loading.current.get(id);
-    if (!request) {
-      request = api<SessionView>(`/sessions/${id}`)
-        .then(remember)
-        .finally(() => loading.current.delete(id));
-      loading.current.set(id, request);
+  /**
+   * Follows progress the stream announced while the session's view was
+   * missing or loading: the event is behind the cursor, and the view, read
+   * before it, cannot show it.
+   */
+  function catchUp(next: SessionView) {
+    const id = next.session.id,
+      latest = progressed.current.get(id);
+    if (latest && latest.cursor > next.cursor && selectedRef.current === id)
+      void follow(id, latest.executionId, latest.cursor);
+    return next;
+  }
+  function noteView(next: SessionView) {
+    const seen = snapshots.current.view;
+    if (seen.id !== next.session.id || seen.cursor < next.cursor)
+      snapshots.current.view = { id: next.session.id, cursor: next.cursor };
+  }
+  /**
+   * Loads a session's view: the one loader for opening, startup, refreshes
+   * and prefetches. A read already under way is shared when it was asked
+   * for at or after `after`, the replay position its snapshot must cover;
+   * by default any is. Whichever read of the open session fails, one retry
+   * follows, shared by every caller: until it is due, automatic reads of
+   * that session read nothing, only raising what the retry must cover, and
+   * fail with a ViewWaiting. Only the owner's reads go ahead.
+   */
+  function load(
+    id: string,
+    { after = -1, owner = false, retrying = false } = {},
+  ): Promise<SessionView> {
+    const pending = loading.current.get(id),
+      retry = viewRetry.current?.id === id ? viewRetry.current : undefined;
+    if (
+      pending &&
+      pending.askedAt >= after &&
+      pending.seq >= viewGap.current &&
+      (!retrying || !retry || pending.seq >= retry.from)
+    ) {
+      pending.owner ||= owner;
+      return pending.request;
     }
+    if (!owner && !retrying && retry && Date.now() < retry.until) {
+      retry.from = viewReads.current;
+      return Promise.reject(new ViewWaiting());
+    }
+    // Whether the owner asked for it, now or by joining it later.
+    const entry: ViewRead = {
+      askedAt: cursor.current,
+      owner,
+      seq: viewReads.current++,
+    };
+    const request: Promise<SessionView> = readView(id)
+      .then(
+        (next) => {
+          noteView(next);
+          viewFresh.current.set(
+            id,
+            Math.max(viewFresh.current.get(id) ?? -1, entry.seq),
+          );
+          viewLoaded(id, entry.seq);
+          return catchUp(remember(next));
+        },
+        (error) => {
+          viewFailed(id, error, entry);
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (loading.current.get(id)?.request === request)
+          loading.current.delete(id);
+      });
+    entry.request = request;
+    loading.current.set(
+      id,
+      entry as typeof entry & { request: typeof request },
+    );
     return request;
+  }
+  /**
+   * A read of a session's view, started as `seq`, loaded. It answers the
+   * session's retry only when it started after what the retry waits for:
+   * an older read finishing after a newer one failed leaves that retry due.
+   */
+  function viewLoaded(id: string, seq: number) {
+    const retry = viewRetry.current;
+    if (retry?.id !== id || seq < retry.from) return;
+    clearTimeout(retry.timer);
+    viewRetry.current = undefined;
+    const stale = retry.shown;
+    if (stale !== undefined)
+      setError((current) => (current === stale ? "" : current));
+  }
+  /**
+   * A failed read of a session's view. Only the open session's is retried:
+   * a transient failure (a restarting proxy, a stalled or unreadable answer,
+   * a server error) is read again while the session stays open and the app
+   * is in the foreground. A server error shows meanwhile, until it loads.
+   * A read that one started after it answers for, loaded or still under
+   * way, fails without an error or a retry: the newer one decides. A view
+   * cached before it never does, whatever its cursor: after a gap in the
+   * stream, as when missed events expired, that cursor says nothing of what
+   * happened since.
+   */
+  function viewFailed(id: string, error: Error, read: ViewRead) {
+    if (sessionGone(id, error)) return;
+    if ((viewFresh.current.get(id) ?? -1) > read.seq) return;
+    const newer = loading.current.get(id);
+    if (newer && newer !== read && newer.seq > read.seq) {
+      newer.owner ||= read.owner;
+      return;
+    }
+    if (!transient(error)) return setError(error.message);
+    let retry = viewRetry.current;
+    if (retry?.id !== id) {
+      clearTimeout(retry?.timer);
+      retry = viewRetry.current = {
+        id,
+        tries: 0,
+        from: read.seq + 1,
+        until: 0,
+      };
+    }
+    retry.from = Math.max(retry.from, read.seq + 1);
+    // Asked for by the owner, even an unreachable workbench shows, as for
+    // the state; otherwise it shows as disconnected.
+    if (read.owner || !unreachable(error))
+      setError((retry.shown = String(error.message)));
+    // Another read failed while this retry waits: it answers both.
+    if (retry.timer) return;
+    const waiting = retry,
+      ms = Math.min(30_000, 1_000 * 2 ** waiting.tries++);
+    waiting.until = Date.now() + ms;
+    waiting.timer = setTimeout(() => {
+      waiting.timer = undefined;
+      whenVisible(() => {
+        if (viewRetry.current === waiting && selectedRef.current === id)
+          void load(id, {
+            after: cursor.current,
+            retrying: true,
+          }).catch(() => {});
+      });
+    }, ms);
   }
   /**
    * Handles a failed load of a session's view that needs no error: one the
@@ -948,43 +1239,100 @@ export default function App() {
     }
     return false;
   }
-  function sessionLoadFailed(id: string, error: Error) {
-    if (!sessionGone(id, error)) setError(error.message);
-  }
   // Pausing on a session that isn't cached loads it before the click.
   const prefetch = (id: string) => ({
     onPointerEnter: () => {
       clearTimeout(prefetchTimer.current);
       if (!views.current.has(id))
         prefetchTimer.current = setTimeout(() => {
-          // A click meanwhile may already have loaded it.
-          if (!views.current.has(id)) void load(id).catch(() => {});
+          // A click meanwhile may already have loaded it; a hidden app,
+          // backgrounded just after the hover, reads nothing.
+          if (!views.current.has(id) && !document.hidden)
+            void load(id).catch(() => {});
         }, 120);
     },
     onPointerLeave: () => clearTimeout(prefetchTimer.current),
   });
-  /** Reloads the parts a refresh asks for, the open session's view alongside the state. */
-  async function loadParts(want: Parts) {
+  /**
+   * Reloads the parts a refresh asks for, the open session's view alongside
+   * the state, saying what each snapshot covers. A part that failed is
+   * reported as such, so the other one, loaded, isn't read again.
+   */
+  async function loadParts(want: {
+    state: boolean;
+    view: boolean;
+    owner?: boolean;
+  }): Promise<Covered> {
     const id = selectedRef.current,
+      // The loader retries a view that failed, so a refresh never does.
       viewing =
-        id && want.view ? api<SessionView>(`/sessions/${id}`) : undefined;
+        id && want.view
+          ? load(id, { after: cursor.current, owner: want.owner })
+          : undefined,
+      stating = want.state ? readState() : undefined;
     viewing?.catch(() => {});
-    if (want.state) {
-      const next = await api<State>("/state");
-      setState(next);
-      watchTurns.current(next.sessions, next.merges);
-      cursor.current = Math.max(cursor.current, next.cursor);
-    }
+    const covered: Covered = {},
+      failing = { state: false, view: false };
+    let failure: Error | undefined;
+    // The state shows as soon as it arrives, without waiting for the view.
+    if (stating)
+      await stating.then(
+        (next) => {
+          setState(next);
+          stateInstance.current = next.instance;
+          watchTurns.current(next.sessions, next.merges);
+          covered.state = next.cursor;
+          snapshots.current.state = Math.max(
+            snapshots.current.state,
+            next.cursor,
+          );
+        },
+        (error) => {
+          failure = error;
+          failing.state = true;
+        },
+      );
     if (id && viewing)
-      await viewing.then(remember, (error) => {
-        if (!sessionGone(id, error)) throw error;
-      });
+      await viewing.then(
+        (next) => {
+          // Its cursor covers only the session it shows: once the owner
+          // moved to another, a refresh due for that one still runs.
+          if (selectedRef.current === id) covered.view = next.cursor;
+        },
+        () => {},
+      );
+    // Where the event stream may resume: only past what every snapshot just
+    // loaded covers. The open view, read first, can be older than the state,
+    // and events between the two would otherwise never reach it. Without the
+    // open view beside it, the state says nothing of the view. A part that
+    // failed is read again whole, so what the others covered still counts:
+    // a stream opened after a failed startup state resumes from the loaded
+    // view instead of from the server's present, which would skip progress
+    // saved in between. It counts only while what it read is still what
+    // shows: a session opened meanwhile, even from the overview, may have a
+    // view older than the state, and the first stream's starting point waits
+    // for that view instead.
+    if (want.state && selectedRef.current === id && (!id || viewing)) {
+      const resume = Math.min(
+        covered.state ?? Infinity,
+        covered.view ?? Infinity,
+      );
+      if (resume !== Infinity)
+        if (resume > cursor.current) {
+          cursor.current = resume;
+          skipped.current = Math.max(skipped.current, resume);
+        }
+    }
+    if (failure) throw new PartsFailed(failure, failing);
+    return covered;
   }
   const latestLoad = useRef(loadParts);
   latestLoad.current = loadParts;
   const refresher = useRef<ReturnType<typeof createRefresher>>(undefined);
   refresher.current ??= createRefresher({
     load: (want) => latestLoad.current(want),
+    paused: () => document.hidden,
+    whenResumed: whenVisible,
     setError,
     setConnected,
   });
@@ -998,13 +1346,34 @@ export default function App() {
   /**
    * Follows a running turn of the open session: its progress and the part of
    * its streaming reply this view lacks, without reloading the whole view.
+   * `at` is the cursor of the progress event that asked: a full snapshot
+   * taken at or after it already shows that progress, so the answer, which
+   * may be for a turn that finished long ago, is dropped rather than merged.
+   * Merged, a reply outside that snapshot's message window would show again
+   * after newer messages.
    */
-  async function follow(sessionId: string, executionId: string) {
+  async function follow(
+    sessionId: string,
+    executionId: string,
+    at: number,
+    attempt = 0,
+  ): Promise<void> {
+    const covered = () =>
+      (views.current.get(sessionId)?.cursor ?? -1) >= at;
+    if (covered()) return;
+    // A hidden app reads nothing in the background; it follows on showing.
+    if (document.hidden)
+      return whenVisible(() => {
+        if (selectedRef.current === sessionId)
+          void follow(sessionId, executionId, at, attempt);
+      });
     if (following.current.busy) {
-      following.current.next = [sessionId, executionId];
+      following.current.next = [sessionId, executionId, at];
       return;
     }
     following.current.busy = true;
+    clearTimeout(following.current.retry);
+    const asked = ++following.current.asked;
     try {
       const replyId = `reply-${executionId}`,
         known = views.current.get(sessionId);
@@ -1016,11 +1385,15 @@ export default function App() {
         generation = sent?.replyGeneration ?? 0;
       const live = await api<SessionLive>(
         `/sessions/${sessionId}/live?execution=${encodeURIComponent(executionId)}&from=${from}${sent ? `&generation=${generation}` : ""}`,
+        "GET",
+        undefined,
+        { deadline: readDeadline },
       );
       const current = views.current.get(sessionId);
       // A view loaded after this answer was taken, such as the completed
-      // turn's, already knows more than it.
-      if (!current || live.cursor < current.cursor) return;
+      // turn's, already knows more than it, as does one loaded meanwhile
+      // that covers the event that asked.
+      if (!current || live.cursor < current.cursor || covered()) return;
       const held = current.messages.find((m) => m.id === replyId);
       // The view changed meanwhile, so the reply's new part no longer fits it.
       if (
@@ -1029,16 +1402,16 @@ export default function App() {
         ((held?.content.length ?? 0) !== from ||
           (held?.replyGeneration ?? 0) !== generation)
       )
-        return void refresh({ state: false, view: true });
-      const replace = <T extends { id: string }>(list: T[], item: T) =>
-        list.some((x) => x.id === item.id)
-          ? list.map((x) => (x.id === item.id ? item : x))
-          : [...list, item];
+        // Read in the background: the owner asked for none of it, and a
+        // hidden app reads it once shown.
+        return void refresh({ state: false, view: true }, { background: true });
+      // This answer is the newest progress, so no earlier one overrides it.
+      streamed.current.delete(sessionId);
       remember({
         ...current,
-        executions: replace(current.executions, live.execution),
+        executions: upsert(current.executions, live.execution),
         messages: live.reply
-          ? replace(current.messages, {
+          ? upsert(current.messages, {
               ...live.reply.message,
               content: live.reply.reset
                 ? live.reply.message.content
@@ -1046,8 +1419,32 @@ export default function App() {
             })
           : current.messages,
       });
+      // Recorded after the merge, whose view cursor is older than the answer.
+      streamed.current.set(sessionId, { at, executionId });
     } catch {
-      // The next event or refresh catches up.
+      // The event that asked is behind the cursor, and the turn may say
+      // nothing more for minutes: read again, a little later each time, while
+      // the session stays open and nothing newer asked. After about half a
+      // minute the whole view reloads instead, retrying on its own.
+      if (following.current.next || selectedRef.current !== sessionId) return;
+      if (attempt >= 5)
+        return void refresh({ state: false, view: true }, { background: true });
+      following.current.retry = setTimeout(
+        () => {
+          if (
+            following.current.asked === asked &&
+            selectedRef.current === sessionId
+          )
+            whenVisible(() => {
+              if (
+                following.current.asked === asked &&
+                selectedRef.current === sessionId
+              )
+                void follow(sessionId, executionId, at, attempt + 1);
+            });
+        },
+        1_000 * 2 ** attempt,
+      );
     } finally {
       following.current.busy = false;
       const next = following.current.next;
@@ -1088,7 +1485,7 @@ export default function App() {
       closed = false,
       timer: ReturnType<typeof setTimeout>,
       lastEvent = 0;
-    const parts = { state: false, view: false };
+    const parts = { state: false, view: false, cursor: 0 };
     // Events say what changed: progress of the open session's turn streams
     // into its view; other session events reload the state, and the view only
     // when they concern the open session.
@@ -1102,71 +1499,196 @@ export default function App() {
       cursor.current = Math.max(cursor.current, event.cursor);
       lastEvent = Date.now();
       if (event.type === "execution.progress") {
+        if (event.sessionId && event.data.id)
+          progressed.current.set(event.sessionId, {
+            executionId: event.data.id,
+            cursor: event.cursor,
+          });
         if (
           event.sessionId &&
           event.sessionId === selectedRef.current &&
           event.data.id
         )
-          void follow(event.sessionId, event.data.id);
+          void follow(event.sessionId, event.data.id, event.cursor);
         return;
       }
       parts.state = true;
-      if (event.sessionId && event.sessionId === selectedRef.current)
-        parts.view = true;
+      parts.cursor = Math.max(parts.cursor, event.cursor);
+      if (event.sessionId) {
+        invalidated.current.set(
+          event.sessionId,
+          Math.max(invalidated.current.get(event.sessionId) ?? 0, event.cursor),
+        );
+        if (event.sessionId === selectedRef.current) parts.view = true;
+      }
       clearTimeout(timer);
+      // A snapshot that covers the event, such as one a reconnect is already
+      // reading when the stream replays what it missed, answers it.
       timer = setTimeout(() => {
-        const next = { ...parts };
+        const next = { ...parts },
+          seen = snapshots.current;
         parts.state = parts.view = false;
-        void refresh(next, { background: true });
+        parts.cursor = 0;
+        if (next.cursor <= seen.state) next.state = false;
+        if (
+          seen.view.id === selectedRef.current &&
+          next.cursor <= seen.view.cursor
+        )
+          next.view = false;
+        if (next.state || next.view) void refresh(next, { background: true });
       }, 70);
     };
     // A stream the proxy refused while the workbench restarted stays closed,
     // so it reopens, a little later each time, where the state left off.
     let retries = 0,
       reopening: ReturnType<typeof setTimeout> | undefined,
-      opened = false;
+      opened = false,
+      // Whether the stream may have missed events since a connection last
+      // opened: an attempt failed, or hiding the app closed or kept one from
+      // opening. The replay may no longer have them.
+      attemptsFailed = false;
     const open = () => {
       reopening = undefined;
       if (closed) return;
+      // Deferred while hidden, as for a tab that starts hidden: what happens
+      // until it opens may be gone from replay by then.
+      if (document.hidden) return void (attemptsFailed = true);
       stream?.close();
       const next = new EventSource(
         cursor.current ? `/api/events?after=${cursor.current}` : "/api/events",
       );
       stream = next;
+      // Whether this connection is the first: a later one reads everything
+      // again when it opens.
+      let first = false;
       next.onopen = () => {
         retries = 0;
         setConnected(true);
-        // A reopened stream may have missed what happened meanwhile.
-        if (opened) void refresh(undefined, { background: true });
+        // A reopened stream may have missed what happened meanwhile. So may
+        // the first one after attempts that failed: the reads those attempts
+        // made moved the replay position, perhaps past a view still loading,
+        // such as a hover prefetch the owner then opened.
+        const missed = opened || attemptsFailed;
+        if (missed) {
+          // What it missed may be gone from replay: only views read from
+          // now on show it, never one already under way.
+          viewGap.current = viewReads.current;
+          void refresh(undefined, { background: true });
+        }
+        first = !missed;
         opened = true;
+        attemptsFailed = false;
       };
+      // The first stream may come from an application restarted since the
+      // state was read. What the old one showed of the worker and the host
+      // has no event to replay, such as a worker that went offline in
+      // between, so the state is read again.
+      next.addEventListener("hello", (e) => {
+        lastEvent = Date.now();
+        const { instance } = JSON.parse((e as MessageEvent).data) as {
+          instance?: string;
+        };
+        if (
+          first &&
+          stateInstance.current &&
+          instance &&
+          instance !== stateInstance.current
+        )
+          void refresh({ state: true, view: false }, { background: true });
+      });
       next.onerror = () => {
         setConnected(false);
-        if (next.readyState === EventSource.CLOSED && !reopening)
-          reopening = setTimeout(
-            open,
-            Math.min(30_000, 2_000 * 2 ** retries++),
-          );
+        if (next.readyState === EventSource.CLOSED) failed();
       };
       next.addEventListener("update", update);
+      // The server pings a quiet stream, so a quiet stream costs no reloads.
+      next.addEventListener("ping", () => (lastEvent = Date.now()));
+      // Also when this attempt started, for its deadline.
+      lastEvent = Date.now();
     };
+    // A stream that could not open, or would not: an EventSource says nothing
+    // of why, so ordinary requests find out, showing an expired login as one
+    // rather than retrying in silence, and the stream reopens later. Until it
+    // does, each attempt (2 seconds apart, then up to 30) also brings the
+    // state and the open conversation up to date; they stop once it opens.
+    const failed = () => {
+      stream?.close();
+      stream = undefined;
+      attemptsFailed = true;
+      if (reopening || closed) return;
+      void refresh(undefined, { background: true });
+      reopening = setTimeout(open, Math.min(30_000, 2_000 * 2 ** retries++));
+    };
+    // When the owner opened another session while the first reads ran, they
+    // set no replay position: the view they read is not the one open. The
+    // stream then resumes from what the state and the open session's view
+    // both cover, never from the server's present, which would skip progress
+    // saved after that view's snapshot. A view still loading was asked for
+    // before the state answered, so it may be older and is waited for; any
+    // asked for later is newer than the state.
+    async function startingPoint() {
+      // The owner may move on while a view loads, to a session whose own
+      // read, perhaps a prefetch, is also older than the state: each one
+      // open after a wait is waited for in turn.
+      for (;;) {
+        if (cursor.current) return;
+        const asked = selectedRef.current,
+          pending = asked ? loading.current.get(asked)?.request : undefined;
+        if (!pending) break;
+        await pending.catch(() => {});
+      }
+      const id = selectedRef.current,
+        bounds = [
+          snapshots.current.state,
+          (id && views.current.get(id)?.cursor) || 0,
+        ].filter((c) => c > 0);
+      if (bounds.length) {
+        cursor.current = Math.min(...bounds);
+        skipped.current = Math.max(skipped.current, cursor.current);
+      }
+    }
     // The stream starts where the first state left off, so it never replays
     // history the state already shows.
-    void refresh().then(open);
-    // A safety net while the stream is quiet or disconnected.
-    const heartbeat = setInterval(() => {
-      if (
-        stream?.readyState !== EventSource.OPEN ||
-        Date.now() - lastEvent > 20_000
-      )
-        void refresh(undefined, { background: true });
-    }, 20_000);
+    let started = false;
+    void refresh()
+      .then(startingPoint)
+      .then(() => {
+        started = true;
+        open();
+      });
+    // A stream that neither pings nor updates has stalled somewhere between
+    // here and the server: reopening it catches up from the cursor. One still
+    // connecting after 20 seconds has failed.
+    const watchdog = setInterval(() => {
+      if (document.hidden || !stream) return;
+      if (stream.readyState === EventSource.OPEN) {
+        if (Date.now() - lastEvent > 45_000) open();
+      } else if (Date.now() - lastEvent > 20_000) {
+        setConnected(false);
+        failed();
+      }
+    }, 5_000);
+    // A hidden app (a phone's Home Screen app in the background) keeps no
+    // stream; push notifications cover it, and showing it again catches up.
+    const visibility = () => {
+      if (document.hidden) {
+        // Even before the first stream opened: one cancelled while it
+        // connected, or never started, leaves a gap its replay may not fill.
+        attemptsFailed = true;
+        clearTimeout(reopening);
+        reopening = undefined;
+        stream?.close();
+        stream = undefined;
+      } else if (started && !stream && !reopening) open();
+    };
+    document.addEventListener("visibilitychange", visibility);
     return () => {
       closed = true;
       stream?.close();
       clearTimeout(timer);
       clearTimeout(reopening);
-      clearInterval(heartbeat);
+      clearInterval(watchdog);
+      document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
   useEffect(() => {
@@ -1193,8 +1715,29 @@ export default function App() {
           ? views.current.get(selected)
           : undefined,
     );
-    if (selected)
-      void load(selected).catch((error) => sessionLoadFailed(selected, error));
+    if (!selected) return;
+    void load(selected).then(
+      (next) => {
+        if (selectedRef.current !== selected) return;
+        // A change announced after this view's snapshot, while the
+        // session wasn't open, isn't in it: a prefetch read it earlier.
+        // So may one the replay position skipped past. The refresh path
+        // reads it, waiting while the app is hidden.
+        if (
+          (invalidated.current.get(selected) ?? 0) > next.cursor ||
+          next.cursor < skipped.current
+        )
+          void refresh({ state: false, view: true }, { background: true });
+      },
+      // The loader shows the error and retries.
+      () => {},
+    );
+    return () => {
+      const retry = viewRetry.current;
+      if (retry?.id !== selected) return;
+      clearTimeout(retry.timer);
+      viewRetry.current = undefined;
+    };
   }, [selected]);
   // Without an open session, the place is a project's page or the overview.
   useEffect(() => {
@@ -1555,7 +2098,7 @@ export default function App() {
         JSON.stringify({ ...defaults, mode: b.mode }),
       );
       // Open the new session with its prompt showing, not a loading screen.
-      setView(remember(await api<SessionView>(`/sessions/${sessionId}`)));
+      setView(await load(sessionId));
       choose(sessionId);
     });
   }
@@ -1566,6 +2109,7 @@ export default function App() {
     state?.settings.defaultProvider ||
     "codex";
   const quota = state?.quotas?.find((q) => q.provider === quotaProvider);
+  const quotaNow = useQuotaClock(state?.quotas);
   // The sidebar is one Tab stop, the open session's button unless the arrow
   // keys moved it; the rest are reached with the arrow keys.
   const navStops = [...(workspace ? [workspace] : []), ...projects].flatMap(
@@ -1591,15 +2135,15 @@ export default function App() {
   const quotaStatus =
     !quota?.checkedAt || !quotaWindows.length
       ? "Not reported yet"
-      : quota.error || Date.now() - Date.parse(quota.checkedAt) > 5 * 60_000
+      : quotaStale(quota, quotaNow)
         ? "Snapshot out of date"
         : undefined;
   // One aligned row per window: label, remaining, time to reset.
   const quotaRows = quotaStatus
     ? []
     : quotaWindows.map((w) => {
-        const remaining = quotaRemaining(w);
-        const resetIn = quotaResetIn(w);
+        const remaining = quotaRemaining(w, quotaNow);
+        const resetIn = quotaResetIn(w, quotaNow);
         return [
           w.windowMinutes === 300
             ? "5h"
@@ -2195,6 +2739,7 @@ export default function App() {
         {dialog === "quota" && state && (
           <QuotaDialog
             quotas={state.quotas || []}
+            now={quotaNow}
             onClose={() => setDialog(null)}
           />
         )}
@@ -2242,11 +2787,42 @@ function ArchivedProjects({
     </div>
   );
 }
+/**
+ * The time quotas are shown as of. Idle apps read no new snapshot, so it
+ * renders again on its own when a window resets, a countdown changes or a
+ * snapshot goes out of date, and on showing the app.
+ */
+function useQuotaClock(quotas: ProviderQuota[] | undefined) {
+  const [tick, setTick] = useState(0),
+    // What shows is as of this render; the update is scheduled from the
+    // same moment, so a change due between the two is not skipped.
+    now = Date.now(),
+    shownAt = useRef(now);
+  shownAt.current = now;
+  useEffect(() => {
+    const delay = quotaUpdateDelay(quotas, shownAt.current);
+    const shown = () => {
+      if (!document.hidden) setTick((t) => t + 1);
+    };
+    document.addEventListener("visibilitychange", shown);
+    const timer =
+      delay === undefined
+        ? undefined
+        : setTimeout(() => setTick((t) => t + 1), delay);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", shown);
+    };
+  }, [quotas, tick]);
+  return now;
+}
 function QuotaDialog({
   quotas,
+  now,
   onClose,
 }: {
   quotas: ProviderQuota[];
+  now: number;
   onClose: () => void;
 }) {
   return (
@@ -2258,10 +2834,7 @@ function QuotaDialog({
       </p>
       {(["codex", "claude"] as const).map((provider) => {
         const quota = quotas.find((q) => q.provider === provider);
-        const stale =
-          !!quota?.error ||
-          !quota?.checkedAt ||
-          Date.now() - Date.parse(quota.checkedAt) > 5 * 60_000;
+        const stale = quotaStale(quota, now);
         return (
           <section
             className="quota-card"
@@ -2281,9 +2854,9 @@ function QuotaDialog({
                     <h4>{bucket.name || bucket.id}</h4>
                   )}
                   {bucket.windows.map((window, i) => {
-                    const remaining = quotaRemaining(window),
+                    const remaining = quotaRemaining(window, now),
                       label = quotaWindowLabel(window),
-                      resetIn = quotaResetIn(window);
+                      resetIn = quotaResetIn(window, now);
                     return (
                       <div className="quota-window" key={i}>
                         <div className="quota-window-heading">
@@ -4803,7 +5376,7 @@ function Composer({
     const { draft, mode } = readMemory(s.id);
     return { draft, mode: mode ?? defaultMode(workspace) };
   });
-  const [attachments, setAttachments] = useState<Artifact[]>([]),
+  const [attachments, setAttachments] = useState<ViewArtifact[]>([]),
     [sending, setSending] = useState(false);
   // Phones give the conversation more room: while the owner is not typing,
   // the composer shrinks to one line beside its main button.
@@ -4951,17 +5524,12 @@ function Composer({
       for (const file of Array.from(files)) {
         if (file.size > 4_000_000)
           throw new Error("Attachments must be smaller than 4 MB.");
-        const content = await new Promise<string>((done, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => done(String(reader.result).split(",")[1]);
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        });
-        const a = await api<Artifact>(path + "/attachments", "POST", {
-          name: file.name,
-          mime: file.type || "text/plain",
-          content,
-        });
+        // The file travels as itself and comes back without its content.
+        const a = await api<ViewArtifact>(
+          `${path}/attachments?name=${encodeURIComponent(file.name)}`,
+          "POST",
+          file,
+        );
         setAttachments((v) => [...v, a]);
       }
     });
@@ -5317,7 +5885,13 @@ function Workbench({
     [preview, setPreview] = useState(""),
     [shared, setShared] = useState(""),
     [chosenPort, setPort] = useState(e.definition.ports[0]),
-    [diagnostics, setDiagnostics] = useState("");
+    [diagnostics, setDiagnostics] = useState(""),
+    [tabbed, setTabbed] = useState(() => tabbedSession.matches);
+  useEffect(() => {
+    const change = () => setTabbed(tabbedSession.matches);
+    tabbedSession.addEventListener("change", change);
+    return () => tabbedSession.removeEventListener("change", change);
+  }, []);
   // A changed definition may no longer declare the chosen port.
   const port = e.definition.ports.includes(chosenPort)
     ? chosenPort
@@ -5434,22 +6008,58 @@ function Workbench({
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
+  // A phone shows one side at a time: behind its conversation the preview
+  // would keep loading and running, spending the phone's data.
+  const previewShown =
+    memory.panel === "preview" && (!tabbed || memory.mobile === "panel");
+  // The latest request for a preview address: an older answer, arriving
+  // after the owner left the preview or asked again, is ignored.
+  const previewAsked = useRef(0);
+  // Why Reload last failed; the page it meant to replace stays meanwhile.
+  const [previewError, setPreviewError] = useState("");
+  /**
+   * Asks for a preview address. Reloading keeps the page already shown,
+   * with its in-page state, until a replacement address arrives, and says
+   * why it could not; opening it shows the placeholder instead.
+   */
+  const askPreview = ({ reload = false } = {}) => {
+    const asked = ++previewAsked.current;
+    return api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", {
+      port,
+    }).then(
+      (v) => {
+        if (asked !== previewAsked.current) return;
+        setPreviewError("");
+        setPreview(v.url);
+      },
+      (error) => {
+        if (asked !== previewAsked.current) return;
+        if (reload)
+          setPreviewError(
+            `Could not reload the preview: ${(error as Error).message}`,
+          );
+        else setPreview("");
+      },
+    );
+  };
   // Each preview address is good for one visit, so showing the panel again
   // asks for a new one.
   useEffect(() => {
     setShared("");
+    setPreviewError("");
     if (
-      memory.panel === "preview" &&
+      previewShown &&
       e.status === "ready" &&
       (!e.preview || e.preview.status === "ready") &&
       port
     )
-      void api<{ url: string }>(`/sessions/${s.id}/preview`, "POST", { port })
-        .then((v) => setPreview(v.url))
-        .catch(() => setPreview(""));
-    else setPreview("");
+      void askPreview();
+    else {
+      previewAsked.current++;
+      setPreview("");
+    }
   }, [
-    memory.panel,
+    previewShown,
     e.status,
     e.preview?.status,
     e.generation,
@@ -6096,11 +6706,7 @@ function Workbench({
                           aria-label="Reload preview"
                           disabled={!!e.preview && e.preview.status !== "ready"}
                           title="Reload preview page"
-                          onClick={() =>
-                            void api(path + "/preview", "POST", { port }).then(
-                              (v) => setPreview(v.url),
-                            )
-                          }
+                          onClick={() => void askPreview({ reload: true })}
                         >
                           <Icon icon={RotateCw} />
                         </button>
@@ -6196,7 +6802,14 @@ function Workbench({
                       </button>
                     )}
                   </div>
-                  {preview && (!e.preview || e.preview.status === "ready") ? (
+                  {previewError && (
+                    <p role="alert" className="error-text preview-error">
+                      {previewError}
+                    </p>
+                  )}
+                  {previewShown &&
+                  preview &&
+                  (!e.preview || e.preview.status === "ready") ? (
                     <iframe
                       title="Live application preview"
                       src={preview}

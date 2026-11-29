@@ -161,6 +161,12 @@ export function previewTarget(target: string, config: Config) {
       (!!config.publishHost && match[1] === config.publishHost))
   );
 }
+/** A request's media type, without parameters; they are case-insensitive. */
+const mediaType = (header?: string) =>
+  (header ?? "").split(";")[0].trim().toLowerCase();
+// An attachment's limit as itself, the composer's; the JSON form keeps its
+// own, on base64 text.
+const attachmentBytes = 4_000_000;
 export function createApp(
   store: Store,
   config: Config,
@@ -176,12 +182,22 @@ export function createApp(
 ) {
   const app = new Hono<{ Variables: { owner: string } }>();
   const domain = new Domain(store);
-  app.use(
-    "*",
-    bodyLimit({
+  // An attachment sent as itself has its own, smaller limit, applied while
+  // it arrives; everything else, the JSON attachment form included, this.
+  const requestLimit = bodyLimit({
       maxSize: 8 * 1024 * 1024,
       onError: (c) => c.json({ error: "Request is too large" }, 413),
     }),
+    attachmentLimit = bodyLimit({
+      maxSize: attachmentBytes,
+      onError: (c) => c.json({ error: "Attachment is too large" }, 413),
+    });
+  app.use("*", (c, next) =>
+    (c.req.method === "POST" &&
+      /^\/api\/sessions\/[^/]+\/attachments$/.test(c.req.path) &&
+      mediaType(c.req.header("content-type")) !== "application/json"
+      ? attachmentLimit
+      : requestLimit)(c, next),
   );
   app.onError((e, c) => {
     if (e instanceof z.ZodError)
@@ -317,26 +333,79 @@ export function createApp(
   // Subscription sign-ins the worker runs, as it last reported them. Prompts
   // hold one-time codes, so they stay in memory and out of events.
   const logins = new Map<string, HarnessLoginState>();
-  const loginChanged = (state: HarnessLoginState) => {
-    logins.set(state.harness, state);
-    store.event("subscription.login.updated", {
-      harness: state.harness,
-      status: state.status,
-    });
+  // Sign-ins whose latest change no event announced yet: one whose write
+  // failed is announced by the next worker report or stream heartbeat, so
+  // Settings never waits on a prompt it was not told about.
+  const unannounced = new Set<string>();
+  const announceLogins = () => {
+    for (const harness of unannounced) {
+      const state = logins.get(harness);
+      if (state)
+        store.event("subscription.login.updated", {
+          harness: state.harness,
+          status: state.status,
+        });
+      unannounced.delete(harness);
+    }
   };
-  app.get("/api/state", (c) =>
-    c.json({
-      ...actions.state(owner(c)),
+  const noteLogin = (state: HarnessLoginState) => {
+    logins.set(state.harness, state);
+    unannounced.add(state.harness);
+  };
+  /**
+   * Takes a sign-in state the worker sent unless a newer one is already held:
+   * replies and reports can arrive out of order, such as a prompt reported
+   * before the start call that began it returns. Returns whether it changed.
+   */
+  const reconcileLogin = (state: HarnessLoginState) => {
+    const held = logins.get(state.harness);
+    if (
+      held?.version !== undefined &&
+      state.version !== undefined &&
+      state.version <= held.version
+    )
+      return false;
+    noteLogin(state);
+    return true;
+  };
+  // The last worker report whose sign-ins were taken, by worker process.
+  let lastLoginReport: { instance: string; sequence: number } | undefined;
+  const loginChanged = (state: HarnessLoginState) => {
+    reconcileLogin(state);
+    announceLogins();
+    // An older answer shows what is current instead.
+    return logins.get(state.harness) ?? state;
+  };
+  /** Announces what is still pending; a failure waits for the next try. */
+  const retryLogins = () => {
+    try {
+      announceLogins();
+    } catch (error) {
+      console.error(`Sign-in announcement: ${redact(String(error))}`);
+    }
+  };
+  // This application process: what clients were told of the worker and the
+  // host lives in its memory, so a stream from another process than the one
+  // a client's state came from says so, and the client reads the state again.
+  const instance = randomBytes(12).toString("hex");
+  app.get("/api/state", (c) => {
+    const state = actions.state(owner(c));
+    // What a read shows is what clients were told: a change it reveals is
+    // announced, so its end is announced too.
+    observeHealth(owner(c), state.operationsHealth);
+    return c.json({
+      instance,
+      ...state,
       approvalsWaiting: approvals.waiting(owner(c)),
       logins: [...logins.values()],
-      host: hostStatus(config),
-    }),
-  );
+      host: observeHost(),
+    });
+  });
   // Only the owner's browser presses this: no agent tool reaches it, so text in
   // a session cannot restart production.
   app.post("/api/host/update", (c) => {
     requestHostUpdate(config);
-    store.event("host.updated", {});
+    checkHost();
     return c.json({ requested: true }, 202);
   });
   app.get("/api/projects", (c) =>
@@ -1019,20 +1088,53 @@ export function createApp(
     const s = session(c);
     return c.json(store.list("artifacts", { sessionId: s.id, ...page(c) }));
   });
+  // An attachment arrives as the file itself, its type and name beside it, or
+  // as JSON with base64 content. The answer leaves the content out: the
+  // sender has it, and a phone would otherwise download its photo again.
+  const attachmentMime =
+    /^(text\/plain|text\/markdown|application\/pdf|image\/(png|jpeg|webp))$/;
   app.post("/api/sessions/:id/attachments", async (c) => {
     const s = session(c);
-    const b = z
-      .object({
-        name: z.string().min(1).max(200),
-        mime: z
-          .string()
-          .regex(
-            /^(text\/plain|text\/markdown|application\/pdf|image\/(png|jpeg|webp))$/,
-          ),
-        content: z.string().max(6_000_000),
-      })
-      .parse(await c.req.json());
-    return c.json(domain.artifact(s, { ...b, kind: "attachment" }), 201);
+    const type = mediaType(c.req.header("content-type"));
+    let b: { name: string; mime: string; content: string };
+    if (type === "application/json")
+      b = z
+        .object({
+          name: z.string().min(1).max(200),
+          mime: z.string().regex(attachmentMime),
+          content: z.string().max(6_000_000),
+        })
+        .parse(await c.req.json());
+    else {
+      ensure(attachmentMime.test(type), "Unsupported attachment type", 415);
+      const declared = Number(c.req.header("content-length") ?? 0);
+      ensure(declared <= attachmentBytes, "Attachment is too large", 413);
+      // Counted as it arrives, so an undeclared size stops at the limit.
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      const reader = c.req.raw.body?.getReader();
+      for (;;) {
+        const chunk = await reader?.read();
+        if (!chunk || chunk.done) break;
+        size += chunk.value.length;
+        if (size > attachmentBytes) {
+          await reader!.cancel().catch(() => {});
+          ensure(false, "Attachment is too large", 413);
+        }
+        chunks.push(chunk.value);
+      }
+      const bytes = Buffer.concat(chunks);
+      b = {
+        name: z.string().min(1).max(200).parse(c.req.query("name")),
+        mime: type,
+        content: bytes.toString("base64"),
+      };
+    }
+    const { content, ...a } = domain.artifact(s, {
+      ...b,
+      kind: "attachment",
+    });
+    return c.json({ ...a, contentLength: content.length }, 201);
   });
   app.get("/api/artifacts/:id", (c) => {
     const a = store.get("artifacts", c.req.param("id"));
@@ -1366,8 +1468,7 @@ export function createApp(
   };
   app.post("/api/subscriptions/:harness/login", async (c) => {
     const state = await login({ action: "start", harness: harnessParam(c) });
-    loginChanged(state);
-    return c.json(state);
+    return c.json(loginChanged(state));
   });
   app.post("/api/subscriptions/:harness/login/code", async (c) => {
     const { code } = z
@@ -1383,8 +1484,7 @@ export function createApp(
       harness: harnessParam(c),
       code,
     });
-    loginChanged(state);
-    return c.json(state);
+    return c.json(loginChanged(state));
   });
   app.delete("/api/subscriptions/:harness/login", async (c) => {
     await login({ action: "cancel", harness: harnessParam(c) });
@@ -1440,6 +1540,97 @@ export function createApp(
   app.get("/api/github/repositories", async (c) =>
     c.json((await actions.githubRepositories()).repositories),
   );
+  // A stream sends a keep-alive after this long without an update.
+  const idleInterval = 15_000;
+  // While any event stream is open, one check per application, not per
+  // stream, notices a worker gone overdue and retries pending sign-in
+  // announcements. It only reads unless something changed.
+  let watchers = 0,
+    liveness: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Tracks what clients were shown of something that changes without a
+   * write, so clients that no longer reload on a timer still hear of it.
+   * State reads and the liveness check observe it through the same record:
+   * a change either sees first is announced once. A change whose
+   * announcement failed stays pending, even if it changes back before the
+   * next look, since a client may have been shown it.
+   */
+  const announcer = (type: string, label: string) => {
+    const shown = new Map<string, { value: string; pending: boolean }>();
+    return {
+      keys: () => [...shown.keys()],
+      observe(key: string, value: string) {
+        const last = shown.get(key);
+        // The first look is what clients loaded, or the startup baseline.
+        if (!last) return void shown.set(key, { value, pending: false });
+        if (last.value === value && !last.pending) return;
+        try {
+          store.event(type, {});
+          shown.set(key, { value, pending: false });
+        } catch (error) {
+          shown.set(key, { value, pending: true });
+          console.error(`${label} announcement: ${redact(String(error))}`);
+        }
+      },
+    };
+  };
+  // The host's update files, which its root service changes without the
+  // application: a pause lifted or a requested update started is announced.
+  const hostAnnouncer = announcer("host.updated", "Host");
+  const observeHost = () => {
+    const status = hostStatus(config);
+    hostAnnouncer.observe("host", JSON.stringify(status ?? null));
+    return status;
+  };
+  observeHost();
+  const checkHost = () => void observeHost();
+  // Each owner's production health, which turns stale with time alone once
+  // a runner stops reporting: no record changes then, so no event would.
+  const healthAnnouncer = announcer("operations.health", "Operations health");
+  const observeHealth = (ownerId: string, health: unknown) =>
+    healthAnnouncer.observe(ownerId, JSON.stringify(health ?? null));
+  const checkHealth = () => {
+    for (const ownerId of healthAnnouncer.keys())
+      observeHealth(ownerId, actions.operations.health(ownerId));
+  };
+  const checkLiveness = () => {
+    liveness = undefined;
+    if (!watchers) return;
+    try {
+      domain.checkWorker();
+    } catch (error) {
+      console.error(`Worker announcement: ${redact(String(error))}`);
+    }
+    try {
+      checkHost();
+    } catch (error) {
+      console.error(`Host announcement: ${redact(String(error))}`);
+    }
+    try {
+      checkHealth();
+    } catch (error) {
+      console.error(`Operations health: ${redact(String(error))}`);
+    }
+    retryLogins();
+    liveness = setTimeout(checkLiveness, idleInterval);
+    liveness.unref?.();
+  };
+  const watchLiveness = () => {
+    watchers++;
+    if (!liveness) {
+      liveness = setTimeout(checkLiveness, idleInterval);
+      liveness.unref?.();
+    }
+    let watching = true;
+    return () => {
+      if (!watching) return;
+      watching = false;
+      if (--watchers === 0) {
+        clearTimeout(liveness);
+        liveness = undefined;
+      }
+    };
+  };
   app.get("/api/events", (c) => {
     // A reader without a position starts from now; it loads the state itself.
     const position = c.req.header("Last-Event-ID") ?? c.req.query("after");
@@ -1448,8 +1639,16 @@ export function createApp(
     const sid = c.req.query("sessionId");
     if (sid) domain.session(sid, owner(c));
     return streamSSE(c, async (stream) => {
+      const unwatch = watchLiveness();
+      // Without an id, so it never moves the client's replay position.
+      await stream.writeSSE({
+        event: "hello",
+        data: JSON.stringify({ instance }),
+      });
       let cursor = after,
         closed = false,
+        // When the stream last sent anything, for its keep-alive.
+        sentAt = Date.now(),
         // Set by every commit, so events committed while a batch is being written are never slept through.
         pending = false;
       const wake = new Set<() => void>();
@@ -1466,8 +1665,19 @@ export function createApp(
       try {
         while (!closed) {
           pending = false;
+          // The login that opened the stream must still hold for each update,
+          // however long a slow reader takes: one that expired, was signed
+          // out or changed owner ends the stream.
+          const signedIn = () =>
+            authentication(c, store, config).owner === owner(c);
+          if (!signedIn()) break;
           const rows = store.events(cursor, 100, sid);
+          let ended = false;
           for (const e of rows) {
+            if (closed || !signedIn()) {
+              ended = true;
+              break;
+            }
             cursor = e.cursor;
             if (e.projectId) {
               const p = store.get("projects", e.projectId);
@@ -1478,23 +1688,37 @@ export function createApp(
               event: "update",
               data: JSON.stringify(e),
             });
+            sentAt = Date.now();
           }
+          if (ended) break;
           if (rows.length === 100 || pending) continue;
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(() => {
-              wake.delete(done);
-              resolve();
-            }, 15_000);
+          // Waits for a commit or until the stream has been quiet long enough.
+          const idle = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(
+              () => {
+                wake.delete(done);
+                resolve(true);
+              },
+              Math.max(0, idleInterval - (Date.now() - sentAt)),
+            );
             const done = () => {
               clearTimeout(timer);
-              resolve();
+              resolve(false);
             };
             wake.add(done);
           });
-          if (!closed) await stream.write(": heartbeat\n\n");
+          if (closed) break;
+          // A named event, unlike an SSE comment, reaches the client, which
+          // knows from it that a quiet stream is still connected. Only a
+          // stream that sent nothing for the idle interval needs one.
+          if (idle || Date.now() - sentAt >= idleInterval) {
+            await stream.writeSSE({ event: "ping", data: "{}" });
+            sentAt = Date.now();
+          }
         }
       } finally {
         store.listeners.delete(notify);
+        unwatch();
       }
     });
   });
@@ -1525,30 +1749,51 @@ export function createApp(
     return { ok: true };
   });
   worker("status", (b) => {
-    // A sign-in the worker no longer runs (it restarted) cannot finish.
-    for (const state of logins.values())
-      if (
-        ["starting", "awaiting_user", "verifying"].includes(state.status) &&
-        b.activeLogins &&
-        !b.activeLogins.includes(state.harness) &&
-        Date.now() - Date.parse(state.at) > 10_000
-      )
-        loginChanged({
-          harness: state.harness,
-          status: "failed",
-          message: "Sign-in was interrupted. Start it again.",
-          at: now(),
-        });
-    store.put("meta", {
-      ...entity("worker:status"),
-      value: JSON.stringify({ ...b, seenAt: now() }),
-    });
-    store.transaction(() => {
-      domain.recover();
-      store.event("worker.status", { status: b.status });
-    });
+    // The report carries the worker's latest sign-ins, prompts included, so
+    // one whose own report was lost or that this application, restarted,
+    // never held, still reaches Settings. They stay in memory, never stored.
+    const { logins: reported = [], loginSnapshot: snapshot, ...report } = b;
+    // A report delayed behind a newer one from the same worker process says
+    // nothing current of its sign-ins.
+    const stale =
+      !!snapshot &&
+      lastLoginReport?.instance === b.id &&
+      snapshot.sequence <= lastLoginReport.sequence;
+    if (snapshot && !stale)
+      lastLoginReport = { instance: b.id, sequence: snapshot.sequence };
+    if (!stale) {
+      for (const state of reported) reconcileLogin(state);
+      // A sign-in the worker no longer runs (it restarted) cannot finish.
+      // Only a report sampled after the state was issued can say so; one
+      // without its sample's version falls back to the state's age.
+      for (const state of logins.values())
+        if (
+          ["starting", "awaiting_user", "verifying"].includes(state.status) &&
+          b.activeLogins &&
+          !b.activeLogins.includes(state.harness) &&
+          (snapshot
+            ? state.version === undefined || state.version <= snapshot.version
+            : Date.now() - Date.parse(state.at) > 10_000)
+        )
+          noteLogin({
+            harness: state.harness,
+            status: "failed",
+            message: "Sign-in was interrupted. Start it again.",
+            at: now(),
+            // As of the sample that found it gone: anything newer the
+            // worker says supersedes it.
+            ...((snapshot?.version ?? state.version) !== undefined && {
+              version: snapshot?.version ?? state.version,
+            }),
+          });
+    }
+    retryLogins();
+    // The report and its announcement commit together.
+    domain.reportWorker(report);
     return { ok: true };
   });
+  // A turn's heartbeat also shows the worker is alive, reviving one overdue;
+  // Domain.heartbeat announces that, whichever caller renews it.
   worker("heartbeat", (b, id) =>
     domain.heartbeat(id, b.leaseToken, b.progress, b.reply, b.activity),
   );
@@ -1800,14 +2045,13 @@ export function createApp(
         },
       });
       store.event("project.updated", { id: p.id }, p.id);
-      domain.markDefinition(s, b.definition, "agent");
       // The session's save status follows, replacing an owner's failed save.
-      const environment = store.get("environments", s.id);
-      if (environment && value.tuned?.validation)
-        store.put("environments", {
-          ...environment,
-          validation: value.tuned.validation,
-        });
+      domain.markDefinition(
+        s,
+        b.definition,
+        "agent",
+        value.tuned?.validation ? { validation: value.tuned.validation } : {},
+      );
       return value.definition;
     });
   });

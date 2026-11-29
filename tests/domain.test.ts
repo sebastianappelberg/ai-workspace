@@ -345,8 +345,15 @@ test("a session stuck in the queue can be stopped, archived and later resumed", 
 });
 test("archiving a project holds its queued sessions", (t) => {
   const { store, domain, project, session } = setup(t);
+  const cursor = store.cursor();
   domain.archiveProject(project.id, "local-owner", true);
   assert.equal(store.require("sessions", session.id).status, "paused");
+  // A view of the session open in another tab hears that it changed.
+  assert.ok(
+    store
+      .events(cursor, 100)
+      .some((e) => e.type === "session.updated" && e.sessionId === session.id),
+  );
   assert.equal(domain.claim(), null);
   domain.archiveProject(project.id, "local-owner", false);
   domain.resume(session.id, "local-owner");

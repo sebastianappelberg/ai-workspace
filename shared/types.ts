@@ -809,6 +809,8 @@ export interface HarnessLoginState {
   needsCode?: boolean;
   message?: string;
   at: string;
+  /** Increases with each change the worker makes, so the newest one wins. */
+  version?: number;
 }
 export interface GitHubConnectionState {
   status:

@@ -1858,6 +1858,22 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
   });
   const status = await act("repo_status", { operationId: op.operation.id });
   assert.equal(status.body.status, "ready");
+  // The worker's report expired and clients read it as offline; the tool's
+  // heartbeat revives it, which clients must hear of.
+  store.put("meta", {
+    ...entity("worker:status"),
+    value: JSON.stringify({
+      status: "ready",
+      seenAt: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  });
+  assert.equal(domain.workerStatus().status, "offline");
+  const announced = () =>
+    store
+      .events(0, 10_000)
+      .filter((e) => e.type === "worker.status")
+      .map((e) => (e.data as { status: string }).status);
+  const before = announced().length;
   assert.equal(
     (
       await act("repo_read", {
@@ -1867,6 +1883,8 @@ test("Workspace repository preparation is leased, scoped, and leaves its environ
     ).status,
     200,
   );
+  assert.equal(domain.workerStatus().status, "ready");
+  assert.deepEqual(announced().slice(before), ["ready"]);
   assert.equal(
     (
       await act("repo_read", {

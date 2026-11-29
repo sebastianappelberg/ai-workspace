@@ -145,3 +145,95 @@ test("a hosted installation is recognised by its existing notice file", () => {
     true,
   );
 });
+
+test("an open page hears when the host pauses or resumes updates", async (t) => {
+  const { request, store, pauseFile, host, done } = setup();
+  t.after(done);
+  writeFileSync(pauseFile, "");
+  assert.equal((await host()).paused, true);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = await request("/api/events", "GET");
+  const reader = response.body!.getReader();
+  const announced = () =>
+    store.events(0, 1000).filter((e) => e.type === "host.updated").length;
+  const pending = { read: reader.read() };
+  // Lets the stream and the application's check run for one interval.
+  const interval = async () => {
+    t.mock.timers.tick(15_000);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  // The host's service pauses updates, then lifts the pause, without the
+  // application.
+  await interval();
+  assert.equal(announced(), 1);
+  await interval();
+  assert.equal(announced(), 1);
+  rmSync(pauseFile);
+  await interval();
+  assert.equal(announced(), 2);
+  void pending.read.catch(() => {});
+  await reader.cancel();
+});
+test("a pause a state read showed, lifted before the next check, is announced", async (t) => {
+  const { request, store, pauseFile, host, done } = setup();
+  t.after(done);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = await request("/api/events", "GET");
+  const reader = response.body!.getReader();
+  void reader.read().catch(() => {});
+  const announced = () =>
+    store.events(0, 1000).filter((e) => e.type === "host.updated").length;
+  const interval = async () => {
+    t.mock.timers.tick(15_000);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  // Between two checks, a page reads the state while updates are paused,
+  // and the pause ends before the next check.
+  writeFileSync(pauseFile, "");
+  assert.equal((await host()).paused, true);
+  assert.equal(announced(), 1);
+  rmSync(pauseFile);
+  await interval();
+  // The page that saw the pause hears that it ended.
+  assert.equal(announced(), 2);
+  assert.equal((await host()).paused, false);
+  await interval();
+  assert.equal(announced(), 2);
+  await reader.cancel();
+});
+test("a pause shown while its announcement failed is announced once the pause lifts", async (t) => {
+  const { request, store, pauseFile, host, done } = setup();
+  t.after(done);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = await request("/api/events", "GET");
+  const reader = response.body!.getReader();
+  void reader.read().catch(() => {});
+  const announced = () =>
+    store.events(0, 1000).filter((e) => e.type === "host.updated").length;
+  const interval = async () => {
+    t.mock.timers.tick(15_000);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  // The state read shows the pause, but writing its announcement fails.
+  const write = store.event.bind(store);
+  let failing = true;
+  store.event = ((...args: Parameters<typeof write>) => {
+    if (failing && args[0] === "host.updated") {
+      failing = false;
+      throw new Error("database is locked");
+    }
+    return write(...args);
+  }) as typeof store.event;
+  t.mock.method(console, "error", () => {});
+  writeFileSync(pauseFile, "");
+  assert.equal((await host()).paused, true);
+  assert.equal(announced(), 0);
+  // It lifts before the next check, back to what was last announced.
+  rmSync(pauseFile);
+  await interval();
+  // The page that saw the pause still hears that it ended, once.
+  assert.equal(announced(), 1);
+  await interval();
+  assert.equal(announced(), 1);
+  await reader.cancel();
+});

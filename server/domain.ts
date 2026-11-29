@@ -25,6 +25,7 @@ import type {
   ExecutionContext,
   CiReport,
   CheckpointUpdate,
+  Environment,
 } from "../shared/types.ts";
 import {
   baseBranch,
@@ -195,7 +196,11 @@ export class Domain {
   ensureNotProving(s: Session) {
     this.operations.ensureIdle(s);
   }
+  // What clients were last told of the worker. They loaded what the stored
+  // report shows, so its expiry still counts after a restart.
+  private announcedWorker: string;
   constructor(public store: Store) {
+    this.announcedWorker = this.workerShown().key;
     this.operations = createOperations(store, this);
     this.repositoryCreations = createRepositoryOperations(store);
     signals(store).subscribe("report-to-origin", (signal) =>
@@ -338,7 +343,11 @@ export class Domain {
         });
         for (const s of sessions) this.ensureSettled(s);
         for (const s of sessions)
-          if (s.status === "queued") this.store.put("sessions", this.held(s));
+          if (s.status === "queued") {
+            this.store.put("sessions", this.held(s));
+            // A view of the session open elsewhere must learn it is paused.
+            this.store.event("session.updated", { id: s.id }, p.id, s.id);
+          }
       }
       const value = this.store.put("projects", {
         ...p,
@@ -1894,7 +1903,8 @@ export class Domain {
     reply?: string,
     activity: { kind: ActivityKind; title: string; detail?: string }[] = [],
   ) {
-    return this.store.transaction(() => {
+    // Renewing the worker's liveness may revive one clients saw offline.
+    return this.announceWorker(() => {
       const e = { ...this.leased(id, token), ...renewLease(), ranAt: now() };
       if (progress) e.progress = redact(progress).slice(-2000);
       // Entries are numbered from zero so readers can page with the count they hold.
@@ -2689,20 +2699,48 @@ export class Domain {
       );
     });
   }
-  /** The session tuned its own definition, unless it is the project's again. */
-  markDefinition(s: Session, definition: unknown, by: "owner" | "agent") {
-    const p = this.store.require("projects", s.projectId);
-    const environment = this.store.get("environments", s.id);
-    if (!environment) return;
-    const own = canonicalJson(definition) !== canonicalJson(p.definition);
-    this.store.put("environments", {
-      ...environment,
-      ...(own
-        ? { localDefinition: { by, at: now() } }
-        : {
-            localDefinition: undefined,
-            definitionBasis: definitionHash(p.definition),
-          }),
+  /**
+   * The session tuned its own definition, unless it is the project's again,
+   * with `also` changed beside it. A change open views show is announced to
+   * the session in the same transaction, so a lost reply or a missing later
+   * report can't leave them showing the old state.
+   */
+  markDefinition(
+    s: Session,
+    definition: unknown,
+    by: "owner" | "agent",
+    also: Partial<Environment> = {},
+  ) {
+    this.store.transaction(() => {
+      const p = this.store.require("projects", s.projectId);
+      const environment = this.store.get("environments", s.id);
+      if (!environment) return;
+      const own = canonicalJson(definition) !== canonicalJson(p.definition);
+      const next: Environment = {
+        ...environment,
+        ...also,
+        ...(own
+          ? { localDefinition: { by, at: now() } }
+          : {
+              localDefinition: undefined,
+              definitionBasis: definitionHash(p.definition),
+            }),
+      };
+      this.store.put("environments", next);
+      // Only who owns it counts: the time it was last tuned shows nowhere.
+      const shown = (e: Environment) =>
+        canonicalJson({
+          ...e,
+          localDefinition: e.localDefinition?.by,
+          updatedAt: undefined,
+        });
+      if (shown(next) !== shown(environment))
+        this.store.event(
+          "environment.updated",
+          { id: s.id },
+          s.projectId,
+          s.id,
+        );
     });
   }
   invalidate(s: Session) {
@@ -2900,6 +2938,54 @@ export class Domain {
         ...JSON.parse(t.usage),
       })),
     ];
+  }
+  /** What clients show of the worker, as a comparable key. */
+  private workerShown() {
+    const w = this.workerStatus();
+    return {
+      status: w.status,
+      key: JSON.stringify([w.status, w.subscriptions, w.agentImage]),
+    };
+  }
+  /**
+   * Runs `also`, which may write the worker's report or liveness, and
+   * announces a changed worker in the same transaction. A change counts
+   * against what was announced and against what clients could read just
+   * before: a reader may have seen an overdue worker as offline before
+   * anything announced it, and the write that revives it must say so.
+   */
+  announceWorker<T>(also: () => T): T {
+    let shown = this.announcedWorker;
+    const result = this.store.transaction(() => {
+      const before = this.workerShown().key;
+      const value = also();
+      const now = this.workerShown();
+      if (now.key !== this.announcedWorker || now.key !== before)
+        this.store.event("worker.status", { status: now.status });
+      shown = now.key;
+      return value;
+    });
+    // Only an announcement that committed counts as made.
+    this.announcedWorker = shown;
+    return result;
+  }
+  /** Stores the worker's report, announcing what clients show if it changed. */
+  reportWorker(report: Record<string, unknown>) {
+    this.announceWorker(() => {
+      this.store.put("meta", {
+        ...entity("worker:status"),
+        value: JSON.stringify({ ...report, seenAt: now() }),
+      });
+      this.recover();
+    });
+  }
+  /**
+   * Announces a worker whose shown status changed without a write, one gone
+   * overdue; otherwise only reads, taking no write transaction.
+   */
+  checkWorker() {
+    if (this.workerShown().key !== this.announcedWorker)
+      this.announceWorker(() => {});
   }
   workerStatus() {
     const record = this.store.get("meta", "worker:status");

@@ -85,6 +85,8 @@ export function terminalSockets(
     socket: Duplex,
     head: Buffer,
     sessionId: string,
+    /** Why the login that opened the terminal no longer may use it. */
+    signedOut: () => string | undefined,
   ) {
     const upstream = new WebSocket(
       workerUrl.replace(/^http/, "ws") + `/terminal/${sessionId}`,
@@ -109,8 +111,11 @@ export function terminalSockets(
     upstream.once("open", () => {
       opened = true;
       acceptSocket(sockets, req, socket, head, (ws) => {
+        // Checked for each message both ways, and every second: a login
+        // that expired or signed out ends the terminal, like manual control.
         const release = () => {
-          const reason = blockedFor(store.get("sessions", sessionId));
+          const reason =
+            signedOut() || blockedFor(store.get("sessions", sessionId));
           if (reason) ws.close(terminalClose.denied, reason);
           return !!reason;
         };
@@ -119,7 +124,7 @@ export function terminalSockets(
           if (!release()) upstream.send(data);
         });
         upstream.on("message", (data) => {
-          if (ws.readyState === WebSocket.OPEN) ws.send(data);
+          if (ws.readyState === WebSocket.OPEN && !release()) ws.send(data);
         });
         ws.on("close", () => {
           clearInterval(timer);
@@ -160,7 +165,12 @@ export function terminalSockets(
     }
     const blocked = blockedFor(session);
     if (blocked) deny(blocked);
-    else connect(req, socket, head, session.id);
+    else
+      connect(req, socket, head, session.id, () =>
+        authenticatedRequest(request, store, config) === owner
+          ? undefined
+          : "Sign in again to use the terminal",
+      );
   }
   return {
     sockets,

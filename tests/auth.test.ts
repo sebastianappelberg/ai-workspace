@@ -180,3 +180,56 @@ test("GitHub sign-in sets a thirty-day cookie and returns only to a saved local 
     store.close();
   }
 });
+test("an open event stream ends, sending nothing more, once its login expires or is signed out", async () => {
+  for (const end of ["expired", "signed out", "other owner"] as const) {
+    const store = new Store();
+    try {
+      const app = appFor(store);
+      saveSession(store, Date.now() + 86400_000);
+      const response = await request(app, "/api/events");
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      let text = "";
+      store.event("test.before", {});
+      while (!text.includes("test.before"))
+        text += new TextDecoder().decode((await reader.read()).value);
+      if (end === "expired") saveSession(store, Date.now() - 1);
+      else if (end === "signed out") store.remove("meta", sessionId);
+      else saveSession(store, Date.now() + 86400_000, "someone-else");
+      store.event("test.after", {});
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        text += new TextDecoder().decode(chunk.value);
+      }
+      assert.doesNotMatch(text, /test\.after/, end);
+    } finally {
+      store.close();
+    }
+  }
+});
+test("a slow event stream sends nothing more of its batch once its login is signed out", async () => {
+  const store = new Store();
+  try {
+    const app = appFor(store);
+    saveSession(store, Date.now() + 86400_000);
+    const start = store.cursor();
+    store.transaction(() => {
+      for (let i = 0; i < 50; i++) store.event("test.batch", { i });
+    });
+    const response = await request(app, `/api/events?after=${start}`);
+    const reader = response.body!.getReader();
+    // The reader takes the first update, then stalls while the login ends.
+    let text = new TextDecoder().decode((await reader.read()).value);
+    store.remove("meta", sessionId);
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += new TextDecoder().decode(chunk.value);
+    }
+    const sent = text.match(/test\.batch/g)?.length ?? 0;
+    assert.ok(sent >= 1 && sent < 5, `sent ${sent} of 50`);
+  } finally {
+    store.close();
+  }
+});

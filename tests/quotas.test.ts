@@ -13,8 +13,11 @@ import {
 } from "../server/quotas.ts";
 import {
   limitResetAt,
+  quotaNextChange,
   quotaRemaining,
   quotaResetIn,
+  quotaStale,
+  quotaUpdateDelay,
   quotaWindowLabel,
 } from "../shared/quotas.ts";
 
@@ -354,4 +357,82 @@ test("a limited model waits for the latest exhausted window that applies to it",
     ),
     undefined,
   );
+});
+
+test("quotas say when they next change on their own: countdown minutes, reset and staleness", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z"),
+    quota = {
+      id: "codex",
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+      provider: "codex" as const,
+      checkedAt: new Date(now - 4 * 60_000).toISOString(),
+      buckets: [
+        {
+          id: "codex",
+          windows: [
+            {
+              usedPercent: 90,
+              windowMinutes: 300,
+              resetsAt: new Date(now + 90_500).toISOString(),
+            },
+          ],
+        },
+      ],
+    };
+  // 1.5 minutes left shows "2m" until 1 minute is left.
+  assert.equal(quotaNextChange([quota], now), now + 30_500);
+  const minuteLeft = now + 30_500;
+  assert.equal(quotaResetIn(quota.buckets[0].windows[0], minuteLeft), "1m");
+  // Then the snapshot goes out of date, and the window resets after it.
+  assert.equal(quotaNextChange([quota], minuteLeft), now + 60_000 + 1);
+  assert.equal(quotaStale(quota, now + 60_000), false);
+  assert.equal(quotaStale(quota, now + 60_000 + 1), true);
+  assert.equal(quotaNextChange([quota], now + 60_000 + 1), now + 90_500);
+  assert.equal(
+    quotaRemaining(quota.buckets[0].windows[0], now + 90_500),
+    undefined,
+  );
+  assert.equal(quotaNextChange([quota], now + 90_500), undefined);
+  assert.equal(quotaNextChange(undefined, now), undefined);
+  // "3d 4h" turns "3d 3h" once 3d 3h 59m remain, not every minute.
+  const weekly = {
+    ...quota,
+    checkedAt: undefined,
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 10,
+            windowMinutes: 10080,
+            resetsAt: new Date(
+              now + 3 * 86_400_000 + 4.5 * 3_600_000,
+            ).toISOString(),
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(quotaNextChange([weekly], now), now + 31 * 60_000);
+  assert.equal(quotaStale({ ...quota, error: "Failed" }, now), true);
+});
+
+test("a quota change due between rendering and scheduling updates at once", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z"),
+    quota = {
+      id: "codex",
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+      provider: "codex" as const,
+      // Goes out of date 1 ms after it was rendered.
+      checkedAt: new Date(now - 5 * 60_000).toISOString(),
+      buckets: [{ id: "codex", windows: [] }],
+    };
+  assert.equal(quotaStale(quota, now), false);
+  // Scheduled 5 ms later, from the moment it was shown: due now.
+  assert.equal(quotaUpdateDelay([quota], now, now + 5), 0);
+  // Sampled again instead, nothing would be left to schedule.
+  assert.equal(quotaUpdateDelay([quota], now + 5, now + 5), undefined);
+  assert.equal(quotaUpdateDelay([quota], now - 999, now - 999), 1_000);
 });

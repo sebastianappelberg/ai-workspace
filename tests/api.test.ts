@@ -2354,6 +2354,7 @@ test("an agent's saved definition records its validation, and a turn whose valid
       (await save({ status: "failed", step: "test", by: "agent", at })).status,
       400,
     );
+    const before = store.cursor();
     assert.equal(
       (
         await save({
@@ -2374,6 +2375,33 @@ test("an agent's saved definition records its validation, and a turn whose valid
     assert.equal(
       store.require("environments", session.id).validation?.status,
       "flagged",
+    );
+    // The save alone announces the session's changed environment: open views
+    // update even if the worker's later report never arrives.
+    assert.ok(
+      store
+        .events(before, 100, session.id)
+        .some((e) => e.type === "environment.updated"),
+    );
+    // Saving it again changes nothing shown, so it announces nothing.
+    const resaved = store.cursor();
+    assert.equal(
+      (
+        await save({
+          status: "flagged",
+          step: "test",
+          exitCode: 1,
+          reason: "Upstream tests are red",
+          by: "agent",
+          at,
+        })
+      ).status,
+      200,
+    );
+    assert.ok(
+      !store
+        .events(resaved, 100, session.id)
+        .some((e) => e.type === "environment.updated"),
     );
     domain.complete(edit.execution.id, edit.execution.leaseToken!, {
       status: "failed",
@@ -3553,4 +3581,363 @@ test("an external signal from the worker raises once per key and starts matching
   } finally {
     store.close();
   }
+});
+test("worker reports announce only a changed worker, and a quiet event stream pings and notices one gone offline", async (t) => {
+  const { store, request } = setup(t);
+  const report = (body: Record<string, unknown>) =>
+    request(
+      "/api/worker/status",
+      "POST",
+      { id: "w", ...body },
+      { authorization: `Bearer ${config.workerToken}` },
+    );
+  const announced = () =>
+    store.events(0, 1000).filter((e) => e.type === "worker.status").length;
+  const ready = {
+    status: "ready",
+    subscriptions: { codex: true, claude: false },
+    resources: { checkedAt: "1" },
+  };
+  assert.equal((await report(ready)).status, 200);
+  assert.equal(announced(), 1);
+  // Routine reports only refresh what diagnostics show.
+  await report({ ...ready, resources: { checkedAt: "2" } });
+  await report({ ...ready, storage: { free: 1 } });
+  assert.equal(announced(), 1);
+  assert.equal(
+    JSON.parse(store.require("meta", "worker:status").value).storage.free,
+    1,
+  );
+  await report({ ...ready, subscriptions: { codex: true, claude: true } });
+  assert.equal(announced(), 2);
+  await report({ ...ready, status: "draining" });
+  assert.equal(announced(), 3);
+  // A worker that stopped reporting is noticed by the stream's heartbeat.
+  store.put("meta", {
+    ...store.require("meta", "worker:status"),
+    value: JSON.stringify({
+      ...ready,
+      status: "draining",
+      seenAt: new Date(Date.now() - 120_000).toISOString(),
+    }),
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = await request("/api/events", "GET", undefined, {
+    accept: "text/event-stream",
+  });
+  const reader = response.body!.getReader();
+  let text = "",
+    pending = reader.read();
+  // Time passes in heartbeat steps until the stream has said both.
+  for (
+    let i = 0;
+    i < 50 && !/event: ping[\s\S]*worker\.status/.test(text);
+    i++
+  ) {
+    const chunk = await Promise.race([
+      pending,
+      new Promise<undefined>((done) => setImmediate(() => done(undefined))),
+    ]);
+    if (chunk) {
+      text += new TextDecoder().decode(chunk.value);
+      pending = reader.read();
+    } else t.mock.timers.tick(15_000);
+  }
+  assert.match(text, /event: ping/);
+  assert.match(text, /"status":"offline"/);
+  assert.equal(announced(), 4);
+  await reader.cancel();
+});
+test("open event streams take no write for an unchanged worker, and ping only when idle", async (t) => {
+  const { store, request } = setup(t);
+  await request(
+    "/api/worker/status",
+    "POST",
+    { id: "w", status: "ready" },
+    { authorization: `Bearer ${config.workerToken}` },
+  );
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const open = async () => {
+    const response = await request("/api/events", "GET", undefined, {
+      accept: "text/event-stream",
+    });
+    const reader = response.body!.getReader();
+    const read = { text: "", reader, pending: reader.read() };
+    return read;
+  };
+  const streams = [await open(), await open()];
+  // Lets the streams write what they will, without time passing.
+  const drain = async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((done) => setImmediate(done));
+      for (const s of streams) {
+        const chunk = await Promise.race([
+          s.pending,
+          new Promise<undefined>((done) => setImmediate(() => done(undefined))),
+        ]);
+        if (chunk) {
+          s.text += new TextDecoder().decode(chunk.value);
+          s.pending = s.reader.read();
+        }
+      }
+    }
+  };
+  await drain();
+  let writes = 0;
+  const transaction = store.transaction.bind(store);
+  store.transaction = ((fn: () => unknown) => {
+    writes++;
+    return transaction(fn);
+  }) as typeof store.transaction;
+  // Unrelated commits wake the streams: no write, no keep-alive.
+  for (let i = 0; i < 3; i++) {
+    store.notify();
+    await drain();
+  }
+  assert.equal(writes, 0);
+  assert.ok(streams.every((s) => !s.text.includes("event: ping")));
+  // A quiet interval: each stream pings once, the worker check only reads.
+  t.mock.timers.tick(15_000);
+  await drain();
+  assert.equal(writes, 0);
+  for (const s of streams)
+    assert.equal(s.text.match(/event: ping/g)?.length, 1);
+  store.transaction = transaction;
+  for (const s of streams) await s.reader.cancel();
+});
+test("a restarted app notices a stored worker going offline, and a failed announcement is retried", async (t) => {
+  const { store, request } = setup(t);
+  const ready = {
+    id: "w",
+    status: "ready",
+    subscriptions: { codex: true, claude: false },
+  };
+  // A recent report from before the restart, and no report since.
+  store.put("meta", {
+    ...entity("worker:status"),
+    value: JSON.stringify({
+      ...ready,
+      seenAt: new Date(Date.now() - 40_000).toISOString(),
+    }),
+  });
+  const restarted = createApp(
+    store,
+    config,
+    undefined,
+    undefined,
+    undefined,
+    fetch,
+  );
+  const announced = () =>
+    store
+      .events(0, 1000)
+      .filter((e) => e.type === "worker.status")
+      .map((e) => (e.data as { status: string }).status);
+  const before = announced().length;
+  t.mock.timers.enable({
+    apis: ["setTimeout", "Date"],
+    now: Date.now() + 10_000,
+  });
+  const response = await restarted.request(config.origin + "/api/events", {
+    headers: { cookie: ownerCookie, accept: "text/event-stream" },
+  });
+  const reader = response.body!.getReader();
+  let text = "",
+    pending = reader.read();
+  for (let i = 0; i < 50 && !/worker\.status/.test(text); i++) {
+    const chunk = await Promise.race([
+      pending,
+      new Promise<undefined>((done) => setImmediate(() => done(undefined))),
+    ]);
+    if (chunk) {
+      text += new TextDecoder().decode(chunk.value);
+      pending = reader.read();
+    } else t.mock.timers.tick(15_000);
+  }
+  assert.match(text, /"status":"offline"/);
+  assert.deepEqual(announced().slice(before), ["offline"]);
+  await reader.cancel();
+  t.mock.timers.reset();
+  // An announcement whose write fails is made by the next identical report.
+  const report = () =>
+    request("/api/worker/status", "POST", ready, {
+      authorization: `Bearer ${config.workerToken}`,
+    });
+  const event = store.event.bind(store);
+  store.event = ((...args: Parameters<typeof event>) => {
+    if (args[0] === "worker.status") throw new Error("disk full");
+    return event(...args);
+  }) as typeof store.event;
+  assert.equal((await report()).status, 500);
+  store.event = event;
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(announced().slice(before), ["offline", "ready"]);
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(announced().slice(before), ["offline", "ready"]);
+});
+test("a report reviving a worker clients saw offline announces it, before the heartbeat says offline", async (t) => {
+  const { store, request } = setup(t);
+  const ready = { id: "w", status: "ready" };
+  const report = () =>
+    request("/api/worker/status", "POST", ready, {
+      authorization: `Bearer ${config.workerToken}`,
+    });
+  const announced = () =>
+    store
+      .events(0, 1000)
+      .filter((e) => e.type === "worker.status")
+      .map((e) => (e.data as { status: string }).status);
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(announced(), ["ready"]);
+  // The report expires and a state read shows Offline; no stream announced it.
+  store.put("meta", {
+    ...store.require("meta", "worker:status"),
+    value: JSON.stringify({
+      ...ready,
+      seenAt: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  });
+  assert.equal(
+    (await (await request("/api/state")).json()).worker.status,
+    "offline",
+  );
+  // The same Ready report arrives: clients that saw Offline must hear of it.
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(announced(), ["ready", "ready"]);
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(announced(), ["ready", "ready"]);
+});
+test("an attachment uploads as its own bytes and answers without its content", async (t) => {
+  const { app, session, request } = setup(t);
+  const bytes = randomBytes(300_000);
+  const upload = (
+    body: Uint8Array<ArrayBuffer>,
+    type: string,
+    name = "photo.jpg",
+  ) =>
+    app.request(
+      `${config.origin}/api/sessions/${session.id}/attachments?name=${encodeURIComponent(name)}`,
+      {
+        method: "POST",
+        headers: {
+          origin: config.origin,
+          cookie: ownerCookie,
+          "content-type": type,
+        },
+        body,
+      },
+    );
+  const response = await upload(bytes, "image/jpeg", "Beach photo.jpg");
+  assert.equal(response.status, 201);
+  const a = await response.json();
+  assert.equal(a.name, "Beach photo.jpg");
+  assert.equal(a.mime, "image/jpeg");
+  assert.equal(a.kind, "attachment");
+  assert.equal(a.content, undefined);
+  assert.equal(a.contentLength, bytes.toString("base64").length);
+  const stored = await request(`/api/artifacts/${a.id}/content`);
+  assert.deepEqual(Buffer.from(await stored.arrayBuffer()), bytes);
+  assert.equal((await upload(bytes, "image/heic")).status, 415);
+  assert.equal(
+    (await upload(new Uint8Array(4_000_001), "image/png")).status,
+    413,
+  );
+  assert.equal(
+    (await upload(new Uint8Array(4_000_000), "Image/PNG")).status,
+    201,
+  );
+  // Without a declared size, reading stops at the limit.
+  let pulled = 0;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += 65_536;
+      controller.enqueue(new Uint8Array(65_536));
+      if (pulled > 7_000_000) controller.close();
+    },
+  });
+  const streamed = await app.request(
+    `${config.origin}/api/sessions/${session.id}/attachments?name=big.png`,
+    {
+      method: "POST",
+      headers: {
+        origin: config.origin,
+        cookie: ownerCookie,
+        "content-type": "image/png",
+      },
+      body: endless,
+      duplex: "half",
+    } as RequestInit,
+  );
+  assert.equal(streamed.status, 413);
+  assert.ok(pulled < 4_500_000, `read ${pulled} bytes`);
+  // Without a name the upload is refused.
+  assert.equal(
+    (
+      await app.request(
+        `${config.origin}/api/sessions/${session.id}/attachments`,
+        {
+          method: "POST",
+          headers: {
+            origin: config.origin,
+            cookie: ownerCookie,
+            "content-type": "text/plain",
+          },
+          body: new TextEncoder().encode("notes"),
+        },
+      )
+    ).status,
+    400,
+  );
+  // The JSON form still works, whatever the media type's case, and also
+  // leaves the content out.
+  const cased = await app.request(
+    `${config.origin}/api/sessions/${session.id}/attachments`,
+    {
+      method: "POST",
+      headers: {
+        origin: config.origin,
+        cookie: ownerCookie,
+        "content-type": "Application/JSON; charset=utf-8",
+      },
+      body: JSON.stringify({
+        name: "cased.md",
+        mime: "text/markdown",
+        content: Buffer.from("# Cased").toString("base64"),
+      }),
+    },
+  );
+  assert.equal(cased.status, 201);
+  const json = await request(
+    `/api/sessions/${session.id}/attachments`,
+    "POST",
+    {
+      name: "notes.md",
+      mime: "text/markdown",
+      content: Buffer.from("# Notes").toString("base64"),
+    },
+  );
+  assert.equal(json.status, 201);
+  assert.equal((await json.json()).content, undefined);
+});
+test("an event stream first names the application instance its state came from", async (t) => {
+  const first = setup(t),
+    second = setup(t);
+  const state = await (await first.request("/api/state")).json();
+  assert.match(state.instance, /^[0-9a-f]{24}$/);
+  const hello = async (request: typeof first.request) => {
+    const response = await request("/api/events?after=0", "GET", undefined, {
+      accept: "text/event-stream",
+    });
+    const reader = response.body!.getReader();
+    let text = "";
+    while (!/event: hello\ndata: .*\n/.test(text))
+      text += new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    // It carries no id, so a client's replay position stays where it was.
+    assert.doesNotMatch(text.split("event: hello")[0], /^id:/m);
+    return JSON.parse(/event: hello\ndata: (.*)\n/.exec(text)![1]).instance;
+  };
+  assert.equal(await hello(first.request), state.instance);
+  // Another process, as after a restart, is another instance.
+  assert.notEqual(await hello(second.request), state.instance);
 });

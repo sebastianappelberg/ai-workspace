@@ -103,7 +103,18 @@ function setup() {
         nextDueAt: new Date(0).toISOString(),
       });
   };
-  return { domain, store, owned, send, runner, claim, report, due, project };
+  return {
+    domain,
+    store,
+    owned,
+    send,
+    runner,
+    claim,
+    report,
+    due,
+    project,
+    app,
+  };
 }
 const addProbe = async (
   t: ReturnType<typeof setup>,
@@ -1533,4 +1544,44 @@ test("the owner's view shows how logs stand, never their schedule", async () => 
   assert.ok(!view.includes("nextLogsAt"));
   assert.ok(!view.includes("logErrors"));
   assert.ok(view.includes('"failedAt"'));
+});
+
+test("production health that goes stale with no record changing is announced on a quiet stream", async (t) => {
+  const s = setup();
+  await addProbe(s);
+  await reportProbe(s, true);
+  await reportProbe(s, true);
+  const health = async () =>
+    (await s.owned("/api/state")).body.operationsHealth[s.project.id];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  assert.equal(await health(), "ok");
+  const response = await s.app.request(config.origin + "/api/events", {
+    headers: { origin: config.origin, cookie },
+  });
+  const reader = response.body!.getReader();
+  void reader.read().catch(() => {});
+  const announced = () =>
+    s.store.events(0, 1000).filter((e) => e.type === "operations.health")
+      .length;
+  const interval = async () => {
+    t.mock.timers.tick(15_000);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  // The runner stops reporting: only time passes, so no record changes.
+  const { intervalMs } = Object.values(
+    s.store.all("resources")[0].checks,
+  )[0] as { intervalMs: number };
+  let waited = 0;
+  while (waited <= intervalMs * 3 + 5_000) {
+    assert.equal(announced(), 0, "announced before it went stale");
+    await interval();
+    waited += 15_000;
+  }
+  await interval();
+  assert.equal(announced(), 1);
+  assert.equal(await health(), "stale");
+  // Once told, nothing more while it stays stale.
+  await interval();
+  assert.equal(announced(), 1);
+  await reader.cancel();
 });

@@ -600,6 +600,26 @@ export const savedDataSchema = z.object({
   savedFrom: idSchema,
 });
 
+/** A subscription sign-in as the worker last saw it (server/logins.ts). */
+const loginState = z.object({
+  harness,
+  status: z.enum([
+    "starting",
+    "awaiting_user",
+    "verifying",
+    "succeeded",
+    "failed",
+    "cancelled",
+  ]),
+  url: z.string().url().max(2000).optional(),
+  userCode: z.string().max(100).optional(),
+  needsCode: z.boolean().optional(),
+  message: z.string().max(1000).optional(),
+  at: z.string().max(100),
+  // Increases with each change, so the application keeps the newest.
+  version: z.number().int().nonnegative().optional(),
+});
+
 /** Worker → application, under /api/worker. Each `:id` comes from the call. */
 export const appCalls = {
   claim: call<Work | null>()("/claim", empty),
@@ -646,28 +666,31 @@ export const appCalls = {
         .optional(),
       // Subscription sign-ins the worker is running (server/logins.ts).
       activeLogins: z.array(harness).optional(),
+      // Each subscription's latest sign-in, prompt included: the application
+      // keeps it in memory only, never with the stored report.
+      // A malformed entry is dropped rather than refusing the whole report,
+      // which also keeps the worker's liveness and maintenance current.
+      logins: z
+        .preprocess(
+          (v) =>
+            Array.isArray(v)
+              ? v.filter((x) => loginState.safeParse(x).success).slice(0, 2)
+              : v,
+          z.array(loginState).max(2),
+        )
+        .optional(),
+      // The report's place among this worker process's reports, and the
+      // newest sign-in version it had issued when sampled.
+      loginSnapshot: z
+        .object({
+          sequence: z.number().int().nonnegative(),
+          version: z.number().int().nonnegative(),
+        })
+        .optional(),
     }),
   ),
   /** A subscription sign-in's progress; its prompt is never stored. */
-  logins: call<{ ok: boolean }>()(
-    "/logins",
-    z.object({
-      harness,
-      status: z.enum([
-        "starting",
-        "awaiting_user",
-        "verifying",
-        "succeeded",
-        "failed",
-        "cancelled",
-      ]),
-      url: z.string().url().max(2000).optional(),
-      userCode: z.string().max(100).optional(),
-      needsCode: z.boolean().optional(),
-      message: z.string().max(1000).optional(),
-      at: z.string().max(100),
-    }),
-  ),
+  logins: call<{ ok: boolean }>()("/logins", loginState),
   heartbeat: call<{ interrupt: boolean }>()(
     "/executions/:id/heartbeat",
     z.object({

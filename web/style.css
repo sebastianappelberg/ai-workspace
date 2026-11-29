@@ -1688,6 +1688,12 @@ div.archived-bar {
 .message-model {
   font-weight: 400;
 }
+.preview-error {
+  margin: 0;
+  padding: 7px 13px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
 .preview-panel iframe {
   border: 0;
   flex: 1;

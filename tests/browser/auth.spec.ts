@@ -1,3 +1,4 @@
+import type { Route } from "@playwright/test";
 import { test, expect } from "./fixtures.ts";
 
 test("workspace login recovery returns to the current session with its unsent draft", async ({
@@ -20,7 +21,9 @@ test("workspace login recovery returns to the current session with its unsent dr
       ),
     )
     .toBe(draft);
-  await page.route("**/api/state", (route) =>
+  // The login expired: the server refuses the stream and the state alike,
+  // and renewal, throttled since the last interaction, does not ask.
+  const expired = (route: Route) =>
     route.fulfill({
       status: 401,
       contentType: "application/json",
@@ -28,9 +31,24 @@ test("workspace login recovery returns to the current session with its unsent dr
         error: "Sign in again: your workspace login expired.",
         auth: { reason: "session_expired" },
       }),
-    }),
+    });
+  await page.route("**/api/state", expired);
+  await page.route("**/api/events**", expired);
+  await page.route("**/api/auth/renew", (route) =>
+    route.fulfill({ json: { ok: true } }),
   );
-  await page.clock.fastForward(25_000);
+  // The app finds the expired login when it comes back to the foreground,
+  // as a phone's Home Screen app does, and reconnects.
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  await visible(false);
   const signIn = page.getByRole("link", { name: "Sign in", exact: true });
   await expect(signIn).toBeVisible();
   const href = await signIn.getAttribute("href");
@@ -44,6 +62,7 @@ test("workspace login recovery returns to the current session with its unsent dr
   // Here model its successful redirect to exercise a full document navigation.
   await page.route("**/auth/github?**", async (route) => {
     await page.unroute("**/api/state");
+    await page.unroute("**/api/events**");
     await route.fulfill({ status: 302, headers: { location: returnTo } });
   });
   await signIn.click();
@@ -105,4 +124,41 @@ test("workspace login renews for foreground interaction and ignores idle or hidd
     document.dispatchEvent(new WheelEvent("wheel"));
   });
   await expect.poll(() => renewals).toBe(4);
+});
+
+test("an event stream whose connection stalls gives up, finds the expired login and offers sign-in", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.locator(".project-group").first()).toBeVisible();
+  // From now the stream's requests never answer, and the state refuses.
+  await page.route("**/api/events**", () => {});
+  await page.route("**/api/state", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: "Sign in again: your workspace login expired.",
+        auth: { reason: "session_expired" },
+      }),
+    }),
+  );
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => false,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const signIn = page.getByRole("link", { name: "Sign in", exact: true });
+  await page.clock.fastForward(10_000);
+  await expect(signIn).toHaveCount(0);
+  await page.clock.fastForward(20_000);
+  await expect(signIn).toBeVisible();
 });

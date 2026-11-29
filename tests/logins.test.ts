@@ -159,15 +159,20 @@ test("a Codex sign-in shows its device code, and failures or cancellation instal
   first.child.stderr.write(codexOutput.slice(200));
   await flush();
   assert.deepEqual(
-    { ...reports.at(-1), at: undefined },
+    { ...reports.at(-1), at: undefined, version: undefined },
     {
       harness: "codex",
       status: "awaiting_user",
       url: "https://auth.openai.com/codex/device",
       userCode: "FIXT-URECD",
       at: undefined,
+      version: undefined,
     },
   );
+  // Each change is newer than the last, and the latest is kept for reports.
+  const versions = reports.map((r) => r.version!);
+  assert.ok(versions.every((v, i) => i === 0 || v > versions[i - 1]));
+  assert.deepEqual(logins.latest(), [reports.at(-1)]);
   // Codex takes no pasted code.
   assert.throws(() => logins.input("codex", "x"), /No sign-in/);
   // An API key login is refused: only subscriptions are supported.
@@ -421,4 +426,347 @@ test("a refused Claude code says so without the harness's prompt", async () => {
     reports.at(-1)!.message,
     "The code was not accepted. Start again and paste the whole code. Login failed: Request failed with status code 400",
   );
+});
+
+test("a sign-in change whose announcement failed is announced by the next worker report", async () => {
+  const { Store } = await import("../server/store.ts");
+  const { createApp } = await import("../server/app.ts");
+  const { localOwnerCookie, localOwnerKey } = await import("../server/auth.ts");
+  const config = {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    workerToken: "worker-test-secret",
+    dataDir: "/tmp/test",
+  };
+  const store = new Store();
+  try {
+    const app = createApp(store, config, { call: async () => ({}) });
+    const owner = {
+      cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken)}`,
+    };
+    const worker = {
+      authorization: `Bearer ${config.workerToken}`,
+      "content-type": "application/json",
+    };
+    const announced = () =>
+      store
+        .events(0, 1000)
+        .filter((e) => e.type === "subscription.login.updated")
+        .map((e) => (e.data as { status: string }).status);
+    const prompt = {
+      harness: "claude",
+      status: "awaiting_user",
+      url: "https://claude.com/cai/oauth/authorize?state=fixture",
+      needsCode: true,
+      at: new Date().toISOString(),
+    };
+    const event = store.event.bind(store);
+    store.event = ((...args: Parameters<typeof event>) => {
+      if (args[0] === "subscription.login.updated")
+        throw new Error("disk full");
+      return event(...args);
+    }) as typeof store.event;
+    const reported = await app.request("/api/worker/logins", {
+      method: "POST",
+      headers: worker,
+      body: JSON.stringify(prompt),
+    });
+    assert.equal(reported.status, 500);
+    store.event = event;
+    assert.deepEqual(announced(), []);
+    // The prompt stays in memory, its code never in an event.
+    const logins = (
+      await (await app.request("/api/state", { headers: owner })).json()
+    ).logins;
+    assert.equal(logins[0].status, "awaiting_user");
+    await app.request("/api/worker/status", {
+      method: "POST",
+      headers: worker,
+      body: JSON.stringify({ id: "w", status: "ready" }),
+    });
+    assert.deepEqual(announced(), ["awaiting_user"]);
+    await app.request("/api/worker/status", {
+      method: "POST",
+      headers: worker,
+      body: JSON.stringify({ id: "w", status: "ready" }),
+    });
+    assert.deepEqual(announced(), ["awaiting_user"]);
+    assert.ok(
+      !store
+        .events(0, 1000)
+        .some((e) => JSON.stringify(e.data).includes("oauth")),
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("a sign-in keeps its newest state through an out-of-order reply and an application restart", async () => {
+  const { Store } = await import("../server/store.ts");
+  const { createApp } = await import("../server/app.ts");
+  const { localOwnerCookie, localOwnerKey } = await import("../server/auth.ts");
+  const config = {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    workerToken: "worker-test-secret",
+    dataDir: "/tmp/test",
+  };
+  const store = new Store();
+  try {
+    const at = new Date().toISOString();
+    const prompt = {
+      harness: "claude" as const,
+      status: "awaiting_user" as const,
+      url: "https://claude.com/cai/oauth/authorize?state=fixture",
+      needsCode: true,
+      at,
+      version: 2,
+    };
+    const worker = {
+      authorization: `Bearer ${config.workerToken}`,
+      "content-type": "application/json",
+    };
+    // The worker reports the prompt before its answer to the start call,
+    // which still says Starting, reaches the application.
+    let app: ReturnType<typeof createApp>;
+    app = createApp(store, config, {
+      call: async () => ({}),
+      login: async () => {
+        await app.request("/api/worker/logins", {
+          method: "POST",
+          headers: worker,
+          body: JSON.stringify(prompt),
+        });
+        return { harness: "claude", status: "starting", at, version: 1 };
+      },
+    });
+    const owner = {
+      cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken)}`,
+      origin: config.origin,
+    };
+    const logins = async (on = app) =>
+      (await (await on.request("/api/state", { headers: owner })).json())
+        .logins;
+    const started = await app.request("/api/subscriptions/claude/login", {
+      method: "POST",
+      headers: owner,
+    });
+    assert.equal((await started.json()).status, "awaiting_user");
+    assert.deepEqual(await logins(), [prompt]);
+
+    // A restarted application learns the prompt from the next worker report,
+    // which carries the latest sign-ins; it stays out of the stored report.
+    const restarted = createApp(store, config, { call: async () => ({}) });
+    assert.deepEqual(await logins(restarted), []);
+    const report = (body: object) =>
+      restarted.request("/api/worker/status", {
+        method: "POST",
+        headers: worker,
+        body: JSON.stringify({
+          id: "w",
+          status: "ready",
+          activeLogins: ["claude"],
+          ...body,
+        }),
+      });
+    assert.equal((await report({ logins: [prompt] })).status, 200);
+    assert.deepEqual(await logins(restarted), [prompt]);
+    assert.ok(!store.require("meta", "worker:status").value.includes("oauth"));
+    // An older state reported later doesn't replace it.
+    await report({ logins: [{ ...prompt, status: "starting", version: 1 }] });
+    assert.equal((await logins(restarted))[0].status, "awaiting_user");
+    // A finished sign-in whose own report was lost arrives with the next one.
+    const done = {
+      harness: "claude",
+      status: "succeeded",
+      message: "Signed in.",
+      at,
+      version: 3,
+    };
+    await report({ activeLogins: [], logins: [done] });
+    assert.deepEqual(await logins(restarted), [done]);
+  } finally {
+    store.close();
+  }
+});
+
+test("an older sign-in's delayed cleanup never replaces a newer attempt's prompt", async () => {
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-logins-"));
+  const root = rootDir.path;
+  const reports: HarnessLoginState[] = [];
+  const docker = fakeDocker();
+  // Stopping a container takes until the test lets it finish.
+  const stops: (() => void)[] = [];
+  const logins = harnessLogins(
+    {
+      root,
+      repositoryRoot: root,
+      image: "i",
+      scope: "s",
+      claudeCredentialsFile: resolve(root, "c.json"),
+    },
+    (s) => reports.push(s),
+    {
+      spawn: docker.spawn as any,
+      stop: (name) =>
+        new Promise<void>((done) =>
+          stops.push(() => void docker.stop(name).then(done)),
+        ),
+      lifetime: 50,
+    },
+  );
+  const prompted = async (index: number) => {
+    docker.runs[index].child.stdout.write(claudeOutput);
+    await flush();
+    assert.equal(reports.at(-1)!.status, "awaiting_user");
+    return reports.at(-1)!;
+  };
+  // Cancelled, and started again while the old container still stops.
+  logins.start("claude");
+  await prompted(0);
+  const cancelling = logins.cancel("claude");
+  await flush();
+  logins.start("claude");
+  const second = await prompted(1);
+  stops.shift()!();
+  await cancelling;
+  await flush();
+  assert.deepEqual(reports.at(-1), second);
+  assert.deepEqual(logins.latest(), [second]);
+  // Timed out, and started again while its container still stops.
+  await new Promise((done) => setTimeout(done, 80));
+  logins.start("claude");
+  const third = await prompted(2);
+  for (const stop of stops.splice(0)) stop();
+  await flush();
+  await flush();
+  assert.deepEqual(reports.at(-1), third);
+  assert.deepEqual(logins.latest(), [third]);
+  const stopping = logins.stop();
+  for (const stop of stops.splice(0)) stop();
+  await stopping;
+});
+
+test("a delayed worker report never dismisses a newer sign-in prompt", async () => {
+  const { Store } = await import("../server/store.ts");
+  const { createApp } = await import("../server/app.ts");
+  const { localOwnerCookie, localOwnerKey } = await import("../server/auth.ts");
+  const config = {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    workerToken: "worker-test-secret",
+    dataDir: "/tmp/test",
+  };
+  const store = new Store();
+  try {
+    const app = createApp(store, config, { call: async () => ({}) });
+    const owner = {
+      cookie: `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken)}`,
+    };
+    const worker = {
+      authorization: `Bearer ${config.workerToken}`,
+      "content-type": "application/json",
+    };
+    const shown = async () =>
+      (await (await app.request("/api/state", { headers: owner })).json())
+        .logins[0];
+    // Old enough that the state's age alone would call it interrupted.
+    const prompt = {
+      harness: "claude",
+      status: "awaiting_user",
+      url: "https://claude.com/cai/oauth/authorize?state=fixture",
+      needsCode: true,
+      at: new Date(Date.now() - 60_000).toISOString(),
+      version: 100,
+    };
+    await app.request("/api/worker/logins", {
+      method: "POST",
+      headers: worker,
+      body: JSON.stringify(prompt),
+    });
+    const report = (sequence: number, version: number, body: object = {}) =>
+      app.request("/api/worker/status", {
+        method: "POST",
+        headers: worker,
+        body: JSON.stringify({
+          id: "w1",
+          status: "ready",
+          activeLogins: [],
+          loginSnapshot: { sequence, version },
+          ...body,
+        }),
+      });
+    // Sampled before the sign-in started, delivered after its prompt.
+    await report(1, 99);
+    assert.deepEqual(await shown(), prompt);
+    // A newer report shows it active; one sampled before it, delayed behind
+    // it, is ignored even though it postdates the prompt's version.
+    await report(3, 100, { activeLogins: ["claude"], logins: [prompt] });
+    await report(2, 100);
+    assert.deepEqual(await shown(), prompt);
+    // A current report without it means the worker no longer runs it.
+    await report(4, 101);
+    assert.equal((await shown()).status, "failed");
+    // Anything newer the worker says supersedes that.
+    const again = { ...prompt, at: new Date().toISOString(), version: 102 };
+    await report(5, 102, { activeLogins: ["claude"], logins: [again] });
+    assert.deepEqual(await shown(), again);
+    // A restarted worker process starts its own sequence.
+    await report(1, 103, { id: "w2" });
+    assert.equal((await shown()).status, "failed");
+  } finally {
+    store.close();
+  }
+});
+
+test("a sign-in prompt the application would refuse is never kept, nor refuses a worker report", async () => {
+  const long = `https://claude.com/cai/oauth/authorize?state=${"x".repeat(2_000)}`;
+  assert.equal(loginPrompt("claude", `visit: ${long}\n`), undefined);
+  assert.equal(
+    loginPrompt(
+      "codex",
+      `Open https://auth.openai.com/codex/device\n   ${"A".repeat(60)}-BCDEF\n`,
+    ),
+    undefined,
+  );
+  const { Store } = await import("../server/store.ts");
+  const { createApp } = await import("../server/app.ts");
+  const config = {
+    origin: "http://localhost:3080",
+    devAuth: true,
+    workerToken: "worker-test-secret",
+    dataDir: "/tmp/test",
+  };
+  const store = new Store();
+  try {
+    const app = createApp(store, config, { call: async () => ({}) });
+    const valid = {
+      harness: "codex",
+      status: "succeeded",
+      message: "Signed in.",
+      at: new Date().toISOString(),
+      version: 5,
+    };
+    const reported = await app.request("/api/worker/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${config.workerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        id: "w",
+        status: "ready",
+        activeLogins: ["claude"],
+        logins: [
+          { ...valid, harness: "claude", status: "awaiting_user", url: long },
+          valid,
+        ],
+      }),
+    });
+    // The worker stays alive; only the malformed sign-in is left out.
+    assert.equal(reported.status, 200);
+    assert.ok(store.get("meta", "worker:status"));
+  } finally {
+    store.close();
+  }
 });

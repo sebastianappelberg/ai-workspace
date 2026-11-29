@@ -8,7 +8,8 @@ import { connect as tcp, type AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
-import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import { digest, localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import { entity } from "../server/store.ts";
 import {
   terminalSockets,
   workerTerminalUpgrade,
@@ -79,7 +80,10 @@ function malformed(
     socket.on("error", fail);
   });
 }
-async function setup(worker?: (ws: WebSocket) => void) {
+async function setup(
+  worker?: (ws: WebSocket) => void,
+  settings: typeof config = config,
+) {
   const domain = new Domain(new Store()),
     store = domain.store,
     project = domain.createProject("local-owner", "Test"),
@@ -105,7 +109,7 @@ async function setup(worker?: (ws: WebSocket) => void) {
     });
     workerUrl = `http://127.0.0.1:${await listen(workerServer)}`;
   }
-  const terminals = terminalSockets(store, config, domain, workerUrl);
+  const terminals = terminalSockets(store, settings, domain, workerUrl);
   const app = createServer();
   app.on("upgrade", (req, socket, head) => {
     if (!terminals.upgrade(req, socket, head)) socket.destroy();
@@ -429,3 +433,62 @@ test("close reasons fit the WebSocket limit", () => {
   assert.ok(new TextEncoder().encode(long).length <= 123);
   assert.ok(long.endsWith("…"));
 });
+
+test(
+  "an open terminal closes, passing nothing either way, once its login expires or signs out",
+  { timeout: 10_000 },
+  async () => {
+    const hosted = { ...config, devAuth: false, allowedLogin: "local-owner" };
+    for (const end of ["expired", "signed out"] as const) {
+      let output: (text: string) => void = () => {};
+      const reached: string[] = [];
+      const t = await setup((ws) => {
+        output = (text) => ws.send(text);
+        ws.on("message", (data) => reached.push(data.toString()));
+      }, hosted);
+      const login = (expires: number) =>
+        t.store.put("meta", {
+          ...entity(`session:${digest("terminal-login")}`),
+          value: JSON.stringify({ login: "local-owner", expires }),
+        });
+      try {
+        login(Date.now() + 60_000);
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${t.port}/api/sessions/${t.session.id}/terminal`,
+          {
+            headers: {
+              origin: config.origin,
+              cookie: "workspace_session=terminal-login",
+            },
+          },
+        );
+        let received = "";
+        ws.on("message", (data) => (received += data.toString()));
+        const closed = new Promise<{ code: number; reason: string }>((done) =>
+          ws.on("close", (code, reason) =>
+            done({ code, reason: reason.toString() }),
+          ),
+        );
+        await new Promise((done) => ws.on("open", done));
+        ws.send("before");
+        while (!reached.length) await new Promise((r) => setTimeout(r, 10));
+        output("shown");
+        while (!received) await new Promise((r) => setTimeout(r, 10));
+        if (end === "expired") login(Date.now() - 1);
+        else t.store.remove("meta", `session:${digest("terminal-login")}`);
+        output("hidden");
+        ws.send("after");
+        const result = await closed;
+        assert.deepEqual(
+          [result.code, result.reason],
+          [terminalClose.denied, "Sign in again to use the terminal"],
+          end,
+        );
+        assert.equal(received, "shown", end);
+        assert.deepEqual(reached, ["before"], end);
+      } finally {
+        t.close();
+      }
+    }
+  },
+);

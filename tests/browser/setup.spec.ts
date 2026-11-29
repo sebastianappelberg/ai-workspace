@@ -108,7 +108,9 @@ test("the owner signs in to Claude and Codex from Settings", async ({
   await subscriptions.getByLabel("Claude sign-in code").fill("pasted#state");
   await subscriptions.getByLabel("Claude sign-in code").press("Enter");
   await expect(page.getByRole("dialog")).toBeVisible();
-  await expect(subscriptions.getByText("Signed in.")).toBeVisible();
+  await expect(
+    subscriptions.getByText("Signed in.", { exact: true }),
+  ).toBeVisible();
   await expect(
     subscriptions.getByRole("button", { name: "Sign in again" }),
   ).toBeVisible();

@@ -1,5 +1,5 @@
 import { test, expect } from "./fixtures.ts";
-import type { APIRequestContext, Locator, Page } from "@playwright/test";
+import type { APIRequestContext, Locator, Page, Route } from "@playwright/test";
 import { runnerProtocol, type Job } from "../../contract/runner-protocol.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
@@ -3710,6 +3710,66 @@ test("navigation uses visible SVG icons with consistent sizing and a panel icon 
   ).toBeVisible();
 });
 
+test("quota shown in the sidebar and dialog resets and goes out of date on its own", async ({
+  page,
+  request,
+}) => {
+  const now = Date.now();
+  const response = await request.post("/api/worker/quotas", {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      provider: "codex",
+      // Out of date in about 6 seconds; the 5-hour window resets in 3.
+      checkedAt: new Date(now - 5 * 60_000 + 6_000).toISOString(),
+      buckets: [
+        {
+          id: "codex",
+          windows: [
+            {
+              usedPercent: 36,
+              windowMinutes: 300,
+              resetsAt: new Date(now + 3_000).toISOString(),
+            },
+            {
+              usedPercent: 38,
+              windowMinutes: 10080,
+              resetsAt: new Date(now + 86_400_000).toISOString(),
+            },
+          ],
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await page.goto("/");
+  await loaded(page);
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary.nth(1)).toHaveText("64% left");
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const codex = page
+    .getByRole("dialog")
+    .getByRole("region", { name: "Codex quota" });
+  await expect(codex.getByText("64% remaining", { exact: true })).toBeVisible();
+  // From here nothing is read and no event arrives: only time passes.
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (path.startsWith("/api/") && path !== "/api/events") reads.push(path);
+  });
+  await expect(
+    codex.getByText("Awaiting reset update", { exact: true }),
+  ).toBeVisible({ timeout: 5_000 });
+  await expect(summary.nth(1)).toHaveText("updating");
+  await expect(codex.getByText("62% remaining", { exact: true })).toBeVisible();
+  await expect(
+    codex.getByText("62% last reported remaining", { exact: true }),
+  ).toBeVisible({ timeout: 6_000 });
+  await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  await expect(page.locator(".quota-summary")).toContainText(
+    "Snapshot out of date",
+  );
+  expect(reads).toEqual([]);
+});
 test("account quota displays remaining windows and resets, labels stale data, and never guesses after a reset", async ({
   page,
   request,
@@ -5763,6 +5823,251 @@ test("a starting or failed preview keeps the session usable and opens when readi
   ).toBeVisible();
 });
 
+test("an attached photo uploads as its bytes and comes back without them", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const id = state.sessions[0].id;
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    id,
+  );
+  await page.goto("/");
+  await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+  const photo = Buffer.alloc(200_000, 7);
+  const uploaded = page.waitForResponse((r) =>
+    r.url().includes(`/api/sessions/${id}/attachments`),
+  );
+  await page.locator('.composer input[type="file"]').setInputFiles({
+    name: "beach.jpg",
+    mimeType: "image/jpeg",
+    buffer: photo,
+  });
+  const response = await uploaded;
+  expect(response.request().headers()["content-type"]).toBe("image/jpeg");
+  expect((await response.json()).content).toBeUndefined();
+  await expect(
+    page.locator(".attachment-list").getByRole("button", { name: "beach.jpg" }),
+  ).toBeVisible();
+  const artifact = (await response.json()).id;
+  expect(
+    Buffer.from(
+      await (await request.get(`/api/artifacts/${artifact}/content`)).body(),
+    ).equals(photo),
+  ).toBe(true);
+});
+
+test("a failed load at startup or after an event is retried until it succeeds", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const session = state.sessions[0];
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  // The first state the workbench answers with is a restarting proxy's.
+  let failState = true;
+  await page.route("**/api/state", (route) => {
+    if (!failState) return route.continue();
+    failState = false;
+    return route.fulfill({ status: 502, body: "" });
+  });
+  await page.goto("/");
+  await loaded(page);
+  await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+  // The banner the failed read put up goes once its retry succeeds.
+  await expect(page.locator(".error-banner")).toHaveCount(0);
+  // An event for the open session asks for its view, which fails once.
+  const views: number[] = [];
+  let failView = true;
+  await page.route(`**/api/sessions/${session.id}`, (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    views.push(failView ? 502 : 200);
+    if (!failView) return route.continue();
+    failView = false;
+    return route.fulfill({ status: 502, body: "" });
+  });
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: session.id, type: "session.updated" },
+  });
+  await expect.poll(() => views).toEqual([502, 200]);
+});
+
+test("an open session reloads nothing while its event stream stays quiet", async ({
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    state.sessions[0].id,
+  );
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  const reloads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (
+      r.method() === "GET" &&
+      (path === "/api/state" || /^\/api\/sessions\/[^/]+$/.test(path))
+    )
+      reloads.push(path);
+  });
+  // The old fallback reloaded the state and the open view every 20 seconds.
+  await page.clock.fastForward("00:40");
+  await page.waitForTimeout(500);
+  expect(reloads).toEqual([]);
+});
+
+test("a phone loads a ready preview only while its Preview tab shows", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Phone preview on demand",
+        requestId: "phone-preview",
+      },
+    })
+  ).json();
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/sessions/${session.id}`)).json())
+          .environment.status,
+    )
+    .toBe("ready");
+  let addresses = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url().endsWith(`/${session.id}/preview`))
+      addresses++;
+  });
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  const tabs = page.locator(".mobile-tabs"),
+    frame = page.locator('iframe[title="Live application preview"]'),
+    message = page.getByLabel("Message", { exact: true });
+  // Portrait and landscape phones both show the session as tabs.
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 812, height: 375 },
+  ]) {
+    addresses = 0;
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    await expect(message).toBeVisible();
+    await tabs.getByRole("tab", { name: "Preview", exact: true }).click();
+    await expect(frame).toBeVisible();
+    expect(addresses).toBe(1);
+    // Back on the conversation, the remembered Preview panel stops loading.
+    await tabs.getByRole("tab", { name: "Conversation" }).click();
+    await expect(frame).toHaveCount(0);
+    await page.reload();
+    await expect(message).toBeVisible();
+    await expect(frame).toHaveCount(0);
+    expect(addresses).toBe(1);
+    await tabs.getByRole("tab", { name: "Preview", exact: true }).click();
+    await expect(frame).toBeVisible();
+    expect(addresses).toBe(2);
+    await tabs.getByRole("tab", { name: "Conversation" }).click();
+  }
+  // An address that arrives after the owner went back to the conversation
+  // shows nothing there.
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  let delayed = true;
+  await page.route(`**/api/sessions/${session.id}/preview`, async (route) => {
+    if (!delayed) return route.continue();
+    delayed = false;
+    await held;
+    await route.continue();
+  });
+  await tabs.getByRole("tab", { name: "Preview", exact: true }).click();
+  await expect.poll(() => addresses).toBe(3);
+  await tabs.getByRole("tab", { name: "Conversation" }).click();
+  release();
+  await page.waitForResponse(`**/api/sessions/${session.id}/preview`);
+  await page.waitForTimeout(200);
+  await expect(frame).toHaveCount(0);
+});
+
+test("a failed preview reload keeps the page shown and says why", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Preview reload fails",
+        requestId: "preview-reload-fails",
+      },
+    })
+  ).json();
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/sessions/${session.id}`)).json())
+          .environment.status,
+    )
+    .toBe("ready");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  const frame = page.locator('iframe[title="Live application preview"]');
+  await expect(frame).toBeVisible();
+  const shown = await frame.getAttribute("src");
+  // The page keeps what it holds, here a mark set inside it.
+  const handle = await frame.elementHandle();
+  await handle!.evaluate((node: HTMLIFrameElement) =>
+    node.setAttribute("data-kept", "yes"),
+  );
+  let fail = true;
+  await page.route(`**/api/sessions/${session.id}/preview`, (route) => {
+    if (!fail) return route.continue();
+    fail = false;
+    return route.fulfill({ status: 502, body: "" });
+  });
+  await page.getByRole("button", { name: "Reload preview" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Could not reload the preview",
+  );
+  await expect(frame).toBeVisible();
+  await expect(frame).toHaveAttribute("src", shown!);
+  await expect(frame).toHaveAttribute("data-kept", "yes");
+  // Reloading again replaces it and clears the error.
+  await page.getByRole("button", { name: "Reload preview" }).click();
+  await expect(frame).not.toHaveAttribute("src", shown!);
+  await expect(page.getByText("Could not reload the preview")).toHaveCount(0);
+});
 test("a queued session held by a restarting worker explains why, can be stopped and archived", async ({
   baseURL,
   page,
@@ -6789,6 +7094,1739 @@ test("a running turn streams into its open session without reloading views, and 
   expect(loads).toEqual(
     loads.map(() => `/api/sessions/${open.session.id}/live`),
   );
+});
+/** Starts a running turn in a new session; `reply` streams its text as the worker does. */
+async function runningTurn(
+  request: APIRequestContext,
+  baseURL: string,
+  prompt: string,
+) {
+  const headers = { origin: baseURL };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: { projectId: state.projects[0].id, prompt, requestId: prompt },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const reply = (text: string) =>
+    request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: execution.leaseToken,
+        progress: "Writing",
+        reply: text,
+      },
+    });
+  return { session, execution, reply };
+}
+test("progress whose read failed is read again before a long quiet tool call", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Progress read retried");
+  await turn.reply("Starting");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Starting", { exact: true }),
+  ).toBeVisible();
+  let failures = 1;
+  await page.route(`**/api/sessions/${turn.session.id}/live**`, (route) =>
+    failures-- > 0
+      ? route.fulfill({ status: 502, body: "" })
+      : route.continue(),
+  );
+  // The last progress before the turn goes quiet.
+  await turn.reply("Starting, then running the test suite");
+  await expect(
+    conversation.getByText("Starting, then running the test suite"),
+  ).toBeVisible();
+  expect(failures).toBe(-1);
+});
+test("a full view taken before streamed progress never replaces the newer reply", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Late full view");
+  await turn.reply("Early text");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Early text", { exact: true }),
+  ).toBeVisible();
+  // The next full view is read now but answers only after newer progress.
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  let taken!: () => void;
+  const reading = new Promise<void>((done) => (taken = done));
+  let hold = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !hold) return route.continue();
+    hold = false;
+    const response = await route.fetch();
+    taken();
+    await held;
+    await route.fulfill({ response });
+  });
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: turn.session.id, type: "session.updated" },
+  });
+  await reading;
+  await turn.reply("Early text, and the newer part");
+  await expect(
+    conversation.getByText("Early text, and the newer part"),
+  ).toBeVisible();
+  release();
+  await page.waitForResponse(
+    (r) => new URL(r.url()).pathname === `/api/sessions/${turn.session.id}`,
+  );
+  await page.waitForTimeout(300);
+  await expect(
+    conversation.getByText("Early text, and the newer part"),
+  ).toBeVisible();
+});
+test("progress saved between the opening view and state reaches the conversation", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Startup interleaving");
+  await turn.reply("Opening words");
+  // The views are read first; the reply grows before the state is read.
+  let changed!: () => void;
+  const saved = new Promise<void>((done) => (changed = done));
+  let early = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !early) return route.continue();
+    const response = await route.fetch();
+    if (early) {
+      early = false;
+      await turn.reply("Opening words, and what followed");
+      changed();
+    }
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/state", async (route) => {
+    await saved;
+    await route.continue();
+  });
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Opening words, and what followed"),
+  ).toBeVisible();
+});
+test("while the event stream cannot connect, the open conversation still catches up", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Stream outage");
+  await turn.reply("Before the outage");
+  await page.route("**/api/events**", (route) =>
+    route.fulfill({ status: 503, body: "" }),
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Before the outage", { exact: true }),
+  ).toBeVisible();
+  await turn.reply("Before the outage, and during it");
+  await expect(
+    conversation.getByText("Before the outage, and during it"),
+  ).toBeVisible({ timeout: 15_000 });
+});
+test("opening a session whose first read fails retries it, and shows progress saved while it loaded", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const failing = await runningTurn(request, baseURL!, "First read fails");
+  await failing.reply("Shown after a retry");
+  const later = await runningTurn(request, baseURL!, "Progress while opening");
+  await later.reply("Opening text");
+  await page.goto("/");
+  await loaded(page);
+  const conversation = page.locator(".conversation-scroll");
+  let failures = 1;
+  await page.route(`**/api/sessions/${failing.session.id}`, (route) =>
+    route.request().method() === "GET" && failures-- > 0
+      ? route.fulfill({ status: 502, body: "" })
+      : route.continue(),
+  );
+  await page
+    .getByRole("button", { name: "First read fails", exact: true })
+    .click();
+  await expect(conversation.getByText("Shown after a retry")).toBeVisible();
+  // The view is read, then the reply grows and its event arrives before the
+  // view does.
+  let early = true;
+  await page.route(`**/api/sessions/${later.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !early) return route.continue();
+    early = false;
+    const response = await route.fetch();
+    await later.reply("Opening text, and progress meanwhile");
+    await page.waitForTimeout(300);
+    await route.fulfill({ response });
+  });
+  await page
+    .getByRole("button", { name: "Progress while opening", exact: true })
+    .click();
+  await expect(
+    conversation.getByText("Opening text, and progress meanwhile"),
+  ).toBeVisible();
+});
+test("opening a session whose first read is a server error retries it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Server error opening");
+  await turn.reply("Shown after the error");
+  await page.goto("/");
+  await loaded(page);
+  let failures = 1;
+  await page.route(`**/api/sessions/${turn.session.id}`, (route) =>
+    route.request().method() === "GET" && failures-- > 0
+      ? route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "Database is busy" }),
+        })
+      : route.continue(),
+  );
+  await page
+    .getByRole("button", { name: "Server error opening", exact: true })
+    .click();
+  // No navigation and no event: the retry alone opens it, and the error
+  // shown meanwhile goes.
+  await expect(
+    page.locator(".conversation-scroll").getByText("Shown after the error"),
+  ).toBeVisible();
+  await expect(page.getByText("Database is busy")).toHaveCount(0);
+});
+test("opening a session whose first reads are unreadable or empty 200 answers retries them", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Gateway page opening");
+  await turn.reply("Shown after the gateway page");
+  await page.goto("/");
+  await loaded(page);
+  // A gateway's page, then an empty body, both answered with 200.
+  const answers = [
+    { contentType: "text/html", body: "<html>Gateway</html>" },
+    { contentType: "application/json", body: "" },
+  ];
+  let reads = 0;
+  await page.route(`**/api/sessions/${turn.session.id}`, (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const answer = answers[reads++];
+    return answer
+      ? route.fulfill({ status: 200, ...answer })
+      : route.continue();
+  });
+  await page
+    .getByRole("button", { name: "Gateway page opening", exact: true })
+    .click();
+  // The stream stays healthy and says nothing of this session: the retry
+  // alone opens it, and the error shown meanwhile goes.
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Shown after the gateway page"),
+  ).toBeVisible({ timeout: 10_000 });
+  expect(reads).toBe(3);
+  await expect(page.getByText(/unreadable answer/)).toHaveCount(0);
+});
+test("a turn completing while a hover prefetch loads still shows its final reply when opened", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Completes during prefetch",
+        requestId: "completes-during-prefetch",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const worker = { Authorization: "Bearer browser-worker" };
+  await request.post(`/api/worker/executions/${execution.id}/heartbeat`, {
+    headers: worker,
+    data: {
+      leaseToken: execution.leaseToken,
+      progress: "Writing",
+      reply: "Still writing",
+    },
+  });
+  await page.goto("/");
+  await loaded(page);
+  // The prefetch's snapshot is taken, then the turn completes before it
+  // arrives and before the owner opens the session.
+  let held = true;
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  await page.route(`**/api/sessions/${session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !held) return route.continue();
+    held = false;
+    const response = await route.fetch();
+    await request.post(`/api/worker/executions/${execution.id}/complete`, {
+      headers: worker,
+      data: {
+        leaseToken: execution.leaseToken,
+        status: "succeeded",
+        output: "The final reply",
+      },
+    });
+    await released;
+    await route.fulfill({ response });
+  });
+  const link = page.getByRole("button", {
+    name: "Completes during prefetch",
+    exact: true,
+  });
+  await link.hover();
+  await expect.poll(() => held).toBe(false);
+  // The completion's event reaches the page while the prefetch still waits.
+  await page.waitForTimeout(500);
+  await link.click();
+  release();
+  await expect(
+    page.locator(".conversation-scroll").getByText("The final reply"),
+  ).toBeVisible();
+});
+test("progress saved before the first stream opens reaches the conversation after a failed startup state", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Startup partial failure");
+  await turn.reply("Opening text");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  // The view's snapshot is taken; then progress is saved, and the state
+  // answers with a restarting proxy's 502 before the stream opens.
+  let viewTaken!: () => void;
+  const taken = new Promise<void>((done) => (viewTaken = done));
+  let firstView = true,
+    firstState = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !firstView)
+      return route.continue();
+    firstView = false;
+    const response = await route.fetch();
+    viewTaken();
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/state", async (route) => {
+    if (!firstState) return route.continue();
+    firstState = false;
+    await taken;
+    await turn.reply("Opening text, and progress before the stream");
+    await route.fulfill({ status: 502, body: "" });
+  });
+  await page.goto("/");
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Opening text, and progress before the stream"),
+  ).toBeVisible();
+});
+test("progress saved after a session opened during the startup read reaches its conversation", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const first = await runningTurn(request, baseURL!, "Startup first session");
+  await first.reply("First text");
+  const second = await runningTurn(request, baseURL!, "Startup second session");
+  await second.reply("Second text");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    first.session.id,
+  );
+  // The first session's startup view answers only after the owner opened
+  // the second, whose progress is saved after its view's snapshot and
+  // before the first event stream opens.
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  let holdFirst = true,
+    holdSecond = true;
+  await page.route(`**/api/sessions/${first.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdFirst)
+      return route.continue();
+    holdFirst = false;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.route(`**/api/sessions/${second.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdSecond)
+      return route.continue();
+    holdSecond = false;
+    const response = await route.fetch();
+    await second.reply("Second text, and progress before the stream");
+    await route.fulfill({ response });
+  });
+  let streams = 0;
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/api/events") streams++;
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Startup second session", exact: true })
+    .click();
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Second text", { exact: true }),
+  ).toBeVisible();
+  expect(streams).toBe(0);
+  release();
+  await expect(
+    conversation.getByText("Second text, and progress before the stream"),
+  ).toBeVisible();
+});
+test("a session reached with Back from the overview during the startup read shows its completed turn", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Back during startup");
+  await turn.reply("Before completion");
+  await page.goto("/");
+  await loaded(page);
+  // History: the session, then the overview, which the reload opens on.
+  await page.evaluate((id) => {
+    history.replaceState({ place: { session: id } }, "");
+    history.pushState({ place: {} }, "");
+  }, turn.session.id);
+  // The session's view is taken before its turn completes; the startup
+  // state, held until then, is taken after.
+  let viewed!: () => void;
+  const answered = new Promise<void>((done) => (viewed = done));
+  let holdState = true,
+    holdView = true;
+  await page.route("**/api/state", async (route) => {
+    if (!holdState) return route.continue();
+    holdState = false;
+    await answered;
+    await route.continue();
+  });
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdView)
+      return route.continue();
+    holdView = false;
+    const response = await route.fetch();
+    await request.post(`/api/worker/executions/${turn.execution.id}/complete`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: turn.execution.leaseToken,
+        status: "succeeded",
+        output: "Completed while the state loaded",
+      },
+    });
+    await route.fulfill({ response });
+    viewed();
+  });
+  await page.reload();
+  await page.waitForFunction(() => history.state?.place);
+  await page.goBack();
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Completed while the state loaded"),
+  ).toBeVisible();
+});
+test("a session opened again while the first stream waits for another's read shows its completed turn", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const start = await runningTurn(request, baseURL!, "Moves first");
+  const middle = await runningTurn(request, baseURL!, "Moves middle");
+  const last = await runningTurn(request, baseURL!, "Moves last");
+  await last.reply("Before completion");
+  await page.goto("/");
+  await loaded(page);
+  // History: last, middle, then the session the reload opens.
+  await page.evaluate(
+    (ids) => {
+      history.replaceState({ place: { session: ids[0] } }, "");
+      history.pushState({ place: { session: ids[1] } }, "");
+      history.pushState({ place: { session: ids[2] } }, "");
+      localStorage.setItem("selected-session", ids[2]);
+    },
+    [last.session.id, middle.session.id, start.session.id],
+  );
+  const signal = () => {
+    let done!: () => void;
+    const promise = new Promise<void>((resolve) => (done = resolve));
+    return { promise, done };
+  };
+  const state = signal(),
+    middleAsked = signal(),
+    middleHeld = signal(),
+    lastTaken = signal(),
+    lastHeld = signal();
+  let holdState = true,
+    holdMiddle = true,
+    holdLast = true;
+  await page.route("**/api/state", async (route) => {
+    if (!holdState) return route.continue();
+    holdState = false;
+    await state.promise;
+    await route.continue();
+  });
+  await page.route(`**/api/sessions/${middle.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdMiddle)
+      return route.continue();
+    holdMiddle = false;
+    middleAsked.done();
+    await middleHeld.promise;
+    await route.continue();
+  });
+  // The last session's read is taken before its turn completes and answers
+  // only after the first stream would have opened.
+  await page.route(`**/api/sessions/${last.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdLast)
+      return route.continue();
+    holdLast = false;
+    const response = await route.fetch();
+    await request.post(`/api/worker/executions/${last.execution.id}/complete`, {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        leaseToken: last.execution.leaseToken,
+        status: "succeeded",
+        output: "Completed between the snapshots",
+      },
+    });
+    lastTaken.done();
+    await lastHeld.promise;
+    await route.fulfill({ response });
+  });
+  await page.reload();
+  await page.waitForFunction(() => history.state?.place);
+  await page.goBack();
+  await middleAsked.promise;
+  await page.goBack();
+  await lastTaken.promise;
+  // Back on the middle session, whose read the stream's start waits for.
+  await page.goForward();
+  state.done();
+  await page.waitForResponse((r) => new URL(r.url()).pathname === "/api/state");
+  await page.waitForTimeout(200);
+  // Then on the last again, sharing its older read still in flight.
+  await page.goBack();
+  middleHeld.done();
+  await page.waitForTimeout(300);
+  lastHeld.done();
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Completed between the snapshots"),
+  ).toBeVisible();
+});
+test("a first stream from a restarted application reads the state again, and only then", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Current title",
+        requestId: "restart-between-state-and-stream",
+      },
+    })
+  ).json();
+  let reads = 0;
+  // The first state comes from the process before a restart, which showed
+  // something since changed with no event to replay.
+  await page.route("**/api/state", async (route) => {
+    if (reads++) return route.continue();
+    const response = await route.fetch(),
+      body = await response.json();
+    await route.fulfill({
+      response,
+      json: {
+        ...body,
+        instance: "previous-process",
+        sessions: body.sessions.map((s: { id: string }) =>
+          s.id === session.id ? { ...s, title: "Stale title" } : s,
+        ),
+      },
+    });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Current title", exact: true }),
+  ).toBeVisible();
+  expect(reads).toBe(2);
+  // A stream from the same process as the state reads nothing more.
+  reads = 1;
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Current title", exact: true }),
+  ).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(reads).toBe(2);
+});
+test("a session opened from a prefetch while the first stream failed shows progress saved meanwhile", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Prefetch while failing");
+  await turn.reply("Old reply");
+  const signal = () => {
+    let done!: () => void;
+    const promise = new Promise<void>((resolve) => (done = resolve));
+    return { promise, done };
+  };
+  const streamAsked = signal(),
+    streamFails = signal(),
+    prefetched = signal(),
+    prefetchHeld = signal();
+  let streams = 0;
+  await page.route("**/api/events**", async (route) => {
+    if (streams++) return route.continue();
+    streamAsked.done();
+    await streamFails.promise;
+    await route.fulfill({ status: 502, body: "" });
+  });
+  let holdView = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdView)
+      return route.continue();
+    holdView = false;
+    const response = await route.fetch();
+    prefetched.done();
+    await prefetchHeld.promise;
+    await route.fulfill({ response });
+  });
+  await page.goto("/");
+  await loaded(page);
+  await streamAsked.promise;
+  const link = page.getByRole("button", {
+    name: "Prefetch while failing",
+    exact: true,
+  });
+  // The prefetch's snapshot predates the progress; the failed first
+  // connection's own read of the state comes after it.
+  await link.hover();
+  await prefetched.promise;
+  await turn.reply("Old reply, and progress saved meanwhile");
+  const stateRead = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/state",
+  );
+  streamFails.done();
+  await stateRead;
+  await link.click();
+  prefetchHeld.done();
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Old reply", { exact: true }),
+  ).toBeVisible();
+  // Opening it reads it again, or the next connection catches up.
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Old reply, and progress saved meanwhile"),
+  ).toBeVisible({ timeout: 10_000 });
+});
+test("a session opened from a prefetch after the first stream recovered shows progress saved meanwhile", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Prefetch after recovery");
+  await turn.reply("Old reply");
+  const signal = () => {
+    let done!: () => void;
+    const promise = new Promise<void>((resolve) => (done = resolve));
+    return { promise, done };
+  };
+  const streamAsked = signal(),
+    streamFails = signal(),
+    reopened = signal(),
+    prefetched = signal(),
+    prefetchHeld = signal();
+  let streams = 0;
+  await page.route("**/api/events**", async (route) => {
+    const n = streams++;
+    if (n === 0) {
+      streamAsked.done();
+      await streamFails.promise;
+      return route.fulfill({ status: 502, body: "" });
+    }
+    if (n === 1) reopened.done();
+    return route.continue();
+  });
+  let holdView = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !holdView)
+      return route.continue();
+    holdView = false;
+    const response = await route.fetch();
+    prefetched.done();
+    await prefetchHeld.promise;
+    await route.fulfill({ response });
+  });
+  await page.goto("/");
+  await loaded(page);
+  await streamAsked.promise;
+  const link = page.getByRole("button", {
+    name: "Prefetch after recovery",
+    exact: true,
+  });
+  await link.hover();
+  await prefetched.promise;
+  await page.mouse.move(0, 0);
+  await turn.reply("Old reply, and progress saved meanwhile");
+  streamFails.done();
+  // The next connection opens and catches up while the overview shows.
+  await reopened.promise;
+  await page.waitForResponse((r) => new URL(r.url()).pathname === "/api/state");
+  await page.waitForTimeout(300);
+  // Opening the session reuses the prefetch still under way.
+  await link.click();
+  prefetchHeld.done();
+  await expect(
+    page
+      .locator(".conversation-scroll")
+      .getByText("Old reply, and progress saved meanwhile"),
+  ).toBeVisible();
+});
+test("a remembered session reads its view once at startup, and once per retry after an outage", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "One view loader");
+  await turn.reply("Shown once loaded");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  const views: number[] = [];
+  page.on("request", (r) => {
+    if (
+      r.method() === "GET" &&
+      new URL(r.url()).pathname === `/api/sessions/${turn.session.id}`
+    )
+      views.push(Date.now());
+  });
+  const conversation = page.locator(".conversation-scroll");
+  // Healthy: startup and opening the session share one read.
+  await page.goto("/");
+  await expect(conversation.getByText("Shown once loaded")).toBeVisible();
+  await page.waitForTimeout(1_500);
+  expect(views.length).toBe(1);
+  // A short outage: the first state and view reads both fail.
+  views.length = 0;
+  let outage = true;
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (
+      outage &&
+      (path === "/api/state" || path === `/api/sessions/${turn.session.id}`)
+    )
+      return route.fulfill({ status: 502, body: "" });
+    return route.continue();
+  });
+  await page.reload();
+  await expect.poll(() => views.length).toBe(1);
+  outage = false;
+  await expect(conversation.getByText("Shown once loaded")).toBeVisible();
+  await page.waitForTimeout(2_500);
+  // One read that failed, and one retry: not one per loop.
+  expect(views.length).toBe(2);
+});
+/** Opens a finished session in a fresh page, counting its view reads and answering them with `answer`. */
+async function viewReads(
+  page: Page,
+  request: APIRequestContext,
+  baseURL: string,
+  prompt: string,
+) {
+  const turn = await runningTurn(request, baseURL, prompt);
+  // A finished turn, so the session can be renamed.
+  await request.post(`/api/worker/executions/${turn.execution.id}/complete`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: turn.execution.leaseToken,
+      status: "succeeded",
+      output: `${prompt} shown`,
+    },
+  });
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  const reads: number[] = [];
+  let answer: (route: Route, read: number) => Promise<void> = (route) =>
+    route.continue();
+  await page.route(`**/api/sessions/${turn.session.id}`, (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    reads.push(Date.now());
+    return answer(route, reads.length);
+  });
+  await page.goto("/");
+  await expect(
+    page.locator(".conversation-scroll").getByText(`${prompt} shown`),
+  ).toBeVisible();
+  let renames = 0;
+  return {
+    reads,
+    answer: (next: typeof answer) => (answer = next),
+    // A change announced for the session, which its open view reads again.
+    change: async () => {
+      const response = await request.patch(
+        `/api/sessions/${turn.session.id}`,
+        {
+          headers: { origin: baseURL },
+          data: { title: `${prompt} ${++renames}` },
+        },
+      );
+      expect(response.status(), await response.text()).toBe(200);
+    },
+  };
+}
+const busy = (route: Route) =>
+  route.fulfill({
+    status: 503,
+    contentType: "application/json",
+    body: JSON.stringify({ error: "View briefly unavailable" }),
+  });
+test("changes announced while a failed view waits for its retry read nothing until it is due", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const view = await viewReads(page, request, baseURL!, "Retry deadline");
+  expect(view.reads.length).toBe(1);
+  view.answer(busy);
+  await view.change();
+  await expect.poll(() => view.reads.length).toBe(2);
+  const failed = view.reads[1];
+  // Changes during the one-second backoff wait for the retry.
+  for (let i = 0; i < 3; i++) {
+    await view.change();
+    await page.waitForTimeout(150);
+  }
+  expect(view.reads.length).toBe(2);
+  view.answer((route) => route.continue());
+  await expect.poll(() => view.reads.length).toBe(3);
+  expect(view.reads[2] - failed).toBeGreaterThanOrEqual(900);
+  // The retry covers every change announced while it waited.
+  await page.waitForTimeout(1_500);
+  expect(view.reads.length).toBe(3);
+  await expect(page.getByText("View briefly unavailable")).toHaveCount(0);
+});
+test("a view whose catch-up read fails after missed events expired is read again", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const view = await viewReads(page, request, baseURL!, "Retention gap");
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  // Hidden, the app keeps no stream; meanwhile the session changes, and its
+  // events expire before it comes back, so the reopened stream replays none.
+  await visible(true);
+  const id = (await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  ))!;
+  const sent = await request.post(`/api/sessions/${id}/messages`, {
+    headers: { origin: baseURL! },
+    data: { content: "Sent while away", requestId: "retention-gap" },
+  });
+  expect(sent.status()).toBe(201);
+  const { cursor } = await (await request.get("/api/state")).json();
+  await page.route("**/api/events**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.has("after"))
+      url.searchParams.set("after", String(cursor));
+    return route.continue({ url: url.toString() });
+  });
+  // The catch-up read of the view fails once; the state read succeeds and
+  // moves the replay position past the gap.
+  const before = view.reads.length;
+  view.answer((route, read) =>
+    read === before + 1 ? busy(route) : route.continue(),
+  );
+  await visible(false);
+  await expect(
+    page.locator(".conversation-scroll").getByText("Sent while away"),
+  ).toBeVisible({ timeout: 5_000 });
+  expect(view.reads.length).toBe(before + 2);
+});
+test("a view read under way before a stream gap never answers the catch-up", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Read across a gap",
+        requestId: "read-across-gap",
+      },
+    })
+  ).json();
+  await page.goto("/");
+  await loaded(page);
+  // A hover prefetch takes its snapshot now and answers only later.
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  let reads = 0;
+  await page.route(`**/api/sessions/${session.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    if (++reads > 1) return route.continue();
+    const response = await route.fetch();
+    await released;
+    await route.fulfill({ response });
+  });
+  const link = page.getByRole("button", {
+    name: "Read across a gap",
+    exact: true,
+  });
+  await link.hover();
+  await expect.poll(() => reads).toBe(1);
+  await link.click();
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  // Hidden, the app keeps no stream; the session changes meanwhile, and its
+  // events expire before it comes back, so the reopened stream replays none.
+  await visible(true);
+  const sent = await request.post(`/api/sessions/${session.id}/messages`, {
+    headers,
+    data: { content: "Sent across the gap", requestId: "across-gap" },
+  });
+  expect(sent.status()).toBe(201);
+  const { cursor } = await (await request.get("/api/state")).json();
+  await page.route("**/api/events**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.has("after"))
+      url.searchParams.set("after", String(cursor));
+    return route.continue({ url: url.toString() });
+  });
+  await visible(false);
+  // The catch-up reads the view again rather than waiting for the older read.
+  await expect.poll(() => reads).toBe(2);
+  release();
+  await expect(
+    page.locator(".conversation-scroll").getByText("Sent across the gap"),
+  ).toBeVisible({ timeout: 5_000 });
+});
+test("a session read that timed out with 408 after an event is read again", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const view = await viewReads(page, request, baseURL!, "Timed out read");
+  const id = (await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  ))!;
+  let timedOut = false;
+  view.answer((route) => {
+    if (timedOut) return route.continue();
+    timedOut = true;
+    return route.fulfill({
+      status: 408,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "Request timed out" }),
+    });
+  });
+  // One event and nothing after it: only the retry can show the change.
+  const sent = await request.post(`/api/sessions/${id}/messages`, {
+    headers: { origin: baseURL! },
+    data: { content: "Shown after the timeout", requestId: "timed-out" },
+  });
+  expect(sent.status()).toBe(201);
+  await expect(
+    page.locator(".conversation-scroll").getByText("Shown after the timeout"),
+  ).toBeVisible({ timeout: 5_000 });
+  expect(timedOut).toBe(true);
+  await expect(page.getByText("Request timed out")).toHaveCount(0);
+});
+test("a first stream cancelled by hiding the app catches up once shown", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  // The first stream never connects before the app is hidden.
+  let connect = false,
+    after: number | undefined;
+  await page.route("**/api/events**", async (route) => {
+    if (!connect) return; // left pending: the attempt is still connecting
+    const url = new URL(route.request().url());
+    if (after !== undefined && url.searchParams.has("after"))
+      url.searchParams.set("after", String(after));
+    await route.continue({ url: url.toString() });
+  });
+  await viewReads(page, request, baseURL!, "Hidden before streaming");
+  const id = (await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  ))!;
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  const sent = await request.post(`/api/sessions/${id}/messages`, {
+    headers: { origin: baseURL! },
+    data: { content: "Sent before the stream", requestId: "before-stream" },
+  });
+  expect(sent.status()).toBe(201);
+  // Its events expire meanwhile: the stream that opens replays none.
+  after = (await (await request.get("/api/state")).json()).cursor;
+  connect = true;
+  await visible(false);
+  await expect(
+    page.locator(".conversation-scroll").getByText("Sent before the stream"),
+  ).toBeVisible({ timeout: 5_000 });
+});
+test("replayed progress of a finished turn never brings back a reply outside the view", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const before = (await (await request.get("/api/state")).json()).cursor;
+  const turn = await runningTurn(request, baseURL!, "Old progress replayed");
+  await turn.reply("Old reply text");
+  await request.post(`/api/worker/executions/${turn.execution.id}/complete`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: turn.execution.leaseToken,
+      status: "succeeded",
+      output: "Old reply text",
+    },
+  });
+  // Newer messages push the reply out of the latest 100 the view holds.
+  await request.post("/api/test/messages", {
+    headers,
+    data: { sessionId: turn.session.id, count: 101 },
+  });
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  // The stream replays from before the turn's progress, as a reconnect
+  // whose catch-up snapshot already moved past it can; its live read is slow.
+  await page.route("**/api/events**", (route) => {
+    const url = new URL(route.request().url());
+    url.searchParams.set("after", String(before));
+    return route.continue({ url: url.toString() });
+  });
+  const lives: string[] = [];
+  await page.route("**/api/sessions/*/live**", async (route) => {
+    lives.push(route.request().url());
+    await new Promise((done) => setTimeout(done, 300));
+    await route.continue();
+  });
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(conversation.getByText("Note 101")).toBeVisible();
+  await page.waitForTimeout(1_500);
+  await expect(conversation.getByText("Old reply text")).toHaveCount(0);
+  expect(lives).toEqual([]);
+});
+test("a tab that starts hidden catches up when first shown", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  // Hidden from the start: no transition to hidden ever happens.
+  await page.addInitScript(() =>
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    }),
+  );
+  let after: number | undefined;
+  await page.route("**/api/events**", (route) => {
+    const url = new URL(route.request().url());
+    if (after !== undefined && url.searchParams.has("after"))
+      url.searchParams.set("after", String(after));
+    return route.continue({ url: url.toString() });
+  });
+  await viewReads(page, request, baseURL!, "Started hidden");
+  const id = (await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  ))!;
+  const sent = await request.post(`/api/sessions/${id}/messages`, {
+    headers: { origin: baseURL! },
+    data: { content: "Sent while never shown", requestId: "never-shown" },
+  });
+  expect(sent.status()).toBe(201);
+  // Its events expire before the tab is first shown.
+  after = (await (await request.get("/api/state")).json()).cursor;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => false,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(
+    page.locator(".conversation-scroll").getByText("Sent while never shown"),
+  ).toBeVisible({ timeout: 5_000 });
+});
+test("a live answer for replayed progress never overlays a later snapshot that covers it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const turn = await runningTurn(request, baseURL!, "Live before snapshot");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  await loaded(page);
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  // Away, the turn streams its reply and finishes, and newer messages push
+  // that reply out of the latest 100.
+  await turn.reply("Old reply text");
+  await request.post(`/api/worker/executions/${turn.execution.id}/complete`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: turn.execution.leaseToken,
+      status: "succeeded",
+      output: "Old reply text",
+    },
+  });
+  await request.post("/api/test/messages", {
+    headers,
+    data: { sessionId: turn.session.id, count: 101 },
+  });
+  // Shown again: the catch-up snapshot is taken, then an unrelated event
+  // moves the cursor, then the live read for the replayed progress answers,
+  // and only then the snapshot.
+  let liveGo!: () => void, liveDone!: () => void;
+  const mayGo = new Promise<void>((done) => (liveGo = done)),
+    answered = new Promise<void>((done) => (liveDone = done));
+  let held = false;
+  await page.route(`**/api/sessions/${turn.session.id}`, async (route) => {
+    if (route.request().method() !== "GET" || held) return route.continue();
+    held = true;
+    const response = await route.fetch();
+    // After the replayed events' own refresh was asked for, so the event
+    // reaches the app on its own and asks for the state alone.
+    await new Promise((done) => setTimeout(done, 300));
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: turn.session.projectId,
+        prompt: "Unrelated meanwhile",
+        requestId: "unrelated-meanwhile",
+      },
+    });
+    liveGo();
+    await Promise.race([
+      answered,
+      new Promise((done) => setTimeout(done, 3_000)),
+    ]);
+    await new Promise((done) => setTimeout(done, 200));
+    await route.fulfill({ response });
+  });
+  let lives = 0;
+  await page.route("**/api/sessions/*/live**", async (route) => {
+    lives++;
+    await mayGo;
+    const response = await route.fetch();
+    await route.fulfill({ response });
+    liveDone();
+  });
+  await visible(false);
+  const conversation = page.locator(".conversation-scroll");
+  await expect(conversation.getByText("Note 101")).toBeVisible();
+  await page.waitForTimeout(1_000);
+  expect(lives).toBe(1);
+  await expect(conversation.getByText("Old reply text")).toHaveCount(0);
+});
+for (const order of ["newer fails first", "newer loads first"] as const)
+  test(`overlapping view reads settle by what they cover: ${order}`, async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    const view = await viewReads(page, request, baseURL!, `Overlap ${order}`);
+    // A failed read, so the retry's read runs beside the stream's.
+    view.answer(busy);
+    await view.change();
+    await expect.poll(() => view.reads.length).toBe(2);
+    // The retry's read takes its snapshot now and answers late.
+    let release!: () => void;
+    const released = new Promise<void>((done) => (release = done));
+    view.answer(async (route, read) => {
+      if (read === 3) {
+        const response = await route.fetch();
+        await released;
+        if (order === "newer loads first") return busy(route);
+        return route.fulfill({ response });
+      }
+      if (read === 4 && order === "newer fails first") return busy(route);
+      return route.continue();
+    });
+    await expect.poll(() => view.reads.length).toBe(3);
+    // A change the held snapshot cannot show reads the view again.
+    await view.change();
+    await expect.poll(() => view.reads.length).toBe(4);
+    await page.waitForTimeout(300);
+    release();
+    if (order === "newer fails first") {
+      // The older success doesn't cover the newer failure: its retry reads.
+      await expect.poll(() => view.reads.length, { timeout: 5_000 }).toBe(5);
+      await expect(page.getByText("View briefly unavailable")).toHaveCount(0);
+    } else {
+      // The older failure, answered by the newer read, shows nothing and
+      // retries nothing.
+      await page.waitForTimeout(2_500);
+      expect(view.reads.length).toBe(4);
+      await expect(page.getByText("View briefly unavailable")).toHaveCount(0);
+    }
+  });
+test("a reply merge that no longer fits reads the view only once the app is shown", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Merge fallback hidden");
+  await turn.reply("Early text");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Early text", { exact: true }),
+  ).toBeVisible();
+  // A live read is asked for and held; a full view with a longer reply
+  // arrives meanwhile, so the live part no longer fits it.
+  let liveAsked!: () => void;
+  const asking = new Promise<void>((done) => (liveAsked = done));
+  let releaseLive!: () => void;
+  const liveHeld = new Promise<void>((done) => (releaseLive = done));
+  let liveAnswered!: () => void;
+  const answered = new Promise<void>((done) => (liveAnswered = done));
+  let holdLive = true;
+  await page.route(
+    `**/api/sessions/${turn.session.id}/live**`,
+    async (route) => {
+      if (!holdLive) return route.continue();
+      holdLive = false;
+      liveAsked();
+      await liveHeld;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      liveAnswered();
+    },
+  );
+  const views: number[] = [];
+  page.on("request", (r) => {
+    if (
+      r.method() === "GET" &&
+      new URL(r.url()).pathname === `/api/sessions/${turn.session.id}`
+    )
+      views.push(Date.now());
+  });
+  await turn.reply("Early text, and more");
+  await asking;
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: turn.session.id, type: "session.updated" },
+  });
+  await expect(
+    conversation.getByText("Early text, and more", { exact: true }),
+  ).toBeVisible();
+  expect(views.length).toBe(1);
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await turn.reply("Early text, and more, and the hidden part");
+  await visible(true);
+  releaseLive();
+  await answered;
+  await page.waitForTimeout(800);
+  expect(views.length).toBe(1);
+  await visible(false);
+  await expect(
+    conversation.getByText("Early text, and more, and the hidden part"),
+  ).toBeVisible();
+  // Showing it reads the view (the reopened stream also catches up).
+  expect(views.length).toBeGreaterThan(1);
+});
+test("a session read again for a change announced during its read waits while hidden", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Invalidated then hidden",
+        requestId: "invalidated-then-hidden",
+      },
+    })
+  ).json();
+  const execution = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: session.id },
+    })
+  ).json();
+  const worker = { Authorization: "Bearer browser-worker" };
+  await page.goto("/");
+  await loaded(page);
+  const reads: number[] = [];
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  await page.route(`**/api/sessions/${session.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    reads.push(Date.now());
+    if (reads.length > 1) return route.continue();
+    const response = await route.fetch();
+    await request.post(`/api/worker/executions/${execution.id}/complete`, {
+      headers: worker,
+      data: {
+        leaseToken: execution.leaseToken,
+        status: "succeeded",
+        output: "Read in the foreground",
+      },
+    });
+    await released;
+    await route.fulfill({ response });
+  });
+  const link = page.getByRole("button", {
+    name: "Invalidated then hidden",
+    exact: true,
+  });
+  await link.hover();
+  await expect.poll(() => reads.length).toBe(1);
+  await page.waitForTimeout(500);
+  await link.click();
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  release();
+  await page.waitForTimeout(800);
+  expect(reads.length).toBe(1);
+  await visible(false);
+  await expect(
+    page.locator(".conversation-scroll").getByText("Read in the foreground"),
+  ).toBeVisible();
+});
+test("a refresh of the session left behind never answers one due for the session opened", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const a = await runningTurn(request, baseURL!, "Left behind A");
+  await a.reply("A text");
+  const b = await runningTurn(request, baseURL!, "Opened B");
+  await b.reply("B before");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    a.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(conversation.getByText("A text")).toBeVisible();
+  // A refresh of A waits before it reaches the server.
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  let held = 0;
+  await page.route(`**/api/sessions/${a.session.id}`, async (route) => {
+    if (route.request().method() === "GET" && held++ === 0) await released;
+    await route.continue();
+  });
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: a.session.id, type: "session.updated" },
+  });
+  await expect.poll(() => held).toBe(1);
+  await page.getByRole("button", { name: "Opened B", exact: true }).click();
+  await expect(conversation.getByText("B before")).toBeVisible();
+  // B changes; A's snapshot, read after that, covers a later cursor.
+  await request.post(`/api/worker/executions/${b.execution.id}/complete`, {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      leaseToken: b.execution.leaseToken,
+      status: "succeeded",
+      output: "B after",
+    },
+  });
+  await page.waitForTimeout(400);
+  release();
+  await expect(
+    conversation.getByText("B after", { exact: true }),
+  ).toBeVisible();
+});
+test("a hover just before the app is hidden prefetches nothing", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Hovered then hidden");
+  await page.goto("/");
+  await loaded(page);
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    if (
+      r.method() === "GET" &&
+      new URL(r.url()).pathname === `/api/sessions/${turn.session.id}`
+    )
+      reads.push(r.url());
+  });
+  await page
+    .getByRole("button", { name: "Hovered then hidden", exact: true })
+    .hover();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(500);
+  expect(reads).toEqual([]);
+});
+test("progress announced while hidden mid-read waits for the foreground", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Hidden progress");
+  await turn.reply("First");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(conversation.getByText("First", { exact: true })).toBeVisible();
+  // One progress read is held; more progress queues behind it.
+  const lives: string[] = [];
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  await page.route(
+    `**/api/sessions/${turn.session.id}/live**`,
+    async (route) => {
+      lives.push(route.request().url());
+      if (lives.length === 1) await released;
+      await route.continue();
+    },
+  );
+  await turn.reply("First, second");
+  await expect.poll(() => lives.length).toBe(1);
+  await turn.reply("First, second, third");
+  await page.waitForTimeout(300);
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  release();
+  await page.waitForTimeout(500);
+  // The queued read waits while the app is hidden.
+  expect(lives.length).toBe(1);
+  await visible(false);
+  await expect(
+    conversation.getByText("First, second, third", { exact: true }),
+  ).toBeVisible();
+});
+test("showing the app after one missed session update reads each snapshot once", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Foreground catch-up");
+  await turn.reply("Before hiding");
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  await expect(
+    page.locator(".conversation-scroll").getByText("Before hiding"),
+  ).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  await page.waitForTimeout(200);
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (
+      r.method() === "GET" &&
+      (path === "/api/state" || path === `/api/sessions/${turn.session.id}`)
+    )
+      reads.push(path);
+  });
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: turn.session.id, type: "session.updated" },
+  });
+  await visible(false);
+  await expect.poll(() => reads.length).toBeGreaterThanOrEqual(2);
+  await page.waitForTimeout(1_000);
+  expect(reads.sort()).toEqual(
+    ["/api/state", `/api/sessions/${turn.session.id}`].sort(),
+  );
+});
+test("a session open in another tab shows it paused after its project is archived and restored", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Archived meanwhile" },
+    })
+  ).json();
+  await request.post("/api/test/worker-status", {
+    headers,
+    data: { status: "draining" },
+  });
+  try {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          prompt: "Queued while archived",
+          requestId: "queued-while-archived",
+        },
+      })
+    ).json();
+    await page.addInitScript(
+      (id) => localStorage.setItem("selected-session", id),
+      session.id,
+    );
+    await page.goto("/");
+    await expect(
+      page.getByRole("button", { name: "Stop", exact: true }),
+    ).toBeVisible();
+    // Another tab archives the project and restores it.
+    await request.post(`/api/projects/${project.id}/archive`, { headers });
+    await request.delete(`/api/projects/${project.id}/archive`, { headers });
+    await expect(
+      page.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+  } finally {
+    await request.post("/api/test/worker-status", {
+      headers,
+      data: { status: null },
+    });
+  }
+});
+test("stalled reads are abandoned at their deadline and read again", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Stalled reads");
+  await turn.reply("Before the stall");
+  await page.clock.install();
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  const conversation = page.locator(".conversation-scroll");
+  await expect(
+    conversation.getByText("Before the stall", { exact: true }),
+  ).toBeVisible();
+  // The next progress read never answers.
+  let stalled = 0;
+  await page.route(`**/api/sessions/${turn.session.id}/live**`, (route) =>
+    stalled++ === 0 ? new Promise(() => {}) : route.continue(),
+  );
+  await turn.reply("Before the stall, and after it");
+  await expect.poll(() => stalled).toBe(1);
+  await page.clock.fastForward("00:32");
+  await expect(
+    conversation.getByText("Before the stall, and after it"),
+  ).toBeVisible();
+  // A full view that never answers does not hold later refreshes.
+  let views = 0;
+  await page.route(`**/api/sessions/${turn.session.id}`, (route) =>
+    route.request().method() === "GET" && views++ === 0
+      ? new Promise(() => {})
+      : route.continue(),
+  );
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: turn.session.id, type: "session.updated" },
+  });
+  await expect.poll(() => views).toBe(1);
+  await page.clock.fastForward("00:32");
+  await page.clock.fastForward("00:02");
+  await expect.poll(() => views).toBeGreaterThan(1);
+});
+test("a refresh that failed just before the app was hidden waits for the foreground", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const turn = await runningTurn(request, baseURL!, "Hidden retries");
+  await turn.reply("Visible text");
+  await page.clock.install();
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    turn.session.id,
+  );
+  await page.goto("/");
+  await expect(
+    page.locator(".conversation-scroll").getByText("Visible text"),
+  ).toBeVisible();
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (
+      r.method() === "GET" &&
+      path.startsWith("/api/") &&
+      path !== "/api/events"
+    )
+      reads.push(path);
+  });
+  let failing = true;
+  await page.route(`**/api/sessions/${turn.session.id}`, (route) =>
+    route.request().method() === "GET" && failing
+      ? route.fulfill({ status: 502, body: "" })
+      : route.continue(),
+  );
+  await request.post("/api/test/session-event", {
+    headers: { origin: baseURL! },
+    data: { sessionId: turn.session.id, type: "session.updated" },
+  });
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
+  const visible = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visible(true);
+  const before = reads.length;
+  await page.clock.fastForward("02:00");
+  await page.waitForTimeout(200);
+  expect(reads.slice(before)).toEqual([]);
+  failing = false;
+  await visible(false);
+  await expect
+    .poll(() => reads.slice(before))
+    .toContain(`/api/sessions/${turn.session.id}`);
 });
 test("a late live answer never undoes the completed turn the view already shows", async ({
   baseURL,

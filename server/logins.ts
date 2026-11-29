@@ -41,9 +41,10 @@ export function loginPrompt(
 ): Pick<HarnessLoginState, "url" | "userCode" | "needsCode"> | undefined {
   const text = output.replace(ansi, "");
   for (const [address] of text.matchAll(/https:\/\/[^\s"'<>]+/g)) {
-    if (!trusted(harness, address)) continue;
+    // A prompt the application would refuse is never kept or relayed.
+    if (address.length > 2000 || !trusted(harness, address)) continue;
     if (harness === "claude") return { url: address, needsCode: true };
-    const code = /\b[A-Z0-9]{4,}-[A-Z0-9]{4,}\b/.exec(
+    const code = /\b[A-Z0-9]{4,40}-[A-Z0-9]{4,40}\b/.exec(
       text.slice(text.indexOf(address) + address.length),
     )?.[0];
     return code ? { url: address, userCode: code } : undefined;
@@ -87,11 +88,27 @@ export function harnessLogins(
       timer: NodeJS.Timeout;
     }
   >();
+  // Each subscription's latest state, finished ones included, which the
+  // worker's reports carry. Versions grow with each change, and past a
+  // restart, since they start from the clock.
+  const latest = new Map<Provider, HarnessLoginState>();
+  // Each subscription's newest attempt: an older one's cleanup, finishing
+  // after a new start, must not replace what the new one shows.
+  const attempts = new Map<Provider, { state: HarnessLoginState }>();
+  let version = Date.now();
   const update = (
     entry: { state: HarnessLoginState },
     patch: Partial<HarnessLoginState>,
   ) => {
-    entry.state = { ...entry.state, ...patch, at: new Date().toISOString() };
+    if (attempts.get(entry.state.harness) !== entry) return;
+    version = Math.max(version + 1, Date.now());
+    entry.state = {
+      ...entry.state,
+      ...patch,
+      at: new Date().toISOString(),
+      version,
+    };
+    latest.set(entry.state.harness, entry.state);
     report(entry.state);
   };
   async function end(harness: Provider) {
@@ -160,6 +177,7 @@ export function harnessLogins(
     };
     entry.timer.unref?.();
     active.set(harness, entry);
+    attempts.set(harness, entry);
     let output = "";
     const read = (chunk: Buffer) => {
       output = (output + chunk).slice(-20_000);
@@ -235,6 +253,9 @@ export function harnessLogins(
     input,
     cancel,
     states: () => [...active.values()].map((entry) => entry.state),
+    latest: () => [...latest.values()],
+    /** The newest version issued so far; a report sampled now covers it. */
+    version: () => version,
     async stop() {
       await Promise.allSettled(
         [...active.keys()].map((harness) => end(harness)),

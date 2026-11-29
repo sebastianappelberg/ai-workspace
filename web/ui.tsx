@@ -32,6 +32,16 @@ export class ApiError extends Error {
   }
 }
 /**
+ * An answer that arrived but could not be read, or was not the snapshot
+ * asked for, such as a gateway's page in place of the workbench's JSON.
+ * Asking again may well get the real one.
+ */
+export class UnreadableAnswer extends ApiError {
+  constructor(status: number) {
+    super("The workbench sent an unreadable answer. Try again.", status);
+  }
+}
+/**
  * Whether a failure means the workbench could not answer at all: no response
  * reached the browser, or the proxy in front of it answered for it while the
  * application restarts.
@@ -40,6 +50,18 @@ export function unreachable(error: unknown) {
   return (
     error instanceof ApiError &&
     (error.status === 0 || (error.status >= 502 && error.status <= 504))
+  );
+}
+/**
+ * Whether a failure may pass if the read is simply tried again: an
+ * unreachable workbench, a server error, a request it asked to slow down or
+ * one that timed out on the way (408).
+ */
+export function transient(error: unknown) {
+  return (
+    unreachable(error) ||
+    error instanceof UnreadableAnswer ||
+    (error instanceof ApiError && (error.status >= 500 || error.status === 429 || error.status === 408))
   );
 }
 /**
@@ -58,10 +80,7 @@ export async function readJson(r: Response): Promise<any> {
   try {
     return JSON.parse(text);
   } catch {
-    throw new ApiError(
-      "The workbench sent an unreadable answer. Try again.",
-      r.status,
-    );
+    throw new UnreadableAnswer(r.status);
   }
 }
 /** What to tell the owner about a failed response that explains nothing itself. */
@@ -76,34 +95,56 @@ export function statusMessage(status: number) {
   if (status >= 500) return `The workbench failed to answer (${status}).`;
   return `Request failed (${status}).`;
 }
+/**
+ * Calls the workbench with a JSON body, or a file (a Blob) sent as itself.
+ * With a deadline, an answer that has not fully arrived by then, headers and
+ * body alike, is abandoned as an unreachable workbench, so a stalled read
+ * reaches its caller's retry instead of waiting forever.
+ */
 export async function api<T = any>(
   path: string,
   method = "GET",
   body?: unknown,
+  { deadline }: { deadline?: number } = {},
 ): Promise<T> {
-  let r: Response;
+  const abort = deadline ? new AbortController() : undefined,
+    timer = abort && setTimeout(() => abort.abort(), deadline);
   try {
-    r = await fetch(`/api${path}`, {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
+    let r: Response;
+    try {
+      r = await fetch(`/api${path}`, {
+        method,
+        headers:
+          body instanceof Blob
+            ? { "Content-Type": body.type || "text/plain" }
+            : body
+              ? { "Content-Type": "application/json" }
+              : undefined,
+        body:
+          body instanceof Blob ? body : body ? JSON.stringify(body) : undefined,
+        signal: abort?.signal,
+      });
+    } catch {
+      throw new ApiError(statusMessage(0), 0);
+    }
+    // A failed answer that explains nothing itself still says its status.
+    const value = await readJson(r).catch((error) => {
+      if (r.ok) throw error;
     });
-  } catch {
-    throw new ApiError(statusMessage(0), 0);
+    if (!r.ok)
+      throw new ApiError(
+        (typeof value?.error === "string" && value.error) ||
+          statusMessage(r.status),
+        r.status,
+        Array.isArray(value?.fields) ? value.fields : undefined,
+      );
+    return value as T;
+  } finally {
+    clearTimeout(timer);
   }
-  // A failed answer that explains nothing itself still says its status.
-  const value = await readJson(r).catch((error) => {
-    if (r.ok) throw error;
-  });
-  if (!r.ok)
-    throw new ApiError(
-      (typeof value?.error === "string" && value.error) ||
-        statusMessage(r.status),
-      r.status,
-      Array.isArray(value?.fields) ? value.fields : undefined,
-    );
-  return value as T;
 }
+/** How long an automatic read may take before it is retried. */
+export const readDeadline = 30_000;
 
 /** A native select with the workbench chevron, so it looks the same in every
  *  browser instead of using each platform's own arrow. */
