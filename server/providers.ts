@@ -916,6 +916,21 @@ const isFinding = (f: any): f is ReviewFinding =>
  * gives the same verdict. Without items, the legacy shape must agree with
  * itself: passed exactly when there are no findings.
  */
+/**
+ * A stored verdict as it was reached. Rated items are re-derived only to check
+ * the shape; the stored outcome stands, so a verdict saved under an earlier
+ * review bar is neither reused nor shown as an outcome it never had.
+ */
+export function savedReviewVerdict(content: string): ReviewVerdict | undefined {
+  const verdict = reviewVerdict(content);
+  if (!verdict?.items) return verdict;
+  const saved = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, ""));
+  return typeof saved.passed === "boolean" &&
+    strings(saved.findings) &&
+    saved.passed === !saved.findings.length
+    ? { ...verdict, passed: saved.passed, findings: saved.findings }
+    : verdict;
+}
 export function reviewVerdict(output: string): ReviewVerdict | undefined {
   try {
     const text = output.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();

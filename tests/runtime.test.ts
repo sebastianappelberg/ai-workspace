@@ -25,6 +25,7 @@ import {
 } from "../server/runtime.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
+import { recordedLines } from "../shared/review.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { definitionSchema } from "../server/validation.ts";
 import { previewOwnerToken } from "../server/auth.ts";
@@ -390,29 +391,39 @@ test("rated review items decide what blocks, and a derived verdict parses to its
       item("F3", "P1", false),
       item("F4", "P2", true),
       item("F5", "P3", true),
+      item("F6", "P0", true),
+      item("F7", "P2", false),
+      item("F8", "P3", false),
     ],
     notes: ["Owner question"],
   });
   const verdict = reviewVerdict(output);
   assert.equal(verdict?.passed, false);
+  // Only introduced P0 and P1 block; pre-existing items never do, P0 included.
   assert.deepEqual(verdict?.findings, [
-    "F1 (P0, pre-existing): server/x.ts:1: F1",
     "F2 (P1): server/x.ts:1: F2",
+    "F6 (P0): server/x.ts:1: F6",
   ]);
-  assert.equal(verdict?.items?.length, 5);
+  assert.equal(verdict?.items?.length, 8);
   assert.deepEqual(verdict?.notes, ["Owner question"]);
   // Stored verdicts are parsed again to reuse a passing review.
   assert.deepEqual(reviewVerdict(JSON.stringify(verdict)), verdict);
-  // Only items below the bar: the review passes and keeps them.
+  // Only items below the bar, a pre-existing P0 among them: the review passes
+  // and keeps them for the owner.
   const below = reviewVerdict(
     JSON.stringify({
       passed: false,
-      items: [item("F1", "P1", false), item("F2", "P2", true)],
+      items: [
+        item("F1", "P0", false),
+        item("F2", "P1", false),
+        item("F3", "P2", true),
+        item("F4", "P3", true),
+      ],
     }),
   );
   assert.equal(below?.passed, true);
   assert.deepEqual(below?.findings, []);
-  assert.equal(below?.items?.length, 2);
+  assert.equal(below?.items?.length, 4);
   assert.deepEqual(reviewVerdict('{"items":[]}'), {
     passed: true,
     findings: [],
@@ -427,6 +438,31 @@ test("rated review items decide what blocks, and a derived verdict parses to its
   ])
     assert.equal(reviewVerdict(JSON.stringify({ items: [bad] })), undefined);
   assert.equal(reviewVerdict('{"items":{}}'), undefined);
+});
+test("a saved review shows each item once, as blocking or recorded, by its own findings", () => {
+  const items = [
+    { id: "F1", severity: "P0", introduced: false, text: "a.ts:1: old leak" },
+    { id: "F2", severity: "P1", introduced: true, text: "a.ts:2: new bug" },
+    { id: "F3", severity: "P2", introduced: true, text: "a.ts:3: nit" },
+  ] as const;
+  // Saved before only introduced items blocked: its pre-existing P0 blocked.
+  const saved = {
+    passed: false,
+    findings: [
+      "F1 (P0, pre-existing): a.ts:1: old leak",
+      "F2 (P1): a.ts:2: new bug",
+    ],
+    items: [...items],
+  };
+  assert.deepEqual(recordedLines(saved.findings, saved.items), [
+    "F3 (P2): a.ts:3: nit",
+  ]);
+  // A verdict derived under today's bar records the pre-existing P0 instead.
+  const current = reviewVerdict(JSON.stringify({ items }))!;
+  assert.deepEqual(recordedLines(current.findings, current.items!), [
+    "F1 (P0, pre-existing): a.ts:1: old leak",
+    "F3 (P2): a.ts:3: nit",
+  ]);
 });
 test("independent review uses an immutable snapshot when the live application changes files", async () => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-review-"));

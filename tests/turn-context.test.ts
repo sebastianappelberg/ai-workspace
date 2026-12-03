@@ -437,15 +437,14 @@ test("reviews are given the review bar and return rated items", () => {
   j.execution.kind = "review";
   const prompt = promptFor(j);
   assert.match(prompt, /"items":\[\{"id":"F1","severity":"P0\|P1\|P2\|P3"/);
-  assert.match(
-    prompt,
-    /P0 always blocks delivery and P1 blocks when introduced/,
-  );
+  assert.match(prompt, /Only introduced items block delivery, a P0 or P1\./);
+  assert.match(prompt, /never blocks, whatever its rating, P0 included/);
+  assert.match(prompt, /a credential format it misses is P2 hardening/);
   assert.match(prompt, /recover from any single fault at any point/);
   assert.match(
     prompt,
     /guarantees, failure model and design expectations the repository guidance states/,
   );
   j.execution.kind = "turn";
-  assert.doesNotMatch(promptFor(j), /P0 always blocks/);
+  assert.doesNotMatch(promptFor(j), /Only introduced items block/);
 });

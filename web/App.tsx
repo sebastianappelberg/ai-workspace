@@ -89,7 +89,7 @@ import {
   testExitCode,
 } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
-import { blocks, findingLine } from "../shared/review.ts";
+import { recordedLines } from "../shared/review.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
   quotaWindowLabel,
@@ -491,9 +491,7 @@ const Review = memo(function Review({ content }: { content: string }) {
     ) {
       // Rated items below the bar: shown so they aren't lost.
       const recorded: string[] = Array.isArray(value.items)
-        ? (value.items as ReviewFinding[])
-            .filter((f) => !blocks(f))
-            .map(findingLine)
+        ? recordedLines(value.findings, value.items as ReviewFinding[])
         : [];
       return (
         <section aria-label="Independent review">

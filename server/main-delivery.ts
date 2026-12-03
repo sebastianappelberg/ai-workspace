@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
 import type { SourceTransport } from "./sources.ts";
-import { reviewVerdict } from "./providers.ts";
+import { savedReviewVerdict } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
@@ -130,7 +130,7 @@ export async function reusableMainReview(
   mainRevision?: string,
 ) {
   const review = artifacts.filter((a) => a.kind === "review").at(-1);
-  const verdict = review && reviewVerdict(review.content);
+  const verdict = review && savedReviewVerdict(review.content);
   if (!review?.revision || !review.executionId || !verdict?.passed) return;
   try {
     const revisions = [review.revision, revision];

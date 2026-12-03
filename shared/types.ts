@@ -625,8 +625,8 @@ export interface CheckpointUpdate {
   kind: "before" | "after";
 }
 /**
- * One thing a review found, rated against the review bar: P0 always blocks,
- * P1 blocks when the change introduced or worsened it, P2 and P3 never do.
+ * One thing a review found, rated against the review bar: P0 and P1 block only
+ * when the change introduced or worsened them, P2 and P3 never do.
  */
 export interface ReviewFinding {
   /** Stable within a delivery: "F1", "F2"… */

@@ -14,6 +14,10 @@ Use projects and persistent sessions as the domain. Give every project equal tre
 
 When changing these mechanisms, read the relevant [architecture](docs/architecture.md) section. Hosted-agent behavior and trusted publication are described in the [agent interface](docs/agent-interface.md).
 
+## Review bar
+
+Only what a change introduces can block its delivery: an introduced P0 or P1. A pre-existing item never blocks, P0 included; reviewers still report it for the owner. Credential masking in review and diagnostic text is best-effort defence in depth: a missed credential format is P2 hardening, and P0 only when a change adds a new place that stores or publishes text without the existing redaction. See `reviewInstruction` in `server/turn-context.ts` and `blocks` in `shared/review.ts`.
+
 ## Operation
 
 Inspect scoped diagnostics/logs before asking the owner for errors. Hosted sessions use capability tools; local hosts use `npm run -s local:api -- /api/state`, then project/session diagnostics. Preserve causal errors; an anonymous GitHub 404 does not establish missing permissions. Never expose secrets, credential files or SQLite metadata, or mount infrastructure credentials/the host Docker socket in development/agent containers.

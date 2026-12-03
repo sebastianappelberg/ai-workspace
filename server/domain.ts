@@ -33,7 +33,7 @@ import {
   workspaceVia,
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
-import { reviewVerdict } from "./providers.ts";
+import { savedReviewVerdict } from "./providers.ts";
 import { pendingCi } from "./ci.ts";
 import { freshReason, fullContext } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
@@ -2211,7 +2211,7 @@ export class Domain {
       artifact &&
       artifact.executionId &&
       this.store.get("executions", artifact.executionId);
-    const verdict = artifact ? reviewVerdict(artifact.content) : undefined;
+    const verdict = artifact ? savedReviewVerdict(artifact.content) : undefined;
     if (
       artifact &&
       artifact.sessionId === s.id &&

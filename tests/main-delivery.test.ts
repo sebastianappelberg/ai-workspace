@@ -30,6 +30,19 @@ import type { Squash } from "../server/main-delivery.ts";
 import { configured, model } from "./fixtures.ts";
 
 // The fixture session's repository, with the token Git sees.
+/** A verdict saved when a pre-existing P0 still blocked delivery. */
+const historicalFailure = {
+  passed: false,
+  findings: ["F1 (P0, pre-existing): server/x.ts:1: old leak"],
+  items: [
+    {
+      id: "F1",
+      severity: "P0" as const,
+      introduced: false,
+      text: "server/x.ts:1: old leak",
+    },
+  ],
+};
 const src = (f: { runtime: Runtime; target: DeliveryTarget }) =>
   sourceFor(f.runtime, f.target.project, f.target.session.sourceId, "fixture");
 async function fixture(branch = "main") {
@@ -435,6 +448,17 @@ test("review reuse follows code contents, rejects changed code and a newer faili
             content: JSON.stringify({ passed: false, findings: ["Defect"] }),
           },
         ],
+        after.revision,
+      ),
+      undefined,
+    );
+    // Saved before only introduced items blocked: it failed on a pre-existing
+    // P0, and stays a failure, though today's bar would pass its items.
+    assert.equal(
+      await reusableMainReview(
+        f.runtime,
+        "session",
+        [{ ...artifact, content: JSON.stringify(historicalFailure) }],
         after.revision,
       ),
       undefined,
@@ -878,6 +902,33 @@ test("owner questions suspend publication and a Build reply resumes the same req
     assert.equal(answer.execution.kind, "integration");
     assert.equal(answer.execution.integrationReply, true);
     f.finish(answer, { mainRevision: "c".repeat(40), conflictPaths: [] });
+    assert.equal(f.domain.claim()!.execution.kind, "review");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a review saved as failing under an earlier bar is not reused, and the merge is reviewed again", () => {
+  const f = domainFixture();
+  try {
+    f.domain.requestReviewFix(f.session.id, "owner", "review");
+    // The review, its one repair and the verifying review all finish.
+    for (let job; (job = f.domain.claim());)
+      f.finish(
+        job,
+        job.execution.kind === "review" ? { review: historicalFailure } : {},
+      );
+    const artifact = f.store
+      .recent("artifacts", f.session.id, 100)
+      .find((a) => a.kind === "review")!;
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+      reusedReviewId: artifact.id,
+    });
+    assert.notEqual(f.store.require("deliveries", d.id).status, "ready");
+    assert.notEqual(f.store.require("deliveries", d.id).reviewReused, true);
     assert.equal(f.domain.claim()!.execution.kind, "review");
   } finally {
     f.store.close();
