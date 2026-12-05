@@ -4,7 +4,7 @@
 import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
-import { Domain, ensure, redact } from "./domain.ts";
+import { Domain, ensure, redact, redactArtifact } from "./domain.ts";
 import { secretKey } from "../contract/redact.ts";
 import { type Actions, sessionPatch, settingsPatch } from "./actions.ts";
 import {
@@ -2398,7 +2398,7 @@ export function createWorkspace(
       domain.session(a.sessionId, owner);
       const binary = a.kind === "attachment" || a.kind === "screenshot";
       // Redacted before it is cut, so a chunk can't end inside a secret.
-      const text = binary ? "" : redact(a.content);
+      const text = binary ? "" : redactArtifact(a);
       return {
         id: a.id,
         artifactId: a.artifactId,

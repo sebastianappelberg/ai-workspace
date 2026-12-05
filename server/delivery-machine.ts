@@ -8,6 +8,7 @@ import type {
   Message,
   ReviewVerdict,
 } from "../shared/types.ts";
+import { followUps, withFollowUps, withRound } from "../shared/review.ts";
 
 /** How a step ended, as the domain records it. */
 export interface StepOutcome {
@@ -27,6 +28,12 @@ export interface StepOutcome {
   reusableReview?: { executionId: string; verdict: ReviewVerdict };
   /** An update to main still waits on these conflicts after the step. */
   updateConflicts?: string[];
+  /** Why a re-review's account of the last round is incomplete (`settleVerdict`). */
+  incomplete?: string;
+  /** The exact version of the review artifact this review wrote. */
+  artifactVersion?: string;
+  /** The session's base when the step ended. */
+  baseRevision?: string;
 }
 /** The step to queue next, as a system message in the session. */
 export interface NextStep {
@@ -54,6 +61,9 @@ const repair = (content: string): NextStep => ({
 /** Repairs fix a defect everywhere it recurs, so the next review round needn't find it again. */
 const siblings =
   "Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it.";
+/** The repairer's reply is the next re-review's account of the repair. */
+const report =
+  "Prefer removing or generalizing a mechanism over adding one. End your reply by stating, per finding id, whether you fixed it, dispute it (and why), or made it impossible by a design change.";
 /**
  * The repair a delivery runs for blocking review findings: the automatic one
  * after a failed review, and the one a retry starts with for findings the
@@ -62,7 +72,7 @@ const siblings =
  */
 export function repairFindings(findings: string[], carried = false): NextStep {
   return repair(
-    `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope. ${siblings}\n${findings.join("\n")}`,
+    `${carried ? "The last independent review of this delivery left these findings open, and the code may have changed since (for example by integrating main). Check that each still applies, then repair those that do. " : ""}Repair these review findings within the owner's requested scope. ${siblings} ${report}\n${findings.join("\n")}`,
   );
 }
 
@@ -118,7 +128,8 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
     reviewedRevision: undefined,
     error: undefined,
     findings,
-    notes: [],
+    // Earlier follow-ups stay for the owner; other notes were the last review's.
+    notes: withFollowUps(d.notes),
     repairs: 0,
     maxRepairs: 1,
     // Retrying by hand never earns another automatic retry.
@@ -296,7 +307,10 @@ function afterIntegration(d: Delivery, step: StepOutcome): Transition {
         reviewExecutionId: reused.executionId,
         reviewReused: true,
         findings: [],
-        notes: reused.verdict.notes,
+        notes: withFollowUps(integrated.notes, [
+          ...(reused.verdict.notes ?? []),
+          ...followUps(reused.verdict.items ?? []),
+        ]),
         summary: reused.verdict.summary,
         validation: reused.verdict.validation,
         error: undefined,
@@ -311,11 +325,49 @@ function afterIntegration(d: Delivery, step: StepOutcome): Transition {
 }
 
 function afterReview(
-  d: Delivery,
+  delivery: Delivery,
   step: StepOutcome,
   sessionTitle: string,
 ): Transition {
-  const verdict = step.review;
+  const verdict = step.review && {
+    ...step.review,
+    // Non-blocking items the owner should still weigh (`followUps`),
+    // including those earlier rounds of this delivery recorded.
+    notes: withFollowUps(delivery.notes, [
+      ...(step.review.notes ?? []),
+      ...followUps(step.review.items ?? []),
+    ]),
+  };
+  // Every settled review is a round; retries and repairs keep them.
+  const base = step.baseRevision;
+  const d =
+    verdict && step.revision
+      ? {
+          ...delivery,
+          rounds: withRound(
+            delivery.rounds,
+            {
+              reviewExecutionId: step.executionId,
+              revision: step.revision,
+              ...(base && { baseRevision: base }),
+              ...(step.artifactVersion && {
+                artifactVersion: step.artifactVersion,
+              }),
+            },
+            verdict,
+          ),
+        }
+      : delivery;
+  if (step.incomplete)
+    return {
+      delivery: {
+        ...d,
+        status: "blocked",
+        reviewedRevision: undefined,
+        error: `Re-review didn't account for the last review's blockers (${step.incomplete}). Retry review; no code repair was attempted.`,
+        findings: [],
+      },
+    };
   if (verdict?.passed && verdict.findings.length === 0 && step.revision)
     return {
       delivery: {
@@ -346,7 +398,7 @@ function afterReview(
         error:
           "Reviewer returned an incomplete or inconsistent verdict. Retry review; no code repair was attempted.",
         findings: [],
-        notes: verdict?.notes,
+        notes: verdict?.notes ?? withFollowUps(d.notes),
       },
     };
   if (d.repairs < d.maxRepairs) {

@@ -2685,7 +2685,18 @@ export class Runtime {
       return updated;
     });
   }
-  async reviewSnapshot(id: string, directory: string, revision: string) {
+  /**
+   * A fresh clone of the session's Git at `revision`. The revisions earlier
+   * rounds judged (`earlier`) are fetched too, since a restored checkpoint
+   * can leave them unreachable from every ref; one that is gone is skipped.
+   * `compared` says whether the last of them could be fetched.
+   */
+  async reviewSnapshot(
+    id: string,
+    directory: string,
+    revision: string,
+    earlier: readonly string[] = [],
+  ) {
     const repo = resolve(directory, "review-repo"),
       git = resolve(directory, "review-git");
     // A retried review may target a newer revision, so always start from a fresh clone and an empty tree.
@@ -2703,6 +2714,24 @@ export class Runtime {
       git,
     ]);
     ensure(r.code === 0, redact(r.stderr));
+    // Without the last round's revision the repair can't be told apart.
+    let compared = true;
+    for (const sha of earlier)
+      if (/^[0-9a-f]{40,64}$/.test(sha))
+        compared =
+          (
+            await this.run("git", [
+              "-c",
+              "core.hooksPath=/dev/null",
+              "--git-dir",
+              git,
+              "fetch",
+              "--quiet",
+              "--no-tags",
+              resolve(this.directory(id), "git"),
+              sha,
+            ])
+          ).code === 0;
     writeFileSync(
       resolve(git, "config"),
       "[core]\n repositoryformatversion = 0\n bare = false\n",
@@ -2721,7 +2750,7 @@ export class Runtime {
       ".",
     ]);
     ensure(checkout.code === 0, redact(checkout.stderr));
-    return { repo, git };
+    return { repo, git, compared };
   }
   /** Container suffixes, the engine first: it lives in the runtime's network. */
   containers(definition: EnvironmentDefinition) {

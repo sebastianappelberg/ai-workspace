@@ -21,7 +21,13 @@ import {
 import { quotaReportSchema } from "./quotas.ts";
 import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";
-import { reviewLimits, severities } from "../shared/review.ts";
+import {
+  priorStatuses,
+  reproductions,
+  reviewId,
+  reviewLimits,
+  severities,
+} from "../shared/review.ts";
 import type {
   Artifact,
   ArtifactVersion,
@@ -316,10 +322,23 @@ const reviewSchema = z.object({
   items: z
     .array(
       z.object({
-        id: z.string().min(1).max(reviewLimits.id),
+        id: z.string().regex(reviewId),
         severity: z.enum(severities),
         introduced: z.boolean(),
         text: z.string().min(1).max(reviewLimits.text),
+        late: z.boolean().optional(),
+        reproduction: z.enum(reproductions).optional(),
+        evidence: z.string().min(1).max(reviewLimits.evidence).optional(),
+      }),
+    )
+    .max(reviewLimits.items)
+    .optional(),
+  prior: z
+    .array(
+      z.object({
+        id: z.string().regex(reviewId),
+        status: z.enum(priorStatuses),
+        why: z.string().min(1).max(reviewLimits.evidence).optional(),
       }),
     )
     .max(reviewLimits.items)
@@ -429,6 +448,8 @@ export const turnStateSchema = z
         output: z.string().max(200_000),
         nativeId: z.string().max(200).optional(),
         actualModel: z.string().max(200).optional(),
+        /** A review run without the last round's revision: nothing in it is late. */
+        fullBar: z.literal(true).optional(),
       })
       .optional(),
     /** The native conversation, saved as soon as the harness reports it. */

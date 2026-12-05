@@ -522,7 +522,20 @@ test("delivery allows one repair and verification, with an explicit repeatable c
   assert.equal(verification.execution.parentExecutionId, repair.execution.id);
   finish(domain, verification, {
     revision: "b".repeat(40),
-    review: { passed: false, findings: ["file:2: remaining defect"] },
+    // A re-review rates its items and accounts for the last round's blocker.
+    review: {
+      passed: false,
+      findings: [],
+      items: [
+        {
+          id: "F2",
+          severity: "P1",
+          introduced: true,
+          text: "file:2: remaining defect",
+        },
+      ],
+      prior: [{ id: "L1", status: "fixed" }],
+    },
   });
   assert.equal(store.require("deliveries", d.id).status, "blocked");
   assert.equal(store.require("deliveries", d.id).repairs, 1);
@@ -559,7 +572,12 @@ test("delivery allows one repair and verification, with an explicit repeatable c
   assert.equal(store.require("deliveries", d.id).repairs, 0);
   finish(domain, domain.claim()!, {
     revision: "c".repeat(40),
-    review: { passed: true, findings: [] },
+    review: {
+      passed: true,
+      findings: [],
+      items: [],
+      prior: [{ id: "F2", status: "fixed" }],
+    },
   });
   assert.equal(
     store.require("deliveries", d.id).reviewedRevision,
@@ -943,12 +961,18 @@ test("a draft PR retries once by itself, repairing what its reviews left open", 
   const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
-  const failing = (issue: string) => ({
-    review: { passed: false, findings: [issue] },
+  // Each re-review accounts for the blocker the round before it left.
+  const failing = (id: string, issue: string, fixed?: string) => ({
+    review: {
+      passed: false,
+      findings: [],
+      items: [{ id, severity: "P1" as const, introduced: true, text: issue }],
+      ...(fixed && { prior: [{ id: fixed, status: "fixed" as const }] }),
+    },
   });
-  finish(domain, domain.claim()!, failing("file:1: first"));
+  finish(domain, domain.claim()!, failing("F1", "file:1: first"));
   finish(domain, domain.claim()!);
-  finish(domain, domain.claim()!, failing("file:2: second"));
+  finish(domain, domain.claim()!, failing("F2", "file:2: second", "F1"));
   const repair = domain.claim()!;
   assert.equal(repair.execution.kind, "repair");
   assert.equal(repair.execution.editable, true);
@@ -958,7 +982,7 @@ test("a draft PR retries once by itself, repairing what its reviews left open", 
   assert.ok(asked.content.includes("file:2: second"));
   assert.equal(store.require("deliveries", d.id).autoRetry, "running");
   finish(domain, repair);
-  finish(domain, domain.claim()!, failing("file:3: third"));
+  finish(domain, domain.claim()!, failing("F3", "file:3: third", "F2"));
   const stopped = store.require("deliveries", d.id);
   assert.equal(stopped.status, "blocked");
   assert.match(stopped.error!, /still found 1 issue after one automatic retry/);
@@ -1545,4 +1569,115 @@ test("trusted evidence streams survive title changes without absorbing same-titl
   assert.equal(store.latestArtifacts(session.id).length, 2);
   assert.equal(store.require("artifacts", first.id).content, "Exit code: 1");
   store.close();
+});
+
+test("a delivery's reviews are rounds, and its re-review must account for their blockers", async (t) => {
+  const { promptFor } = await import("../server/turn-context.ts");
+  const { domain, store, session } = setup(t);
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  spendAutomaticRetry(store, d.id);
+  const item = (id: string, severity: "P0" | "P1", introduced = true) => ({
+    id,
+    severity,
+    introduced,
+    text: `server/x.ts:1 ${id} token=ghp_abcdefghijklmnopqrstuvwxyz0123456789`,
+  });
+  const first = domain.claim()!;
+  assert.doesNotMatch(promptFor(first), /This is a re-review/);
+  finish(domain, first, {
+    review: {
+      passed: false,
+      findings: [],
+      items: [item("F1", "P1"), item("F2", "P0", false)],
+    },
+  });
+  const blocked = store.require("deliveries", d.id);
+  assert.equal(blocked.status, "repairing");
+  const [round] = blocked.rounds!;
+  assert.equal(round.reviewExecutionId, first.execution.id);
+  // The round holds no review text, and names the artifact that does.
+  assert.doesNotMatch(JSON.stringify(round), /server\/x\.ts|ghp_/);
+  const artifact = store.require("artifacts", round.artifactVersion!);
+  assert.equal(artifact.kind, "review");
+  assert.doesNotMatch(artifact.content, /ghp_abcdef/);
+  // Only the introduced P1 is repaired; the pre-existing P0 is a follow-up.
+  assert.deepEqual(
+    blocked.findings.map((f) => f.split(" ")[0]),
+    ["F1"],
+  );
+  assert.ok(
+    blocked.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+  );
+  finish(domain, domain.claim()!, { revision: "b".repeat(40) });
+  // The re-review sees the rounds; one without an account stops, unrepaired.
+  const rereview = domain.claim()!;
+  assert.match(promptFor(rereview), /This is a re-review/);
+  finish(domain, rereview, {
+    revision: "b".repeat(40),
+    review: { passed: true, findings: [], items: [] },
+  });
+  const incomplete = store.require("deliveries", d.id);
+  assert.equal(incomplete.status, "blocked");
+  assert.match(incomplete.error!, /F1 needs exactly one account/);
+  assert.equal(incomplete.rounds!.length, 1);
+  assert.equal(domain.claim(), null);
+  // Retried, a review that accounts for F1 makes the delivery ready.
+  domain.retryDeliveryReview(session.id, "local-owner", "again");
+  const retried = domain.claim()!;
+  assert.equal(retried.execution.kind, "review");
+  finish(domain, retried, {
+    revision: "b".repeat(40),
+    review: {
+      passed: true,
+      findings: [],
+      items: [],
+      prior: [{ id: "F1", status: "fixed" }],
+    },
+  });
+  const ready = store.require("deliveries", d.id);
+  assert.equal(ready.status, "ready");
+  // The first round's follow-up reaches the owner though later ones omit it.
+  assert.ok(
+    ready.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+  );
+  assert.deepEqual(ready.rounds!.at(-1)!.prior, [
+    { id: "F1", status: "fixed" },
+  ]);
+});
+
+test("every review meets the full bar, and stored verdicts stay valid, identifier-keyed JSON", (t) => {
+  const { domain, store, session } = setup(t);
+  finish(domain, domain.claim()!);
+  // A review-and-fix has no earlier round, so nothing in it is late.
+  domain.requestReviewFix(session.id, "local-owner", "cycle");
+  finish(domain, domain.claim()!, {
+    review: {
+      passed: true,
+      findings: [],
+      items: [
+        {
+          id: "F1",
+          severity: "P1",
+          introduced: true,
+          late: true,
+          text: "x.ts:1 bug",
+        },
+      ],
+      prior: [
+        { id: "F9", status: "withdrawn", why: "it was only password=hunter2" },
+      ],
+    },
+  });
+  const repair = domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  assert.match(
+    store.require("messages", repair.execution.messageId).content,
+    /F1 \(P1\): x\.ts:1 bug/,
+  );
+  const artifact = store
+    .recent("artifacts", session.id, 100)
+    .find((a) => a.kind === "review")!;
+  const stored = JSON.parse(artifact.content);
+  assert.equal(stored.prior[0].why, "it was only password=[redacted]");
 });

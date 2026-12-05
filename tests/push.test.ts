@@ -26,7 +26,7 @@ import {
   deliveryNotification,
   turnNotification,
 } from "../shared/notifications.ts";
-import { configured } from "./fixtures.ts";
+import { configured, rated } from "./fixtures.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -749,16 +749,18 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
 
   // Failed reviews, a repair, and an automatic retry: all silent.
   const d = domain.requestMerge(session.id, "local-owner", "merge");
+  // Each re-review rates both again, so they stay open.
+  const again = rated({ L1: "a.ts:1", L2: "a.ts:2" }, ["L1", "L2"]);
   finish(clean);
   finish(failing);
   finish();
-  finish(failing);
+  finish(again);
   finish(clean);
   finish();
   await settle();
   assert.equal(sent.length, 0, "nothing while the merge is still trying");
   // The retry's review fails: that is the one outcome the owner hears.
-  finish(failing);
+  finish(again);
   await settle();
   assert.deepEqual(
     sent.map((s) => s.message.body),
@@ -770,7 +772,7 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
   domain.retryDeliveryReview(session.id, "local-owner", "retry");
   finish(clean);
   finish();
-  finish({ review: { passed: true, findings: [] } });
+  finish(rated({}, ["L1", "L2"]));
   await settle();
   assert.equal(sent.length, 0, "a passing review on the way to a merge");
   assert.equal(store.require("deliveries", d.id).status, "ready");

@@ -3,6 +3,21 @@ import type { APIRequestContext, Locator, Page, Route } from "@playwright/test";
 import { runnerProtocol, type Job } from "../../contract/runner-protocol.ts";
 // The launcher's one box finds sessions and describes new work.
 const LAUNCHER = "Find a session or describe new work";
+/** A re-review's rated verdict, accounting for the open ids (rated again: not fixed). */
+const rated = (findings: Record<string, string>, open: string[]) => ({
+  passed: !Object.keys(findings).length,
+  findings: [],
+  items: Object.entries(findings).map(([id, text]) => ({
+    id,
+    severity: "P1",
+    introduced: true,
+    text,
+  })),
+  prior: open.map((id) => ({
+    id,
+    status: id in findings ? "not-fixed" : "fixed",
+  })),
+});
 
 /**
  * Waits until the workspace shows its projects. The app handles shortcuts from
@@ -575,7 +590,7 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
         (
           await step({
             revision: "b".repeat(40),
-            review: { passed: true, findings: [] },
+            review: rated({}, ["L1"]),
           })
         ).kind,
       ).toBe("review");
@@ -632,6 +647,11 @@ test("Retry merge repairs the findings the last review left open, after the auto
     passed: false,
     findings: ["app.ts:1: wrong filter", "app.test.ts: missing case"],
   };
+  // Each re-review rates both open findings again.
+  const again = rated({ L1: failing.findings[0], L2: failing.findings[1] }, [
+    "L1",
+    "L2",
+  ]);
   await step();
   await page.goto("/");
   await page
@@ -646,7 +666,7 @@ test("Retry merge repairs the findings the last review left open, after the auto
   expect(await step({ conflictPaths: [] })).toBe("integration");
   expect(await step({ review: failing })).toBe("review");
   expect(await step()).toBe("repair");
-  expect(await step({ revision: "b".repeat(40), review: failing })).toBe(
+  expect(await step({ revision: "b".repeat(40), review: again })).toBe(
     "review",
   );
   // The merge retries once by itself, and nothing asks the owner to act.
@@ -669,7 +689,7 @@ test("Retry merge repairs the findings the last review left open, after the auto
     "integration",
   );
   expect(await step({ revision: "c".repeat(40) })).toBe("repair");
-  expect(await step({ revision: "c".repeat(40), review: failing })).toBe(
+  expect(await step({ revision: "c".repeat(40), review: again })).toBe(
     "review",
   );
   await expect(bar).toContainText("blocked");
@@ -695,7 +715,7 @@ test("Retry merge repairs the findings the last review left open, after the auto
   expect(
     await step({
       revision: "e".repeat(40),
-      review: { passed: true, findings: [] },
+      review: rated({}, ["L1", "L2"]),
     }),
   ).toBe("review");
   await expect(bar).toContainText("ready");
@@ -751,6 +771,8 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
     expect(response.ok()).toBe(true);
   };
   const failing = { passed: false, findings: ["app.ts:1: wrong filter"] };
+  // Each re-review rates the open finding again.
+  const again = rated({ L1: failing.findings[0] }, ["L1"]);
   await step();
   await page.goto("/");
   await page
@@ -764,7 +786,7 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
   await step({ conflictPaths: [] });
   await step({ review: failing });
   await step();
-  await step({ revision: "b".repeat(40), review: failing });
+  await step({ revision: "b".repeat(40), review: again });
   // A worker that is running: otherwise the line says it is offline instead.
   await request.post("/api/test/worker-status", {
     headers,
@@ -779,7 +801,7 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
   });
   await step({ conflictPaths: [], revision: "b".repeat(40) });
   await step({ revision: "c".repeat(40) });
-  await step({ revision: "c".repeat(40), review: failing });
+  await step({ revision: "c".repeat(40), review: again });
 
   const card = page.locator(".stopped-delivery");
   await expect(card).toContainText("still found 1 issue");
@@ -879,13 +901,19 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     await page
       .getByRole("button", { name: "Review and fix", exact: true })
       .click();
-    await step({ review: { passed: true, findings: [] } });
+    // The standalone review judges the main the integration then reports
+    // (c…), so the merge can validly reuse it.
+    await step({
+      review: { passed: true, findings: [] },
+      baseRevision: "c".repeat(40),
+    });
     const view = await (
       await request.get(`/api/sessions/${session.id}`)
     ).json();
     const review = view.artifacts
       .filter((a: any) => a.kind === "review")
       .at(-1);
+    expect(review.baseRevision).toBe("c".repeat(40));
     const merge = page.getByRole("button", {
       name: "Merge to main",
       exact: true,
@@ -934,7 +962,7 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
         (
           await step({
             revision: "b".repeat(40),
-            review: { passed: true, findings: [] },
+            review: rated({}, ["L1"]),
           })
         ).kind,
       ).toBe("review");
@@ -7928,13 +7956,10 @@ async function viewReads(
     answer: (next: typeof answer) => (answer = next),
     // A change announced for the session, which its open view reads again.
     change: async () => {
-      const response = await request.patch(
-        `/api/sessions/${turn.session.id}`,
-        {
-          headers: { origin: baseURL },
-          data: { title: `${prompt} ${++renames}` },
-        },
-      );
+      const response = await request.patch(`/api/sessions/${turn.session.id}`, {
+        headers: { origin: baseURL },
+        data: { title: `${prompt} ${++renames}` },
+      });
       expect(response.status(), await response.text()).toBe(200);
     },
   };

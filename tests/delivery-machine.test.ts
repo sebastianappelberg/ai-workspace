@@ -578,8 +578,10 @@ test("every repair of review findings also fixes the same defect in sibling code
   for (const carried of [false, true]) {
     const { content } = repairFindings(["file:1: bug", "file:2: bug"], carried);
     assert.ok(
-      content.includes(`within the owner's requested scope. ${sibling}\n`),
+      content.includes(`within the owner's requested scope. ${sibling} `),
     );
+    // The repairer accounts per finding id, for the next re-review.
+    assert.match(content, /End your reply by stating, per finding id,[^\n]*\n/);
     assert.ok(content.endsWith("\nfile:1: bug\nfile:2: bug"));
   }
 });

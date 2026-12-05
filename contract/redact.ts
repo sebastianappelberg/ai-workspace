@@ -24,3 +24,22 @@ export function redact(value: string) {
 // DB_PASSWORD in a definition's variables or a service's environment.
 export const secretKey =
   /pass(?:word|wd|phrase)?$|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie/i;
+/**
+ * `redact` for JSON text, such as a review verdict: each decoded string is
+ * redacted, so masking a value never consumes the JSON around it. `bounded`
+ * keeps each value no longer than it was, so one within a bound stays
+ * within it. Text that isn't JSON is redacted as text.
+ */
+export function redactJson(value: string, bounded = false) {
+  try {
+    return JSON.stringify(JSON.parse(value), (_key, v) =>
+      typeof v === "string"
+        ? bounded
+          ? redact(v).slice(0, v.length)
+          : redact(v)
+        : v,
+    );
+  } catch {
+    return redact(value);
+  }
+}

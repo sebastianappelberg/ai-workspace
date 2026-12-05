@@ -436,6 +436,31 @@ test("reviews are given the review bar and return rated items", () => {
   const j = job();
   j.execution.kind = "review";
   const prompt = promptFor(j);
+  assert.doesNotMatch(prompt, /This is a re-review/);
+  assert.match(prompt, /a credential format it misses is P2 hardening/);
+  // A delivery with rounds gets the re-review rules.
+  const reReview = {
+    ...j,
+    delivery: {
+      rounds: [{ reviewExecutionId: "r", revision: "a".repeat(40), items: [] }],
+    } as never,
+  };
+  assert.match(
+    promptFor(reReview),
+    /This is a re-review: context\.delivery\.rounds[\s\S]*"prior"[\s\S]*"late":true/,
+  );
+  assert.doesNotMatch(promptFor(reReview), /mark nothing late/);
+  // The late-P1 rule is the structured reproduction claim, not the evidence text.
+  assert.match(
+    promptFor(reReview),
+    /a late P1 blocks only when you claim a reproduction[\s\S]*The claim alone decides/,
+  );
+  // Without the last round's revision the reviewer is told the full bar applies.
+  assert.match(
+    promptFor(reReview, true),
+    /could not be fetched[\s\S]*full bar, mark nothing late/,
+  );
+  assert.doesNotMatch(promptFor(j, true), /mark nothing late/);
   assert.match(prompt, /"items":\[\{"id":"F1","severity":"P0\|P1\|P2\|P3"/);
   assert.match(prompt, /Only introduced items block delivery, a P0 or P1\./);
   assert.match(prompt, /never blocks, whatever its rating, P0 included/);

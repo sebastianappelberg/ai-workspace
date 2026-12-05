@@ -6,7 +6,13 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { publicQuotaFailure } from "./quotas.ts";
 import { Store, entity, now } from "./store.ts";
-import { Domain, DomainError, ensure, redact } from "./domain.ts";
+import {
+  Domain,
+  DomainError,
+  ensure,
+  redact,
+  redactArtifact,
+} from "./domain.ts";
 import {
   createActions,
   projectCreateSchema,
@@ -1885,7 +1891,7 @@ export function createApp(
     );
     const { content: stored, stream, ...metadata } = record;
     const binary = binaryArtifact(record);
-    const content = binary ? "" : redact(stored);
+    const content = binary ? "" : redactArtifact(record);
     return {
       ...metadata,
       binary,

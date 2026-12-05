@@ -3,6 +3,7 @@ import type {
   ConversationLog,
   ConversationPart,
   Provider,
+  PriorFinding,
   ReviewFinding,
   ReviewVerdict,
   TokenUsage,
@@ -10,6 +11,9 @@ import type {
 import {
   blocks,
   findingLine,
+  priorStatuses,
+  reproductions,
+  reviewId,
   reviewLimits,
   severities,
 } from "../shared/review.ts";
@@ -899,16 +903,60 @@ export function activityEvents(
     },
   ];
 }
+// Long texts are cut to fit the protocol rather than losing the verdict.
+const clip = (text: string, limit: number) =>
+  text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 const strings = (v: unknown) =>
   Array.isArray(v) && v.every((x) => typeof x === "string");
 const nonEmpty = (v: unknown) => typeof v === "string" && !!v.trim();
+// Ids are stored and published, so they are identifiers, never free text.
+const isId = (v: unknown) => typeof v === "string" && reviewId.test(v.trim());
 const isFinding = (f: any): f is ReviewFinding =>
   !!f &&
-  nonEmpty(f.id) &&
-  f.id.trim().length <= reviewLimits.id &&
+  isId(f.id) &&
   (severities as readonly unknown[]).includes(f.severity) &&
   typeof f.introduced === "boolean" &&
-  nonEmpty(f.text);
+  nonEmpty(f.text) &&
+  (f.late == null || typeof f.late === "boolean") &&
+  (f.reproduction == null ||
+    (reproductions as readonly unknown[]).includes(f.reproduction)) &&
+  (f.evidence == null || typeof f.evidence === "string");
+const isPrior = (p: any): p is PriorFinding =>
+  !!p &&
+  isId(p.id) &&
+  (priorStatuses as readonly unknown[]).includes(p.status) &&
+  (p.why == null || typeof p.why === "string");
+/** Whether a stored review recorded a pass when saved, not re-derived today. */
+export function storedPass(content: string) {
+  try {
+    const v = JSON.parse(content);
+    return (
+      v?.passed === true && Array.isArray(v.findings) && !v.findings.length
+    );
+  } catch {
+    return false;
+  }
+}
+/**
+ * A stored passing review as reuse reads it: the verdict as stored, or, for
+ * one saved before today's rules (an older id, say), its pass and metadata
+ * only. A review stored as failing is never reused.
+ */
+export function storedReview(content: string): ReviewVerdict | undefined {
+  if (!storedPass(content)) return;
+  const verdict = reviewVerdict(content);
+  if (verdict) return verdict;
+  const { notes, summary, validation } = JSON.parse(content);
+  return reviewVerdict(
+    JSON.stringify({
+      passed: true,
+      findings: [],
+      ...(strings(notes) && { notes }),
+      ...(nonEmpty(summary) && { summary }),
+      ...(strings(validation) && { validation }),
+    }),
+  );
+}
 /**
  * A reviewer's JSON verdict, or undefined when it is missing or malformed.
  * With rated `items`, `passed` and `findings` are derived from the review bar,
@@ -916,21 +964,6 @@ const isFinding = (f: any): f is ReviewFinding =>
  * gives the same verdict. Without items, the legacy shape must agree with
  * itself: passed exactly when there are no findings.
  */
-/**
- * A stored verdict as it was reached. Rated items are re-derived only to check
- * the shape; the stored outcome stands, so a verdict saved under an earlier
- * review bar is neither reused nor shown as an outcome it never had.
- */
-export function savedReviewVerdict(content: string): ReviewVerdict | undefined {
-  const verdict = reviewVerdict(content);
-  if (!verdict?.items) return verdict;
-  const saved = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, ""));
-  return typeof saved.passed === "boolean" &&
-    strings(saved.findings) &&
-    saved.passed === !saved.findings.length
-    ? { ...verdict, passed: saved.passed, findings: saved.findings }
-    : verdict;
-}
 export function reviewVerdict(output: string): ReviewVerdict | undefined {
   try {
     const text = output.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
@@ -947,6 +980,25 @@ export function reviewVerdict(output: string): ReviewVerdict | undefined {
       ...(v.summary === undefined ? {} : { summary: v.summary }),
       ...(v.validation === undefined ? {} : { validation: v.validation }),
     };
+    if (
+      v.prior != null &&
+      (!Array.isArray(v.prior) ||
+        v.prior.length > reviewLimits.items ||
+        !v.prior.every(isPrior))
+    )
+      return;
+    // A re-review's account of the round before; blocking is judged against
+    // it when the review is recorded (`settleVerdict`).
+    const prior: PriorFinding[] | undefined = v.prior?.map(
+      (p: PriorFinding) => ({
+        id: p.id.trim(),
+        status: p.status,
+        ...(p.why?.trim() && {
+          why: clip(p.why.trim(), reviewLimits.evidence),
+        }),
+      }),
+    );
+    if (prior) Object.assign(rest, { prior });
     if (v.items !== undefined) {
       if (
         !Array.isArray(v.items) ||
@@ -954,16 +1006,16 @@ export function reviewVerdict(output: string): ReviewVerdict | undefined {
         !v.items.every(isFinding)
       )
         return;
-      // Long texts are cut to fit the protocol rather than losing the verdict.
-      const clip = (text: string) =>
-        text.length > reviewLimits.text
-          ? `${text.slice(0, reviewLimits.text - 1)}…`
-          : text;
       const items: ReviewFinding[] = v.items.map((f: ReviewFinding) => ({
         id: f.id.trim(),
         severity: f.severity,
         introduced: f.introduced,
-        text: clip(f.text.trim()),
+        text: clip(f.text.trim(), reviewLimits.text),
+        ...(f.late && { late: true }),
+        ...(f.reproduction && { reproduction: f.reproduction }),
+        ...(f.evidence?.trim() && {
+          evidence: clip(f.evidence.trim(), reviewLimits.evidence),
+        }),
       }));
       const findings = items.filter(blocks).map(findingLine);
       return { passed: !findings.length, findings, items, ...rest };

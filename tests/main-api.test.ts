@@ -8,7 +8,7 @@ import { reviewVerdict } from "../server/providers.ts";
 import { turnStateSchema } from "../server/protocol.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Job } from "../shared/types.ts";
-import { configured } from "./fixtures.ts";
+import { configured, rated, ratedLines } from "./fixtures.ts";
 
 function fixture() {
   const store = new Store(),
@@ -545,7 +545,10 @@ test("a cloned default branch fills in an unknown repository branch, and only a 
 test("retrying a merge with open findings integrates, repairs them, and only then reviews", async () => {
   const f = fixture();
   try {
-    const open = ["code.ts:1: wrong filter", "code.test.ts: missing case"];
+    const first = ["code.ts:1: wrong filter", "code.test.ts: missing case"];
+    // The re-review rates the same two again, so they stay open.
+    const again = { L1: first[0], L2: first[1] };
+    const open = ratedLines(again);
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
     f.store.put("deliveries", {
       ...f.store.require("deliveries", d.id),
@@ -553,11 +556,11 @@ test("retrying a merge with open findings integrates, repairs them, and only the
     });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: first } });
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");
     f.finish(repair);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.finish(f.domain.claim()!, rated(again, ["L1", "L2"]));
     const blocked = f.store.require("deliveries", d.id);
     assert.equal(blocked.status, "blocked");
     assert.deepEqual(blocked.findings, open);
@@ -600,7 +603,7 @@ test("retrying a merge with open findings integrates, repairs them, and only the
     assert.deepEqual(kinds, ["integration", "repair", "review"]);
     f.finish(review, {
       revision: "b".repeat(40),
-      review: { passed: false, findings: ["code.ts:9: new defect"] },
+      ...rated({ F9: "code.ts:9: new defect" }, ["L1", "L2"]),
     });
     const automatic = f.domain.claim()!;
     assert.equal(automatic.execution.kind, "repair");
@@ -610,7 +613,7 @@ test("retrying a merge with open findings integrates, repairs them, and only the
     assert.equal(verification.execution.kind, "review");
     f.finish(verification, {
       revision: "e".repeat(40),
-      review: { passed: true, findings: [] },
+      ...rated({}, ["F9"]),
     });
     const ready = f.store.require("deliveries", d.id);
     assert.equal(ready.status, "ready");
@@ -636,7 +639,7 @@ test("a merge whose review keeps failing retries once by itself, within seven st
     f.finish(next(), clean);
     f.finish(next(), failing);
     f.finish(next());
-    f.finish(next(), failing);
+    f.finish(next(), rated({ L1: "code.ts:1: bug" }, ["L1"]));
     // The failure queued the retry at once: nothing waits for the owner.
     assert.equal(f.store.require("deliveries", d.id).status, "integrating");
     assert.equal(f.store.require("sessions", f.session.id).status, "queued");
@@ -648,7 +651,7 @@ test("a merge whose review keeps failing retries once by itself, within seven st
     f.finish(integration, clean);
     f.finish(next());
     f.finish(next(), {
-      review: { passed: false, findings: ["code.ts:1: bug", "code.ts:2: bug"] },
+      ...rated({ L1: "code.ts:1: bug", F2: "code.ts:2: bug" }, ["L1"]),
     });
     assert.deepEqual(kinds, [
       "integration",
@@ -696,7 +699,8 @@ test("a merge's conflicts and questions wait for the owner instead of retrying",
 test("a retry repairs open findings after a conflicted integration the owner's reply finishes", () => {
   const f = fixture();
   try {
-    const open = ["code.ts:1: wrong filter"];
+    const first = ["code.ts:1: wrong filter"];
+    const open = ratedLines({ L1: first[0] });
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
     f.store.put("deliveries", {
       ...f.store.require("deliveries", d.id),
@@ -704,9 +708,9 @@ test("a retry repairs open findings after a conflicted integration the owner's r
     });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.finish(f.domain.claim()!, { review: { passed: false, findings: first } });
     f.finish(f.domain.claim()!);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: open } });
+    f.finish(f.domain.claim()!, rated({ L1: first[0] }, ["L1"]));
     f.domain.retryDeliveryReview(f.session.id, "local-owner", "retry");
     f.finish(f.domain.claim()!, {
       mainRevision: "d".repeat(40),
@@ -751,9 +755,7 @@ test("a retry without open findings integrates and reviews as before, and handle
       review: { passed: false, findings: ["code.ts:1: bug"] },
     });
     f.finish(f.domain.claim()!);
-    f.finish(f.domain.claim()!, {
-      review: { passed: false, findings: ["code.ts:1: bug"] },
-    });
+    f.finish(f.domain.claim()!, rated({ L1: "code.ts:1: bug" }, ["L1"]));
     f.domain.retryDeliveryReview(f.session.id, "local-owner", "first");
     f.finish(f.domain.claim()!, clean);
     f.finish(f.domain.claim()!, { revision: "b".repeat(40) });

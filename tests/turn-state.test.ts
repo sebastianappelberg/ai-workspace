@@ -5,9 +5,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
-import { savedProviderRun, turnFollow, turnMain } from "../server/turn.ts";
+import {
+  replayedResult,
+  reviewBar,
+  savedResult,
+  savedProviderRun,
+  turnFollow,
+  turnMain,
+} from "../server/turn.ts";
 import type { TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
+import { findingLine } from "../shared/review.ts";
+import { reviewVerdict } from "../server/providers.ts";
+import { redact } from "../contract/redact.ts";
 import { configured, model } from "./fixtures.ts";
 
 const owner = "owner";
@@ -254,6 +264,178 @@ test("a finished model run is reused only by the same provider, and for reviews 
     savedProviderRun({}, { harness: "claude", kind: "turn" }, "a".repeat(40)),
     undefined,
   );
+});
+
+test("a recovered review keeps the bar its saved answer was asked for", () => {
+  const provider = {
+    harness: "claude" as const,
+    revision: "a".repeat(40),
+    output: "{}",
+  };
+  // A fresh run follows what its checkout could fetch.
+  assert.equal(reviewBar({}, false, false), true);
+  assert.equal(reviewBar({}, false, true), false);
+  assert.equal(reviewBar({}, false, undefined), false);
+  // A saved answer keeps its own bar, whatever this attempt fetched.
+  assert.equal(
+    reviewBar({ provider: { ...provider, fullBar: true } }, true, true),
+    true,
+  );
+  assert.equal(reviewBar({ provider }, true, false), false);
+});
+
+test("a saved review result is stored redacted, like the completed one", () => {
+  const f = setup();
+  const job = f.domain.claim()!;
+  f.save(job, {
+    provider: {
+      harness: "claude",
+      revision: "a".repeat(40),
+      output: "{}",
+    },
+    result: {
+      status: "succeeded",
+      output: "{}",
+      review: {
+        passed: false,
+        findings: ["F1 (P1): x"],
+        items: [
+          {
+            id: "F1",
+            severity: "P1",
+            introduced: true,
+            text: "x",
+            reproduction: "failed",
+            evidence: "password=hunter2 then npm test failed",
+          },
+        ],
+        prior: [{ id: "F0", status: "withdrawn", why: "Bearer abcdef" }],
+        // At its bound, ending in a credential the marker is longer than.
+        notes: ["n".repeat(4988) + " password=a1"],
+      },
+    },
+  });
+  const record = JSON.stringify(
+    f.store.require("executions", job.execution.id).turn,
+  );
+  assert.doesNotMatch(record, /hunter2|abcdef/);
+  const review = f.domain.turnOf(
+    f.store.require("executions", job.execution.id),
+  ).result!.review!;
+  // Masked values never grow past what the saved state is checked against.
+  assert.equal(
+    review.items![0].evidence,
+    "password=[redacted] then npm test fai",
+  );
+  assert.equal(review.prior![0].why, "[redacted]");
+  assert.equal(review.notes![0].length, 5000);
+  assert.doesNotMatch(review.notes![0], /=a1/);
+});
+
+test("a review interrupted between its provider save and its final save recovers the same verdict", () => {
+  const f = setup();
+  const job = f.domain.claim()!;
+  const verdict = {
+    items: [
+      {
+        id: "F1",
+        severity: "P1",
+        introduced: true,
+        text: "x.ts:1 token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+      },
+      { id: "P2", severity: "P2", introduced: false, text: "Bearer abc" },
+    ],
+    prior: [{ id: "L3", status: "withdrawn", why: "sk-abcdefghijklmnopqrstu" }],
+  };
+  // The worker saves the model's output as masked text, then stops before
+  // it saves the final result.
+  const raw = JSON.stringify(verdict);
+  f.save(job, {
+    provider: {
+      harness: "claude",
+      revision: "a".repeat(40),
+      output: redact(raw).slice(-200_000),
+    },
+  });
+  f.expire(job);
+  f.domain.recover();
+  const resumed = f.domain.claim()!;
+  assert.equal(resumed.execution.id, job.execution.id);
+  const replayed = savedProviderRun(
+    f.domain.turnOf(resumed.execution),
+    { harness: "claude", kind: "review" },
+    "a".repeat(40),
+  )!;
+  assert.doesNotMatch(replayed.output, /ghp_abcdef|sk-abcdef|Bearer abc/);
+  // Masking changed the text but never an id: the same verdict is recovered.
+  const recovered = reviewVerdict(replayed.output)!;
+  const fresh = reviewVerdict(raw)!;
+  assert.deepEqual(
+    recovered.items!.map(({ text: _, ...i }) => i),
+    fresh.items!.map(({ text: _, ...i }) => i),
+  );
+  assert.deepEqual(
+    recovered.prior!.map((p) => [p.id, p.status]),
+    [["L3", "withdrawn"]],
+  );
+  assert.equal(recovered.passed, fresh.passed);
+});
+
+test("a saved result alone resumes by itself after its worker stops", () => {
+  const f = setup();
+  const job = f.domain.claim()!;
+  // The provider checkpoint never landed, but the final result did.
+  f.save(job, { result: { status: "succeeded", output: "Done" } });
+  f.expire(job);
+  f.domain.recover();
+  const queued = f.store.require("executions", job.execution.id);
+  assert.equal(queued.status, "queued");
+  assert.equal(queued.autoResumes, 1);
+});
+
+test("a saved review result stores its rated items once and replays the same verdict", () => {
+  const item = (id: string, text: string) => ({
+    id,
+    severity: "P1" as const,
+    introduced: true,
+    text,
+    evidence: "e".repeat(2000),
+  });
+  const items = Array.from({ length: 100 }, (_, i) =>
+    item(`F${i}`, "t".repeat(4800)),
+  );
+  const review = {
+    passed: false,
+    findings: items.map(findingLine),
+    items,
+    notes: ["n"],
+  };
+  const completion = {
+    status: "succeeded" as const,
+    output: "{}",
+    revision: "a".repeat(40),
+    review,
+  };
+  const saved = savedResult(completion);
+  // Findings are derived from the items, so the text isn't stored twice.
+  assert.deepEqual(saved.review!.findings, []);
+  assert.ok(
+    JSON.stringify(saved).length < JSON.stringify(completion).length * 0.6,
+  );
+  // The saved state still fits its schema, through the application's save.
+  const f = setup();
+  const job = f.domain.claim()!;
+  f.save(job, { result: saved });
+  const stored = f.domain.turnOf(
+    f.store.require("executions", job.execution.id),
+  ).result!;
+  assert.deepEqual(replayedResult(stored), completion);
+  // A result without rated items is saved and replayed as it was.
+  const legacy = {
+    ...completion,
+    review: { passed: false, findings: ["Broken"] },
+  };
+  assert.deepEqual(replayedResult(savedResult(legacy)), legacy);
 });
 
 test("a recovered turn never follows a newer main once its safe point finished or model work began", () => {

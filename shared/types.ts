@@ -566,6 +566,8 @@ export interface Artifact extends Entity {
   content: string;
   mime: string;
   revision?: string;
+  /** Reviews: the base judged against; a main merge's is the integrated main. */
+  baseRevision?: string;
   version: number;
   /** A Workspace proposal the owner applied. */
   appliedAt?: string;
@@ -636,6 +638,32 @@ export interface ReviewFinding {
   introduced: boolean;
   /** Location, scenario, impact and the necessary fix. */
   text: string;
+  /** New in code earlier rounds reviewed and the repair didn't touch. */
+  late?: boolean;
+  /** A late item's evidence: a check run that failed, or exact steps not run here. */
+  reproduction?: "failed" | "steps";
+  evidence?: string;
+}
+/** A re-review's account of an item that blocked in the round before. */
+export interface PriorFinding {
+  id: string;
+  status: "fixed" | "not-fixed" | "withdrawn";
+  /** Why a withdrawn item no longer applies. */
+  why?: string;
+}
+/**
+ * One parsed review of a delivery, without its text: the ids and ratings it
+ * gave, its account of the round before, what it judged, and the exact
+ * review artifact version holding the full items.
+ */
+export interface ReviewRound {
+  reviewExecutionId: string;
+  revision: string;
+  /** The base it judged against; a main merge's is the integrated main. */
+  baseRevision?: string;
+  artifactVersion?: string;
+  items: Pick<ReviewFinding, "id" | "severity" | "introduced" | "late">[];
+  prior?: Pick<PriorFinding, "id" | "status">[];
 }
 export interface ReviewVerdict {
   passed: boolean;
@@ -643,6 +671,8 @@ export interface ReviewVerdict {
   findings: string[];
   /** Everything the review rated; `findings` and `passed` are derived from them. */
   items?: ReviewFinding[];
+  /** A re-review's account of the last round's blockers. */
+  prior?: PriorFinding[];
   notes?: string[];
   summary?: string;
   validation?: string[];
@@ -658,6 +688,8 @@ export interface Delivery extends Entity {
   baseBranch?: string;
   mainRevision?: string;
   conflictPaths?: string[];
+  /** This delivery's independent reviews, oldest first (`withRound`). */
+  rounds?: ReviewRound[];
   awaitingStep?: "integration" | "repair";
   reviewReused?: boolean;
   commitUrl?: string;

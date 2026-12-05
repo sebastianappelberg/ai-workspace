@@ -475,6 +475,7 @@ app.post("/api/test/review-step", async (c) => {
     checkpoints,
     artifacts,
     upstream,
+    baseRevision,
   } = await c.req.json();
   const session = domain.session(sessionId, "local-owner");
   const execution = store
@@ -500,6 +501,12 @@ app.post("/api/test/review-step", async (c) => {
     store.put("environments", {
       ...store.require("environments", sessionId),
       upstream,
+    });
+  // The base the step's session works on, such as the main a review judges.
+  if (baseRevision)
+    store.put("environments", {
+      ...store.require("environments", sessionId),
+      baseRevision,
     });
   for (const artifact of artifacts ?? [])
     domain.artifact(session, { ...artifact, executionId: execution.id });

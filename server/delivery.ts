@@ -7,12 +7,21 @@ import type { SourceTransport } from "./sources.ts";
 import type { Delivery, Session } from "../shared/types.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import { formatFailures, readCi, redactCi } from "./ci.ts";
+import { appendFollowUps } from "../shared/review.ts";
 export function description(d: Delivery, s: Session) {
   const checks = d.validation?.length
     ? d.validation.map((value) => `- ${value}`).join("\n")
     : `- Independent review passed on revision ${d.reviewedRevision || d.revision}.\n- No additional test evidence was recorded in the review.`;
-  return `## Summary\n\n${d.summary || s.title}\n\n## Validation\n\n${checks}\n\nReviewed revision: \`${d.reviewedRevision || d.revision}\`\n\nThis PR is a draft. Final review and merge remain with the owner.`;
+  const tail = `Reviewed revision: \`${d.reviewedRevision || d.revision}\`\n\nThis PR is a draft. Final review and merge remain with the owner.`;
+  // GitHub refuses a body over 65,536 characters; leave room for the tail.
+  const body = appendFollowUps(
+    `## Summary\n\n${d.summary || s.title}\n\n## Validation\n\n${checks}`,
+    d,
+    descriptionLimit - tail.length - 2,
+  );
+  return `${body}\n\n${tail}`;
 }
+const descriptionLimit = 60_000;
 export async function updateDescription(
   target: DeliveryTarget,
   token: string,

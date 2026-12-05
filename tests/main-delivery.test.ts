@@ -380,9 +380,10 @@ test("main is fetched with credentials only through trusted config, never the se
   }
 });
 
-test("review reuse follows code contents, rejects changed code and a newer failing verdict", async () => {
+test("review reuse follows code contents, needs the main it judged, and rejects a newer failing verdict", async () => {
   const f = await fixture();
   try {
+    const main = f.runtime.state("session")!.baseRevision;
     writeFileSync(
       resolve(f.runtime.repo("session"), "feature.txt"),
       "reviewed feature\n",
@@ -398,49 +399,30 @@ test("review reuse follows code contents, rejects changed code and a newer faili
       content: JSON.stringify({ passed: true, findings: [] }),
       mime: "application/json",
       revision: before.revision,
+      baseRevision: main,
       version: 1,
     } as Artifact;
+    const reuse = (artifacts: Artifact[], revision: string, at = main) =>
+      reusableMainReview(f.runtime, "session", artifacts, revision, at);
+    assert.equal(await reuse([artifact], before.revision), "review");
+    // A review that doesn't record its base, or judged another, is not reused.
+    const { baseRevision: _, ...unrecorded } = artifact;
     assert.equal(
-      await reusableMainReview(
-        f.runtime,
-        "session",
-        [artifact],
-        before.revision,
-      ),
-      "review",
+      await reuse([unrecorded as Artifact], before.revision),
+      undefined,
     );
-    await f.git(["commit", "--allow-empty", "-m", "History only"]);
-    await f.git(["push", f.remote, "main"]);
-    await integrateMain(f.runtime, f.target, src(f));
-    const after = await f.runtime.checkpoint("session", "Merge history");
-    assert.notEqual(after.revision, before.revision);
     assert.equal(
-      await reusableMainReview(
-        f.runtime,
-        "session",
-        [artifact],
-        after.revision,
-      ),
-      "review",
+      await reuse([artifact], before.revision, "f".repeat(40)),
+      undefined,
     );
     writeFileSync(
       resolve(f.runtime.repo("session"), "feature.txt"),
       "unreviewed change\n",
     );
     const changed = await f.runtime.checkpoint("session", "Change");
+    assert.equal(await reuse([artifact], changed.revision), undefined);
     assert.equal(
-      await reusableMainReview(
-        f.runtime,
-        "session",
-        [artifact],
-        changed.revision,
-      ),
-      undefined,
-    );
-    assert.equal(
-      await reusableMainReview(
-        f.runtime,
-        "session",
+      await reuse(
         [
           artifact,
           {
@@ -448,18 +430,16 @@ test("review reuse follows code contents, rejects changed code and a newer faili
             content: JSON.stringify({ passed: false, findings: ["Defect"] }),
           },
         ],
-        after.revision,
+        before.revision,
       ),
       undefined,
     );
     // Saved before only introduced items blocked: it failed on a pre-existing
     // P0, and stays a failure, though today's bar would pass its items.
     assert.equal(
-      await reusableMainReview(
-        f.runtime,
-        "session",
+      await reuse(
         [{ ...artifact, content: JSON.stringify(historicalFailure) }],
-        after.revision,
+        before.revision,
       ),
       undefined,
     );
@@ -468,10 +448,11 @@ test("review reuse follows code contents, rejects changed code and a newer faili
   }
 });
 
-test("review reuse recognizes equivalent main code but rechecks resolutions that discard new upstream changes", async () => {
+test("a review of an older main is never reused once main moved, even for the same tree", async () => {
   for (const discard of [false, true]) {
     const f = await fixture();
     try {
+      const main = f.runtime.state("session")!.baseRevision;
       writeFileSync(
         resolve(f.runtime.repo("session"), "feature.txt"),
         "reviewed feature\n",
@@ -487,8 +468,11 @@ test("review reuse recognizes equivalent main code but rechecks resolutions that
         content: JSON.stringify({ passed: true, findings: [] }),
         mime: "application/json",
         revision: reviewed.revision,
+        baseRevision: main,
         version: 1,
       } as Artifact;
+      // Equivalent upstream code, or new upstream behavior the candidate
+      // discards after the session adopted the newer main as its base.
       await f.upstream(
         discard ? "code.txt" : "feature.txt",
         discard ? "new upstream behavior\n" : "reviewed feature\n",
@@ -508,6 +492,7 @@ test("review reuse recognizes equivalent main code but rechecks resolutions that
           `${reviewed.revision}^{tree}`,
         ]),
       );
+      assert.notEqual(integration.mainRevision, main);
       assert.equal(
         await reusableMainReview(
           f.runtime,
@@ -516,7 +501,7 @@ test("review reuse recognizes equivalent main code but rechecks resolutions that
           candidate.revision,
           integration.mainRevision,
         ),
-        discard ? undefined : "review",
+        undefined,
       );
     } finally {
       rmSync(f.root, { recursive: true, force: true });
@@ -853,7 +838,13 @@ test("merge requests are explicit, scoped, idempotent and respect writer and rea
     const verify = f.domain.claim()!;
     f.finish(verify, {
       revision: "b".repeat(40),
-      review: { passed: true, findings: [] },
+      // The re-review accounts for the blocker the first review left.
+      review: {
+        passed: true,
+        findings: [],
+        items: [],
+        prior: [{ id: "L1", status: "fixed" }],
+      },
     });
     assert.equal(f.store.require("deliveries", d.id).status, "ready");
     assert.equal(
@@ -918,9 +909,15 @@ test("a review saved as failing under an earlier bar is not reused, and the merg
         job,
         job.execution.kind === "review" ? { review: historicalFailure } : {},
       );
-    const artifact = f.store
-      .recent("artifacts", f.session.id, 100)
-      .find((a) => a.kind === "review")!;
+    // Today's bar settles a completed verdict again, so the review is
+    // stored as it was saved before the bar changed, for the main judged.
+    const artifact = f.store.put("artifacts", {
+      ...f.store
+        .recent("artifacts", f.session.id, 100)
+        .find((a) => a.kind === "review")!,
+      content: JSON.stringify(historicalFailure),
+      baseRevision: "c".repeat(40),
+    });
     const d = f.domain.requestMerge(f.session.id, "owner", "merge");
     f.finish(f.domain.claim()!, {
       mainRevision: "c".repeat(40),
@@ -1041,7 +1038,13 @@ test("a repair interrupted by a lease expiry blocks the merge recoverably, and R
     assert.equal(verify.execution.kind, "review");
     f.finish(verify, {
       revision: "e".repeat(40),
-      review: { passed: true, findings: [] },
+      // The re-review accounts for the blocker the first review left.
+      review: {
+        passed: true,
+        findings: [],
+        items: [],
+        prior: [{ id: "L1", status: "fixed" }],
+      },
     });
     assert.equal(f.store.require("deliveries", d.id).status, "ready");
     assert.equal(f.domain.resumesDelivery(f.session.id), false);
@@ -1270,6 +1273,220 @@ test("resume restarts a retried delivery's current step, never the step its retr
     );
     assert.equal(f.domain.claim()!.execution.id, integration.execution.id);
     assert.equal(f.domain.claim(), null);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("an incomplete re-review is never reused, so the automatic retry reviews again instead of publishing", async () => {
+  const { reviewVerdict } = await import("../server/providers.ts");
+  const f = domainFixture();
+  try {
+    const { d, repair } = mergeUntilRepair(f);
+    f.finish(repair, { revision: "b".repeat(40) });
+    // The open blocker comes back as late and passing, without an account.
+    f.finish(f.domain.claim()!, {
+      revision: "b".repeat(40),
+      review: {
+        passed: true,
+        findings: [],
+        items: [
+          {
+            id: "L1",
+            severity: "P1",
+            introduced: true,
+            late: true,
+            text: "Fix a regression",
+          },
+        ],
+      },
+    });
+    const artifact = f.store
+      .recent("artifacts", f.session.id, 100)
+      .filter((a) => a.kind === "review")
+      .at(-1)!;
+    assert.equal(reviewVerdict(artifact.content)?.passed, false);
+    assert.equal(f.store.require("deliveries", d.id).rounds!.length, 1);
+    // A merge's review records the main it judged, as its round does.
+    const judged = f.store.require("deliveries", d.id).mainRevision;
+    assert.ok(judged);
+    assert.equal(artifact.baseRevision, judged);
+    assert.equal(
+      f.store.require("deliveries", d.id).rounds![0].baseRevision,
+      judged,
+    );
+    // The automatic retry integrates main again; the worker offers the
+    // artifact for the unchanged tree, and the host refuses it.
+    const integration = f.domain.claim()!;
+    assert.equal(integration.execution.kind, "integration");
+    f.finish(integration, {
+      revision: "b".repeat(40),
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+      reusedReviewId: artifact.id,
+    });
+    const after = f.store.require("deliveries", d.id);
+    assert.equal(after.status, "reviewing");
+    assert.notEqual(after.reviewReused, true);
+    assert.equal(f.domain.claim()!.execution.kind, "review");
+  } finally {
+    f.store.close();
+  }
+});
+
+test("a main merge reusing a closed draft's passing review keeps that draft's follow-ups through publication", () => {
+  const f = domainFixture();
+  const { domain, store, session } = f;
+  const finish = (_d: unknown, job: Job, result: object = {}) =>
+    f.finish(job, result);
+  try {
+    const draft = domain.requestDelivery(session.id, "owner");
+    store.put("deliveries", {
+      ...store.require("deliveries", draft.id),
+      autoRetry: "spent",
+    });
+    finish(domain, domain.claim()!, {
+      review: {
+        passed: false,
+        findings: [],
+        items: [
+          { id: "F1", severity: "P1", introduced: true, text: "x.ts:1 bug" },
+          {
+            id: "F2",
+            severity: "P0",
+            introduced: false,
+            text: "y.ts:2 old bug",
+          },
+        ],
+      },
+    });
+    finish(domain, domain.claim()!, { revision: "b".repeat(40) });
+    const rereview = domain.claim()!;
+    finish(domain, rereview, {
+      revision: "b".repeat(40),
+      review: {
+        passed: true,
+        findings: [],
+        items: [],
+        prior: [{ id: "F1", status: "fixed" }],
+      },
+    });
+    const ready = store.require("deliveries", draft.id);
+    assert.equal(ready.status, "ready");
+    assert.ok(ready.notes?.some((n) => /^Follow-up: F2/.test(n)));
+    // The draft PR is closed on GitHub; its last review passed with no items.
+    store.put("deliveries", { ...ready, status: "closed" });
+    const passing = store
+      .recent("artifacts", session.id, 100)
+      .find(
+        (a) => a.kind === "review" && a.executionId === rereview.execution.id,
+      )!;
+    assert.doesNotMatch(passing.content, /F2/);
+    const merge = domain.requestMerge(session.id, "owner", "merge");
+    finish(domain, domain.claim()!, {
+      revision: "b".repeat(40),
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+      reusedReviewId: passing.id,
+    });
+    const reused = store.require("deliveries", merge.id);
+    assert.equal(reused.status, "ready");
+    assert.equal(reused.reviewReused, true);
+    assert.ok(
+      reused.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+    );
+    const target = domain.claimDelivery(merge.id);
+    assert.match(
+      target.commit!.body,
+      /Known follow-ups[\s\S]*F2 \(P0, pre-existing\): y\.ts:2 old bug/,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("a pass stored before today's id rules is still reused for unchanged code", () => {
+  const f = domainFixture();
+  try {
+    f.domain.requestReviewFix(f.session.id, "owner", "review");
+    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    const artifact = f.store
+      .recent("artifacts", f.session.id, 100)
+      .find((a) => a.kind === "review")!;
+    f.store.put("artifacts", {
+      ...artifact,
+      content: JSON.stringify({
+        passed: true,
+        findings: [],
+        items: [{ id: "1", severity: "P3", introduced: true, text: "nit" }],
+        summary: "Older review",
+        validation: ["Tests passed"],
+      }),
+    });
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.finish(f.domain.claim()!, {
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+      reusedReviewId: artifact.id,
+    });
+    const ready = f.store.require("deliveries", d.id);
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.reviewReused, true);
+    assert.equal(ready.summary, "Older review");
+    assert.deepEqual(ready.validation, ["Tests passed"]);
+  } finally {
+    f.store.close();
+  }
+});
+
+test("reuse needs a review stored as passing, and never passes a delivery with rounds", () => {
+  const f = domainFixture();
+  try {
+    f.domain.requestReviewFix(f.session.id, "owner", "review");
+    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    const artifact = f.store
+      .recent("artifacts", f.session.id, 100)
+      .find((a) => a.kind === "review")!;
+    // Saved as failing under the older bar, though today's would pass it.
+    f.store.put("artifacts", {
+      ...artifact,
+      content: JSON.stringify({
+        passed: false,
+        findings: ["F1 (P0, pre-existing): old bug"],
+        items: [
+          { id: "F1", severity: "P0", introduced: false, text: "old bug" },
+        ],
+      }),
+    });
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    const integrate = () =>
+      f.finish(f.domain.claim()!, {
+        mainRevision: "c".repeat(40),
+        conflictPaths: [],
+        reusedReviewId: artifact.id,
+      });
+    integrate();
+    assert.equal(f.store.require("deliveries", d.id).status, "reviewing");
+    // Stored as passing, it would be reused, but not once the delivery
+    // has rounds: a blocking review, then a re-review that never accounts.
+    f.store.put("artifacts", {
+      ...artifact,
+      content: JSON.stringify({ passed: true, findings: [] }),
+    });
+    f.finish(f.domain.claim()!, {
+      review: { passed: false, findings: ["Fix a regression"] },
+    });
+    f.finish(f.domain.claim()!, { revision: "b".repeat(40) });
+    f.finish(f.domain.claim()!, {
+      revision: "b".repeat(40),
+      review: { passed: true, findings: [], items: [] },
+    });
+    assert.equal(f.store.require("deliveries", d.id).findings.length, 0);
+    integrate();
+    const after = f.store.require("deliveries", d.id);
+    assert.equal(after.status, "reviewing");
+    assert.notEqual(after.reviewReused, true);
+    assert.equal(f.domain.claim()!.execution.kind, "review");
   } finally {
     f.store.close();
   }

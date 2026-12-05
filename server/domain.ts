@@ -33,12 +33,17 @@ import {
   workspaceVia,
 } from "../shared/types.ts";
 import { addUsage, contextSummary } from "../shared/usage.ts";
-import { savedReviewVerdict } from "./providers.ts";
+import { storedReview } from "./providers.ts";
+import {
+  appendFollowUps,
+  settleVerdict,
+  withFollowUps,
+} from "../shared/review.ts";
 import { pendingCi } from "./ci.ts";
 import { freshReason, fullContext } from "./fresh-start.ts";
 import { limitResetAt } from "../shared/quotas.ts";
 import { DomainError, ensure } from "../contract/errors.ts";
-import { redact } from "../contract/redact.ts";
+import { redact, redactJson } from "../contract/redact.ts";
 import { effectiveOrigin, may } from "./authority.ts";
 import { ensureWorkspace } from "./workspace-project.ts";
 import type { AskWorkspace } from "./automations.ts";
@@ -79,6 +84,15 @@ import {
   type Work,
 } from "./protocol.ts";
 export { DomainError, ensure, redact };
+/** An artifact's text redacted; a review verdict stays valid JSON. */
+export const redactArtifact = (a: { kind: string; content: string }) =>
+  a.kind === "review" ? redactJson(a.content) : redact(a.content);
+/**
+ * A review verdict with every text in it redacted; its shape stays as it
+ * was. Masking never changes an id (`reviewId`).
+ */
+const redactReview = <T>(review: T, bounded = false): T =>
+  JSON.parse(redactJson(JSON.stringify(review), bounded));
 const ACTIVITY_LIMIT = 5000;
 /** A streaming reply keeps its latest characters up to this length. */
 export const replyLimit = 200_000;
@@ -1088,7 +1102,11 @@ export class Domain {
     const summary = this.store.latestArtifact(s.id, "summary")?.content;
     return {
       subject: subject.replace(/\s+/g, " ").trim().slice(0, 100),
-      body: redact(summary || d.summary || "").slice(0, 20_000),
+      body: appendFollowUps(
+        redact(summary || d.summary || ""),
+        { notes: d.notes?.map(redact) },
+        20_000,
+      ),
     };
   }
   /**
@@ -1719,6 +1737,16 @@ export class Domain {
   saveTurn(id: string, token: string, turn: TurnState) {
     return this.store.transaction(() => {
       const e = this.leased(id, token);
+      // A saved result's verdict is stored as `complete` stores it: redacted.
+      if (turn.result?.review)
+        turn = {
+          ...turn,
+          // Within the bounds the saved state is checked against.
+          result: {
+            ...turn.result,
+            review: redactReview(turn.result.review, true),
+          },
+        };
       this.store.put("executions", {
         ...e,
         turn: turnStateSchema.parse({ ...this.turnOf(e), ...turn }),
@@ -1873,12 +1901,14 @@ export class Domain {
   }
   /**
    * A turn whose model already finished loses nothing by running again: the
-   * worker continues with its saved result, without asking the model. It
-   * resumes once; a stop the owner asked for, or one that repeats, waits.
+   * worker continues with its saved model run or reports its saved result,
+   * without asking the model. It resumes once; a stop the owner asked for,
+   * or one that repeats, waits.
    */
   private autoResumable(e: Execution, s: Session) {
+    const turn = this.turnOf(e);
     return (
-      !!this.turnOf(e).provider &&
+      !!(turn.provider || turn.result) &&
       !e.interruptRequested &&
       (e.autoResumes ?? 0) < 1 &&
       s.writer !== "handoff" &&
@@ -1986,14 +2016,33 @@ export class Domain {
     return this.store.transaction(() => {
       const e = this.leased(id, token),
         s = this.store.require("sessions", e.sessionId);
-      if (result.review)
-        result.review = {
-          ...result.review,
-          findings: result.review.findings.map(redact),
-          notes: result.review.notes?.map(redact),
-          summary: result.review.summary && redact(result.review.summary),
-          validation: result.review.validation?.map(redact),
-        };
+      // Every text in the verdict is redacted; its shape stays as it was.
+      if (result.review) result.review = redactReview(result.review);
+      // Every review is judged at the full bar, a delivery's against its
+      // earlier rounds: a re-review that doesn't account for the last
+      // round's blockers is incomplete, records no round and stops without
+      // a repair. A review without earlier rounds (a first one, or an
+      // owner's review-and-fix) never counts items as late.
+      const settled =
+        result.review && e.kind === "review"
+          ? settleVerdict(
+              result.review,
+              e.deliveryId
+                ? this.store.require("deliveries", e.deliveryId).rounds
+                : [],
+            )
+          : result.review;
+      const incomplete =
+        settled && "incomplete" in settled ? settled.incomplete : undefined;
+      if (settled && !("incomplete" in settled)) result.review = settled;
+      // The base a review judged: a main merge's is the main it integrated.
+      const delivery = e.deliveryId
+        ? this.store.get("deliveries", e.deliveryId)
+        : undefined;
+      const judgedBase =
+        delivery?.mode === "merge_main"
+          ? delivery.mainRevision
+          : this.store.require("environments", s.id).baseRevision;
       this.store.put("executions", {
         ...e,
         status: result.status,
@@ -2072,22 +2121,35 @@ export class Domain {
           lastUsedAt: now(),
         });
       }
-      if (e.kind === "review" && result.status === "succeeded") {
-        this.systemArtifact(s, "review", {
-          kind: "review",
-          name: "Independent review",
-          content: JSON.stringify(
-            result.review ?? {
-              passed: false,
-              findings: ["Reviewer did not return a structured verdict"],
-            },
-          ),
-          mime: "application/json",
-          revision: result.revision,
-          executionId: id,
-        });
-        s.status = "review";
-      }
+      const reviewArtifact =
+        e.kind === "review" && result.status === "succeeded"
+          ? this.systemArtifact(s, "review", {
+              kind: "review",
+              name: "Independent review",
+              // The verdict the host accepted: an incomplete re-review is
+              // kept for the owner but never reads back as passing, so it
+              // can't be reused (`reusableReview`).
+              content: JSON.stringify(
+                incomplete
+                  ? {
+                      passed: false,
+                      findings: [`Incomplete re-review: ${incomplete}`],
+                      rejected: result.review,
+                    }
+                  : (result.review ?? {
+                      passed: false,
+                      findings: [
+                        "Reviewer did not return a structured verdict",
+                      ],
+                    }),
+              ),
+              mime: "application/json",
+              revision: result.revision,
+              ...(judgedBase && { baseRevision: judgedBase }),
+              executionId: id,
+            })
+          : undefined;
+      if (reviewArtifact) s.status = "review";
       this.store.put("sessions", s);
       const step = {
         executionId: id,
@@ -2096,10 +2158,13 @@ export class Domain {
         error: result.error,
         question: result.question,
         revision: result.revision,
-        review: result.review,
+        review: incomplete ? undefined : result.review,
+        ...(incomplete && { incomplete }),
+        ...(reviewArtifact && { artifactVersion: reviewArtifact.id }),
+        baseRevision: judgedBase,
         mainRevision: result.mainRevision,
         conflictPaths: result.conflictPaths,
-        reusableReview: this.reusableReview(s, result.reusedReviewId),
+        reusableReview: this.reusableReview(s, result.reusedReviewId, delivery),
         ...(e.kind === "repair" &&
           this.store.require("environments", s.id).upstream?.status ===
             "conflicted" && {
@@ -2203,15 +2268,20 @@ export class Domain {
   }
   /**
    * The passing review the worker found reusable for integrated code, if it
-   * really is one: this session's own, from a successful review step.
+   * really is one: this session's own, from a successful review step, that
+   * recorded a pass when it was saved. A delivery with rounds is never
+   * passed by a reused review: its next review must account for them.
+   * The follow-ups the review's own delivery accumulated over its rounds,
+   * such as a closed draft PR's, come with it.
    */
-  private reusableReview(s: Session, artifactId?: string) {
+  private reusableReview(s: Session, artifactId?: string, delivery?: Delivery) {
+    if (delivery?.rounds?.length) return;
     const artifact = artifactId && this.store.get("artifacts", artifactId);
     const source =
       artifact &&
       artifact.executionId &&
       this.store.get("executions", artifact.executionId);
-    const verdict = artifact ? savedReviewVerdict(artifact.content) : undefined;
+    const verdict = artifact ? storedReview(artifact.content) : undefined;
     if (
       artifact &&
       artifact.sessionId === s.id &&
@@ -2221,9 +2291,18 @@ export class Domain {
       source.sessionId === s.id &&
       source.kind === "review" &&
       source.status === "succeeded" &&
-      verdict?.passed
-    )
-      return { executionId: source.id, verdict };
+      verdict
+    ) {
+      const earlier =
+        source.deliveryId &&
+        this.store.get("deliveries", source.deliveryId)?.notes;
+      return {
+        executionId: source.id,
+        verdict: earlier
+          ? { ...verdict, notes: withFollowUps(earlier, verdict.notes) }
+          : verdict,
+      };
+    }
   }
   /**
    * Report to origin: a turn a Workspace session asked to hear about has
@@ -2390,7 +2469,7 @@ export class Domain {
         ...input,
         artifactId: previous ? previous.artifactId : identity.id,
         content:
-          input.kind === "attachment" ? input.content : redact(input.content),
+          input.kind === "attachment" ? input.content : redactArtifact(input),
         ...(input.remaining && { remaining: redact(input.remaining) }),
         projectId: s.projectId,
         sessionId: s.id,

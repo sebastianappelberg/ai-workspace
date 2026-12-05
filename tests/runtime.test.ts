@@ -654,6 +654,44 @@ test("a retried review snapshot follows newer revisions without stale files", as
   const fs = await import("node:fs");
   assert.ok(fs.existsSync(resolve(snapshot.repo, "new.ts")));
   assert.ok(!fs.existsSync(resolve(snapshot.repo, "old.ts")));
+  // A re-review's snapshot holds the revisions earlier rounds judged even
+  // when a restored checkpoint left them unreachable from every ref, and
+  // keeps the reviewed revision checked out.
+  await r.restore("session", first.revision);
+  writeFileSync(resolve(r.repo("session"), "third.ts"), "export {};");
+  const third = await r.checkpoint("session", "After restore");
+  assert.equal(
+    (
+      await r.git("session", ["branch", "--contains", second.revision, "--all"])
+    ).trim(),
+    "",
+  );
+  const compared = await r.reviewSnapshot("session", dir, third.revision, [
+    second.revision,
+    "f".repeat(40),
+    "--upload-pack=x",
+  ]);
+  const has = await r.git("session", [
+    "--git-dir",
+    compared.git,
+    "cat-file",
+    "-t",
+    second.revision,
+  ]);
+  assert.equal(has.trim(), "commit");
+  // The last round's revision is gone, so the review can't judge lateness.
+  assert.equal(compared.compared, false);
+  assert.equal(
+    (
+      await r.reviewSnapshot("session", dir, third.revision, [
+        "f".repeat(40),
+        second.revision,
+      ])
+    ).compared,
+    true,
+  );
+  assert.ok(fs.existsSync(resolve(compared.repo, "third.ts")));
+  assert.ok(!fs.existsSync(resolve(compared.repo, "new.ts")));
 });
 test("checkpoints are labelled by the commit they create, or by the moment when nothing changed", async () => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-labels-"));

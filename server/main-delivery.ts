@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
 import type { SourceTransport } from "./sources.ts";
-import { savedReviewVerdict } from "./providers.ts";
+import { storedPass } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
@@ -121,7 +121,11 @@ export async function syncMain(
   return fetched;
 }
 
-// Reuse only the latest independent verdict, and only for byte-identical code.
+/**
+ * Reuse only the latest independent verdict, only for byte-identical code,
+ * and only when it judged the change against this same main: one that
+ * doesn't record its base is never reused.
+ */
 export async function reusableMainReview(
   runtime: Runtime,
   id: string,
@@ -130,35 +134,23 @@ export async function reusableMainReview(
   mainRevision?: string,
 ) {
   const review = artifacts.filter((a) => a.kind === "review").at(-1);
-  const verdict = review && savedReviewVerdict(review.content);
-  if (!review?.revision || !review.executionId || !verdict?.passed) return;
+  if (
+    !review?.revision ||
+    !review.executionId ||
+    !mainRevision ||
+    review.baseRevision !== mainRevision ||
+    !storedPass(review.content)
+  )
+    return;
   try {
-    const revisions = [review.revision, revision];
-    if (mainRevision)
-      revisions.push(mainRevision, runtime.state(id)!.baseRevision);
-    const [reviewedTree, tree, mainTree, baseTree] = (
+    const [reviewedTree, tree] = (
       await runtime.git(id, [
         "rev-parse",
-        ...revisions.map((r) => `${r}^{tree}`),
+        `${review.revision}^{tree}`,
+        `${revision}^{tree}`,
       ])
     ).split("\n");
-    if (reviewedTree !== tree) return;
-    // Dropping new upstream changes can leave our tree unchanged but needs review.
-    if (
-      mainRevision &&
-      mainTree !== baseTree &&
-      mainTree !== reviewedTree &&
-      (
-        await runtime.gitResult(id, [
-          "merge-base",
-          "--is-ancestor",
-          mainRevision,
-          review.revision,
-        ])
-      ).code !== 0
-    )
-      return;
-    return review.id;
+    if (reviewedTree === tree) return review.id;
   } catch {
     /* Missing immutable review evidence requires a fresh review. */
   }

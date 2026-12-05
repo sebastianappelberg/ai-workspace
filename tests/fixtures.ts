@@ -35,3 +35,35 @@ export function configured(store: Store) {
   });
   return store;
 }
+/**
+ * A rated review result: each finding an introduced P1 under its id, with an
+ * account of the round before's blockers `open` (rated again: not fixed).
+ * An older-format verdict's findings get the ids L1, L2, ….
+ */
+export const rated = (
+  findings: Record<string, string>,
+  open: string[] = [],
+) => {
+  const items = Object.entries(findings).map(([id, text]) => ({
+    id,
+    severity: "P1" as const,
+    introduced: true,
+    text,
+  }));
+  return {
+    review: {
+      passed: !items.length,
+      findings: [],
+      items,
+      ...(open.length && {
+        prior: open.map((id) => ({
+          id,
+          status: id in findings ? ("not-fixed" as const) : ("fixed" as const),
+        })),
+      }),
+    },
+  };
+};
+/** The blocking findings a rated P1 becomes. */
+export const ratedLines = (findings: Record<string, string>) =>
+  Object.entries(findings).map(([id, text]) => `${id} (P1): ${text}`);

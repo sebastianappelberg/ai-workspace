@@ -289,7 +289,7 @@ async function runTurn(
       ((e.kind !== "review" && e.kind !== "integration") ||
         saved.revision === (await runtime.revision(id)))
     ) {
-      await complete(saved);
+      await complete(replayedResult(saved));
       return;
     }
     ensure(
@@ -578,19 +578,34 @@ async function runTurn(
       e.kind === "review" ? e.id : e.harness,
     );
     mkdirSync(home, { recursive: true, mode: 0o755 });
+    const checkout =
+      e.kind === "review"
+        ? await runtime.reviewSnapshot(
+            id,
+            runDir,
+            checkpoint.revision,
+            // A re-reviewer diffs against the revisions earlier rounds judged.
+            job.delivery?.rounds?.map((r) => r.revision),
+          )
+        : {
+            repo: runtime.repo(id),
+            git: resolve(runtime.directory(id), "git"),
+          };
+    // Without the last round's revision, nothing can be judged late. A
+    // saved review keeps the bar it was asked for, whatever this attempt
+    // could fetch.
+    const fullBar = reviewBar(
+      turn.state,
+      !!parsed,
+      "compared" in checkout ? checkout.compared : undefined,
+    );
     const harness: HarnessOptions = {
       config: deps.config,
       runtime,
       job,
       home,
       context: ctx,
-      checkout:
-        e.kind === "review"
-          ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
-          : {
-              repo: runtime.repo(id),
-              git: resolve(runtime.directory(id), "git"),
-            },
+      checkout: { repo: checkout.repo, git: checkout.git },
       definition: state.definition,
       capability: run.capability,
       toolsUrl: deps.toolsUrl,
@@ -669,7 +684,7 @@ async function runTurn(
       });
       const native = continuation?.nativeId;
       const prompt =
-        promptFor(job) +
+        promptFor(job, fullBar) +
         (native && e.attempt > 1
           ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
           : "");
@@ -694,7 +709,13 @@ async function runTurn(
       ({ code, parsed } = first);
       usage = first.usage;
       if (first.code === 0 && !halted() && !parsed.failed && !parsed.limited)
-        await saveProvider(turn, e.harness, checkpoint.revision, parsed);
+        await saveProvider(
+          turn,
+          e.harness,
+          checkpoint.revision,
+          parsed,
+          fullBar,
+        );
     }
     let result = await checkAndFix(deps, active, {
       parsed,
@@ -735,8 +756,16 @@ async function runTurn(
       await flush().catch(() => {});
       return;
     }
+    const review = result.completion.review;
     const completion: Completion = {
       ...result.completion,
+      ...(fullBar &&
+        review?.items && {
+          review: {
+            ...review,
+            items: review.items.map(({ late: _, ...f }) => f),
+          },
+        }),
       output: redact(parsed.output).slice(-200_000),
       sessionId: parsed.nativeId,
       actualModel: parsed.actualModel,
@@ -751,7 +780,7 @@ async function runTurn(
           : undefined),
     };
     if (completion.status === "succeeded")
-      await turn.save({ result: completion });
+      await turn.save({ result: savedResult(completion) });
     // The application takes retryAt from the limited provider's reported reset.
     if (parsed.limited && !stopped()) await deps.refreshQuota();
     await flush();
@@ -875,6 +904,36 @@ export function savedProviderRun(
   };
 }
 
+/**
+ * A finished result as the turn saves it: a rated verdict's findings are
+ * derived from its items, so they are left out rather than stored twice.
+ */
+export function savedResult(result: Completion): Completion {
+  const review = result.review;
+  return review?.items
+    ? { ...result, review: { ...review, findings: [] } }
+    : result;
+}
+/** A saved result as reported again, its rated verdict's findings derived anew. */
+export function replayedResult(saved: Completion): Completion {
+  const review =
+    saved.review?.items && reviewVerdict(JSON.stringify(saved.review));
+  return review ? { ...saved, review } : saved;
+}
+
+/**
+ * Whether a review is judged at the full bar, with nothing late: when its
+ * checkout lacks the last round's revision. A recovered review keeps the
+ * bar its saved answer was asked for, whatever this attempt could fetch.
+ */
+export function reviewBar(
+  state: TurnState,
+  reused: boolean,
+  compared: boolean | undefined,
+) {
+  return reused ? !!state.provider?.fullBar : compared === false;
+}
+
 /** When a limited turn retries: the provider's reported reset, else a
  * 60-minute backoff. `resetAt` tells the application the time is known, so
  * it can weigh it against its quota snapshot. */
@@ -894,6 +953,7 @@ function saveProvider(
   harness: "codex" | "claude",
   revision: string,
   parsed: ProviderResult,
+  fullBar = false,
 ) {
   return turn.save({
     ...(parsed.nativeId && { native: { harness, id: parsed.nativeId } }),
@@ -901,6 +961,7 @@ function saveProvider(
       harness,
       revision,
       output: redact(parsed.output).slice(-200_000),
+      ...(fullBar && { fullBar: true as const }),
       ...(parsed.nativeId && { nativeId: parsed.nativeId }),
       ...(parsed.actualModel && { actualModel: parsed.actualModel }),
     },
