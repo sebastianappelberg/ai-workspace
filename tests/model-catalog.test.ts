@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { harnessCatalogs, parseClaudeModels } from "../server/harnesses.ts";
+import {
+  harnessCatalogs,
+  parseClaudeModels,
+  updateAgentImage,
+} from "../server/harnesses.ts";
 import { modelDisplayName } from "../shared/models.ts";
 
 const catalog = [
@@ -158,4 +162,29 @@ test("catalog discovery reports a timed-out probe instead of a generic Docker fa
     ),
     /^Error: docker run timed out after 45s$/,
   );
+});
+
+test("a failed agent image build reports its error and asks Docker to remove the failed step's container", async () => {
+  const calls: string[][] = [];
+  const lease = "unable to lease content: lease does not exist: not found";
+  const fetcher = (async (url: string) =>
+    new Response(
+      JSON.stringify({ version: url.includes("codex") ? "1.0.0" : "2.0.0" }),
+    )) as unknown as typeof fetch;
+  await assert.rejects(
+    updateAgentImage(
+      { image: "agent", dockerfile: "/x/agent.Dockerfile", revision: "r" },
+      async (_cmd, args) => {
+        calls.push(args);
+        return args[0] === "build"
+          ? { code: 1, stdout: "", stderr: lease }
+          : { code: 1, stdout: "", stderr: "No such image" };
+      },
+      fetcher,
+    ),
+    new RegExp(lease),
+  );
+  const build = calls.find((a) => a[0] === "build")!;
+  // The legacy builder otherwise keeps the failed step's container.
+  assert.ok(build.includes("--force-rm"), build.join(" "));
 });

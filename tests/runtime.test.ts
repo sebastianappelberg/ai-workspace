@@ -2465,6 +2465,30 @@ test("unused engine images and their CLI copies are removed", async () => {
     "volume rm workbench-engine-cli-cccccccccccc",
   ]);
 });
+test("the default builder's cache is capped only when buildx is installed", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-prune-builder-"),
+  );
+  const root = rootDir.path;
+  for (const buildx of [true, false]) {
+    const calls: string[] = [];
+    const r = new Runtime(
+      { root, repositoryRoot: root, image: "agent" },
+      async (cmd, args, options) => {
+        if (cmd !== "docker") return command(cmd, args, options);
+        calls.push(args.join(" "));
+        return args[0] === "buildx" && !buildx
+          ? { code: 1, stdout: "", stderr: "unknown command: docker buildx" }
+          : { code: 0, stdout: "", stderr: "" };
+      },
+    );
+    await r.pruneImages();
+    assert.deepEqual(
+      calls.filter((c) => c.startsWith("builder ")),
+      buildx ? ["builder prune --force --keep-storage 2GB"] : [],
+    );
+  }
+});
 test("archived projects' caches are released; other projects' caches stay", async () => {
   using rootDir = mkdtempDisposableSync(
     resolve(tmpdir(), "workbench-release-caches-"),

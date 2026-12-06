@@ -178,6 +178,9 @@ export async function updateAgentImage(
     [
       "build",
       "--pull",
+      // The legacy builder otherwise keeps a failed step's container, with
+      // everything that step wrote, after every failed retry.
+      "--force-rm",
       "-f",
       config.dockerfile,
       "--build-arg",

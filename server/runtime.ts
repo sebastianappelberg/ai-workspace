@@ -2180,6 +2180,7 @@ export class Runtime {
    * replaced, unless a container still uses them. Only images this
    * installation built or the agent image's own builds are considered, along
    * with engine images and agent base images the workbench no longer uses.
+   * With buildx installed, the default builder's cache is kept under 2 GB.
    */
   async pruneImages() {
     for (const label of [
@@ -2192,6 +2193,14 @@ export class Runtime {
         "--force",
         "--filter",
         `label=${label}`,
+      ]);
+    if ((await this.run("docker", ["buildx", "version"])).code === 0)
+      await this.run("docker", [
+        "builder",
+        "prune",
+        "--force",
+        "--keep-storage",
+        "2GB",
       ]);
     // Docker refuses to remove a volume or image a container still uses, so
     // sessions whose engine still runs an earlier image keep it.

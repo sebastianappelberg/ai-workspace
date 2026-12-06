@@ -81,7 +81,7 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 - **Agent image and harness CLIs.** The worker checks npm for new Codex and Claude Code releases every six hours (`AGENT_IMAGE_UPDATE_HOURS`, `0` turns it off) and when its image definition changes; it replaces the image only after a candidate built and still accepts every flag the worker passes.
 - **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in `deploy/versions.env` on `main`, each verified against its published checksum or the Go checksum database.
 - **Certificates.** Caddy obtains and renews the app certificate and the preview wildcard through Cloudflare DNS.
-- **System.** Unattended upgrades install security updates and reboot at 04:30 when needed; services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources.
+- **System.** Unattended upgrades install security updates and reboot at 04:30 when needed; services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources. Installing Docker's buildx plugin (`docker-buildx-plugin` or `docker-buildx`) is recommended: Docker then builds with BuildKit, and the worker keeps the build cache under 2 GB.
 
 ## Authentication and networking
 
