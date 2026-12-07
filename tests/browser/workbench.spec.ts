@@ -1883,6 +1883,178 @@ test("manual editor creates checkpoints and retains an unsaved file draft", asyn
   // The checkpoint after editing is named by the change it commits.
   await expect(page.getByText("Update README.md")).toBeVisible();
 });
+/**
+ * Opens the garden session's README in the Files panel, in control of it,
+ * and returns the session and its README's stored edit.
+ */
+async function openGardenReadme(
+  page: Page,
+  request: APIRequestContext,
+  origin: string,
+) {
+  // Counts the answers the app has read, once everything that runs on reading
+  // one, in the same task, has run.
+  await page.addInitScript(() => {
+    const read: Record<string, number> = ((window as any).answersRead = {}),
+      send = window.fetch;
+    window.fetch = async (input, init) => {
+      const answer = await send(input, init),
+        key = `${init?.method ?? "GET"} ${String(input)}`,
+        text = answer.text.bind(answer);
+      answer.text = () =>
+        text().then((body) => {
+          setTimeout(() => (read[key] = (read[key] ?? 0) + 1));
+          return body;
+        });
+      return answer;
+    };
+  });
+  const state = await (await request.get("/api/state")).json();
+  const session = state.sessions.find(
+    (s: any) => s.title === "Explore a better garden planner",
+  );
+  const prepared = await request.post(
+    `/api/sessions/${session.id}/environment/prepare`,
+    { headers: { origin } },
+  );
+  expect(prepared.ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  await page.getByRole("button", { name: "Take control", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Release", exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Find a file", { exact: true }).fill("readme");
+  await page.getByRole("option", { name: "README.md", exact: true }).click();
+  await expect(page.locator(".cm-content")).toContainText("Garden");
+  const stored = () =>
+    page.evaluate(
+      (key) => localStorage.getItem(key),
+      `file:${session.id}:README.md`,
+    );
+  return { session, stored };
+}
+/**
+ * Holds the next `method` request to the session's file `path` until
+ * released. `handled` resolves once the app has applied its answer and
+ * rendered what followed.
+ */
+async function holdFile(
+  page: Page,
+  sessionId: string,
+  method: "GET" | "PUT",
+  path: string,
+) {
+  const url = `/api/sessions/${sessionId}${path}`,
+    key = `${method} ${url}`;
+  let release!: () => void,
+    arrived!: () => void,
+    held = true;
+  const releasing = new Promise<void>((resolve) => (release = resolve)),
+    arriving = new Promise<void>((resolve) => (arrived = resolve));
+  // Only the held request waits: a reopened panel reads the file at once.
+  await page.route(`**${url}`, async (route) => {
+    if (route.request().method() !== method || !held) return route.fallback();
+    held = false;
+    arrived();
+    await releasing;
+    await route.fallback();
+  });
+  const read = () =>
+    page.evaluate((key) => (window as any).answersRead[key] ?? 0, key);
+  return {
+    arrived: arriving,
+    async handle() {
+      const before = await read();
+      release();
+      await expect.poll(read).toBeGreaterThan(before);
+      // The editor follows a new content in an effect after the next render.
+      await page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(done)),
+          ),
+      );
+      await page.unrouteAll({ behavior: "wait" });
+    },
+  };
+}
+/** Types at the end of the open file. */
+async function typeAtEnd(page: Page, text: string) {
+  await page.locator(".cm-content").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(text);
+}
+test("an edit typed during a file save stays stored and unsaved", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const { session, stored } = await openGardenReadme(page, request, baseURL!);
+  await typeAtEnd(page, " Saved edit");
+  const saving = await holdFile(page, session.id, "PUT", "/file");
+  await page.getByRole("button", { name: "Save file" }).click();
+  await saving.arrived;
+  await typeAtEnd(page, " Later edit");
+  await saving.handle();
+  // The saved content is the server's; the later edit stays unsaved on top.
+  await expect(page.locator(".cm-content")).toContainText(
+    "Saved edit Later edit",
+  );
+  await expect(page.getByText("Unsaved draft · README.md")).toBeVisible();
+  expect(await stored()).toMatch(/ Saved edit Later edit$/);
+  const file = await (
+    await request.get(`/api/sessions/${session.id}/file?path=README.md`)
+  ).json();
+  expect(file.content).toMatch(/ Saved edit$/);
+  await page.reload();
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  await expect(page.locator(".cm-content")).toContainText(
+    "Saved edit Later edit",
+  );
+  await expect(page.getByText("Unsaved draft · README.md")).toBeVisible();
+});
+for (const closed of [false, true])
+  test(`a late file reload keeps a newer edit typed ${closed ? "in a reopened" : "in the same"} Files panel`, async ({
+    page,
+    request,
+    baseURL,
+  }) => {
+    const { session, stored } = await openGardenReadme(page, request, baseURL!);
+    await typeAtEnd(page, " Shown edit");
+    const reloading = await holdFile(
+      page,
+      session.id,
+      "GET",
+      "/file?path=README.md",
+    );
+    await page.getByRole("button", { name: "Reload", exact: true }).click();
+    await reloading.arrived;
+    if (closed) {
+      await page.getByRole("tab", { name: "Changes", exact: true }).click();
+      await page.getByRole("tab", { name: "Files", exact: true }).click();
+      await expect(page.locator(".cm-content")).toContainText("Shown edit");
+    }
+    await typeAtEnd(page, " Newer edit");
+    expect(await stored()).toMatch(/ Shown edit Newer edit$/);
+    await reloading.handle();
+    await expect(page.locator(".cm-content")).toContainText(
+      "Shown edit Newer edit",
+    );
+    expect(await stored()).toMatch(/ Shown edit Newer edit$/);
+    await page.reload();
+    await page.getByRole("tab", { name: "Files", exact: true }).click();
+    await expect(page.locator(".cm-content")).toContainText(
+      "Shown edit Newer edit",
+    );
+  });
 test("narrow screen tabs and keyboard switcher keep both workbench panels usable", async ({
   page,
 }) => {

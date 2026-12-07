@@ -8984,7 +8984,10 @@ function Files({
                     version: file.version,
                   });
                   setFile(v);
-                  localStorage.removeItem(`file:${s.id}:${file.path}`);
+                  // An edit typed during the save stays stored and unsaved.
+                  const key = `file:${s.id}:${file.path}`;
+                  if (localStorage.getItem(key) === content)
+                    localStorage.removeItem(key);
                 })
               }
             >
@@ -8996,9 +8999,13 @@ function Files({
                   const v = await api(
                     path + "/file?path=" + encodeURIComponent(file.path),
                   );
+                  // Reload discards only the edit shown when it was asked
+                  // for; one typed since, even in a later panel, stays on top.
+                  const key = `file:${s.id}:${file.path}`;
+                  if (localStorage.getItem(key) === content)
+                    localStorage.removeItem(key);
                   setFile(v);
-                  setContent(v.content);
-                  localStorage.removeItem(`file:${s.id}:${file.path}`);
+                  setContent(localStorage.getItem(key) ?? v.content);
                 })
               }
             >
