@@ -381,7 +381,7 @@ test("a review-and-fix cycle repairs once and verifies once", () => {
   assert.equal(fix?.kind, "repair");
   assert.match(
     fix!.content,
-    /^Fix only these blocking review findings.*Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it\.\nfile:1: bug$/s,
+    /^Fix only these blocking review findings.*Make the smallest change that fixes each blocking finding's cause within the owner's request.*ask the owner rather than building more\.\nfile:1: bug$/s,
   );
   assert.equal(afterReviewFixStep(step({ kind: "repair" }))?.kind, "review");
   assert.equal(
@@ -673,13 +673,23 @@ test("automatic repairs stop on a spent budget, a blocker not fixed, or no fewer
   assert.equal(review(passed, ["F1"]).next?.kind, "repair");
 });
 
-test("every repair of review findings also fixes the same defect in sibling code paths", () => {
-  const sibling =
-    "Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it.";
+test("every repair makes the smallest fix of blockers and cuts back or asks instead of growing", () => {
   for (const carried of [false, true]) {
     const { content } = repairFindings(["file:1: bug", "file:2: bug"], carried);
-    assert.ok(
-      content.includes(`within the owner's requested scope. ${sibling} `),
+    assert.match(
+      content,
+      /within the owner's requested scope\. Make the smallest change that fixes each blocking finding's cause within the owner's request, also where the same defect recurs in code this change added/,
+    );
+    // Every blocker is fixed, the requested defect included; non-blocking
+    // and other pre-existing items are follow-ups, not repairs.
+    assert.match(
+      content,
+      /Fix every blocker, including the defect the owner asked to fix; leave items that don't block, and other defects that were already there before the change, as follow-ups\./,
+    );
+    // An unrequested mechanism is cut back, or the owner is asked.
+    assert.match(
+      content,
+      /remove or narrow the part with the defect instead; if that would drop something the owner asked for, ask the owner rather than building more\./,
     );
     // The repairer accounts per finding id, for the next re-review.
     assert.match(content, /End your reply by stating, per finding id,[^\n]*\n/);

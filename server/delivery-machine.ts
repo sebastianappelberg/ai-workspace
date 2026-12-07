@@ -64,12 +64,17 @@ const repair = (content: string): NextStep => ({
   content,
   intent: "edit",
 });
-/** Repairs fix a defect everywhere it recurs, so the next review round needn't find it again. */
+/**
+ * Repairs settle instead of growing the change: the smallest fix of each
+ * blocker's cause (where it recurs in this change too, so the next round
+ * needn't find it again), nothing that doesn't block, and cutting back or
+ * asking the owner rather than building a mechanism nobody requested.
+ */
 const siblings =
-  "Fix the cause, not just the reported case: if the same defect exists in sibling code paths, fix it there too, within scope, and add a test that would catch it.";
+  "Make the smallest change that fixes each blocking finding's cause within the owner's request, also where the same defect recurs in code this change added, with a test that would catch it. Fix every blocker, including the defect the owner asked to fix; leave items that don't block, and other defects that were already there before the change, as follow-ups. If a fix would need a mechanism the owner didn't ask for, remove or narrow the part with the defect instead; if that would drop something the owner asked for, ask the owner rather than building more.";
 /** The repairer's reply is the next re-review's account of the repair. */
 const report =
-  "Prefer removing or generalizing a mechanism over adding one. End your reply by stating, per finding id, whether you fixed it, dispute it (and why), or made it impossible by a design change.";
+  "Prefer removing or generalizing a mechanism over adding one. End your reply by stating, per finding id, whether you fixed it, dispute it (and why), made it impossible by a design change, or left it for the owner, then any question for the owner.";
 /**
  * The repair a delivery runs for blocking review findings: the automatic one
  * after a failed review, and the one a retry starts with for findings the
