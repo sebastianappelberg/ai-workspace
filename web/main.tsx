@@ -7,15 +7,19 @@ import "@fontsource-variable/dm-sans/wght.css";
 import "@fontsource-variable/manrope/wght.css";
 import "./style.css";
 import "./theme.ts";
+import { reloadIfUnstyled } from "./stale-build.ts";
 
-const root = createRoot(document.getElementById("root")!);
-const render = (view: React.ReactNode) =>
-  root.render(<React.StrictMode>{view}</React.StrictMode>);
-render(<App />);
-// A hosted installation without an owner serves only its setup.
-void fetch("/api/setup")
-  .then(async (r) => (r.ok ? await readJson(r) : undefined))
-  .then((setup: SetupState | { setup: false } | undefined) => {
-    if (setup?.setup) render(<Setup initial={setup} />);
-  })
-  .catch(() => {});
+// A page whose main stylesheet didn't load reloads once before rendering.
+if (!reloadIfUnstyled()) {
+  const root = createRoot(document.getElementById("root")!);
+  const render = (view: React.ReactNode) =>
+    root.render(<React.StrictMode>{view}</React.StrictMode>);
+  render(<App />);
+  // A hosted installation without an owner serves only its setup.
+  void fetch("/api/setup")
+    .then(async (r) => (r.ok ? await readJson(r) : undefined))
+    .then((setup: SetupState | { setup: false } | undefined) => {
+      if (setup?.setup) render(<Setup initial={setup} />);
+    })
+    .catch(() => {});
+}

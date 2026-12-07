@@ -134,6 +134,15 @@ const modules: Record<string, Module> = {
     builtins: ["fs", "path", "sqlite"],
     exposes: "all",
   },
+  // The built UI's files and caching, served by the application and the
+  // browser fixture alike.
+  staticUi: {
+    files: ["server/static-ui.ts"],
+    imports: [],
+    packages: ["hono", "@hono/node-server"],
+    builtins: ["path"],
+    exposes: "all",
+  },
   repositoryInstructions: {
     files: ["server/repository-instructions.ts"],
     imports: [],

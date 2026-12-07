@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 import { getRequestListener } from "@hono/node-server";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { Store, entity } from "../server/store.ts";
 import { migrate } from "../server/migrations.ts";
 import { Domain } from "../server/domain.ts";
@@ -26,6 +25,7 @@ import { provisionRepository } from "../server/repository-provisioning.ts";
 import { appCalls } from "../server/protocol.ts";
 import type { AppCall } from "../server/app-client.ts";
 import { ensureSetupCode } from "../server/setup.ts";
+import { serveBuiltUi } from "../server/static-ui.ts";
 // Each Playwright worker runs its own server on its own ports and data.
 const port = Number(process.env.BROWSER_PORT || 4173),
   previewAppPort = Number(process.env.BROWSER_PREVIEW_APP_PORT || port + 2),
@@ -758,8 +758,7 @@ app.post("/api/test/reset", async (c) => {
   notes = 0;
   return c.json({ ok: true });
 });
-app.use("/*", serveStatic({ root: "./dist" }));
-app.get("*", serveStatic({ path: "./dist/index.html" }));
+serveBuiltUi(app);
 // A second installation, at setup.localhost, that has no owner yet. GitHub's
 // side of the manifest flow and sign-in is played by its fetcher.
 const setupDir = resolve(root, "setup");
@@ -796,8 +795,7 @@ const setupApp = createApp(
     return Response.json({}, { status: 404 });
   },
 );
-setupApp.use("/*", serveStatic({ root: "./dist" }));
-setupApp.get("*", serveStatic({ path: "./dist/index.html" }));
+serveBuiltUi(setupApp);
 const preview = previewGateway(store, config),
   listener = getRequestListener(app.fetch),
   setupListener = getRequestListener(setupApp.fetch);

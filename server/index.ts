@@ -1,5 +1,4 @@
 import { getRequestListener } from "@hono/node-server";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -13,6 +12,7 @@ import { WorkerGateway } from "./gateway.ts";
 import { createGitHubConnection } from "./github.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
+import { serveBuiltUi } from "./static-ui.ts";
 import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
 import { ensureSetupCode } from "./setup.ts";
 import {
@@ -66,10 +66,7 @@ const stopLeaseRecovery = startLeaseRecovery(domain),
   stopEventRetention = startEventRetention(store),
   stopOperationsRetention = startOperationsRetention(operationsData);
 const developing = process.env.WORKBENCH_DEV_UI === "true";
-if (!developing) {
-  app.use("/*", serveStatic({ root: "./dist" }));
-  app.get("*", serveStatic({ path: "./dist/index.html" }));
-}
+if (!developing) serveBuiltUi(app);
 const listener = getRequestListener(app.fetch);
 const preview = previewGateway(store, config);
 doors.reconcile();
