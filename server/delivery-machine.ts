@@ -6,9 +6,15 @@ import type {
   Delivery,
   Execution,
   Message,
+  ReviewRound,
   ReviewVerdict,
 } from "../shared/types.ts";
-import { followUps, withFollowUps, withRound } from "../shared/review.ts";
+import {
+  blocks,
+  followUps,
+  withFollowUps,
+  withRound,
+} from "../shared/review.ts";
 
 /** How a step ended, as the domain records it. */
 export interface StepOutcome {
@@ -98,6 +104,53 @@ export const resolveUpdate = (branch: string, paths: string[] = []) =>
 export const updateConflictsRemain =
   "Conflicts from updating to main remain. Reply in Build mode to resolve them, then retry the draft PR.";
 
+/**
+ * Automatic repairs an owner's request (a delivery or a retry) allows. A
+ * request stored under an older, smaller budget gets none: it stops for the
+ * owner (`legacy`), whose Retry starts a new request under this one.
+ */
+export const repairBudget = 3;
+/**
+ * Why an automatic repair cycle stops after a failing review, by name:
+ * `legacy` for a request started under an older budget, `budget` once the
+ * request's repairs are spent, `not-fixed` when the review reported an
+ * earlier blocker not fixed, `not-converging` when it found no fewer
+ * blockers than the round before. Undefined means repair again.
+ */
+export type RepairStop = "legacy" | "budget" | "not-fixed" | "not-converging";
+const open = (r?: ReviewRound) =>
+  r?.items.filter(blocks).map((f) => f.id) ?? [];
+/** Blockers of the round before that the last review reported not fixed. */
+const notFixed = (d: Pick<Delivery, "rounds">) =>
+  (d.rounds?.at(-1)?.prior ?? [])
+    .filter(
+      (p) => p.status === "not-fixed" && open(d.rounds?.at(-2)).includes(p.id),
+    )
+    .map((p) => p.id);
+export function repairStop(
+  d: Pick<Delivery, "repairs" | "maxRepairs" | "rounds">,
+): RepairStop | undefined {
+  if (d.maxRepairs < repairBudget) return "legacy";
+  if (d.repairs >= repairBudget) return "budget";
+  const [before, last] = [d.rounds?.at(-2), d.rounds?.at(-1)];
+  if (notFixed(d).length) return "not-fixed";
+  // Only a re-review of blockers converges or not; after a passing round
+  // (then a merge of main or PR feedback) the cycle starts afresh.
+  const blockers = open(before).length;
+  if (blockers && open(last).length >= blockers) return "not-converging";
+}
+const stopMessages: Record<RepairStop, (d: Delivery, found: number) => string> =
+  {
+    legacy: () =>
+      "Started before the repair budget changed, so it has no automatic repairs.",
+    budget: (d) =>
+      `Blocking findings remain after ${d.repairs} automatic ${d.repairs === 1 ? "repair" : "repairs"}.`,
+    "not-fixed": (d) =>
+      `Automatic repairs stopped: the review reported ${notFixed(d).join(", ")} not fixed by the last repair.`,
+    "not-converging": (_, found) =>
+      `Automatic repairs stopped: the review found ${found} blocking ${found === 1 ? "issue" : "issues"}, no fewer than the round before.`,
+  };
+
 /** Why a delivery stopped when files changed after its review. */
 export const filesChangedAfterReview =
   "Files changed after review; request another review before delivery";
@@ -110,10 +163,11 @@ export interface Retry {
   content: string;
 }
 /**
- * An owner's retry of a stopped delivery. A main merge integrates main
- * first; open findings from the last failed review are then repaired before
- * the next review instead of reviewed again unchanged. The retry's repair
- * spends no automatic repair: the cycle after it still allows one.
+ * An owner's retry of a stopped delivery: a new request with a fresh repair
+ * budget, keeping the rounds. A main merge integrates main first; open
+ * findings from the last failed review are then repaired before the next
+ * review instead of reviewed again unchanged. That repair is the owner's and
+ * spends none of the budget.
  */
 export function retryDelivery(d: Delivery, branch: string): Retry {
   const findings = d.findings ?? [];
@@ -131,7 +185,7 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
     // Earlier follow-ups stay for the owner; other notes were the last review's.
     notes: withFollowUps(d.notes),
     repairs: 0,
-    maxRepairs: 1,
+    maxRepairs: repairBudget,
     // Retrying by hand never earns another automatic retry.
     ...(d.autoRetry && { autoRetry: "spent" as const }),
   };
@@ -152,8 +206,7 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
   return {
     delivery,
     kind: "review",
-    content:
-      "Review and retry the requested draft PR, with at most one repair and a fresh review of any revised code.",
+    content: `Review and retry the requested draft PR, with at most ${repairBudget} repairs while each fixes what the last review found, and a fresh review of any revised code.`,
   };
 }
 
@@ -162,9 +215,10 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
  * must be something another attempt can fix: a pause waits for Resume, and a
  * question or conflicts wait for the owner's reply. A published pull request
  * also waits: a retry would review and publish again without the repair its
- * GitHub feedback asked for. Open findings use up the delivery's repair, so a
- * review that still fails after this one stops. A delivery with no findings
- * keeps the repairs it has left.
+ * GitHub feedback asked for. A review that stopped the repair cycle with
+ * blockers (`repairStop`) waits for the owner too. The retry belongs to the
+ * same request: it redoes the failed step and keeps its budget and the
+ * repairs left.
  */
 export function automaticRetry(
   d: Delivery,
@@ -178,6 +232,9 @@ export function automaticRetry(
     step.status === "paused" ||
     step.question ||
     d.conflictPaths?.length ||
+    (step.kind === "review" &&
+      step.status === "succeeded" &&
+      d.findings.length) ||
     // Retrying would review code whose update to main is still conflicted.
     step.updateConflicts?.length
   )
@@ -189,7 +246,9 @@ export function automaticRetry(
     delivery: {
       ...retry.delivery,
       autoRetry: "running",
-      repairs: d.findings.length ? d.maxRepairs : d.repairs,
+      repairs: d.repairs,
+      // The request's own budget: an older one stays legacy until the owner's Retry.
+      maxRepairs: d.maxRepairs,
     },
   };
 }
@@ -401,7 +460,8 @@ function afterReview(
         notes: verdict?.notes ?? withFollowUps(d.notes),
       },
     };
-  if (d.repairs < d.maxRepairs) {
+  const stop = repairStop(d);
+  if (!stop) {
     const findings = verdict.findings;
     return {
       delivery: {
@@ -423,10 +483,7 @@ function afterReview(
       findings: verdict.findings,
       reviewedRevision: undefined,
       notes: verdict.notes,
-      error:
-        d.autoRetry === "running"
-          ? `Review still found ${verdict.findings.length} ${verdict.findings.length === 1 ? "issue" : "issues"} after one automatic retry.`
-          : "Blocking findings remain after one repair. Review and retry when ready.",
+      error: `${stopMessages[stop](d, verdict.findings.length)} Review and retry when ready.`,
     },
   };
 }

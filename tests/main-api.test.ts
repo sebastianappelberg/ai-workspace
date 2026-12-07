@@ -624,48 +624,45 @@ test("retrying a merge with open findings integrates, repairs them, and only the
   }
 });
 
-test("a merge whose review keeps failing retries once by itself, within seven steps", () => {
+test("a merge's three converging repairs stay spent when main moves on", () => {
   const f = fixture();
   try {
     const d = f.domain.requestMerge(f.session.id, "local-owner", "merge");
-    const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
-    const failing = { review: { passed: false, findings: ["code.ts:1: bug"] } };
     const kinds: string[] = [];
-    const next = () => {
+    const next = (result: object = {}) => {
       const job = f.domain.claim()!;
       kinds.push(job.execution.kind);
-      return job;
+      f.finish(job, result);
     };
-    f.finish(next(), clean);
-    f.finish(next(), failing);
-    f.finish(next());
-    f.finish(next(), rated({ L1: "code.ts:1: bug" }, ["L1"]));
-    // The failure queued the retry at once: nothing waits for the owner.
-    assert.equal(f.store.require("deliveries", d.id).status, "integrating");
-    assert.equal(f.store.require("sessions", f.session.id).status, "queued");
-    const integration = next();
-    assert.equal(
-      f.store.require("messages", integration.execution.messageId).role,
-      "system",
-    );
-    f.finish(integration, clean);
-    f.finish(next());
-    f.finish(next(), {
-      ...rated({ L1: "code.ts:1: bug", F2: "code.ts:2: bug" }, ["L1"]),
+    const review = (ids: string[], open: string[] = []) =>
+      rated(Object.fromEntries(ids.map((id) => [id, `code.ts:${id}`])), open);
+    // 4, 3, 2 and 0 blockers: each review accounts for the ones before.
+    const rounds = [
+      ["F1", "F2", "F3", "F4"],
+      ["F5", "F6", "F7"],
+      ["F8", "F9"],
+      [],
+    ];
+    next({ mainRevision: "c".repeat(40), conflictPaths: [] });
+    rounds.forEach((ids, i) => {
+      if (i) next();
+      next(review(ids, rounds[i - 1]));
     });
+    assert.equal(f.store.require("deliveries", d.id).status, "ready");
+    // Main moving on is not a new request: a new blocker gets no fourth repair.
+    f.domain.reintegrateMain(d.id, "d".repeat(40));
+    next({ mainRevision: "d".repeat(40), conflictPaths: [] });
+    next(review(["F10"]));
     assert.deepEqual(kinds, [
       "integration",
-      "review",
-      "repair",
-      "review",
-      "integration",
-      "repair",
-      "review",
+      ...["review", "repair", "review", "repair", "review", "repair", "review"],
+      ...["integration", "review"],
     ]);
     const stopped = f.store.require("deliveries", d.id);
     assert.equal(stopped.status, "blocked");
-    assert.match(stopped.error!, /still found 2 issues/);
-    assert.equal(f.domain.claim(), null);
+    assert.match(stopped.error!, /remain after 3 automatic repairs/);
+    assert.deepEqual(stopped.findings, ratedLines({ F10: "code.ts:F10" }));
+    assert.equal(f.domain.claim(), null, "a stopped cycle waits for the owner");
   } finally {
     f.store.close();
   }

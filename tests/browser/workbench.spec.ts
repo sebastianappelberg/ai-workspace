@@ -666,10 +666,11 @@ test("Retry merge repairs the findings the last review left open, after the auto
   expect(await step({ conflictPaths: [] })).toBe("integration");
   expect(await step({ review: failing })).toBe("review");
   expect(await step()).toBe("repair");
-  expect(await step({ revision: "b".repeat(40), review: again })).toBe(
+  expect(await step({ status: "failed", error: "Reviewer crashed" })).toBe(
     "review",
   );
-  // The merge retries once by itself, and nothing asks the owner to act.
+  // The merge retries the failed step once by itself, and nothing asks the
+  // owner to act.
   const card = page.locator(".stopped-delivery");
   await expect(bar).toContainText("integrating");
   await expect(card).toHaveCount(0);
@@ -688,13 +689,12 @@ test("Retry merge repairs the findings the last review left open, after the auto
   expect(await step({ conflictPaths: [], revision: "b".repeat(40) })).toBe(
     "integration",
   );
-  expect(await step({ revision: "c".repeat(40) })).toBe("repair");
-  expect(await step({ revision: "c".repeat(40), review: again })).toBe(
+  expect(await step({ revision: "b".repeat(40), review: again })).toBe(
     "review",
   );
   await expect(bar).toContainText("blocked");
   await expect(card).toContainText("Merge to main stopped");
-  await expect(card).toContainText("still found 2 issues");
+  await expect(card).toContainText("reported L1, L2 not fixed");
   await expect(bar.getByRole("button")).toHaveCount(0);
   await card.getByRole("button", { name: "Details", exact: true }).click();
   await expect(card).toContainText("app.test.ts: missing case");
@@ -786,7 +786,7 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
   await step({ conflictPaths: [] });
   await step({ review: failing });
   await step();
-  await step({ revision: "b".repeat(40), review: again });
+  await step({ status: "failed", error: "Reviewer crashed" });
   // A worker that is running: otherwise the line says it is offline instead.
   await request.post("/api/test/worker-status", {
     headers,
@@ -800,11 +800,10 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
     data: { status: null },
   });
   await step({ conflictPaths: [], revision: "b".repeat(40) });
-  await step({ revision: "c".repeat(40) });
-  await step({ revision: "c".repeat(40), review: again });
+  await step({ revision: "b".repeat(40), review: again });
 
   const card = page.locator(".stopped-delivery");
-  await expect(card).toContainText("still found 1 issue");
+  await expect(card).toContainText("reported L1 not fixed");
   await expect(card).toHaveAttribute("role", "alert");
   // A review the session ended on reads as blocked, not ready to review.
   await expect(page.locator(".status-pill")).toHaveClass(/blocked/);
@@ -4047,7 +4046,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
     await request.get(`/api/sessions/${session.id}`)
   ).json();
   expect(delivered.delivery.repairs).toBe(0);
-  expect(delivered.delivery.maxRepairs).toBe(1);
+  expect(delivered.delivery.maxRepairs).toBe(3);
 });
 
 test("file tools hide ignored build output, support searching, and release without an extra resume", async ({

@@ -362,9 +362,11 @@ test("a published PR's feedback cycle waits for the owner instead of retrying by
       },
     },
     {
-      name: "findings after the feedback repair",
+      name: "findings once the request's repairs are spent",
       run: (domain: Domain) => {
         const repair = domain.claim()!;
+        const d = domain.store.require("deliveries", repair.delivery!.id);
+        domain.store.put("deliveries", { ...d, repairs: 3 });
         domain.complete(repair.execution.id, repair.execution.leaseToken!, {
           status: "succeeded",
           output: "Repaired",
@@ -497,6 +499,140 @@ test("owner review comments on an owner-authored PR are feedback, without needin
   const unknown = await observe(t, "fixture", github(reviews("Rename it")));
   assert.equal(unknown.status, "owner_review");
 });
+test("pull request feedback gets one automatic repair per request, however its checks change", () => {
+  const { store, domain, target: t } = target();
+  const checks = [{ name: "CI", status: "completed", conclusion: "failure" }];
+  const failed = { content: "CI failed", checks };
+  assert.equal(
+    domain.deliveryFeedback(t.delivery.id, failed).status,
+    "repairing",
+  );
+  // The repair changes nothing and its review passes the same head.
+  for (const result of [{}, { review: { passed: true, findings: [] } }]) {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: t.delivery.reviewedRevision,
+      ...result,
+    });
+  }
+  // Neither the same failure nor another one charges a second repair.
+  for (const next of [checks, [{ ...checks[0], name: "Lint" }]]) {
+    store.put("deliveries", {
+      ...store.require("deliveries", t.delivery.id),
+      status: "draft",
+    });
+    const again = domain.deliveryFeedback(t.delivery.id, {
+      ...failed,
+      checks: next,
+    });
+    assert.equal(again.status, "blocked");
+    assert.equal(again.error, "Automatic repair limit reached");
+    assert.equal(again.repairs, 1);
+    assert.equal(domain.claim(), null);
+  }
+});
+test("a delivery runs one sequence at a time: feedback and Retry wait for its pending step", () => {
+  const { store, domain, target: t } = target();
+  const sid = t.session.id;
+  const queued = () =>
+    store.all("executions", { deliveryId: t.delivery.id, status: "queued" });
+  const item = (id: string) => ({
+    id,
+    severity: "P1" as const,
+    introduced: true,
+    text: `file:${id}: bug`,
+  });
+  domain.retryDeliveryReview(sid, "owner", "retry");
+  // CI feedback read before the Retry starts no second sequence.
+  const late = domain.deliveryFeedback(t.delivery.id, { content: "CI failed" });
+  assert.equal(late.status, "reviewing");
+  assert.equal(late.repairs, 0);
+  assert.equal(queued().length, 1);
+  assert.throws(
+    () => domain.retryDeliveryReview(sid, "owner", "again"),
+    /queued or active work/,
+  );
+  const finish = (result: object) => {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "b".repeat(40),
+      ...result,
+    });
+  };
+  finish({
+    review: { passed: false, findings: [], items: ["F1", "F2"].map(item) },
+  });
+  // A replay while the repair is queued neither charges nor blocks.
+  const replay = domain.deliveryFeedback(t.delivery.id, {
+    content: "CI failed",
+  });
+  assert.equal(replay.status, "repairing");
+  assert.equal(replay.repairs, 1);
+  assert.equal(queued().length, 1);
+  finish({});
+  finish({
+    review: {
+      passed: false,
+      findings: [],
+      items: [item("F1")],
+      prior: [
+        { id: "F1", status: "not-fixed" },
+        { id: "F2", status: "fixed" },
+      ],
+    },
+  });
+  assert.equal(store.require("deliveries", t.delivery.id).status, "blocked");
+  assert.equal(domain.claim(), null, "nothing repairs after the stop");
+});
+test("feedback replayed after an owner Retry stopped with its repairs unspent reopens nothing", () => {
+  const { domain, target: t } = target();
+  const current = domain.deliveryFeedback(t.delivery.id, {
+    content: "CI failed",
+  });
+  assert.equal(current.status, "repairing");
+  const item = {
+    id: "F1",
+    severity: "P1" as const,
+    introduced: true,
+    text: "file:1: bug",
+  };
+  const finish = (result: object = {}) => {
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "b".repeat(40),
+      ...result,
+    });
+  };
+  const notFixed = {
+    review: {
+      passed: false,
+      findings: [],
+      items: [item],
+      prior: [{ id: "F1", status: "not-fixed" as const }],
+    },
+  };
+  finish();
+  finish({ review: { passed: false, findings: [], items: [item] } });
+  finish();
+  finish(notFixed);
+  // The owner's Retry repairs F1 itself, and its review stops the cycle
+  // before spending any of its budget.
+  domain.retryDeliveryReview(t.session.id, "owner", "retry");
+  finish();
+  finish(notFixed);
+  const stopped = domain.deliveryFeedback(t.delivery.id, {
+    content: "CI failed",
+  });
+  assert.equal(stopped.status, "blocked");
+  assert.equal(stopped.repairs, 0);
+  assert.equal(domain.claim(), null, "replayed feedback reopens nothing");
+});
 test("feedback that arrives while the session is busy is retried rather than lost", () => {
   const { store, domain, target: t } = target();
   const sid = t.session.id;
@@ -512,4 +648,39 @@ test("feedback that arrives while the session is busy is retried rather than los
   assert.equal(repairing.status, "repairing");
   assert.equal(repairing.lastFeedbackAt, feedback.at);
   assert.equal(domain.claim()!.execution.kind, "repair");
+});
+test("a feedback repair the old rules queued beside an owner Retry still runs before its comment counts as handled", () => {
+  const { store, domain, target: t } = target();
+  domain.retryDeliveryReview(t.session.id, "owner", "retry");
+  // As the old rules stored it: a one-repair budget, and PR feedback read
+  // while the Retry's review was queued queues its own repair.
+  store.put("deliveries", {
+    ...store.require("deliveries", t.delivery.id),
+    maxRepairs: 1,
+    status: "draft",
+  });
+  const feedback = { content: "Please rename X", at: "2026-10-05T12:00:00Z" };
+  assert.equal(
+    domain.deliveryFeedback(t.delivery.id, feedback).status,
+    "repairing",
+  );
+  const kinds: string[] = [];
+  for (let job = domain.claim(); job; job = domain.claim()) {
+    kinds.push(job.execution.kind);
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision: "a".repeat(40),
+      review: { passed: true, findings: [] },
+    });
+  }
+  assert.deepEqual(kinds, ["review", "repair", "review"]);
+  const ready = store.require("deliveries", t.delivery.id);
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.lastFeedbackAt, feedback.at);
+  // Republished at the same head, the repaired comment starts nothing again.
+  store.put("deliveries", { ...ready, status: "draft" });
+  const again = domain.deliveryFeedback(t.delivery.id, feedback);
+  assert.equal(again.status, "draft");
+  assert.equal(domain.claim(), null);
 });

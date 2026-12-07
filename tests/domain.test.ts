@@ -2,6 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
+import type { PriorFinding } from "../shared/types.ts";
 import { configured, model, closeAfterTest } from "./fixtures.ts";
 function setup(t: TestContext) {
   const store = closeAfterTest(t, new Store()),
@@ -957,36 +958,112 @@ test("resume never replays a failure superseded by later work or a finished deli
   assert.equal(store.require("deliveries", d.id).status, "reviewing");
   assert.equal(domain.claim()!.execution.id, review.execution.id);
 });
-test("a draft PR retries once by itself, repairing what its reviews left open", (t) => {
+test("a draft PR repairs while its reviews converge, then stops for the owner", (t) => {
   const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
-  // Each re-review accounts for the blocker the round before it left.
-  const failing = (id: string, issue: string, fixed?: string) => ({
+  const item = (id: string) => ({
+    id,
+    severity: "P1" as const,
+    introduced: true,
+    text: `file:${id}: bug`,
+  });
+  // Each re-review accounts for the blockers the round before it left.
+  const failing = (
+    ids: string[],
+    prior: [string, PriorFinding["status"]][] = [],
+  ) => ({
     review: {
       passed: false,
       findings: [],
-      items: [{ id, severity: "P1" as const, introduced: true, text: issue }],
-      ...(fixed && { prior: [{ id: fixed, status: "fixed" as const }] }),
+      items: ids.map(item),
+      prior: prior.map(([id, status]) => ({ id, status })),
     },
   });
-  finish(domain, domain.claim()!, failing("F1", "file:1: first"));
+  finish(domain, domain.claim()!, failing(["F1", "F2"]));
   finish(domain, domain.claim()!);
-  finish(domain, domain.claim()!, failing("F2", "file:2: second", "F1"));
+  finish(
+    domain,
+    domain.claim()!,
+    failing(
+      ["F3"],
+      [
+        ["F1", "fixed"],
+        ["F2", "fixed"],
+      ],
+    ),
+  );
   const repair = domain.claim()!;
   assert.equal(repair.execution.kind, "repair");
-  assert.equal(repair.execution.editable, true);
   const asked = store.require("messages", repair.execution.messageId);
   assert.equal(asked.role, "system");
-  assert.match(asked.content, /one automatic retry/);
-  assert.ok(asked.content.includes("file:2: second"));
-  assert.equal(store.require("deliveries", d.id).autoRetry, "running");
+  assert.ok(asked.content.includes("file:F3: bug"));
+  assert.equal(store.require("deliveries", d.id).repairs, 2);
   finish(domain, repair);
-  finish(domain, domain.claim()!, failing("F3", "file:3: third", "F2"));
+  finish(domain, domain.claim()!, failing(["F3"], [["F3", "not-fixed"]]));
   const stopped = store.require("deliveries", d.id);
   assert.equal(stopped.status, "blocked");
-  assert.match(stopped.error!, /still found 1 issue after one automatic retry/);
-  assert.equal(domain.claim(), null, "it stops after the one retry");
+  assert.match(stopped.error!, /reported F3 not fixed by the last repair/);
+  assert.equal(stopped.autoRetry, undefined);
+  assert.equal(domain.claim(), null, "a stopped cycle waits for the owner");
+});
+test("a delivery stored under the old one-repair budget runs its queued step, then stops for the owner's Retry", (t) => {
+  const { domain, store, session } = setup(t);
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  const failing = (id: string, fixed: string[] = []) => ({
+    review: {
+      passed: false,
+      findings: [],
+      items: [{ id, severity: "P1" as const, introduced: true, text: id }],
+      prior: fixed.map((x) => ({ id: x, status: "fixed" as const })),
+    },
+  });
+  finish(domain, domain.claim()!, failing("F1"));
+  // The upgrade finds its repair queued, stored as the old rules left it.
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    maxRepairs: 1,
+  });
+  const repair = domain.claim()!;
+  assert.equal(repair.execution.kind, "repair");
+  finish(domain, repair);
+  finish(domain, domain.claim()!, failing("F2", ["F1"]));
+  const stopped = store.require("deliveries", d.id);
+  assert.equal(stopped.status, "blocked");
+  assert.match(stopped.error!, /Started before the repair budget changed/);
+  assert.equal(domain.claim(), null);
+  domain.retryDeliveryReview(session.id, "local-owner", "retry");
+  const retried = store.require("deliveries", d.id);
+  assert.equal(retried.maxRepairs, 3);
+  assert.equal(retried.repairs, 0);
+  assert.equal(domain.claim()!.execution.kind, "repair");
+});
+test("a stored old-budget delivery keeps its budget through a failed step's automatic retry", (t) => {
+  const { domain, store, session } = setup(t);
+  finish(domain, domain.claim()!);
+  const d = domain.requestDelivery(session.id, "local-owner");
+  store.put("deliveries", {
+    ...store.require("deliveries", d.id),
+    maxRepairs: 1,
+  });
+  finish(domain, domain.claim()!, { status: "failed", output: "Lost" });
+  const retrying = store.require("deliveries", d.id);
+  assert.equal(retrying.autoRetry, "running");
+  assert.equal(retrying.maxRepairs, 1);
+  finish(domain, domain.claim()!, {
+    review: {
+      passed: false,
+      findings: [],
+      items: [
+        { id: "F1", severity: "P1" as const, introduced: true, text: "F1" },
+      ],
+    },
+  });
+  const stopped = store.require("deliveries", d.id);
+  assert.equal(stopped.status, "blocked");
+  assert.match(stopped.error!, /Started before the repair budget changed/);
+  assert.equal(domain.claim(), null, "no repair without the owner's Retry");
 });
 test("a failed delivery step retries by itself and leaves the session queued", (t) => {
   const { domain, store, session } = setup(t);
@@ -997,7 +1074,7 @@ test("a failed delivery step retries by itself and leaves the session queued", (
   assert.equal(again.status, "reviewing");
   assert.equal(again.error, undefined);
   assert.equal(store.require("sessions", session.id).status, "queued");
-  // No findings were open, so the repair is still there for the next review.
+  // No findings were open, so the repairs are still there for the next review.
   assert.equal(again.repairs, 0);
   const review = domain.claim()!;
   assert.equal(review.execution.kind, "review");

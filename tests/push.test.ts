@@ -747,19 +747,24 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
   const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
   const failing = { review: { passed: false, findings: ["a.ts:1", "a.ts:2"] } };
 
-  // Failed reviews, a repair, and an automatic retry: all silent.
+  // A failed review, a repair, a crashed re-review and its automatic retry:
+  // all silent.
   const d = domain.requestMerge(session.id, "local-owner", "merge");
-  // Each re-review rates both again, so they stay open.
+  // The re-review rates both again, so they stay open.
   const again = rated({ L1: "a.ts:1", L2: "a.ts:2" }, ["L1", "L2"]);
   finish(clean);
   finish(failing);
   finish();
-  finish(again);
+  const crashed = domain.claim()!;
+  domain.complete(crashed.execution.id, crashed.execution.leaseToken!, {
+    status: "failed",
+    output: "",
+    error: "Crashed",
+  });
   finish(clean);
-  finish();
   await settle();
   assert.equal(sent.length, 0, "nothing while the merge is still trying");
-  // The retry's review fails: that is the one outcome the owner hears.
+  // The retried review stops the repairs: the one outcome the owner hears.
   finish(again);
   await settle();
   assert.deepEqual(

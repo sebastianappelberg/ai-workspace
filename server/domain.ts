@@ -67,6 +67,7 @@ import {
   afterStep,
   automaticRetry,
   filesChangedAfterReview,
+  repairBudget,
   resolveUpdate,
   resolvesUpdateFirst,
   retryDelivery,
@@ -953,7 +954,7 @@ export class Domain {
               : "reviewing",
         findings: [],
         repairs: 0,
-        maxRepairs: 1,
+        maxRepairs: repairBudget,
       });
       if (resolveFirst)
         this.enqueue(
@@ -998,7 +999,7 @@ export class Domain {
       ...d,
       status: "integrating",
       mainRevision,
-      repairs: 0,
+      // Main moving is not a new request: the repairs counted so far stay.
       reviewedRevision: undefined,
       reviewReused: false,
       error: undefined,
@@ -2936,6 +2937,10 @@ export class Domain {
         s = this.store.require("sessions", d.sessionId);
       if (feedback.at && d.lastFeedbackAt && feedback.at <= d.lastFeedbackAt)
         return d;
+      // Only a published PR takes feedback, so it can't start a second
+      // sequence beside a running one or reopen a stopped one. The worker
+      // reads it again once the PR is published.
+      if (!["draft", "checks", "owner_review"].includes(d.status)) return d;
       if (s.writer || s.activeExecutionId || s.readOnly) {
         // Leave the delivery observed and lastFeedbackAt unchanged so the same feedback is retried when the session is free.
         const error = s.readOnly
@@ -2957,17 +2962,17 @@ export class Domain {
         mime: "text/plain",
         revision: d.reviewedRevision,
       });
+      // Feedback has no review rounds to converge on, so it gets one
+      // automatic repair, and only while the request has spent none.
+      const repair = d.repairs === 0;
       const value = this.store.put("deliveries", {
         ...d,
-        status: d.repairs < d.maxRepairs ? "repairing" : "blocked",
-        repairs: d.repairs < d.maxRepairs ? d.repairs + 1 : d.repairs,
+        status: repair ? "repairing" : "blocked",
+        repairs: repair ? 1 : d.repairs,
         checks: feedback.checks,
         reviewedRevision: undefined,
         lastFeedbackAt: feedback.at ?? now(),
-        error:
-          d.repairs < d.maxRepairs
-            ? undefined
-            : "Automatic repair limit reached",
+        error: repair ? undefined : "Automatic repair limit reached",
       });
       if (value.status === "repairing") {
         s.status = "idle";

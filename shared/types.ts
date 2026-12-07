@@ -716,7 +716,9 @@ export interface Delivery extends Entity {
   validation?: string[];
   descriptionUpdateRequested?: boolean;
   descriptionError?: string;
+  /** Automatic repairs counted in the current owner request. */
   repairs: number;
+  /** The budget the request started under; an older one allows no automatic repairs. */
   maxRepairs: number;
   prUrl?: string;
   prNumber?: number;

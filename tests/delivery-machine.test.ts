@@ -7,11 +7,14 @@ import {
   automaticRetry,
   descriptionOnly,
   publicationRefusal,
+  repairBudget,
+  repairStop,
   repairFindings,
   retryDelivery,
   type StepOutcome,
 } from "../server/delivery-machine.ts";
-import type { Delivery } from "../shared/types.ts";
+import { settleVerdict, withRound } from "../shared/review.ts";
+import type { Delivery, PriorFinding, ReviewVerdict } from "../shared/types.ts";
 
 const a = "a".repeat(40),
   m = "c".repeat(40);
@@ -26,7 +29,7 @@ const delivery = (fields: Partial<Delivery> = {}): Delivery => ({
   status: "reviewing",
   findings: [],
   repairs: 0,
-  maxRepairs: 1,
+  maxRepairs: repairBudget,
   ...fields,
 });
 const step = (fields: Partial<StepOutcome>): StepOutcome => ({
@@ -96,8 +99,8 @@ test("every step outcome moves a delivery to exactly one next state", () => {
       "repair",
     ],
     [
-      "findings after the repair",
-      delivery({ repairs: 1 }),
+      "findings after the last repair",
+      delivery({ repairs: 3 }),
       step({ review: failing, revision: a }),
       "blocked",
     ],
@@ -296,8 +299,8 @@ test("a retry repairs findings the last review left open before reviewing again"
     "Title",
   ).delivery;
   assert.deepEqual(failed.findings, open);
-  // A finished repair hands the findings to the next review, which can
-  // still spend the one automatic repair.
+  // A finished repair hands the findings to the next review, which still
+  // has the request's automatic repairs.
   const repaired = afterStep(
     { ...merge.delivery, status: "repairing" },
     step({ kind: "repair", revision: a }),
@@ -502,7 +505,11 @@ test("only a stop another attempt can fix retries by itself", () => {
   const blocked = (fields: Partial<Delivery> = {}) =>
     delivery({ status: "blocked", ...fields });
   const retries: [string, Delivery, StepOutcome][] = [
-    ["findings", blocked({ findings: ["x"], repairs: 1 }), step({})],
+    [
+      "failed repair",
+      blocked({ findings: ["x"], repairs: 1 }),
+      step({ kind: "repair", status: "failed" }),
+    ],
     ["incomplete verdict", blocked(), step({})],
     ["failed step", blocked(), step({ status: "failed" })],
     ["failed main step", blocked({ mode: "merge_main" }), step({})],
@@ -517,6 +524,7 @@ test("only a stop another attempt can fix retries by itself", () => {
     ["paused step", blocked(), step({ status: "paused" })],
     ["question", blocked(), step({ status: "failed", question: true })],
     ["conflicts", blocked({ conflictPaths: ["a.ts"] }), step({})],
+    ["repairs stopped", blocked({ findings: ["x"], repairs: 1 }), step({})],
     ["published PR", blocked({ prNumber: 1 }), step({ status: "failed" })],
     ["already used", blocked({ autoRetry: "running" }), step({})],
     ["owner retried", blocked({ autoRetry: "spent" }), step({})],
@@ -526,14 +534,15 @@ test("only a stop another attempt can fix retries by itself", () => {
     assert.equal(automaticRetry(d, outcome, "main"), undefined, name);
 });
 
-test("an automatic retry spends the repair only when it starts with findings", () => {
+test("an automatic retry redoes the failed step and keeps the repairs left", () => {
   const open = automaticRetry(
-    delivery({ status: "blocked", findings: ["x"], repairs: 1 }),
-    step({}),
+    delivery({ status: "blocked", findings: ["x"], repairs: 1, maxRepairs: 3 }),
+    step({ kind: "repair", status: "failed" }),
     "main",
   )!;
   assert.equal(open.kind, "repair");
   assert.equal(open.delivery.repairs, 1);
+  assert.equal(open.delivery.maxRepairs, 3);
   assert.equal(open.delivery.status, "repairing");
   assert.match(open.content, /one automatic retry/);
 
@@ -547,29 +556,121 @@ test("an automatic retry spends the repair only when it starts with findings", (
 
   const merge = automaticRetry(
     delivery({ mode: "merge_main", status: "blocked", findings: ["x"] }),
-    step({}),
+    step({ kind: "repair", status: "failed" }),
     "trunk",
   )!;
   assert.equal(merge.kind, "integration");
   assert.match(merge.content, /merge to trunk/);
 });
 
-test("findings after the automatic retry say so, and the owner's retry marks it used", () => {
-  const failing = { passed: false, findings: ["a", "b"] };
-  const after = afterStep(
-    delivery({ autoRetry: "running", repairs: 1 }),
-    step({ review: failing, revision: a }),
-    "Title",
-  ).delivery;
-  assert.equal(after.status, "blocked");
-  assert.match(after.error!, /still found 2 issues after one automatic retry/);
-  const retried = retryDelivery(after, "main").delivery;
-  assert.equal(retried.autoRetry, "spent");
-  assert.equal(retried.repairs, 0);
+test("automatic repairs stop on a spent budget, a blocker not fixed, or no fewer blockers", () => {
+  const item = (id: string) => ({
+    id,
+    severity: "P1" as const,
+    introduced: true,
+    text: `${id}: bug`,
+  });
+  const fixed = (ids: string[]) =>
+    ids.map((id): PriorFinding => ({ id, status: "fixed" }));
+  // A failing review as the domain records it: settled against the rounds.
+  const review = (d: Delivery, ids: string[], prior: PriorFinding[] = []) =>
+    afterStep(
+      d,
+      step({
+        revision: a,
+        review: settleVerdict(
+          { passed: false, findings: [], items: ids.map(item), prior },
+          d.rounds,
+        ) as ReviewVerdict,
+      }),
+      "T",
+    );
+  const repaired = (d: Delivery) =>
+    afterStep(d, step({ kind: "repair" }), "T").delivery;
+  const fresh = delivery({ maxRepairs: repairBudget });
+
+  // A spent budget stops (main-api.test.ts runs a whole converging cycle).
+  const d = review({ ...fresh, repairs: 3 }, ["F1"]).delivery;
+  assert.equal(d.status, "blocked");
   assert.equal(
-    retryDelivery(delivery({ status: "blocked" }), "main").delivery.autoRetry,
+    d.error,
+    "Blocking findings remain after 3 automatic repairs. Review and retry when ready.",
+  );
+  assert.deepEqual(d.findings, ["F1 (P1): F1: bug"]);
+  assert.equal(automaticRetry(d, step({ revision: a }), "main"), undefined);
+  // A request started under the older one-repair budget repairs nothing
+  // more; the owner's Retry starts it afresh under the current budget.
+  const legacy = review(delivery({ maxRepairs: 1 }), ["F1"]);
+  assert.equal(legacy.next, undefined);
+  assert.equal(
+    legacy.delivery.error,
+    "Started before the repair budget changed, so it has no automatic repairs. Review and retry when ready.",
+  );
+  assert.equal(
+    automaticRetry(legacy.delivery, step({ revision: a }), "main"),
     undefined,
   );
+  assert.equal(
+    repairStop(retryDelivery(legacy.delivery, "main").delivery),
+    undefined,
+  );
+  // A failed step's automatic retry keeps the request's older budget, so
+  // the review after it still stops instead of repairing.
+  const failed = afterStep(
+    delivery({ maxRepairs: 1 }),
+    step({ status: "failed" }),
+    "s",
+  ).delivery;
+  const auto = automaticRetry(failed, step({ status: "failed" }), "main")!;
+  assert.equal(auto.delivery.maxRepairs, 1);
+  const after = review(auto.delivery, ["F1"]);
+  assert.equal(after.next, undefined);
+  assert.equal(after.delivery.status, "blocked");
+  assert.match(after.delivery.error!, /^Started before the repair budget/);
+  // A first review's stray account names no blocker of a round before.
+  const stray = review(fresh, ["F1"], [{ id: "F9", status: "not-fixed" }]);
+  assert.equal(stray.next?.kind, "repair");
+  // The owner's retry is a new request: a fresh budget, the same rounds.
+  const retried = retryDelivery(d, "main").delivery;
+  assert.equal(retried.repairs, 0);
+  assert.equal(retried.maxRepairs, repairBudget);
+  assert.deepEqual(retried.rounds, d.rounds);
+
+  // A blocker reported not fixed stops, even with fewer blockers.
+  const notFixed = review(
+    repaired(review(fresh, ["F1", "F2"]).delivery),
+    ["F2"],
+    [
+      { id: "F1", status: "fixed" },
+      { id: "F2", status: "not-fixed" },
+    ],
+  );
+  assert.equal(notFixed.next, undefined);
+  assert.match(
+    notFixed.delivery.error!,
+    /reported F2 not fixed by the last repair\./,
+  );
+  // As many blockers as the round before stops too.
+  const same = review(
+    repaired(review(fresh, ["F1"]).delivery),
+    ["F2"],
+    fixed(["F1"]),
+  );
+  assert.equal(same.next, undefined);
+  assert.match(
+    same.delivery.error!,
+    /found 1 blocking issue, no fewer than the round before\./,
+  );
+  // After a passing round (then main moved or PR feedback came), the cycle starts afresh.
+  const passed = delivery({
+    maxRepairs: repairBudget,
+    rounds: withRound(
+      [],
+      { reviewExecutionId: "r", revision: a },
+      { passed: true, findings: [], items: [] },
+    ),
+  });
+  assert.equal(review(passed, ["F1"]).next?.kind, "repair");
 });
 
 test("every repair of review findings also fixes the same defect in sibling code paths", () => {
