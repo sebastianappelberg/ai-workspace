@@ -39,7 +39,11 @@ function setup() {
     store = domain.store;
   store.put("settings", {
     ...store.require("settings", "settings"),
-    providers: { codex: { ...model, harness: "codex" }, claude: model },
+    providers: {
+      codex: { ...model, harness: "codex" },
+      claude: model,
+      antigravity: { ...model, harness: "antigravity" },
+    },
     review: model,
     capacity: 16,
   });

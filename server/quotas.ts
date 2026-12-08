@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync } from "node:fs";
+import { harnessIds } from "../shared/harnesses.ts";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
@@ -16,7 +17,7 @@ const quotaWindowSchema = z.object({
   resetsAt: z.string().datetime().optional(),
 });
 export const quotaReportSchema = z.object({
-  provider: z.enum(["codex", "claude"]),
+  provider: z.enum(harnessIds),
   buckets: z
     .array(
       z.object({
@@ -148,19 +149,23 @@ finally:
  except subprocess.TimeoutExpired: p.kill(); p.wait()
 `;
 
-export async function readCodexQuota(
+/** Runs a probe in the image with a harness's shared login, in a trusted
+ * probe home of its own. */
+async function subscriptionProbe(
   config: WorkerConfig,
-  runner = command,
-): Promise<QuotaReport> {
-  const root = resolve(config.root, "quota-probes", "codex"),
+  harness: QuotaReport["provider"],
+  args: string[],
+  runner: typeof command,
+) {
+  const root = resolve(config.root, "quota-probes", harness),
     home = resolve(root, "home"),
     empty = resolve(root, "empty");
   mkdirSync(home, { recursive: true, mode: 0o700 });
   mkdirSync(empty, { recursive: true, mode: 0o700 });
   const container = subscriptionContainer(config, home);
-  const result = await runWithCredentials(
+  return runWithCredentials(
     config,
-    "codex",
+    harness,
     home,
     async () => {
       const result = await runner(
@@ -173,13 +178,11 @@ export async function readCodexQuota(
           ...container.labels,
           ...isolationArgs(empty, home, empty, false),
           config.image,
-          "python3",
-          "-c",
-          quotaProbe,
+          ...args,
         ],
         { timeout: 30_000 },
       );
-      if (result.timedOut) throw new Error("Codex quota timed out");
+      if (result.timedOut) throw new Error(`${harness} quota timed out`);
       return result;
     },
     {
@@ -187,13 +190,107 @@ export async function readCodexQuota(
       stopContainer: (name) => stopSubscriptionContainer(name, runner),
       stop: () => stopSubscriptionContainer(container.name, runner),
       report: (outcome) =>
-        console.log(`Subscription quota · codex · ${outcome}`),
+        console.log(`Subscription quota · ${harness} · ${outcome}`),
     },
+  );
+}
+
+export async function readCodexQuota(
+  config: WorkerConfig,
+  runner = command,
+): Promise<QuotaReport> {
+  const result = await subscriptionProbe(
+    config,
+    "codex",
+    ["python3", "-c", quotaProbe],
+    runner,
   );
   if (result.code) throw new Error("Codex quota is unavailable");
   const buckets = parseCodexQuota(JSON.parse(result.stdout));
   if (!buckets.length) throw new Error("Codex did not report quota windows");
   return { provider: "codex", buckets, checkedAt: new Date().toISOString() };
+}
+
+const agyWindows: Record<string, number> = {
+  hourly: 60,
+  daily: 1440,
+  weekly: 10080,
+  monthly: 43200,
+};
+/** `agy usage --json`: groups of models sharing limits, each with buckets
+ * that report the fraction remaining and when it resets. */
+export function parseAgyQuota(value: unknown): QuotaReport["buckets"] {
+  const groups = (value as any)?.command?.data?.groups;
+  if (!Array.isArray(groups)) return [];
+  return groups
+    .flatMap((group: any) =>
+      (Array.isArray(group?.buckets) ? group.buckets : []).map(
+        (bucket: any) => ({ group, bucket }),
+      ),
+    )
+    .slice(0, 20)
+    .flatMap(({ group, bucket }) => {
+      const remaining = bucket?.remaining_fraction;
+      const resetsAt =
+        typeof bucket?.reset_time === "string"
+          ? Date.parse(bucket.reset_time)
+          : NaN;
+      const window = quotaWindowSchema.safeParse({
+        usedPercent:
+          typeof remaining === "number"
+            ? Math.round((1 - remaining) * 1000) / 10
+            : undefined,
+        windowMinutes: agyWindows[bucket?.window],
+        resetsAt: Number.isFinite(resetsAt)
+          ? new Date(resetsAt).toISOString()
+          : undefined,
+      });
+      if (
+        !window.success ||
+        typeof bucket.id !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,100}$/.test(bucket.id)
+      )
+        return [];
+      const name = [group?.name, bucket?.name]
+        .filter((part) => typeof part === "string" && part)
+        .join(" · ");
+      return [
+        {
+          id: bucket.id,
+          ...(name && { name: name.slice(0, 100) }),
+          windows: [window.data],
+        },
+      ];
+    });
+}
+
+// `agy usage` starts no inference. A refresh it makes is adopted like a run's:
+// agy's refresh token does not rotate.
+export async function readAgyQuota(
+  config: WorkerConfig,
+  runner = command,
+): Promise<QuotaReport> {
+  const result = await subscriptionProbe(
+    config,
+    "antigravity",
+    ["agy", "usage", "--json"],
+    runner,
+  );
+  if (result.code) throw new Error("Antigravity quota is unavailable");
+  let report: unknown;
+  try {
+    report = JSON.parse(result.stdout);
+  } catch {
+    throw new Error("Antigravity returned an unreadable quota report");
+  }
+  const buckets = parseAgyQuota(report);
+  if (!buckets.length)
+    throw new Error("Antigravity did not report quota windows");
+  return {
+    provider: "antigravity",
+    buckets,
+    checkedAt: new Date().toISOString(),
+  };
 }
 
 const claudeWindows = [

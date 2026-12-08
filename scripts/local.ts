@@ -20,10 +20,12 @@ import {
 } from "../server/local.ts";
 import {
   agentRevision,
-  latestVersions,
+  latestReleases,
+  releaseBuildArgs,
   verifyAdapters,
 } from "../server/harnesses.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import { harnessIds, harnessInfo, isHarness } from "../shared/harnesses.ts";
 import { command } from "../server/execution.ts";
 import { killChild, serviceStopGraceMs } from "../server/child-process.ts";
 import { recordWorkerExit } from "../server/worker-health.ts";
@@ -747,19 +749,16 @@ try {
     process.exitCode = checks.some((c) => c.required && !c.ok) ? 1 : 0;
   } else if (action === "image") {
     // The worker keeps this image current; this builds it immediately.
-    const versions = await latestVersions();
+    const releases = await latestReleases();
     console.log(
-      `Building Codex ${versions.codex} and Claude Code ${versions.claude}…`,
+      `Building ${harnessIds.map((id) => `${harnessInfo[id].product} ${releases[id].version}`).join(", ")}…`,
     );
     await foreground("docker", [
       "build",
       "--pull",
       "-f",
       "deploy/agent.Dockerfile",
-      "--build-arg",
-      `CODEX_VERSION=${versions.codex}`,
-      "--build-arg",
-      `CLAUDE_VERSION=${versions.claude}`,
+      ...releaseBuildArgs(releases),
       "--build-arg",
       `AGENT_REVISION=${agentRevision("deploy/agent.Dockerfile")}`,
       "-t",
@@ -769,9 +768,9 @@ try {
     await verifyAdapters(config.image);
   } else if (action === "login") {
     const provider = process.argv[3];
-    if (provider !== "codex" && provider !== "claude")
+    if (!isHarness(provider))
       throw new Error(
-        "Use npm run local:login -- codex or npm run local:login -- claude.",
+        `Use ${harnessIds.map((id) => `npm run local:login -- ${id}`).join(" or ")}.`,
       );
     console.log(
       "Complete subscription login using the URL shown by the CLI. Login mounts only .local/login, with no project files or infrastructure credentials.",

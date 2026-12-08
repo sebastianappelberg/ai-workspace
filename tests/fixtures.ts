@@ -1,6 +1,7 @@
 // What most application and domain tests start from.
 import type { Config } from "../server/auth.ts";
 import type { Store } from "../server/store.ts";
+import type { Provider } from "../shared/types.ts";
 import type { TestContext } from "node:test";
 
 /** Fixtures own their databases until this test ends, including on failure. */
@@ -20,7 +21,7 @@ export const config: Config = {
   workerToken: "worker-test-secret",
   dataDir: "/tmp/test",
 };
-export const model = (harness: "codex" | "claude" = "codex") => ({
+export const model = (harness: Provider = "codex") => ({
   harness,
   model: "test-model",
   effort: "high" as const,
@@ -29,7 +30,11 @@ export const model = (harness: "codex" | "claude" = "codex") => ({
 export function configured(store: Store) {
   store.put("settings", {
     ...store.require("settings", "settings"),
-    providers: { codex: model("codex"), claude: model("claude") },
+    providers: {
+      codex: model("codex"),
+      claude: model("claude"),
+      antigravity: model("antigravity"),
+    },
     review: model(),
     automation: model(),
   });

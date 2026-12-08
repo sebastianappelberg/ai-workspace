@@ -1147,6 +1147,7 @@ test("new sessions start with the model of the configured default provider", asy
     providers: {
       codex: model("codex"),
       claude: { ...model("claude"), model: "opus" },
+      antigravity: model("antigravity"),
     },
   });
   const settings = store.require("settings", "settings");

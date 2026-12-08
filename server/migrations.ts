@@ -84,6 +84,19 @@ export const migrations: Migration[] = [
       }),
     }));
   },
+  // 19: Antigravity joins the harnesses. Settings get its provider default,
+  // with no model yet, so the catalog's preferred model fills it in.
+  (store) => {
+    const settings = store.get("settings", "settings");
+    if (settings?.providers && !settings.providers.antigravity)
+      store.put("settings", {
+        ...settings,
+        providers: {
+          ...settings.providers,
+          antigravity: { harness: "antigravity", model: "", effort: "high" },
+        },
+      });
+  },
 ];
 
 /**

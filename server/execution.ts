@@ -19,6 +19,13 @@ import {
 import { dirname, resolve, relative, sep } from "node:path";
 import { pipeline } from "node:stream";
 import type { Provider } from "../shared/types.ts";
+import { isHarness, perHarness } from "../shared/harnesses.ts";
+import {
+  harnesses,
+  harnessEnvArgs,
+  type Auth,
+  type RunSpec,
+} from "./harness/index.ts";
 export interface WorkerConfig {
   root: string;
   repositoryRoot: string;
@@ -27,6 +34,7 @@ export interface WorkerConfig {
   containerPidsLimit?: number;
   codexAuthFile?: string;
   claudeCredentialsFile?: string;
+  agyCredentialsFile?: string;
   deliveryToken?: string;
   /** Where runtime ports are published when the engine is remote; loopback otherwise. */
   publishHost?: string;
@@ -180,7 +188,6 @@ function credentialPath(home: string, file: string): string {
   }
   return path;
 }
-type Auth = Record<string, any>;
 const readAuth = (path: string, owned = true): Auth | undefined => {
   try {
     // Run homes are agent-writable; never follow a link out of one.
@@ -221,72 +228,25 @@ function readRunningAuth(home: string, file: string): Auth | undefined {
     for (const fd of opened.reverse()) closeSync(fd);
   }
 }
-// The unverified `exp` claim of a JWT access token, used only to time refreshes.
-function tokenExpiry(token: unknown): number {
-  try {
-    const exp = JSON.parse(
-      Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"),
-    ).exp;
-    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
-  } catch {
-    return 0;
-  }
-}
 // Expiry is a plausibility check, not an ordering of logins. Refresh writeback
-// must belong to the exact shared login supplied to that invocation.
-const subscriptions = {
-  codex: {
-    file: ".codex/auth.json",
-    source: (config: WorkerConfig) => config.codexAuthFile,
-    missing: "CODEX_AUTH_FILE must point to a subscription login",
-    valid: (auth: Auth) =>
-      !auth.OPENAI_API_KEY &&
-      typeof auth.tokens?.access_token === "string" &&
-      !!auth.tokens.access_token,
-    invalid:
-      "Only Codex subscription authentication is supported; no paid API fallback",
-    forHome: (auth: Auth) => ({
-      auth_mode: "chatgpt",
-      tokens: auth.tokens,
-      last_refresh: auth.last_refresh,
-    }),
-    refreshedAt: (auth: Auth) => Date.parse(auth.last_refresh) || 0,
-    expiresAt: (auth: Auth) => tokenExpiry(auth.tokens?.access_token),
-    sameAccount: (a: Auth, b: Auth) =>
-      a.tokens?.account_id === b.tokens?.account_id,
-    horizon: 5 * 60_000,
-  },
-  claude: {
-    file: ".claude/.credentials.json",
-    source: (config: WorkerConfig) => config.claudeCredentialsFile,
-    missing: "CLAUDE_CREDENTIALS_FILE must point to a subscription login",
-    valid: (auth: Auth) =>
-      typeof auth.claudeAiOauth?.accessToken === "string" &&
-      !!auth.claudeAiOauth.accessToken,
-    invalid:
-      "Only Claude subscription authentication is supported; no paid API fallback",
-    forHome: (auth: Auth) => ({ claudeAiOauth: auth.claudeAiOauth }),
-    refreshedAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
-    expiresAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
-    sameAccount: (a: Auth, b: Auth) =>
-      !a.claudeAiOauth?.accountUuid ||
-      a.claudeAiOauth.accountUuid === b.claudeAiOauth?.accountUuid,
-    horizon: 2 * 24 * 60 * 60_000,
-  },
-};
+// must belong to the exact shared login supplied to that invocation. Each
+// harness's rule is in its adapter (server/harness/).
+const subscriptions = perHarness((id) => {
+  const rule = harnesses[id].credentials;
+  return {
+    ...rule,
+    source: (config: WorkerConfig): string | undefined =>
+      config[rule.configKey],
+  };
+});
 function plausibleRefresh(harness: Provider, login: Auth, refreshed: Auth) {
   const subscription = subscriptions[harness];
   const at = subscription.refreshedAt(refreshed);
   return (
     Number.isFinite(at) &&
     at > 0 &&
-    !(harness === "claude" && at <= Date.now()) &&
     at <= Date.now() + subscription.horizon &&
-    !(
-      harness === "claude" &&
-      (typeof refreshed.claudeAiOauth?.refreshToken !== "string" ||
-        !refreshed.claudeAiOauth.refreshToken)
-    ) &&
+    (subscription.plausible?.(refreshed, at) ?? true) &&
     subscription.sameAccount(login, refreshed)
   );
 }
@@ -356,7 +316,7 @@ function readReceipt(file: string): Receipt | undefined {
   if (value.version !== 1 && value.version !== 2)
     throw new Error("Unsupported subscription receipt version");
   if (
-    !["claude", "codex"].includes(value.harness) ||
+    !isHarness(value.harness) ||
     typeof value.home !== "string" ||
     typeof value.source !== "string" ||
     (value.container !== undefined &&
@@ -839,24 +799,13 @@ export function loginContainerArgs(
     "/tmp:rw,noexec,nosuid,nodev,size=256m",
     "-e",
     "HOME=/home/agent",
-    "-e",
-    "CODEX_HOME=/home/agent/.codex",
-    "-e",
-    "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+    ...harnessEnvArgs(),
     "--mount",
     `type=bind,src=${home},dst=/home/agent`,
     "-w",
     "/home/agent",
     image,
-    ...(provider === "codex"
-      ? [
-          "codex",
-          "login",
-          "--device-auth",
-          "-c",
-          'cli_auth_credentials_store="file"',
-        ]
-      : ["claude", "auth", "login", "--claudeai"]),
+    ...harnesses[provider].login.command,
   ];
 }
 export function discardHomeCredentials(harness: Provider, home: string) {
@@ -961,10 +910,7 @@ export function isolationArgs(
     "--network=bridge",
     "-e",
     "HOME=/home/agent",
-    "-e",
-    "CODEX_HOME=/home/agent/.codex",
-    "-e",
-    "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+    ...harnessEnvArgs(),
     "--mount",
     `type=bind,src=${directory},dst=/repo${writable ? "" : ",readonly"}`,
     "--mount",
@@ -978,67 +924,11 @@ export function isolationArgs(
 // Agent and review containers mount the project-writable toolchains cache, and
 // repository code runs in them. The harness and its interpreter therefore
 // start from the image's read-only paths and are never looked up on PATH.
-export const harnessCommands: Record<Provider, string[]> = {
-  codex: ["/usr/local/bin/node", "/usr/local/bin/codex"],
-  claude: ["/usr/local/bin/claude"],
-};
+export const harnessCommands = perHarness((id) => harnesses[id].command);
 export function harnessArgs(
-  run: {
-    harness: Provider;
-    model: string;
-    effort: string;
-    sessionId?: string;
-    instructionsFile?: string;
-  },
+  run: RunSpec & { harness: Provider },
   prompt: string,
 ): string[] {
-  if (run.harness === "codex")
-    return [
-      ...harnessCommands.codex,
-      "exec",
-      ...(run.sessionId ? ["resume", run.sessionId] : []),
-      "--ignore-user-config",
-      "--ignore-rules",
-      "--dangerously-bypass-approvals-and-sandbox",
-      "--json",
-      "--model",
-      run.model,
-      "-c",
-      `model_reasoning_effort=${JSON.stringify(run.effort)}`,
-      "-c",
-      "features.multi_agent=false",
-      prompt,
-    ];
-  return [
-    ...harnessCommands.claude,
-    "-p",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-    "--include-partial-messages",
-    "--model",
-    run.model,
-    "--effort",
-    run.effort,
-    "--dangerously-skip-permissions",
-    "--strict-mcp-config",
-    "--mcp-config",
-    '{"mcpServers":{}}',
-    "--setting-sources",
-    "",
-    "--disable-slash-commands",
-    "--disallowedTools",
-    "Agent,Task",
-    ...(run.instructionsFile
-      ? [
-          "--append-system-prompt-file",
-          run.instructionsFile,
-          "--system-prompt-snapshot",
-          "off",
-        ]
-      : []),
-    ...(run.sessionId ? ["--resume", run.sessionId] : []),
-    "--",
-    prompt,
-  ];
+  const adapter = harnesses[run.harness];
+  return [...adapter.command, ...adapter.args(run, prompt)];
 }

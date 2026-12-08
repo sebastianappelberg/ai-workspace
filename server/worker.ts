@@ -5,11 +5,12 @@
 // titles and deliveries current. Work state lives in the application; a
 // restarted worker continues from it.
 import { setTimeout as delay } from "node:timers/promises";
+import { harnessIds, harnessInfo, perHarness } from "../shared/harnesses.ts";
 import { createServer } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Runtime, hash, type RuntimeState } from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
@@ -44,6 +45,7 @@ import { generateTitle } from "./titles.ts";
 import {
   readClaudeQuota,
   readCodexQuota,
+  readAgyQuota,
   quotaFailureMessage,
 } from "./quotas.ts";
 import { createAppClient } from "./app-client.ts";
@@ -81,6 +83,11 @@ const config: WorkerConfig = {
   ),
   codexAuthFile: process.env.CODEX_AUTH_FILE,
   claudeCredentialsFile: process.env.CLAUDE_CREDENTIALS_FILE,
+  // Installations from before Antigravity keep its login beside Codex's.
+  agyCredentialsFile:
+    process.env.AGY_CREDENTIALS_FILE ||
+    (process.env.CODEX_AUTH_FILE &&
+      resolve(dirname(process.env.CODEX_AUTH_FILE), "agy-credentials.json")),
   deliveryToken: process.env.DELIVERY_TOKEN,
   publishHost: process.env.PUBLISH_HOST || undefined,
   previewPorts: process.env.PREVIEW_PORTS
@@ -217,7 +224,7 @@ http.post("/logins", async (c) => {
   const b = z
     .object({
       action: z.enum(["start", "input", "cancel"]),
-      harness: z.enum(["codex", "claude"]),
+      harness: z.enum(harnessIds),
       code: z.string().trim().regex(loginCodeSchemaPattern).optional(),
     })
     .parse(await c.req.json());
@@ -331,6 +338,10 @@ function refreshQuota() {
       ...(config.claudeCredentialsFile
         ? [["claude", readClaudeQuota] as const]
         : []),
+      // Antigravity's quota needs its login; without one there is nothing to ask.
+      ...(credentialGeneration(config, "antigravity")
+        ? [["antigravity", readAgyQuota] as const]
+        : []),
     ].map(([provider, read]) => {
       const started = Date.now();
       return read(config)
@@ -386,7 +397,9 @@ function nameSessions() {
 }
 /** Reports what the harnesses in the agent image offer the signed-in subscriptions. */
 function reportCatalogs() {
-  return harnessCatalogs(config)
+  return harnessCatalogs(config, undefined, (harness, e) =>
+    console.error(`Provider catalog · ${harness}: ${redact(String(e))}`),
+  )
     .then((v) => {
       codexModels = v.find((c) => c.harness === "codex")?.models || [];
       return app("harnesses", v);
@@ -432,7 +445,7 @@ function maintainAgentImage() {
       };
       if (updated) {
         console.log(
-          `Agent image updated to Codex ${versions.codex} and Claude Code ${versions.claude}.`,
+          `Agent image updated to ${harnessIds.map((id) => `${harnessInfo[id].product} ${versions[id]}`).join(" and ")}.`,
         );
         agentPath = undefined;
         await reportCatalogs();
@@ -460,10 +473,7 @@ const status = (value: "ready" | "draining" | "stopping") =>
       storage,
       resources,
       // Whether each subscription has a login of the right format; never its contents.
-      subscriptions: {
-        codex: !!credentialGeneration(config, "codex"),
-        claude: !!credentialGeneration(config, "claude"),
-      },
+      subscriptions: perHarness((id) => !!credentialGeneration(config, id)),
       agentImage,
       activeLogins: logins.states().map((s) => s.harness),
       logins: logins.latest(),

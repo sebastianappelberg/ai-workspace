@@ -1,4 +1,4 @@
-// Runs the selected native harness (Codex or Claude) once in an agent
+// Runs the selected native harness once in an agent
 // container: the turn itself, or a fix round continuing the same conversation.
 // This is the only place the model is invoked.
 import { spawn } from "node:child_process";
@@ -12,11 +12,9 @@ import {
   stopSubscriptionContainer,
   type WorkerConfig,
 } from "./execution.ts";
+import { harnesses, harnessEnvArgs } from "./harness/index.ts";
 import {
-  activityEvents,
-  claudeConversation,
-  codexConversation,
-  codexRolloutUsage,
+  activityReader,
   parseProvider,
   preInferenceAuthFailure,
   progressEvent,
@@ -28,6 +26,7 @@ import { redact } from "../contract/redact.ts";
 import { repositoryInstructions } from "./repository-instructions.ts";
 import { formatTokens, usageLine } from "../shared/usage.ts";
 import type {
+  Provider,
   EnvironmentDefinition,
   ExecutionContext,
   Job,
@@ -77,22 +76,13 @@ export interface HarnessOptions {
 }
 
 /** A native conversation's log in an agent home. */
-function harnessLog(
-  home: string,
-  harness: "codex" | "claude",
-  id: string | undefined,
-) {
-  const root =
-    harness === "codex"
-      ? resolve(home, ".codex", "sessions")
-      : resolve(home, ".claude", "projects");
+function harnessLog(home: string, harness: Provider, id: string | undefined) {
+  const conversation = harnesses[harness].conversation;
+  const root = resolve(home, ...conversation.root);
   if (!id || !existsSync(root)) return;
   try {
     const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(
-      (f) =>
-        harness === "codex"
-          ? f.endsWith(`-${id}.jsonl`)
-          : f === `${id}.jsonl` || f.endsWith(`/${id}.jsonl`),
+      (f) => conversation.matches(f, id),
     );
     return file ? readFileSync(resolve(root, file)) : undefined;
   } catch (error) {
@@ -110,7 +100,8 @@ export async function runHarness(
   const id = o.job.session.id;
   // Claude's empty setting sources also turn off project memory. Supply only
   // bounded text, without enabling repository hooks, plugins or settings.
-  if (e.harness === "claude")
+  const adapter = harnesses[e.harness];
+  if (adapter.instructionsFile)
     writeFileSync(
       resolve(o.context, "repository-instructions.md"),
       repositoryInstructions(o.checkout.repo),
@@ -166,10 +157,7 @@ export async function runHarness(
           : ["--add-host", "host.docker.internal:host-gateway"]),
         "-e",
         "HOME=/home/agent",
-        "-e",
-        "CODEX_HOME=/home/agent/.codex",
-        "-e",
-        "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+        ...harnessEnvArgs(),
         ...(await o.runtime.cacheArgs(o.job.project.id, o.definition.caches)),
         ...o.agentPath,
         ...Object.entries(o.definition.variables).flatMap(([key, value]) => [
@@ -195,7 +183,7 @@ export async function runHarness(
           {
             ...e,
             sessionId: native,
-            ...(e.harness === "claude"
+            ...(adapter.instructionsFile
               ? { instructionsFile: "/context/repository-instructions.md" }
               : {}),
           },
@@ -207,6 +195,7 @@ export async function runHarness(
       let log = "",
         lineBuffer = "";
       const meter = new UsageMeter(e.harness);
+      const activityEvents = activityReader(e.harness);
       o.record({
         kind: "event",
         title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
@@ -227,7 +216,7 @@ export async function runHarness(
           lineBuffer = lines.pop() || "";
           for (const line of lines) {
             meter.line(line);
-            for (const entry of activityEvents(e.harness, line)) {
+            for (const entry of activityEvents(line)) {
               if (
                 !firstActivity &&
                 ["thinking", "tool", "message"].includes(entry.kind)
@@ -251,7 +240,7 @@ export async function runHarness(
             }
             if (p.reply !== undefined) {
               latestReply = (
-                e.harness !== "claude"
+                adapter.stream.reply === "replace"
                   ? p.reply
                   : latestReply
                     ? latestReply + p.reply
@@ -274,8 +263,7 @@ export async function runHarness(
         });
         child.on("close", (code) => {
           meter.line(lineBuffer);
-          for (const entry of activityEvents(e.harness, lineBuffer))
-            o.record(entry);
+          for (const entry of activityEvents(lineBuffer)) o.record(entry);
           o.record({
             kind: "event",
             title: `Harness exited with code ${code}`,
@@ -310,20 +298,20 @@ export async function runHarness(
   // A different conversation than the one resumed has no earlier part here.
   const start = !native || result.nativeId === native ? logBefore?.length : 0;
   // Codex reports the thread's running total; its rollout separates this run.
-  if (e.harness === "codex")
+  const runUsage = adapter.conversation.runUsage;
+  if (runUsage)
     usage =
       (logAfter &&
         start !== undefined &&
-        codexRolloutUsage(
+        runUsage(
           logAfter.subarray(0, start).toString("utf8"),
           logAfter.subarray(start).toString("utf8"),
         )) ||
       (native ? undefined : usage);
-  if (logAfter && o.measured)
+  const measure = adapter.conversation.measure;
+  if (logAfter && o.measured && measure)
     try {
-      const conversation = (
-        e.harness === "codex" ? codexConversation : claudeConversation
-      )(logAfter.toString("utf8"), start ?? 0);
+      const conversation = measure(logAfter.toString("utf8"), start ?? 0);
       const now = conversation.compaction;
       if (now)
         o.record({

@@ -66,6 +66,7 @@ import type {
   MainContext,
   Job,
   Project,
+  Provider,
   TokenUsage,
 } from "../shared/types.ts";
 
@@ -884,7 +885,7 @@ export function turnMain(
 
 export function savedProviderRun(
   state: TurnState,
-  e: { harness: "codex" | "claude"; kind: Job["execution"]["kind"] },
+  e: { harness: Provider; kind: Job["execution"]["kind"] },
   revision: string,
 ): ProviderResult | undefined {
   const provider = state.provider;
@@ -950,7 +951,7 @@ export function limitRetry(
 /** A completed provider run is durable before checks; recovery never repeats it. */
 function saveProvider(
   turn: TurnRecorder,
-  harness: "codex" | "claude",
+  harness: Provider,
   revision: string,
   parsed: ProviderResult,
   fullBar = false,

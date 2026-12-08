@@ -2,6 +2,7 @@
 // writes go through the same owner actions as the UI, are recorded with their
 // inverse so the owner can undo them, and never reach the Workspace itself.
 import { z } from "zod";
+import { harnessIds, perHarness } from "../shared/harnesses.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
 import { Domain, ensure, redact, redactArtifact } from "./domain.ts";
@@ -351,12 +352,9 @@ export function createWorkspace(
     .strict();
   const settingsUpdate = z
     .object({
-      defaultProvider: z.enum(["codex", "claude"]).optional(),
+      defaultProvider: z.enum(harnessIds).optional(),
       providers: z
-        .object({
-          codex: modelSchema.optional(),
-          claude: modelSchema.optional(),
-        })
+        .object(perHarness(() => modelSchema.optional()))
         .strict()
         .optional(),
       review: modelSchema.optional(),

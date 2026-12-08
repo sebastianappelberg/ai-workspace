@@ -148,6 +148,7 @@ EXECUTION_DIR=/var/lib/workspace-executions/workbench
 REPOSITORY_ROOT=/var/lib/workspace-repositories
 CODEX_AUTH_FILE=/var/lib/workspace-worker/login/codex-auth.json
 CLAUDE_CREDENTIALS_FILE=/var/lib/workspace-worker/login/claude-credentials.json
+AGY_CREDENTIALS_FILE=/var/lib/workspace-worker/login/agy-credentials.json
 AGENT_IMAGE=workspace-agent:local
 EOF
     mv -f /etc/ai-workspace/worker.env.next /etc/ai-workspace/worker.env
@@ -184,17 +185,28 @@ EOF
 
 # The worker keeps the agent image current; the first one is built now.
 if ! docker image inspect workspace-agent:local >/dev/null 2>&1; then
-    versions=$(python3 - <<'PY'
-import json, urllib.request
+    versions=$(python3 - "$(uname -m)" <<'PY'
+import json, sys, urllib.request
 for name in ("@openai/codex", "@anthropic-ai/claude-code"):
     url = "https://registry.npmjs.org/" + name.replace("/", "%2f") + "/latest"
     print(json.load(urllib.request.urlopen(url, timeout=30))["version"])
+# The Antigravity CLI's release, from Google's update manifest; see server/harness/antigravity.ts.
+platform = {"x86_64": "linux_amd64", "aarch64": "linux_arm64"}.get(sys.argv[1])
+# Without it the image has no agy yet; the worker adds it on its next update.
+try:
+    manifest = json.load(urllib.request.urlopen("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/%s.json" % platform, timeout=30))
+except Exception:
+    manifest = {}
+for key in ("version", "url", "sha512"):
+    print(manifest.get(key, ""))
 PY
 )
     codex_version=$(sed -n 1p <<< "$versions")
     claude_version=$(sed -n 2p <<< "$versions")
     docker build --pull -f "$source_repo/deploy/agent.Dockerfile" \
         --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" \
+        --build-arg "AGY_VERSION=$(sed -n 3p <<< "$versions")" --build-arg "AGY_URL=$(sed -n 4p <<< "$versions")" \
+        --build-arg "AGY_SHA512=$(sed -n 5p <<< "$versions")" \
         --build-arg "AGENT_REVISION=$(sha256sum "$source_repo/deploy/agent.Dockerfile" | cut -c1-12)" \
         -t workspace-agent:local "$source_repo/deploy"
 fi

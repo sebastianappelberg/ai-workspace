@@ -14,13 +14,12 @@ import {
   type WorkerConfig,
 } from "./execution.ts";
 import { DomainError, redact } from "./domain.ts";
+import { harnessInfo, perHarness } from "../shared/harnesses.ts";
+import { harnesses } from "./harness/index.ts";
 
 const ansi = /\x1b\[[0-9;?]*[A-Za-z]/g;
 // Only the providers' own pages are relayed to the owner.
-const hosts: Record<Provider, string[]> = {
-  codex: ["openai.com", "chatgpt.com"],
-  claude: ["claude.com", "claude.ai", "anthropic.com"],
-};
+const hosts = perHarness((id) => harnesses[id].login.hosts);
 const trusted = (harness: Provider, address: string) => {
   try {
     const url = new URL(address);
@@ -43,11 +42,7 @@ export function loginPrompt(
   for (const [address] of text.matchAll(/https:\/\/[^\s"'<>]+/g)) {
     // A prompt the application would refuse is never kept or relayed.
     if (address.length > 2000 || !trusted(harness, address)) continue;
-    if (harness === "claude") return { url: address, needsCode: true };
-    const code = /\b[A-Z0-9]{4,40}-[A-Z0-9]{4,40}\b/.exec(
-      text.slice(text.indexOf(address) + address.length),
-    )?.[0];
-    return code ? { url: address, userCode: code } : undefined;
+    return harnesses[harness].login.prompt(text, address);
   }
 }
 // Claude prints its failure on the line of its own prompt.
@@ -121,13 +116,10 @@ export function harnessLogins(
     return entry;
   }
   function start(harness: Provider) {
-    if (
-      harness === "codex"
-        ? !config.codexAuthFile
-        : !config.claudeCredentialsFile
-    )
+    const credentials = harnesses[harness].credentials;
+    if (!config[credentials.configKey])
       throw new DomainError(
-        `Set ${harness === "codex" ? "CODEX_AUTH_FILE" : "CLAUDE_CREDENTIALS_FILE"} for the worker to sign in to ${harness === "codex" ? "Codex" : "Claude"}`,
+        `Set ${credentials.setting} for the worker to sign in to ${harnessInfo[harness].name}`,
         409,
       );
     const previous = active.get(harness);
@@ -139,7 +131,10 @@ export function harnessLogins(
       if (name.startsWith(`${harness}-`) && !previous?.home.endsWith(name))
         rmSync(resolve(root, name), { recursive: true, force: true });
     const home = resolve(root, `${harness}-${id}`);
-    mkdirSync(resolve(home, `.${harness}`), { recursive: true, mode: 0o700 });
+    mkdirSync(resolve(home, harnesses[harness].homeDir), {
+      recursive: true,
+      mode: 0o700,
+    });
     const name = `workbench-login-${config.scope}-${harness}-${id}`;
     const child = spawn(
       "docker",

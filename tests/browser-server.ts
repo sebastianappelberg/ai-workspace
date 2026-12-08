@@ -42,6 +42,11 @@ store.put("settings", {
   providers: {
     codex: { harness: "codex", model: "fixture-codex", effort: "high" },
     claude: { harness: "claude", model: "fixture-claude", effort: "high" },
+    antigravity: {
+      harness: "antigravity",
+      model: "fixture-antigravity",
+      effort: "high",
+    },
   },
   review: { harness: "claude", model: "fixture-review", effort: "high" },
   automation: { harness: "codex", model: "fixture-codex", effort: "high" },
@@ -274,11 +279,17 @@ const gateway: Gateway = {
               url: "https://claude.com/cai/oauth/authorize?fixture=1",
               needsCode: true,
             }
-          : {
-              status: "awaiting_user",
-              url: "https://auth.openai.com/codex/device",
-              userCode: "WXYZ-12345",
-            },
+          : harness === "antigravity"
+            ? {
+                status: "awaiting_user",
+                url: "https://accounts.google.com/o/oauth2/auth?fixture=1",
+                needsCode: true,
+              }
+            : {
+                status: "awaiting_user",
+                url: "https://auth.openai.com/codex/device",
+                userCode: "WXYZ-12345",
+              },
       );
       return { harness, status: "starting", at: at() };
     }

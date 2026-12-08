@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { harnessIds } from "../shared/harnesses.ts";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { setCookie } from "hono/cookie";
@@ -1467,7 +1468,7 @@ export function createApp(
     return c.json(workspace.ask(owner(c), b), 201);
   });
   const harnessParam = (c: any) =>
-    z.enum(["codex", "claude"]).parse(c.req.param("harness"));
+    z.enum(harnessIds).parse(c.req.param("harness"));
   const login = (input: Parameters<NonNullable<Gateway["login"]>>[0]) => {
     ensure(gateway.login, "Sign-in needs the agent worker", 503);
     return gateway.login!(input);

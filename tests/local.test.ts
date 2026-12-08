@@ -1,4 +1,5 @@
 import test from "node:test";
+import { harnessIds } from "../shared/harnesses.ts";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
@@ -48,7 +49,7 @@ test("local startup requires Docker and the image, while subscription setup can 
   const subscriptions = (await localChecks(config, run)).filter((check) =>
     check.name.endsWith("subscription"),
   );
-  assert.equal(subscriptions.length, 2);
+  assert.equal(subscriptions.length, harnessIds.length);
   for (const check of subscriptions) {
     assert.equal(check.ok, false);
     assert.match(check.detail, /Settings → Subscriptions/);

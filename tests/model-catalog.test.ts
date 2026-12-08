@@ -169,7 +169,15 @@ test("a failed agent image build reports its error and asks Docker to remove the
   const lease = "unable to lease content: lease does not exist: not found";
   const fetcher = (async (url: string) =>
     new Response(
-      JSON.stringify({ version: url.includes("codex") ? "1.0.0" : "2.0.0" }),
+      JSON.stringify(
+        url.includes("/manifests/")
+          ? {
+              version: "3.0.0",
+              url: "https://storage.googleapis.com/antigravity-public/agy.tar.gz",
+              sha512: "a".repeat(128),
+            }
+          : { version: url.includes("codex") ? "1.0.0" : "2.0.0" },
+      ),
     )) as unknown as typeof fetch;
   await assert.rejects(
     updateAgentImage(
@@ -187,4 +195,13 @@ test("a failed agent image build reports its error and asks Docker to remove the
   const build = calls.find((a) => a[0] === "build")!;
   // The legacy builder otherwise keeps the failed step's container.
   assert.ok(build.includes("--force-rm"), build.join(" "));
+  // Antigravity installs the manifest's download, checked against its sha512.
+  for (const arg of [
+    "CODEX_VERSION=1.0.0",
+    "CLAUDE_VERSION=2.0.0",
+    "AGY_VERSION=3.0.0",
+    "AGY_URL=https://storage.googleapis.com/antigravity-public/agy.tar.gz",
+    `AGY_SHA512=${"a".repeat(128)}`,
+  ])
+    assert.ok(build.includes(arg), arg);
 });

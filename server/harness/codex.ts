@@ -1,0 +1,460 @@
+// The Codex CLI (@openai/codex): a ChatGPT subscription, JSON events on stdout,
+// and conversation rollouts under ~/.codex/sessions.
+import type {
+  ConversationLog,
+  Effort,
+  HarnessModel,
+  TokenUsage,
+} from "../../shared/types.ts";
+import { efforts } from "../../shared/models.ts";
+import {
+  Tally,
+  contextRead,
+  count,
+  entries,
+  errorText,
+  firstLine,
+  npmRelease,
+  imageTokens,
+  pretty,
+  probeRun,
+  snippet,
+  textTokens,
+  toolSummary,
+  withRequests,
+  type ActivityEntry,
+  type Auth,
+  type HarnessAdapter,
+  type Tokens,
+  type Turn,
+} from "./common.ts";
+
+// Codex counts cached and cache-written tokens as part of input_tokens.
+export function codexTokens(u: any): Tokens {
+  const cacheRead = count(u?.cached_input_tokens),
+    cacheWrite = count(u?.cache_write_input_tokens);
+  return {
+    input: Math.max(0, count(u?.input_tokens) - cacheRead - cacheWrite),
+    cacheRead,
+    cacheWrite,
+    output: count(u?.output_tokens),
+    reasoning: count(u?.reasoning_output_tokens),
+  };
+}
+/**
+ * One run's usage from a Codex rollout file, given its content before the run
+ * ("" for a new thread) and what the run appended. Its token_count events carry
+ * the thread's running total and the latest request's usage; the run's share is
+ * its last total minus the last total before it.
+ */
+export function codexRolloutUsage(
+  before: string,
+  appended: string,
+): TokenUsage | undefined {
+  const counts = (text: string) =>
+    text.split("\n").flatMap((line) => {
+      try {
+        const e = JSON.parse(line);
+        const info =
+          e?.type === "event_msg" &&
+          e.payload?.type === "token_count" &&
+          e.payload.info;
+        return info?.total_token_usage ? [info] : [];
+      } catch {
+        return [];
+      }
+    });
+  const previous = counts(before).at(-1)?.total_token_usage;
+  let first: any, last: any;
+  const requests: Tokens[] = [];
+  for (const info of counts(appended)) {
+    // Rate-limit updates repeat the latest count without a new request.
+    if (last && JSON.stringify(last) === JSON.stringify(info.total_token_usage))
+      continue;
+    first ??= info.total_token_usage;
+    last = info.total_token_usage;
+    if (info.last_token_usage)
+      requests.push(codexTokens(info.last_token_usage));
+  }
+  if (!last) return;
+  const end = codexTokens(last);
+  // A thread whose total restarted on resume has nothing to subtract.
+  if (!previous || count(first.input_tokens) < count(previous.input_tokens))
+    return withRequests(end, requests);
+  const base = codexTokens(previous);
+  return withRequests(
+    Object.fromEntries(
+      Object.entries(end).map(([k, v]) => [
+        k,
+        Math.max(0, v - base[k as keyof Tokens]),
+      ]),
+    ) as Tokens,
+    requests,
+  );
+}
+/**
+ * What a Codex thread holds, from its rollout: the system prompt, the
+ * harness's own instructions, the workbench prompt, AGENTS.md, what each tool
+ * returned, the agent's tool calls, messages and carried reasoning. Tool
+ * definitions are not recorded. Sizes are estimates.
+ */
+export function codexConversation(
+  rollout: string,
+  start: number,
+): ConversationLog {
+  const tally = new Tally();
+  const calls = new Map<string, { name: string; label: string }>();
+  const item = (p: any, when: Turn) => {
+    const type = String(p?.type ?? "");
+    if (type === "message") {
+      const text = (Array.isArray(p.content) ? p.content : [])
+        .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+        .join("");
+      const name =
+        p.role === "assistant"
+          ? "Agent messages"
+          : p.role === "developer" || /^\s*<environment_context>/.test(text)
+            ? "Harness instructions"
+            : /^\s*(# AGENTS\.md|<user_instructions>)/.test(text)
+              ? "AGENTS.md"
+              : "Workbench instructions";
+      tally.add(name, when, textTokens(text));
+    } else if (/(^|_)call$/.test(type) && type !== "web_search_call") {
+      const input = String(
+        p.input ?? p.arguments ?? JSON.stringify(p.action ?? ""),
+      );
+      const command =
+        /"?cmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1] ??
+        /"?command"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input)?.[1] ??
+        input;
+      const name = contextRead(input)
+        ? "Context files"
+        : p.name === "apply_patch"
+          ? "File edits"
+          : /^(exec|shell|exec_command|local_shell|container\.exec)$/.test(
+                String(p.name ?? "local_shell"),
+              )
+            ? "Shell"
+            : String(p.name);
+      calls.set(String(p.call_id), {
+        name,
+        label: `${name}: ${snippet(command.replace(/\\n/g, " "))}`,
+      });
+      tally.add("Agent tool calls", when, textTokens(input));
+    } else if (type.endsWith("_call_output")) {
+      const call = calls.get(String(p.call_id));
+      const output = Array.isArray(p.output) ? p.output : [p.output];
+      const tokens = output.reduce(
+        (sum: number, o: any) =>
+          sum +
+          (o?.type === "input_image"
+            ? imageTokens
+            : textTokens(typeof o === "string" ? o : (o?.text ?? o))),
+        0,
+      );
+      tally.add(`${call?.name ?? "Tool"} results`, when, tokens, call?.label);
+    } else if (type === "reasoning")
+      tally.add(
+        "Reasoning",
+        when,
+        textTokens(p.encrypted_content ?? p.summary ?? ""),
+      );
+    else tally.add("Other", when, textTokens(p));
+  };
+  let lastPrompt: number | undefined;
+  for (const { e, when } of entries(rollout, start)) {
+    const p = e.payload;
+    if (e.type === "event_msg" && p?.type === "token_count")
+      lastPrompt = count(p.info?.last_token_usage?.input_tokens) || lastPrompt;
+    else if (e.type === "session_meta") {
+      const base = p?.base_instructions;
+      if (base) tally.system = textTokens(base.text ?? base);
+    } else if (e.type === "compacted") {
+      tally.compact(when, lastPrompt);
+      if (Array.isArray(p?.replacement_history))
+        for (const x of p.replacement_history) item(x, when);
+      else if (p?.message)
+        tally.add("Compaction summary", when, textTokens(p.message));
+    } else if (e.type === "response_item") item(p, when);
+  }
+  return tally.log();
+}
+
+function codexRefreshFailure(log: string, stderr: string): boolean {
+  if (
+    !/Failed to refresh token: Your access token could not be refreshed/i.test(
+      stderr,
+    )
+  )
+    return false;
+  let failed = false;
+  for (const line of log.split("\n")) {
+    if (!line.trim()) continue;
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!event || typeof event !== "object" || Array.isArray(event))
+      return false;
+    if (event.type === "turn.failed") failed = true;
+    else if (event.type?.startsWith?.("item.")) {
+      if (event.item?.type !== "error") return false;
+    } else if (
+      !["thread.started", "turn.started", "error"].includes(event.type)
+    )
+      return false;
+  }
+  return failed;
+}
+
+function tokenExpiry(token: unknown): number {
+  try {
+    const exp = JSON.parse(
+      Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"),
+    ).exp;
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function parseCodexModels(output: string): HarnessModel[] {
+  const catalog = JSON.parse(output) as {
+    models?: {
+      slug: string;
+      display_name?: string;
+      description?: string;
+      visibility?: string;
+      default_reasoning_level?: string;
+      supported_reasoning_levels?: { effort: string }[];
+    }[];
+  };
+  const allowed = (value?: string): value is Effort =>
+    efforts.includes(value as Effort);
+  return (catalog.models || [])
+    .filter((model) => model.visibility === "list")
+    .map((model) => {
+      // Levels beyond the worker's bounds, such as delegating "ultra", are omitted.
+      const supported = (model.supported_reasoning_levels || [])
+        .map((level) => level.effort)
+        .filter(allowed);
+      return {
+        id: model.slug,
+        name: model.display_name || model.slug,
+        ...(typeof model.description === "string" && {
+          description: model.description.slice(0, 300),
+        }),
+        efforts: supported.length ? supported : efforts,
+        defaultEffort: allowed(model.default_reasoning_level)
+          ? model.default_reasoning_level
+          : undefined,
+      };
+    });
+}
+
+function activity(e: any): ActivityEntry[] {
+  const item = e.item;
+  if (e.type === "turn.failed" || e.type === "error")
+    return [
+      {
+        kind: "error",
+        title: firstLine(e.error?.message ?? e.message ?? e.type),
+        detail: pretty(e),
+      },
+    ];
+  if (!item || !String(e.type).startsWith("item.")) {
+    // Thread and turn lifecycle, including token usage.
+    return [{ kind: "event", title: String(e.type), detail: pretty(e) }];
+  }
+  if (e.type === "item.updated") return [];
+  if (item.type === "command_execution")
+    return e.type === "item.started"
+      ? [
+          {
+            kind: "tool",
+            title: `Shell · ${firstLine(String(item.command))}`,
+            detail: String(item.command),
+          },
+        ]
+      : [
+          {
+            kind: item.exit_code ? "error" : "output",
+            title: `Exit code ${item.exit_code ?? "unknown"}`,
+            detail: item.aggregated_output || undefined,
+          },
+        ];
+  if (e.type !== "item.completed") return [];
+  if (item.type === "agent_message")
+    return [
+      { kind: "message", title: firstLine(item.text), detail: item.text },
+    ];
+  if (item.type === "reasoning")
+    return [
+      { kind: "thinking", title: firstLine(item.text), detail: item.text },
+    ];
+  if (item.type === "file_change")
+    return [
+      {
+        kind: "tool",
+        title:
+          `Changed ${(item.changes ?? []).map((c: any) => c.path).join(", ") || "files"}`.slice(
+            0,
+            300,
+          ),
+        detail: pretty(item.changes),
+      },
+    ];
+  if (item.type === "error")
+    return [
+      { kind: "error", title: firstLine(item.message), detail: pretty(item) },
+    ];
+  return [
+    {
+      kind: "tool",
+      title: toolSummary(String(item.type), item),
+      detail: pretty(item),
+    },
+  ];
+}
+
+export const codex: HarnessAdapter = {
+  id: "codex",
+  image: {
+    source: "@openai/codex",
+    latest: (fetcher) => npmRelease("@openai/codex", fetcher),
+    label: "workspace.codex-version",
+    buildArg: "CODEX_VERSION",
+  },
+  command: ["/usr/local/bin/node", "/usr/local/bin/codex"],
+  args: (run, prompt) => [
+    "exec",
+    ...(run.sessionId ? ["resume", run.sessionId] : []),
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--json",
+    "--model",
+    run.model,
+    "-c",
+    `model_reasoning_effort=${JSON.stringify(run.effort)}`,
+    "-c",
+    "features.multi_agent=false",
+    prompt,
+  ],
+  async verify(probe, argv) {
+    for (const sessionId of [undefined, "probe-session"]) {
+      // Codex rejects unknown flags even with --help.
+      await probe(...argv({ ...probeRun, sessionId }, "--help")).catch(
+        (error: Error) => {
+          throw new Error(
+            `Codex no longer accepts the worker's flags: ${error.message}`,
+          );
+        },
+      );
+    }
+  },
+  homeDir: ".codex",
+  env: { CODEX_HOME: "/home/agent/.codex" },
+  credentials: {
+    file: ".codex/auth.json",
+    configKey: "codexAuthFile",
+    setting: "CODEX_AUTH_FILE",
+    missing: "CODEX_AUTH_FILE must point to a subscription login",
+    valid: (auth: Auth) =>
+      !auth.OPENAI_API_KEY &&
+      typeof auth.tokens?.access_token === "string" &&
+      !!auth.tokens.access_token,
+    invalid:
+      "Only Codex subscription authentication is supported; no paid API fallback",
+    forHome: (auth: Auth) => ({
+      auth_mode: "chatgpt",
+      tokens: auth.tokens,
+      last_refresh: auth.last_refresh,
+    }),
+    refreshedAt: (auth: Auth) => Date.parse(auth.last_refresh) || 0,
+    expiresAt: (auth: Auth) => tokenExpiry(auth.tokens?.access_token),
+    sameAccount: (a: Auth, b: Auth) =>
+      a.tokens?.account_id === b.tokens?.account_id,
+    horizon: 5 * 60_000,
+  },
+  login: {
+    command: [
+      "codex",
+      "login",
+      "--device-auth",
+      "-c",
+      'cli_auth_credentials_store="file"',
+    ],
+    hosts: ["openai.com", "chatgpt.com"],
+    prompt(text, url) {
+      const code = /\b[A-Z0-9]{4,40}-[A-Z0-9]{4,40}\b/.exec(
+        text.slice(text.indexOf(url) + url.length),
+      )?.[0];
+      return code ? { url, userCode: code } : undefined;
+    },
+  },
+  instructionsFile: false,
+  stream: {
+    reply: "replace",
+    nativeId: (e) => e.thread_id,
+    progress(e) {
+      if (e.item?.type === "agent_message") return { reply: e.item.text };
+      if (e.item?.type === "command_execution")
+        return { progress: `Running ${String(e.item.command).slice(0, 180)}` };
+      if (e.item?.type === "file_change")
+        return { progress: "Updating session files" };
+      return {};
+    },
+    activity,
+    usage(e, meter) {
+      if (e.type === "turn.completed" && e.usage)
+        meter.total = codexTokens(e.usage);
+    },
+    parser() {
+      let output = "",
+        nativeId: string | undefined,
+        actualModel: string | undefined,
+        turnFailure = "",
+        notice = "";
+      return {
+        event(e) {
+          nativeId = e.thread_id || nativeId;
+          actualModel = e.model || actualModel;
+          if (e.type === "item.completed" && e.item?.type === "agent_message")
+            output = e.item.text;
+          if (e.type === "turn.failed" || e.type === "error") {
+            const text =
+              errorText(e.error) ||
+              errorText(e.message) ||
+              "Provider execution failed";
+            if (e.type === "error") notice = text;
+            else turnFailure = text;
+          }
+          // Codex also reports `error` for what it recovers from, such as
+          // "Reconnecting... 2/5", so only a run that never completes after one
+          // fails on it. A failed turn stays failed.
+          if (e.type === "turn.completed") notice = "";
+        },
+        finish: () => ({
+          output,
+          nativeId,
+          actualModel,
+          failed: !!(turnFailure || notice),
+          error: turnFailure || notice,
+        }),
+      };
+    },
+    authFailure: codexRefreshFailure,
+  },
+  conversation: {
+    root: [".codex", "sessions"],
+    matches: (file, id) => file.endsWith(`-${id}.jsonl`),
+    measure: codexConversation,
+    runUsage: codexRolloutUsage,
+  },
+  async catalog(inImage) {
+    return parseCodexModels(await inImage(["codex", "debug", "models"]));
+  },
+};

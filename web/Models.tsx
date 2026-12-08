@@ -1,5 +1,6 @@
 import { ChevronDown } from "lucide-react";
 import type { Model, Settings, HarnessCatalog } from "../shared/types.ts";
+import { harnessIds, harnessInfo } from "../shared/harnesses.ts";
 import { modelDisplayName } from "../shared/models.ts";
 import { Icon, Select } from "./ui.tsx";
 
@@ -16,7 +17,7 @@ export function modelLabel(model: Model, catalogs: HarnessCatalog[]) {
       ?.models.find((m) => m.id === model.model)?.name ||
     modelDisplayName(model.model) ||
     "Awaiting model catalog";
-  return `${model.harness === "claude" ? "Claude" : "Codex"} · ${name} · ${model.effort}`;
+  return `${harnessInfo[model.harness].name} · ${name} · ${model.effort}`;
 }
 
 /** The model new work starts with; opens its fields to change it. */
@@ -35,7 +36,7 @@ export function ModelSummary({
   const modelName =
     catalog?.models.find((m) => m.id === model.model)?.name ||
     modelDisplayName(model.model);
-  const harness = model.harness === "claude" ? "Claude" : "Codex";
+  const harness = harnessInfo[model.harness].name;
   return (
     <button
       type="button"
@@ -101,8 +102,11 @@ export function ModelFields({
             choose(harness, alternatives[0]?.id || "");
           }}
         >
-          <option value="codex">Codex</option>
-          <option value="claude">Claude</option>
+          {harnessIds.map((id) => (
+            <option key={id} value={id}>
+              {harnessInfo[id].name}
+            </option>
+          ))}
         </Select>
       </label>
       <label>

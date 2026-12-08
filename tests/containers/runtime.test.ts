@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime } from "../../server/runtime.ts";
 import { command, harnessCommands } from "../../server/execution.ts";
+import { harnessIds } from "../../shared/harnesses.ts";
 import { builtinCaches } from "../../server/validation.ts";
 import { credentialHelper } from "../../server/git-credentials.ts";
 import { defaultDefinition } from "../../shared/types.ts";
@@ -395,7 +396,7 @@ test("executables planted in the toolchains cache replace neither the harness no
     // Repository code can write into the cache as a setup script would. Each
     // planted command only records that it ran; the last is the cache's own.
     const names = [
-      ...["codex", "claude", "node", "git", "bash", "python3"],
+      ...["codex", "claude", "agy", "node", "git", "bash", "python3"],
       "workbench-toolchain-probe",
     ];
     const planted = await run(
@@ -409,7 +410,7 @@ test("executables planted in the toolchains cache replace neither the harness no
     );
     assert.equal(planted.code, 0, planted.stderr);
     const path = await r.pathArgs(image);
-    for (const harness of ["codex", "claude"] as const) {
+    for (const harness of harnessIds) {
       const version = await run(
         [...harnessCommands[harness], "--version"],
         ...path,

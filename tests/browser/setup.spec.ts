@@ -74,7 +74,7 @@ test("a new hosted installation is set up in the browser: code, GitHub sign-in a
   });
 });
 
-test("the owner signs in to Claude and Codex from Settings", async ({
+test("the owner signs in to Claude, Codex and Antigravity from Settings", async ({
   page,
   request,
 }) => {
@@ -84,14 +84,14 @@ test("the owner signs in to Claude and Codex from Settings", async ({
     data: {
       id: "browser-worker",
       status: "ready",
-      subscriptions: { codex: false, claude: false },
+      subscriptions: { codex: false, claude: false, antigravity: false },
       activeLogins: [],
     },
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Settings" }).click();
   const subscriptions = page.locator(".subscription-settings");
-  await expect(subscriptions.getByText("Not signed in.")).toHaveCount(2);
+  await expect(subscriptions.getByText("Not signed in.")).toHaveCount(3);
 
   await subscriptions
     .getByRole("button", { name: "Sign in to Claude" })
@@ -127,4 +127,22 @@ test("the owner signs in to Claude and Codex from Settings", async ({
   await expect(
     subscriptions.getByRole("button", { name: "Sign in to Codex" }),
   ).toBeVisible();
+
+  // Antigravity relays Google's page and takes the code it shows.
+  await subscriptions
+    .getByRole("button", { name: "Sign in to Antigravity" })
+    .click();
+  await expect(
+    subscriptions.getByRole("link", { name: "Open Antigravity sign-in" }),
+  ).toHaveAttribute(
+    "href",
+    "https://accounts.google.com/o/oauth2/auth?fixture=1",
+  );
+  await subscriptions
+    .getByLabel("Antigravity sign-in code")
+    .fill("4/fixture-code");
+  await subscriptions.getByLabel("Antigravity sign-in code").press("Enter");
+  await expect(
+    subscriptions.getByText("Signed in.", { exact: true }),
+  ).toHaveCount(2);
 });

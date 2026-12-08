@@ -298,7 +298,7 @@ test("migration 18 turns repositories into sources and repositoryId into sourceI
     applied: { kind: "project", id: "shop", fields: { repositories: [] } },
   });
   const settings = store.require("settings", "settings");
-  migrate(store, path);
+  migrate(store, path, migrations.slice(0, 2));
   assert.equal(dataVersion(store), 18);
   assert.ok(existsSync(`${path}.pre-v17`));
   const raw = (kind: string, id: string) =>

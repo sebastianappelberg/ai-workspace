@@ -1,4 +1,9 @@
-import type { Session, Environment, Project } from "../shared/types.ts";
+import type {
+  Session,
+  Environment,
+  Project,
+  Provider,
+} from "../shared/types.ts";
 import { DomainError } from "../contract/errors.ts";
 /**
  * Short environment calls to the worker (server/protocol.ts workerCalls). The
@@ -16,7 +21,7 @@ export interface Gateway {
   /** Starts, answers or cancels a subscription sign-in on the worker. */
   login?(input: {
     action: "start" | "input" | "cancel";
-    harness: "codex" | "claude";
+    harness: Provider;
     code?: string;
   }): Promise<any>;
 }

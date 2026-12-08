@@ -3,6 +3,7 @@ import {
   type ArtifactContent,
   type ArtifactWrite,
 } from "../shared/artifacts.ts";
+import { harnessInfo, perHarness } from "../shared/harnesses.ts";
 import { canonicalJson } from "../contract/approvals.ts";
 import { createHash } from "node:crypto";
 import { Store, entity, now } from "./store.ts";
@@ -224,18 +225,11 @@ export class Domain {
     if (!store.get("settings", "settings"))
       store.put("settings", {
         ...entity("settings"),
-        providers: {
-          codex: {
-            harness: "codex",
-            model: process.env.CODEX_MODEL || "",
-            effort: "high",
-          },
-          claude: {
-            harness: "claude",
-            model: process.env.CLAUDE_MODEL || "",
-            effort: "high",
-          },
-        },
+        providers: perHarness((harness) => ({
+          harness,
+          model: process.env[harnessInfo[harness].modelEnv] || "",
+          effort: "high" as const,
+        })),
         automation: {
           harness: "codex",
           model: process.env.CODEX_MODEL || "",
@@ -266,7 +260,7 @@ export class Domain {
       if (role.model.trim()) return role;
       const models = this.store.get("harnesses", role.harness)?.models || [];
       const choice =
-        (role.harness === "claude" && models.find((m) => m.id === "opus")) ||
+        models.find((m) => m.id === harnessInfo[role.harness].preferredModel) ||
         models[0];
       if (!choice) return role;
       return {
@@ -279,10 +273,7 @@ export class Domain {
     };
     const next = {
       ...settings,
-      providers: {
-        codex: fill(settings.providers.codex),
-        claude: fill(settings.providers.claude),
-      },
+      providers: perHarness((id) => fill(settings.providers[id])),
       review: fill(settings.review),
       automation: fill(settings.automation),
     };

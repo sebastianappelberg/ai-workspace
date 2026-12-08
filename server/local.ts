@@ -4,6 +4,9 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
+import type { Provider } from "../shared/types.ts";
+import { harnessInfo } from "../shared/harnesses.ts";
+import { adapters } from "./harness/index.ts";
 import {
   command,
   containerPidsLimit,
@@ -28,8 +31,10 @@ export interface LocalConfig {
   runnerDir: string;
   codexAuthFile: string;
   claudeCredentialsFile: string;
+  agyCredentialsFile: string;
   codexModel: string;
   claudeModel: string;
+  agyModel: string;
   deliveryToken: string;
   /** Directory holding .env.local and the default .local state. */
   home: string;
@@ -55,7 +60,7 @@ function setupLocal(home: string, autoUpdate = true): string {
     const token = randomBytes(32).toString("hex");
     writeFileSync(
       path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n# Hours between the worker's checks for new Codex and Claude Code releases (0 turns them off).\nAGENT_IMAGE_UPDATE_HOURS=\n`,
+      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\nAGY_CREDENTIALS_FILE=.local/login/.gemini/antigravity-cli/antigravity-oauth-token\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\nAGY_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n# Hours between the worker's checks for new Codex, Claude Code and Antigravity CLI releases (0 turns them off).\nAGENT_IMAGE_UPDATE_HOURS=\n`,
       { flag: "wx", mode: 0o600 },
     );
   }
@@ -151,8 +156,14 @@ export function loadLocal(
       home,
       env.CLAUDE_CREDENTIALS_FILE || ".local/login/.claude/.credentials.json",
     ),
+    agyCredentialsFile: resolve(
+      home,
+      env.AGY_CREDENTIALS_FILE ||
+        ".local/login/.gemini/antigravity-cli/antigravity-oauth-token",
+    ),
     codexModel: env.CODEX_MODEL || "",
     claudeModel: env.CLAUDE_MODEL || "",
+    agyModel: env.AGY_MODEL || "",
     deliveryToken: env.DELIVERY_TOKEN || "",
     home,
     host: env.HOST || "127.0.0.1",
@@ -171,8 +182,7 @@ export function loadLocal(
     config.executionDir,
     config.repositoryRoot,
     config.loginHome,
-    resolve(config.loginHome, ".codex"),
-    resolve(config.loginHome, ".claude"),
+    ...adapters().map((adapter) => resolve(config.loginHome, adapter.homeDir)),
     config.runnerDir,
   ])
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -212,6 +222,7 @@ export function localEnvironments(
     WORKER_URL: `http://127.0.0.1:${config.port + 1}`,
     CODEX_MODEL: config.codexModel,
     CLAUDE_MODEL: config.claudeModel,
+    AGY_MODEL: config.agyModel,
     // Set by an enclosing workbench for an installation running in its preview.
     ...(parent.WORKBENCH_OWNER_TOKEN
       ? { WORKBENCH_OWNER_TOKEN: parent.WORKBENCH_OWNER_TOKEN }
@@ -241,6 +252,7 @@ export function localEnvironments(
     CONTAINER_PIDS_LIMIT: String(config.containerPidsLimit),
     CODEX_AUTH_FILE: config.codexAuthFile,
     CLAUDE_CREDENTIALS_FILE: config.claudeCredentialsFile,
+    AGY_CREDENTIALS_FILE: config.agyCredentialsFile,
     DELIVERY_TOKEN: config.deliveryToken,
     PUBLISH_HOST: config.publishHost,
     WORKER_PUBLIC_URL: config.workerPublicUrl,
@@ -316,17 +328,12 @@ export async function localChecks(
     required: true,
     detail: image.code === 0 ? config.image : "Run npm run local:image.",
   });
-  for (const [name, path, provider] of [
-    ["Codex subscription", config.codexAuthFile, "codex"],
-    ["Claude subscription", config.claudeCredentialsFile, "claude"],
-  ] as const) {
+  for (const adapter of adapters()) {
+    const name = `${harnessInfo[adapter.id].name} subscription`;
+    const path = config[adapter.credentials.configKey];
     let ok = false;
     try {
-      const auth = JSON.parse(readFileSync(path, "utf8"));
-      ok =
-        provider === "codex"
-          ? !!auth.tokens?.access_token && !auth.OPENAI_API_KEY
-          : !!auth.claudeAiOauth?.accessToken;
+      ok = adapter.credentials.valid(JSON.parse(readFileSync(path, "utf8")));
     } catch {
       /* Report missing or invalid login without exposing contents. */
     }
@@ -339,10 +346,10 @@ export async function localChecks(
       required: false,
       detail: ok
         ? "Subscription credential format found (online validity not checked)."
-        : `Sign in from Settings → Subscriptions, run npm run local:login -- ${provider}, or set its credential file in .env.local.`,
+        : `Sign in from Settings → Subscriptions, run npm run local:login -- ${adapter.id}, or set its credential file in .env.local.`,
     });
   }
-  let models = !!config.codexModel && !!config.claudeModel;
+  let models = !!config.codexModel && !!config.claudeModel && !!config.agyModel;
   let githubConnected = false;
   const database = resolve(config.dataDir, "workbench.sqlite");
   if (existsSync(database)) {
@@ -363,8 +370,8 @@ export async function localChecks(
     ok: models,
     required: false,
     detail: models
-      ? "Both providers and independent review have explicit models."
-      : "Unset models default to the worker's catalog (Claude opus, Codex's first listed model); change them in Settings.",
+      ? "Every provider and independent review have explicit models."
+      : "Unset models default to the worker's catalog (Claude opus, Antigravity gemini-4-hydrogen, Codex's first listed model); change them in Settings.",
   });
   checks.push({
     name: "GitHub delivery",
@@ -381,6 +388,6 @@ export async function localChecks(
 
 export const loginArgs = (
   config: LocalConfig,
-  provider: "codex" | "claude",
+  provider: Provider,
   tty: boolean,
 ) => loginContainerArgs(config.image, config.loginHome, provider, tty);

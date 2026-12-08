@@ -89,6 +89,11 @@ import {
   testExitCode,
 } from "../shared/types.ts";
 import { modelDisplayName } from "../shared/models.ts";
+import {
+  harnessIds,
+  harnessInfo,
+  type HarnessId,
+} from "../shared/harnesses.ts";
 import { recordedLines } from "../shared/review.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
@@ -1010,10 +1015,7 @@ export default function App() {
     // Per session, its view's read under way, and the replay position when
     // it was asked for: its snapshot covers at least that.
     loading = useRef(
-      new Map<
-        string,
-        ViewRead & { request: Promise<SessionView> }
-      >(),
+      new Map<string, ViewRead & { request: Promise<SessionView> }>(),
     ),
     // Reads of views started so far, and per session the latest started
     // that loaded.
@@ -1356,8 +1358,7 @@ export default function App() {
     at: number,
     attempt = 0,
   ): Promise<void> {
-    const covered = () =>
-      (views.current.get(sessionId)?.cursor ?? -1) >= at;
+    const covered = () => (views.current.get(sessionId)?.cursor ?? -1) >= at;
     if (covered()) return;
     // A hidden app reads nothing in the background; it follows on showing.
     if (document.hidden)
@@ -2330,7 +2331,7 @@ export default function App() {
               onClick={() => setDialog("quota")}
             >
               <span className="sidebar-text">
-                {quotaProvider === "claude" ? "Claude" : "Codex"} quota
+                {harnessInfo[quotaProvider].name} quota
                 <small className="quota-summary">
                   {quotaStatus ? (
                     <span className="quota-status">{quotaStatus}</span>
@@ -2830,20 +2831,20 @@ function QuotaDialog({
         workbench. Refreshes about every five minutes; values come from the
         provider, not token-count estimates.
       </p>
-      {(["codex", "claude"] as const).map((provider) => {
+      {harnessIds.map((provider) => {
         const quota = quotas.find((q) => q.provider === provider);
         const stale = quotaStale(quota, now);
         return (
           <section
             className="quota-card"
             key={provider}
-            aria-label={`${provider === "codex" ? "Codex" : "Claude"} quota`}
+            aria-label={`${harnessInfo[provider].name} quota`}
           >
-            <h3>{provider === "codex" ? "Codex" : "Claude"}</h3>
+            <h3>{harnessInfo[provider].name}</h3>
             {!quota?.buckets.length ? (
               <p className="hint">
                 Quota is not available yet. The worker needs a connected{" "}
-                {provider === "claude" ? "Claude" : "Codex"} subscription.
+                {harnessInfo[provider].name} subscription.
               </p>
             ) : (
               quota.buckets.map((bucket) => (
@@ -4756,13 +4757,16 @@ function SettingsDialog({
                     })
                   }
                 >
-                  <option value="codex">Codex default</option>
-                  <option value="claude">Claude default</option>
+                  {harnessIds.map((id) => (
+                    <option key={id} value={id}>
+                      {harnessInfo[id].name} default
+                    </option>
+                  ))}
                 </Select>
               </label>
-              {(["codex", "claude"] as const).map((provider) => (
+              {harnessIds.map((provider) => (
                 <section key={provider} className="settings-group">
-                  <h4>{provider === "codex" ? "Codex" : "Claude"} default</h4>
+                  <h4>{harnessInfo[provider].name} default</h4>
                   <ModelFields
                     fixedProvider
                     catalogs={state.harnesses}
@@ -4877,7 +4881,7 @@ function SettingsDialog({
   );
 }
 /**
- * Signs in to the Claude and Codex subscriptions agents run on. The worker
+ * Signs in to the subscriptions agents run on. The worker
  * runs each harness's own sign-in and keeps the login; this shows only the
  * page to open and the code to enter or paste back.
  */
@@ -4892,10 +4896,10 @@ function SubscriptionSettings({
     <section className="settings-section subscription-settings">
       <h3>Subscriptions</h3>
       <p>
-        Agents run on your Claude and Codex subscriptions. The login stays with
-        the agent worker.
+        Agents run on your {namesList(subscriptionOrder)} subscriptions. The
+        login stays with the agent worker.
       </p>
-      {(["claude", "codex"] as const).map((harness) => (
+      {subscriptionOrder.map((harness) => (
         <SubscriptionLogin
           key={harness}
           harness={harness}
@@ -4918,7 +4922,7 @@ function SubscriptionLogin({
   const [code, setCode] = useState(""),
     [pending, setPending] = useState(false);
   const login = state.logins?.find((l) => l.harness === harness);
-  const name = harness === "codex" ? "Codex" : "Claude";
+  const name = harnessInfo[harness].name;
   const active =
     !!login &&
     ["starting", "awaiting_user", "verifying"].includes(login.status);
@@ -5074,15 +5078,23 @@ function HostUpdateButton({ host }: { host: NonNullable<State["host"]> }) {
     </div>
   );
 }
+/** Subscriptions in a stable order the owner can scan: by name. */
+const subscriptionOrder: HarnessId[] = [...harnessIds].sort((a, b) =>
+  harnessInfo[a].name.localeCompare(harnessInfo[b].name),
+);
+/** "A and B", or "A, B and C". */
+const namesList = (ids: HarnessId[]) => {
+  const names = ids.map((id) => harnessInfo[id].name);
+  return names.length > 1
+    ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+    : names.join("");
+};
 /** What keeps this installation running and current, at a glance. */
 function SystemSettings({ state }: { state: State }) {
-  const versions = (["claude", "codex"] as const)
+  const versions = subscriptionOrder
     .map((h) => {
       const catalog = state.harnesses.find((c) => c.harness === h);
-      return (
-        catalog &&
-        `${h === "codex" ? "Codex" : "Claude Code"} ${catalog.version}`
-      );
+      return catalog && `${harnessInfo[h].product} ${catalog.version}`;
     })
     .filter(Boolean)
     .join(", ");
@@ -6370,10 +6382,9 @@ function Workbench({
                               : m.role === "user"
                                 ? "You"
                                 : m.role === "assistant"
-                                  ? (execution?.harness ?? s.model.harness) ===
-                                    "codex"
-                                    ? "Codex"
-                                    : "Claude"
+                                  ? harnessInfo[
+                                      execution?.harness ?? s.model.harness
+                                    ].name
                                   : "Session"}
                       </span>
                       {m.origin?.kind === "workspace" && (

@@ -2,6 +2,7 @@
 // Each call has one input schema, which the receiver parses, and one result
 // type, which both sides compile against, so neither side can drift silently.
 import { externalKinds } from "../shared/signals.ts";
+import { harnessIds, perHarness } from "../shared/harnesses.ts";
 import { z } from "zod";
 import {
   agentArtifactSchema,
@@ -71,7 +72,7 @@ export type Output<C> = C extends Call<any, infer O, any> ? O : never;
 const empty = z.object({});
 const revision = z.string().regex(/^[a-f0-9]{40,64}$/);
 const leased = { leaseToken: z.string().min(1).max(200) };
-const harness = z.enum(["codex", "claude"]);
+const harness = z.enum(harnessIds);
 export const workspaceProposalSchema = z
   .object({
     format: z.literal(proposalFormat),
@@ -673,8 +674,9 @@ export const appCalls = {
         .refine((v) => JSON.stringify(v ?? null).length <= 100_000)
         .optional(),
       // Whether each subscription has a login of the right format.
+      // A worker from before a harness was added reports it as unknown.
       subscriptions: z
-        .object({ codex: z.boolean(), claude: z.boolean() })
+        .object(perHarness(() => z.boolean().optional()))
         .optional(),
       // The worker's last check of the agent image's harness releases.
       agentImage: z

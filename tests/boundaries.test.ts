@@ -143,6 +143,15 @@ const modules: Record<string, Module> = {
     builtins: ["path"],
     exposes: "all",
   },
+  // Each harness's adapter: what the worker runs and parses for it. Adapters
+  // depend on nothing in the worker, which reaches them through the registry.
+  harness: {
+    files: ["server/harness/"],
+    imports: ["server/harness/", "shared/"],
+    packages: [],
+    builtins: [],
+    exposes: ["server/harness/index.ts"],
+  },
   repositoryInstructions: {
     files: ["server/repository-instructions.ts"],
     imports: [],

@@ -27,6 +27,7 @@ test("the worker relays each harness's real sign-in prompt and stops it on cance
       scope: "container-test",
       codexAuthFile: resolve(root, "codex-auth.json"),
       claudeCredentialsFile: resolve(root, "claude-credentials.json"),
+      agyCredentialsFile: resolve(root, "agy-credentials.json"),
     },
     (s) => reports.push(s),
   );
@@ -35,8 +36,20 @@ test("the worker relays each harness's real sign-in prompt and stops it on cance
   try {
     logins.start("codex");
     logins.start("claude");
+    logins.start("antigravity");
     await until(() => latest("codex")?.status === "awaiting_user");
     await until(() => latest("claude")?.status === "awaiting_user");
+    await until(() => latest("antigravity")?.status === "awaiting_user");
+    // agy's menu is driven to Google's own page, whose code is pasted back.
+    const antigravity = latest("antigravity")!;
+    assert.equal(new URL(antigravity.url!).hostname, "accounts.google.com");
+    assert.equal(
+      new URL(antigravity.url!).searchParams.get("redirect_uri"),
+      "https://antigravity.google/oauth-callback",
+    );
+    assert.equal(antigravity.needsCode, true);
+    await logins.cancel("antigravity");
+    assert.equal(latest("antigravity")!.status, "cancelled");
     const codex = latest("codex")!,
       claude = latest("claude")!;
     assert.equal(new URL(codex.url!).hostname, "auth.openai.com");
@@ -61,6 +74,7 @@ test("the worker relays each harness's real sign-in prompt and stops it on cance
     assert.equal(running.stdout.trim(), "");
     assert.deepEqual(readdirSync(resolve(root, "logins")), []);
     assert.ok(!existsSync(resolve(root, "codex-auth.json")));
+    assert.ok(!existsSync(resolve(root, "agy-credentials.json")));
   } finally {
     await logins.stop();
     rmSync(root, { recursive: true, force: true });

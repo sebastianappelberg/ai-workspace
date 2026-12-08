@@ -1,6 +1,7 @@
 // The owner's actions, shared by the owner routes and the Workspace agent's
 // tools so both pass exactly the same checks.
 import { z } from "zod";
+import { harnessIds, perHarness } from "../shared/harnesses.ts";
 import { Store, entity, now } from "./store.ts";
 import { Domain, DomainError, ensure, redact } from "./domain.ts";
 import type { Gateway } from "./gateway.ts";
@@ -50,10 +51,11 @@ export const sessionPatch = z.object({
   contextDocumentIds: z.array(idSchema).max(100).optional(),
 });
 export const settingsPatch = z.object({
-  providers: z.object({ codex: modelSchema, claude: modelSchema }),
+  // A client from before a harness was added leaves its default as it is.
+  providers: z.object(perHarness(() => modelSchema.optional())),
   review: modelSchema,
   automation: modelSchema.optional(),
-  defaultProvider: z.enum(["codex", "claude"]).optional(),
+  defaultProvider: z.enum(harnessIds).optional(),
   capacity: z.number().int().min(1).max(16),
   /** Stops new automation runs; runs in progress continue. */
   automationsPaused: z.boolean().optional(),
@@ -453,14 +455,17 @@ export function createActions(
   }
   function updateSettings(b: z.infer<typeof settingsPatch>): Settings {
     ensure(
-      b.providers.codex.harness === "codex" &&
-        b.providers.claude.harness === "claude",
+      harnessIds.every((id) => (b.providers[id]?.harness ?? id) === id),
       "Provider models must match their provider",
     );
     return store.transaction(() => {
+      const settings = store.require("settings", "settings");
       const value = store.put("settings", {
-        ...store.require("settings", "settings"),
+        ...settings,
         ...b,
+        providers: perHarness(
+          (id) => b.providers[id] ?? settings.providers[id],
+        ),
       });
       store.event("settings.updated", { id: "settings" });
       return value;

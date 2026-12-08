@@ -4,8 +4,13 @@ import type { Entity } from "../contract/records.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Effort, HarnessCatalog, HarnessModel } from "../shared/types.ts";
-import { modelDisplayName, efforts } from "../shared/models.ts";
+import type { HarnessCatalog } from "../shared/types.ts";
+import { harnessIds, perHarness } from "../shared/harnesses.ts";
+import {
+  adapters,
+  harnesses as adapterOf,
+  type Release,
+} from "./harness/index.ts";
 import {
   command,
   runWithCredentials,
@@ -22,16 +27,11 @@ import {
 type Runner = typeof command;
 type Harness = HarnessCatalog["harness"];
 export type HarnessVersions = Record<Harness, string>;
+export type HarnessReleases = Record<Harness, Release>;
 export type ReportedCatalog = Omit<HarnessCatalog, keyof Entity>;
 
-const packages: Record<Harness, string> = {
-  codex: "@openai/codex",
-  claude: "@anthropic-ai/claude-code",
-};
-const labels: Record<Harness, string> = {
-  codex: "workspace.codex-version",
-  claude: "workspace.claude-version",
-};
+export { claudeCatalogProbe, parseClaudeModels } from "./harness/index.ts";
+const labels = perHarness((id) => adapterOf[id].image.label);
 export const revisionLabel = "workspace.agent-revision";
 
 /** Identifies the image definition, so a changed Dockerfile is rebuilt. */
@@ -40,7 +40,7 @@ export const agentRevision = (dockerfile: string) =>
     .update(readFileSync(dockerfile))
     .digest("hex")
     .slice(0, 12);
-const harnesses = Object.keys(packages) as Harness[];
+const harnesses: readonly Harness[] = harnessIds;
 
 async function checked(runner: Runner, args: string[], timeout?: number) {
   const result = await runner("docker", args, { timeout });
@@ -54,27 +54,32 @@ async function checked(runner: Runner, args: string[], timeout?: number) {
   return result.stdout;
 }
 
+/** Each harness's newest release, with the build arguments that install it. */
+export async function latestReleases(
+  fetcher: typeof fetch = fetch,
+): Promise<HarnessReleases> {
+  const releases = await Promise.all(
+    adapters().map(async (adapter) => {
+      const release = await adapter.image.latest(fetcher);
+      return [adapter.id, release] as const;
+    }),
+  );
+  return Object.fromEntries(releases) as HarnessReleases;
+}
 export async function latestVersions(
   fetcher: typeof fetch = fetch,
 ): Promise<HarnessVersions> {
-  const versions = await Promise.all(
-    harnesses.map(async (harness) => {
-      const response = await fetcher(
-        `https://registry.npmjs.org/${packages[harness].replace("/", "%2f")}/latest`,
-        { signal: AbortSignal.timeout(20_000) },
-      );
-      if (!response.ok)
-        throw new Error(
-          `npm registry returned ${response.status} for ${packages[harness]}`,
-        );
-      const { version } = (await response.json()) as { version?: unknown };
-      if (typeof version !== "string" || !/^\d+\.\d+\.\d+/.test(version))
-        throw new Error(`Unexpected version for ${packages[harness]}`);
-      return [harness, version] as const;
-    }),
-  );
-  return Object.fromEntries(versions) as HarnessVersions;
+  const releases = await latestReleases(fetcher);
+  return perHarness((id) => releases[id].version);
 }
+/** `--build-arg` arguments installing these releases. */
+export const releaseBuildArgs = (releases: HarnessReleases) =>
+  adapters().flatMap((adapter) =>
+    Object.entries({
+      [adapter.image.buildArg]: releases[adapter.id].version,
+      ...releases[adapter.id].args,
+    }).flatMap(([key, value]) => ["--build-arg", `${key}=${value}`]),
+  );
 
 async function imageLabels(image: string, runner: Runner) {
   const result = await runner("docker", [
@@ -118,40 +123,10 @@ export async function verifyAdapters(image: string, runner: Runner = command) {
       ...args,
     ]);
   // A planning run uses every flag, including the chat-only streaming flag.
-  const run = {
-    model: "probe",
-    effort: "high",
-    harness: "codex",
-    instructionsFile: "/tmp/repository-instructions.md",
-  } as Parameters<typeof harnessArgs>[0];
-  for (const sessionId of [undefined, "probe-session"]) {
-    const args = harnessArgs({ ...run, harness: "codex", sessionId }, "--help");
-    // Codex rejects unknown flags even with --help.
-    await probe(...args).catch((error: Error) => {
-      throw new Error(
-        `Codex no longer accepts the worker's flags: ${error.message}`,
-      );
-    });
-  }
-  const help = await probe("claude", "--help");
-  // Claude Code ignores unknown flags here, so compare against its help and,
-  // for hidden flags, against the installed package.
-  const flags = harnessArgs(
-    { ...run, harness: "claude", sessionId: "probe-session" },
-    "",
-  )
-    .filter((arg) => arg.startsWith("--"))
-    .filter((flag) => !help.includes(flag));
-  for (const flag of flags)
-    await probe(
-      "sh",
-      "-c",
-      'grep -rqsF -- "$1" "$(npm root -g)/@anthropic-ai/claude-code"',
-      "sh",
-      flag,
-    ).catch(() => {
-      throw new Error(`Claude Code no longer provides ${flag}`);
-    });
+  for (const adapter of adapters())
+    await adapter.verify(probe, (run, prompt) =>
+      harnessArgs({ ...run, harness: adapter.id }, prompt),
+    );
 }
 
 export async function updateAgentImage(
@@ -162,7 +137,8 @@ export async function updateAgentImage(
   runner: Runner = command,
   fetcher: typeof fetch = fetch,
 ): Promise<{ updated: boolean; versions: HarnessVersions }> {
-  const wanted = await latestVersions(fetcher);
+  const releases = await latestReleases(fetcher);
+  const wanted = perHarness((id) => releases[id].version);
   const revision = config.revision ?? agentRevision(config.dockerfile);
   const found = await imageLabels(config.image, runner);
   const current = found && versionsFrom(found);
@@ -183,10 +159,7 @@ export async function updateAgentImage(
       "--force-rm",
       "-f",
       config.dockerfile,
-      "--build-arg",
-      `CODEX_VERSION=${wanted.codex}`,
-      "--build-arg",
-      `CLAUDE_VERSION=${wanted.claude}`,
+      ...releaseBuildArgs(releases),
       "--build-arg",
       `AGENT_REVISION=${revision}`,
       "-t",
@@ -204,129 +177,12 @@ export async function updateAgentImage(
   return { updated: true, versions: wanted };
 }
 
-function parseCodexModels(output: string): HarnessModel[] {
-  const catalog = JSON.parse(output) as {
-    models?: {
-      slug: string;
-      display_name?: string;
-      description?: string;
-      visibility?: string;
-      default_reasoning_level?: string;
-      supported_reasoning_levels?: { effort: string }[];
-    }[];
-  };
-  const allowed = (value?: string): value is Effort =>
-    efforts.includes(value as Effort);
-  return (catalog.models || [])
-    .filter((model) => model.visibility === "list")
-    .map((model) => {
-      // Levels beyond the worker's bounds, such as delegating "ultra", are omitted.
-      const supported = (model.supported_reasoning_levels || [])
-        .map((level) => level.effort)
-        .filter(allowed);
-      return {
-        id: model.slug,
-        name: model.display_name || model.slug,
-        ...(typeof model.description === "string" && {
-          description: model.description.slice(0, 300),
-        }),
-        efforts: supported.length ? supported : efforts,
-        defaultEffort: allowed(model.default_reasoning_level)
-          ? model.default_reasoning_level
-          : undefined,
-      };
-    });
-}
-
-function parseClaudeEfforts(help: string): Effort[] {
-  const listed = /--effort\s+<[^>]+>[^(]*\(([^)]*)\)/.exec(help)?.[1];
-  const supported = (listed || "")
-    .split(/[\s,]+/)
-    .filter((value): value is Effort => efforts.includes(value as Effort));
-  return supported.length ? supported : efforts;
-}
-
-// The SDK initialize handshake returns the installed CLI's model catalog without
-// sending a user message or starting an inference. Only models leave the container;
-// the initialize response also contains account metadata that we do not retain.
-export const claudeCatalogProbe = `import subprocess,json,signal
-def timed_out(*_):
- raise TimeoutError("Claude model catalog timed out")
-signal.signal(signal.SIGALRM,timed_out)
-signal.alarm(30)
-p=subprocess.Popen(["claude","-p","--input-format","stream-json","--output-format","stream-json","--verbose","--strict-mcp-config","--mcp-config",'{"mcpServers":{}}',"--setting-sources","","--no-session-persistence"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-try:
- p.stdin.write(json.dumps({"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}})+"\\n");p.stdin.flush()
- for line in p.stdout:
-  event=json.loads(line)
-  if event.get("type")=="control_response" and event.get("response",{}).get("request_id")=="catalog":
-   response=event["response"]
-   if response.get("subtype")!="success": raise RuntimeError("Claude model catalog initialization failed: "+str(response.get("error","Unknown error")))
-   print(json.dumps(response.get("response",{}).get("models",[])))
-   break
- else: raise RuntimeError("Claude exited before reporting models")
-finally:
- signal.alarm(0)
- p.terminate()
- try:p.wait(timeout=3)
- except subprocess.TimeoutExpired:p.kill();p.wait()
-`;
-
-export function parseClaudeModels(
-  output: string,
-  supported = efforts,
-): HarnessModel[] {
-  const catalog = JSON.parse(output) as {
-    value: string;
-    resolvedModel?: string;
-    displayName: string;
-    description?: string;
-    supportedEffortLevels?: string[];
-  }[];
-  if (!Array.isArray(catalog) || !catalog.length)
-    throw new Error("Claude reported an empty model catalog");
-  const models = new Map<string, HarnessModel>();
-  for (const model of catalog) {
-    if (
-      typeof model.value !== "string" ||
-      typeof model.displayName !== "string"
-    )
-      throw new Error("Claude reported an invalid model catalog");
-    if (model.value === "default") continue;
-    const levels = model.supportedEffortLevels?.filter(
-      (level): level is Effort => efforts.includes(level as Effort),
-    );
-    const available = levels?.length ? levels : supported;
-    // Only family aliases are offered so sessions follow Claude updates. A
-    // signed-in CLI can report a version (e.g. claude-fable-5-1[1m]) where
-    // it would otherwise report the alias, so it is offered as that alias.
-    const versioned = /^claude-([a-z]+)-\d+(?:-\d+)*(\[1m\])?$/.exec(
-      model.value,
-    );
-    const id = versioned ? `${versioned[1]}${versioned[2] || ""}` : model.value;
-    if (id !== model.value && models.has(id)) continue;
-    const resolved = model.resolvedModel || (versioned && model.value);
-    let name = resolved
-      ? modelDisplayName(resolved)
-      : /\b(?:Opus|Sonnet|Haiku|Fable)\s+\d+(?:\.\d+)+/.exec(
-          `${model.displayName} ${model.description || ""}`,
-        )?.[0] || model.displayName;
-    if (id.endsWith("[1m]") && !name.includes("1M")) name += " (1M context)";
-    models.set(id, {
-      id,
-      name,
-      efforts: available,
-    });
-  }
-  if (!models.size) throw new Error("Claude reported no selectable models");
-  return [...models.values()];
-}
-
 // Codex serves the catalog for the signed-in subscription, so the probe uses
 // the same credentials and isolation as a run, in a home reserved for it.
 export async function harnessCatalogs(
   config: WorkerConfig,
   runner: Runner = command,
+  onFailure: (harness: Harness, error: unknown) => void = () => {},
 ): Promise<ReportedCatalog[]> {
   const versions = await imageVersions(config.image, runner);
   if (!versions) throw new Error(`Agent image ${config.image} is missing`);
@@ -335,7 +191,10 @@ export async function harnessCatalogs(
   mkdirSync(empty, { recursive: true, mode: 0o700 });
   const inImage = async (harness: Harness, args: string[]) => {
     const home = resolve(root, harness);
-    mkdirSync(resolve(home, `.${harness}`), { recursive: true, mode: 0o700 });
+    mkdirSync(resolve(home, adapterOf[harness].homeDir), {
+      recursive: true,
+      mode: 0o700,
+    });
     const container = subscriptionContainer(config, home);
     const run = async () => {
       const result = await runner(
@@ -386,23 +245,21 @@ export async function harnessCatalogs(
     return result.stdout;
   };
   const checkedAt = new Date().toISOString();
-  return [
-    {
-      harness: "codex",
-      version: versions.codex,
-      models: parseCodexModels(
-        await inImage("codex", ["codex", "debug", "models"]),
-      ),
-      checkedAt,
-    },
-    {
-      harness: "claude",
-      version: versions.claude,
-      models: parseClaudeModels(
-        await inImage("claude", ["python3", "-c", claudeCatalogProbe]),
-        parseClaudeEfforts(await inImage("claude", ["claude", "--help"])),
-      ),
-      checkedAt,
-    },
-  ];
+  const catalogs: ReportedCatalog[] = [];
+  const failures: unknown[] = [];
+  // One harness's failure, such as a signed-out one, keeps the others' models.
+  for (const adapter of adapters())
+    try {
+      catalogs.push({
+        harness: adapter.id,
+        version: versions[adapter.id],
+        models: await adapter.catalog((args) => inImage(adapter.id, args)),
+        checkedAt,
+      });
+    } catch (error) {
+      failures.push(error);
+      onFailure(adapter.id, error);
+    }
+  if (!catalogs.length && failures.length) throw failures[0];
+  return catalogs;
 }

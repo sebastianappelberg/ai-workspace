@@ -2,12 +2,13 @@ import { z } from "zod";
 import type { Entity } from "../contract/records.ts";
 import type { ConnectionTables } from "../contract/connections.ts";
 import type { Signal, TriggerKind, UntrustedPart } from "./signals.ts";
-export type Provider = "codex" | "claude";
+import { harnessIds, type HarnessId } from "./harnesses.ts";
+export type Provider = HarnessId;
 export type TurnMode = "plan" | "build";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
 export const modelSchema = z.object({
-  harness: z.enum(["codex", "claude"]),
+  harness: z.enum(harnessIds),
   model: z.string().trim().max(200),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
 });
