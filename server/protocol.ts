@@ -359,6 +359,8 @@ const completionSchema = z.object({
   /** The provider-reported reset behind a limit pause, when it gave one. */
   resetAt: z.string().max(100).optional(),
   revision: revision.optional(),
+  /** An editable turn's files verifiably differ from the session's base. */
+  differs: z.boolean().optional(),
   review: reviewSchema.optional(),
   question: z.boolean().optional(),
   mainRevision: revision.optional(),

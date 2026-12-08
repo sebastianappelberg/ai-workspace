@@ -263,11 +263,20 @@ test("workspace writes run through the owner's checks, record their origin, stay
   );
   assert.equal(store.list("deliveries", { sessionId: s.id }).length, 0);
   // Owner-only fields are not part of the agent's actions.
-  const engine = await act("update_project", {
-    projectId: project.id,
-    allowContainerEngine: true,
-  });
-  assert.equal(engine.status, 400);
+  for (const field of [
+    "allowContainerEngine",
+    "reviewBeforeMerge",
+    "autoMerge",
+  ])
+    assert.equal(
+      (
+        await act("update_project", {
+          projectId: project.id,
+          [field]: field !== "reviewBeforeMerge",
+        })
+      ).status,
+      400,
+    );
   // The Workspace never acts on itself.
   const self = await act("update_project", {
     projectId: workspace.id,

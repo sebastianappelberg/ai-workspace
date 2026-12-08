@@ -735,7 +735,7 @@ export function createApp(
         requestId: z.string().min(1).max(100),
       })
       .parse(await c.req.json());
-    return c.json(domain.createSession(owner(c), b), 201);
+    return c.json(domain.createSession(owner(c), { ...b, typed: true }), 201);
   });
   app.get("/api/sessions/:id", (c) =>
     c.json(domain.view(c.req.param("id"), owner(c))),
@@ -800,7 +800,7 @@ export function createApp(
           restore: z.boolean().optional(),
         })
         .parse(await c.req.json());
-    return c.json(domain.message(s.id, owner(c), b), 201);
+    return c.json(domain.message(s.id, owner(c), { ...b, typed: true }), 201);
   });
   app.post("/api/sessions/:id/archive", (c) =>
     c.json(domain.archive(c.req.param("id"), owner(c), true)),

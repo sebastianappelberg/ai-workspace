@@ -3490,6 +3490,8 @@ const projectFields = (p?: Project) => ({
   docs: p?.documents || [],
   promote: p?.data?.promoteOnMerge ?? false,
   engine: p?.allowContainerEngine ?? false,
+  review: p?.reviewBeforeMerge ?? true,
+  autoMerge: p?.autoMerge ?? false,
 });
 /**
  * A project's settings: a dialog that creates a project, or the Settings
@@ -3525,6 +3527,8 @@ function ProjectSetup({
     [docs, setDocs] = useState(base.docs),
     [promote, setPromote] = useState(base.promote),
     [engine, setEngine] = useState(base.engine),
+    [review, setReview] = useState(base.review),
+    [autoMerge, setAutoMerge] = useState(base.autoMerge),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [saved, setSaved] = useState(false),
@@ -3542,6 +3546,8 @@ function ProjectSetup({
       docs,
       promote,
       engine,
+      review,
+      autoMerge,
     }) !== JSON.stringify(base);
   /** Shows the project as saved, discarding any edits. */
   function reset(p: Project) {
@@ -3554,6 +3560,8 @@ function ProjectSetup({
     setDocs(f.docs);
     setPromote(f.promote);
     setEngine(f.engine);
+    setReview(f.review);
+    setAutoMerge(f.autoMerge);
     setRemote("");
     setError("");
     setCreated(p);
@@ -3730,6 +3738,10 @@ function ProjectSetup({
             definition: JSON.parse(definition),
             documents: docs,
             allowContainerEngine: engine,
+            // Only what the owner changed here, so a stale form never
+            // reverts a delivery setting saved elsewhere since it loaded.
+            ...(review !== base.review && { reviewBeforeMerge: review }),
+            ...(autoMerge !== base.autoMerge && { autoMerge }),
             data: { promoteOnMerge: promote },
           };
       const saved =
@@ -4192,6 +4204,35 @@ function ProjectSetup({
                     Use Redis example
                   </button>
                 </div>
+              </details>
+              <details>
+                <summary>Delivery</summary>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={review}
+                    onChange={(e) => setReview(e.target.checked)}
+                  />
+                  Review before merging to main
+                </label>
+                <p className="hint">
+                  Merge to main runs an independent review, and repairs its
+                  findings, before pushing. Without it, the merge integrates and
+                  pushes directly.
+                </p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={autoMerge}
+                    onChange={(e) => setAutoMerge(e.target.checked)}
+                  />
+                  Merge to main automatically
+                </label>
+                <p className="hint">
+                  After a Build turn you asked for succeeds, the session
+                  requests Merge to main for all its work, as if you pressed it.
+                  Automations and Workspace turns still wait for you.
+                </p>
               </details>
               <details>
                 <summary>Data and container engine</summary>
@@ -7281,6 +7322,9 @@ function Workbench({
                 view.summary?.remaining && (
                   <small>Still to do: {view.summary.remaining}</small>
                 )}
+              {view.delivery.unreviewed && (
+                <small>This project merges without independent review.</small>
+              )}
               {view.delivery.reviewReused && (
                 <small>
                   Previous independent review reused; code is unchanged.

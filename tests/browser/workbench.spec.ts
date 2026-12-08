@@ -7223,6 +7223,69 @@ test("a project's page lists active and archived sessions, saves settings and is
   await page.goBack();
   await expect(tab("Settings")).toHaveAttribute("aria-selected", "true");
 });
+test("a project's Delivery settings choose review before merging and automatic merges", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const project = await (
+    await request.post("/api/projects", {
+      headers: { origin: baseURL! },
+      data: { name: "Delivery options" },
+    })
+  ).json();
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Delivery options" })
+    .getByRole("button", { name: "Open Delivery options" })
+    .click();
+  await page.getByRole("tab", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("tabpanel");
+  await settings.getByText("Delivery", { exact: true }).click();
+  const review = settings.getByLabel("Review before merging to main");
+  const automatic = settings.getByLabel("Merge to main automatically");
+  // A project that never chose reviews, and waits for the Merge button.
+  await expect(review).toBeChecked();
+  await expect(automatic).not.toBeChecked();
+  await review.uncheck();
+  await automatic.check();
+  await settings.getByRole("button", { name: "Save project" }).click();
+  await expect(settings.getByText("Saved", { exact: true })).toBeVisible();
+  const saved = async () =>
+    (await (await request.get("/api/state")).json()).projects.find(
+      (p: { id: string }) => p.id === project.id,
+    );
+  await expect
+    .poll(async () => {
+      const p = await saved();
+      return [p.reviewBeforeMerge, p.autoMerge];
+    })
+    .toEqual([false, true]);
+  await page.reload();
+  await page.getByText("Delivery", { exact: true }).click();
+  await expect(
+    page.getByLabel("Review before merging to main"),
+  ).not.toBeChecked();
+  await expect(page.getByLabel("Merge to main automatically")).toBeChecked();
+  // A form left open with other edits never reverts settings saved since.
+  await page.getByLabel("Name", { exact: true }).fill("Delivery options 2");
+  await request.patch(`/api/projects/${project.id}`, {
+    headers: { origin: baseURL! },
+    data: { reviewBeforeMerge: true, autoMerge: false },
+  });
+  await page.getByRole("button", { name: "Save project" }).click();
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  const after = await saved();
+  expect([after.name, after.reviewBeforeMerge, after.autoMerge]).toEqual([
+    "Delivery options 2",
+    true,
+    false,
+  ]);
+  await expect(page.getByLabel("Review before merging to main")).toBeChecked();
+  await expect(
+    page.getByLabel("Merge to main automatically"),
+  ).not.toBeChecked();
+});
 test("a running turn streams into its open session without reloading views, and other sessions' progress reloads nothing", async ({
   baseURL,
   page,

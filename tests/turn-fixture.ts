@@ -1,8 +1,9 @@
 // The real worker runs one turn against fake Docker, so tests can follow
 // post-turn validation and the agent's tool calls end to end.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -33,7 +34,12 @@ export async function turn(
   tuned = true,
   overrides: object = {},
   /** What the claimed job adds, and rollout lines its agent's run writes. */
-  scenario: { job?: object; rollout?: object[] } = {},
+  scenario: {
+    job?: object;
+    rollout?: object[];
+    /** The owner stops the turn while its final tree lookup runs. */
+    stopDuringLookup?: boolean;
+  } = {},
 ) {
   // The fixture executable lives in the ignored checkout-local directory,
   // since /tmp may be noexec where tests run.
@@ -74,6 +80,21 @@ if(args[0]==='exec' && args.includes('validate')) {
  console.log('fork/exec /tmp/go-build1/a.test: permission denied'); process.exit(1);
 }
 `;
+  // Git holds the turn's final two-tree lookup (after the agent ran) open
+  // until a heartbeat has delivered the owner's Stop.
+  const lookup = resolve(root, "lookup");
+  if (scenario.stopDuringLookup) {
+    const git = execFileSync("sh", ["-c", "command -v git"]).toString().trim();
+    writeFileSync(
+      resolve(root, "git"),
+      `#!/bin/sh
+n=0; for a in "$@"; do case "$a" in *'^{tree}') n=$((n+1));; esac; done
+if [ "$n" = 2 ] && [ -f '${root}/runs.json' ] && [ ! -f '${lookup}' ]; then : > '${lookup}'; sleep 4; fi
+exec '${git}' "$@"
+`,
+      { mode: 0o755 },
+    );
+  }
   writeFakeDocker(root, script, [
     "workbench.role=agent",
     "build-preview",
@@ -136,7 +157,9 @@ if(args[0]==='exec' && args.includes('validate')) {
       body = JSON.parse(data || "{}");
     requests.push({ path, body });
     let value: unknown = {};
-    if (path === "/claim")
+    if (path === "/executions/fix-execution/heartbeat")
+      value = { interrupt: existsSync(lookup) };
+    else if (path === "/claim")
       value = claimed ? null : ((claimed = true), { kind: "turn", job });
     else if (["/environments", "/deliveries", "/titles"].includes(path))
       value = [];
@@ -207,6 +230,7 @@ if(args[0]==='exec' && args.includes('validate')) {
         (r) => r.path === "/executions/fix-execution/complete",
       )!.body,
       runs,
+      lookedUp: existsSync(lookup),
       context: JSON.parse(readFileSync(resolve(root, "context.json"), "utf8")),
       artifactCalls: requests.filter(
         (r) =>

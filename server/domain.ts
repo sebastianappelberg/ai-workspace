@@ -423,6 +423,8 @@ export class Domain {
       untrusted?: UntrustedPart[];
       /** Files for its first turn, with base64 content. */
       attachments?: { name: string; mime: string; content: string }[];
+      /** The owner typed the prompt (Message `typed`). */
+      typed?: boolean;
     },
   ): Session {
     const p = this.project(input.projectId, owner);
@@ -484,6 +486,7 @@ export class Domain {
         origin: input.origin,
         focus: input.focus,
         untrusted: input.untrusted,
+        typed: input.typed,
       });
       return this.store.require("sessions", s.id);
     });
@@ -514,6 +517,8 @@ export class Domain {
       untrusted?: UntrustedPart[];
       /** Sent from an archived session's message box: restores it first. */
       restore?: boolean;
+      /** The owner typed it (Message `typed`). */
+      typed?: boolean;
     },
   ): Message {
     let s = this.session(id, owner);
@@ -590,6 +595,7 @@ export class Domain {
         intent,
         mode: input.mode,
         ...(input.origin && { origin: input.origin }),
+        ...(input.typed && !input.origin && { typed: true as const }),
         ...(input.focus && { focus: input.focus }),
         ...(input.untrusted?.length && {
           untrusted: fencedParts(input.untrusted),
@@ -910,7 +916,10 @@ export class Domain {
         }
         return last;
       }
-      const branch = baseBranch(this.store.require("projects", s.projectId), s);
+      const project = this.store.require("projects", s.projectId);
+      const branch = baseBranch(project, s);
+      const unreviewed =
+        mode === "merge_main" && project.reviewBeforeMerge === false;
       const m = messageId
         ? this.store.require("messages", messageId)
         : this.store.put("messages", {
@@ -918,8 +927,9 @@ export class Domain {
             projectId: s.projectId,
             sessionId: id,
             role: "user",
-            content:
-              mode === "merge_main"
+            content: unreviewed
+              ? `Integrate the latest GitHub ${branch}, resolve conflicts, then merge and push directly to ${branch} without independent review. Ask me if a decision is necessary.`
+              : mode === "merge_main"
                 ? `Integrate the latest GitHub ${branch}, resolve conflicts, reuse a passing review for unchanged code or independently review and fix changes, then merge and push directly to ${branch}. Ask me if a decision is necessary.`
                 : "Open a draft PR for the current session changes.",
             attachments: [],
@@ -946,6 +956,7 @@ export class Domain {
         findings: [],
         repairs: 0,
         maxRepairs: repairBudget,
+        ...(unreviewed && { unreviewed }),
       });
       if (resolveFirst)
         this.enqueue(
@@ -1996,6 +2007,7 @@ export class Domain {
       retryAt?: string;
       resetAt?: string;
       revision?: string;
+      differs?: boolean;
       review?: ReviewVerdict;
       question?: boolean;
       mainRevision?: string;
@@ -2228,6 +2240,8 @@ export class Domain {
             next.kind === "repair",
           );
       }
+      if (result.status === "succeeded" && !result.question)
+        this.mergeAutomatically(s, e, !!result.differs);
       this.store.event("message.completed", m, s.projectId, s.id);
       this.store.event(
         "execution.completed",
@@ -2237,6 +2251,44 @@ export class Domain {
       );
       return { ok: true };
     });
+  }
+  /**
+   * In a project that merges automatically, all of a session's work is meant
+   * to reach main, as if the owner had pressed Merge to main: after a Build
+   * turn the owner typed succeeds, the session requests that ordinary merge,
+   * whether or not the turn itself changed files (manual edits, earlier work
+   * and updates from main are included, as the button would include them).
+   * It needs the worker's verification that the session's files differ from
+   * its main: identical files or a failed lookup request nothing. Anything
+   * that would refuse the button (an open delivery, queued work, the
+   * read-only lock, no repository) leaves the session for the owner.
+   */
+  private mergeAutomatically(s: Session, e: Execution, differs: boolean) {
+    const p = this.store.require("projects", s.projectId);
+    const m = this.store.get("messages", e.messageId);
+    if (
+      !p.autoMerge ||
+      p.scope ||
+      e.kind !== "turn" ||
+      !e.editable ||
+      e.deliveryId ||
+      e.reviewAndFix ||
+      e.interruptRequested ||
+      e.origin ||
+      !m?.typed ||
+      m.origin ||
+      m.intent !== "edit" ||
+      !differs ||
+      this.openDelivery(s.id)
+    )
+      return;
+    try {
+      this.store.savepoint(() =>
+        this.requestDelivery(s.id, s.ownerId, undefined, "merge_main"),
+      );
+    } catch (error) {
+      if (!(error instanceof DomainError)) throw error;
+    }
   }
   /**
    * An automatic retry asks for what the owner's retry does, so it needs what

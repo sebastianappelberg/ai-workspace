@@ -198,9 +198,11 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
     return {
       delivery,
       kind: "integration",
-      content: findings.length
-        ? `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, then repair the findings the last independent review left open, and push the independently reviewed result.`
-        : `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result.`,
+      content: d.unreviewed
+        ? `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, and push the result; this project merges without independent review.`
+        : findings.length
+          ? `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, then repair the findings the last independent review left open, and push the independently reviewed result.`
+          : `Retry the requested merge to ${branch}. Integrate its current state, resolve conflicts, reuse a passing review for unchanged code, and push the independently reviewed result.`,
     };
   if (findings.length)
     return {
@@ -352,6 +354,19 @@ function afterIntegration(d: Delivery, step: StepOutcome): Transition {
         status: "blocked",
         error:
           "Integration did not return a main revision and a completed checkpoint",
+      },
+    };
+  // The project merges without independent review: the integrated code is
+  // what the push lands.
+  if (d.unreviewed)
+    return {
+      delivery: {
+        ...integrated,
+        status: "ready",
+        reviewedRevision: step.revision,
+        revision: step.revision,
+        findings: [],
+        error: undefined,
       },
     };
   // A retry repairs what the last failed review left open before reviewing.

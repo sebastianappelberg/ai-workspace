@@ -194,6 +194,8 @@ export const engineOf = (d: { engine?: boolean | { preload?: string[] } }) =>
 export const projectPatch = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   allowContainerEngine: z.boolean().optional(),
+  reviewBeforeMerge: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
   data: z.object({ promoteOnMerge: z.boolean() }).strict().optional(),
   instructions: z.string().max(100_000).optional(),
   definition: definitionSchema.optional(),

@@ -524,9 +524,11 @@ async function runTurn(
           status: "succeeded",
           output: open
             ? `Integrated the latest ${integration.baseBranch}. Repairing the findings the last independent review left open, then reviewing before pushing.`
-            : reusedReviewId
-              ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
-              : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
+            : job.delivery.unreviewed
+              ? `Integrated the latest ${integration.baseBranch}. This project merges without independent review; proceeding to push.`
+              : reusedReviewId
+                ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
+                : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
           revision: checkpoint.revision,
           mainRevision: integration.mainRevision,
           conflictPaths: [],
@@ -1225,6 +1227,14 @@ async function checkAndFix(
           job.delivery?.mainRevision,
         )
       : undefined;
+  // Whether the session has files to merge, whatever its commits
+  // (`Domain.mergeAutomatically`). Before the stop check below, so a Stop
+  // during the lookup still pauses the turn.
+  const differs =
+    e.kind === "turn" &&
+    e.editable &&
+    !e.deliveryId &&
+    (await filesDiffer(runtime, id, revision));
   const isStopped = s.stopped() || deps.stopping();
   return {
     code,
@@ -1246,6 +1256,7 @@ async function checkAndFix(
             : undefined,
       ...(parsed.limited ? limitRetry(parsed) : {}),
       revision,
+      ...(differs && { differs }),
       review,
       // A turn whose agent could not fix validation asks the owner; other
       // failures stay blocked.
@@ -1297,4 +1308,29 @@ export async function saveProjectDefinition(
   return saved && "proposal" in saved
     ? { ...validation, proposal: saved.proposal }
     : validation;
+}
+
+/**
+ * Whether a checkpoint's files verifiably differ from the session's base's:
+ * a lookup that fails, or no base, is no evidence of a difference.
+ */
+export async function filesDiffer(
+  runtime: Pick<Runtime, "gitResult" | "state">,
+  id: string,
+  revision: string | undefined,
+) {
+  const base = runtime.state(id)?.baseRevision;
+  if (!base || !revision) return false;
+  const trees = await runtime.gitResult(id, [
+    "rev-parse",
+    `${revision}^{tree}`,
+    `${base}^{tree}`,
+  ]);
+  const [a, b] = trees.stdout.trim().split("\n");
+  return (
+    !trees.code &&
+    /^[0-9a-f]{40,64}$/.test(a) &&
+    /^[0-9a-f]{40,64}$/.test(b ?? "") &&
+    a !== b
+  );
 }

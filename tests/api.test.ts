@@ -3942,3 +3942,31 @@ test("an event stream first names the application instance its state came from",
   // Another process, as after a restart, is another instance.
   assert.notEqual(await hello(second.request), state.instance);
 });
+
+test("merge review and automatic merge are owner settings of ordinary projects", async (t) => {
+  const { request, domain, project, store } = setup(t);
+  // A project that never set them reviews and waits for the Merge button.
+  assert.equal(project.reviewBeforeMerge, undefined);
+  assert.equal(project.autoMerge, undefined);
+  const saved = await request(`/api/projects/${project.id}`, "PATCH", {
+    reviewBeforeMerge: false,
+    autoMerge: true,
+  });
+  assert.equal(saved.status, 200);
+  const after = store.require("projects", project.id);
+  assert.equal(after.reviewBeforeMerge, false);
+  assert.equal(after.autoMerge, true);
+  // Other edits leave them as they are.
+  await request(`/api/projects/${project.id}`, "PATCH", { name: "Notes" });
+  assert.equal(store.require("projects", project.id).reviewBeforeMerge, false);
+  assert.equal(store.require("projects", project.id).autoMerge, true);
+  const workspace = domain.workspace("local-owner");
+  assert.equal(
+    (
+      await request(`/api/projects/${workspace.id}`, "PATCH", {
+        autoMerge: true,
+      })
+    ).status,
+    400,
+  );
+});

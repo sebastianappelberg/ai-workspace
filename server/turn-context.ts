@@ -358,7 +358,7 @@ export function promptFor(job: Job, fullBar = false) {
   const branch = baseBranch(job.project, job.session, job.delivery);
   const delivery =
     job.delivery?.mode === "merge_main"
-      ? ` The owner has already authorized review, repair, and a direct GitHub ${branch} push. The trusted worker handles publication. Continue this delivery without asking for permission again; ask only when a necessary product decision cannot be inferred.`
+      ? ` The owner has already authorized ${job.delivery.unreviewed ? `a direct GitHub ${branch} push without independent review` : `review, repair, and a direct GitHub ${branch} push`}. The trusted worker handles publication. Continue this delivery without asking for permission again; ask only when a necessary product decision cannot be inferred.`
       : "";
   // A turn outside the delivery never finishes it, so the agent must not report it as done.
   const pending =

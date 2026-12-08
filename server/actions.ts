@@ -336,8 +336,11 @@ export function createActions(
     if (p.scope) {
       ensure(!b.sources?.length, "The Workspace holds no repositories");
       ensure(
-        b.allowContainerEngine === undefined && b.data === undefined,
-        "The Workspace has no container engine or project data",
+        b.allowContainerEngine === undefined &&
+          b.data === undefined &&
+          b.reviewBeforeMerge === undefined &&
+          b.autoMerge === undefined,
+        "The Workspace has no container engine, project data or merges",
       );
       ensure(
         !b.definition ||

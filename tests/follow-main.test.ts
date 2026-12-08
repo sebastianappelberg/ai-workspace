@@ -34,7 +34,7 @@ import { Domain } from "../server/domain.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
 import { config, configured } from "./fixtures.ts";
-import type { ActiveTurn } from "../server/turn.ts";
+import { filesDiffer, type ActiveTurn } from "../server/turn.ts";
 import type { AppCall } from "../server/app-client.ts";
 import { afterFollow, definitionHash } from "../server/follow-machine.ts";
 import { turnStateSchema } from "../server/protocol.ts";
@@ -798,6 +798,30 @@ test("a main integration finishes an update following left conflicted, then merg
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
+  }
+});
+
+test("a session whose edit was reverted has its base's files again, whatever its commits", async () => {
+  const f = await fixture();
+  try {
+    const base = f.runtime.state("session")!.baseRevision!;
+    const differs = (revision: string) =>
+      filesDiffer(f.runtime, "session", revision);
+    assert.equal(await differs(base), false);
+    const edited = await f.edit("code.txt", "edited\n");
+    assert.equal(await differs(edited.revision), true);
+    const reverted = await f.edit("code.txt", "base\n");
+    assert.notEqual(reverted.revision, base);
+    assert.equal(await differs(reverted.revision), false);
+    // A lookup that fails is no evidence of a difference.
+    assert.equal(await differs("0".repeat(40)), false);
+    const failing = {
+      state: (id: string) => f.runtime.state(id),
+      gitResult: async () => ({ code: 128, stdout: "", stderr: "busy" }),
+    } as any;
+    assert.equal(await filesDiffer(failing, "session", edited.revision), false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
   }
 });
 

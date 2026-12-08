@@ -418,6 +418,48 @@ test("make operable waits for the key, then starts a Build session holding the k
   assert.equal(second.status, 409);
 });
 
+test("a Make operable session never merges automatically; the owner's own Build turn there does", async () => {
+  const t = setup();
+  t.store.put("projects", {
+    ...t.store.require("projects", t.project.id),
+    autoMerge: true,
+  });
+  const made = await t.owned(
+    `/api/projects/${t.project.id}/operations/make-operable`,
+    "POST",
+    { requestId: "operable-1" },
+  );
+  const [work] = await t.claim();
+  await t.report(work, { publicKey, keyId: "kid-1" });
+  const sessionId = t.store.require("resources", made.body.id).sessionId!;
+  const finish = (revision: string) => {
+    const job = t.domain.claim()!;
+    assert.equal(job.session.id, sessionId);
+    assert.equal(job.execution.editable, true);
+    t.domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      revision,
+      differs: true,
+    });
+  };
+  // The kit's Build turn changes code, and leaves merging to the owner.
+  finish("a".repeat(40));
+  assert.deepEqual(t.store.all("deliveries", { sessionId }), []);
+  const sent = await t.owned(`/api/sessions/${sessionId}/messages`, "POST", {
+    content: "Tighten the health check",
+    attachments: [],
+    requestId: "owner-edit",
+    mode: "build",
+  });
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  finish("b".repeat(40));
+  assert.deepEqual(
+    t.store.all("deliveries", { sessionId }).map((d) => d.mode),
+    ["merge_main"],
+  );
+});
+
 test("a session that can no longer start says why instead of retrying", async () => {
   const t = setup();
   const made = await t.owned(

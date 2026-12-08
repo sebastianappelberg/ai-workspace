@@ -141,6 +141,14 @@ export interface Project extends Entity {
   archivedAt?: string;
   /** Owner-only: sessions may run a privileged, session-private engine. */
   allowContainerEngine?: boolean;
+  /** Owner-only: Merge to main runs the independent review (absent = true). */
+  reviewBeforeMerge?: boolean;
+  /**
+   * Owner-only: all of a session's work is meant to reach main, so a
+   * successful Build turn the owner typed requests Merge to main for its
+   * session, as the button does (`Domain.mergeAutomatically`).
+   */
+  autoMerge?: boolean;
   data?: ProjectData;
 }
 export type SessionStatus =
@@ -262,6 +270,11 @@ export interface Message extends Entity {
   mode?: TurnMode;
   /** Sent by a Workspace agent, a report-back or an automation, not the owner. */
   origin?: Origin;
+  /**
+   * The owner sent it from a session's message box or the new-session form,
+   * not a feature that writes requests for them (such as Make operable).
+   */
+  typed?: true;
   /** Asked from another session: the session the owner was viewing. */
   focus?: { sessionId: string };
   /**
@@ -693,6 +706,11 @@ export interface Delivery extends Entity {
   rounds?: ReviewRound[];
   awaitingStep?: "integration" | "repair";
   reviewReused?: boolean;
+  /**
+   * A main merge requested while its project merged without independent
+   * review: integration goes straight to the push.
+   */
+  unreviewed?: boolean;
   commitUrl?: string;
   status:
     | "integrating"

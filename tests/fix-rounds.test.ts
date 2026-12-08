@@ -76,3 +76,25 @@ test(
     );
   },
 );
+
+test(
+  "an owner Build reports whether its files differ from main, whatever the project's merge setting at claim",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    // The project doesn't merge automatically when the turn is claimed; the
+    // owner may turn it on before it completes (Domain.mergeAutomatically).
+    const r = await turn(0);
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    assert.equal(r.completed.differs, true);
+  },
+);
+
+test(
+  "a Stop that arrives during the final tree lookup pauses the turn",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const r = await turn(0, [], true, {}, { stopDuringLookup: true });
+    assert.equal(r.lookedUp, true);
+    assert.equal(r.completed.status, "paused", JSON.stringify(r.completed));
+  },
+);
