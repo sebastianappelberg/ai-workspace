@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { putResource } from "./resource-fixture.ts";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -1293,6 +1294,220 @@ test("Workspace configuration needs exact owner Apply, rejects stale/replayed pr
     ).status,
     400,
   );
+});
+test("project proposals go stale only when a part they change was changed", async (t) => {
+  const { turn, project, store, request, approve } = setup(t);
+  const { act } = turn("Configure in parts");
+  const stored = () => store.require("projects", project.id);
+  const status = async (p: { body: any }) =>
+    (await request(`/api/artifacts/${p.body.id}/proposal`)).body.status;
+  const seeded = await request(`/api/projects/${project.id}`, "PATCH", {
+    documents: [
+      { id: randomUUID(), name: "One", content: "1", version: 1 },
+      { id: randomUUID(), name: "Two", content: "2", version: 1 },
+    ],
+  });
+  assert.equal(seeded.status, 200);
+  const [one, two] = stored().documents.map(({ id, name, content }) => ({
+    id,
+    name,
+    content,
+  }));
+  // Different definition keys and different documents both apply.
+  const setup1 = await act("update_project", {
+    projectId: project.id,
+    definition: { test: "npm test" },
+    documents: [{ id: one.id, name: "One", content: "1 edited" }, two],
+  });
+  const setup2 = await act("update_project", {
+    projectId: project.id,
+    definition: { setup: "npm ci" },
+    documents: [one, { id: two.id, name: "Two", content: "2 edited" }],
+  });
+  // Repeats the first one's environment and adds a design document.
+  const design = await act("update_project", {
+    projectId: project.id,
+    definition: { test: "npm test" },
+    documents: [one, two, { name: "Design", content: "Plan" }],
+  });
+  // The same values as the first, already applied by then.
+  const repeat = await act("update_project", {
+    projectId: project.id,
+    definition: { test: "npm test" },
+  });
+  // A different value for the same key.
+  const conflict = await act("update_project", {
+    projectId: project.id,
+    definition: { test: "npm run check" },
+  });
+  // Stored before parts: the whole snapshot still decides.
+  const legacy = await act("update_project", {
+    projectId: project.id,
+    instructions: "Legacy",
+  });
+  const { parts: _, ...old } = store.require("proposals", legacy.body.id);
+  store.put("proposals", old);
+
+  assert.equal((await approve(setup1)).status, 200);
+  assert.equal(await status(setup2), "pending");
+  // The card shows what Apply writes: its parts over the project as it is now.
+  const view = (await request(`/api/artifacts/${setup2.body.id}/proposal`))
+    .body;
+  assert.equal(view.after.definition.test, "npm test");
+  assert.equal(view.after.definition.setup, "npm ci");
+  assert.deepEqual(
+    view.after.documents.map((d: any) => d.content),
+    ["1 edited", "2 edited"],
+  );
+  assert.equal((await approve(setup2)).status, 200);
+  assert.equal(await status(design), "pending");
+  assert.equal((await approve(design)).status, 200);
+  assert.equal(stored().definition.test, "npm test");
+  assert.equal(stored().definition.setup, "npm ci");
+  assert.deepEqual(
+    stored().documents.map((d) => [d.id, d.content]),
+    [
+      [one.id, "1 edited"],
+      [two.id, "2 edited"],
+      [stored().documents[2].id, "Plan"],
+    ],
+  );
+  assert.equal(await status(repeat), "in_effect");
+  assert.equal((await approve(repeat)).status, 409);
+  assert.equal(await status(conflict), "stale");
+  assert.equal((await approve(conflict)).status, 409);
+  assert.equal(stored().definition.test, "npm test");
+  // A legacy proposal is stale once anything it read changed, and the exact
+  // version check still holds for one that applies.
+  assert.equal(await status(legacy), "pending");
+  const wrong = await request(
+    `/api/artifacts/${legacy.body.id}/apply`,
+    "POST",
+    { requestId: "wrong-version", expectedVersionId: setup1.body.id },
+  );
+  assert.equal(wrong.status, 409);
+  assert.equal((await approve(legacy)).status, 200);
+  assert.equal(stored().instructions, "Legacy");
+  const legacyStale = await act("update_project", {
+    projectId: project.id,
+    definition: { start: "npm start" },
+  });
+  const { parts: __, ...older } = store.require(
+    "proposals",
+    legacyStale.body.id,
+  );
+  store.put("proposals", older);
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    definition: { ...stored().definition, setup: "npm install" },
+  });
+  assert.equal(await status(legacyStale), "stale");
+});
+test("project proposal documents keep whole-list writes when parts would be ambiguous or invalid", async (t) => {
+  const { turn, project, store, request, approve } = setup(t);
+  const { act } = turn("Documents in parts");
+  const stored = () => store.require("projects", project.id);
+  const listed = () =>
+    stored().documents.map(({ id, name, content }) => ({ id, name, content }));
+  const view = async (p: { body: any }) =>
+    (await request(`/api/artifacts/${p.body.id}/proposal`)).body;
+  await request(`/api/projects/${project.id}`, "PATCH", {
+    documents: [
+      { id: randomUUID(), name: "One", content: "1", version: 1 },
+      { id: randomUUID(), name: "Two", content: "2", version: 1 },
+    ],
+  });
+  const [one, two] = listed();
+  // Two different values for one document are refused when proposed.
+  const twice = await act("update_project", {
+    projectId: project.id,
+    documents: [one, { ...one, content: "other" }, two],
+  });
+  assert.equal(twice.status, 400);
+  // A swap applies as the proposed order.
+  const swap = await act("update_project", {
+    projectId: project.id,
+    documents: [two, one],
+  });
+  assert.equal((await view(swap)).status, "pending");
+  assert.equal((await approve(swap)).status, 200);
+  assert.deepEqual(
+    listed().map((d) => d.name),
+    ["Two", "One"],
+  );
+  // A new document replacing one under its name, and two new documents
+  // sharing a name, are written as proposed.
+  const replacement = { id: randomUUID(), name: "One", content: "new" };
+  const replace = await act("update_project", {
+    projectId: project.id,
+    documents: [two, replacement],
+  });
+  assert.equal((await approve(replace)).status, 200);
+  assert.deepEqual(listed(), [two, replacement]);
+  const same = [
+    { id: randomUUID(), name: "Same", content: "a" },
+    { id: randomUUID(), name: "Same", content: "b" },
+  ];
+  const pair = await act("update_project", {
+    projectId: project.id,
+    documents: [two, replacement, ...same],
+  });
+  assert.equal((await approve(pair)).status, 200);
+  assert.deepEqual(listed(), [two, replacement, ...same]);
+  // Two proposals that each fit, but not together: the second goes stale.
+  const many = (prefix: string, n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      name: `${prefix} ${i}`,
+      content: "x",
+    }));
+  const base = listed();
+  const first = await act("update_project", {
+    projectId: project.id,
+    documents: [...base, ...many("A", 50)],
+  });
+  const second = await act("update_project", {
+    projectId: project.id,
+    documents: [...base, ...many("B", 50)],
+  });
+  assert.equal((await approve(first)).status, 200);
+  const late = await view(second);
+  assert.equal(late.status, "stale");
+  assert.equal(late.after.documents.length, 54);
+  assert.equal((await approve(second)).status, 409);
+  assert.equal(stored().documents.length, 54);
+  // An applied card keeps showing what it wrote after the project moves on.
+  const edit = await act("update_project", {
+    projectId: project.id,
+    documents: listed().map((d) =>
+      d.id === two.id ? { ...d, content: "2 edited" } : d,
+    ),
+  });
+  assert.equal((await approve(edit)).status, 200);
+  await request(`/api/projects/${project.id}`, "PATCH", { documents: [] });
+  const applied = await view(edit);
+  assert.equal(applied.status, "applied");
+  assert.equal(
+    applied.after.documents.find((d: any) => d.id === two.id).content,
+    "2 edited",
+  );
+  // Two documents taking a new document's name make it stale in any order.
+  const design = await act("update_project", {
+    projectId: project.id,
+    instructions: "Designed",
+    documents: [{ name: "Design", content: "Plan" }],
+  });
+  const matching = { id: randomUUID(), name: "Design", content: "Plan" };
+  const other = { id: randomUUID(), name: "Design", content: "Other" };
+  for (const order of [
+    [other, matching],
+    [matching, other],
+  ]) {
+    await request(`/api/projects/${project.id}`, "PATCH", {
+      documents: order.map((d) => ({ ...d, version: 1 })),
+    });
+    assert.equal((await view(design)).status, "stale");
+  }
+  assert.equal((await approve(design)).status, 409);
+  assert.notEqual(stored().instructions, "Designed");
 });
 test("project creation, settings and unlocking have no mutation before owner Apply", async (t) => {
   const { turn, project, target, store, approve } = setup(t);

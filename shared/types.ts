@@ -1044,6 +1044,12 @@ interface WorkspaceProposal extends Entity {
   action: string;
   input: Record<string, unknown>;
   beforeHash: string;
+  /**
+   * An update_project proposal's parts (a definition key, a document, or a
+   * whole field) with a hash of each one's value at publication. Proposals
+   * without it go stale when their whole snapshot changes.
+   */
+  parts?: Record<string, string>;
   before: unknown;
   after: unknown;
   appliedAt?: string;

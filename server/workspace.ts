@@ -1344,6 +1344,139 @@ export function createWorkspace(
       data: p.data ?? null,
     };
   }
+  // An update_project proposal's parts: "definition.<key>", "document:<id>",
+  // "new document:<name>", or a whole field. A value read from the project
+  // view `current` gives, or from the proposal's input; null when absent.
+  // Several documents under a new document's name match neither its value
+  // nor its absence, so the proposal is stale.
+  function partValue(v: any, key: string) {
+    if (key.startsWith("definition."))
+      return v.definition?.[key.slice(11)] ?? null;
+    if (!key.includes(":")) return v[key] ?? null;
+    const id = key.slice(key.indexOf(":") + 1);
+    const ds = (v.documents ?? [])
+      .filter((x: any) =>
+        key.startsWith("new ") ? x.name === id : x.id === id,
+      )
+      .map((d: any) => ({ name: d.name, content: d.content }));
+    return ds.length > 1 ? ds : (ds[0] ?? null);
+  }
+  const projectView = (owner: string, id: string): any =>
+    current(owner, { kind: "project", id, fields: {} });
+  /** What an update_project proposal changes: each part, as a key. */
+  function projectParts(owner: string, raw: any, b: any) {
+    const p = projectView(owner, b.projectId);
+    const keys = ["name", "instructions", "sources"].filter((k) => k in b);
+    for (const k of [
+      ...Object.keys(raw.definition ?? {}),
+      ...(raw.removeDefinitionFields ?? []),
+    ])
+      keys.push(`definition.${k}`);
+    if (b.documents) {
+      const ids = b.documents.map((d: any) => d.id);
+      ensure(
+        new Set(ids).size === ids.length,
+        "Document identifiers must be unique",
+      );
+      // A reorder, or a new document sharing a name, keeps the whole list.
+      const kept = p.documents.filter((d: any) => ids.includes(d.id));
+      const all = [...p.documents, ...b.documents];
+      if (
+        kept.map((d: any) => d.id).join() !==
+          ids
+            .filter((id: string) => kept.some((d: any) => d.id === id))
+            .join() ||
+        b.documents.some(
+          (d: any) =>
+            !kept.some((x: any) => x.id === d.id) &&
+            all.some((x) => x.id !== d.id && x.name === d.name),
+        )
+      )
+        keys.push("documents");
+      else {
+        for (const d of b.documents) {
+          const known = p.documents.find((x: any) => x.id === d.id);
+          if (!known) keys.push(`new document:${d.name}`);
+          else if (known.name !== d.name || known.content !== d.content)
+            keys.push(`document:${d.id}`);
+        }
+        for (const d of p.documents)
+          if (!ids.includes(d.id)) keys.push(`document:${d.id}`);
+      }
+    }
+    return Object.fromEntries(keys.map((k) => [k, digest(partValue(p, k))]));
+  }
+  /**
+   * Where a proposal's target stands: "pending" to apply, "stale" once what
+   * it read changed, or "in_effect" when every part already holds its value.
+   * A part changed only to its proposed value is not a conflict, but one
+   * whose combined write is no longer valid is stale.
+   */
+  function proposalTarget(owner: string, p: Tables["proposals"]) {
+    if (!p.parts)
+      return digest(proposalBefore(owner, p.action, p.input)) === p.beforeHash
+        ? "pending"
+        : "stale";
+    const v = projectView(owner, p.input.projectId as string);
+    let open = false;
+    for (const [key, hash] of Object.entries(p.parts)) {
+      const value = digest(partValue(v, key));
+      if (value === digest(partValue(p.input, key))) continue;
+      if (value !== hash) return "stale";
+      open = true;
+    }
+    if (!open) return "in_effect";
+    try {
+      const w = projectUpdate.parse(proposalWrite(owner, p));
+      const ids = (w.documents ?? []).map((d) => d.id);
+      return new Set(ids).size === ids.length ? "pending" : "stale";
+    } catch (e) {
+      if (e instanceof z.ZodError || e instanceof DomainError) return "stale";
+      throw e;
+    }
+  }
+  /**
+   * What Apply writes: the input, or for a proposal with parts, its parts
+   * over the project as it is now. Untouched definition keys and documents
+   * keep their current values and places; new documents are appended.
+   */
+  function proposalWrite(owner: string, p: Tables["proposals"]) {
+    if (!p.parts) return p.input;
+    const b = p.input as any;
+    const v = projectView(owner, b.projectId);
+    const out: any = { ...b };
+    if (b.definition) {
+      const definition: any = { ...v.definition };
+      for (const key of Object.keys(p.parts))
+        if (key.startsWith("definition.")) {
+          const k = key.slice(11);
+          if (k in b.definition) definition[k] = b.definition[k];
+          else delete definition[k];
+        }
+      out.definition = definitionSchema.parse(definition);
+    }
+    if (b.documents && !p.parts.documents) {
+      let documents = v.documents as any[];
+      for (const key of Object.keys(p.parts)) {
+        const id = key.slice(key.indexOf(":") + 1);
+        if (key.startsWith("document:")) {
+          const d = b.documents.find((x: any) => x.id === id);
+          documents = d
+            ? documents.map((x) => (x.id === id ? d : x))
+            : documents.filter((x) => x.id !== id);
+        } else if (
+          key.startsWith("new document:") &&
+          !documents.some((x) => x.name === id)
+        )
+          documents = [
+            ...documents,
+            b.documents.find((x: any) => x.name === id),
+          ];
+      }
+      out.documents = documents;
+    }
+    return out;
+  }
   domain.registerProposal = (a, raw) => {
     if (a.mime !== proposalMime) return;
     ensure(
@@ -1388,6 +1521,9 @@ export function createWorkspace(
       action: body.action,
       input: b,
       beforeHash: digest(before),
+      ...(body.action === "update_project" && {
+        parts: projectParts(ws.ownerId, body.input, b),
+      }),
       before: redactDeep(before),
       after: redactDeep(b),
     });
@@ -1558,9 +1694,7 @@ export function createWorkspace(
     if (latestId !== p.id) return "superseded";
     if (p.discardedAt) return "discarded";
     if (proposalExpiry(p) <= now()) return "expired";
-    return digest(proposalBefore(owner, p.action, p.input)) !== p.beforeHash
-      ? "stale"
-      : "pending";
+    return proposalTarget(owner, p);
   }
   function proposalView(owner: string, id: string) {
     const a = store.require("artifacts", id);
@@ -1576,16 +1710,30 @@ export function createWorkspace(
       .all("proposals", { sessionId: a.sessionId })
       .filter((x) => x.artifactId === a.artifactId);
     // This route is owner-authenticated. Approval must show the same complete
-    // input Apply uses, including values masked in agent-readable artifacts.
-    const before = proposalBefore(owner, p.action, p.input);
+    // input Apply uses, including values masked in agent-readable artifacts:
+    // what it writes now, what it wrote, or else what was proposed.
+    const status = proposalStatus(owner, p, versions, latest?.id);
+    const record =
+      p.parts && typeof p.result?.actionId === "string"
+        ? store.get("actions", p.result.actionId)
+        : undefined;
+    const after =
+      status === "pending"
+        ? proposalWrite(owner, p)
+        : record?.applied
+          ? {
+              projectId: p.input.projectId,
+              ...(record.applied as Applied).fields,
+            }
+          : p.input;
     return {
       id: a.id,
       artifactId: a.artifactId,
       action: p.action,
       ...describe(owner, p),
-      before,
-      after: p.input,
-      status: proposalStatus(owner, p, versions, latest?.id),
+      before: proposalBefore(owner, p.action, after),
+      after,
+      status,
     };
   }
   function applyProposal(owner: string, id: string, raw: unknown) {
@@ -1622,16 +1770,22 @@ export function createWorkspace(
           "This proposal expired; ask Workspace for a new one",
           409,
         );
+        const target = proposalTarget(owner, p);
         ensure(
-          digest(proposalBefore(owner, p.action, p.input)) === p.beforeHash,
+          target !== "stale",
           "Target changed since the proposal; request a new proposal",
+          409,
+        );
+        ensure(
+          target !== "in_effect",
+          "This proposal is already in effect",
           409,
         );
         let out: Outcome;
         if (writes[p.action])
           out = writes[p.action].run(
             owner,
-            writes[p.action].schema.parse(p.input),
+            writes[p.action].schema.parse(proposalWrite(owner, p)),
             undefined,
             id,
           );
@@ -1768,7 +1922,7 @@ export function createWorkspace(
       status:
         status === "pending"
           ? "pending"
-          : status === "applied"
+          : status === "applied" || status === "in_effect"
             ? "applied"
             : status === "discarded"
               ? "discarded"

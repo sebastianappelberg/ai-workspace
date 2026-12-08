@@ -5824,16 +5824,18 @@ function Proposal({
             ? "Loading proposal…"
             : proposal.status === "applied"
               ? "Applied."
-              : proposal.status === "stale"
-                ? "The target changed. Ask Workspace for an updated proposal."
-                : proposal.status === "superseded"
-                  ? "A newer version replaces this proposal."
-                  : proposal.status === "discarded"
-                    ? "Discarded from Approvals. Ask Workspace again if you want it."
-                    : proposal.status === "expired"
-                      ? "This proposal expired after a week. Ask Workspace again if you still want it."
-                      : (proposal.message ??
-                        "This proposal needs a new validated version before it can be applied.")}
+              : proposal.status === "in_effect"
+                ? "Already in effect: the project already holds these values."
+                : proposal.status === "stale"
+                  ? "The target changed. Ask Workspace for an updated proposal."
+                  : proposal.status === "superseded"
+                    ? "A newer version replaces this proposal."
+                    : proposal.status === "discarded"
+                      ? "Discarded from Approvals. Ask Workspace again if you want it."
+                      : proposal.status === "expired"
+                        ? "This proposal expired after a week. Ask Workspace again if you still want it."
+                        : (proposal.message ??
+                          "This proposal needs a new validated version before it can be applied.")}
         </p>
       )}
     </div>
