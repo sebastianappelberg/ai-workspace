@@ -417,9 +417,10 @@ test("a session engine runs containers with shared bind mounts, preloaded images
     );
     const prefix = Buffer.alloc(2);
     prefix.writeUInt16BE(query.length);
-    const wire = [...Buffer.concat([prefix, query])]
-      .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
-      .join("");
+    const wire = Array.from(
+      Buffer.concat([prefix, query]),
+      (byte) => `\\${byte.toString(8).padStart(3, "0")}`,
+    ).join("");
     const tcp = await exec(
       r,
       id,

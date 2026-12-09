@@ -410,7 +410,7 @@ function readInput(op: Operation, query: URLSearchParams) {
   }
   return input;
 }
-function runRead(op: Operation, input: Record<string, unknown>) {
+function runRead(_op: Operation, input: Record<string, unknown>) {
   const q = String(input.q ?? "").toLowerCase();
   const page = Number(input.page ?? 1);
   const found = notes.filter((n) => n.title.toLowerCase().includes(q));

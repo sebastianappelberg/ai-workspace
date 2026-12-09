@@ -1352,7 +1352,7 @@ test("deployments and domains show per project, with failures pushed once", asyn
     pushes().some((p) => /production deployment is live again on site/.test(p)),
   );
   assert.equal(
-    pushes().filter((p) => /^site: Latest production build failed/.test(p))
+    pushes().filter((p) => p.startsWith("site: Latest production build failed"))
       .length,
     1,
   );

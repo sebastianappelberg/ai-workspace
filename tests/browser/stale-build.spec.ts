@@ -163,6 +163,7 @@ test("a resumed page whose stylesheet failed in an outage restyles in place", as
     const link = document.querySelector<HTMLLinkElement>(
       'link[rel="stylesheet"][href*="/assets/index-"]',
     )!;
+    // oxlint-disable-next-line no-self-assign -- reassigning href reloads the stylesheet
     link.href = link.href;
   });
   await margin(page, "8px");

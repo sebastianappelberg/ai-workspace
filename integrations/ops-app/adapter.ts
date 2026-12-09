@@ -681,7 +681,7 @@ async function runBatch(
   work: ApplyInput,
   ctx: AdapterContext,
 ): Promise<JobOutput<"apply">> {
-  const { api: api, retryMs } = ctx;
+  const { api, retryMs } = ctx;
   const approval = ctx.approval;
   if (!approval || !approval.address)
     return {

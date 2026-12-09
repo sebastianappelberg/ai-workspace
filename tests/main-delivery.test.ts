@@ -1373,7 +1373,7 @@ test("a main merge reusing a closed draft's passing review keeps that draft's fo
     });
     const ready = store.require("deliveries", draft.id);
     assert.equal(ready.status, "ready");
-    assert.ok(ready.notes?.some((n) => /^Follow-up: F2/.test(n)));
+    assert.ok(ready.notes?.some((n) => n.startsWith("Follow-up: F2")));
     // The draft PR is closed on GitHub; its last review passed with no items.
     store.put("deliveries", { ...ready, status: "closed" });
     const passing = store
@@ -1393,7 +1393,9 @@ test("a main merge reusing a closed draft's passing review keeps that draft's fo
     assert.equal(reused.status, "ready");
     assert.equal(reused.reviewReused, true);
     assert.ok(
-      reused.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+      reused.notes?.some((n) =>
+        n.startsWith("Follow-up: F2 (P0, pre-existing)"),
+      ),
     );
     const target = domain.claimDelivery(merge.id);
     assert.match(

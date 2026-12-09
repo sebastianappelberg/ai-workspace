@@ -69,8 +69,6 @@ import {
   integrationName,
   resourceTypeName,
   signsInWithToken,
-} from "../../integrations/index.ts";
-import {
   appIntegration,
   appType,
   checkIntegration,

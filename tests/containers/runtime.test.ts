@@ -396,7 +396,13 @@ test("executables planted in the toolchains cache replace neither the harness no
     // Repository code can write into the cache as a setup script would. Each
     // planted command only records that it ran; the last is the cache's own.
     const names = [
-      ...["codex", "claude", "agy", "node", "git", "bash", "python3"],
+      "codex",
+      "claude",
+      "agy",
+      "node",
+      "git",
+      "bash",
+      "python3",
       "workbench-toolchain-probe",
     ];
     const planted = await run(

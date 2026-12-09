@@ -6,8 +6,6 @@ import {
   type DeploymentView,
   type DomainRow,
   type ProductionSummary,
-} from "../contract/platforms.ts";
-import {
   type DeploymentStatus,
   type PlatformArea,
 } from "../contract/platforms.ts";

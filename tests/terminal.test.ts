@@ -6,10 +6,9 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { connect as tcp, type AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { Store } from "../server/store.ts";
+import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { digest, localOwnerCookie, localOwnerKey } from "../server/auth.ts";
-import { entity } from "../server/store.ts";
 import {
   terminalSockets,
   workerTerminalUpgrade,

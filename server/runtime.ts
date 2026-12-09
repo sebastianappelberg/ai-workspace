@@ -4041,7 +4041,7 @@ export class Runtime {
     return readdirSync(logs)
       .filter(
         (p) =>
-          /\.log$/.test(p) && !lstatSync(resolve(logs, p)).isSymbolicLink(),
+          p.endsWith(".log") && !lstatSync(resolve(logs, p)).isSymbolicLink(),
       )
       .slice(0, 40)
       .flatMap((p) => {

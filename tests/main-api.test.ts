@@ -655,8 +655,15 @@ test("a merge's three converging repairs stay spent when main moves on", () => {
     next(review(["F10"]));
     assert.deepEqual(kinds, [
       "integration",
-      ...["review", "repair", "review", "repair", "review", "repair", "review"],
-      ...["integration", "review"],
+      "review",
+      "repair",
+      "review",
+      "repair",
+      "review",
+      "repair",
+      "review",
+      "integration",
+      "review",
     ]);
     const stopped = f.store.require("deliveries", d.id);
     assert.equal(stopped.status, "blocked");

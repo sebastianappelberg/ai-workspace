@@ -50,9 +50,8 @@ import { ensureWorkspace } from "./workspace-project.ts";
 import type { AskWorkspace } from "./automations.ts";
 import { ensureFits, fill as withSnippets, filledLimits } from "./snippets.ts";
 import { signals } from "./signals.ts";
-import type { Signal } from "../shared/signals.ts";
+import type { Signal, UntrustedPart } from "../shared/signals.ts";
 import { fencedParts } from "./untrusted.ts";
-import type { UntrustedPart } from "../shared/signals.ts";
 import { createOperations, type Operations } from "./operations.ts";
 import { createRepositoryOperations } from "./repository-operations.ts";
 import {

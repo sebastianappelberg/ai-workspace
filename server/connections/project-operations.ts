@@ -1051,7 +1051,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     const nextConformanceAt = after(conformanceInterval);
     const passed = b.outcome === "ok" && !b.problems.length;
     const contract = {
-      ...(b.contract ?? {}),
+      ...b.contract,
       checkedAt: at,
       conformance: passed ? ("pass" as const) : ("fail" as const),
       ...(!passed && {

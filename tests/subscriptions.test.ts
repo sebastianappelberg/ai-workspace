@@ -1,8 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import {
+import fs, {
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -12,6 +10,7 @@ import {
   renameSync,
   symlinkSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {

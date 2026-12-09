@@ -6,8 +6,8 @@ import { redact } from "../../contract/redact.ts";
 import {
   buildDeploymentId,
   type Deployment,
+  type BuildLog,
 } from "../../contract/platforms.ts";
-import { type BuildLog } from "../../contract/platforms.ts";
 
 export const deploymentsKept = 100;
 export const buildLogsKept = 20;

@@ -248,7 +248,7 @@ export function BatchCard({
           b.items.map(async (item, index) => {
             if (item.action === "leave") return null;
             if (!operations) return decisionInput(b, item);
-            const input: Record<string, unknown> = { ...(item.input ?? {}) };
+            const input: Record<string, unknown> = { ...item.input };
             for (const field of item.secretFields ?? []) {
               const value = secrets[secretKey(index, field)];
               // An optional secret left empty isn't sent at all.

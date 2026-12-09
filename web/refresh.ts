@@ -16,7 +16,7 @@ export type Covered = { state?: number; view?: number };
  */
 export class PartsFailed extends Error {
   constructor(
-    readonly cause: Error,
+    override readonly cause: Error,
     readonly parts: { state: boolean; view: boolean },
   ) {
     super(cause.message);

@@ -66,6 +66,9 @@ import type {
   Tables,
   TurnMode,
   WorkspaceAction,
+  Automation,
+  Grant,
+  Snippet,
 } from "../shared/types.ts";
 import {
   idSchema,
@@ -75,7 +78,6 @@ import {
   grants,
   workspaceVia,
 } from "../shared/types.ts";
-import type { Automation, Grant, Snippet } from "../shared/types.ts";
 const automationActions = new Set([
   "create_automation",
   "update_automation",

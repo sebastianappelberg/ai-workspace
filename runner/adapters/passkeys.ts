@@ -7,10 +7,10 @@ import type {
   AccessInput,
   JobOutput,
   PasskeyInput,
+  Job,
 } from "../../contract/runner-protocol.ts";
 import { PasskeyRefused, type Passkeys } from "../passkeys.ts";
 import type { Access } from "../access.ts";
-import type { Job } from "../../contract/runner-protocol.ts";
 
 function change(passkeys: Passkeys, apply: () => void): JobOutput<"register"> {
   try {

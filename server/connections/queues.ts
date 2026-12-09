@@ -3,8 +3,7 @@
 // queue's open items, so an item decided elsewhere closes here too. Closed
 // items stay a while, so a batch can still show what it decided.
 import type { DatabaseSync } from "node:sqlite";
-import { redact } from "../../contract/redact.ts";
-import { secretKey } from "../../contract/redact.ts";
+import { redact, secretKey } from "../../contract/redact.ts";
 import type { QueueField, QueueItem } from "../../contract/operations.ts";
 
 export const closedRetentionMs = 30 * 24 * 60 * 60_000;

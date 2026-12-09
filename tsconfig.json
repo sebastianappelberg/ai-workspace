@@ -8,6 +8,10 @@
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "noUncheckedSideEffectImports": true,
+    "verbatimModuleSyntax": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
@@ -16,12 +20,14 @@
   },
   "include": [
     "contract",
+    "integrations",
     "runner",
     "server",
     "web",
     "shared",
     "tests",
-    "scripts/local.ts",
+    "scripts",
+    "docs/operations/reference/server.ts",
     "vite.config.ts",
     "playwright.config.ts"
   ]

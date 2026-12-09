@@ -2,8 +2,12 @@
 // the resources projects link to: checks, logs, queues and operations.
 import type { Entity, HostOrigin } from "./records.ts";
 import type { AccessPrincipal } from "./access.ts";
-import type { PlatformArea, PlatformDomain } from "./platforms.ts";
-import type { PlatformDetails, ProductionSummary } from "./platforms.ts";
+import type {
+  PlatformArea,
+  PlatformDomain,
+  PlatformDetails,
+  ProductionSummary,
+} from "./platforms.ts";
 import type { ProjectLink } from "./connections.ts";
 import type {
   ApprovalKind,

@@ -111,7 +111,7 @@ function pagesDeployment(d: any, canonical?: string): Deployment[] {
         message: clip(meta.commit_message, 500),
       }),
       ...(typeof d?.url === "string" &&
-        /^https:\/\//.test(d.url) && { url: d.url.slice(0, 500) }),
+        d.url.startsWith("https://") && { url: d.url.slice(0, 500) }),
       createdOn,
       ...(clip(d?.deployment_trigger?.type, 100) && {
         source: clip(d.deployment_trigger.type, 100),

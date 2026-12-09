@@ -111,21 +111,58 @@ const modules: Record<string, Module> = {
   },
   machines: {
     files: [
+      "server/automation-machine.ts",
       "server/delivery-machine.ts",
       "server/follow-machine.ts",
       "server/validation.ts",
     ],
     imports: [
+      "server/automation-machine.ts",
       "server/delivery-machine.ts",
       "server/follow-machine.ts",
       "server/validation.ts",
-      "shared/types.ts",
+      "shared/models.ts",
       "shared/review.ts",
+      "shared/signals.ts",
+      "shared/types.ts",
       "contract/approvals.ts",
     ],
     packages: ["zod"],
     builtins: ["crypto"],
     exposes: "all",
+  },
+  // Shared types and pure helpers used by server, worker, and browser UI:
+  // depends only on itself, contract/, and zod (no server, web, or Node builtins).
+  shared: {
+    files: ["shared/"],
+    imports: ["shared/", "contract/"],
+    packages: ["zod"],
+    builtins: [],
+    exposes: "all",
+  },
+  // Browser UI: reaches only shared/, contract/, and integration descriptions
+  // (never server/, runner/, integration adapters, or Node builtins).
+  web: {
+    files: ["web/"],
+    imports: ["web/", "shared/", "contract/", "integrations/index.ts"],
+    packages: [
+      "@codemirror/lang-javascript",
+      "@codemirror/language",
+      "@codemirror/state",
+      "@fontsource-variable/dm-sans",
+      "@fontsource-variable/manrope",
+      "@lezer/highlight",
+      "@xterm/addon-fit",
+      "@xterm/xterm",
+      "codemirror",
+      "lucide-react",
+      "react",
+      "react-dom",
+      "react-markdown",
+      "remark-gfm",
+    ],
+    builtins: [],
+    exposes: [],
   },
   installation: {
     files: ["server/installation.ts"],
@@ -175,20 +212,144 @@ function filesOf(entries: string[]) {
       : [entry],
   );
 }
+interface ImportEdge {
+  specifier: string;
+  typeOnly: boolean;
+}
+/**
+ * Replace comments with spaces (keeping newlines) and optionally mask string
+ * interiors with spaces so syntax scans ignore text inside comments/strings.
+ */
+function stripSource(source: string, maskStrings: boolean) {
+  let out = "";
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") {
+        out += " ";
+        i++;
+      }
+      if (i < source.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (
+        i < source.length &&
+        !(source[i] === "*" && source[i + 1] === "/")
+      ) {
+        out += source[i] === "\n" ? "\n" : " ";
+        i++;
+      }
+      if (i < source.length) {
+        out += "  ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += quote;
+      i++;
+      while (
+        i < source.length &&
+        source[i] !== quote &&
+        (quote === "`" || source[i] !== "\n")
+      ) {
+        if (source[i] === "\\") {
+          out += maskStrings ? "  " : source[i] + (source[i + 1] ?? "");
+          i += 2;
+          continue;
+        }
+        out += maskStrings && source[i] !== "\n" ? " " : source[i];
+        i++;
+      }
+      if (i < source.length) out += source[i];
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+function isTypeOnlyClause(clause: string) {
+  const trimmed = clause.trim();
+  if (/^type\b/.test(trimmed)) return true;
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  const items = trimmed
+    .slice(1, -1)
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return items.length > 0 && items.every((part) => /^type\s+/.test(part));
+}
+/** Every module import a file makes: static, re-exported, or dynamic. */
+function importsOf(
+  file: string,
+  source = readFileSync(resolve(root, file), "utf8"),
+): ImportEdge[] {
+  const clean = stripSource(source, false);
+  const masked = stripSource(source, true);
+  const edges: ImportEdge[] = [];
+  // Static side-effect imports: `import "spec"`
+  for (const match of clean.matchAll(/^[ \t]*import[ \t]*["']([^"']+)["']/gm))
+    edges.push({ specifier: match[1], typeOnly: false });
+  // Static imports and re-exports with `from "spec"`
+  for (const match of clean.matchAll(
+    /^[ \t]*(?:import|export)\b([^;]*?)\bfrom[ \t]*["']([^"']+)["']/gm,
+  ))
+    edges.push({
+      specifier: match[2],
+      typeOnly: isTypeOnlyClause(match[1]),
+    });
+  // Dynamic `import(...)` and `require(...)` outside comments and strings
+  for (const match of masked.matchAll(/(?<![.\w$])(?:import|require)\s*\(/g)) {
+    const start = match.index + match[0].length;
+    const arg = clean.slice(start);
+    const literal = arg.match(/^\s*["'`]([^"'`]+)["'`]\s*[,)]/);
+    if (literal) edges.push({ specifier: literal[1], typeOnly: false });
+    else if (/^\s*[^"'`\s)]/.test(arg))
+      edges.push({ specifier: "<dynamic module>", typeOnly: false });
+  }
+  return edges;
+}
 /** Every module specifier a file names: static, re-exported or dynamic. */
 function specifiers(
   file: string,
   source = readFileSync(resolve(root, file), "utf8"),
 ) {
-  const literals = [
-    ...source.matchAll(
-      /\b(?:from\s*["']([^"']+)["']|(?:import|require)\s*\(?\s*["'`]([^"'`]+)["'`])/g,
-    ),
-  ].map((match) => match[1] ?? match[2]);
-  const dynamic = [
-    ...source.matchAll(/\b(?:import|require)\s*\(\s*([^"'`\s])/g),
-  ].map(() => "<dynamic module>");
-  return [...literals, ...dynamic];
+  return importsOf(file, source).map((edge) => edge.specifier);
+}
+function runtimeCycles(graph: Map<string, string[]>) {
+  const state = new Map<string, "visiting" | "done">();
+  const stack: string[] = [];
+  const cycles: string[] = [];
+  const seen = new Set<string>();
+  const visit = (node: string) => {
+    state.set(node, "visiting");
+    stack.push(node);
+    for (const next of graph.get(node) ?? []) {
+      const s = state.get(next);
+      if (!s) visit(next);
+      else if (s === "visiting") {
+        const cycle = stack.slice(stack.indexOf(next));
+        const smallest = cycle.reduce((a, b) => (a < b ? a : b));
+        const shift = cycle.indexOf(smallest);
+        const canonical = [...cycle.slice(shift), ...cycle.slice(0, shift)];
+        const label = [...canonical, canonical[0]].join(" -> ");
+        if (!seen.has(label)) {
+          seen.add(label);
+          cycles.push(label);
+        }
+      }
+    }
+    stack.pop();
+    state.set(node, "done");
+  };
+  for (const node of [...graph.keys()].sort())
+    if (!state.has(node)) visit(node);
+  return cycles;
 }
 const resolved = (file: string, specifier: string) =>
   posix(relative(root, resolve(root, dirname(file), specifier)));
@@ -283,6 +444,67 @@ test("module discovery covers side effects, reexports and dynamic imports", () =
       "<dynamic module>",
     ],
   );
+});
+
+test("module discovery ignores string literals and distinguishes type-only imports", () => {
+  assert.deepEqual(
+    importsOf(
+      "fixture.ts",
+      `
+    // import './commented.ts';
+    import type { A } from './type-only.ts';
+    import { type B, type C } from './inline-types.ts';
+    import { type D, value } from './mixed.ts';
+    export type { E } from './reexport-type.ts';
+    const query = new URLSearchParams();
+    query.set("from", "2026-01-01");
+    const quotePattern = /'/g;
+    const text = "import('./inside-string.ts')";
+    const loaded = import("./after-regex.ts");
+  `,
+    ),
+    [
+      { specifier: "./type-only.ts", typeOnly: true },
+      { specifier: "./inline-types.ts", typeOnly: true },
+      { specifier: "./mixed.ts", typeOnly: false },
+      { specifier: "./reexport-type.ts", typeOnly: true },
+      { specifier: "./after-regex.ts", typeOnly: false },
+    ],
+  );
+});
+
+test("runtime imports across source files have no circular dependencies", () => {
+  const files = filesOf([
+    "contract/",
+    "integrations/",
+    "runner/",
+    "server/",
+    "shared/",
+    "web/",
+    "scripts/",
+    opsKit,
+  ]);
+  const known = new Set(files);
+  const graph = new Map<string, string[]>();
+  for (const file of files) {
+    const deps = new Set<string>();
+    for (const edge of importsOf(file)) {
+      if (edge.typeOnly || !edge.specifier.startsWith(".")) continue;
+      const target = resolved(file, edge.specifier);
+      if (known.has(target)) deps.add(target);
+    }
+    graph.set(file, [...deps].sort());
+  }
+  assert.deepEqual(runtimeCycles(graph), []);
+});
+
+test("cycle detection catches runtime cycles and ignores type-only imports", () => {
+  const graph = new Map<string, string[]>([
+    ["a.ts", ["b.ts"]],
+    ["b.ts", ["c.ts"]],
+    ["c.ts", ["a.ts"]],
+  ]);
+  assert.deepEqual(runtimeCycles(graph), ["a.ts -> b.ts -> c.ts -> a.ts"]);
 });
 
 test("the machine allowlist refuses I/O builtins and store imports", () => {

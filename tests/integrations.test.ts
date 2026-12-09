@@ -5,7 +5,7 @@
 // one line in each registry.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { createServer } from "node:http";
 import {
@@ -19,7 +19,6 @@ import { apiFor, integrationsFor, runJob } from "../runner/core.ts";
 import { createVault } from "../runner/vault.ts";
 import type { Passkeys } from "../runner/passkeys.ts";
 import type { Job } from "../contract/runner-protocol.ts";
-import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const root = resolve(import.meta.dirname, "..");

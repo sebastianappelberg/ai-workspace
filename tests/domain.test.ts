@@ -1684,7 +1684,9 @@ test("a delivery's reviews are rounds, and its re-review must account for their 
     ["F1"],
   );
   assert.ok(
-    blocked.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+    blocked.notes?.some((n) =>
+      n.startsWith("Follow-up: F2 (P0, pre-existing)"),
+    ),
   );
   finish(domain, domain.claim()!, { revision: "b".repeat(40) });
   // The re-review sees the rounds; one without an account stops, unrepaired.
@@ -1716,7 +1718,7 @@ test("a delivery's reviews are rounds, and its re-review must account for their 
   assert.equal(ready.status, "ready");
   // The first round's follow-up reaches the owner though later ones omit it.
   assert.ok(
-    ready.notes?.some((n) => /^Follow-up: F2 \(P0, pre-existing\)/.test(n)),
+    ready.notes?.some((n) => n.startsWith("Follow-up: F2 (P0, pre-existing)")),
   );
   assert.deepEqual(ready.rounds!.at(-1)!.prior, [
     { id: "F1", status: "fixed" },

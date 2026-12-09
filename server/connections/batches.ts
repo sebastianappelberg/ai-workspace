@@ -28,6 +28,7 @@ import {
   passkeyAssertionSchema,
   passkeyRegistrationSchema,
   type JobOf,
+  type JobAccess,
 } from "../../contract/runner-protocol.ts";
 import {
   approvalLifetimeMs,
@@ -41,7 +42,6 @@ import {
   type AccessAsk,
   type AccessPrincipal,
 } from "../../contract/access.ts";
-import type { JobAccess } from "../../contract/runner-protocol.ts";
 import { automaticProblem, type ConnectionAccess } from "./access.ts";
 import {
   approvalItemsMax,

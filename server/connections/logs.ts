@@ -7,8 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { restoreColumn } from "./schema.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { redact } from "../../contract/redact.ts";
-import { secretKey } from "../../contract/redact.ts";
+import { redact, secretKey } from "../../contract/redact.ts";
 import {
   logFloors,
   type LogLine,

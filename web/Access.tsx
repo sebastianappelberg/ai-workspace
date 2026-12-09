@@ -13,8 +13,7 @@ import {
   type AccessRequest,
   type AccessScope,
 } from "../contract/access.ts";
-import type { ApprovalPlace } from "../contract/approvals.ts";
-import type { PasskeyView } from "../contract/approvals.ts";
+import type { ApprovalPlace, PasskeyView } from "../contract/approvals.ts";
 import {
   passkeyError,
   prepareAccess,

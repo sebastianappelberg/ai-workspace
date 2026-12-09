@@ -8,8 +8,11 @@ import {
   type ProjectLink,
 } from "../../contract/connections.ts";
 import type { Resource } from "../../contract/operations.ts";
-import { integrationName } from "../../integrations/index.ts";
-import { appIntegration, checkIntegration } from "../../integrations/index.ts";
+import {
+  integrationName,
+  appIntegration,
+  checkIntegration,
+} from "../../integrations/index.ts";
 
 /** The projects a resource is linked to, oldest link first. */
 export function linkedProjects(

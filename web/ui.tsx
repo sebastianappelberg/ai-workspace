@@ -61,7 +61,8 @@ export function transient(error: unknown) {
   return (
     unreachable(error) ||
     error instanceof UnreadableAnswer ||
-    (error instanceof ApiError && (error.status >= 500 || error.status === 429 || error.status === 408))
+    (error instanceof ApiError &&
+      (error.status >= 500 || error.status === 429 || error.status === 408))
   );
 }
 /**
