@@ -28,7 +28,7 @@ import type {
   ResourceAddress,
   RunnerClaim,
 } from "../../contract/runner-protocol.ts";
-import { jobId, type Leased, type Report } from "./jobs.ts";
+import { jobId, type Leased, type Report } from "./job-types.ts";
 import {
   signalState,
   type Resource,

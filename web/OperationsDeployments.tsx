@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import type { Project } from "../shared/types.ts";
 import type { SignalState } from "../contract/operations.ts";
-import {
-  type BuildLog,
-  type DeploymentView,
-  type DomainRow,
-  type ProductionSummary,
-  type DeploymentStatus,
-  type PlatformArea,
+import type {
+  BuildLog,
+  DeploymentView,
+  DomainRow,
+  ProductionSummary,
+  DeploymentStatus,
+  PlatformArea,
 } from "../contract/platforms.ts";
 import { api } from "./ui.tsx";
 import {

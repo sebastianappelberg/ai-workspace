@@ -38,7 +38,7 @@ import {
   requireLease,
 } from "../leases.ts";
 import { entity, now, type Ports } from "./ports.ts";
-import { jobId, type Leased } from "./jobs.ts";
+import { jobId, type Leased } from "./job-types.ts";
 import type { OperationsData } from "./data.ts";
 import { describe } from "../../integrations/index.ts";
 

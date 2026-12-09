@@ -54,7 +54,6 @@ import {
   type SessionDelivery,
 } from "./authority.ts";
 import { ensureWorkspace } from "./workspace-project.ts";
-import type { AskWorkspace } from "./automations.ts";
 import { ensureFits, fill as withSnippets, filledLimits } from "./snippets.ts";
 import { signals } from "./signals.ts";
 import type { Signal, UntrustedPart } from "../shared/signals.ts";
@@ -226,6 +225,19 @@ export const openDeliveryStatuses = [
   "repairing",
   "ready",
 ] as const;
+/** What the Workspace's ask does for a run without a project of its own. */
+export type AskWorkspace = (
+  owner: string,
+  b: {
+    content: string;
+    requestId: string;
+    mode?: TurnMode;
+    model?: Model;
+    origin?: Origin;
+    untrusted?: UntrustedPart[];
+  },
+) => { sessionId: string };
+
 export class Domain {
   /** Installed by the shared Workspace action layer. Runs in the publication transaction. */
   registerProposal?: (artifact: Artifact, raw: string) => string | void;

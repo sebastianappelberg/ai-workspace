@@ -2,7 +2,7 @@
 // (named fields only), what the workbench collects about the resources on a
 // platform connection, and how the Production card shows it. Shared by the
 // runner, the connections module and the UI.
-import type { CheckState, SignalState } from "./operations.ts";
+import type { CheckState, SignalState } from "./signals.ts";
 /**
  * A part of a service a token was seen to read, by the id its integration's
  * description gives it; platforms rarely report permissions.

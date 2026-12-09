@@ -9,8 +9,19 @@
 // the application for access to its own source, for reading or writing.
 import { ensure } from "../contract/errors.ts";
 import { remoteGit, remoteGitError } from "./git-credentials.ts";
-import type { Runtime } from "./runtime.ts";
+import type { command } from "./execution.ts";
 import type { Project } from "../shared/types.ts";
+
+/** The narrow runtime surface a Git source transport needs. */
+export interface SourceRuntime {
+  run: typeof command;
+  withMirror<T>(
+    remote: string,
+    token: string | undefined,
+    fn: (mirror: string) => Promise<T>,
+    timeout?: number,
+  ): Promise<T>;
+}
 
 /** The source a transport is bound to: whose it is, and where. */
 export interface SourceTarget {
@@ -118,7 +129,7 @@ const accessMarginMs = 60_000;
 
 /** A Git remote, cloned and pushed directly with the source's own token. */
 export function gitTransport(
-  runtime: Runtime,
+  runtime: SourceRuntime,
   target: SourceTarget,
   provider: AccessProvider,
 ): SourceTransport {
@@ -226,7 +237,7 @@ export function gitTransport(
 
 /** The transport for a session's source, or none for a session without one. */
 export function sessionSource(
-  runtime: Runtime,
+  runtime: SourceRuntime,
   project: Pick<Project, "id" | "sources">,
   sourceId: string | undefined,
   provider: AccessProvider,

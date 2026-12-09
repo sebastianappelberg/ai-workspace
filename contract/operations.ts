@@ -8,7 +8,10 @@ import type {
   PlatformDetails,
   ProductionSummary,
 } from "./platforms.ts";
-import type { ProjectLink } from "./connections.ts";
+import type { CheckState, SignalState } from "./signals.ts";
+import type { SealKey } from "./seal.ts";
+export type { CheckState, SignalState, SealKey };
+export { thumbprintInput } from "./seal.ts";
 import type {
   ApprovalKind,
   PasskeyAssertion,
@@ -20,10 +23,8 @@ import type {
 } from "../docs/operations/check.mjs";
 export type { OperationFieldSpec, OperationSpec };
 
-/** What a check last concluded, after its debounce. */
-export type CheckState = "ok" | "degraded" | "down" | "unknown";
-/** What the owner sees: a check's state, or why it can't be trusted right now. */
-export type SignalState = CheckState | "stale" | "blocked";
+/** Found by matching, linked by the owner, or added by an agent. */
+export type LinkOrigin = "discovered" | "owner" | "agent";
 export type ResourceStatus =
   | "awaiting_key"
   | "awaiting_deploy"
@@ -178,7 +179,7 @@ export type ResourceView = Omit<
 > & {
   testing: boolean;
   /** How it came to this project. */
-  origin: ProjectLink["origin"];
+  origin: LinkOrigin;
 };
 export interface OperationsSignal {
   resourceId: string;
@@ -691,12 +692,6 @@ export interface CatalogueCollection {
   count?: number;
   sealKid?: string;
 }
-export interface SealKey {
-  kty: "OKP";
-  crv: "X25519";
-  kid: string;
-  x: string;
-}
 export interface Catalogue {
   resourceId: string;
   sealKey?: SealKey;
@@ -785,10 +780,6 @@ export const itemOperation = (
   a: Pick<ConnectionApproval, "kind">,
   item: Pick<ConnectionApprovalItem, "itemId" | "operation">,
 ) => (a.kind === "write" ? (item.operation ?? item.itemId) : decideOperation);
-/** What an X25519 key's RFC 7638 thumbprint hashes. */
-export const thumbprintInput = (jwk: { crv: string; kty: string; x: string }) =>
-  JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x });
-
 export interface OpsActivity extends Entity {
   ownerId: string;
   projectId: string;

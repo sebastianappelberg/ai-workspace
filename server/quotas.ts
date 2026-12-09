@@ -1,7 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
-import { harnessIds } from "../shared/harnesses.ts";
 import { resolve } from "node:path";
-import { z } from "zod";
+import { quotaWindowSchema, type QuotaReport } from "../shared/quotas.ts";
 import {
   command,
   runWithCredentials,
@@ -10,27 +9,6 @@ import {
   isolationArgs,
   type WorkerConfig,
 } from "./execution.ts";
-
-const quotaWindowSchema = z.object({
-  usedPercent: z.number().min(0).max(100),
-  windowMinutes: z.number().int().positive().max(525600),
-  resetsAt: z.string().datetime().optional(),
-});
-export const quotaReportSchema = z.object({
-  provider: z.enum(harnessIds),
-  buckets: z
-    .array(
-      z.object({
-        id: z.string().min(1).max(100),
-        name: z.string().max(100).optional(),
-        windows: z.array(quotaWindowSchema).max(10),
-      }),
-    )
-    .max(20),
-  checkedAt: z.string().datetime().optional(),
-  error: z.string().max(300).optional(),
-});
-export type QuotaReport = z.infer<typeof quotaReportSchema>;
 
 const quotaFailures = {
   missing: "Claude subscription login is missing. Sign in to connect it.",

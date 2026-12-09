@@ -1,17 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { z } from "zod";
+import { workerExitSchema, type WorkerExit } from "./protocol.ts";
 
-export const workerRuntimeSchema = z.object({
-  node: z.string().max(100),
-  platform: z.string().max(100),
-  arch: z.string().max(100),
-});
-export const workerExitSchema = z.object({
-  at: z.string().datetime(),
-  reason: z.string().max(2000),
-  runtime: workerRuntimeSchema,
-});
 const workerRuntime = () => ({
   node: process.version,
   platform: process.platform,
@@ -31,7 +21,7 @@ export function recordWorkerExit(root: string, reason: string) {
   );
 }
 export function workerHealth(root: string) {
-  let lastExit: z.infer<typeof workerExitSchema> | undefined;
+  let lastExit: WorkerExit | undefined;
   try {
     lastExit = workerExitSchema.parse(
       JSON.parse(readFileSync(resolve(root, "worker-exit.json"), "utf8")),

@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, relative, resolve, sep } from "node:path";
 import test from "node:test";
+import { parseSync } from "vite";
 
 const root = resolve(import.meta.dirname, "..");
 const posix = (path: string) => path.split(sep).join("/");
@@ -49,6 +50,33 @@ function integrationModules(): Record<string, Module> {
             opsKit,
           ],
           packages: ["zod"],
+          exposes: [],
+        },
+      ]),
+  );
+}
+/**
+ * Each harness's adapter: what the worker runs and parses for it. Adapters
+ * depend only on common.ts and shared/, never another adapter or the worker,
+ * and only server/harness/index.ts reaches them.
+ */
+function harnessAdapterModules(): Record<string, Module> {
+  return Object.fromEntries(
+    readdirSync(resolve(root, "server/harness"), { withFileTypes: true })
+      .filter(
+        (e) =>
+          e.isFile() &&
+          e.name.endsWith(".ts") &&
+          e.name !== "index.ts" &&
+          e.name !== "common.ts",
+      )
+      .map((e) => [
+        `harness/${e.name.slice(0, -3)}`,
+        {
+          files: [`server/harness/${e.name}`],
+          imports: ["server/harness/common.ts", "shared/"],
+          packages: [],
+          builtins: [],
           exposes: [],
         },
       ]),
@@ -180,14 +208,56 @@ const modules: Record<string, Module> = {
     builtins: ["path"],
     exposes: "all",
   },
-  // Each harness's adapter: what the worker runs and parses for it. Adapters
-  // depend on nothing in the worker, which reaches them through the registry.
+  // Each harness's directory-wide rule: nothing under server/harness/ may
+  // depend on the worker, packages, or builtins, and outside code reaches it
+  // only through server/harness/index.ts.
   harness: {
     files: ["server/harness/"],
     imports: ["server/harness/", "shared/"],
     packages: [],
     builtins: [],
     exposes: ["server/harness/index.ts"],
+  },
+  // Shared harness adapter helpers: never import an adapter or the worker.
+  "harness/common": {
+    files: ["server/harness/common.ts"],
+    imports: ["shared/"],
+    packages: [],
+    builtins: [],
+    exposes: [],
+  },
+  ...harnessAdapterModules(),
+  // Authority policy table: pure rules shared by application and worker prompts.
+  authority: {
+    files: ["server/authority.ts"],
+    imports: ["shared/types.ts"],
+    packages: [],
+    builtins: [],
+    exposes: "all",
+  },
+  // Application/worker/tool wire contract: pure schemas and types, no I/O.
+  protocol: {
+    files: ["server/protocol.ts"],
+    imports: ["shared/", "server/validation.ts"],
+    packages: ["zod"],
+    builtins: [],
+    exposes: "all",
+  },
+  // Durable SQLite storage: stays below the domain and never imports server/.
+  store: {
+    files: ["server/store.ts"],
+    imports: ["contract/records.ts", "shared/types.ts"],
+    packages: [],
+    builtins: ["crypto", "fs", "path", "sqlite"],
+    exposes: "all",
+  },
+  // Forward-only schema migrations: depends only on the store and filesystem.
+  migrations: {
+    files: ["server/migrations.ts"],
+    imports: ["server/store.ts"],
+    packages: [],
+    builtins: ["fs"],
+    exposes: "all",
   },
   repositoryInstructions: {
     files: ["server/repository-instructions.ts"],
@@ -216,102 +286,100 @@ interface ImportEdge {
   specifier: string;
   typeOnly: boolean;
 }
-/**
- * Replace comments with spaces (keeping newlines) and optionally mask string
- * interiors with spaces so syntax scans ignore text inside comments/strings.
- */
-function stripSource(source: string, maskStrings: boolean) {
-  let out = "";
-  for (let i = 0; i < source.length; i++) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "/" && next === "/") {
-      while (i < source.length && source[i] !== "\n") {
-        out += " ";
-        i++;
-      }
-      if (i < source.length) out += "\n";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      out += "  ";
-      i += 2;
-      while (
-        i < source.length &&
-        !(source[i] === "*" && source[i + 1] === "/")
-      ) {
-        out += source[i] === "\n" ? "\n" : " ";
-        i++;
-      }
-      if (i < source.length) {
-        out += "  ";
-        i++;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += quote;
-      i++;
-      while (
-        i < source.length &&
-        source[i] !== quote &&
-        (quote === "`" || source[i] !== "\n")
-      ) {
-        if (source[i] === "\\") {
-          out += maskStrings ? "  " : source[i] + (source[i + 1] ?? "");
-          i += 2;
-          continue;
-        }
-        out += maskStrings && source[i] !== "\n" ? " " : source[i];
-        i++;
-      }
-      if (i < source.length) out += source[i];
-      continue;
-    }
-    out += ch;
+function stringLiteral(node: Record<string, unknown> | null | undefined) {
+  if (!node) return undefined;
+  if (node.type === "Literal" && typeof node.value === "string")
+    return node.value;
+  if (
+    node.type === "TemplateLiteral" &&
+    Array.isArray(node.expressions) &&
+    node.expressions.length === 0 &&
+    Array.isArray(node.quasis) &&
+    node.quasis.length === 1
+  ) {
+    const value = (
+      node.quasis[0] as { value?: { cooked?: string | null; raw?: string } }
+    )?.value;
+    return value?.cooked ?? value?.raw;
   }
-  return out;
+  return undefined;
 }
-function isTypeOnlyClause(clause: string) {
-  const trimmed = clause.trim();
-  if (/^type\b/.test(trimmed)) return true;
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
-  const items = trimmed
-    .slice(1, -1)
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return items.length > 0 && items.every((part) => /^type\s+/.test(part));
-}
-/** Every module import a file makes: static, re-exported, or dynamic. */
+/** Every module import a file makes: static, re-exported, type, or dynamic. */
 function importsOf(
   file: string,
   source = readFileSync(resolve(root, file), "utf8"),
 ): ImportEdge[] {
-  const clean = stripSource(source, false);
-  const masked = stripSource(source, true);
+  const parsed = parseSync(file, source);
+  assert.deepEqual(
+    parsed.errors.map((e) => e.message),
+    [],
+    `Could not parse ${file}`,
+  );
   const edges: ImportEdge[] = [];
-  // Static side-effect imports: `import "spec"`
-  for (const match of clean.matchAll(/^[ \t]*import[ \t]*["']([^"']+)["']/gm))
-    edges.push({ specifier: match[1], typeOnly: false });
-  // Static imports and re-exports with `from "spec"`
-  for (const match of clean.matchAll(
-    /^[ \t]*(?:import|export)\b([^;]*?)\bfrom[ \t]*["']([^"']+)["']/gm,
-  ))
-    edges.push({
-      specifier: match[2],
-      typeOnly: isTypeOnlyClause(match[1]),
-    });
-  // Dynamic `import(...)` and `require(...)` outside comments and strings
-  for (const match of masked.matchAll(/(?<![.\w$])(?:import|require)\s*\(/g)) {
-    const start = match.index + match[0].length;
-    const arg = clean.slice(start);
-    const literal = arg.match(/^\s*["'`]([^"'`]+)["'`]\s*[,)]/);
-    if (literal) edges.push({ specifier: literal[1], typeOnly: false });
-    else if (/^\s*[^"'`\s)]/.test(arg))
-      edges.push({ specifier: "<dynamic module>", typeOnly: false });
-  }
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const n = node as Record<string, unknown>;
+    switch (n.type) {
+      case "ImportDeclaration": {
+        const spec = stringLiteral(n.source as Record<string, unknown>);
+        if (spec !== undefined)
+          edges.push({ specifier: spec, typeOnly: n.importKind === "type" });
+        return;
+      }
+      case "ExportNamedDeclaration":
+      case "ExportAllDeclaration": {
+        const spec = stringLiteral(n.source as Record<string, unknown>);
+        if (spec !== undefined)
+          edges.push({ specifier: spec, typeOnly: n.exportKind === "type" });
+        break;
+      }
+      case "TSImportEqualsDeclaration": {
+        const ref = n.moduleReference as Record<string, unknown> | undefined;
+        if (ref?.type === "TSExternalModuleReference") {
+          const spec = stringLiteral(ref.expression as Record<string, unknown>);
+          if (spec !== undefined)
+            edges.push({ specifier: spec, typeOnly: n.importKind === "type" });
+        }
+        return;
+      }
+      case "TSImportType": {
+        const spec = stringLiteral(n.source as Record<string, unknown>);
+        if (spec !== undefined) edges.push({ specifier: spec, typeOnly: true });
+        break;
+      }
+      case "ImportExpression": {
+        const spec = stringLiteral(n.source as Record<string, unknown>);
+        edges.push({
+          specifier: spec ?? "<dynamic module>",
+          typeOnly: false,
+        });
+        break;
+      }
+      case "CallExpression": {
+        const callee = n.callee as Record<string, unknown> | undefined;
+        const args = Array.isArray(n.arguments) ? n.arguments : [];
+        if (
+          callee?.type === "Identifier" &&
+          callee.name === "require" &&
+          args.length > 0
+        ) {
+          const spec = stringLiteral(args[0] as Record<string, unknown>);
+          edges.push({
+            specifier: spec ?? "<dynamic module>",
+            typeOnly: false,
+          });
+        }
+        break;
+      }
+    }
+    for (const [key, value] of Object.entries(n))
+      if (key !== "type" && value && typeof value === "object") visit(value);
+  };
+  visit(parsed.program);
   return edges;
 }
 /** Every module specifier a file names: static, re-exported or dynamic. */
@@ -321,7 +389,7 @@ function specifiers(
 ) {
   return importsOf(file, source).map((edge) => edge.specifier);
 }
-function runtimeCycles(graph: Map<string, string[]>) {
+function importCycles(graph: Map<string, string[]>) {
   const state = new Map<string, "visiting" | "done">();
   const stack: string[] = [];
   const cycles: string[] = [];
@@ -353,6 +421,51 @@ function runtimeCycles(graph: Map<string, string[]>) {
 }
 const resolved = (file: string, specifier: string) =>
   posix(relative(root, resolve(root, dirname(file), specifier)));
+const sourceExtensions = [".ts", ".tsx", ".mjs"];
+function resolveSource(
+  file: string,
+  specifier: string,
+  known: ReadonlySet<string>,
+): string | undefined {
+  const target = resolved(file, specifier);
+  if (known.has(target)) return target;
+  const directoryOnly = /(?:^|\/)\.{1,2}$|\/$/.test(specifier);
+  if (!directoryOnly) {
+    if (target.endsWith(".js")) {
+      const stem = target.slice(0, -3);
+      for (const ext of [".ts", ".tsx"]) {
+        if (known.has(stem + ext)) return stem + ext;
+      }
+    } else if (target.endsWith(".jsx")) {
+      const stem = target.slice(0, -4);
+      for (const ext of [".tsx", ".ts"]) {
+        if (known.has(stem + ext)) return stem + ext;
+      }
+    }
+    for (const ext of sourceExtensions) {
+      if (known.has(target + ext)) return target + ext;
+    }
+  }
+  const dirPrefix = target ? `${target}/` : "";
+  for (const ext of sourceExtensions) {
+    if (known.has(`${dirPrefix}index${ext}`)) return `${dirPrefix}index${ext}`;
+  }
+  return undefined;
+}
+function importGraph(files: string[], readSource?: (file: string) => string) {
+  const known = new Set(files);
+  const graph = new Map<string, string[]>();
+  for (const file of files) {
+    const deps = new Set<string>();
+    for (const edge of importsOf(file, readSource?.(file))) {
+      if (!edge.specifier.startsWith(".")) continue;
+      const target = resolveSource(file, edge.specifier, known);
+      if (target) deps.add(target);
+    }
+    graph.set(file, [...deps].sort());
+  }
+  return graph;
+}
 const packageOf = (specifier: string) =>
   specifier.startsWith("@")
     ? specifier.split("/").slice(0, 2).join("/")
@@ -360,25 +473,41 @@ const packageOf = (specifier: string) =>
 const builtin = (specifier: string) =>
   specifier.startsWith("node:") || builtinModules.includes(specifier);
 
-/** Each import a module's files make that its allowlist doesn't cover. */
-function violations(name: string) {
+/** Each import a file makes that its module's allowlist doesn't cover. */
+function fileViolations(name: string, file: string, source?: string) {
   const module = modules[name];
   const found: string[] = [];
-  for (const file of filesOf(module.files))
-    for (const specifier of specifiers(file)) {
-      if (specifier.startsWith(".")) {
-        const target = resolved(file, specifier);
-        if (!inside(target, module.imports))
-          found.push(`${file} imports ${target}`);
-      } else if (builtin(specifier)) {
-        if (
-          module.builtins &&
-          !module.builtins.includes(specifier.replace(/^node:/, ""))
-        )
-          found.push(`${file} imports the builtin ${specifier}`);
-      } else if (!module.packages.includes(packageOf(specifier)))
-        found.push(`${file} imports the package ${specifier}`);
-    }
+  for (const specifier of specifiers(file, source)) {
+    if (specifier.startsWith(".")) {
+      const target = resolved(file, specifier);
+      if (!inside(target, module.imports))
+        found.push(`${file} imports ${target}`);
+    } else if (builtin(specifier)) {
+      if (
+        module.builtins &&
+        !module.builtins.includes(specifier.replace(/^node:/, ""))
+      )
+        found.push(`${file} imports the builtin ${specifier}`);
+    } else if (!module.packages.includes(packageOf(specifier)))
+      found.push(`${file} imports the package ${specifier}`);
+  }
+  return found;
+}
+/** Each import a module's files make that its allowlist doesn't cover. */
+function violations(name: string) {
+  return filesOf(modules[name].files).flatMap((file) =>
+    fileViolations(name, file),
+  );
+}
+function exposureViolations(file: string, target: string) {
+  const found: string[] = [];
+  for (const [name, module] of Object.entries(modules))
+    if (
+      inside(target, module.files) &&
+      module.exposes !== "all" &&
+      !module.exposes.includes(target)
+    )
+      found.push(`${file} reaches into ${name}: ${target}`);
   return found;
 }
 
@@ -395,14 +524,7 @@ test("code outside a module reaches it only through what it exposes", () => {
     if (inside(file, owned)) continue;
     for (const specifier of specifiers(file)) {
       if (!specifier.startsWith(".")) continue;
-      const target = resolved(file, specifier);
-      for (const [name, module] of Object.entries(modules))
-        if (
-          inside(target, module.files) &&
-          module.exposes !== "all" &&
-          !module.exposes.includes(target)
-        )
-          found.push(`${file} reaches into ${name}: ${target}`);
+      found.push(...exposureViolations(file, resolved(file, specifier)));
     }
   }
   assert.deepEqual(found, []);
@@ -446,34 +568,92 @@ test("module discovery covers side effects, reexports and dynamic imports", () =
   );
 });
 
-test("module discovery ignores string literals and distinguishes type-only imports", () => {
+test("module discovery handles regexes, postfix division, JSX text, and statement-level type imports", () => {
   assert.deepEqual(
     importsOf(
-      "fixture.ts",
+      "fixture.tsx",
       `
     // import './commented.ts';
     import type { A } from './type-only.ts';
+    import type DefaultType from './default-type.ts';
+    import type Étiquette from './unicode-type.ts';
+    import type * as NsType from './ns-type.ts';
+    import type from './value-named-type.ts';
     import { type B, type C } from './inline-types.ts';
     import { type D, value } from './mixed.ts';
     export type { E } from './reexport-type.ts';
+    export { type F } from './inline-reexport.ts';
     const query = new URLSearchParams();
     query.set("from", "2026-01-01");
     const quotePattern = /'/g;
+    const blockCommentRegex = /\\/*$/;
+    export { afterBlock } from "./after-block-regex.ts";
+    function matchTrailingSlash(flag: boolean) {
+      if (flag) /\\/*$/;
+      return import("./after-unbraced-if.ts");
+    }
+    const slashCommentRegex = /https?:\\/\\//; const afterSlash = import("./after-slash-regex.ts");
+    const afterPostfix = i++ / 2 + import("./after-postfix-div.ts") / 3;
+    const divided = a / b / c;
+    const propDiv = obj.return / 2;
+    const view = <div>/a {import("./in-jsx-text.ts")} /b<code>/api</code></div>;
     const text = "import('./inside-string.ts')";
     const loaded = import("./after-regex.ts");
   `,
     ),
     [
       { specifier: "./type-only.ts", typeOnly: true },
-      { specifier: "./inline-types.ts", typeOnly: true },
+      { specifier: "./default-type.ts", typeOnly: true },
+      { specifier: "./unicode-type.ts", typeOnly: true },
+      { specifier: "./ns-type.ts", typeOnly: true },
+      { specifier: "./value-named-type.ts", typeOnly: false },
+      { specifier: "./inline-types.ts", typeOnly: false },
       { specifier: "./mixed.ts", typeOnly: false },
       { specifier: "./reexport-type.ts", typeOnly: true },
+      { specifier: "./inline-reexport.ts", typeOnly: false },
+      { specifier: "./after-block-regex.ts", typeOnly: false },
+      { specifier: "./after-unbraced-if.ts", typeOnly: false },
+      { specifier: "./after-slash-regex.ts", typeOnly: false },
+      { specifier: "./after-postfix-div.ts", typeOnly: false },
+      { specifier: "./in-jsx-text.ts", typeOnly: false },
       { specifier: "./after-regex.ts", typeOnly: false },
     ],
   );
 });
 
-test("runtime imports across source files have no circular dependencies", () => {
+test("the directory-wide harness rule covers nested and .mjs helpers alongside per-adapter isolation", () => {
+  for (const helper of [
+    "server/harness/nested/helper.ts",
+    "server/harness/helper.mjs",
+  ]) {
+    assert.ok(inside(helper, modules.harness.files));
+    assert.ok(
+      fileViolations(
+        "harness",
+        helper,
+        `import { Runtime } from "${helper.includes("nested/") ? "../../" : "../"}runtime.ts";`,
+      ).some((line) => line.includes("server/runtime.ts")),
+    );
+    assert.ok(
+      exposureViolations("server/worker.ts", helper).some((line) =>
+        line.includes("reaches into harness"),
+      ),
+    );
+  }
+  assert.deepEqual(
+    exposureViolations("server/worker.ts", "server/harness/index.ts"),
+    [],
+  );
+  assert.ok(
+    fileViolations(
+      "harness/codex",
+      "server/harness/codex.ts",
+      `import { claude } from "./claude.ts";`,
+    ).some((line) => line.includes("server/harness/claude.ts")),
+  );
+});
+
+test("imports across source files have no circular dependencies", () => {
   const files = filesOf([
     "contract/",
     "integrations/",
@@ -484,27 +664,34 @@ test("runtime imports across source files have no circular dependencies", () => 
     "scripts/",
     opsKit,
   ]);
-  const known = new Set(files);
-  const graph = new Map<string, string[]>();
-  for (const file of files) {
-    const deps = new Set<string>();
-    for (const edge of importsOf(file)) {
-      if (edge.typeOnly || !edge.specifier.startsWith(".")) continue;
-      const target = resolved(file, edge.specifier);
-      if (known.has(target)) deps.add(target);
-    }
-    graph.set(file, [...deps].sort());
-  }
-  assert.deepEqual(runtimeCycles(graph), []);
+  assert.deepEqual(importCycles(importGraph(files)), []);
 });
 
-test("cycle detection catches runtime cycles and ignores type-only imports", () => {
-  const graph = new Map<string, string[]>([
-    ["a.ts", ["b.ts"]],
-    ["b.ts", ["c.ts"]],
-    ["c.ts", ["a.ts"]],
-  ]);
-  assert.deepEqual(runtimeCycles(graph), ["a.ts -> b.ts -> c.ts -> a.ts"]);
+test("cycle detection catches circular dependencies across relative specifiers and type-only imports", () => {
+  const sources: Record<string, string> = {
+    "web/review-a.ts": `import type { B } from "./review-b";\nexport interface A { b: B; }`,
+    "web/review-b.ts": `import type { A } from "./review-a.ts";\nexport interface B { a: A; }`,
+    "web/dir-a.tsx": `import { x } from "./sub";\nexport const a = x;`,
+    "web/sub/index.tsx": `export { y as x } from "../js-b.js";`,
+    "web/js-b.ts": `import { a } from "./dir-a.jsx";\nexport const y = a;`,
+  };
+  assert.deepEqual(
+    importCycles(importGraph(Object.keys(sources), (file) => sources[file])),
+    [
+      "web/dir-a.tsx -> web/sub/index.tsx -> web/js-b.ts -> web/dir-a.tsx",
+      "web/review-a.ts -> web/review-b.ts -> web/review-a.ts",
+    ],
+  );
+  const rawSources: Record<string, string> = {
+    "web/raw-a.ts": `import source from "./raw-b.ts?raw";\nexport const text = source;`,
+    "web/raw-b.ts": `import { text } from "./raw-a.ts";\nexport const value = text;`,
+  };
+  assert.deepEqual(
+    importCycles(
+      importGraph(Object.keys(rawSources), (file) => rawSources[file]),
+    ),
+    [],
+  );
 });
 
 test("the machine allowlist refuses I/O builtins and store imports", () => {

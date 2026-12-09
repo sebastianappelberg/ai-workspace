@@ -9,6 +9,7 @@ import type { AccessGrant, AccessRequest } from "./access.ts";
 import type {
   ApprovalInputs,
   ConnectionApproval,
+  LinkOrigin,
   OpsActivity,
   OpsRead,
   OpsSealed,
@@ -70,7 +71,7 @@ export interface ProjectLink extends Entity {
   projectId: string;
   resourceId: string;
   /** Found by matching, linked by the owner, or added by an agent. */
-  origin: "discovered" | "owner" | "agent";
+  origin: LinkOrigin;
   /** Removed by the owner: matching doesn't link it again until the owner does. */
   dismissed?: boolean;
 }

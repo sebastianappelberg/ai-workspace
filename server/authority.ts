@@ -2,9 +2,8 @@
 // never stored. One table for every check the workbench makes on behalf of
 // the owner, the Workspace, report-back turns and automations; the agent
 // prompts describe the same table.
-import type { Execution, Grant, Origin } from "../shared/types.ts";
+import type { Automation, Execution, Grant, Origin } from "../shared/types.ts";
 import { grants } from "../shared/types.ts";
-import type { Store } from "./store.ts";
 
 export type DeliveryMode = "draft_pr" | "merge_main" | "review_fix";
 export type Action =
@@ -142,7 +141,12 @@ export const lowerGrant = (a: Grant, b: Grant): Grant =>
  * takes effect on runs in progress.
  */
 export function effectiveOrigin<T extends Origin | undefined>(
-  store: Pick<Store, "get">,
+  store: {
+    get(
+      kind: "automations",
+      id: string,
+    ): Pick<Automation, "enabled" | "grant"> | undefined;
+  },
   origin: T,
 ): T {
   if (origin?.kind !== "automation") return origin;

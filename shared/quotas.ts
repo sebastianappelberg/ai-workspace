@@ -1,4 +1,27 @@
+import { z } from "zod";
+import { harnessIds } from "./harnesses.ts";
 import type { Model, ProviderQuota, QuotaWindow } from "./types.ts";
+
+export const quotaWindowSchema = z.object({
+  usedPercent: z.number().min(0).max(100),
+  windowMinutes: z.number().int().positive().max(525600),
+  resetsAt: z.string().datetime().optional(),
+});
+export const quotaReportSchema = z.object({
+  provider: z.enum(harnessIds),
+  buckets: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(100),
+        name: z.string().max(100).optional(),
+        windows: z.array(quotaWindowSchema).max(10),
+      }),
+    )
+    .max(20),
+  checkedAt: z.string().datetime().optional(),
+  error: z.string().max(300).optional(),
+});
+export type QuotaReport = z.infer<typeof quotaReportSchema>;
 export function quotaWindowLabel(window: QuotaWindow): string {
   if (window.windowMinutes === 300) return "5-hour";
   if (window.windowMinutes === 10080) return "Weekly";

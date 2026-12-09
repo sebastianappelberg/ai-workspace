@@ -31,7 +31,7 @@ import {
   type Report,
   type ResourceOperation,
   type CheckOperation,
-} from "./jobs.ts";
+} from "./job-types.ts";
 import {
   approvalTerminal,
   connectionApprovalView,

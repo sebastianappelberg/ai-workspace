@@ -19,7 +19,8 @@
       }
     ],
     "no-var": "error",
-    "import/no-duplicates": "error"
+    "import/no-duplicates": "error",
+    "typescript/no-import-type-side-effects": "error"
   },
   "overrides": [
     {

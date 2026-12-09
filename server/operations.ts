@@ -13,16 +13,36 @@ import {
   requireLease,
   renewLease,
 } from "./leases.ts";
-import type { Domain } from "./domain.ts";
 import type { EnvironmentReport } from "./protocol.ts";
 import { repositoryReadSnapshotSchema } from "./protocol.ts";
 import type {
   DefinitionValidation,
+  Environment,
   EnvironmentDefinition,
+  Execution,
+  FollowJob,
+  Message,
   Operation,
   ProjectData,
   Session,
 } from "../shared/types.ts";
+
+/** The narrow host operations this module delegates to Domain. */
+export interface OperationsHost {
+  followFor(s: Session, point: "turn" | "wake", e?: Execution): FollowJob;
+  markDefinition(
+    s: Session,
+    definition: unknown,
+    by: "owner" | "agent",
+    also?: Partial<Environment>,
+  ): void;
+  systemMessage(
+    s: Session,
+    content: string,
+    intent: Message["intent"],
+  ): Message;
+  enqueue(s: Session, m: Message, kind: Execution["kind"]): unknown;
+}
 
 /** Asks the session's agent to fix a definition the owner could not save. */
 function ownerProofFailure(
@@ -76,7 +96,7 @@ function allowed(kind: Operation["kind"], s: Session) {
   }
 }
 
-export function createOperations(store: Store, domain: Domain) {
+export function createOperations(store: Store, domain: OperationsHost) {
   const env = (id: string) => store.require("environments", id);
   function open(sessionId: string): Operation | undefined {
     for (const status of ["running", "queued"] as const) {

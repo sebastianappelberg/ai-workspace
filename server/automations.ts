@@ -34,7 +34,6 @@ import type {
   Automation,
   AutomationRun,
   Grant,
-  Model,
   Origin,
   Provider,
   TurnMode,
@@ -205,19 +204,6 @@ export function ensureBuiltIns(store: Store, ownerId: string, enabled = true) {
     ),
   );
 }
-
-/** What the Workspace's ask does for a run without a project of its own. */
-export type AskWorkspace = (
-  owner: string,
-  b: {
-    content: string;
-    requestId: string;
-    mode?: TurnMode;
-    model?: Model;
-    origin?: Origin;
-    untrusted?: UntrustedPart[];
-  },
-) => { sessionId: string };
 
 const startOfDay = (at = Date.now()) => {
   const d = new Date(at);

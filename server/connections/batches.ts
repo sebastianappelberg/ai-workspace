@@ -15,7 +15,7 @@ import {
   requireLease,
 } from "../leases.ts";
 import type { OperationsData } from "./data.ts";
-import { jobId, type Leased } from "./jobs.ts";
+import { jobId, type Leased } from "./job-types.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import {
   inputProblems,

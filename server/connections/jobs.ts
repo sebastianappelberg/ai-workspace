@@ -9,11 +9,16 @@ import {
   jobOutputs,
   type Job,
   type JobOperation,
-  type JobOutput,
   type RunnerClaim,
   type RunnerJobReport,
 } from "../../contract/runner-protocol.ts";
 import { DomainError, ensure } from "../../contract/errors.ts";
+import type {
+  JobKind,
+  Leased,
+  Report,
+  ResourceOperation,
+} from "./job-types.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import type { PlatformOperations } from "./platforms.ts";
 import type { OperationsReads } from "./reads.ts";
@@ -21,30 +26,6 @@ import type { OperationsBatches } from "./batches.ts";
 import type { ConnectionAccess } from "./access.ts";
 import type { Storage } from "./ports.ts";
 
-/** An operation's output with the lease it was reported under. */
-export type Leased<O extends JobOperation> = {
-  [K in O]: { leaseToken: string } & JobOutput<K>;
-}[O];
-/** An operation's output with its name, for schedulers that run several. */
-export type Report<O extends JobOperation> = {
-  [K in O]: { kind: K; leaseToken: string } & JobOutput<K>;
-}[O];
-/** What's checked on a resource of its own: an app, a site. */
-export type CheckOperation =
-  "key" | "probe" | "health" | "conformance" | "logs" | "queues" | "catalogue";
-/** Everything run about one resource. */
-export type ResourceOperation = CheckOperation | "deployments" | "build-log";
-
-/** What a job is about; its id is `{kind}:{record id}`. */
-type JobKind =
-  | "resource"
-  | "connection"
-  | "credential"
-  | "read"
-  | "batch"
-  | "passkey"
-  | "access";
-export const jobId = (kind: JobKind, id: string) => `${kind}:${id}`;
 /** The operations each kind of job may report. */
 const reported: Record<JobKind, readonly JobOperation[]> = {
   resource: [

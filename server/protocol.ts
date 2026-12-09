@@ -19,8 +19,7 @@ import {
   startupTimingSchema,
   tokenUsageSchema,
 } from "../shared/types.ts";
-import { quotaReportSchema } from "./quotas.ts";
-import { workerExitSchema, workerRuntimeSchema } from "./worker-health.ts";
+import { quotaReportSchema } from "../shared/quotas.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";
 import {
   priorStatuses,
@@ -48,6 +47,18 @@ import type {
   ProviderQuota,
   Session,
 } from "../shared/types.ts";
+
+export const workerRuntimeSchema = z.object({
+  node: z.string().max(100),
+  platform: z.string().max(100),
+  arch: z.string().max(100),
+});
+export const workerExitSchema = z.object({
+  at: z.string().datetime(),
+  reason: z.string().max(2000),
+  runtime: workerRuntimeSchema,
+});
+export type WorkerExit = z.infer<typeof workerExitSchema>;
 
 /** What `retention` reports of a session, for the worker's file retention. */
 export interface SessionRetention {

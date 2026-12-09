@@ -4,10 +4,18 @@
 // owner's browser seals platform tokens to the runner's intake key and
 // secrets to an app's key; apps seal secret outputs to a one-time key of the
 // approving device. The workbench's servers only ever carry the ciphertext.
-import { thumbprintInput, type SealKey } from "./operations.ts";
-
 /** A value sealed as JWE compact serialisation. */
 export type SealedSecret = string;
+/** An app's public X25519 sealing key. */
+export interface SealKey {
+  kty: "OKP";
+  crv: "X25519";
+  kid: string;
+  x: string;
+}
+/** What an X25519 key's RFC 7638 thumbprint hashes. */
+export const thumbprintInput = (jwk: { crv: string; kty: string; x: string }) =>
+  JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x });
 /** The public half of the runner's intake key. */
 export type IntakeKey = { kty: "OKP"; crv: "X25519"; x: string };
 export const sealInfo = "workbench-intake/1";
