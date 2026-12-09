@@ -143,25 +143,18 @@ test(
 );
 
 test(
-  "the summary tool saves what remains with the summary, and the latest summary decides",
+  "the summary tool saves the latest summary",
   { skip: process.platform === "win32", timeout: 60_000 },
   async () => {
-    const declared = await turn(0, [
+    const r = await turn(0, [
       { operation: "summary", content: "First" },
-      { operation: "summary", content: "Built M1", remaining: "M2 and M3" },
+      { operation: "summary", content: "Built M1" },
       { operation: "messages", offset: 0, limit: 10 },
     ]);
     assert.deepEqual(
-      declared.tools.map((t) => t.status),
+      r.tools.map((t) => t.status),
       [200, 200, 200],
     );
-    assert.equal(declared.summaries.at(-1).content, "Built M1");
-    assert.equal(declared.summaries.at(-1).remaining, "M2 and M3");
-    const cleared = await turn(0, [
-      { operation: "summary", content: "Built M1", remaining: "M2" },
-      { operation: "summary", content: "Built it all" },
-    ]);
-    assert.equal(cleared.summaries.at(-1).content, "Built it all");
-    assert.equal("remaining" in cleared.summaries.at(-1), false);
+    assert.equal(r.summaries.at(-1).content, "Built M1");
   },
 );

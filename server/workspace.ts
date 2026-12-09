@@ -47,7 +47,12 @@ import {
   type PlatformRead,
 } from "../contract/profiles/platform.ts";
 import { contextSummary } from "../shared/usage.ts";
-import { effectiveOrigin, may, type Action } from "./authority.ts";
+import {
+  effectiveOrigin,
+  may,
+  type Action,
+  type SessionDelivery,
+} from "./authority.ts";
 import { causeOf } from "./signals.ts";
 import {
   automationCreateSchema,
@@ -429,33 +434,18 @@ export function createWorkspace(
   function deliver(
     owner: string,
     id: string,
-    action: "open_draft_pr" | "merge_main" | "review_fix" | "retry_review",
+    action: SessionDelivery,
     ctx?: Context,
   ): Outcome {
     ensure(ctx, "Only a workspace turn can start delivery", 409);
-    allow(ctx, {
-      deliver:
-        action === "merge_main"
-          ? "merge_main"
-          : action === "review_fix"
-            ? "review_fix"
-            : "draft_pr",
-    });
     const s = session(owner, id);
-    const from = origin(ctx);
-    const requestId = randomUUID();
-    if (action === "open_draft_pr")
-      domain.requestDelivery(s.id, owner, undefined, "draft_pr", from);
-    else if (action === "merge_main")
-      domain.requestMerge(s.id, owner, requestId, from);
-    else if (action === "review_fix")
-      domain.requestReviewFix(s.id, owner, requestId, from);
-    else domain.retryDeliveryReview(s.id, owner, requestId, from);
-    const [delivery] = store.list("deliveries", {
-      sessionId: s.id,
-      newest: true,
-      limit: 1,
-    });
+    const delivery = domain.requestSessionDelivery(
+      s.id,
+      owner,
+      action,
+      ctx,
+      origin(ctx),
+    );
     return {
       result: {
         sessionId: s.id,
@@ -822,11 +812,7 @@ export function createWorkspace(
         // A Build reply continues a merge waiting for the owner, and any
         // message wakes a paused session's queued delivery; only the owner's
         // own request may do that, never a report of other output.
-        if (
-          ctx &&
-          ((b.intent === "edit" && domain.pendingMerge(s.id)) ||
-            domain.deliveryHeld(s.id))
-        )
+        if (ctx && domain.resumesDelivery(s.id, { build: b.intent === "edit" }))
           allow(ctx, "resume_delivery");
         const m = domain.message(s.id, owner, {
           content: b.content,

@@ -11217,3 +11217,166 @@ test("the approvals inbox counts what waits, opens a Workspace proposal to apply
   );
   expect(overflow).toBeLessThanOrEqual(0);
 });
+test("sub-sessions sit under their parent in the sidebar and link back to it", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const worker = { Authorization: "Bearer browser-worker" };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Sub-session tree" },
+    })
+  ).json();
+  const parent = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Build the importer in steps",
+        requestId: "tree-parent",
+        mode: "build",
+      },
+    })
+  ).json();
+  let job: any;
+  for (let i = 0; i < 10 && !job; i++) {
+    const work = await (
+      await request.post("/api/worker/claim", { headers: worker, data: {} })
+    ).json();
+    expect(work?.kind).toBe("turn");
+    if (work.job.session.id === parent.id) job = work.job;
+    else
+      await request.post(
+        `/api/worker/executions/${work.job.execution.id}/complete`,
+        {
+          headers: worker,
+          data: {
+            leaseToken: work.job.execution.leaseToken,
+            status: "succeeded",
+            output: "Fixture complete",
+          },
+        },
+      );
+  }
+  expect(job).toBeTruthy();
+  // The parent's agent starts a sub-session through its session tool.
+  const started = await request.post(
+    `/api/worker/executions/${job.execution.id}/sessions`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: job.execution.leaseToken,
+        action: "start",
+        input: { prompt: "Step one: parse the files" },
+      },
+    },
+  );
+  expect(started.ok()).toBe(true);
+  // It awaits the sub-session, to continue once it stops.
+  const awaited = await request.post(
+    `/api/worker/executions/${job.execution.id}/sessions`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: job.execution.leaseToken,
+        action: "await",
+        input: { sessionIds: [(await started.json()).result.sessionId] },
+      },
+    },
+  );
+  expect(awaited.ok()).toBe(true);
+  await request.post(`/api/worker/executions/${job.execution.id}/complete`, {
+    headers: worker,
+    data: {
+      leaseToken: job.execution.leaseToken,
+      status: "succeeded",
+      output: "Started step one",
+    },
+  });
+  // The sub-session's turn ends with a question, which ends the await.
+  const child = await (
+    await request.post("/api/worker/claim", { headers: worker, data: {} })
+  ).json();
+  expect(child.job.session.parentId).toBe(parent.id);
+  await request.post(
+    `/api/worker/executions/${child.job.execution.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: child.job.execution.leaseToken,
+        status: "succeeded",
+        output: "The parser plan is ready.\n\nShould it skip bad rows?",
+        question: true,
+      },
+    },
+  );
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "Projects and sessions" });
+  const parentRow = nav.getByRole("button", {
+    name: "Build the importer in steps",
+    exact: true,
+  });
+  const childRow = nav.getByRole("button", {
+    name: "Step one: parse the files, sub-session",
+  });
+  await expect(childRow).toBeVisible();
+  // Indented under its parent, right after it.
+  const [parentBox, childBox] = [
+    (await parentRow.boundingBox())!,
+    (await childRow.boundingBox())!,
+  ];
+  expect(childBox.y).toBeGreaterThan(parentBox.y);
+  expect(
+    await childRow.evaluate((el) => getComputedStyle(el).paddingLeft),
+  ).not.toBe(
+    await parentRow.evaluate((el) => getComputedStyle(el).paddingLeft),
+  );
+  // The parent's toggle folds its sub-sessions away, and the fold persists.
+  await nav
+    .getByRole("button", {
+      name: "Hide sub-sessions of Build the importer in steps",
+    })
+    .click();
+  await expect(childRow).toBeHidden();
+  const show = nav.getByRole("button", {
+    name: "Show 1 sub-session of Build the importer in steps",
+  });
+  await expect(show).toHaveAttribute("aria-expanded", "false");
+  await page.reload();
+  await expect(show).toBeVisible();
+  await expect(childRow).toBeHidden();
+  await show.click();
+  await expect(childRow).toBeVisible();
+  await childRow.click();
+  // The parent's agent wrote the prompt: it isn't shown as the owner's.
+  const prompt = page.locator("article.message.user").first();
+  await expect(prompt.locator(".message-label")).toContainText(
+    "Parent session",
+  );
+  await expect(prompt).not.toHaveClass(/own/);
+  await page
+    .getByRole("button", { name: "↳ Build the importer in steps" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Build the importer in steps" }),
+  ).toBeVisible();
+  // The parent's continuation shows each awaited sub-session at a glance,
+  // not the reply's text.
+  const report = page.locator("article.message").filter({
+    hasText: "Awaited sub-sessions",
+  });
+  await expect(report).toContainText("Has questions");
+  await expect(report).toContainText("The parser plan is ready.");
+  await expect(report).not.toContainText("Should it skip bad rows?");
+  await expect(report).not.toContainText("Report back:");
+  await expect(report).not.toHaveClass(/own/);
+  await report
+    .getByRole("button", { name: /Step one: parse the files/ })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Step one: parse the files" }),
+  ).toBeVisible();
+});

@@ -29,6 +29,7 @@ import {
   ArrowUpRight,
   ChevronDown,
   ChevronLeft,
+  ChevronRight,
   MoreHorizontal,
   RotateCw,
   Monitor,
@@ -73,8 +74,10 @@ import type {
   AutomationView,
   SnippetName,
   ReviewFinding,
+  SubSessionReport,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
+import { foldTree, sessionTree } from "./session-tree.ts";
 import {
   SnippetNames,
   SnippetSettings,
@@ -426,6 +429,56 @@ function attentionLabel(s: ListedSession) {
     : s.status === "review"
       ? "Ready to review"
       : "Work is blocked";
+}
+/** How each awaited sub-session stood when its parent continued, and its dot. */
+const reportOutcome: Record<
+  SubSessionReport["outcome"],
+  { label: string; dot: string }
+> = {
+  question: { label: "Has questions", dot: "question" },
+  finished: { label: "Finished", dot: "idle" },
+  failed: { label: "Failed", dot: "failed" },
+  paused: { label: "Paused", dot: "paused" },
+  archived: { label: "Archived", dot: "sleeping" },
+  merged: { label: "Merged", dot: "idle" },
+  stopped: { label: "Delivery stopped", dot: "blocked" },
+  draft_ready: { label: "Draft PR ready", dot: "review" },
+};
+/**
+ * A parent's continuation as the owner glances at it: one row per awaited
+ * sub-session, linking to it, whose own conversation has the reply.
+ */
+function SubSessionReports({
+  reports,
+  sessions,
+  open,
+}: {
+  reports: SubSessionReport[];
+  sessions: ListedSession[];
+  open: (id: string) => void;
+}) {
+  return (
+    <ul className="sub-session-reports">
+      {reports.map((r, i) => (
+        <li key={i}>
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => open(r.sessionId)}
+          >
+            <span className={`status-dot ${reportOutcome[r.outcome].dot}`} />
+            <strong>
+              {sessions.find((x) => x.id === r.sessionId)?.title ?? r.title}
+            </strong>
+            <span className="report-outcome">
+              {reportOutcome[r.outcome].label}
+            </span>
+          </button>
+          {r.gist && <p>{r.gist}</p>}
+        </li>
+      ))}
+    </ul>
+  );
 }
 function ModeToggle({
   mode,
@@ -950,6 +1003,17 @@ export default function App() {
     [sidebarCollapsed, setSidebarCollapsed] = useState(
       () => localStorage.getItem("sidebar-collapsed") === "true",
     ),
+    // Sessions whose sub-sessions the owner folded away in the sidebar.
+    [folded, setFolded] = useState<ReadonlySet<string>>(() => {
+      try {
+        const ids = JSON.parse(
+          localStorage.getItem("folded-sub-sessions") ?? "[]",
+        );
+        return new Set(Array.isArray(ids) ? ids.map(String) : []);
+      } catch {
+        return new Set();
+      }
+    }),
     [compact, setCompact] = useState(() => narrowScreen.matches),
     [navOpen, setNavOpen] = useState(false),
     // A phone starts new work in the main area instead of the launcher, in
@@ -1880,6 +1944,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("sidebar-collapsed", String(sidebarCollapsed));
   }, [sidebarCollapsed]);
+  const fold = (id: string, hide: boolean) => {
+    const next = new Set(folded);
+    if (hide) next.add(id);
+    else next.delete(id);
+    // Only sessions still listed stay remembered.
+    const listed = new Set(state?.sessions.map((s) => s.id));
+    const kept = [...next].filter((x) => listed.has(x));
+    localStorage.setItem("folded-sub-sessions", JSON.stringify(kept));
+    setFolded(new Set(kept));
+  };
   useEffect(() => {
     const change = () => setCompact(narrowScreen.matches);
     narrowScreen.addEventListener("change", change);
@@ -2111,13 +2185,22 @@ export default function App() {
   const quotaNow = useQuotaClock(state?.quotas);
   // The sidebar is one Tab stop, the open session's button unless the arrow
   // keys moved it; the rest are reached with the arrow keys.
+  // Each project's session rows, without the subtrees the owner folded.
+  const rowsOf = (projectId: string) =>
+    foldTree(
+      sessionTree(
+        (state?.sessions || []).filter((s) => s.projectId === projectId),
+      ),
+      folded,
+    );
   const navStops = [...(workspace ? [workspace] : []), ...projects].flatMap(
     (p) => [
       `project:${p.id}`,
       `new:${p.id}`,
-      ...(state?.sessions || [])
-        .filter((s) => s.projectId === p.id)
-        .map((s) => `session:${s.id}`),
+      ...rowsOf(p.id).flatMap((r) => [
+        `session:${r.session.id}`,
+        ...(r.children ? [`fold:${r.session.id}`] : []),
+      ]),
     ],
   );
   const navStop =
@@ -2295,31 +2378,54 @@ export default function App() {
                     <Icon icon={Plus} />
                   </button>
                 </div>
-                {state!.sessions
-                  .filter((s) => s.projectId === p.id)
-                  .map((s) => (
+                {rowsOf(p.id).map(({ session: s, depth, children, hidden }) => {
+                  // A folded subtree's questions still show on its parent.
+                  const waiting = [s, ...(hidden ?? [])].find(needsAttention);
+                  const row = (
                     <button
                       key={s.id}
                       {...rove(`session:${s.id}`)}
                       title={s.title}
-                      aria-label={s.title}
-                      className={`session-link ${selected === s.id ? "selected" : ""}`}
+                      aria-label={depth ? `${s.title}, sub-session` : s.title}
+                      className={`session-link ${depth ? "sub-session" : ""} ${selected === s.id ? "selected" : ""}`}
+                      data-depth={depth || undefined}
                       onClick={() => choose(s.id)}
                       {...prefetch(s.id)}
                     >
                       <StatusDot session={s} state={state!} />
                       <span className="sidebar-text">{s.title}</span>
                       <span className="session-initial">{s.title[0]}</span>
-                      {needsAttention(s) && (
+                      {waiting && (
                         <span
                           className="attention-dot"
-                          aria-label={shownStatus(s)}
+                          aria-label={shownStatus(waiting)}
                         >
                           •
                         </span>
                       )}
                     </button>
-                  ))}
+                  );
+                  if (!children) return row;
+                  return (
+                    <div className="session-row" key={s.id}>
+                      {row}
+                      <button
+                        {...rove(`fold:${s.id}`)}
+                        className="subtree-toggle"
+                        aria-expanded={!hidden}
+                        aria-label={
+                          hidden
+                            ? `Show ${children} sub-session${children === 1 ? "" : "s"} of ${s.title}`
+                            : `Hide sub-sessions of ${s.title}`
+                        }
+                        onClick={() => fold(s.id, !hidden)}
+                      >
+                        {hidden && <small>{children}</small>}
+                        <Icon icon={hidden ? ChevronRight : ChevronDown} />
+                      </button>
+                    </div>
+                  );
+                })}
               </section>
             ))}
           </nav>
@@ -5913,6 +6019,9 @@ function Workbench({
   nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
+  const parent = s.parentId
+    ? state.sessions.find((x) => x.id === s.parentId)
+    : undefined;
   const recovery = deliveryRecovery(view);
   // The worker resumes the session's current run once its provider limit resets.
   const started = view.executions.filter((x) => x.status !== "queued");
@@ -6195,7 +6304,21 @@ function Workbench({
       <header className="session-header">
         {nav}
         <div className="session-heading">
-          <span className="breadcrumb">{project?.name}</span>
+          <span className="breadcrumb">
+            {project?.name}
+            {s.parentId && (
+              <>
+                {" · "}
+                <button
+                  className="parent-link"
+                  title="Open the session this is a sub-session of"
+                  onClick={() => open(s.parentId!)}
+                >
+                  ↳ {parent?.title ?? "Parent session"}
+                </button>
+              </>
+            )}
+          </span>
           <div className="session-title">
             <span className="heading-status">
               <StatusDot session={headerStatus} state={state} />
@@ -6409,44 +6532,63 @@ function Workbench({
                     <MainUpdateLine key={cp.id} checkpoint={cp} />
                   ))}
                   <article
-                    className={`message ${m.role}${m.role === "user" && !m.origin ? " own" : ""}`}
+                    className={`message ${m.role}${m.role === "user" && !m.origin && !m.report && !m.fromSession ? " own" : ""}`}
                     key={m.id}
                   >
                     <div className="message-label">
                       <span>
-                        {m.origin?.kind === "workspace"
-                          ? "Workspace"
-                          : m.origin?.kind === "report"
-                            ? "Report back"
-                            : m.origin?.kind === "automation"
-                              ? "Automation"
-                              : m.role === "user"
-                                ? "You"
-                                : m.role === "assistant"
-                                  ? harnessInfo[
-                                      execution?.harness ?? s.model.harness
-                                    ].name
-                                  : "Session"}
+                        {m.report
+                          ? "Awaited sub-sessions"
+                          : m.fromSession
+                            ? "Parent session"
+                            : m.origin?.kind === "workspace"
+                              ? "Workspace"
+                              : m.origin?.kind === "report"
+                                ? "Report back"
+                                : m.origin?.kind === "automation"
+                                  ? "Automation"
+                                  : m.role === "user"
+                                    ? "You"
+                                    : m.role === "assistant"
+                                      ? harnessInfo[
+                                          execution?.harness ?? s.model.harness
+                                        ].name
+                                      : "Session"}
                       </span>
-                      {m.origin?.kind === "workspace" && (
+                      {m.fromSession && (
                         <button
                           type="button"
                           className="text-button origin-link"
-                          onClick={() =>
-                            m.origin?.kind === "workspace" &&
-                            open(m.origin.sessionId)
-                          }
+                          onClick={() => open(m.fromSession!.sessionId)}
                         >
-                          from “
+                          “
                           {state.sessions.find(
-                            (x) =>
-                              m.origin?.kind === "workspace" &&
-                              x.id === m.origin.sessionId,
-                          )?.title || "a workspace session"}
+                            (x) => x.id === m.fromSession!.sessionId,
+                          )?.title || "the parent session"}
                           ”
                         </button>
                       )}
-                      {m.origin?.kind === "automation" && (
+                      {m.origin?.kind === "workspace" &&
+                        !m.report &&
+                        !m.fromSession && (
+                          <button
+                            type="button"
+                            className="text-button origin-link"
+                            onClick={() =>
+                              m.origin?.kind === "workspace" &&
+                              open(m.origin.sessionId)
+                            }
+                          >
+                            from “
+                            {state.sessions.find(
+                              (x) =>
+                                m.origin?.kind === "workspace" &&
+                                x.id === m.origin.sessionId,
+                            )?.title || "a workspace session"}
+                            ”
+                          </button>
+                        )}
+                      {m.origin?.kind === "automation" && !m.report && (
                         <span className="origin-link">
                           {(() => {
                             const automationId = m.origin.automationId;
@@ -6484,6 +6626,12 @@ function Workbench({
                       {m.role === "assistant" &&
                       execution?.kind === "review" ? (
                         <Review content={m.content} />
+                      ) : m.reports?.length ? (
+                        <SubSessionReports
+                          reports={m.reports}
+                          sessions={state.sessions}
+                          open={open}
+                        />
                       ) : (
                         <Markdown content={m.content} />
                       )}
@@ -7317,11 +7465,6 @@ function Workbench({
               {mergedToMain(view) === "changed" && (
                 <small>New changes since this merge.</small>
               )}
-              {view.delivery.status === "merged" &&
-                !s.archivedAt &&
-                view.summary?.remaining && (
-                  <small>Still to do: {view.summary.remaining}</small>
-                )}
               {view.delivery.unreviewed && (
                 <small>This project merges without independent review.</small>
               )}

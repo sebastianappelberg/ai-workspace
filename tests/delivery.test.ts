@@ -140,18 +140,20 @@ test("a merge with an owner message queued leaves the session open to run it", (
   }
 });
 
-test("a merge leaves a session open while its latest summary declares work remaining", () => {
+test("a merge leaves a session open while it has open sub-sessions", () => {
   const { store, domain, target: t } = target();
   try {
-    const summary = (remaining?: string) =>
-      domain.systemArtifact(t.session, "summary", {
-        kind: "summary",
-        name: "Session summary",
-        mime: "text/markdown",
-        content: "Built M1",
-        ...(remaining && { remaining }),
-      });
-    summary("M2 and M3");
+    const sub = domain.createSession("owner", {
+      projectId: t.session.projectId,
+      prompt: "Next step",
+      requestId: "sub",
+      mode: "build",
+      intent: "edit",
+      parentId: t.session.id,
+    });
+    // A sub-session works on its parent's source.
+    assert.equal(sub.sourceId, "repo");
+    assert.equal(sub.parentId, t.session.id);
     domain.updateDelivery(t.delivery.id, { status: "merged" });
     assert.equal(store.require("sessions", t.session.id).archivedAt, undefined);
     assert.equal(domain.deliveryTargets().length, 0);
@@ -162,29 +164,6 @@ test("a merge leaves a session open while its latest summary declares work remai
     assert.equal(store.require("deliveries", t.delivery.id).mergedAt, mergedAt);
   } finally {
     store.close();
-  }
-  // A later summary without it means nothing remains, so the merge archives.
-  const later = target();
-  try {
-    later.domain.systemArtifact(later.target.session, "summary", {
-      kind: "summary",
-      name: "Session summary",
-      mime: "text/markdown",
-      content: "Built M1",
-      remaining: "M2",
-    });
-    later.domain.systemArtifact(later.target.session, "summary", {
-      kind: "summary",
-      name: "Session summary",
-      mime: "text/markdown",
-      content: "Built M1 and M2",
-    });
-    later.domain.updateDelivery(later.target.delivery.id, { status: "merged" });
-    assert.ok(
-      later.store.require("sessions", later.target.session.id).archivedAt,
-    );
-  } finally {
-    later.store.close();
   }
 });
 

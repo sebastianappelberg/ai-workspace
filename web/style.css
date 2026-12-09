@@ -565,6 +565,59 @@ button.inbox-button.selected {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A sub-session sits under its parent, one step in per level (at most 3),
+   with a guide line. */
+.session-link.sub-session {
+  background-image: linear-gradient(var(--line), var(--line));
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+}
+.session-link[data-depth="1"] {
+  padding-left: 22px;
+  background-position: 12px 0;
+}
+.session-link[data-depth="2"] {
+  padding-left: 34px;
+  background-position: 24px 0;
+}
+.session-link[data-depth="3"] {
+  padding-left: 46px;
+  background-position: 36px 0;
+}
+/* A session with sub-sessions: its row, and the toggle that folds them away. */
+.session-row {
+  display: flex;
+  align-items: center;
+}
+.session-row > .session-link {
+  flex: 1;
+  min-width: 0;
+}
+.subtree-toggle {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  padding: 6px;
+  font-size: 11px;
+}
+.subtree-toggle:hover {
+  color: var(--ink);
+}
+.subtree-toggle .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.sidebar.collapsed .subtree-toggle {
+  display: none;
+}
+.sidebar.collapsed .session-link.sub-session {
+  padding-left: 4px;
+  background-image: none;
+}
 .session-link.selected {
   background: var(--surface-selected);
   color: var(--ink);
@@ -944,6 +997,17 @@ button.inbox-button.selected {
 .session-heading {
   min-width: 0;
 }
+.breadcrumb .parent-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--muted);
+}
+.breadcrumb .parent-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
 .session-heading h1 {
   font-size: 15px;
   font-weight: 600;
@@ -1148,6 +1212,42 @@ button.inbox-button.selected {
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px 16px;
+}
+/* A parent's report: one compact row per sub-session outcome. */
+.sub-session-reports {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+.message-content .sub-session-reports {
+  padding-left: 0;
+}
+.sub-session-reports button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  text-align: left;
+}
+.sub-session-reports button:hover strong {
+  text-decoration: underline;
+}
+.sub-session-reports .report-outcome {
+  font-size: 11px;
+  color: var(--muted);
+}
+.message-content .sub-session-reports p {
+  margin: 2px 0 0 15px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
 }
 .message.system {
   font-size: 12px;

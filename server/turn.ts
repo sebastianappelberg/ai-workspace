@@ -580,6 +580,7 @@ async function runTurn(
       },
       continuation?.history,
       diagnostics.workspace,
+      diagnostics.tree,
     );
     const contextJson = JSON.stringify(supplied, null, 2);
     writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
@@ -949,6 +950,23 @@ export function reviewBar(
   return reused ? !!state.provider?.fullBar : compared === false;
 }
 
+/**
+ * Whether a reply asks the owner something: a question in its closing
+ * paragraph or list, or the block before it, since a closing line ("Or say
+ * use defaults") may follow the questions and a question may run on with an
+ * explanation. A `?` in code asks nothing.
+ */
+export function asksOwner(output: string) {
+  const prose = output
+    .replace(/```[\s\S]*?(?:```|$)/g, "\n\n")
+    .replace(/`[^`\n]*`/g, "code");
+  return prose
+    .split(/\n\s*\n/)
+    .filter((b) => b.trim())
+    .slice(-2)
+    .some((b) => /\?[*_)"'\u201d\u2019]*(?:\s|$)/.test(b));
+}
+
 /** When a limited turn retries: the provider's reported reset, else a
  * 60-minute backoff. `resetAt` tells the application the time is known, so
  * it can weigh it against its quota snapshot. */
@@ -1061,7 +1079,6 @@ async function checkAndFix(
             mime: "text/markdown",
             content: turn.state.summary,
             revision,
-            ...(turn.state.remaining && { remaining: turn.state.remaining }),
           },
         });
     }
@@ -1112,7 +1129,7 @@ async function checkAndFix(
       e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
     question =
       e.kind !== "review" &&
-      (/\?\s*$/.test(parsed.output) || !!conflictPaths?.length);
+      (asksOwner(parsed.output) || !!conflictPaths?.length);
     failures = [];
     if (e.editable && !s.light && !stopped()) {
       const pending = pendingAttempt(turn.attempts);

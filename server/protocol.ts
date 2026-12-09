@@ -496,8 +496,6 @@ export const turnStateSchema = z
     fixRounds: z.number().int().min(0).max(10).optional(),
     commitMessage: z.string().min(1).max(120).optional(),
     summary: z.string().min(1).max(20_000).optional(),
-    /** Saved with the summary; empty when the latest summary declares none. */
-    remaining: z.string().max(500).optional(),
     attempts: z.array(attemptSchema).max(30).optional(),
     /**
      * Following main moved the code at the start of this turn: saved before
@@ -770,9 +768,19 @@ export const appCalls = {
     project: Project;
     delivery?: Delivery;
     workspace?: unknown;
+    /** Project sessions: the parent and open sub-sessions. */
+    tree?: { parent?: unknown; subSessions?: unknown };
   }>()("/executions/:id/context", z.object(leased)),
   workspace: call<unknown>()(
     "/executions/:id/workspace",
+    z.object({
+      ...leased,
+      action: z.string().min(1).max(100),
+      input: z.unknown().optional(),
+    }),
+  ),
+  sessions: call<{ result: Record<string, unknown>; title?: string }>()(
+    "/executions/:id/sessions",
     z.object({
       ...leased,
       action: z.string().min(1).max(100),
@@ -1142,7 +1150,6 @@ export const toolSchema = z.discriminatedUnion("operation", [
   z.object({
     operation: z.literal("summary"),
     content: z.string().trim().min(1).max(20_000),
-    remaining: z.string().trim().min(1).max(500).optional(),
   }),
   z.object({
     operation: z.literal("messages"),
@@ -1165,6 +1172,11 @@ export const toolSchema = z.discriminatedUnion("operation", [
   }),
   z.object({
     operation: z.literal("workspace"),
+    action: z.string().min(1).max(100),
+    input: z.unknown().optional(),
+  }),
+  z.object({
+    operation: z.literal("sessions"),
     action: z.string().min(1).max(100),
     input: z.unknown().optional(),
   }),

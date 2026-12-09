@@ -9,7 +9,7 @@ Use projects and persistent sessions as the domain. Give every project equal tre
 - Define application/worker calls and agent tools in `server/protocol.ts`. Operations' external calls and platform credentials belong to `runner/`, through `contract/runner-protocol.ts`.
 - Each integration is one folder, `integrations/<id>/`, with a description and an adapter; the runner imports only `contract/` and the adapters' registry. Core code reads descriptions and asks for integrations by profile or capability, never by id (`tests/integrations.test.ts`).
 - Preserve module boundaries in `tests/boundaries.test.ts`; register new modules rather than bypassing checks. Shared contracts stay independent of application code. Access connections through `server/connections/index.ts` and their host through `ports.ts`.
-- Keep authority in `may()` (`server/authority.ts`) and Workspace mutations in `server/actions.ts`. Preserve session/writer boundaries, read-only turns, delegated grants, read/propose-only report-back turns and owner-only settings/data actions.
+- Keep authority in `may()` (`server/authority.ts`) and Workspace mutations in `server/actions.ts`. Preserve session/writer boundaries, read-only turns, delegated grants, read/propose-only Workspace report-back turns, sub-sessions held to their parent's authority and owner-only settings/data actions.
 - Define UI colors in `shared/theme.ts` for light/dark; use `var(--name)`.
 
 When changing these mechanisms, read the relevant [architecture](docs/architecture.md) section. Hosted-agent behavior and trusted publication are described in the [agent interface](docs/agent-interface.md).

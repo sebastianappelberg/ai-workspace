@@ -150,6 +150,17 @@ export async function runTool(
           e.id,
         ),
       };
+    // Sub-sessions of a project session; the application checks the lease,
+    // the tree and the turn's permissions. Changes join the turn's activity.
+    case "sessions": {
+      const out = await app(
+        "sessions",
+        { leaseToken: lease, action: b.action, input: b.input },
+        e.id,
+      );
+      if (out.title) record({ kind: "event", title: out.title });
+      return { body: out.result };
+    }
     case "operations_url":
       return {
         body: await app(
@@ -164,8 +175,7 @@ export async function runTool(
       return { body: { ok: true } };
     case "summary":
       ensure(e.editable, "Only a writable turn changes code", 409);
-      // Each summary replaces the last, so one without `remaining` clears it.
-      await turn.save({ summary: b.content, remaining: b.remaining ?? "" });
+      await turn.save({ summary: b.content });
       return { body: { ok: true } };
     case "messages":
       return {

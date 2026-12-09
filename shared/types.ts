@@ -151,6 +151,8 @@ export interface Project extends Entity {
   autoMerge?: boolean;
   data?: ProjectData;
 }
+/** How far sub-sessions go: levels below a top-level session, and open ones per session. */
+export const subSessionLimits = { depth: 3, open: 10 } as const;
 export type SessionStatus =
   "idle" | "queued" | "working" | "question" | "blocked" | "review" | "paused";
 export interface Session extends Entity {
@@ -172,8 +174,27 @@ export interface Session extends Entity {
   archivedAt?: string;
   /** Who started this session, when not the owner. */
   origin?: Origin;
-  /** Workspace sessions: follow-ups requested before this were cancelled. */
+  /**
+   * The session this one is a sub-session of: same owner and project, at most
+   * `subSessionLimits.depth` levels below a top-level session.
+   */
+  parentId?: string;
+  /**
+   * The session stopped or was archived: outcomes of work it asked for
+   * before this are no longer reported to it (Workspace follow-ups).
+   */
   followUpsCancelledAt?: string;
+  /**
+   * Sub-sessions this session's turn awaits: once all have stopped, it
+   * continues in one turn with their outcomes.
+   */
+  awaiting?: SubSessionAwait;
+  /**
+   * The session's parent awaits its latest turn, and the parent's
+   * continuation tells the owner how it went, so its end alerts nobody
+   * unless it asks the owner something or paused.
+   */
+  toParent?: boolean;
   /**
    * The session's latest turn, queued or claimed, reports other sessions'
    * outcomes back to it. Those outcomes already alerted the owner, so its end
@@ -257,6 +278,33 @@ export const workspaceVia = (origin?: Origin): WorkspaceVia | undefined =>
     : origin?.kind === "automation"
       ? origin.via
       : undefined;
+/** Sub-sessions a parent's turn awaits, to continue once all have stopped. */
+export interface SubSessionAwait {
+  sessionIds: string[];
+  requestedAt: string;
+  /** The turn that awaits; the continuation keeps its mode and authority. */
+  executionId: string;
+  mode: TurnMode;
+  origin?: Origin;
+}
+/** How one awaited sub-session stood when its parent continued. */
+export interface SubSessionReport {
+  sessionId: string;
+  title: string;
+  outcome:
+    | "question"
+    | "finished"
+    | "failed"
+    | "paused"
+    | "archived"
+    | "merged"
+    | "stopped"
+    | "draft_ready";
+  /** One redacted line: the reply's opening sentence or the delivery's result. */
+  gist?: string;
+  /** What the agent reads about it, part of the message's `content`. */
+  detail: string;
+}
 export interface Message extends Entity {
   projectId: string;
   sessionId: string;
@@ -277,6 +325,15 @@ export interface Message extends Entity {
   typed?: true;
   /** Asked from another session: the session the owner was viewing. */
   focus?: { sessionId: string };
+  /** Written by the parent session's agent through its sessions tool, not the owner. */
+  fromSession?: { sessionId: string };
+  /** A project session's continuation after the sub-sessions it awaited. */
+  report?: true;
+  /**
+   * How each awaited sub-session stood, so the owner sees it at a glance
+   * while `content` holds what the agent reads.
+   */
+  reports?: SubSessionReport[];
   /**
    * Text from outside the workbench the turn is about (a log, CI output),
    * never part of `content`. Agents receive it as context.untrusted.
@@ -575,8 +632,6 @@ export interface Artifact extends Entity {
     | "log"
     | "screenshot"
     | "summary";
-  /** Summaries: requested or planned work this session has not done yet. */
-  remaining?: string;
   name: string;
   content: string;
   mime: string;

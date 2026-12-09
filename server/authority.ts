@@ -23,6 +23,17 @@ export type Action =
    */
   | "connection_write";
 
+/** A delivery control an agent uses on another session. */
+export type SessionDelivery =
+  "open_draft_pr" | "merge_main" | "review_fix" | "retry_review";
+/** The delivery each control asks for, which its grant must allow. */
+export const sessionDeliveryMode: Record<SessionDelivery, DeliveryMode> = {
+  open_draft_pr: "draft_pr",
+  merge_main: "merge_main",
+  review_fix: "review_fix",
+  retry_review: "draft_pr",
+};
+
 const delegatedDefinition =
   "Definitions delegated by the Workspace stay in the session; promoting them needs the owner's Apply";
 const atLeast = (grant: Grant, needed: Grant) =>
@@ -95,6 +106,29 @@ export function may(
         : `This automation's grant (${grantNames[grant]}) doesn't allow ${grantNames[needed]}`;
     }
   }
+}
+
+/**
+ * Who work acts for, without the report-back requests it carried: what work
+ * started or reported on its behalf inherits, so it never asks for reports
+ * of its own.
+ */
+export function authorityOf(origin: Origin | undefined): Origin | undefined {
+  if (origin?.kind === "workspace")
+    return {
+      kind: "workspace",
+      sessionId: origin.sessionId,
+      ...(origin.executionId && { executionId: origin.executionId }),
+    };
+  if (origin?.kind === "automation" && origin.via)
+    return {
+      ...origin,
+      via: {
+        sessionId: origin.via.sessionId,
+        ...(origin.via.executionId && { executionId: origin.via.executionId }),
+      },
+    };
+  return origin;
 }
 
 /** The lower of two grants. */

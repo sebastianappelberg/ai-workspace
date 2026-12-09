@@ -12,6 +12,7 @@ import {
   savedProviderRun,
   turnFollow,
   turnMain,
+  asksOwner,
 } from "../server/turn.ts";
 import type { TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
@@ -541,4 +542,37 @@ test("a recovered turn tells the agent what its first safe point found, without 
     () => f.save(job, { main: { ...told, extra: 1 } } as TurnState),
     /unrecognized/i,
   );
+});
+
+test("a reply asks the owner when its closing blocks hold a question", () => {
+  // A sub-session's plan whose last question runs on with an explanation.
+  assert.equal(
+    asksOwner(
+      "## Plan\nAdd a feed.\n\n## Questions\n1. **Which events count?** Any live listing, I'd suggest.\n2. **Sources with nothing upcoming:** should they still get a link? The feed would return an empty calendar.",
+    ),
+    true,
+  );
+  // A closing line after the questions.
+  assert.equal(
+    asksOwner(
+      'Your answers decide what happens next:\n1. Error or warning?\n2. Is 60 right?\n\nIf you\'d rather not decide, say "use defaults".',
+    ),
+    true,
+  );
+  assert.equal(asksOwner("Done. Want me to open a draft PR?\n"), true);
+  assert.equal(asksOwner("Should it be **strict?**"), true);
+  // Finished replies: a question long before the end, or `?` in code or URLs.
+  assert.equal(
+    asksOwner(
+      "Why did it fail? The cache was stale.\n\nI fixed it.\n\nValidation: `npm run verify` passed.",
+    ),
+    false,
+  );
+  assert.equal(
+    asksOwner(
+      "Added `/search?q=` and https://example.org/?a=b.\n\n```ts\nconst x = a ? b : c;\nok?\n```\n",
+    ),
+    false,
+  );
+  assert.equal(asksOwner("The tests pass."), false);
 });

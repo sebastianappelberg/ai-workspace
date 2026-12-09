@@ -44,7 +44,7 @@ const published = new Set<Delivery["status"]>([
  */
 export function turnNotification(
   was: SessionStatus | undefined,
-  s: Pick<Session, "status" | "archivedAt" | "reportTurn"> & {
+  s: Pick<Session, "status" | "archivedAt" | "reportTurn" | "toParent"> & {
     delivery?: Pick<DeliverySignal, "status" | "ownsLastTurn">;
   },
 ): string | undefined {
@@ -52,6 +52,9 @@ export function turnNotification(
   // A report-back turn retells outcomes that alerted the owner as they
   // happened, whether it summarizes them, asks about them or fails.
   if (s.reportTurn) return;
+  // An awaited sub-session's turn is told by its parent's continuation, but a
+  // question or a pause waits on the owner, so it alerts them itself.
+  if (s.toParent && !waitsOnOwner.has(s.status)) return;
   if (
     s.delivery?.ownsLastTurn &&
     speaksForTurn.has(s.delivery.status) &&

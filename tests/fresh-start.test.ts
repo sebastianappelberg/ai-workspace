@@ -74,6 +74,8 @@ function setup(workspace = false) {
       attachments: [],
       requestId: content,
       mode,
+      // The owner's message box continues a session its merge archived.
+      restore: true,
     });
     return domain.claim()!;
   };
@@ -132,13 +134,12 @@ function setup(workspace = false) {
       ...store.require("sessions", session.id),
       model: model(harness),
     });
-  const summary = (content: string, remaining?: string) =>
+  const summary = (content: string) =>
     domain.systemArtifact(store.require("sessions", session.id), "summary", {
       kind: "summary",
       name: "Session summary",
       mime: "text/markdown",
       content,
-      ...(remaining && { remaining }),
     });
   return {
     domain,
@@ -496,7 +497,7 @@ test("a normal turn on a large warm conversation still resumes", () => {
 test("a fresh turn that dies before saving its identity decides fresh again", () => {
   const f = setup();
   f.finish(f.domain.claim()!, "before", 500);
-  f.summary("Built M1", "M2");
+  f.summary("Built M1");
   f.merged();
   const fresh = f.next("Go ahead with M2");
   assert.equal(fresh.freshStart?.reason, "merged");
@@ -525,7 +526,7 @@ test("a fresh turn that dies before saving its identity decides fresh again", ()
 test("a later update to a merged delivery doesn't start another conversation", () => {
   const f = setup();
   f.finish(f.domain.claim()!, "before");
-  f.summary("Built M1", "M2");
+  f.summary("Built M1");
   const d = f.merged();
   const fresh = f.next("M2");
   f.finish(fresh, "after");
@@ -614,16 +615,15 @@ test("a fresh conversation continues a multi-milestone plan from durable state a
     output: "Decided: retries stop after MARKER-DECISION-5 attempts.",
     usage: usage(1000),
   });
-  // M1 is built and merged, with the rest declared as remaining.
+  // M1 is built and merged; the owner's next message continues the session.
   const m1 = f.next("Go ahead with M1");
   assert.equal(m1.continuation?.nativeId, "first");
   f.finish(m1, "first");
-  f.summary("Built the M1 importer.", "M2 and M3");
+  f.summary("Built the M1 importer.");
   const delivery = f.merged();
-  assert.equal(
+  assert.ok(
     f.store.require("sessions", f.session.id).archivedAt,
-    undefined,
-    "the session continues after the merge",
+    "the merge archives the session",
   );
 
   // The next turn has no native conversation to lean on.
@@ -645,7 +645,6 @@ test("a fresh conversation continues a multi-milestone plan from durable state a
   ])
     assert.match(text, new RegExp(said), said);
   assert.equal(context.summary?.content, "Built the M1 importer.");
-  assert.equal(context.summary?.remaining, "M2 and M3");
   assert.equal(context.summary?.merged, true);
   // The plan arrives truncated from its start, so the instruction matters.
   const inContext = context.artifacts.find((a) => a.name === "Milestones")!;

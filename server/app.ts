@@ -27,6 +27,7 @@ import {
   runnerRenewSchema,
 } from "../contract/runner-protocol.ts";
 import { createWorkspace } from "./workspace.ts";
+import { createSubSessions } from "./sub-sessions.ts";
 import { createApprovals } from "./approvals.ts";
 import { createHostNotices } from "./update-fix.ts";
 import { effectiveOrigin, may } from "./authority.ts";
@@ -334,6 +335,7 @@ export function createApp(
   const actions = createActions(store, domain, gateway, github, operationsData);
   const { operations, batches, reads, platforms, access, jobs } = actions;
   const workspace = createWorkspace(store, domain, actions);
+  const subSessions = createSubSessions(store, domain);
   const approvals = createApprovals([workspace.approvals, actions.approvals]);
   const { env, call, event } = actions;
   const push = createPush(store, config, fetcher);
@@ -1817,7 +1819,9 @@ export function createApp(
       delivery: e.deliveryId
         ? store.require("deliveries", e.deliveryId)
         : undefined,
-      ...(domain.inWorkspace(s) && { workspace: workspace.context(e, s) }),
+      ...(domain.inWorkspace(s)
+        ? { workspace: workspace.context(e, s) }
+        : { tree: subSessions.context(s) }),
     };
   });
   // Paged like artifact reads, for what the transcript in context left out.
@@ -1849,6 +1853,10 @@ export function createApp(
   // A Workspace turn's tools: reads in any turn, owner actions in Build turns.
   worker("workspace", async (b, id) =>
     workspace.run(id, b.leaseToken, b.action, b.input),
+  );
+  // A project session's turn starts, steers and delivers its sub-sessions.
+  worker("sessions", (b, id) =>
+    subSessions.run(id, b.leaseToken, b.action, b.input),
   );
   // The agent making an app operable records where it serves the contract.
   worker("operationsUrl", (b, id) => {

@@ -169,14 +169,20 @@ test("the running change summary is always in context and only writable turns ar
     );
   }
   assert.match(promptFor(j), /operation summary/);
-  assert.match(
-    promptFor(j),
-    /even if listed under open items, also pass remaining/,
-  );
+  assert.doesNotMatch(promptFor(j), /remaining/);
+  // A project session's turns hear of sub-sessions; reviews don't.
+  assert.match(promptFor(j), /operation sessions/);
+  assert.match(promptFor(j), /Mode defaults to build\./);
   j.execution.editable = false;
   assert.doesNotMatch(promptFor(j), /operation summary/);
+  // A Plan turn can start sub-sessions that only plan.
+  assert.match(
+    promptFor(j),
+    /In this Plan turn you can start and message them only in plan mode/,
+  );
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /operation summary/);
+  assert.doesNotMatch(promptFor(j), /operation sessions/);
 });
 
 test("context parts size each section and name the largest items", () => {
@@ -488,4 +494,36 @@ test("reviews are given the review bar and return rated items", () => {
   );
   j.execution.kind = "turn";
   assert.doesNotMatch(promptFor(j), /Only introduced items block/);
+});
+
+test("the prompt carries the turn's message, so a continued conversation can't miss it", () => {
+  const j = job();
+  // The owner's own words, verbatim, at the end of the prompt.
+  j.messages[1].typed = true;
+  assert.match(
+    promptFor(j),
+    /\n\nThe owner's message for this turn \(message new in context\.messages\):\nRename "Online only" to "Online"$/,
+  );
+  // Long ones are cut, and the rest is in the context.
+  j.messages[1].content = "x".repeat(25_000);
+  assert.match(
+    promptFor(j),
+    /x{20000}\n\[… it continues in context\.messages\]$/,
+  );
+  // Anyone else's message (a parent session, a report, the Workspace, the
+  // delivery flow) is only pointed to, where the context marks who sent it.
+  j.messages[1].typed = undefined;
+  assert.match(
+    promptFor(j),
+    /This turn answers message new in context\.messages, new since your last turn: read it there first\.$/,
+  );
+  assert.doesNotMatch(promptFor(j), /x{100}/);
+  // A parent session's agent wrote it: the context says so.
+  j.messages[1].fromSession = { sessionId: "parent" };
+  const sent = (contextFor(j, {}, {}).messages as any[]).find(
+    (m) => m.id === "new",
+  );
+  assert.equal(sent.fromParentSession, "parent");
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), /message new in context\.messages/);
 });
