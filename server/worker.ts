@@ -11,6 +11,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { dirname, resolve } from "node:path";
+import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Runtime, hash, type RuntimeState } from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
@@ -19,6 +20,7 @@ import {
   command,
   containerPidsLimit,
   credentialGeneration,
+  hasCredentialReceipt,
   recoverCredentials,
   stopSubscriptionContainer,
   type WorkerConfig,
@@ -52,6 +54,7 @@ import { createAppClient } from "./app-client.ts";
 import { provisionRepository } from "./repository-provisioning.ts";
 import { rpcSchema, toolSchema, type DeliveryTarget } from "./protocol.ts";
 import { startTurn, type ActiveTurn, type TurnDeps } from "./turn.ts";
+import { executionFolders, releaseSessionFiles } from "./retention.ts";
 import { runTool } from "./agent-tools.ts";
 import {
   operate,
@@ -150,6 +153,8 @@ let shutdown: Promise<void> | undefined;
 let draining = false;
 /** Running turns, by execution. */
 const active = new Map<string, ActiveTurn>();
+/** When a turn last started in each session, for file retention. */
+const turnStarted = new Map<string, number>();
 /** Running environment operations, by operation. */
 const operations = new Map<string, Promise<void>>();
 /** Agents' tool capabilities, valid only while their turn runs. */
@@ -270,6 +275,7 @@ server.listen(
 
 let lastEngineMaintenance = 0,
   lastStorageReport = 0,
+  lastFileRetention = 0,
   engineMaintenance: Promise<unknown> | undefined,
   storage: unknown;
 // Sampled every minute beside other work; `docker stats` takes a few seconds.
@@ -310,6 +316,10 @@ async function maintainStorage(environments: Environments) {
       )
       .map(({ environment: e }) => engineOf(e.definition)?.preload ?? []),
   );
+  if (Date.now() - lastFileRetention > 60 * 60_000) {
+    lastFileRetention = Date.now();
+    await retainSessionFiles(environments);
+  }
   if (Date.now() - lastStorageReport > 10 * 60_000) {
     lastStorageReport = Date.now();
     const orphans = [
@@ -325,6 +335,52 @@ async function maintainStorage(environments: Environments) {
     await runtime.pruneImages();
     storage = await runtime.storageReport();
   }
+}
+/**
+ * Releases session files no later run reads (server/retention.ts), and an
+ * archived session's runtime home and logs. A session where work starts
+ * meanwhile keeps everything until the next pass.
+ */
+async function retainSessionFiles(environments: Environments) {
+  let removed = 0;
+  for (const { session: s, project } of environments) {
+    if (stopping) return;
+    const directory = runtime.directory(s.id);
+    if (!existsSync(directory)) continue;
+    const since = Date.now();
+    const busy = () =>
+      stopping ||
+      (turnStarted.get(s.id) ?? 0) >= since ||
+      [...active.values()].some((x) => x.job.session.id === s.id);
+    if (busy()) continue;
+    try {
+      const facts = await app(
+        "retention",
+        { executions: executionFolders(directory) },
+        s.id,
+      );
+      const archived = !!(s.archivedAt || project.archived);
+      removed += (
+        await releaseSessionFiles({
+          directory,
+          facts,
+          archived,
+          busy,
+          pendingCredentials: (home) => hasCredentialReceipt(config, home),
+        })
+      ).length;
+      if (archived)
+        removed += (await runtime.releaseArchivedFiles(s.id, busy)).length;
+    } catch (error) {
+      // A session deleted meanwhile has nothing left to release.
+      if (!(error instanceof DomainError && error.status === 404))
+        console.error(
+          `Session file retention for ${s.id}: ${redact(String(error))}`,
+        );
+    }
+  }
+  if (removed)
+    console.log(`Released ${removed} unused session files and folders.`);
 }
 let nextQuotaRefresh = 0,
   quotaRefresh: Promise<unknown> | undefined;
@@ -834,6 +890,7 @@ const claiming = (async () => {
       if (work?.kind === "turn") {
         const turn = startTurn(turnDeps, work.job, capabilities);
         active.set(work.job.execution.id, turn);
+        turnStarted.set(work.job.session.id, Date.now());
         void turn.promise.finally(() => active.delete(work.job.execution.id));
       } else if (work?.kind === "repository") {
         const id = work.job.id;

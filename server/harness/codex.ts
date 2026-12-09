@@ -13,6 +13,7 @@ import {
   count,
   entries,
   errorText,
+  conversationUuid,
   firstLine,
   npmRelease,
   imageTokens,
@@ -451,6 +452,11 @@ export const codex: HarnessAdapter = {
   conversation: {
     root: [".codex", "sessions"],
     matches: (file, id) => file.endsWith(`-${id}.jsonl`),
+    // sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl
+    idOf: (entry) =>
+      new RegExp(
+        `^\\d{4}/\\d{2}/\\d{2}/rollout-[^/]+-(${conversationUuid})\\.jsonl$`,
+      ).exec(entry)?.[1],
     measure: codexConversation,
     runUsage: codexRolloutUsage,
   },

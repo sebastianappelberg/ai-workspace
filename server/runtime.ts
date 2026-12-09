@@ -2079,6 +2079,36 @@ export class Runtime {
     });
   }
   /**
+   * Removes a sleeping archived session's runtime home and logs; preparing it
+   * again creates them afresh. `busy` is checked before each removal.
+   */
+  async releaseArchivedFiles(id: string, busy: () => boolean) {
+    return this.lock(id, async () => {
+      const removed: string[] = [];
+      if (this.state(id)?.status !== "sleeping") return removed;
+      const running = await this.run("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Running}}",
+        this.name(id),
+      ]);
+      if (running.code === 0 && running.stdout.trim() === "true")
+        return removed;
+      for (const folder of ["runtime-home", "logs"]) {
+        const target = resolve(this.directory(id), folder);
+        if (!existsSync(target) || busy()) continue;
+        await rm(target, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 200,
+        });
+        removed.push(folder);
+      }
+      return removed;
+    });
+  }
+  /**
    * Removes this installation's labelled containers, networks, volumes and
    * built images whose session no longer exists, and data volumes a
    * session's definition no longer declares. Docker refuses to remove a

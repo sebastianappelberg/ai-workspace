@@ -13,6 +13,7 @@ export const freshStartLabels: Record<FreshReason, string> = {
   build: "for the build",
   recovered: "after a failure",
   repair: "for the repair",
+  missing: "earlier one removed",
 };
 /** The quiet activity line for a new conversation in a continuing session. */
 export const freshStartLine = (reason: FreshReason) =>
@@ -24,6 +25,7 @@ export const freshStartLine = (reason: FreshReason) =>
       build: "for the build",
       recovered: "after a failure",
       repair: "for the repair, from the findings and the change",
+      missing: "because the earlier one was no longer stored",
     }[reason]
   }; history and plan carried over`;
 

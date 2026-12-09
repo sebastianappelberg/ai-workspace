@@ -136,6 +136,12 @@ export interface HarnessAdapter {
     /** Where native conversation logs live, relative to the agent home. */
     root: string[];
     matches(file: string, id: string): boolean;
+    /**
+     * The conversation an entry under `root` (relative, "/"-separated) holds
+     * as a whole, for harnesses whose layout tells; an entry it doesn't name
+     * is kept. Retention removes conversations no later turn resumes.
+     */
+    idOf?(entry: string): string | undefined;
     /** What the conversation holds, for harnesses whose log tells. */
     measure?(log: string, start: number): ConversationLog;
     /** One run's usage from its log, for harnesses whose stream reports totals. */
@@ -148,6 +154,9 @@ export interface HarnessAdapter {
 }
 
 const versionPattern = /^\d+\.\d+\.\d+/;
+/** A native conversation's identity, as Claude and Codex write it. */
+export const conversationUuid =
+  "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 /** The latest release of an npm package. */
 export async function npmRelease(
   name: string,

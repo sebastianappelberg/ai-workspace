@@ -82,6 +82,7 @@ import {
   turnStateSchema,
   type DeliveryTarget,
   type FollowReport,
+  type SessionRetention,
   type TurnState,
   type Work,
 } from "./protocol.ts";
@@ -1719,6 +1720,45 @@ export class Domain {
       };
     }
     return none();
+  }
+  /**
+   * What the worker may release of a session's files: the named executions'
+   * kind, status and last change, and the native conversations a turn may
+   * still resume. That is each provider's latest conversation, which a new
+   * turn continues, and those of executions that may still run again: queued,
+   * running or paused ones and the latest to have started, which Resume
+   * retries.
+   */
+  retention(sessionId: string, executionIds: string[]): SessionRetention {
+    this.store.require("sessions", sessionId);
+    const executions = [...new Set(executionIds)].flatMap((id) => {
+      const e = this.store.get("executions", id);
+      return e?.sessionId === sessionId
+        ? [{ id, kind: e.kind, status: e.status, changedAt: e.updatedAt }]
+        : [];
+    });
+    const latest = this.lastFinished(sessionId);
+    const kept = new Map<string, SessionRetention["conversations"][number]>();
+    const newest = new Set<string>();
+    for (const { execution: e, native } of this.store
+      .list("executions", { sessionId, newest: true, limit: 500 })
+      .filter((e) => e.kind !== "review")
+      .map((e) => ({
+        execution: e,
+        native: this.turnOf(e).native,
+        ranAt: this.lastRan(e),
+      }))
+      .sort((a, b) => b.ranAt.localeCompare(a.ranAt))) {
+      if (!native) continue;
+      if (
+        !newest.has(native.harness) ||
+        ["queued", "running", "paused"].includes(e.status) ||
+        e.id === latest?.id
+      )
+        kept.set(`${native.harness}:${native.id}`, native);
+      newest.add(native.harness);
+    }
+    return { executions, conversations: [...kept.values()] };
   }
   /**
    * When a turn last ran. A record from before `ranAt` goes by its reply, which

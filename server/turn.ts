@@ -46,6 +46,7 @@ import {
 } from "./follow-main.ts";
 import {
   agentContainer,
+  conversationMissing,
   runHarness,
   type HarnessOptions,
 } from "./turn-harness.ts";
@@ -546,12 +547,29 @@ async function runTurn(
     await evidence({ checkpoint });
     // A model run that already finished in an earlier attempt is not repeated.
     parsed = savedProviderRun(turn.state, e, checkpoint.revision);
-    const continuation = job.continuation;
+    const home = resolve(
+      runtime.directory(id),
+      "agent-homes",
+      e.kind === "review" ? e.id : e.harness,
+    );
+    mkdirSync(home, { recursive: true, mode: 0o755 });
+    // A conversation retention or a manual cleanup removed can't be
+    // continued: the turn starts a new one, given the full context.
+    const resumable =
+      job.continuation &&
+      conversationMissing(home, e.harness, job.continuation.nativeId)
+        ? {
+            ...job,
+            continuation: undefined,
+            freshStart: { reason: "missing" as const },
+          }
+        : job;
+    const continuation = resumable.continuation;
     const ctx = resolve(runDir, "context");
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
     const diagnostics = await app("context", { leaseToken: lease }, e.id);
     const supplied = contextFor(
-      job,
+      resumable,
       diagnostics.diagnostics,
       {
         ...runtime.state(id),
@@ -575,12 +593,6 @@ async function runTurn(
         Buffer.from(a.content, "base64"),
         { mode: 0o644 },
       );
-    const home = resolve(
-      runtime.directory(id),
-      "agent-homes",
-      e.kind === "review" ? e.id : e.harness,
-    );
-    mkdirSync(home, { recursive: true, mode: 0o755 });
     const checkout =
       e.kind === "review"
         ? await runtime.reviewSnapshot(
@@ -605,7 +617,7 @@ async function runTurn(
     const harness: HarnessOptions = {
       config: deps.config,
       runtime,
-      job,
+      job: resumable,
       home,
       context: ctx,
       checkout: { repo: checkout.repo, git: checkout.git },
@@ -687,11 +699,11 @@ async function runTurn(
       });
       const native = continuation?.nativeId;
       const prompt =
-        promptFor(job, fullBar) +
+        promptFor(resumable, fullBar) +
         (native && e.attempt > 1
           ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
           : "");
-      const freshStart = !native ? job.freshStart?.reason : undefined;
+      const freshStart = !native ? resumable.freshStart?.reason : undefined;
       context = {
         bytes: Buffer.byteLength(contextJson),
         promptBytes: Buffer.byteLength(prompt),

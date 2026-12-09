@@ -19,7 +19,7 @@ import {
 import { dirname, resolve, relative, sep } from "node:path";
 import { pipeline } from "node:stream";
 import type { Provider } from "../shared/types.ts";
-import { isHarness, perHarness } from "../shared/harnesses.ts";
+import { harnessIds, isHarness, perHarness } from "../shared/harnesses.ts";
 import {
   harnesses,
   harnessEnvArgs,
@@ -327,6 +327,15 @@ function readReceipt(file: string): Receipt | undefined {
   )
     throw new Error("Invalid subscription receipt");
   return value;
+}
+/**
+ * Whether a credential receipt still names this home: its refreshed login
+ * may not have been returned yet, so the home must stay.
+ */
+export function hasCredentialReceipt(config: WorkerConfig, home: string) {
+  return harnessIds.some((harness) =>
+    existsSync(receiptFile(config, harness, home)),
+  );
 }
 export function credentialGeneration(
   config: WorkerConfig,

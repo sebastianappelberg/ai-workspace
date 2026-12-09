@@ -2184,6 +2184,7 @@ export function createApp(
       project: store.require("projects", s.projectId),
     };
   });
+  worker("retention", (b, id) => domain.retention(id, b.executions));
   worker("environments", () =>
     store.all("environments").map((e) => {
       const p = store.require("projects", e.projectId);

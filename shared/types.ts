@@ -493,6 +493,7 @@ export const freshReasonSchema = z.enum([
   "build",
   "recovered",
   "repair",
+  "missing",
 ]);
 export type FreshReason = z.infer<typeof freshReasonSchema>;
 const contextPartSchema = z.object({

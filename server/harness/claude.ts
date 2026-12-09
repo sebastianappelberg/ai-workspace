@@ -12,6 +12,7 @@ import {
   count,
   entries,
   errorText,
+  conversationUuid,
   firstLine,
   npmRelease,
   imageTokens,
@@ -578,6 +579,10 @@ export const claude: HarnessAdapter = {
     root: [".claude", "projects"],
     matches: (file, id) =>
       file === `${id}.jsonl` || file.endsWith(`/${id}.jsonl`),
+    // A project folder holds each conversation's log and, beside it, a
+    // folder of the same name; anything else there (such as memory) stays.
+    idOf: (entry) =>
+      new RegExp(`^[^/]+/(${conversationUuid})(?:\\.jsonl)?$`).exec(entry)?.[1],
     measure: claudeConversation,
   },
   async catalog(inImage) {

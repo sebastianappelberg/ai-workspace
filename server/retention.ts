@@ -1,0 +1,185 @@
+// Retention of a session's files. Every turn leaves a folder under
+// executions/, and every review a copy of the repository there and an agent
+// home of its own; agent homes keep every native conversation. None of it is
+// read again once its execution has finished, so without retention a
+// session's folder only grows. SQLite keeps the durable record of each
+// execution; these rules release only what no later run reads:
+//
+// - a finished review's repository copy and its agent home, once no
+//   credential receipt names that home (its refreshed login was returned);
+// - a finished execution's whole folder, `executionRetentionMs` after it
+//   ended, or at once in an archived session;
+// - native conversations the application no longer lists as resumable.
+//
+// The worker runs this beside its other storage maintenance, so a pass also
+// releases what sessions accumulated before these rules existed.
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+} from "node:fs";
+import { rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { relative, resolve } from "node:path";
+import { harnessIds, isHarness } from "../shared/harnesses.ts";
+import { idSchema } from "../shared/types.ts";
+import { harnesses } from "./harness/index.ts";
+import type { SessionRetention } from "./protocol.ts";
+
+/** How long a finished execution's folder (context, logs) is kept. */
+export const executionRetentionMs = 5 * 24 * 60 * 60_000;
+
+const unfinished = new Set(["queued", "running"]);
+
+function entries(directory: string) {
+  try {
+    return readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Executions a session's folder holds files of: its executions/ folders and
+ * its reviews' agent homes.
+ */
+export function executionFolders(sessionDirectory: string) {
+  const ids = new Set<string>();
+  for (const e of entries(resolve(sessionDirectory, "executions")))
+    if (e.isDirectory() && idSchema.safeParse(e.name).success) ids.add(e.name);
+  for (const e of entries(resolve(sessionDirectory, "agent-homes")))
+    if (
+      e.isDirectory() &&
+      !isHarness(e.name) &&
+      idSchema.safeParse(e.name).success
+    )
+      ids.add(e.name);
+  return [...ids];
+}
+
+export interface SessionFiles {
+  /** The session's folder, `<runtime>/sessions/<id>`. */
+  directory: string;
+  facts: SessionRetention;
+  /** Its project or the session itself is archived. */
+  archived: boolean;
+  /**
+   * Checked immediately before each removal: work started in the session
+   * since `facts` were read, which they may not cover.
+   */
+  busy: () => boolean;
+  /** A credential receipt still names this home. */
+  pendingCredentials: (home: string) => boolean;
+  now?: number;
+}
+
+/**
+ * Releases what a session's files no longer need, as described above.
+ * Returns the paths removed, relative to the session's folder.
+ */
+export async function releaseSessionFiles(o: SessionFiles) {
+  const now = o.now ?? Date.now();
+  const removed: string[] = [];
+  // Renamed synchronously right after the check, so work that starts later
+  // never finds a half-removed folder; the copy is deleted afterwards.
+  const remove = async (path: string, safe = () => true) => {
+    const target = resolve(o.directory, path);
+    if (o.busy() || !safe()) return false;
+    const trash = `${target}.released-${randomUUID()}`;
+    try {
+      renameSync(target, trash);
+    } catch {
+      return false;
+    }
+    removed.push(path);
+    await rm(trash, { recursive: true, force: true });
+    return true;
+  };
+  // Leftovers of a pass that stopped while deleting.
+  for (const folder of ["executions", "agent-homes"])
+    for (const e of entries(resolve(o.directory, folder)))
+      if (/\.released-[0-9a-f-]{36}$/.test(e.name))
+        await rm(resolve(o.directory, folder, e.name), {
+          recursive: true,
+          force: true,
+        });
+  const finished = new Map(
+    o.facts.executions
+      .filter((e) => !unfinished.has(e.status))
+      .map((e) => [e.id, e]),
+  );
+  for (const e of entries(resolve(o.directory, "executions"))) {
+    const execution = finished.get(e.name);
+    if (!e.isDirectory() || !execution) continue;
+    const path = `executions/${e.name}`;
+    if (
+      o.archived ||
+      now - Date.parse(execution.changedAt) >= executionRetentionMs
+    )
+      await remove(path);
+    else if (execution.kind === "review")
+      for (const copy of ["review-repo", "review-git"])
+        if (existsSync(resolve(o.directory, path, copy)))
+          await remove(`${path}/${copy}`);
+  }
+  for (const e of entries(resolve(o.directory, "agent-homes"))) {
+    const execution = finished.get(e.name);
+    const home = resolve(o.directory, "agent-homes", e.name);
+    if (
+      e.isDirectory() &&
+      execution?.kind === "review" &&
+      !o.pendingCredentials(home)
+    )
+      await remove(`agent-homes/${e.name}`);
+  }
+  for (const harness of harnessIds) {
+    const { root, idOf } = harnesses[harness].conversation;
+    if (!idOf) continue;
+    const keep = new Set(
+      o.facts.conversations
+        .filter((c) => c.harness === harness)
+        .map((c) => c.id),
+    );
+    const home = resolve(o.directory, "agent-homes", harness);
+    // The home is agent-writable, so a link anywhere below it, such as
+    // ~/.claude/projects pointing at the worker's root, must not lead the
+    // walk out of it: each folder walked or removed from must be the very
+    // folder its path names below the home.
+    let realHome: string;
+    try {
+      if (lstatSync(home).isSymbolicLink()) continue;
+      realHome = realpathSync(home);
+    } catch {
+      continue;
+    }
+    const contained = (folder: string) => {
+      try {
+        return (
+          realpathSync(folder) === resolve(realHome, relative(home, folder))
+        );
+      } catch {
+        return false;
+      }
+    };
+    const base = ["agent-homes", harness, ...root].join("/");
+    // Conversations sit a few levels down (Codex: YYYY/MM/DD); deeper
+    // folders are not theirs.
+    const walk = async (path: string, depth: number) => {
+      const folder = resolve(o.directory, base, path);
+      if (!contained(folder)) return;
+      for (const e of entries(folder)) {
+        const entry = path ? `${path}/${e.name}` : e.name;
+        if (e.isSymbolicLink()) continue;
+        const id = idOf(entry);
+        if (id) {
+          if (!keep.has(id))
+            await remove(`${base}/${entry}`, () => contained(folder));
+        } else if (e.isDirectory() && depth < 4) await walk(entry, depth + 1);
+      }
+    };
+    await walk("", 0);
+  }
+  return removed;
+}

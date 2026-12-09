@@ -35,6 +35,7 @@ import type {
   Delivery,
   EnvironmentDefinition,
   Environment,
+  Execution,
   FollowJob,
   Job,
   Message,
@@ -43,10 +44,22 @@ import type {
   ProjectData,
   RepositoryCreation,
   RepositoryCreationState,
+  Provider,
   ProviderQuota,
   Session,
 } from "../shared/types.ts";
 
+/** What `retention` reports of a session, for the worker's file retention. */
+export interface SessionRetention {
+  executions: {
+    id: string;
+    kind: Execution["kind"];
+    status: Execution["status"];
+    /** When its record last changed; a finished execution's end or later. */
+    changedAt: string;
+  }[];
+  conversations: { harness: Provider; id: string }[];
+}
 /** A call: its input schema and, as a type only, its result. */
 export interface Call<I extends z.ZodType, O, P extends string = string> {
   path: P;
@@ -926,6 +939,15 @@ export const appCalls = {
     environment: Environment;
     project: Project;
   }>()("/session/:id", empty),
+  /**
+   * What the worker may release of a session's files (server/retention.ts):
+   * the named executions it found on disk, and the native conversations a
+   * later turn may still resume.
+   */
+  retention: call<SessionRetention>()(
+    "/sessions/:id/retention",
+    z.object({ executions: z.array(idSchema).max(20_000) }),
+  ),
   environments: call<
     {
       environment: Environment;

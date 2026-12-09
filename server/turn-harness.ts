@@ -90,6 +90,31 @@ function harnessLog(home: string, harness: Provider, id: string | undefined) {
   }
 }
 
+/**
+ * Whether a conversation a turn would continue is gone from its agent home,
+ * as retention (server/retention.ts) or a manual cleanup leaves it. Only
+ * harnesses whose conversations retention removes are checked.
+ */
+export function conversationMissing(
+  home: string,
+  harness: Provider,
+  id: string,
+) {
+  const conversation = harnesses[harness].conversation;
+  if (!conversation.idOf) return false;
+  const root = resolve(home, ...conversation.root);
+  try {
+    return !(
+      existsSync(root) &&
+      readdirSync(root, { recursive: true, encoding: "utf8" }).some((f) =>
+        conversation.matches(f, id),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Runs the harness with `prompt`, continuing `native` when given. */
 export async function runHarness(
   o: HarnessOptions,
