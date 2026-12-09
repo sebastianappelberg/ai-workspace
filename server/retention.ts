@@ -9,13 +9,16 @@
 //   credential receipt names that home (its refreshed login was returned);
 // - a finished execution's whole folder, `executionRetentionMs` after it
 //   ended, or at once in an archived session;
-// - native conversations the application no longer lists as resumable.
+// - native conversations the application no longer lists as resumable;
+// - entries of a harness's disposable folders (debug logs, shell snapshots)
+//   unchanged for `executionRetentionMs`, or all of them when archived.
 //
 // The worker runs this beside its other storage maintenance, so a pass also
 // releases what sessions accumulated before these rules existed.
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -82,22 +85,27 @@ export interface SessionFiles {
 export async function releaseSessionFiles(o: SessionFiles) {
   const now = o.now ?? Date.now();
   const removed: string[] = [];
-  // Renamed synchronously right after the check, so work that starts later
-  // never finds a half-removed folder; the copy is deleted afterwards.
+  // Renamed synchronously right after the check into the session's own
+  // trash folder, so work that starts later never finds a half-removed
+  // folder; the copy is deleted afterwards. The trash is emptied first, so a
+  // pass that stopped while deleting leaves nothing behind for long.
+  const trash = resolve(o.directory, ".released");
+  await rm(trash, { recursive: true, force: true });
   const remove = async (path: string, safe = () => true) => {
     const target = resolve(o.directory, path);
     if (o.busy() || !safe()) return false;
-    const trash = `${target}.released-${randomUUID()}`;
+    const copy = resolve(trash, randomUUID());
     try {
-      renameSync(target, trash);
+      mkdirSync(trash, { recursive: true });
+      renameSync(target, copy);
     } catch {
       return false;
     }
     removed.push(path);
-    await rm(trash, { recursive: true, force: true });
+    await rm(copy, { recursive: true, force: true });
     return true;
   };
-  // Leftovers of a pass that stopped while deleting.
+  // Leftovers from before the trash folder: `<name>.released-<uuid>`.
   for (const folder of ["executions", "agent-homes"])
     for (const e of entries(resolve(o.directory, folder)))
       if (/\.released-[0-9a-f-]{36}$/.test(e.name))
@@ -135,8 +143,8 @@ export async function releaseSessionFiles(o: SessionFiles) {
       await remove(`agent-homes/${e.name}`);
   }
   for (const harness of harnessIds) {
-    const { root, idOf } = harnesses[harness].conversation;
-    if (!idOf) continue;
+    const { conversation, disposable = [] } = harnesses[harness];
+    const { root, idOf } = conversation;
     const keep = new Set(
       o.facts.conversations
         .filter((c) => c.harness === harness)
@@ -168,7 +176,7 @@ export async function releaseSessionFiles(o: SessionFiles) {
     // folders are not theirs.
     const walk = async (path: string, depth: number) => {
       const folder = resolve(o.directory, base, path);
-      if (!contained(folder)) return;
+      if (!idOf || !contained(folder)) return;
       for (const e of entries(folder)) {
         const entry = path ? `${path}/${e.name}` : e.name;
         if (e.isSymbolicLink()) continue;
@@ -180,6 +188,22 @@ export async function releaseSessionFiles(o: SessionFiles) {
       }
     };
     await walk("", 0);
+    for (const path of disposable) {
+      const relativePath = `agent-homes/${harness}/${path}`;
+      const folder = resolve(o.directory, relativePath);
+      if (!contained(folder)) continue;
+      for (const e of entries(folder)) {
+        if (e.isSymbolicLink()) continue;
+        const changed = lstatSync(resolve(folder, e.name), {
+          throwIfNoEntry: false,
+        })?.mtimeMs;
+        if (
+          changed !== undefined &&
+          (o.archived || now - changed >= executionRetentionMs)
+        )
+          await remove(`${relativePath}/${e.name}`, () => contained(folder));
+      }
+    }
   }
   return removed;
 }

@@ -102,6 +102,12 @@ export interface HarnessAdapter {
   ): Promise<void>;
   /** Its configuration directory, relative to the agent home. */
   homeDir: string;
+  /**
+   * Folders in the agent home, "/"-separated, holding only what the harness
+   * rebuilds or never reads again (debug logs, shell snapshots). Retention
+   * removes their entries once unchanged for its period.
+   */
+  disposable?: string[];
   /** Variables pointing the harness at its directory in /home/agent. */
   env: Record<string, string>;
   credentials: CredentialRule;

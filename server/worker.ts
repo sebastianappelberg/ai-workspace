@@ -297,7 +297,8 @@ type Environments = Awaited<ReturnType<typeof app<"environments">>>;
 // installed dependencies, containers, network and data, keeps the shared
 // engine templates and their ready copies current, periodically removes
 // orphaned resources, archived projects' caches and unused images and
-// refreshes the storage figures shown in diagnostics.
+// refreshes the storage figures shown in diagnostics. Setup snapshots are
+// bounded per project and removed with archived projects.
 async function maintainStorage(environments: Environments) {
   for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
@@ -322,14 +323,16 @@ async function maintainStorage(environments: Environments) {
   }
   if (Date.now() - lastStorageReport > 10 * 60_000) {
     lastStorageReport = Date.now();
+    const archivedProjects = environments
+      .filter(({ project }) => project.archived)
+      .map(({ session: s }) => s.projectId);
     const orphans = [
       ...(await runtime.releaseOrphans()),
-      ...(await runtime.releaseCaches(
-        environments
-          .filter(({ project }) => project.archived)
-          .map(({ session: s }) => s.projectId),
-      )),
+      ...(await runtime.releaseCaches(archivedProjects)),
     ];
+    const setupCaches = await runtime.maintainSetupCaches(archivedProjects);
+    if (setupCaches.length)
+      console.log(`Removed unused setup snapshots: ${setupCaches.join(", ")}`);
     if (orphans.length)
       console.log(`Removed unused Docker resources: ${orphans.join(", ")}`);
     await runtime.pruneImages();

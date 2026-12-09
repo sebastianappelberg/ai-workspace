@@ -10,6 +10,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -228,8 +229,133 @@ test(
     symlinkSync("../../../..", resolve(root, home("claude"), ".claude"));
     assert.deepEqual(await pass(), []);
     for (const path of outside) assert.ok(exists(path), path);
+    // A disposable folder -> <root>, in an archived session, which removes
+    // every entry of such folders whatever its age.
+    rmSync(resolve(root, home("claude"), ".claude"));
+    mkdirSync(resolve(root, home("claude"), ".claude"), { recursive: true });
+    symlinkSync(
+      "../../../../..",
+      resolve(root, home("claude"), ".claude", "debug"),
+    );
+    mkdirSync(resolve(root, home("codex"), ".codex", "log"), {
+      recursive: true,
+    });
+    symlinkSync(
+      "../../../../../..",
+      resolve(root, home("codex"), ".codex", "log", "codex-tui.log"),
+    );
+    assert.deepEqual(
+      await releaseSessionFiles({
+        directory: resolve(root, "sessions", a),
+        archived: true,
+        facts: { executions: [], conversations: [] },
+        busy: () => false,
+        pendingCredentials: () => false,
+        now,
+      }),
+      [],
+    );
+    for (const path of outside) assert.ok(exists(path), path);
   },
 );
+
+test("disposable harness folders lose entries unchanged for the retention period", async (t) => {
+  const f = sessionFolder();
+  t.after(() => rmSync(f.directory, { recursive: true, force: true }));
+  const age = (path: string, ms: number) => {
+    const at = new Date(now - ms);
+    utimesSync(resolve(f.directory, path), at, at);
+  };
+  const claude = "agent-homes/claude/.claude";
+  const codex = "agent-homes/codex/.codex";
+  f.file(`${claude}/debug/old.txt`);
+  f.file(`${claude}/debug/recent.txt`);
+  f.file(`${claude}/file-history/${uuid(1)}/a@v1`);
+  f.file(`${claude}/shell-snapshots/snapshot-bash.sh`);
+  f.file(`${claude}/.credentials.json`);
+  f.file(`${claude}/settings.json`);
+  f.file(`${codex}/shell_snapshots/${uuid(2)}.sh`);
+  f.file(`${codex}/log/codex-tui.log`);
+  f.file(`${codex}/auth.json`);
+  f.file(`agent-homes/antigravity/.gemini/debug/kept.txt`);
+  for (const path of [
+    `${claude}/debug/old.txt`,
+    `${claude}/file-history/${uuid(1)}`,
+    `${codex}/shell_snapshots/${uuid(2)}.sh`,
+    `${claude}/.credentials.json`,
+    `${claude}/settings.json`,
+    `${codex}/auth.json`,
+  ])
+    age(path, executionRetentionMs);
+  for (const path of [
+    `${claude}/debug/recent.txt`,
+    `${claude}/shell-snapshots/snapshot-bash.sh`,
+    `${codex}/log/codex-tui.log`,
+  ])
+    age(path, executionRetentionMs - 60_000);
+  const pass = (archived: boolean) =>
+    releaseSessionFiles({
+      directory: f.directory,
+      archived,
+      facts: { executions: [], conversations: [] },
+      busy: () => false,
+      pendingCredentials: () => false,
+      now,
+    });
+  assert.deepEqual((await pass(false)).sort(), [
+    `${claude}/debug/old.txt`,
+    `${claude}/file-history/${uuid(1)}`,
+    `${codex}/shell_snapshots/${uuid(2)}.sh`,
+  ]);
+  for (const path of [
+    `${claude}/debug/recent.txt`,
+    `${claude}/shell-snapshots/snapshot-bash.sh`,
+    `${codex}/log/codex-tui.log`,
+  ])
+    assert.ok(f.exists(path), path);
+  // Archived: every entry of a disposable folder goes, logins and settings stay.
+  assert.deepEqual((await pass(true)).sort(), [
+    `${claude}/debug/recent.txt`,
+    `${claude}/shell-snapshots/snapshot-bash.sh`,
+    `${codex}/log/codex-tui.log`,
+  ]);
+  for (const path of [
+    `${claude}/.credentials.json`,
+    `${claude}/settings.json`,
+    `${codex}/auth.json`,
+    `agent-homes/antigravity/.gemini/debug/kept.txt`,
+  ])
+    assert.ok(f.exists(path), path);
+});
+
+test("a pass removes what an interrupted pass left in the trash, at any depth", async (t) => {
+  const f = sessionFolder();
+  t.after(() => rmSync(f.directory, { recursive: true, force: true }));
+  const review = uuid(1);
+  // Left by a pass that stopped while deleting a nested review copy.
+  f.file(`.released/${uuid(9)}/objects/pack/big.pack`);
+  // Left by a version that renamed beside the original.
+  f.file(`executions/${uuid(2)}.released-${uuid(8)}/provider.log`);
+  f.file(`executions/${review}/review-git/HEAD`);
+  f.file(`executions/${review}/context/context.json`);
+  const removed = await releaseSessionFiles({
+    directory: f.directory,
+    archived: false,
+    facts: {
+      executions: [execution(review, "review", "succeeded", ago(day))],
+      conversations: [],
+    },
+    busy: () => false,
+    pendingCredentials: () => false,
+    now,
+  });
+  assert.deepEqual(removed, [`executions/${review}/review-git`]);
+  assert.deepEqual(readdirSync(resolve(f.directory, ".released")), []);
+  assert.deepEqual(readdirSync(resolve(f.directory, "executions")), [review]);
+  assert.deepEqual(readdirSync(resolve(f.directory, "executions", review)), [
+    "context",
+  ]);
+});
 
 test("an archived session keeps only unfinished executions and resumable conversations", async (t) => {
   const f = sessionFolder();

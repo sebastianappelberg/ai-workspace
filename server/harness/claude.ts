@@ -439,6 +439,14 @@ export const claude: HarnessAdapter = {
       });
   },
   homeDir: ".claude",
+  disposable: [
+    ".claude/debug",
+    ".claude/shell-snapshots",
+    ".claude/file-history",
+    ".claude/todos",
+    ".claude/paste-cache",
+    ".claude/telemetry",
+  ],
   env: { CLAUDE_CONFIG_DIR: "/home/agent/.claude" },
   credentials: {
     file: ".claude/.credentials.json",

@@ -15,6 +15,7 @@ import {
   readSync,
   statfsSync,
   statSync,
+  utimesSync,
   constants,
 } from "node:fs";
 import { cp, rm } from "node:fs/promises";
@@ -230,6 +231,27 @@ export const safeDiff = [
   "--no-textconv",
   "--ignore-submodules=dirty",
 ];
+/** Completed setup snapshots kept per project; each is a whole dependency tree. */
+export const setupCacheSnapshots = 2;
+const setupCacheSnapshot = /^[a-f0-9]{64}$/;
+/** A snapshot being copied: `<key>-<uuid>`. */
+const setupCacheCopy = /^[a-f0-9]{64}-[0-9a-f-]{36}$/;
+/**
+ * Removes a project's least recently used completed snapshots beyond
+ * `setupCacheSnapshots`, never `current`. Callers hold the project's lock.
+ */
+async function pruneSetupSnapshots(directory: string, current?: string) {
+  const completed = readdirSync(directory, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && setupCacheSnapshot.test(e.name))
+    .map((e) => resolve(directory, e.name))
+    .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
+  const obsolete = completed
+    .filter((path) => path !== current)
+    .slice(current ? setupCacheSnapshots - 1 : setupCacheSnapshots);
+  for (const path of obsolete) await rm(path, { recursive: true, force: true });
+  return obsolete;
+}
+
 export class Runtime {
   private transferStop = new AbortController();
   cancelTransfers() {
@@ -1237,6 +1259,11 @@ export class Runtime {
           await rm(target, { recursive: true, force: true });
           renameSync(resolve(temporary, directory), target);
         }
+        // Pruning keeps the snapshots used most recently.
+        const used = new Date();
+        try {
+          utimesSync(cache, used, used);
+        } catch {}
         return true;
       } catch {
         // A damaged/unavailable optimization falls back to the configured setup.
@@ -1272,22 +1299,60 @@ export class Runtime {
         writeFileSync(resolve(temporary, "complete"), "done");
         await rm(cache, { recursive: true, force: true });
         renameSync(temporary, cache);
-        // Keep a bounded set of completed snapshots per project. The project lock
-        // also protects restores from pruning while a copy is in progress.
-        const completed = readdirSync(dirname(cache), { withFileTypes: true })
-          .filter(
-            (entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name),
-          )
-          .map((entry) => resolve(dirname(cache), entry.name))
-          .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
-        for (const obsolete of completed
-          .filter((entry) => entry !== cache)
-          .slice(3))
-          await rm(obsolete, { recursive: true, force: true });
+        // The project lock also protects restores from pruning while a copy
+        // is in progress.
+        await pruneSetupSnapshots(dirname(cache), cache);
       } finally {
         await rm(temporary, { recursive: true, force: true });
       }
     });
+  }
+  /**
+   * Keeps the setup cache bounded: removes archived projects' snapshots and
+   * the copies an interrupted save left behind, and keeps each project's
+   * most recently used snapshots. Restoring a project builds them again.
+   */
+  async maintainSetupCaches(archivedProjects: Iterable<string>) {
+    const archived = new Set(archivedProjects);
+    const root = resolve(this.config.root, "setup-cache");
+    const removed: string[] = [];
+    let projects: string[];
+    try {
+      projects = readdirSync(root);
+    } catch {
+      return removed;
+    }
+    for (const project of projects) {
+      if (!idSchema.safeParse(project).success) continue;
+      const directory = resolve(root, project);
+      // The same lock as saving and restoring, so nothing is in progress. A
+      // snapshot that can't be removed now is tried again next time.
+      await this.lock(`setup-cache:${directory}`, async () => {
+        if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory())
+          return;
+        if (archived.has(project)) {
+          await rm(directory, { recursive: true, force: true });
+          removed.push(`setup-cache/${project}`);
+          return;
+        }
+        for (const name of readdirSync(directory)) {
+          const path = resolve(directory, name);
+          // Only another process could still be writing a recent copy.
+          if (
+            setupCacheCopy.test(name) &&
+            Date.now() - lstatSync(path).mtimeMs > 60 * 60_000
+          ) {
+            await rm(path, { recursive: true, force: true });
+            removed.push(`setup-cache/${project}/${name}`);
+          }
+        }
+        for (const path of await pruneSetupSnapshots(directory))
+          removed.push(`setup-cache/${project}/${basename(path)}`);
+      }).catch((error) =>
+        console.error(`Setup cache for ${project}: ${redact(String(error))}`),
+      );
+    }
+    return removed;
   }
 
   /** Creates a volume if missing, owned by the runtime user unless `owned` is false. */

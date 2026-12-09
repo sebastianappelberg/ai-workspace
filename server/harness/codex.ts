@@ -357,6 +357,7 @@ export const codex: HarnessAdapter = {
     }
   },
   homeDir: ".codex",
+  disposable: [".codex/shell_snapshots", ".codex/log"],
   env: { CODEX_HOME: "/home/agent/.codex" },
   credentials: {
     file: ".codex/auth.json",

@@ -11,6 +11,8 @@ import {
   chmodSync,
   lstatSync,
   mkdtempDisposableSync,
+  readdirSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -22,6 +24,7 @@ import {
   defaultEngineImage,
   hash,
   projectTmpfs,
+  setupCacheSnapshots,
 } from "../server/runtime.ts";
 import { command } from "../server/execution.ts";
 import { parseProvider, reviewVerdict } from "../server/providers.ts";
@@ -2134,6 +2137,52 @@ test("setup snapshots reuse ignored dependencies only for the same project, imag
       undefined,
     );
     assert.deepEqual(installed, ["one", "changed", "other", "two", "two"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("setup cache maintenance keeps recent snapshots and drops leftovers and archived projects", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-setup-maintain-"));
+  const r = new Runtime({ root, repositoryRoot: root, image: "unused" });
+  const key = (n: number) => String(n).repeat(64);
+  const copy = (n: number) =>
+    `${key(n)}-00000000-0000-4000-8000-00000000000${n}`;
+  const at = (path: string, minutesAgo: number) => {
+    const when = new Date(Date.now() - minutesAgo * 60_000);
+    utimesSync(resolve(root, "setup-cache", path), when, when);
+  };
+  const make = (path: string, minutesAgo: number) => {
+    mkdirSync(resolve(root, "setup-cache", path, "node_modules"), {
+      recursive: true,
+    });
+    at(path, minutesAgo);
+  };
+  try {
+    make(`live/${key(1)}`, 30);
+    make(`live/${key(2)}`, 10);
+    make(`live/${key(3)}`, 20);
+    make(`live/${copy(4)}`, 120);
+    make(`live/${copy(5)}`, 5);
+    make("live/unrelated", 600);
+    make(`archived/${key(1)}`, 1);
+    assert.equal(setupCacheSnapshots, 2);
+    assert.deepEqual(
+      (await r.maintainSetupCaches(["archived"])).sort(),
+      [
+        "setup-cache/archived",
+        `setup-cache/live/${copy(4)}`,
+        `setup-cache/live/${key(1)}`,
+      ].sort(),
+    );
+    assert.deepEqual(readdirSync(resolve(root, "setup-cache")), ["live"]);
+    // The two most recently used snapshots, a copy that may still be in
+    // progress elsewhere, and names that aren't the cache's own stay.
+    assert.deepEqual(
+      readdirSync(resolve(root, "setup-cache", "live")).sort(),
+      [key(2), key(3), copy(5), "unrelated"].sort(),
+    );
+    assert.deepEqual(await r.maintainSetupCaches([]), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
