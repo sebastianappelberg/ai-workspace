@@ -4896,6 +4896,13 @@ test("Changes groups the live diff by file and highlights wrapped edits", async 
     " const settings = {",
     `-  ${longLine}: 30,`,
     `+  ${longLine}: 60,`,
+    "diff --git a/src/app.ts b/src/app.ts",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1 +1,3 @@",
+    " start();",
+    "+watch();",
+    "+report();",
     "diff --git a/old notes.md b/new notes.md",
     "similarity index 100%",
     "rename from old notes.md",
@@ -4915,11 +4922,18 @@ test("Changes groups the live diff by file and highlights wrapped edits", async 
     .click();
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
   const panel = page.locator(".changes-panel");
-  await expect(panel.getByText("3 changed files")).toBeVisible();
+  await expect(panel.getByText("4 changed files")).toBeVisible();
+  const totals = panel.getByLabel("3 lines added, 1 removed in total");
+  await expect(totals).toHaveText("+3−1");
   const settings = panel
     .locator("details")
     .filter({ has: page.getByText("src/settings.ts", { exact: true }) });
   await expect(settings.locator("summary")).toContainText("+1−1");
+  const right = async (locator: typeof totals) =>
+    (await locator.evaluate((el) => el.getBoundingClientRect().right)) | 0;
+  expect(await right(totals)).toBe(
+    await right(settings.locator(".diff-counts")),
+  );
   const added = settings.locator(".diff-row.added");
   const removed = settings.locator(".diff-row.removed");
   await expect(added).toContainText(`+  ${longLine}: 60,`);
@@ -4943,7 +4957,7 @@ test("Changes groups the live diff by file and highlights wrapped edits", async 
   await expect(panel.getByText("rename from old notes.md")).toBeVisible();
   content += "\nNew file: README.md";
   await panel.getByRole("button", { name: "Refresh" }).click();
-  await expect(panel.getByText("4 changed files")).toBeVisible();
+  await expect(panel.getByText("5 changed files")).toBeVisible();
   await expect(panel.getByText("rename from old notes.md")).toBeVisible();
 });
 test("Changes shows the running change summary and notes when code moved past it", async ({

@@ -1962,8 +1962,13 @@ div.archived-bar {
 .diff-files {
   padding: 0 12px 16px;
 }
-.diff-files > p {
-  margin: 16px 4px 10px;
+.diff-files > .diff-total {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  /* The right inset matches each file's border and summary padding, so the
+     totals line up with the per-file counts below them. */
+  margin: 16px 13px 10px 4px;
   font-size: 12px;
   color: var(--muted);
 }

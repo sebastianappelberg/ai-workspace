@@ -108,10 +108,23 @@ export function FileDiff({ content }: { content: string }) {
   );
   if (files.some((file) => !file)) return <pre className="diff">{content}</pre>;
   const first = files.findIndex((file) => !file?.untracked);
+  const added = files.reduce((sum, file) => sum + (file?.added ?? 0), 0);
+  const removed = files.reduce((sum, file) => sum + (file?.removed ?? 0), 0);
   return (
     <div className="diff-files">
-      <p>
-        {files.length} changed {files.length === 1 ? "file" : "files"}
+      <p className="diff-total">
+        <span>
+          {files.length} changed {files.length === 1 ? "file" : "files"}
+        </span>
+        {(added > 0 || removed > 0) && (
+          <span
+            className="diff-counts"
+            aria-label={`${added} lines added, ${removed} removed in total`}
+          >
+            <span>+{added}</span>
+            <span>−{removed}</span>
+          </span>
+        )}
       </p>
       {files.map(
         (file, i) =>
