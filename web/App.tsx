@@ -15,7 +15,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   PanelLeftClose,
@@ -534,8 +534,19 @@ function signInHref(sessionId?: string) {
   else back.searchParams.delete("session");
   return `/auth/github?returnTo=${encodeURIComponent(back.pathname + back.search + back.hash)}`;
 }
+const markdownComponents: Components = {
+  table: ({ node: _node, ...props }) => (
+    <div className="markdown-table">
+      <table {...props} />
+    </div>
+  ),
+};
 const Markdown = memo(function Markdown({ content }: { content: string }) {
-  return <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>;
+  return (
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      {content}
+    </ReactMarkdown>
+  );
 });
 const Review = memo(function Review({ content }: { content: string }) {
   try {
