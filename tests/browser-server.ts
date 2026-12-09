@@ -79,6 +79,26 @@ store.put("harnesses", {
     { id: "fixture-claude-fast", name: "Haiku 4.5", efforts: ["low"] },
   ],
 });
+store.put("harnesses", {
+  id: "antigravity",
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  harness: "antigravity",
+  version: "fixture",
+  checkedAt: new Date().toISOString(),
+  models: [
+    {
+      id: "fixture-antigravity",
+      name: "Gemini 4 Neon",
+      efforts: ["low", "high"],
+    },
+    {
+      id: "fixture-antigravity-orchestrator",
+      name: "Orchestrator (Neon)",
+      efforts: [],
+    },
+  ],
+});
 // Created first, as on an installation that already had it, so journeys that
 // pick the most recent project get one with a repository and preview.
 domain.workspace("local-owner");

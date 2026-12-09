@@ -338,8 +338,9 @@ export const codex: HarnessAdapter = {
     "--json",
     "--model",
     run.model,
-    "-c",
-    `model_reasoning_effort=${JSON.stringify(run.effort)}`,
+    ...(run.effort
+      ? ["-c", `model_reasoning_effort=${JSON.stringify(run.effort)}`]
+      : []),
     "-c",
     "features.multi_agent=false",
     prompt,

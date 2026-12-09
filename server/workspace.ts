@@ -190,7 +190,11 @@ function delegatedModel(
   return (
     model ??
     (ctx?.origin?.kind === "automation"
-      ? { harness: ctx.e.harness, model: ctx.e.model, effort: ctx.e.effort }
+      ? {
+          harness: ctx.e.harness,
+          model: ctx.e.model,
+          ...(ctx.e.effort && { effort: ctx.e.effort }),
+        }
       : undefined)
   );
 }

@@ -64,7 +64,9 @@ const effortName = /\s*\((low|medium|high|xhigh|max)\)\s*$/i;
 /**
  * `agy models` prints `id<TAB>name` lines, one per model and effort, such as
  * `gemini-4-hydrogen-high<TAB>Gemini 4 Hydrogen (High)`. A run takes the base
- * id with `--effort`, so each base id is one model with its efforts.
+ * id with `--effort`, so each base id is one model with its efforts. Models
+ * listed without an effort suffix (such as orchestrators) reject `--effort`,
+ * so they keep an empty effort list.
  */
 export function parseAgyModels(output: string): HarnessModel[] {
   const models = new Map<string, HarnessModel>();
@@ -85,10 +87,7 @@ export function parseAgyModels(output: string): HarnessModel[] {
     throw new Error("Antigravity reported no selectable models");
   return [...models.values()].map((model) => ({
     ...model,
-    // A model listed without effort variants takes the shared levels.
-    efforts: model.efforts.length
-      ? efforts.filter((e) => model.efforts.includes(e))
-      : efforts,
+    efforts: efforts.filter((e) => model.efforts.includes(e)),
   }));
 }
 
@@ -324,8 +323,7 @@ export const agy: HarnessAdapter = {
     "stream-json",
     "--model",
     run.model,
-    "--effort",
-    run.effort,
+    ...(run.effort ? ["--effort", run.effort] : []),
     "--dangerously-skip-permissions",
     "--disable-slash-commands",
     ...(run.sessionId ? ["--conversation", run.sessionId] : []),

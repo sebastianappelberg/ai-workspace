@@ -1206,6 +1206,64 @@ test("unset models default to the reported catalog without replacing explicit ch
   assert.equal(review.execution.kind, "review");
   assert.equal(review.execution.model, "review-choice");
 });
+test("models without effort levels strip stale effort on claim and omit effort in defaults", (t) => {
+  const store = closeAfterTest(t, new Store()),
+    domain = new Domain(store),
+    project = domain.createProject("local-owner", "Example");
+  // Queue a session before the catalog is reported, carrying a stale effort.
+  const stale = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "use orchestrator",
+    requestId: "stale-effort",
+    model: {
+      harness: "antigravity",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+    },
+  });
+  store.put("harnesses", {
+    ...entity("antigravity"),
+    harness: "antigravity",
+    version: "1.5.27",
+    checkedAt: new Date().toISOString(),
+    models: [
+      {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        efforts: [],
+      },
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        efforts: ["low", "medium", "high"],
+      },
+    ],
+  });
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: { harness: "antigravity", model: "", effort: "high" },
+    },
+  });
+  domain.applyCatalogDefaults();
+  assert.deepEqual(
+    store.require("settings", "settings").providers.antigravity,
+    { harness: "antigravity", model: "gemini-pro-orchestrator-neon" },
+  );
+
+  // Even a queued execution saved before the catalog arrived runs without effort.
+  const claimed = domain.claim()!;
+  assert.equal(claimed.execution.sessionId, stale.id);
+  assert.equal(claimed.execution.model, "gemini-pro-orchestrator-neon");
+  assert.equal(claimed.execution.effort, undefined);
+
+  // An effort-capable model omitting effort resolves to a supported default.
+  assert.deepEqual(
+    domain.resolveModel({ harness: "antigravity", model: "gemini-4-neon" }),
+    { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
+  );
+});
 test("checkpoint history records each code state once", (t) => {
   const { domain, store, session } = setup(t);
   const start = domain.checkpoint(session, {

@@ -11,13 +11,18 @@ export interface AutomationModelOptions {
 }
 
 export function modelLabel(model: Model, catalogs: HarnessCatalog[]) {
+  const catalogModel = catalogs
+    .find((c) => c.harness === model.harness)
+    ?.models.find((m) => m.id === model.model);
   const name =
-    catalogs
-      .find((c) => c.harness === model.harness)
-      ?.models.find((m) => m.id === model.model)?.name ||
+    catalogModel?.name ||
     modelDisplayName(model.model) ||
     "Awaiting model catalog";
-  return `${harnessInfo[model.harness].name} · ${name} · ${model.effort}`;
+  const effort =
+    catalogModel && !catalogModel.efforts.length ? undefined : model.effort;
+  return effort
+    ? `${harnessInfo[model.harness].name} · ${name} · ${effort}`
+    : `${harnessInfo[model.harness].name} · ${name}`;
 }
 
 /** The model new work starts with; opens its fields to change it. */
@@ -32,20 +37,23 @@ export function ModelSummary({
   open: boolean;
   onToggle: () => void;
 }) {
-  const catalog = catalogs.find((c) => c.harness === model.harness);
-  const modelName =
-    catalog?.models.find((m) => m.id === model.model)?.name ||
-    modelDisplayName(model.model);
+  const catalogModel = catalogs
+    .find((c) => c.harness === model.harness)
+    ?.models.find((m) => m.id === model.model);
+  const modelName = catalogModel?.name || modelDisplayName(model.model);
   const harness = harnessInfo[model.harness].name;
+  const effort =
+    catalogModel && !catalogModel.efforts.length ? undefined : model.effort;
   return (
     <button
       type="button"
       className="model-summary"
       aria-expanded={open}
-      aria-label={`Model settings: ${harness} ${modelName} ${model.effort}`}
+      aria-label={`Model settings: ${harness} ${modelName}${effort ? ` ${effort}` : ""}`}
       onClick={onToggle}
     >
-      {harness} · {modelName} · {model.effort}
+      {harness} · {modelName}
+      {effort ? ` · ${effort}` : ""}
       <Icon icon={ChevronDown} />
     </button>
   );
@@ -69,23 +77,28 @@ export function ModelFields({
   const models =
     catalogs.find((c) => c.harness === value.harness)?.models || [];
   const selectedModel = models.find((m) => m.id === value.model);
+  const noEffort = selectedModel !== undefined && !selectedModel.efforts.length;
   const supportedEfforts = selectedModel?.efforts.length
     ? selectedModel.efforts
-    : [value.effort];
+    : value.effort
+      ? [value.effort]
+      : [];
   function choose(harness: Model["harness"], model: string) {
     const selected = catalogs
       .find((c) => c.harness === harness)
       ?.models.find((m) => m.id === model);
     const available = selected?.efforts || [];
-    onChange({
-      harness,
-      model,
-      effort: available.includes(value.effort)
+    if (selected && !available.length) {
+      onChange({ harness, model });
+      return;
+    }
+    const effort =
+      value.effort && available.includes(value.effort)
         ? value.effort
         : available.includes("high")
           ? "high"
-          : available[0] || value.effort,
-    });
+          : available[0] || value.effort;
+    onChange(effort ? { harness, model, effort } : { harness, model });
   }
   return (
     <div className="model-fields">
@@ -96,7 +109,17 @@ export function ModelFields({
           disabled={fixedProvider || disabled}
           onChange={(e) => {
             const harness = e.target.value as Model["harness"];
-            if (defaults?.[harness].model) return onChange(defaults[harness]);
+            if (defaults?.[harness].model) {
+              const saved = defaults[harness];
+              const selected = catalogs
+                .find((c) => c.harness === harness)
+                ?.models.find((m) => m.id === saved.model);
+              return onChange(
+                selected && !selected.efforts.length
+                  ? { harness: saved.harness, model: saved.model }
+                  : saved,
+              );
+            }
             const alternatives =
               catalogs.find((c) => c.harness === harness)?.models || [];
             choose(harness, alternatives[0]?.id || "");
@@ -142,25 +165,27 @@ export function ModelFields({
           models.
         </p>
       )}
-      <label>
-        Effort
-        <Select
-          value={value.effort}
-          disabled={disabled}
-          onChange={(e) =>
-            onChange({ ...value, effort: e.target.value as Model["effort"] })
-          }
-        >
-          {!supportedEfforts.includes(value.effort) && (
-            <option value={value.effort} disabled>
-              {value.effort} (saved selection)
-            </option>
-          )}
-          {supportedEfforts.map((x) => (
-            <option key={x}>{x}</option>
-          ))}
-        </Select>
-      </label>
+      {!noEffort && (
+        <label>
+          Effort
+          <Select
+            value={value.effort ?? ""}
+            disabled={disabled || !supportedEfforts.length}
+            onChange={(e) =>
+              onChange({ ...value, effort: e.target.value as Model["effort"] })
+            }
+          >
+            {value.effort && !supportedEfforts.includes(value.effort) && (
+              <option value={value.effort} disabled>
+                {value.effort} (saved selection)
+              </option>
+            )}
+            {supportedEfforts.map((x) => (
+              <option key={x}>{x}</option>
+            ))}
+          </Select>
+        </label>
+      )}
     </div>
   );
 }

@@ -186,13 +186,32 @@ test("the catalog offers each base model once, with the efforts agy lists", () =
       efforts: ["low", "medium", "high", "xhigh"],
     },
   ]);
-  assert.deepEqual(parseAgyModels("plain-model\tPlain Model\n")[0].efforts, [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ]);
+  assert.deepEqual(
+    parseAgyModels(
+      [
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+        "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+        "gemini-pro-orchestrator-argon\tOrchestrator (Argon)",
+      ].join("\n"),
+    ),
+    [
+      {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        efforts: [],
+      },
+      {
+        id: "gemini-pro-orchestrator",
+        name: "Orchestrator (Carbon)",
+        efforts: [],
+      },
+      {
+        id: "gemini-pro-orchestrator-argon",
+        name: "Orchestrator (Argon)",
+        efforts: [],
+      },
+    ],
+  );
   assert.throws(
     () => parseAgyModels("Fetching available models...\n"),
     /no selectable models/,
@@ -230,6 +249,22 @@ test("a run passes the model, effort and conversation, with the prompt last", ()
       "x",
     ).includes("--conversation"),
   );
+  const noEffort = harnessArgs(
+    { harness: "antigravity", model: "gemini-pro-orchestrator-neon" },
+    "do it",
+  );
+  assert.ok(!noEffort.includes("--effort"));
+  assert.deepEqual(noEffort, [
+    "/usr/local/bin/agy",
+    "--output-format",
+    "stream-json",
+    "--model",
+    "gemini-pro-orchestrator-neon",
+    "--dangerously-skip-permissions",
+    "--disable-slash-commands",
+    "-p",
+    "do it",
+  ]);
 });
 
 test("the image check accepts agy's flags and names one it lost", async () => {

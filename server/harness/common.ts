@@ -37,7 +37,7 @@ export interface CredentialRule {
 
 export interface RunSpec {
   model: string;
-  effort: string;
+  effort?: string;
   sessionId?: string;
   instructionsFile?: string;
 }

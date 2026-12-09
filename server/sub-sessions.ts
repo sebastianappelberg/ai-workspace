@@ -210,7 +210,7 @@ export function createSubSessions(store: Store, domain: Domain) {
         model: b.model ?? {
           harness: a.e.harness,
           model: a.e.model,
-          effort: a.e.effort,
+          ...(a.e.effort && { effort: a.e.effort }),
         },
         mode: build ? "build" : "plan",
         intent: build ? "edit" : "discuss",

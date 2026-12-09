@@ -277,12 +277,29 @@ export class Domain {
       });
   }
   // Turns requested before any model was configured follow the Settings default.
+  // Models whose catalog lists no effort levels run without an effort flag,
+  // even when a saved selection or older execution still carries one.
   resolveModel(model: Model, kind?: Execution["kind"]): Model {
-    if (model.model.trim()) return model;
-    const settings = this.store.require("settings", "settings");
-    const fallback =
-      kind === "review" ? settings.review : settings.providers[model.harness];
-    return fallback.model.trim() ? fallback : model;
+    let chosen = model;
+    if (!chosen.model.trim()) {
+      const settings = this.store.require("settings", "settings");
+      const fallback =
+        kind === "review" ? settings.review : settings.providers[model.harness];
+      if (fallback.model.trim()) chosen = fallback;
+    }
+    const entry = this.store
+      .get("harnesses", chosen.harness)
+      ?.models.find((m) => m.id === chosen.model);
+    if (!entry) return chosen;
+    if (!entry.efforts.length)
+      return { harness: chosen.harness, model: chosen.model };
+    if (!chosen.effort)
+      return {
+        harness: chosen.harness,
+        model: chosen.model,
+        effort: entry.efforts.includes("high") ? "high" : entry.efforts[0],
+      };
+    return chosen;
   }
   // Unset models default to the worker-reported catalog so agents can run
   // before the owner visits Settings. Explicit choices are never replaced.
@@ -295,12 +312,15 @@ export class Domain {
         models.find((m) => m.id === harnessInfo[role.harness].preferredModel) ||
         models[0];
       if (!choice) return role;
-      return {
-        ...role,
-        model: choice.id,
-        effort: choice.efforts.includes(role.effort)
+      const effort = choice.efforts.length
+        ? role.effort && choice.efforts.includes(role.effort)
           ? role.effort
-          : choice.efforts[0],
+          : choice.efforts[0]
+        : undefined;
+      return {
+        harness: role.harness,
+        model: choice.id,
+        ...(effort && { effort }),
       };
     };
     const next = {

@@ -2245,6 +2245,65 @@ test("model dropdowns persist choices and keep provider and effort selections va
   await expect(page.locator(".message-model")).toHaveText("Haiku 4.5");
 });
 
+test("models without effort levels hide the effort selector and persist without effort", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "Agents" }).click();
+  const agy = dialog.locator("section").filter({
+    has: page.getByRole("heading", {
+      name: "Antigravity default",
+      exact: true,
+    }),
+  });
+  await expect(
+    agy.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await agy
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-antigravity-orchestrator");
+  await expect(
+    agy.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  const saved = await (await request.get("/api/state")).json();
+  expect(saved.settings.providers.antigravity).toEqual({
+    harness: "antigravity",
+    model: "fixture-antigravity-orchestrator",
+  });
+
+  // Choosing it in the launcher omits effort from the folded summary, and
+  // switching back to an effort-capable model restores the Effort selector.
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  await dialog.getByRole("button", { name: /Model settings:/ }).click();
+  await dialog
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("antigravity");
+  await expect(
+    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", {
+      name: "Model settings: Antigravity Orchestrator (Neon)",
+    }),
+  ).toBeVisible();
+  await dialog
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-antigravity");
+  await expect(
+    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+});
+
 test("Enter sends chat while Shift+Enter and Ctrl+Enter insert newlines and composition does not send", async ({
   page,
   request,

@@ -10,7 +10,7 @@ export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
 export const modelSchema = z.object({
   harness: z.enum(harnessIds),
   model: z.string().trim().max(200),
-  effort: z.enum(["low", "medium", "high", "xhigh", "max"]),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
 });
 export type Model = z.infer<typeof modelSchema>;
 interface Service {
@@ -445,7 +445,7 @@ export interface Execution extends Entity {
   harness: Provider;
   model: string;
   actualModel?: string;
-  effort: Effort;
+  effort?: Effort;
   status: "queued" | "running" | "succeeded" | "failed" | "paused";
   kind: "turn" | "review" | "repair" | "integration";
   integrationReply?: boolean;
