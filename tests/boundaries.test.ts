@@ -266,6 +266,31 @@ const modules: Record<string, Module> = {
     builtins: ["fs", "path"],
     exposes: "all",
   },
+  // The Workspace agent's tools and proposals: reached only through its
+  // facade, with shared helpers in leaf submodules and no imports back to
+  // the facade.
+  workspace: {
+    files: ["server/workspace.ts", "server/workspace/"],
+    imports: [
+      "server/workspace/",
+      "server/store.ts",
+      "server/domain.ts",
+      "server/actions.ts",
+      "server/connections/index.ts",
+      "server/validation.ts",
+      "server/protocol.ts",
+      "server/authority.ts",
+      "server/signals.ts",
+      "server/automations.ts",
+      "server/snippets.ts",
+      "contract/",
+      "shared/",
+      "integrations/index.ts",
+    ],
+    packages: ["zod"],
+    builtins: ["crypto"],
+    exposes: ["server/workspace.ts"],
+  },
   // Preview session hosts, one-time/share grants, and proxy target checks:
   // shared by the application, route handlers, and preview gateway/doors.
   previewGrants: {
@@ -689,6 +714,32 @@ test("the directory-wide harness rule covers nested and .mjs helpers alongside p
       "server/harness/codex.ts",
       `import { claude } from "./claude.ts";`,
     ).some((line) => line.includes("server/harness/claude.ts")),
+  );
+});
+
+test("workspace submodules stay behind the facade and respect connection boundaries", () => {
+  assert.deepEqual(
+    exposureViolations("server/app.ts", "server/workspace.ts"),
+    [],
+  );
+  assert.ok(
+    exposureViolations("server/app.ts", "server/workspace/shared.ts").some(
+      (line) => line.includes("reaches into workspace"),
+    ),
+  );
+  assert.ok(
+    fileViolations(
+      "workspace",
+      "server/workspace/shared.ts",
+      `import type { createWorkspace } from "../workspace.ts";`,
+    ).some((line) => line.includes("server/workspace.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "workspace",
+      "server/workspace/writes.ts",
+      `import { accessRequestSchema } from "../connections/access.ts";`,
+    ).some((line) => line.includes("server/connections/access.ts")),
   );
 });
 
