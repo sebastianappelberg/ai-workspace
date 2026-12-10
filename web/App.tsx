@@ -2223,8 +2223,10 @@ export default function App() {
     "data-rove": "",
     onFocus: () => setNavFocus(key),
   });
+  // A provider's own bucket, else its first, such as Antigravity's first model group.
   const quotaWindows =
-    quota?.buckets.find((b) => b.id === quotaProvider)?.windows || [];
+    (quota?.buckets.find((b) => b.id === quotaProvider) ?? quota?.buckets[0])
+      ?.windows || [];
   const quotaStatus =
     !quota?.checkedAt || !quotaWindows.length
       ? "Not reported yet"

@@ -4138,6 +4138,82 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(dialog).not.toBeVisible();
 });
 
+test("Antigravity quota shows each model group's 5-hour and weekly windows, and the sidebar summarizes the first", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const settings = await request.patch("/api/settings", {
+    headers: { origin: baseURL! },
+    data: { ...state.settings, defaultProvider: "antigravity" },
+  });
+  expect(settings.ok()).toBe(true);
+  const hour = 3_600_000;
+  const response = await request.post("/api/worker/quotas", {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      provider: "antigravity",
+      checkedAt: new Date().toISOString(),
+      buckets: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          windows: [
+            {
+              usedPercent: 84.4,
+              windowMinutes: 300,
+              resetsAt: new Date(Date.now() + 3 * hour).toISOString(),
+            },
+            {
+              usedPercent: 34.1,
+              windowMinutes: 10080,
+              resetsAt: new Date(Date.now() + 100 * hour).toISOString(),
+            },
+          ],
+        },
+        {
+          id: "claude-and-gpt-models",
+          name: "Claude and GPT models",
+          windows: [
+            { usedPercent: 0, windowMinutes: 300 },
+            { usedPercent: 0, windowMinutes: 10080 },
+          ],
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await page.goto("/");
+  await loaded(page);
+  await expect(page.locator(".quota-launch")).toContainText(
+    "Antigravity quota",
+  );
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary).toHaveCount(6);
+  await expect(summary.nth(0)).toHaveText("5h");
+  await expect(summary.nth(1)).toHaveText("16% left");
+  await expect(summary.nth(2)).toHaveText(/^resets (3h|2h 59m)$/);
+  await expect(summary.nth(3)).toHaveText("Week");
+  await expect(summary.nth(4)).toHaveText("66% left");
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const card = page
+    .getByRole("dialog")
+    .getByRole("region", { name: "Antigravity quota" });
+  await expect(card.getByRole("heading", { level: 4 })).toHaveText([
+    "Gemini Models",
+    "Claude and GPT models",
+  ]);
+  await expect(card.getByText("5-hour", { exact: true })).toHaveCount(2);
+  await expect(card.getByText("Weekly", { exact: true })).toHaveCount(2);
+  await expect(card.getByText("16% remaining", { exact: true })).toBeVisible();
+  await expect(card.getByText("66% remaining", { exact: true })).toBeVisible();
+  await expect(card.getByText("100% remaining", { exact: true })).toHaveCount(
+    2,
+  );
+  await expect(card.getByText("Reset time not reported")).toHaveCount(2);
+});
+
 test("on-demand review and fix allows one repair, separates notes, and can be repeated without a PR", async ({
   baseURL,
   page,

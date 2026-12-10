@@ -508,23 +508,65 @@ test("the sign-in driver explains an agent image without agy instead of failing 
   );
 });
 
-test("quota comes from agy usage: the weekly share left and its reset", () => {
-  assert.deepEqual(parseAgyQuota(JSON.parse(fixture("usage.raw.json"))), [
+test("quota comes from agy usage: one bucket per model group with its 5-hour and weekly windows", () => {
+  const skipped: string[] = [];
+  const parse = (value: unknown) =>
+    parseAgyQuota(value, (bucket, window) =>
+      skipped.push(`${bucket}:${window}`),
+    );
+  assert.deepEqual(parse(JSON.parse(fixture("usage.raw.json"))), [
     {
-      id: "gemini-weekly",
-      name: "Gemini Models · Weekly Limit Remaining",
+      id: "gemini-models",
+      name: "Gemini Models",
       windows: [
         {
-          usedPercent: 0,
+          usedPercent: 84.4,
+          windowMinutes: 300,
+          resetsAt: "2026-12-10T00:33:30.000Z",
+        },
+        {
+          usedPercent: 34.1,
           windowMinutes: 10080,
-          resetsAt: "2026-12-15T08:00:00.000Z",
+          resetsAt: "2026-12-16T10:31:37.000Z",
         },
       ],
     },
+    {
+      id: "claude-and-gpt-models",
+      name: "Claude and GPT models",
+      // An unused group reports no reset time.
+      windows: [
+        { usedPercent: 0, windowMinutes: 300 },
+        { usedPercent: 0, windowMinutes: 10080 },
+      ],
+    },
   ]);
+  assert.deepEqual(skipped, []);
   const partly = JSON.parse(fixture("usage.raw.json"));
   partly.command.data.groups[0].buckets[0].remaining_fraction = 0.25;
-  assert.equal(parseAgyQuota(partly)[0].windows[0].usedPercent, 75);
+  assert.equal(parse(partly)[0].windows[1].usedPercent, 75);
+  // Windows given as a length or by name; one it cannot read is reported,
+  // by id and window only, and the group keeps the rest.
+  const windows = JSON.parse(fixture("usage.raw.json"));
+  windows.command.data.groups[0].buckets = [
+    { id: "a", window: "30m", remaining_fraction: 1 },
+    { id: "b", window: "daily", remaining_fraction: 1 },
+    { id: "c", window: "2w", remaining_fraction: 1 },
+    { id: "d", window: "fortnightly", remaining_fraction: 1 },
+    { id: "e", window: "5h" },
+  ];
+  assert.deepEqual(
+    parse(windows)[0].windows.map((w) => w.windowMinutes),
+    [30, 1440, 20160],
+  );
+  assert.deepEqual(skipped, ["d:fortnightly", "e:5h"]);
+  // Groups that share a name stay apart.
+  const same = JSON.parse(fixture("usage.raw.json"));
+  same.command.data.groups[1].name = "Gemini Models";
+  assert.deepEqual(
+    parse(same).map((b) => b.id),
+    ["gemini-models", "group-2"],
+  );
   assert.deepEqual(parseAgyQuota({}), []);
 });
 

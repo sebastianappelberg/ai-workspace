@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { quotaWindowSchema, type QuotaReport } from "../shared/quotas.ts";
+import type { QuotaWindow } from "../shared/types.ts";
 import {
   command,
   runWithCredentials,
@@ -195,51 +196,75 @@ const agyWindows: Record<string, number> = {
   weekly: 10080,
   monthly: 43200,
 };
+const agyUnits: Record<string, number> = { m: 1, h: 60, d: 1440, w: 10080 };
+/** A window agy names, such as `weekly`, or gives as a length, such as `5h`. */
+function agyWindowMinutes(window: unknown): number | undefined {
+  if (typeof window !== "string") return undefined;
+  if (Object.hasOwn(agyWindows, window)) return agyWindows[window];
+  const length = /^(\d{1,6})(m|h|d|w)$/.exec(window);
+  return length ? Number(length[1]) * agyUnits[length[2]] : undefined;
+}
 /** `agy usage --json`: groups of models sharing limits, each with buckets
- * that report the fraction remaining and when it resets. */
-export function parseAgyQuota(value: unknown): QuotaReport["buckets"] {
+ * that report the fraction remaining in one window and when it resets. Each
+ * group is one bucket with its windows, shortest first; `skipped` hears of
+ * each agy bucket left out, by its id and window only. */
+export function parseAgyQuota(
+  value: unknown,
+  skipped: (bucket: string, window: string) => void = () => {},
+): QuotaReport["buckets"] {
   const groups = (value as any)?.command?.data?.groups;
   if (!Array.isArray(groups)) return [];
-  return groups
-    .flatMap((group: any) =>
-      (Array.isArray(group?.buckets) ? group.buckets : []).map(
-        (bucket: any) => ({ group, bucket }),
-      ),
-    )
-    .slice(0, 20)
-    .flatMap(({ group, bucket }) => {
-      const remaining = bucket?.remaining_fraction;
-      const resetsAt =
-        typeof bucket?.reset_time === "string"
-          ? Date.parse(bucket.reset_time)
-          : NaN;
-      const window = quotaWindowSchema.safeParse({
-        usedPercent:
-          typeof remaining === "number"
-            ? Math.round((1 - remaining) * 1000) / 10
-            : undefined,
-        windowMinutes: agyWindows[bucket?.window],
-        resetsAt: Number.isFinite(resetsAt)
-          ? new Date(resetsAt).toISOString()
-          : undefined,
-      });
-      if (
-        !window.success ||
-        typeof bucket.id !== "string" ||
-        !/^[a-zA-Z0-9_-]{1,100}$/.test(bucket.id)
-      )
+  const ids = new Set<string>();
+  const label = (v: unknown) =>
+    typeof v === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(v) ? v : "unknown";
+  return groups.slice(0, 20).flatMap((group: any, index: number) => {
+    const windows = (Array.isArray(group?.buckets) ? group.buckets : [])
+      .slice(0, 10)
+      .flatMap((bucket: any) => {
+        const remaining = bucket?.remaining_fraction;
+        const resetsAt =
+          typeof bucket?.reset_time === "string"
+            ? Date.parse(bucket.reset_time)
+            : NaN;
+        const window = quotaWindowSchema.safeParse({
+          usedPercent:
+            typeof remaining === "number"
+              ? Math.round((1 - remaining) * 1000) / 10
+              : undefined,
+          windowMinutes: agyWindowMinutes(bucket?.window),
+          // An unused group reports no reset time.
+          ...(Number.isFinite(resetsAt) && {
+            resetsAt: new Date(resetsAt).toISOString(),
+          }),
+        });
+        if (window.success) return [window.data];
+        skipped(label(bucket?.id), label(bucket?.window));
         return [];
-      const name = [group?.name, bucket?.name]
-        .filter((part) => typeof part === "string" && part)
-        .join(" · ");
-      return [
-        {
-          id: bucket.id,
-          ...(name && { name: name.slice(0, 100) }),
-          windows: [window.data],
-        },
-      ];
-    });
+      })
+      .sort(
+        (a: QuotaWindow, b: QuotaWindow) => a.windowMinutes - b.windowMinutes,
+      );
+    if (!windows.length) return [];
+    const name =
+      typeof group?.name === "string" && group.name.trim()
+        ? group.name.trim().slice(0, 100)
+        : undefined;
+    const slug = name
+      ?.toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 100);
+    // Two groups that share a name stay two buckets.
+    const id = slug && !ids.has(slug) ? slug : `group-${index + 1}`;
+    ids.add(id);
+    return [
+      {
+        id,
+        ...(name && { name }),
+        windows,
+      },
+    ];
+  });
 }
 
 // `agy usage` starts no inference. A refresh it makes is adopted like a run's:
@@ -261,7 +286,16 @@ export async function readAgyQuota(
   } catch {
     throw new Error("Antigravity returned an unreadable quota report");
   }
-  const buckets = parseAgyQuota(report);
+  const buckets = parseAgyQuota(report, (bucket, window) =>
+    console.error(
+      JSON.stringify({
+        kind: "quota_skipped",
+        provider: "antigravity",
+        bucket,
+        window,
+      }),
+    ),
+  );
   if (!buckets.length)
     throw new Error("Antigravity did not report quota windows");
   return {
