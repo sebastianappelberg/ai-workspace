@@ -266,6 +266,35 @@ const modules: Record<string, Module> = {
     builtins: ["fs", "path"],
     exposes: "all",
   },
+  // Core durable domain logic: orchestrates SQLite state behind the Domain
+  // facade. Outside code reaches it only through server/domain.ts, and nothing
+  // under server/domain/ may import server/domain.ts or I/O builtins.
+  domain: {
+    files: ["server/domain.ts", "server/domain/"],
+    imports: [
+      "server/domain/",
+      "contract/",
+      "shared/",
+      "server/authority.ts",
+      "server/ci.ts",
+      "server/delivery-machine.ts",
+      "server/follow-machine.ts",
+      "server/fresh-start.ts",
+      "server/leases.ts",
+      "server/operations.ts",
+      "server/protocol.ts",
+      "server/providers.ts",
+      "server/repository-operations.ts",
+      "server/signals.ts",
+      "server/snippets.ts",
+      "server/store.ts",
+      "server/untrusted.ts",
+      "server/workspace-project.ts",
+    ],
+    packages: [],
+    builtins: ["crypto"],
+    exposes: ["server/domain.ts"],
+  },
   // The Workspace agent's tools and proposals: reached only through its
   // facade, with shared helpers in leaf submodules and no imports back to
   // the facade.
@@ -804,6 +833,29 @@ test("the machine allowlist refuses I/O builtins and store imports", () => {
   } finally {
     machine.builtins = saved;
   }
+});
+
+test("the domain allowlist exposes only server/domain.ts and rejects domain.ts or I/O imports inside server/domain/", () => {
+  assert.deepEqual(exposureViolations("server/app.ts", "server/domain.ts"), []);
+  assert.ok(
+    exposureViolations("server/app.ts", "server/domain/sessions.ts").some(
+      (line) => line.includes("reaches into domain"),
+    ),
+  );
+  assert.ok(
+    fileViolations(
+      "domain",
+      "server/domain/sessions.ts",
+      `import type { Domain } from "../domain.ts";`,
+    ).some((line) => line.includes("server/domain.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "domain",
+      "server/domain/sessions.ts",
+      `import { readFileSync } from "node:fs";`,
+    ).some((line) => line.includes("builtin node:fs")),
+  );
 });
 
 test("routes stay encapsulated behind server/routes/index.ts and isolated from app, runtime, and previewGrants from hono", () => {
