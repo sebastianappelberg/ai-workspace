@@ -245,6 +245,60 @@ export function storedReview(content: string): ReviewVerdict | undefined {
   );
 }
 /**
+ * The JSON a review ends with: the whole output, or, when a reviewer wrote
+ * prose before it (Antigravity joins every reply of a run), a verdict on lines
+ * of its own that ends the text: a fenced block that closes on the last line,
+ * or a top-level object from the first line that opens with a brace. Either
+ * must start at the top level of the text before it: outside any fence, and
+ * with every bracket that text opened outside a string closed, so an object
+ * inside an unfinished draft or an unclosed fence never counts, nor does an
+ * example quoted within a line. Only one candidate is parsed.
+ */
+function verdictJson(output: string): any {
+  const text = output.trim();
+  const parse = (json: string) => {
+    try {
+      return { value: JSON.parse(json) };
+    } catch {
+      return undefined;
+    }
+  };
+  const whole = parse(text.replace(/^```(?:json)?\s*|\s*```$/g, "").trim());
+  if (whole) return whole.value;
+  const lines = text.split(/\r?\n/);
+  // Brackets opened outside strings and fences; a JSON string can't span
+  // lines, so neither a fence line nor a line's start is inside one.
+  let depth = 0,
+    fence: number | undefined;
+  for (const [i, line] of lines.entries()) {
+    if (fence === undefined) {
+      if (/^```[\w-]*[ \t]*$/.test(line)) {
+        fence = i;
+        continue;
+      }
+      if (depth === 0 && line.startsWith("{"))
+        return parse(lines.slice(i).join("\n"))?.value;
+      let quoted = false;
+      for (let c = 0; c < line.length; c++) {
+        const ch = line[c];
+        if (quoted) {
+          if (ch === "\\") c++;
+          else if (ch === '"') quoted = false;
+        } else if (ch === '"') quoted = true;
+        else if (ch === "{" || ch === "[") depth++;
+        else if (ch === "}" || ch === "]") depth--;
+      }
+    } else if (/^```[ \t]*$/.test(line)) {
+      if (i === lines.length - 1)
+        return depth === 0 && /^```(?:json)?[ \t]*$/.test(lines[fence]!)
+          ? parse(lines.slice(fence + 1, -1).join("\n"))?.value
+          : undefined;
+      fence = undefined;
+    }
+  }
+  return;
+}
+/**
  * A reviewer's JSON verdict, or undefined when it is missing or malformed.
  * With rated `items`, `passed` and `findings` are derived from the review bar,
  * so the verdict can't contradict itself; parsing a derived verdict again
@@ -253,8 +307,7 @@ export function storedReview(content: string): ReviewVerdict | undefined {
  */
 export function reviewVerdict(output: string): ReviewVerdict | undefined {
   try {
-    const text = output.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
-    const v = JSON.parse(text);
+    const v = verdictJson(output);
     if (
       !v ||
       (v.notes !== undefined && !strings(v.notes)) ||

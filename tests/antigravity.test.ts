@@ -17,6 +17,7 @@ import {
   parseProvider,
   preInferenceAuthFailure,
   progressEvent,
+  reviewVerdict,
 } from "../server/providers.ts";
 import {
   agyLogin,
@@ -67,6 +68,66 @@ test("a run's reply, conversation and usage come from its own steps, not the con
   );
   assert.equal(base.output, "ok PINEAPPLE\n");
   assert.equal(base.actualModel, "gemini-4-hydrogen");
+});
+
+test("a review's verdict is read from the reply that ends the run, after interim replies", () => {
+  const conversation_id = "00000000-0000-4000-8000-000000000009";
+  const reply = (step_index: number, text: string) => [
+    {
+      event: "step_update",
+      step_update: {
+        conversation_id,
+        step_index,
+        state: "ACTIVE",
+        step_type: "agent_response",
+        text_delta: text,
+      },
+    },
+    {
+      event: "step_update",
+      step_update: {
+        conversation_id,
+        step_index,
+        state: "DONE",
+        step_type: "agent_response",
+        text_delta: "\n",
+      },
+    },
+  ];
+  const run = (last: string) =>
+    parseProvider(
+      "antigravity",
+      [
+        ...reply(1, "I'll wait for the type check to finish."),
+        ...reply(4, last),
+        {
+          event: "result",
+          result: {
+            conversation_id,
+            status: "SUCCESS",
+            // As agy reports it: every reply of the run, joined.
+            response: `I'll wait for the type check to finish.\n${last}\n`,
+          },
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n"),
+    );
+  const verdict = JSON.stringify({
+    items: [
+      { id: "F1", severity: "P1", introduced: true, text: "a.ts:1: bug" },
+    ],
+  });
+  const parsed = run(verdict);
+  assert.equal(parsed.failed, false);
+  assert.match(parsed.output, /^I'll wait for the type check to finish\.\n\{/);
+  assert.deepEqual(reviewVerdict(parsed.output), reviewVerdict(verdict));
+  assert.equal(reviewVerdict(parsed.output)?.passed, false);
+  // A run that ends in prose has no verdict, whatever came before.
+  assert.equal(
+    reviewVerdict(run(`${verdict}\nStill checking.`).output),
+    undefined,
+  );
 });
 
 test("the streamed reply, progress and activity follow agy's steps", () => {

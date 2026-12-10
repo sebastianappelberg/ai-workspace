@@ -442,6 +442,73 @@ test("rated review items decide what blocks, and a derived verdict parses to its
     assert.equal(reviewVerdict(JSON.stringify({ items: [bad] })), undefined);
   assert.equal(reviewVerdict('{"items":{}}'), undefined);
 });
+test("a verdict that ends the reviewer's text counts after interim prose; earlier JSON never does", () => {
+  const verdict = {
+    items: [
+      { id: "F1", severity: "P2", introduced: true, text: "a.ts:1: nit" },
+    ],
+  };
+  const json = JSON.stringify(verdict);
+  const expected = reviewVerdict(json);
+  assert.equal(expected?.passed, true);
+  // Antigravity's result joins every reply of the run.
+  for (const output of [
+    `I'll wait for the type check to finish.\n${json}`,
+    `[Waiting for the verify run to finish.]\n${json}\n`,
+    `Checked.\n\n${JSON.stringify(verdict, null, 2)}`,
+    // Brackets and braces inside prose strings or closed fences are skipped.
+    `The "}" and "[" keys are fine.\n\`\`\`ts\nif (x) {\n\`\`\`\n${json}`,
+    `Example:\n\`\`\`\n{"draft":true}\n\`\`\`\nFinal:\n\`\`\`json\n${json}\n\`\`\``,
+    `Checked; see {this}.\n\`\`\`json\n${JSON.stringify(verdict, null, 2)}\n\`\`\``,
+  ])
+    assert.deepEqual(reviewVerdict(output), expected, output);
+  // Three backticks inside a finding don't open the fence.
+  const ticks = {
+    items: [
+      {
+        id: "F1",
+        severity: "P2",
+        introduced: true,
+        text: "a.ts:1: strips ``` and ```json fences",
+      },
+    ],
+  };
+  assert.equal(
+    reviewVerdict(
+      `I'll wait for the type check to finish.\n\`\`\`json\n${JSON.stringify(ticks, null, 2)}\n\`\`\``,
+    )?.items?.[0]?.text,
+    "a.ts:1: strips ``` and ```json fences",
+  );
+  // An example quoted within a line, or an object nested inside unfinished
+  // JSON, is not a top-level verdict.
+  for (const output of [
+    `Verdict: ${json}`,
+    'If nothing blocks, the reply is {"items":[]}',
+    '> {"items":[]}',
+    'Draft: {"items":[\n{"items":[]}',
+    '{"items":[\n{"items":[]}',
+    'Draft:\n{\n  "items": [],\n  "extra":\n{"items":[]}',
+    `Earlier:\n{"status":"waiting"}\n${json}`,
+    // A closing brace inside a string doesn't close the draft.
+    'Draft: {"summary":"The parser printed }","review":\n{"items":[]}',
+    'Draft: {"summary":"a \\" }","review":\n{"items":[]}',
+    // Bare JSON inside an unclosed fence, or a closed one, isn't a verdict.
+    'I have not finished. The example response is:\n```json\n{"items":[]}',
+    'Example:\n```\n{"items":[]}\n```\nStill checking.',
+    // A fence opened inside an unfinished draft doesn't end it.
+    'Draft: {"review":\n```json\n{"items":[]}\n```',
+  ])
+    assert.equal(reviewVerdict(output), undefined, output);
+  // The last text is prose, or JSON that isn't a verdict: no verdict.
+  for (const output of [
+    `${json}\nI'll wait for the type check to finish.`,
+    `\`\`\`json\n${json}\n\`\`\`\nStill checking.`,
+    `${json}\n{"items":{}}`,
+    `${json}\n{"status":"waiting"}`,
+    `${json}\nAll done {}`,
+  ])
+    assert.equal(reviewVerdict(output), undefined, output);
+});
 test("a saved review shows each item once, as blocking or recorded, by its own findings", () => {
   const items = [
     { id: "F1", severity: "P0", introduced: false, text: "a.ts:1: old leak" },
