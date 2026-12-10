@@ -47,6 +47,7 @@ const openDeliveryStatuses: Delivery["status"][] = [
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
+  reviewModel: modelSchema.optional(),
   readOnly: z.boolean().optional(),
   contextDocumentIds: z.array(idSchema).max(100).optional(),
 });
@@ -435,6 +436,11 @@ export function createActions(
       "Release manual control before enabling the read-only lock",
       409,
     );
+    if (b.reviewModel !== undefined)
+      ensure(
+        !store.require("projects", s.projectId).scope,
+        "Workspace sessions do not run independent reviews",
+      );
     if (b.contextDocumentIds) {
       const p = domain.project(s.projectId, owner);
       ensure(

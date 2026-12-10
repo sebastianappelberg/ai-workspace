@@ -364,3 +364,90 @@ test("migration 18 turns repositories into sources and repositoryId into sourceI
   assert.equal(session.sourceId, "repo");
   store.close();
 });
+
+test("review model migration snapshots Settings review onto existing project sessions only", () => {
+  using dir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-review-model-migrate-"),
+  );
+  const path = resolve(dir.path, "workbench.sqlite");
+  const store = new Store(path);
+  const owner = "local-owner";
+  migrate(store, path, migrations.slice(0, 3));
+  const domain = new Domain(store);
+  const project = domain.createProject(owner, "Garden");
+  const workspace = domain.workspace(owner);
+  const review = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "high" as const,
+  };
+  const custom = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "medium" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    review,
+  });
+  const at = "2026-01-01T00:00:00.000Z";
+  const putRaw = (id: string, value: Record<string, unknown>) =>
+    store.db
+      .prepare(
+        "INSERT OR REPLACE INTO records(kind,id,data) VALUES ('sessions',?,?)",
+      )
+      .run(id, JSON.stringify({ createdAt: at, updatedAt: at, id, ...value }));
+  putRaw("legacy", {
+    ownerId: owner,
+    projectId: project.id,
+    title: "Legacy",
+    status: "idle",
+    model: custom,
+    readOnly: false,
+    writer: null,
+    lastInteractionAt: at,
+    panelRevision: 0,
+    contextDocumentIds: [],
+  });
+  putRaw("kept", {
+    ownerId: owner,
+    projectId: project.id,
+    title: "Kept",
+    status: "idle",
+    model: custom,
+    reviewModel: custom,
+    readOnly: false,
+    writer: null,
+    lastInteractionAt: at,
+    panelRevision: 0,
+    contextDocumentIds: [],
+  });
+  putRaw("ws", {
+    ownerId: owner,
+    projectId: workspace.id,
+    title: "Workspace",
+    status: "idle",
+    model: custom,
+    readOnly: false,
+    writer: null,
+    lastInteractionAt: at,
+    panelRevision: 0,
+    contextDocumentIds: [],
+  });
+
+  migrate(store, path);
+
+  const raw = (id: string) =>
+    JSON.parse(
+      (
+        store.db
+          .prepare("SELECT data FROM records WHERE kind='sessions' AND id=?")
+          .get(id) as { data: string }
+      ).data,
+    );
+  assert.deepEqual(raw("legacy").reviewModel, review);
+  assert.equal(raw("legacy").updatedAt, at);
+  assert.deepEqual(raw("kept").reviewModel, custom);
+  assert.equal(raw("ws").reviewModel, undefined);
+  store.close();
+});

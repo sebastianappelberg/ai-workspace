@@ -3970,3 +3970,120 @@ test("merge review and automatic merge are owner settings of ordinary projects",
     400,
   );
 });
+
+test("sessions can set and update their independent review model like the coding model", async (t) => {
+  const { request, domain, project, store } = setup(t);
+  const chosen = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "medium" as const,
+  };
+  const created = await request("/api/sessions", "POST", {
+    projectId: project.id,
+    prompt: "Start with custom review model",
+    reviewModel: chosen,
+    requestId: "review-model-create",
+  });
+  assert.equal(created.status, 201);
+  const s = await created.json();
+  assert.deepEqual(s.reviewModel, chosen);
+
+  const updatedModel = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "high" as const,
+  };
+  const patched = await request(`/api/sessions/${s.id}`, "PATCH", {
+    reviewModel: updatedModel,
+  });
+  assert.equal(patched.status, 200);
+  assert.deepEqual((await patched.json()).reviewModel, updatedModel);
+  assert.deepEqual(store.require("sessions", s.id).reviewModel, updatedModel);
+
+  // Changing reviewModel is refused while a turn is running.
+  let job = domain.claim()!;
+  if (job.session.id !== s.id) job = domain.claim()!;
+  assert.equal(job.session.id, s.id);
+  const busy = await request(`/api/sessions/${s.id}`, "PATCH", {
+    reviewModel: chosen,
+  });
+  assert.equal(busy.status, 409);
+
+  // Workspace sessions reject reviewModel on create and patch.
+  const workspace = domain.workspace("local-owner");
+  const wsSession = domain.createSession("local-owner", {
+    projectId: workspace.id,
+    prompt: "Workspace chat",
+    requestId: "ws-review-check",
+  });
+  assert.equal(
+    (
+      await request(`/api/sessions/${wsSession.id}`, "PATCH", {
+        reviewModel: chosen,
+      })
+    ).status,
+    400,
+  );
+});
+
+test("taking manual control preserves a concurrent reviewModel PATCH during checkpoint", async (t) => {
+  const { request, domain, store, session, gateway } = setup(t);
+  const initial = domain.claim()!;
+  domain.complete(initial.execution.id, initial.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+
+  const claude = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "medium" as const,
+  };
+  const codex = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "high" as const,
+  };
+  assert.equal(
+    (
+      await request(`/api/sessions/${session.id}`, "PATCH", {
+        reviewModel: claude,
+      })
+    ).status,
+    200,
+  );
+
+  let checkpointEntered!: () => void;
+  const waitCheckpoint = new Promise<void>((resolve) => {
+    checkpointEntered = resolve;
+  });
+  let releaseCheckpoint!: () => void;
+  const holdCheckpoint = new Promise<void>((resolve) => {
+    releaseCheckpoint = resolve;
+  });
+  const baseCall = gateway.call.bind(gateway);
+  gateway.call = async (op, s, execution, input) => {
+    if (op === "checkpoint") {
+      checkpointEntered();
+      await holdCheckpoint;
+    }
+    return baseCall(op, s, execution, input);
+  };
+
+  const controlPromise = request(`/api/sessions/${session.id}/control`, "POST");
+  await waitCheckpoint;
+
+  const patchResponse = await request(`/api/sessions/${session.id}`, "PATCH", {
+    reviewModel: codex,
+  });
+  assert.equal(patchResponse.status, 200);
+  assert.deepEqual((await patchResponse.json()).reviewModel, codex);
+
+  releaseCheckpoint();
+  const controlResponse = await controlPromise;
+  assert.equal(controlResponse.status, 200);
+  const controlled = await controlResponse.json();
+  assert.equal(controlled.writer, "owner");
+  assert.deepEqual(controlled.reviewModel, codex);
+  assert.deepEqual(store.require("sessions", session.id).reviewModel, codex);
+});

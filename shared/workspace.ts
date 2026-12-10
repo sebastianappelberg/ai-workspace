@@ -11,7 +11,7 @@ export const proposalActions = {
   update_settings:
     "{defaultProvider?,providers?,review?,automation?:{harness,model,effort},capacity?,automationsPaused?}",
   update_session:
-    "{sessionId,readOnly:false,title?,model?,contextDocumentIds?}",
+    "{sessionId,readOnly:false,title?,model?,reviewModel?,contextDocumentIds?}",
   allow_container_engine: "{projectId,allow:boolean}",
   promote_data_on_merge: "{projectId,promote:boolean}",
   save_project_data: "{sessionId}",

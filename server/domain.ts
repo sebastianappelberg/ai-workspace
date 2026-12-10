@@ -296,7 +296,9 @@ export class Domain {
     if (!chosen.model.trim()) {
       const settings = this.store.require("settings", "settings");
       const fallback =
-        kind === "review" ? settings.review : settings.providers[model.harness];
+        kind === "review" && settings.review.harness === model.harness
+          ? settings.review
+          : settings.providers[model.harness];
       if (fallback.model.trim()) chosen = fallback;
     }
     const entry = this.store
@@ -347,6 +349,30 @@ export class Domain {
   defaultModel(): Model {
     const settings = this.store.require("settings", "settings");
     return settings.providers[settings.defaultProvider];
+  }
+  defaultReviewModel(): Model {
+    return this.store.require("settings", "settings").review;
+  }
+  reviewModel(s: Session): Model {
+    return s.reviewModel ?? this.defaultReviewModel();
+  }
+  // Once a review provider chosen before its catalog loaded resolves to a real
+  // model, persist that choice on the session so later Settings edits cannot
+  // silently move it.
+  private persistResolvedReviewModel(s: Session, resolved: Model): Session {
+    if (
+      !s.reviewModel ||
+      s.reviewModel.model.trim() ||
+      s.reviewModel.harness !== resolved.harness ||
+      !resolved.model.trim()
+    )
+      return s;
+    const updated = this.store.put("sessions", {
+      ...s,
+      reviewModel: resolved,
+    });
+    this.store.event("session.updated", { id: s.id }, s.projectId, s.id);
+    return updated;
   }
   defaultAutomationModel(): Model {
     return this.store.require("settings", "settings").automation;
@@ -547,6 +573,7 @@ export class Domain {
       sourceId?: string;
       prompt: string;
       model?: Model;
+      reviewModel?: Model;
       readOnly?: boolean;
       mode?: TurnMode;
       intent?: Message["intent"];
@@ -577,6 +604,10 @@ export class Domain {
     );
     ensure(!p.archivedAt, "Restore this project to start sessions in it", 409);
     ensure(
+      !p.scope || !input.reviewModel,
+      "Workspace sessions do not run independent reviews",
+    );
+    ensure(
       !p.repositoryCreation || p.repositoryCreation.status === "succeeded",
       "Finish repository setup in Project setup before starting a session",
       409,
@@ -600,6 +631,9 @@ export class Domain {
         titlePending: true,
         status: "idle",
         model: input.model ?? this.defaultModel(),
+        ...(!p.scope && {
+          reviewModel: input.reviewModel ?? this.defaultReviewModel(),
+        }),
         readOnly: input.readOnly ?? false,
         writer: null,
         lastInteractionAt: now(),
@@ -979,11 +1013,11 @@ export class Domain {
     parent?: Execution,
     reviewAndFix = false,
   ) {
-    const settings = this.store.require("settings", "settings");
     const model = this.resolveModel(
-      kind === "review" ? settings.review : s.model,
+      kind === "review" ? this.reviewModel(s) : s.model,
       kind,
     );
+    if (kind === "review") s = this.persistResolvedReviewModel(s, model);
     const execution = this.store.put("executions", {
       ...entity(),
       projectId: s.projectId,
@@ -1171,7 +1205,7 @@ export class Domain {
           ...this.store.require("messages", m.id),
           state: "complete",
         });
-      this.touch(s);
+      this.touch(this.store.require("sessions", id));
       this.store.event("delivery.requested", d, s.projectId, id);
       return d;
     });
@@ -1613,7 +1647,7 @@ export class Domain {
         requestId,
       });
       this.enqueue(s, m, retry.kind, value);
-      this.touch(s);
+      this.touch(this.store.require("sessions", id));
       this.store.event("message.created", m, s.projectId, id);
       this.store.event("delivery.updated", value, s.projectId, id);
       return value;
@@ -1694,7 +1728,10 @@ export class Domain {
     const awaitingModel = new Set<string>();
     for (let e of queue) {
       let s = this.store.require("sessions", e.sessionId);
-      const resolved = this.resolveModel(e, e.kind);
+      const resolved = this.resolveModel(
+        e.kind === "review" && !e.model.trim() ? this.reviewModel(s) : e,
+        e.kind,
+      );
       if (awaitingModel.has(s.id) || !resolved.model.trim()) {
         awaitingModel.add(s.id);
         continue;
@@ -1730,6 +1767,8 @@ export class Domain {
       }
       if (e.editable) this.invalidate(s);
       const { harness, model, effort } = resolved;
+      if (e.kind === "review" && !e.model.trim())
+        s = this.persistResolvedReviewModel(s, resolved);
       e = {
         ...e,
         harness,
@@ -2033,7 +2072,10 @@ export class Domain {
       )
         continue;
       if (!this.requeue(e)) continue;
-      this.store.put("sessions", { ...s, status: "queued" });
+      this.store.put("sessions", {
+        ...this.store.require("sessions", s.id),
+        status: "queued",
+      });
       this.store.event(
         "session.resumed",
         { id: s.id, automatic: true },
@@ -3120,16 +3162,17 @@ export class Domain {
       // since then don't supersede it, so Resume continues the delivery.
       const interrupted = this.interruptedDelivery(id);
       if (interrupted) this.requeue(interrupted);
-      s.status = this.store.list("executions", {
+      const current = this.store.require("sessions", id);
+      current.status = this.store.list("executions", {
         sessionId: id,
         status: "queued",
         limit: 1,
       }).length
         ? "queued"
         : "idle";
-      this.touch(s);
-      this.store.event("session.resumed", { id }, s.projectId, id);
-      return s;
+      this.touch(current);
+      this.store.event("session.resumed", { id }, current.projectId, id);
+      return current;
     });
   }
   releaseControl(id: string, owner: string) {
@@ -3158,8 +3201,9 @@ export class Domain {
         status: "queued",
         limit: 1,
       }).length;
+      const current = this.store.require("sessions", id);
       const value = this.store.put("sessions", {
-        ...s,
+        ...current,
         writer: null,
         handoffExecutionId: undefined,
         status: queued
@@ -3181,21 +3225,23 @@ export class Domain {
     // not replay this older execution, nor may a step its retry superseded.
     if (d && (d.status !== "blocked" || this.lastStep(d)?.id !== e.id))
       return false;
-    // A run paused by a provider limit follows the model configured since, so
-    // switching models in Settings or the session moves it off that provider.
-    const settings = this.store.require("settings", "settings");
+    // A run paused by a provider limit follows the session's model configured
+    // since, so switching models in the session moves it off that provider.
+    const session = this.store.require("sessions", e.sessionId);
     const configured =
       e.status === "paused" && e.retryAt
         ? this.resolveModel(
-            e.kind === "review"
-              ? settings.review
-              : this.store.require("sessions", e.sessionId).model,
+            e.kind === "review" ? this.reviewModel(session) : session.model,
             e.kind,
           )
         : undefined;
+    if (e.kind === "review" && configured)
+      this.persistResolvedReviewModel(session, configured);
     const switched =
-      configured?.model.trim() &&
-      (configured.harness !== e.harness || configured.model !== e.model)
+      configured &&
+      (configured.model.trim()
+        ? configured.harness !== e.harness || configured.model !== e.model
+        : e.kind === "review" && configured.harness !== e.harness)
         ? configured
         : undefined;
     this.store.put("executions", {

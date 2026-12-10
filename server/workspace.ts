@@ -152,6 +152,7 @@ const sessionSummary = (s: Session) => ({
   writer: s.writer,
   readOnly: s.readOnly,
   model: s.model,
+  ...(s.reviewModel && { reviewModel: s.reviewModel }),
   lastInteractionAt: s.lastInteractionAt,
   archived: !!s.archivedAt,
   ...(workspaceVia(s.origin) && {
@@ -784,6 +785,7 @@ export function createWorkspace(
           prompt: z.string().trim().min(1).max(100_000),
           mode: z.enum(["plan", "build"]).optional(),
           model: modelSchema.optional(),
+          reviewModel: modelSchema.optional(),
           followUp: z.boolean().optional(),
         })
         .strict(),
@@ -796,6 +798,7 @@ export function createWorkspace(
           sourceId: b.sourceId,
           prompt: b.prompt,
           model: delegatedModel(ctx, b.model),
+          reviewModel: b.reviewModel,
           mode,
           // Explicit, so wording in the prompt never requests a delivery.
           intent: mode === "plan" ? "discuss" : "edit",
@@ -863,14 +866,23 @@ export function createWorkspace(
         ensure(Object.keys(patch).length, "Nothing to update");
         const sRec = asRec(s);
         const previous = Object.fromEntries(
-          Object.keys(patch).map((k) => [k, sRec[k]]),
+          Object.keys(patch).map((k) => [
+            k,
+            k === "reviewModel" ? domain.reviewModel(s) : sRec[k],
+          ]),
         );
         const value = actions.updateSession(owner, s.id, patch);
         const vRec = asRec(value);
         return {
           result: { sessionId: s.id, updated: Object.keys(patch) },
           title: `Changed ${Object.keys(patch)
-            .map((k) => (k === "contextDocumentIds" ? "documents" : k))
+            .map((k) =>
+              k === "contextDocumentIds"
+                ? "documents"
+                : k === "reviewModel"
+                  ? "review model"
+                  : k,
+            )
             .join(", ")} of session “${value.title}”`,
           target: { projectId: s.projectId, sessionId: s.id },
           undo: {
@@ -1315,11 +1327,15 @@ export function createWorkspace(
       );
     }
     if (action === "update_session") {
-      const s = asRec(session(owner, String(b.sessionId)));
+      const s = session(owner, String(b.sessionId)),
+        sRec = asRec(s);
       return Object.fromEntries(
         Object.keys(b)
           .filter((k) => k !== "sessionId")
-          .map((k) => [k, s[k]]),
+          .map((k) => [
+            k,
+            k === "reviewModel" ? domain.reviewModel(s) : sRec[k],
+          ]),
       );
     }
     if (action === "allow_container_engine")

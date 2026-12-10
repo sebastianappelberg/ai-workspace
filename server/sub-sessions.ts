@@ -38,6 +38,7 @@ const schemas = {
       prompt: z.string().trim().min(1).max(100_000),
       mode: mode.optional(),
       model: modelSchema.optional(),
+      reviewModel: modelSchema.optional(),
     })
     .strict(),
   message: z
@@ -235,6 +236,7 @@ export function createSubSessions(store: Store, domain: Domain) {
           model: a.e.model,
           ...(a.e.effort && { effort: a.e.effort }),
         },
+        reviewModel: b.reviewModel ?? a.s.reviewModel,
         mode: build ? "build" : "plan",
         intent: build ? "edit" : "discuss",
         requestId: randomUUID(),

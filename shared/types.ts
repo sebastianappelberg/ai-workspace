@@ -164,6 +164,8 @@ export interface Session extends Entity {
   titlePending?: boolean;
   status: SessionStatus;
   model: Model;
+  /** Independent review model for project sessions (absent on Workspace). */
+  reviewModel?: Model;
   readOnly: boolean;
   writer: "agent" | "owner" | "handoff" | "delivery" | null;
   lastInteractionAt: string;

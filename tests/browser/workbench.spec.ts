@@ -2179,28 +2179,29 @@ test("model dropdowns persist choices and keep provider and effort selections va
   await dialog
     .getByRole("button", { name: "Model settings: Codex Codex Fast medium" })
     .click();
+  const coding = dialog.getByRole("region", { name: "Coding model" });
   await expect(
-    dialog.getByRole("combobox", { name: "Model", exact: true }),
+    coding.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("fixture-codex-fast");
-  await dialog
+  await coding
     .getByRole("combobox", { name: "Provider", exact: true })
     .selectOption("claude");
   await expect(
-    dialog
+    coding
       .getByRole("combobox", { name: "Model", exact: true })
       .locator("option"),
   ).toHaveText(["Opus 4.6", "Haiku 4.5"]);
   await expect(
-    dialog.getByRole("combobox", { name: "Model", exact: true }),
+    coding.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("fixture-claude");
   await expect(
-    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveValue("high");
-  await dialog
+  await coding
     .getByRole("combobox", { name: "Model", exact: true })
     .selectOption("fixture-claude-fast");
   await expect(
-    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveValue("low");
   await dialog.getByRole("option", { name: /Start in Garden/ }).click();
   await expect(
@@ -2211,14 +2212,15 @@ test("model dropdowns persist choices and keep provider and effort selections va
   ).toBeVisible();
   await page.getByRole("button", { name: /claude Haiku 4.5/ }).click();
   const switcher = page.locator(".session-model");
-  await switcher
+  const sessionCoding = switcher.getByRole("region", { name: "Coding model" });
+  await sessionCoding
     .getByRole("combobox", { name: "Provider", exact: true })
     .selectOption("codex");
   await expect(
-    switcher.getByRole("combobox", { name: "Model", exact: true }),
+    sessionCoding.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("fixture-codex");
   await expect(
-    switcher.getByRole("combobox", { name: "Effort", exact: true }),
+    sessionCoding.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveValue("high");
   await expect(
     switcher.getByRole("button", { name: "Use model", exact: true }),
@@ -2285,23 +2287,291 @@ test("models without effort levels hide the effort selector and persist without 
     .getByRole("button", { name: "Start a session" })
     .click();
   await dialog.getByRole("button", { name: /Model settings:/ }).click();
-  await dialog
+  const coding = dialog.getByRole("region", { name: "Coding model" });
+  await coding
     .getByRole("combobox", { name: "Provider", exact: true })
     .selectOption("antigravity");
   await expect(
-    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveCount(0);
   await expect(
     dialog.getByRole("button", {
       name: "Model settings: Antigravity Orchestrator (Neon)",
     }),
   ).toBeVisible();
-  await dialog
+  await coding
     .getByRole("combobox", { name: "Model", exact: true })
     .selectOption("fixture-antigravity");
   await expect(
-    dialog.getByRole("combobox", { name: "Effort", exact: true }),
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
   ).toHaveValue("high");
+});
+
+test("review model can be chosen per session and runs independent reviews on it", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const beforeState = await (await request.get("/api/state")).json();
+  await page.goto("/");
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  await dialog
+    .getByLabel(LAUNCHER, { exact: true })
+    .fill("Check per-session review model");
+  await dialog.getByRole("button", { name: /Model settings:/ }).click();
+  const launchReview = dialog.getByRole("region", { name: "Review model" });
+  await launchReview
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await launchReview
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-claude-fast");
+  await dialog.getByRole("option", { name: /Start in Garden/ }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Check per-session review model",
+      exact: true,
+    }),
+  ).toBeVisible();
+
+  const initialState = await (await request.get("/api/state")).json();
+  const session = initialState.sessions.find(
+    (s: { title: string }) => s.title === "Check per-session review model",
+  );
+  expect(session.reviewModel).toEqual({
+    harness: "claude",
+    model: "fixture-claude-fast",
+    effort: "low",
+  });
+  await request.post("/api/test/review-step", {
+    headers: { origin: baseURL! },
+    data: { sessionId: session.id },
+  });
+
+  // Opening the review menu shows the session's review model and jumps to the switcher.
+  await page.locator(".review-menu > summary").click();
+  const reviewModelButton = page.getByRole("button", {
+    name: "Review model: Claude · Haiku 4.5 · low",
+  });
+  await expect(reviewModelButton).toBeVisible();
+  await reviewModelButton.click();
+  const sessionReview = page
+    .locator(".session-model")
+    .getByRole("region", { name: "Review model" });
+  await expect(
+    sessionReview.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-claude-fast");
+  // Delaying the review-model PATCH gates actions that start a fresh review until
+  // the new provider is saved on the server, so a review cannot queue on Claude.
+  let releasePatch!: () => void;
+  let patchSeen!: () => void;
+  const patchPending = new Promise<void>((resolve) => {
+    patchSeen = resolve;
+  });
+  const holdPatch = new Promise<void>((resolve) => {
+    releasePatch = resolve;
+  });
+  let held = false;
+  const sessionUrl = `**/api/sessions/${session.id}`;
+  await page.route(sessionUrl, async (route) => {
+    if (route.request().method() === "PATCH" && !held) {
+      held = true;
+      patchSeen();
+      await holdPatch;
+    }
+    await route.continue();
+  });
+  await sessionReview
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("codex");
+  await patchPending;
+
+  // Typed review requests cannot overtake the pending save (Send disabled, Enter ignored).
+  const composer = page.locator(".composer");
+  const messageBox = composer.getByLabel("Message", { exact: true });
+  await messageBox.fill("Review this change");
+  await expect(composer.getByRole("button", { name: "Send" })).toBeDisabled();
+  await messageBox.press("Enter");
+  await expect(
+    page.getByRole("article").filter({ hasText: "Review this change" }),
+  ).toHaveCount(0);
+
+  // Switching away and back preserves the pending-save guard across Workbench remounts.
+  await page
+    .getByRole("button", {
+      name: "Explore a better garden planner",
+      exact: true,
+    })
+    .first()
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Explore a better garden planner",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", {
+      name: "Check per-session review model",
+      exact: true,
+    })
+    .first()
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Check per-session review model",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(composer.getByRole("button", { name: "Send" })).toBeDisabled();
+
+  await page.locator(".review-menu > summary").click();
+  await expect(
+    page.getByRole("button", { name: "Review this", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Review and fix", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Open a draft PR", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Merge to main" }),
+  ).toBeDisabled();
+  await page
+    .getByRole("button", {
+      name: "Review model: Claude · Haiku 4.5 · low",
+    })
+    .click();
+  await expect(
+    sessionReview.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toHaveValue("codex");
+  await expect(
+    sessionReview.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toBeDisabled();
+
+  releasePatch();
+  await expect(
+    sessionReview.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toBeEnabled();
+  await page.unroute(sessionUrl);
+  await messageBox.fill("");
+
+  await sessionReview
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-codex-fast");
+  await expect(
+    sessionReview.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+
+  // Triggering an independent review runs it on the session's updated review model.
+  await page.locator(".review-menu > summary").click();
+  await expect(
+    page.getByRole("button", { name: "Review this", exact: true }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Review this", exact: true }).click();
+  await expect(
+    page.getByText("Review this change independently.", { exact: true }),
+  ).toBeVisible();
+  const view = await (await request.get(`/api/sessions/${session.id}`)).json();
+  const reviewExec = view.executions.find(
+    (e: { kind: string }) => e.kind === "review",
+  );
+  expect(reviewExec).toMatchObject({
+    harness: "codex",
+    model: "fixture-codex-fast",
+    effort: "low",
+  });
+  // Global Settings review model was untouched.
+  const afterState = await (await request.get("/api/state")).json();
+  expect(afterState.settings.review).toEqual(beforeState.settings.review);
+
+  // A paused session also gates composer Resume while a review-model save is pending.
+  await request.post("/api/test/review-step", {
+    headers: { origin: baseURL! },
+    data: {
+      sessionId: session.id,
+      status: "paused",
+      error: "Paused for review-model save check",
+    },
+  });
+  const resumeButton = composer.getByRole("button", {
+    name: "Resume",
+    exact: true,
+  });
+  await expect(resumeButton).toBeVisible();
+  let releaseResumePatch!: () => void;
+  let resumePatchSeen!: () => void;
+  const resumePatchPending = new Promise<void>((resolve) => {
+    resumePatchSeen = resolve;
+  });
+  const holdResumePatch = new Promise<void>((resolve) => {
+    releaseResumePatch = resolve;
+  });
+  let heldResume = false;
+  await page.route(sessionUrl, async (route) => {
+    if (route.request().method() === "PATCH" && !heldResume) {
+      heldResume = true;
+      resumePatchSeen();
+      await holdResumePatch;
+    }
+    await route.continue();
+  });
+  await sessionReview
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await resumePatchPending;
+  await expect(resumeButton).toBeDisabled();
+  releaseResumePatch();
+  await expect(resumeButton).toBeEnabled();
+  await page.unroute(sessionUrl);
+
+  // Releasing manual control from the Files panel is also gated while a review-model save is pending.
+  const takeControl = await request.post(
+    `/api/sessions/${session.id}/control`,
+    {
+      headers: { origin: baseURL! },
+    },
+  );
+  expect(takeControl.status()).toBe(200);
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  const filesRelease = page
+    .locator(".files-panel")
+    .getByRole("button", { name: "Release", exact: true });
+  await expect(filesRelease).toBeVisible();
+
+  let releaseFilesPatch!: () => void;
+  let filesPatchSeen!: () => void;
+  const filesPatchPending = new Promise<void>((resolve) => {
+    filesPatchSeen = resolve;
+  });
+  const holdFilesPatch = new Promise<void>((resolve) => {
+    releaseFilesPatch = resolve;
+  });
+  let heldFiles = false;
+  await page.route(sessionUrl, async (route) => {
+    if (route.request().method() === "PATCH" && !heldFiles) {
+      heldFiles = true;
+      filesPatchSeen();
+      await holdFilesPatch;
+    }
+    await route.continue();
+  });
+  await sessionReview
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("codex");
+  await filesPatchPending;
+  await expect(filesRelease).toBeDisabled();
+  releaseFilesPatch();
+  await expect(filesRelease).toBeEnabled();
+  await page.unroute(sessionUrl);
 });
 
 test("Enter sends chat while Shift+Enter and Ctrl+Enter insert newlines and composition does not send", async ({

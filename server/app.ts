@@ -735,6 +735,7 @@ export function createApp(
         sourceId: idSchema.optional(),
         prompt: z.string().trim().min(1).max(100_000),
         model: modelSchema.optional(),
+        reviewModel: modelSchema.optional(),
         readOnly: z.boolean().optional(),
         mode: z.enum(["plan", "build"]).optional(),
         requestId: z.string().min(1).max(100),
@@ -979,6 +980,7 @@ export function createApp(
     });
     return c.json(
       store.transaction(() => {
+        s = store.require("sessions", s.id);
         domain.checkpoint(s, checkpoint);
         if (checkpoint.revision !== env(s).revision) domain.invalidate(s);
         store.put("environments", { ...env(s), revision: checkpoint.revision });

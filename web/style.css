@@ -1148,6 +1148,26 @@ button.inbox-button.selected {
 .session-model .model-fields {
   flex: 1;
 }
+.session-model-groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
+  width: 100%;
+}
+.model-group h4 {
+  margin: 0 0 6px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.launcher-models {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.launcher-options + .launcher-models {
+  margin-top: 12px;
+}
 .session-model label {
   margin: 0;
   font-size: 10px;
@@ -3035,6 +3055,9 @@ dialog .inline + details {
   }
   .session-model {
     flex-wrap: wrap;
+  }
+  .session-model-groups {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 600px) {

@@ -106,6 +106,24 @@ export const migrations: Migration[] = [
         },
       });
   },
+  // 20: Independent review model is stored per project session like the coding
+  // model; existing non-Workspace sessions snapshot the current Settings review
+  // model so later Settings changes leave them as they were.
+  (store) => {
+    const settings = store.get("settings", "settings");
+    if (!settings?.review) return;
+    const workspaceProjects = new Set(
+      store
+        .all("projects")
+        .filter((p) => !!p.scope)
+        .map((p) => p.id),
+    );
+    rewrite(store, "sessions", (s) =>
+      s.reviewModel || workspaceProjects.has(String(s.projectId))
+        ? s
+        : { ...s, reviewModel: { ...settings.review } },
+    );
+  },
 ];
 
 /**

@@ -157,7 +157,7 @@ import {
   unreachable,
   UnreadableAnswer,
 } from "./ui.tsx";
-import { ModelFields, ModelSummary } from "./Models.tsx";
+import { ModelFields, ModelSummary, modelLabel } from "./Models.tsx";
 import {
   createRefresher,
   PartsFailed,
@@ -297,6 +297,7 @@ type NewSessionDraft = {
   prompt?: string;
   mode?: TurnMode;
   model?: Model;
+  reviewModel?: Model;
   projectId?: string;
   sourceId?: string;
 };
@@ -315,6 +316,7 @@ type LaunchRequest = {
   prompt: string;
   mode: TurnMode;
   model: Model;
+  reviewModel?: Model;
   sourceId?: string;
 };
 // Sessions the owner viewed, newest first, and the project they last used.
@@ -1120,7 +1122,11 @@ export default function App() {
       timer?: ReturnType<typeof setTimeout>;
       shown?: string;
     }>(undefined),
-    prefetchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+    prefetchTimer = useRef<ReturnType<typeof setTimeout>>(undefined),
+    pendingReviewModelRef = useRef<Record<string, Model>>({});
+  const [pendingReviewModels, setPendingReviewModels] = useState<
+    Record<string, Model>
+  >({});
   selectedRef.current = selected;
   /** Caches a loaded view and shows it if its session is open, unless a newer one is known. */
   function remember(next: SessionView) {
@@ -2104,9 +2110,26 @@ export default function App() {
   // The Workspace is pinned apart from the projects it acts on.
   const workspace = state?.projects.find((p) => p.scope);
   const projects = state?.projects.filter((p) => !p.scope) || [];
+  function saveReviewModel(sessionId: string, next: Model) {
+    pendingReviewModelRef.current = {
+      ...pendingReviewModelRef.current,
+      [sessionId]: next,
+    };
+    setPendingReviewModels(pendingReviewModelRef.current);
+    void action(async () => {
+      await api(`/sessions/${sessionId}`, "PATCH", { reviewModel: next });
+    }).finally(() => {
+      if (pendingReviewModelRef.current[sessionId] !== next) return;
+      const { [sessionId]: _, ...rest } = pendingReviewModelRef.current;
+      pendingReviewModelRef.current = rest;
+      setPendingReviewModels(rest);
+    });
+  }
   function mergeByKey(open: SessionView, project: Project) {
-    const { blocked } = mergeAvailability(open, project);
+    const savingReview = !!pendingReviewModelRef.current[open.session.id];
+    const { blocked } = mergeAvailability(open, project, savingReview);
     if (open.delivery?.mode === "merge_main" && canRetryDelivery(open)) {
+      if (savingReview) return setToast({ text: "Saving the review model" });
       setToast({
         text: `Retrying the merge to ${deliveryState(open, project).branch}…`,
       });
@@ -2174,6 +2197,7 @@ export default function App() {
             sourceId: b.sourceId,
             prompt: b.prompt,
             model: b.model,
+            ...(b.reviewModel && { reviewModel: b.reviewModel }),
             mode: b.mode,
             requestId: uuid(),
           }).then((s) => ({ sessionId: s.id }));
@@ -2795,6 +2819,10 @@ export default function App() {
               action={action}
               setup={() => openProject(project.id, "settings")}
               open={choose}
+              pendingReviewModel={pendingReviewModels[view.session.id]}
+              onChangeReviewModel={(next) =>
+                saveReviewModel(view.session.id, next)
+              }
               nav={<NavToggle open={navOpen} onOpen={() => setNavOpen(true)} />}
             />
           ) : (
@@ -3056,6 +3084,9 @@ function useNewSessionDraft(state: State, projectId?: string) {
     [chosenMode, setMode] = useState(draft.mode),
     [model, setModel] = useState(
       draft.model || state.settings.providers[state.settings.defaultProvider],
+    ),
+    [reviewModel, setReviewModel] = useState(
+      draft.reviewModel || state.settings.review,
     );
   const target = known(pid);
   const mode = chosenMode ?? defaultMode(!!target?.scope);
@@ -3079,12 +3110,13 @@ function useNewSessionDraft(state: State, projectId?: string) {
           prompt: text,
           mode: chosenMode,
           model,
+          reviewModel,
           projectId: pid,
           sourceId: chosenRepository,
         }),
       );
     } else localStorage.removeItem(draftKey);
-  }, [text, chosenMode, model, pid, chosenRepository]);
+  }, [text, chosenMode, model, reviewModel, pid, chosenRepository]);
   // Choosing a project makes it the one new work starts in next time too.
   function pick(id: string) {
     setPid(id);
@@ -3106,6 +3138,8 @@ function useNewSessionDraft(state: State, projectId?: string) {
     setMode,
     model,
     setModel,
+    reviewModel,
+    setReviewModel,
   };
 }
 type LaunchRow =
@@ -3144,6 +3178,8 @@ function Launcher({
     setMode,
     model,
     setModel,
+    reviewModel,
+    setReviewModel,
   } = useNewSessionDraft(state, projectId);
   const [modelOpen, setModelOpen] = useState(false),
     [busy, setBusy] = useState(false),
@@ -3220,6 +3256,7 @@ function Launcher({
         prompt: query,
         mode: chosenMode ?? defaultMode(!!project.scope),
         model,
+        reviewModel: project.scope ? undefined : reviewModel,
         sourceId: project.id === pid ? sourceId : undefined,
       });
     } finally {
@@ -3322,14 +3359,36 @@ function Launcher({
           onToggle={() => setModelOpen(!modelOpen)}
         />
       </div>
-      {modelOpen && (
-        <ModelFields
-          value={model}
-          onChange={setModel}
-          catalogs={state.harnesses}
-          defaults={state.settings.providers}
-        />
-      )}
+      {modelOpen &&
+        (target?.scope ? (
+          <ModelFields
+            value={model}
+            onChange={setModel}
+            catalogs={state.harnesses}
+            defaults={state.settings.providers}
+          />
+        ) : (
+          <div className="launcher-models">
+            <section className="model-group" aria-label="Coding model">
+              <h4>Coding</h4>
+              <ModelFields
+                value={model}
+                onChange={setModel}
+                catalogs={state.harnesses}
+                defaults={state.settings.providers}
+              />
+            </section>
+            <section className="model-group" aria-label="Review model">
+              <h4>Independent review</h4>
+              <ModelFields
+                value={reviewModel}
+                onChange={setReviewModel}
+                catalogs={state.harnesses}
+                defaults={state.settings.providers}
+              />
+            </section>
+          </div>
+        ))}
       <div
         className="switch-results"
         role="listbox"
@@ -3454,6 +3513,8 @@ function NewSession({
     setMode,
     model,
     setModel,
+    reviewModel,
+    setReviewModel,
   } = useNewSessionDraft(state, projectId);
   const [modelOpen, setModelOpen] = useState(false),
     [busy, setBusy] = useState(false);
@@ -3490,6 +3551,7 @@ function NewSession({
         prompt,
         mode,
         model,
+        reviewModel: target.scope ? undefined : reviewModel,
         sourceId,
       });
     } finally {
@@ -3547,14 +3609,36 @@ function NewSession({
                 </Select>
               </label>
             )}
-            {modelOpen && (
-              <ModelFields
-                value={model}
-                onChange={setModel}
-                catalogs={state.harnesses}
-                defaults={state.settings.providers}
-              />
-            )}
+            {modelOpen &&
+              (target?.scope ? (
+                <ModelFields
+                  value={model}
+                  onChange={setModel}
+                  catalogs={state.harnesses}
+                  defaults={state.settings.providers}
+                />
+              ) : (
+                <div className="launcher-models">
+                  <section className="model-group" aria-label="Coding model">
+                    <h4>Coding</h4>
+                    <ModelFields
+                      value={model}
+                      onChange={setModel}
+                      catalogs={state.harnesses}
+                      defaults={state.settings.providers}
+                    />
+                  </section>
+                  <section className="model-group" aria-label="Review model">
+                    <h4>Independent review</h4>
+                    <ModelFields
+                      value={reviewModel}
+                      onChange={setReviewModel}
+                      catalogs={state.harnesses}
+                      defaults={state.settings.providers}
+                    />
+                  </section>
+                </div>
+              ))}
           </div>
           <form className="composer" onSubmit={submit}>
             <div className="composer-input">
@@ -4948,6 +5032,10 @@ function SettingsDialog({
               ))}
               <section className="settings-group">
                 <h4>Independent review</h4>
+                <p className="hint">
+                  New sessions start with this review model. Existing sessions
+                  keep their selection.
+                </p>
                 <ModelFields
                   catalogs={state.harnesses}
                   value={settings.review}
@@ -5537,12 +5625,14 @@ function Composer({
   session: s,
   action,
   workspace = false,
+  reviewModelSaving = false,
   onAccepted,
   onSent,
 }: {
   session: Session;
   action: (fn: () => Promise<unknown>) => Promise<void>;
   workspace?: boolean;
+  reviewModelSaving?: boolean;
   /** The server took the message, which may already be showing or not yet. */
   onAccepted?: () => void;
   /** Takes focus on a phone once a message from the open composer is sent. */
@@ -5659,7 +5749,7 @@ function Composer({
   }, [memory, s.id]);
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!memory.draft.trim() || sending) return;
+    if (!memory.draft.trim() || sending || reviewModelSaving) return;
     setSending(true);
     const draft = memory.draft;
     const key = `pending-message:${s.id}`;
@@ -5861,6 +5951,7 @@ function Composer({
           ) : s.status === "paused" && s.writer !== "owner" && !s.archivedAt ? (
             <button
               type="button"
+              disabled={reviewModelSaving}
               onClick={() => void action(() => api(path + "/resume", "POST"))}
             >
               Resume
@@ -5868,7 +5959,7 @@ function Composer({
           ) : null}
           <button
             className="primary send"
-            disabled={!memory.draft.trim() || sending}
+            disabled={!memory.draft.trim() || sending || reviewModelSaving}
           >
             {s.activeExecutionId ? "Queue" : "Send"} <Icon icon={ArrowUp} />
           </button>
@@ -6036,6 +6127,8 @@ function Workbench({
   action,
   setup,
   open,
+  pendingReviewModel,
+  onChangeReviewModel,
   nav,
 }: {
   view: SessionView;
@@ -6045,6 +6138,8 @@ function Workbench({
   setup: () => void;
   /** Opens another session, such as the workspace session that sent a message. */
   open: (id: string) => void;
+  pendingReviewModel?: Model;
+  onChangeReviewModel: (next: Model) => void;
   nav: ReactNode;
 }) {
   const { session: s, environment: e } = view;
@@ -6061,6 +6156,9 @@ function Workbench({
   ].find((x) => x?.status === "paused" && x.retryAt)?.retryAt;
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
+  const sessionReview = s.reviewModel ?? state.settings.review;
+  const reviewModel = pendingReviewModel ?? sessionReview;
+  const reviewModelSaving = !!pendingReviewModel;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
       const { draft, mode, ...panels } = readMemory(
         s.id,
@@ -6366,6 +6464,10 @@ function Workbench({
               path={path}
               view={view}
               project={project}
+              reviewModel={sessionReview}
+              reviewModelSaving={reviewModelSaving}
+              catalogs={state.harnesses}
+              onChangeReviewModel={() => setModelOpen(true)}
               action={action}
             />
           )}
@@ -6439,6 +6541,10 @@ function Workbench({
                 path={path}
                 view={view}
                 project={project}
+                reviewModel={sessionReview}
+                reviewModelSaving={reviewModelSaving}
+                catalogs={state.harnesses}
+                onChangeReviewModel={() => setModelOpen(true)}
                 action={action}
               />
             )}
@@ -6447,12 +6553,35 @@ function Workbench({
       </header>
       {modelOpen && (
         <div className="session-model">
-          <ModelFields
-            value={model}
-            onChange={changeModel}
-            disabled={modelSaving || !!s.activeExecutionId}
-            catalogs={state.harnesses}
-          />
+          {isWorkspace ? (
+            <ModelFields
+              value={model}
+              onChange={changeModel}
+              disabled={modelSaving || !!s.activeExecutionId}
+              catalogs={state.harnesses}
+            />
+          ) : (
+            <div className="session-model-groups">
+              <section className="model-group" aria-label="Coding model">
+                <h4>Coding</h4>
+                <ModelFields
+                  value={model}
+                  onChange={changeModel}
+                  disabled={modelSaving || !!s.activeExecutionId}
+                  catalogs={state.harnesses}
+                />
+              </section>
+              <section className="model-group" aria-label="Review model">
+                <h4>Independent review</h4>
+                <ModelFields
+                  value={reviewModel}
+                  onChange={onChangeReviewModel}
+                  disabled={reviewModelSaving || !!s.activeExecutionId}
+                  catalogs={state.harnesses}
+                />
+              </section>
+            </div>
+          )}
         </div>
       )}
       {((s.status === "blocked" && !recovery.ownsFailure) ||
@@ -6469,6 +6598,7 @@ function Workbench({
           </span>
           {s.status === "blocked" && (
             <button
+              disabled={reviewModelSaving}
               onClick={() => void action(() => api(path + "/resume", "POST"))}
             >
               Retry turn
@@ -6773,6 +6903,7 @@ function Workbench({
               view={view}
               delivery={view.delivery}
               project={project}
+              reviewModelSaving={reviewModelSaving}
               action={action}
             />
           )}
@@ -6780,6 +6911,7 @@ function Workbench({
             session={s}
             action={action}
             workspace={isWorkspace}
+            reviewModelSaving={reviewModelSaving}
             onAccepted={() => {
               // Sending returns to the newest message from wherever the
               // owner was reading, and stays with it as the message arrives.
@@ -7195,6 +7327,7 @@ function Workbench({
                   memory={memory}
                   update={update}
                   action={action}
+                  reviewModelSaving={reviewModelSaving}
                 />
               )}
               {panel === "terminal" && (
@@ -7204,6 +7337,7 @@ function Workbench({
                       <div className="panel-toolbar">
                         <span>Manual control · persistent shell</span>
                         <button
+                          disabled={reviewModelSaving}
                           onClick={() =>
                             void action(() => api(path + "/control", "DELETE"))
                           }
@@ -8279,12 +8413,14 @@ function StoppedDelivery({
   view,
   delivery: d,
   project,
+  reviewModelSaving = false,
   action,
 }: {
   path: string;
   view: SessionView;
   delivery: Delivery;
   project: Project;
+  reviewModelSaving?: boolean;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const s = view.session,
@@ -8322,7 +8458,9 @@ function StoppedDelivery({
           {recovery.interrupted && (
             <button
               type="button"
-              disabled={!!s.writer || !!s.activeExecutionId}
+              disabled={
+                !!s.writer || !!s.activeExecutionId || reviewModelSaving
+              }
               title="Continue the interrupted delivery step"
               onClick={() => void action(() => api(path + "/resume", "POST"))}
             >
@@ -8349,7 +8487,7 @@ function StoppedDelivery({
             <button
               type="button"
               className="primary"
-              disabled={!canRetryDelivery(view)}
+              disabled={!canRetryDelivery(view) || reviewModelSaving}
               title={
                 merge
                   ? `Integrate ${branch} again and retry the merge (${mergeKey})`
@@ -8472,11 +8610,19 @@ function ReviewActions({
   path,
   view,
   project,
+  reviewModel,
+  reviewModelSaving,
+  catalogs,
+  onChangeReviewModel,
   action,
 }: {
   path: string;
   view: SessionView;
   project: Project;
+  reviewModel: Model;
+  reviewModelSaving: boolean;
+  catalogs: HarnessCatalog[];
+  onChangeReviewModel: () => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const s = view.session;
@@ -8491,6 +8637,7 @@ function ReviewActions({
   return (
     <>
       <button
+        disabled={reviewModelSaving}
         onClick={(event) =>
           run(event, () =>
             api(path + "/messages", "POST", {
@@ -8504,7 +8651,7 @@ function ReviewActions({
         Review this
       </button>
       <button
-        disabled={s.readOnly || busy}
+        disabled={s.readOnly || busy || reviewModelSaving}
         onClick={(event) =>
           run(event, () =>
             api(path + "/review-fix", "POST", { requestId: uuid() }),
@@ -8514,10 +8661,19 @@ function ReviewActions({
         Review and fix
       </button>
       <button
-        disabled={delivering || s.readOnly}
+        disabled={delivering || s.readOnly || reviewModelSaving}
         onClick={(event) => run(event, () => api(path + "/delivery", "POST"))}
       >
         Open a draft PR
+      </button>
+      <button
+        disabled={!!s.activeExecutionId}
+        onClick={(event) => {
+          closeMenu(event);
+          onChangeReviewModel();
+        }}
+      >
+        Review model: {modelLabel(reviewModel, catalogs)}
       </button>
       <p>
         Review and fix allows one repair and verifies the result. It does not
@@ -8531,7 +8687,11 @@ function ReviewActions({
 const archiveBlocked =
   "Stop the running turn and release control before archiving";
 /** Whether the session can merge to its base branch now, and if not, why. */
-function mergeAvailability(view: SessionView, project: Project) {
+function mergeAvailability(
+  view: SessionView,
+  project: Project,
+  reviewModelSaving = false,
+) {
   const s = view.session;
   const { branch, busy, delivering } = deliveryState(view, project);
   const recovery = deliveryRecovery(view);
@@ -8539,13 +8699,15 @@ function mergeAvailability(view: SessionView, project: Project) {
     ? "The session is locked read-only"
     : !s.sourceId
       ? "The session has no repository"
-      : mergedToMain(view) === "current"
-        ? `Already on ${branch}; make new changes to merge again`
-        : delivering
-          ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it above the message box" : recovery.stopped ? "retry it above the message box" : "wait for it to finish"}`
-          : busy
-            ? "Merging waits until the running turn finishes"
-            : undefined;
+      : reviewModelSaving
+        ? "Saving the review model"
+        : mergedToMain(view) === "current"
+          ? `Already on ${branch}; make new changes to merge again`
+          : delivering
+            ? `The requested ${view.delivery!.mode === "merge_main" ? "merge" : "delivery"} is ${view.delivery!.status.replaceAll("_", " ")}; ${recovery.cancellable ? "resume, retry or cancel it above the message box" : recovery.stopped ? "retry it above the message box" : "wait for it to finish"}`
+            : busy
+              ? "Merging waits until the running turn finishes"
+              : undefined;
   return {
     blocked,
     title:
@@ -8557,15 +8719,23 @@ function DeliveryActions({
   path,
   view,
   project,
+  reviewModel,
+  reviewModelSaving,
+  catalogs,
+  onChangeReviewModel,
   action,
 }: {
   path: string;
   view: SessionView;
   project: Project;
+  reviewModel: Model;
+  reviewModelSaving: boolean;
+  catalogs: HarnessCatalog[];
+  onChangeReviewModel: () => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const { branch } = deliveryState(view, project);
-  const merge = mergeAvailability(view, project);
+  const merge = mergeAvailability(view, project, reviewModelSaving);
   return (
     <div className="delivery-actions">
       <PopoverMenu
@@ -8581,6 +8751,10 @@ function DeliveryActions({
           path={path}
           view={view}
           project={project}
+          reviewModel={reviewModel}
+          reviewModelSaving={reviewModelSaving}
+          catalogs={catalogs}
+          onChangeReviewModel={onChangeReviewModel}
           action={action}
         />
       </PopoverMenu>
@@ -9086,6 +9260,7 @@ function Files({
   memory,
   update,
   action,
+  reviewModelSaving = false,
 }: {
   path: string;
   session: Session;
@@ -9094,6 +9269,7 @@ function Files({
   memory: WorkbenchMemory;
   update: (v: Partial<WorkbenchMemory>) => void;
   action: (fn: () => Promise<unknown>) => Promise<void>;
+  reviewModelSaving?: boolean;
 }) {
   const [files, setFiles] = useState<string[]>([]),
     [file, setFile] = useState<{
@@ -9175,6 +9351,7 @@ function Files({
         </button>
         {s.writer === "owner" ? (
           <button
+            disabled={reviewModelSaving}
             onClick={() => void action(() => api(path + "/control", "DELETE"))}
           >
             Release

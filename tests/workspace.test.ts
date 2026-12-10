@@ -3895,3 +3895,45 @@ test("one approvals inbox lists Workspace proposals and agent batches, newest fi
     409,
   );
 });
+
+test("Workspace create_session and update_session support reviewModel with undo", async (t) => {
+  const { turn, project, store, request } = setup(t);
+  const { job, act } = turn("Change review model");
+  const initialReview = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "high" as const,
+  };
+  const updatedReview = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "medium" as const,
+  };
+  const created = await act("create_session", {
+    projectId: project.id,
+    prompt: "Audit with custom reviewer",
+    reviewModel: initialReview,
+  });
+  assert.equal(created.status, 200);
+  const sid = created.body.sessionId as string;
+  assert.deepEqual(store.require("sessions", sid).reviewModel, initialReview);
+
+  const read = await act("session", { sessionId: sid });
+  assert.equal(read.status, 200);
+  assert.deepEqual(read.body.session.reviewModel, initialReview);
+
+  const changed = await act("update_session", {
+    sessionId: sid,
+    reviewModel: updatedReview,
+  });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(store.require("sessions", sid).reviewModel, updatedReview);
+
+  const [action] = store
+    .list("actions", { executionId: job.execution.id })
+    .filter((a) => a.title.includes("review model"));
+  assert.ok(action);
+  const undone = await request(`/api/actions/${action.id}/undo`, "POST");
+  assert.equal(undone.status, 200);
+  assert.deepEqual(store.require("sessions", sid).reviewModel, initialReview);
+});

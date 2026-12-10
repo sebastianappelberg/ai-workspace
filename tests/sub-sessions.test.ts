@@ -525,3 +525,35 @@ test("folding a session hides its subtree and keeps what it hides on its row", (
   // Folding a session without sub-sessions changes nothing.
   assert.deepEqual(shown(["c"]), ["a:3", "b1:1", "d1:0", "b2:0", "c:0"]);
 });
+
+test("sub-sessions inherit the parent review model unless overridden", (t) => {
+  const f = setup(t);
+  const parentReview = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "medium" as const,
+  };
+  const explicitReview = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "high" as const,
+  };
+  f.store.put("sessions", {
+    ...f.store.require("sessions", f.parent.id),
+    reviewModel: parentReview,
+  });
+  const turn = f.claim(f.parent.id);
+  const inherited = f.call(turn, "start", { prompt: "Inherit review model" });
+  const child = f.store.require("sessions", String(inherited.result.sessionId));
+  assert.deepEqual(child.reviewModel, parentReview);
+
+  const overridden = f.call(turn, "start", {
+    prompt: "Override review model",
+    reviewModel: explicitReview,
+  });
+  const child2 = f.store.require(
+    "sessions",
+    String(overridden.result.sessionId),
+  );
+  assert.deepEqual(child2.reviewModel, explicitReview);
+});

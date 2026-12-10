@@ -1422,9 +1422,9 @@ test("a run paused by a provider limit resumes on the model configured since", (
     model: "opus",
     effort: "high" as const,
   };
-  store.put("settings", {
-    ...store.require("settings", "settings"),
-    review: claude,
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: claude,
   });
   domain.resume(session.id, "local-owner");
   const resumed = domain.claim()!;
@@ -1817,4 +1817,623 @@ test("every review meets the full bar, and stored verdicts stay valid, identifie
     .find((a) => a.kind === "review")!;
   const stored = JSON.parse(artifact.content);
   assert.equal(stored.prior[0].why, "it was only password=[redacted]");
+});
+
+test("each project session snapshots its review model and runs independent reviews on it", (t) => {
+  const { domain, store, project, session } = setup(t);
+  const initialReview = store.require("settings", "settings").review;
+  assert.deepEqual(session.reviewModel, initialReview);
+
+  // Changing Settings later does not change an existing session's review model.
+  const other = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "medium" as const,
+  };
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    review: other,
+  });
+  finish(domain, domain.claim()!);
+  domain.message(session.id, "local-owner", {
+    content: "Review this change independently.",
+    attachments: [],
+    intent: "review",
+    requestId: "review-initial",
+  });
+  const firstReview = domain.claim()!;
+  assert.equal(firstReview.execution.kind, "review");
+  assert.equal(firstReview.execution.harness, initialReview.harness);
+  assert.equal(firstReview.execution.model, initialReview.model);
+  finish(domain, firstReview, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  // Updating the session's reviewModel changes subsequent reviews on that session.
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: other,
+  });
+  domain.requestDelivery(session.id, "local-owner");
+  const deliveryReview = domain.claim()!;
+  assert.equal(deliveryReview.execution.kind, "review");
+  assert.equal(deliveryReview.execution.harness, other.harness);
+  assert.equal(deliveryReview.execution.model, other.model);
+  assert.equal(deliveryReview.execution.effort, other.effort);
+
+  // A new session can pick an explicit reviewModel; Workspace sessions omit and reject it.
+  const explicit = {
+    harness: "antigravity" as const,
+    model: "gemini-pro-orchestrator-neon",
+  };
+  const custom = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Check custom review model",
+    reviewModel: explicit,
+    requestId: "custom-review-session",
+  });
+  assert.deepEqual(custom.reviewModel, explicit);
+  const workspace = domain.workspace("local-owner");
+  const wsSession = domain.createSession("local-owner", {
+    projectId: workspace.id,
+    prompt: "Workspace turn",
+    requestId: "ws-no-review",
+  });
+  assert.equal(wsSession.reviewModel, undefined);
+  assert.throws(
+    () =>
+      domain.createSession("local-owner", {
+        projectId: workspace.id,
+        prompt: "Workspace turn with reviewModel",
+        reviewModel: other,
+        requestId: "ws-bad-review",
+      }),
+    /Workspace sessions do not run independent reviews/,
+  );
+});
+
+test("review provider chosen before its catalog loads waits within that provider and persists once resolved", (t) => {
+  const { domain, store, project, session } = setup(t);
+  finish(domain, domain.claim()!);
+
+  // Global Settings review uses Codex; Antigravity has no catalog/model yet.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: { harness: "antigravity", model: "", effort: "high" },
+    },
+    review: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+  });
+
+  // Queueing a review stays on Antigravity (empty model) and stays queued rather
+  // than falling back to Codex or a later Settings review provider.
+  domain.message(session.id, "local-owner", {
+    content: "Review on Antigravity once ready.",
+    attachments: [],
+    intent: "review",
+    requestId: "review-awaiting-catalog",
+  });
+  assert.equal(domain.claim(), null);
+
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    review: { harness: "claude", model: "claude-opus-4-6", effort: "high" },
+  });
+  assert.equal(domain.claim(), null);
+
+  // Once Antigravity's catalog arrives, the queued review claims on Antigravity
+  // and persists the resolved choice on the session.
+  store.put("harnesses", {
+    ...entity("antigravity"),
+    harness: "antigravity",
+    version: "1.5.28",
+    checkedAt: new Date().toISOString(),
+    models: [
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        efforts: ["low", "medium", "high"],
+      },
+      {
+        id: "gemini-4-flash",
+        name: "Gemini 4 Flash",
+        efforts: ["low", "medium"],
+      },
+    ],
+  });
+  domain.applyCatalogDefaults();
+  const claimed = domain.claim()!;
+  assert.equal(claimed.execution.kind, "review");
+  assert.equal(claimed.execution.harness, "antigravity");
+  assert.equal(claimed.execution.model, "gemini-4-neon");
+  assert.equal(claimed.execution.effort, "high");
+  assert.deepEqual(store.require("sessions", session.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+  });
+  finish(domain, claimed, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  // Later Settings changes to Antigravity or global review do not move this session.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-flash",
+        effort: "medium",
+      },
+    },
+    review: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+  });
+  domain.message(session.id, "local-owner", {
+    content: "Second review keeps resolved model.",
+    attachments: [],
+    intent: "review",
+    requestId: "review-persisted",
+  });
+  const second = domain.claim()!;
+  assert.equal(second.execution.harness, "antigravity");
+  assert.equal(second.execution.model, "gemini-4-neon");
+  finish(domain, second, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  // Enqueueing when the provider already has a default resolves and persists immediately.
+  const ready = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Check enqueue resolution",
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+    requestId: "enqueue-resolve-session",
+  });
+  finish(domain, domain.claim()!);
+  domain.message(ready.id, "local-owner", {
+    content: "Review with already-loaded provider default.",
+    attachments: [],
+    intent: "review",
+    requestId: "review-enqueue-resolve",
+  });
+  assert.deepEqual(store.require("sessions", ready.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-flash",
+    effort: "medium",
+  });
+  const third = domain.claim()!;
+  assert.equal(third.execution.harness, "antigravity");
+  assert.equal(third.execution.model, "gemini-4-flash");
+  finish(domain, third, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  // Rate-limited review requeued after switching to an unloaded provider also waits
+  // within that provider instead of re-running on the old or Settings provider.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      claude: { harness: "claude", model: "", effort: "high" },
+    },
+  });
+  store.put("sessions", {
+    ...store.require("sessions", ready.id),
+    reviewModel: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+  });
+  domain.message(ready.id, "local-owner", {
+    content: "Review that hits a limit.",
+    attachments: [],
+    intent: "review",
+    requestId: "review-rate-limit",
+  });
+  const limited = domain.claim()!;
+  finish(domain, limited, {
+    status: "paused",
+    retryAt: new Date(Date.now() - 1000).toISOString(),
+  });
+  store.put("sessions", {
+    ...store.require("sessions", ready.id),
+    reviewModel: { harness: "claude", model: "", effort: "high" },
+  });
+  assert.equal(domain.claim(), null);
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      claude: { harness: "claude", model: "claude-opus-4-6", effort: "high" },
+    },
+  });
+  const resumed = domain.claim()!;
+  assert.equal(resumed.execution.harness, "claude");
+  assert.equal(resumed.execution.model, "claude-opus-4-6");
+  assert.deepEqual(store.require("sessions", ready.id).reviewModel, {
+    harness: "claude",
+    model: "claude-opus-4-6",
+    effort: "high",
+  });
+});
+
+test("draft PR, retry, and resume preserve resolved reviewModel, keep coding resume on base behavior, and avoid stale claim overwrite", (t) => {
+  const { domain, store, project, session } = setup(t);
+  finish(domain, domain.claim()!);
+
+  // Configure Antigravity with a loaded default and Codex with an explicit model.
+  store.put("harnesses", {
+    ...entity("antigravity"),
+    harness: "antigravity",
+    version: "1.5.28",
+    checkedAt: new Date().toISOString(),
+    models: [
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        efforts: ["low", "medium", "high"],
+      },
+      {
+        id: "gemini-4-flash",
+        name: "Gemini 4 Flash",
+        efforts: ["low", "medium"],
+      },
+    ],
+  });
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+      },
+    },
+  });
+
+  // F1 (requestDelivery): draft PR with provider-only reviewModel preserves the resolved
+  // model across touch(s) at the end of requestDelivery.
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+  });
+  const d = domain.requestDelivery(session.id, "local-owner");
+  assert.deepEqual(store.require("sessions", session.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+  });
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-flash",
+        effort: "medium",
+      },
+    },
+  });
+  spendAutomaticRetry(store, d.id);
+  const firstDeliveryReview = domain.claim()!;
+  assert.equal(firstDeliveryReview.execution.harness, "antigravity");
+  assert.equal(firstDeliveryReview.execution.model, "gemini-4-neon");
+  // Fail the review so the delivery becomes blocked for retryDeliveryReview, then test F1 on retry.
+  finish(domain, firstDeliveryReview, { status: "failed", error: "Crashed" });
+  assert.equal(store.require("deliveries", d.id).status, "blocked");
+
+  // F1 (retryDeliveryReview): retrying the blocked draft PR with a provider-only reviewModel
+  // persists the resolved model on the session without touch(s) overwriting it.
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+  });
+  domain.retryDeliveryReview(session.id, "local-owner", "retry-preserve");
+  assert.deepEqual(store.require("sessions", session.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-flash",
+    effort: "medium",
+  });
+  const retriedReview = domain.claim()!;
+  assert.equal(retriedReview.execution.model, "gemini-4-flash");
+  finish(domain, retriedReview, {
+    review: { passed: true, findings: [], items: [] },
+    pr: { number: 42, url: "https://github.com/org/repo/pull/42" },
+  });
+
+  // F1 (resumeLimited, resume, releaseControl): rate-limited review switched to a
+  // provider-only reviewModel preserves the resolved choice across session status updates.
+  const past = new Date(Date.now() - 1000).toISOString();
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const checkResumePersistence = (
+    name: string,
+    expectedModel: string,
+    trigger: (s: ReturnType<typeof domain.createSession>) => void,
+  ) => {
+    const s = domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: `Check ${name}`,
+      reviewModel: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      requestId: `session-${name}`,
+    });
+    finish(domain, domain.claim()!);
+    domain.message(s.id, "local-owner", {
+      content: "Review before limit.",
+      attachments: [],
+      intent: "review",
+      requestId: `rev-${name}`,
+    });
+    const job = domain.claim()!;
+    finish(domain, job, {
+      status: "paused",
+      retryAt: name === "resumeLimited" ? past : future,
+    });
+    store.put("settings", {
+      ...store.require("settings", "settings"),
+      providers: {
+        ...store.require("settings", "settings").providers,
+        antigravity: {
+          harness: "antigravity",
+          model: expectedModel,
+          effort: "medium",
+        },
+      },
+    });
+    store.put("sessions", {
+      ...store.require("sessions", s.id),
+      reviewModel: { harness: "antigravity", model: "", effort: "high" },
+    });
+    trigger(s);
+    assert.deepEqual(
+      store.require("sessions", s.id).reviewModel,
+      {
+        harness: "antigravity",
+        model: expectedModel,
+        effort: "medium",
+      },
+      name,
+    );
+    finish(domain, domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
+  };
+  checkResumePersistence("resumeLimited", "gemini-4-neon", () => {
+    domain.resumeLimited();
+  });
+  checkResumePersistence("resume", "gemini-4-flash", (s) => {
+    domain.resume(s.id, "local-owner");
+  });
+  checkResumePersistence("releaseControl", "gemini-4-neon", (s) => {
+    domain.interrupt(s.id, "local-owner", true);
+    store.put("executions", {
+      ...store.all("executions", { sessionId: s.id }).at(-1)!,
+      retryAt: past,
+    });
+    domain.releaseControl(s.id, "local-owner");
+  });
+
+  // F5: A rate-limited coding turn paused on Codex stays on Codex when session.model
+  // switches to a provider whose model ID is still empty, rather than getting stuck queued.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      claude: { harness: "claude", model: "", effort: "high" },
+    },
+  });
+  const coding = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Coding turn hits limit",
+    model: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+    requestId: "coding-rate-limit",
+  });
+  const limitedCoding = domain.claim()!;
+  finish(domain, limitedCoding, { status: "paused", retryAt: past });
+  store.put("sessions", {
+    ...store.require("sessions", coding.id),
+    model: { harness: "claude", model: "", effort: "high" },
+  });
+  const resumedCoding = domain.claim()!;
+  assert.equal(resumedCoding.execution.id, limitedCoding.execution.id);
+  assert.equal(resumedCoding.execution.harness, "codex");
+  assert.equal(resumedCoding.execution.model, "gpt-6.2-sol");
+  finish(domain, resumedCoding);
+
+  // F6: Claiming an older queued review with a concrete model ID never overwrites
+  // a newer provider-only reviewModel selection for the same provider.
+  const newer = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Hold queue while selecting provider",
+    reviewModel: {
+      harness: "antigravity",
+      model: "gemini-4-neon",
+      effort: "high",
+    },
+    requestId: "f6-session",
+  });
+  // Take manual control so the queued review waits behind handoff while reviewModel updates.
+  const activeTurn = domain.claim()!;
+  domain.message(newer.id, "local-owner", {
+    content: "Older review queued on Neon.",
+    attachments: [],
+    intent: "review",
+    requestId: "f6-older-review",
+  });
+  finish(domain, activeTurn);
+  domain.interrupt(newer.id, "local-owner", true);
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-flash",
+        effort: "medium",
+      },
+    },
+  });
+  store.put("sessions", {
+    ...store.require("sessions", newer.id),
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+  });
+  domain.releaseControl(newer.id, "local-owner");
+  const olderClaimed = domain.claim()!;
+  assert.equal(olderClaimed.execution.model, "gemini-4-neon");
+  assert.deepEqual(store.require("sessions", newer.id).reviewModel, {
+    harness: "antigravity",
+    model: "",
+    effort: "high",
+  });
+  finish(domain, olderClaimed, {
+    review: { passed: true, findings: [], items: [] },
+  });
+  domain.message(newer.id, "local-owner", {
+    content: "Newer review resolves owner's provider-only choice.",
+    attachments: [],
+    intent: "review",
+    requestId: "f6-newer-review",
+  });
+  const newerClaimed = domain.claim()!;
+  assert.equal(newerClaimed.execution.model, "gemini-4-flash");
+  assert.deepEqual(store.require("sessions", newer.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-flash",
+    effort: "medium",
+  });
+  finish(domain, newerClaimed, {
+    review: { passed: true, findings: [], items: [] },
+  });
+});
+
+test("queued empty-model reviews resolve from current session reviewModel without shifting on Settings changes or blocking behind unavailable providers", (t) => {
+  const { domain, store, project, session } = setup(t);
+  finish(domain, domain.claim()!);
+
+  // Case A: Two reviews queued before the catalog arrives resolve consistently to the
+  // session's persisted model even if Settings changes before the second review claims.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: { harness: "antigravity", model: "", effort: "high" },
+    },
+    review: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+  });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+  });
+  domain.message(session.id, "local-owner", {
+    content: "First review queued before catalog.",
+    attachments: [],
+    intent: "review",
+    requestId: "f7-case-a-1",
+  });
+  domain.message(session.id, "local-owner", {
+    content: "Second review queued before catalog.",
+    attachments: [],
+    intent: "review",
+    requestId: "f7-case-a-2",
+  });
+  assert.equal(domain.claim(), null);
+
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+      },
+    },
+  });
+  const firstClaim = domain.claim()!;
+  assert.equal(firstClaim.execution.harness, "antigravity");
+  assert.equal(firstClaim.execution.model, "gemini-4-neon");
+  assert.equal(firstClaim.execution.effort, "high");
+  assert.deepEqual(store.require("sessions", session.id).reviewModel, {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+  });
+  finish(domain, firstClaim, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: {
+        harness: "antigravity",
+        model: "gemini-4-flash",
+        effort: "medium",
+      },
+    },
+  });
+  const secondClaim = domain.claim()!;
+  assert.equal(secondClaim.execution.harness, "antigravity");
+  assert.equal(secondClaim.execution.model, "gemini-4-neon");
+  assert.equal(secondClaim.execution.effort, "high");
+  finish(domain, secondClaim, {
+    review: { passed: true, findings: [], items: [] },
+  });
+
+  // Case B: An unavailable provider with an empty model ID stops holding the queue once
+  // the owner updates session.reviewModel to a working provider/model.
+  store.put("settings", {
+    ...store.require("settings", "settings"),
+    providers: {
+      ...store.require("settings", "settings").providers,
+      antigravity: { harness: "antigravity", model: "", effort: "high" },
+    },
+  });
+  const blocked = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Switch away from unavailable review provider",
+    reviewModel: { harness: "antigravity", model: "", effort: "high" },
+    requestId: "f7-case-b-session",
+  });
+  finish(domain, domain.claim()!);
+  domain.message(blocked.id, "local-owner", {
+    content: "First review queued on unavailable provider.",
+    attachments: [],
+    intent: "review",
+    requestId: "f7-case-b-1",
+  });
+  assert.equal(domain.claim(), null);
+
+  const chosen = {
+    harness: "codex" as const,
+    model: "gpt-6.2-sol",
+    effort: "high" as const,
+  };
+  store.put("sessions", {
+    ...store.require("sessions", blocked.id),
+    reviewModel: chosen,
+  });
+  domain.message(blocked.id, "local-owner", {
+    content: "Second review queued after selecting Codex.",
+    attachments: [],
+    intent: "review",
+    requestId: "f7-case-b-2",
+  });
+  const unblockedFirst = domain.claim()!;
+  assert.equal(unblockedFirst.execution.harness, "codex");
+  assert.equal(unblockedFirst.execution.model, "gpt-6.2-sol");
+  assert.equal(unblockedFirst.execution.effort, "high");
+  finish(domain, unblockedFirst, {
+    review: { passed: true, findings: [], items: [] },
+  });
+  const unblockedSecond = domain.claim()!;
+  assert.equal(unblockedSecond.execution.harness, "codex");
+  assert.equal(unblockedSecond.execution.model, "gpt-6.2-sol");
+  assert.equal(unblockedSecond.execution.effort, "high");
+  finish(domain, unblockedSecond, {
+    review: { passed: true, findings: [], items: [] },
+  });
 });
