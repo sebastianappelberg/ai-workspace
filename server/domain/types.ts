@@ -1,12 +1,18 @@
 import type { UntrustedPart } from "../../shared/signals.ts";
 import type {
+  ActivityKind,
   Artifact,
   CheckpointUpdate,
+  Delivery,
+  ExecutionContext,
   Message,
   Model,
   Origin,
+  ReviewVerdict,
+  TokenUsage,
   TurnMode,
 } from "../../shared/types.ts";
+import type { PublicationUpdate } from "../delivery-machine.ts";
 import type { entity } from "../store.ts";
 
 /** What the Workspace's ask does for a run without a project of its own. */
@@ -82,4 +88,37 @@ export interface CheckpointInput {
   executionId?: string;
   baseRevision?: string;
   update?: CheckpointUpdate;
+}
+
+export interface ActivityInput {
+  kind: ActivityKind;
+  title: string;
+  detail?: string;
+}
+
+export interface CompleteResult {
+  status: "succeeded" | "failed" | "paused";
+  output: string;
+  sessionId?: string;
+  actualModel?: string;
+  error?: string;
+  retryAt?: string;
+  resetAt?: string;
+  revision?: string;
+  differs?: boolean;
+  review?: ReviewVerdict;
+  question?: boolean;
+  mainRevision?: string;
+  conflictPaths?: string[];
+  reusedReviewId?: string;
+  usage?: TokenUsage;
+  context?: ExecutionContext;
+}
+
+export type DeliveryUpdateInput = PublicationUpdate & Partial<Delivery>;
+
+export interface DeliveryFeedbackInput {
+  content: string;
+  checks?: Delivery["checks"];
+  at?: string;
 }

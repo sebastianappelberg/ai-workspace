@@ -1,0 +1,380 @@
+import type { Execution, Job, Session } from "../../shared/types.ts";
+import { effectiveOrigin, may } from "../authority.ts";
+import { grantLease, leaseExpired, releasedLease } from "../leases.ts";
+import type { Operations } from "../operations.ts";
+import { turnStateSchema, type Work } from "../protocol.ts";
+import type { createRepositoryOperations } from "../repository-operations.ts";
+import { fill as withSnippets } from "../snippets.ts";
+import { now, type Store } from "../store.ts";
+import type { Conversation } from "./conversation.ts";
+import type { Deliveries } from "./deliveries.ts";
+import type { EnvironmentDomain } from "./environment.ts";
+import {
+  lastFinished,
+  lastMerge,
+  latestCi,
+  openDelivery,
+  openDeliveryStatuses,
+  pendingDelivery,
+  publicExecution,
+  turnOf,
+} from "./helpers.ts";
+import type { Models } from "./models.ts";
+import type { Reports } from "./reports.ts";
+import type { Turns } from "./turns.ts";
+
+export interface SchedulerDeps {
+  models: Pick<
+    Models,
+    "resolveModel" | "reviewModel" | "persistResolvedReviewModel"
+  >;
+  environment: Pick<EnvironmentDomain, "followFor">;
+  reports: Pick<Reports, "awaitedTurn">;
+  conversation: Pick<Conversation, "conversation">;
+  deliveries: Pick<
+    Deliveries,
+    | "reconcileDeliveries"
+    | "interruptedDelivery"
+    | "stopUnauthorized"
+    | "invalidate"
+  >;
+  turns: Pick<Turns, "requeue">;
+  operations: Pick<Operations, "open" | "claim" | "recover">;
+  repositoryCreations: Pick<
+    ReturnType<typeof createRepositoryOperations>,
+    "claim" | "recover"
+  >;
+}
+
+export function createScheduler(store: Store, deps: SchedulerDeps) {
+  /**
+   * The next work for the worker: an owner's environment operation first, then
+   * the next turn within capacity, spread across projects.
+   */
+  function claimWork(): Work | null {
+    return store.transaction(() => {
+      recover();
+      const repository = deps.repositoryCreations.claim();
+      if (repository) return { kind: "repository" as const, job: repository };
+      const operation = deps.operations.claim();
+      if (operation) return { kind: "operation" as const, job: operation };
+      const job = claim();
+      return job ? { kind: "turn" as const, job } : null;
+    });
+  }
+
+  /** The next turn within capacity, spread across projects. */
+  function claim(): Job | null {
+    return store.transaction(() => {
+      recover();
+      resumeLimited();
+      return claimTurn();
+    });
+  }
+
+  function claimTurn(): Job | null {
+    const running = store.list("executions", {
+      status: "running",
+      limit: 500,
+    });
+    if (running.length >= store.require("settings", "settings").capacity)
+      return null;
+    const load = new Map<string, number>();
+    for (const e of running)
+      load.set(e.projectId, (load.get(e.projectId) || 0) + 1);
+    const queue = store
+      .all("executions", { status: "queued" })
+      .sort(
+        (a, b) =>
+          (load.get(a.projectId) || 0) - (load.get(b.projectId) || 0) ||
+          a.createdAt.localeCompare(b.createdAt),
+      );
+    // Sessions whose next turn has no model yet keep their order until
+    // the worker's catalog or Settings supplies one.
+    const awaitingModel = new Set<string>();
+    for (let e of queue) {
+      let s = store.require("sessions", e.sessionId);
+      const resolved = deps.models.resolveModel(
+        e.kind === "review" && !e.model.trim() ? deps.models.reviewModel(s) : e,
+        e.kind,
+      );
+      if (awaitingModel.has(s.id) || !resolved.model.trim()) {
+        awaitingModel.add(s.id);
+        continue;
+      }
+      if (
+        s.writer ||
+        s.activeExecutionId ||
+        // A turn starts once the owner's environment operation has finished.
+        deps.operations.open(s.id) ||
+        s.status === "paused" ||
+        s.status === "blocked" ||
+        s.archivedAt ||
+        store.require("projects", s.projectId).archivedAt
+      )
+        continue;
+      // A queued edit starts only while whoever asked may still edit: the
+      // read-only lock, or an automation lowered or disabled since it queued.
+      const held = !e.editable
+        ? undefined
+        : s.readOnly
+          ? "Read-only lock prevents this queued edit"
+          : may(e, effectiveOrigin(store, e.origin), "edit");
+      if (held && held !== true) {
+        store.put("executions", { ...e, status: "paused", error: held });
+        store.put("sessions", { ...s, status: "paused" });
+        store.event("execution.paused", { id: e.id }, s.projectId, s.id);
+        // A delivery step that never ran ends its cycle here.
+        const asked = e.deliveryId
+          ? store.get("deliveries", e.deliveryId)
+          : undefined;
+        if (asked) deps.deliveries.stopUnauthorized(asked, true);
+        continue;
+      }
+      if (e.editable) deps.deliveries.invalidate(s);
+      const { harness, model, effort } = resolved;
+      if (e.kind === "review" && !e.model.trim())
+        s = deps.models.persistResolvedReviewModel(s, resolved);
+      e = {
+        ...e,
+        harness,
+        model,
+        effort,
+        status: "running",
+        attempt: e.attempt + 1,
+        ...grantLease(),
+        ranAt: now(),
+        progress: "Preparing session",
+      };
+      store.put("executions", e);
+      const asked = store.get("messages", e.messageId);
+      // The job carries the claimed session so delivery checks see the agent writer.
+      s = store.put("sessions", {
+        ...s,
+        status: "working",
+        writer: "agent",
+        activeExecutionId: e.id,
+        reportTurn: asked?.origin?.kind === "report" || undefined,
+        toParent: deps.reports.awaitedTurn(s, e, asked),
+      });
+      store.event("execution.started", publicExecution(e), s.projectId, s.id);
+      const p = store.require("projects", s.projectId);
+      const conv = deps.conversation.conversation(e, s);
+      // A retry that starts over still knows why this turn began anew.
+      if (conv.freshStart && !turnOf(e).freshStart)
+        e = store.put("executions", {
+          ...e,
+          turn: turnStateSchema.parse({
+            ...turnOf(e),
+            freshStart: conv.freshStart,
+          }),
+        });
+      const messages = store.transcript(s.id, e.messageId);
+      const olderMessages = messages.length
+        ? store.messagesBefore(s.id, messages[0].id)
+        : 0;
+      const summary = store.latestArtifact(s.id, "summary");
+      const mergedAt = lastMerge(store, s.id)?.mergedAt;
+      const ci = latestCi(store, s.id);
+      return {
+        // The agent is told what it may do as that stands now.
+        execution: { ...e, origin: effectiveOrigin(store, e.origin) },
+        session: s,
+        // Project instructions are used every turn, with snippets as they are now.
+        project: {
+          ...p,
+          instructions: withSnippets(store, p.ownerId, p.instructions),
+        },
+        environment: store.require("environments", s.id),
+        messages,
+        ...(olderMessages && { olderMessages }),
+        artifacts: store.latestArtifacts(s.id, 100),
+        plans: store.artifactHeads(s.id, "plan", 0, 21),
+        summary,
+        ...(summary &&
+          mergedAt &&
+          summary.createdAt < mergedAt && { summaryMerged: true }),
+        delivery: e.deliveryId
+          ? store.require("deliveries", e.deliveryId)
+          : undefined,
+        ...(!e.deliveryId && pendingDelivery(openDelivery(store, s.id))),
+        follow: deps.environment.followFor(s, "turn", e),
+        ...(ci && { ci }),
+        ...conv,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Resumes runs a provider limit paused once their retryAt passes, as the
+   * owner's Resume would, while their session is still paused on them.
+   */
+  function resumeLimited() {
+    const due = store.db
+      .prepare(
+        "SELECT data FROM records WHERE kind='executions' AND json_extract(data,'$.status')='paused' AND json_extract(data,'$.retryAt')<=? AND json_extract(data,'$.sessionId') IN (SELECT id FROM records WHERE kind='sessions' AND json_extract(data,'$.status')='paused') LIMIT 500",
+      )
+      .all(new Date().toISOString())
+      .map((r) => JSON.parse(String(r.data)) as Execution);
+    for (const e of due) {
+      const s = store.require("sessions", e.sessionId);
+      if (
+        s.status !== "paused" ||
+        s.writer ||
+        s.activeExecutionId ||
+        (s.readOnly && e.editable) ||
+        s.archivedAt ||
+        store.require("projects", s.projectId).archivedAt
+      )
+        continue;
+      deps.deliveries.reconcileDeliveries(s.id);
+      // Later work supersedes the run, unless it is the delivery's current step.
+      if (
+        lastFinished(store, s.id)?.id !== e.id &&
+        deps.deliveries.interruptedDelivery(s.id)?.id !== e.id
+      )
+        continue;
+      if (!deps.turns.requeue(e)) continue;
+      store.put("sessions", {
+        ...store.require("sessions", s.id),
+        status: "queued",
+      });
+      store.event(
+        "session.resumed",
+        { id: s.id, automatic: true },
+        s.projectId,
+        s.id,
+      );
+    }
+  }
+
+  /**
+   * Work whose worker stopped renewing its lease: operations fail, a
+   * publication blocks its delivery for the owner to check GitHub, and a turn
+   * pauses, or, when its model already finished, resumes once by itself.
+   */
+  function recover() {
+    deps.operations.recover();
+    deps.repositoryCreations.recover();
+    // A publication keeps its lease and the session writer until it reports
+    // or its lease expires, even when the delivery stopped meanwhile (an
+    // automation revoked mid-publication blocks it at once), so every
+    // leased delivery is examined, not only ready ones.
+    for (const d of store.all("deliveries", {
+      status: [...openDeliveryStatuses, "blocked"],
+    }))
+      if (leaseExpired(d)) {
+        const s = store.require("sessions", d.sessionId);
+        store.put("sessions", {
+          ...s,
+          writer: s.writer === "delivery" ? null : s.writer,
+        });
+        const interrupted =
+          "Delivery was interrupted; review remote state before retrying";
+        if (d.status !== "ready") {
+          // Already stopped: keep why, and say a push may have landed.
+          const value = store.put("deliveries", {
+            ...d,
+            ...releasedLease,
+            ...(d.status === "blocked" && {
+              error: d.error ? `${d.error} ${interrupted}.` : interrupted,
+            }),
+          });
+          store.event("delivery.updated", value, s.projectId, s.id);
+          continue;
+        }
+        store.put("deliveries", {
+          ...d,
+          ...releasedLease,
+          status: "blocked",
+          error: interrupted,
+        });
+        store.event("delivery.blocked", { id: d.id }, s.projectId, s.id);
+      }
+    for (const e of store.all("executions", { status: "running" }))
+      if (leaseExpired(e)) {
+        const s = store.require("sessions", e.sessionId);
+        if (autoResumable(e, s)) {
+          store.put("executions", {
+            ...e,
+            ...releasedLease,
+            status: "queued",
+            autoResumes: (e.autoResumes ?? 0) + 1,
+            progress: "Resuming automatically after the worker stopped",
+          });
+          store.put("sessions", {
+            ...s,
+            status: "queued",
+            writer: null,
+            activeExecutionId: undefined,
+          });
+          store.event(
+            "session.resumed",
+            { id: s.id, automatic: true, execution: e.id },
+            s.projectId,
+            s.id,
+          );
+          continue;
+        }
+        store.put("executions", {
+          ...e,
+          ...releasedLease,
+          status: "paused",
+          error: "Worker lease expired; resume to reconcile saved results",
+        });
+        store.put("sessions", {
+          ...s,
+          status: "paused",
+          writer: s.writer === "handoff" ? "handoff" : null,
+          activeExecutionId: undefined,
+        });
+        // A lost worker cannot finish its streamed message. Keep its text,
+        // but remove the typing/queued indicators together with its writer.
+        for (const id of [e.messageId, `reply-${e.id}`]) {
+          const message = store.get("messages", id);
+          if (message && message.state !== "complete")
+            store.put("messages", { ...message, state: "complete" });
+        }
+        store.event(
+          "execution.paused",
+          { id: e.id, reason: "Worker lease expired" },
+          s.projectId,
+          s.id,
+        );
+      }
+    // Blocks the deliveries those steps belonged to, and any other delivery
+    // left waiting on a step that is no longer queued or running.
+    deps.deliveries.reconcileDeliveries();
+  }
+
+  /**
+   * A turn whose model already finished loses nothing by running again: the
+   * worker continues with its saved model run or reports its saved result,
+   * without asking the model. It resumes once; a stop the owner asked for,
+   * or one that repeats, waits.
+   */
+  function autoResumable(e: Execution, s: Session) {
+    const turn = turnOf(e);
+    return (
+      !!(turn.provider || turn.result) &&
+      !e.interruptRequested &&
+      (e.autoResumes ?? 0) < 1 &&
+      s.writer !== "handoff" &&
+      !(s.readOnly && e.editable) &&
+      !s.archivedAt &&
+      !store.require("projects", s.projectId).archivedAt
+    );
+  }
+
+  return {
+    claimWork,
+    claim,
+    claimTurn,
+    resumeLimited,
+    recover,
+    autoResumable,
+  };
+}
+
+export type Scheduler = ReturnType<typeof createScheduler>;
