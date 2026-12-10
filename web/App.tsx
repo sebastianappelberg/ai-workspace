@@ -7,16 +7,12 @@ import {
   useId,
   useState,
   useMemo,
-  memo,
   lazy,
   Suspense,
   type FormEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   PanelLeftClose,
   PanelLeftOpen,
@@ -34,11 +30,8 @@ import {
   RotateCw,
   Monitor,
   Square,
-  MessageSquare,
-  Hammer,
   Archive,
   ArchiveRestore,
-  Menu,
   Orbit,
   Undo2,
   Check,
@@ -47,17 +40,13 @@ import {
 import type {
   Project,
   Session,
-  SessionLive,
   SessionView,
-  Settings,
   Model,
   Artifact,
   ArtifactVersion,
   ViewArtifact,
   GitHubConnectionState,
   GitHubRepository,
-  HarnessLoginState,
-  Environment,
   EnvironmentDefinition,
   DefinitionValidation,
   HarnessCatalog,
@@ -69,12 +58,7 @@ import type {
   TokenUsage,
   PushDevice,
   ListedSession,
-  RecentMerge,
   Delivery,
-  AutomationView,
-  SnippetName,
-  ReviewFinding,
-  SubSessionReport,
 } from "../shared/types.ts";
 import { proposalMime } from "../shared/workspace.ts";
 import { foldTree, sessionTree } from "./session-tree.ts";
@@ -97,7 +81,6 @@ import {
   harnessInfo,
   type HarnessId,
 } from "../shared/harnesses.ts";
-import { recordedLines } from "../shared/review.ts";
 import { matchRepositories } from "../shared/repositories.ts";
 import {
   quotaWindowLabel,
@@ -132,38 +115,15 @@ import {
   linkedProject,
   onProjectLink,
   pushDevice,
-  setFocusedSession,
   setPush,
   setTurnNotifications,
-  turnWatcher,
   usePush,
   useTurnNotifications,
 } from "./notifications.ts";
-import {
-  currentPlace,
-  onPlace,
-  replacePlace,
-  visit,
-  type Place,
-} from "./places.ts";
+import { currentPlace, onPlace, visit } from "./places.ts";
 import { closeWatcher, reducedMotion, swipeTracker } from "./swipe.ts";
-import {
-  api,
-  ApiError,
-  Icon,
-  readDeadline,
-  Select,
-  transient,
-  unreachable,
-  UnreadableAnswer,
-} from "./ui.tsx";
+import { api, Icon, Select } from "./ui.tsx";
 import { ModelFields, ModelSummary, modelLabel } from "./Models.tsx";
-import {
-  createRefresher,
-  PartsFailed,
-  type Covered,
-  type Parts,
-} from "./refresh.ts";
 import { Approvals } from "./Approvals.tsx";
 import {
   ProjectPage,
@@ -172,538 +132,68 @@ import {
   type ProjectTab,
 } from "./Project.tsx";
 import { OperationsDot } from "./Operations.tsx";
-import type { OperationsHealth } from "../contract/operations.ts";
 import type { ApprovalPlace, ApprovalView } from "../contract/approvals.ts";
+import {
+  defaultMode,
+  defaults,
+  draftKey,
+  lastProjectKey,
+  noSnippets,
+  projectPlace,
+  readDraft,
+  readMemory,
+  readRecent,
+  showsHostUpdate,
+  uuid,
+  type ComposerMemory,
+  type HostUpdate,
+  type LaunchRequest,
+  type Panel,
+  type State,
+  type WorkbenchMemory,
+} from "./app-types.ts";
+import {
+  appTitle,
+  archiveKey,
+  atBottom,
+  desktop,
+  fitMessage,
+  isArchiveKey,
+  isLaunchKey,
+  isMergeKey,
+  launchKey,
+  mac,
+  mergeKey,
+  messageKey,
+  narrowScreen,
+  signInHref,
+  tabbedSession,
+  touchKeyboard,
+  useDrawerSwipe,
+  useKeyboardViewport,
+} from "./platform.ts";
+import {
+  Markdown,
+  Modal,
+  NavToggle,
+  PopoverMenu,
+  Review,
+  closeMenu,
+} from "./Primitives.tsx";
+import {
+  ModeToggle,
+  StatusDot,
+  SubSessionReports,
+  attentionLabel,
+  heldBy,
+  needsAttention,
+  operationLine,
+  operationOpen,
+  shownStatus,
+} from "./Status.tsx";
+import { useWorkbenchSync } from "./workbench-sync.ts";
 const CodeEditor = lazy(() => import("./Editor.tsx"));
 const Shell = lazy(() => import("./Terminal.tsx"));
-type State = {
-  projects: Project[];
-  sessions: ListedSession[];
-  merges?: RecentMerge[];
-  settings: Settings;
-  cursor: number;
-  /** The application process that answered, which streams name too. */
-  instance?: string;
-  github: GitHubConnectionState;
-  harnesses: HarnessCatalog[];
-  quotas?: ProviderQuota[];
-  worker: {
-    status: string;
-    seenAt?: string;
-    /** Whether each subscription has a login (never its contents). */
-    subscriptions?: Record<Model["harness"], boolean>;
-    /** The worker's last check for newer harness releases. */
-    agentImage?: { checkedAt: string; updatedAt?: string; error?: string };
-  };
-  /** Subscription sign-ins started in Settings, as the worker reports them. */
-  logins?: HarnessLoginState[];
-  authNotices: { provider: string; message: string }[];
-  /** Each project's production health, for those with resources. */
-  operationsHealth: Record<string, OperationsHealth>;
-  /** Approvals waiting for the owner, from every provider. */
-  approvalsWaiting?: number;
-  /** The latest update of the installation's own checkout. */
-  hostUpdate?: HostUpdate;
-  /** The owner's automations, each with its last run. */
-  automations?: AutomationView[];
-  /** The owner's snippets, by name, for completing {{ as it is typed. */
-  snippets?: SnippetName[];
-  /** A hosted installation, whose owner can ask it to update now. */
-  host?: {
-    /** The revision the application runs. */
-    revision?: string;
-    paused: boolean;
-    /** Update now was pressed and the updater has not picked it up yet. */
-    requested: boolean;
-  };
-};
-type HostUpdate = {
-  status: "running" | "current" | "updated" | "skipped" | "failed";
-  revision: string;
-  message: string;
-  at: string;
-  /** The session started to fix a failed update. */
-  sessionId?: string;
-};
-/**
- * The header only speaks when there is something to do: reload or look at a
- * failure. Settings → System shows everything else about an update.
- */
-function showsHostUpdate(
-  update: HostUpdate,
-  seen: string,
-  /** The release this page loaded and the updater behind it, if hosted. */
-  page: { revision?: string; hosted: boolean },
-) {
-  if (update.at === seen) return false;
-  if (update.status === "running" || update.status === "current") return false;
-  // A local launcher's skip needs its checkout looked at, and it has no button.
-  if (update.status === "skipped" && page.hosted) return false;
-  // This page already loaded that release, so it has nothing to reload.
-  if (update.status === "updated" && update.revision === page.revision)
-    return false;
-  return true;
-}
-type Panel =
-  | "preview"
-  | "artifacts"
-  | "changes"
-  | "files"
-  | "terminal"
-  | "activity"
-  | "context";
-type Memory = {
-  draft: string;
-  /** Unset until the session's composer first opens; see defaultMode. */
-  mode?: TurnMode;
-  panel: Panel;
-  /** The result shown in the Artifacts panel, by artifact identity. */
-  artifactKey?: string;
-  /** An older version the owner chose; otherwise the latest is shown. */
-  artifactVersionId?: string;
-  scroll: number;
-  width: number;
-  mobile: "conversation" | "panel";
-  file?: string;
-  showIgnored?: boolean;
-};
-type WorkbenchMemory = Omit<Memory, "draft" | "mode">;
-type ComposerMemory = { draft: string; mode: TurnMode };
-const defaults: Memory = {
-  draft: "",
-  panel: "preview",
-  scroll: 0,
-  width: 48,
-  mobile: "conversation",
-};
-const readMemory = (id: string, panel: Panel = "preview"): Memory => {
-  try {
-    return {
-      ...defaults,
-      panel,
-      ...JSON.parse(localStorage.getItem(`session:${id}`) || "{}"),
-    };
-  } catch {
-    return { ...defaults, panel };
-  }
-};
-const uuid = () => crypto.randomUUID();
-// Unless the owner picks a mode, project work starts in Plan and the Workspace,
-// whose actions need a Build turn, starts in Build.
-const defaultMode = (workspace: boolean): TurnMode =>
-  workspace ? "build" : "plan";
-// What the owner wrote and chose in the launcher survives closing it until it starts a session.
-type NewSessionDraft = {
-  prompt?: string;
-  mode?: TurnMode;
-  model?: Model;
-  reviewModel?: Model;
-  projectId?: string;
-  sourceId?: string;
-};
-const draftKey = "new-session-draft";
-const readDraft = (): NewSessionDraft => {
-  try {
-    return JSON.parse(localStorage.getItem(draftKey) || "{}");
-  } catch {
-    return {};
-  }
-};
-type LaunchRequest = {
-  projectId: string;
-  /** Workspace questions also tell the agent which session the owner is viewing. */
-  workspace: boolean;
-  prompt: string;
-  mode: TurnMode;
-  model: Model;
-  reviewModel?: Model;
-  sourceId?: string;
-};
-// Sessions the owner viewed, newest first, and the project they last used.
-const recentKey = "recent-sessions",
-  lastProjectKey = "last-project";
-const readRecent = (): string[] => {
-  try {
-    const ids = JSON.parse(localStorage.getItem(recentKey) || "[]");
-    return Array.isArray(ids) ? ids : [];
-  } catch {
-    return [];
-  }
-};
-const mac = /Mac|iPhone|iPad/.test(navigator.platform);
-/** The page's own title, shown on the overview. */
-const appTitle = document.title;
-// Touch keyboards need Return for multiline prompts; submission has a button.
-const touchKeyboard = () => matchMedia("(any-pointer: coarse)").matches;
-/** ⌘E on Mac and Ctrl+E elsewhere: Mac text fields keep Ctrl+E for the line end. */
-const launchKey = mac ? "⌘ E" : "Ctrl E";
-const isLaunchKey = (e: KeyboardEvent) =>
-  e.key.toLowerCase() === "e" && !e.altKey && !e.shiftKey && command(e);
-/** A desktop: a wide screen whose main pointer is a mouse or trackpad, so the
- *  cursor can wait in the message box without raising a touch keyboard. */
-/** No snippets yet: one empty list, so completion keeps its identity. */
-const noSnippets: SnippetName[] = [];
-const desktop = () =>
-  !narrowScreen.matches && matchMedia("(pointer: fine)").matches;
-/** ⌘ or Ctrl, whichever the platform's shortcuts use, and not the other. */
-const command = (e: KeyboardEvent) =>
-  mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-const mergeKey = mac ? "⌘ ⇧ ↵" : "Ctrl ⇧ ↵",
-  archiveKey = mac ? "⌘ ⌥ ⌫" : "Ctrl Alt ⌫";
-// Read from the physical key: Option changes the character on a Mac.
-const isMergeKey = (e: KeyboardEvent) =>
-  (e.code === "Enter" || e.code === "NumpadEnter") &&
-  command(e) &&
-  e.shiftKey &&
-  !e.altKey;
-const isArchiveKey = (e: KeyboardEvent) =>
-  e.code === "Backspace" && command(e) && e.altKey && !e.shiftKey;
-/** Why a queued session has not started, when it is the worker holding it back. */
-/** A read of a session's view under way, and the replay position it was asked at. */
-type ViewRead = {
-  askedAt: number;
-  owner: boolean;
-  // When it started among reads of views: a read started later sees at
-  // least what it would have.
-  seq: number;
-  request?: unknown;
-};
-/** An automatic read of a view that waits for its session's retry instead. */
-class ViewWaiting extends Error {
-  constructor() {
-    super("The view is read again once its retry is due");
-  }
-}
-/** Runs `run` now in the foreground, or once the app is shown again. */
-function whenVisible(run: () => void) {
-  if (!document.hidden) return run();
-  const shown = () => {
-    if (document.hidden) return;
-    document.removeEventListener("visibilitychange", shown);
-    run();
-  };
-  document.addEventListener("visibilitychange", shown);
-}
-/** The list with `item` in place of the entry with its id, or added. */
-function upsert<T extends { id: string }>(list: T[], item: T) {
-  return list.some((x) => x.id === item.id)
-    ? list.map((x) => (x.id === item.id ? item : x))
-    : [...list, item];
-}
-function heldBy(worker: State["worker"]) {
-  if (worker.status === "draining")
-    return "The worker restarts with changed code once running turns finish. Queued sessions start after that.";
-  if (worker.status !== "ready")
-    return "The worker is offline. Queued sessions start once it is running.";
-}
-type StatusOf = {
-  status: Session["status"];
-  delivery?: Pick<Delivery, "status">;
-};
-/** A session whose status alone would not say that its delivery stopped. */
-function shownStatus(s: StatusOf) {
-  return s.delivery?.status === "blocked" &&
-    (s.status === "idle" || s.status === "review")
-    ? "blocked"
-    : s.status;
-}
-/** A queued session the worker cannot start reads as waiting, not as running. */
-function StatusDot({ session: s, state }: { session: StatusOf; state: State }) {
-  const status = shownStatus(s),
-    held = status === "queued" && heldBy(state.worker);
-  return (
-    <span
-      className={`status-dot ${status}${held ? " held" : ""}`}
-      title={held || status}
-    />
-  );
-}
-const needsAttention = (s: ListedSession) =>
-  ["question", "blocked", "review"].includes(shownStatus(s));
-/** Why a session in the overview's attention list is waiting for the owner. */
-function attentionLabel(s: ListedSession) {
-  if (s.delivery?.status === "blocked" && shownStatus(s) === "blocked")
-    return s.delivery.mode === "merge_main"
-      ? "Merge stopped"
-      : "Draft PR stopped";
-  return s.status === "question"
-    ? "A question for you"
-    : s.status === "review"
-      ? "Ready to review"
-      : "Work is blocked";
-}
-/** How each awaited sub-session stood when its parent continued, and its dot. */
-const reportOutcome: Record<
-  SubSessionReport["outcome"],
-  { label: string; dot: string }
-> = {
-  question: { label: "Has questions", dot: "question" },
-  finished: { label: "Finished", dot: "idle" },
-  failed: { label: "Failed", dot: "failed" },
-  paused: { label: "Paused", dot: "paused" },
-  archived: { label: "Archived", dot: "sleeping" },
-  merged: { label: "Merged", dot: "idle" },
-  stopped: { label: "Delivery stopped", dot: "blocked" },
-  draft_ready: { label: "Draft PR ready", dot: "review" },
-};
-/**
- * A parent's continuation as the owner glances at it: one row per awaited
- * sub-session, linking to it, whose own conversation has the reply.
- */
-function SubSessionReports({
-  reports,
-  sessions,
-  open,
-}: {
-  reports: SubSessionReport[];
-  sessions: ListedSession[];
-  open: (id: string) => void;
-}) {
-  return (
-    <ul className="sub-session-reports">
-      {reports.map((r, i) => (
-        <li key={i}>
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => open(r.sessionId)}
-          >
-            <span className={`status-dot ${reportOutcome[r.outcome].dot}`} />
-            <strong>
-              {sessions.find((x) => x.id === r.sessionId)?.title ?? r.title}
-            </strong>
-            <span className="report-outcome">
-              {reportOutcome[r.outcome].label}
-            </span>
-          </button>
-          {r.gist && <p>{r.gist}</p>}
-        </li>
-      ))}
-    </ul>
-  );
-}
-function ModeToggle({
-  mode,
-  locked,
-  onChange,
-}: {
-  mode: TurnMode;
-  locked?: boolean;
-  onChange: (mode: TurnMode) => void;
-}) {
-  return (
-    <button
-      type="button"
-      className="mode-toggle"
-      aria-label={`Turn mode: ${mode === "plan" ? "Plan" : "Build"}`}
-      aria-pressed={mode === "plan"}
-      disabled={locked}
-      title={
-        locked
-          ? "Session is locked read-only. Unlock it in Session context → Advanced settings to build."
-          : `${mode === "plan" ? "Plan: discuss without changing code" : "Build: code changes allowed"}. Shift+Tab switches the next turn’s mode.`
-      }
-      onClick={() => onChange(mode === "plan" ? "build" : "plan")}
-    >
-      <Icon icon={mode === "plan" ? MessageSquare : Hammer} />
-      {mode === "plan" ? "Plan" : "Build"}
-      <kbd>⇧ Tab</kbd>
-    </button>
-  );
-}
-const operationNames: Record<
-  NonNullable<Environment["operation"]>["kind"],
-  [running: string, failed: string]
-> = {
-  "repository-read": ["Reading repository…", "Reading repository failed"],
-  prepare: ["Starting the environment…", "Starting the environment failed"],
-  prove: ["Validating the definition…", "Validating the definition failed"],
-  refresh: ["Rebuilding the preview…", "Rebuilding the preview failed"],
-  "reset-data": ["Resetting the session's data…", "Resetting data failed"],
-  "save-data": ["Saving the session's data…", "Saving data failed"],
-};
-/** An environment operation the owner requested is still to finish. */
-const operationOpen = (e: Environment) =>
-  e.operation?.status === "queued" || e.operation?.status === "running";
-function operationLine(op: NonNullable<Environment["operation"]>) {
-  const [running, failed] = operationNames[op.kind];
-  if (op.status !== "failed") return running;
-  return op.error ? `${failed}: ${op.error.split("\n", 1)[0]}` : failed;
-}
-function signInHref(sessionId?: string) {
-  const back = new URL(location.href);
-  if (sessionId) back.searchParams.set("session", sessionId);
-  else back.searchParams.delete("session");
-  return `/auth/github?returnTo=${encodeURIComponent(back.pathname + back.search + back.hash)}`;
-}
-const markdownComponents: Components = {
-  table: ({ node: _node, ...props }) => (
-    <div className="markdown-table">
-      <table {...props} />
-    </div>
-  ),
-};
-const Markdown = memo(function Markdown({ content }: { content: string }) {
-  return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-      {content}
-    </ReactMarkdown>
-  );
-});
-const Review = memo(function Review({ content }: { content: string }) {
-  try {
-    const value = JSON.parse(
-      content.replace(/^```(?:json)?\s*|\s*```$/g, "").trim(),
-    );
-    if (
-      typeof value.passed === "boolean" &&
-      Array.isArray(value.findings) &&
-      value.findings.every((finding: unknown) => typeof finding === "string")
-    ) {
-      // Rated items below the bar: shown so they aren't lost.
-      const recorded: string[] = Array.isArray(value.items)
-        ? recordedLines(value.findings, value.items as ReviewFinding[])
-        : [];
-      return (
-        <section aria-label="Independent review">
-          <p>
-            <strong>
-              {value.passed && !value.findings.length
-                ? "Independent review passed"
-                : "Review findings"}
-            </strong>
-          </p>
-          {typeof value.summary === "string" && (
-            <Markdown content={value.summary} />
-          )}
-          {value.findings.length > 0 && (
-            <ul>
-              {value.findings.map((finding: string, index: number) => (
-                <li key={index}>
-                  <Markdown content={finding} />
-                </li>
-              ))}
-            </ul>
-          )}
-          {recorded.length > 0 && (
-            <>
-              <p>Recorded, not blocking</p>
-              <ul>
-                {recorded.map((line, index) => (
-                  <li key={index}>
-                    <Markdown content={line} />
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          {((Array.isArray(value.notes) && value.notes.length > 0) ||
-            (Array.isArray(value.validation) &&
-              value.validation.length > 0)) && (
-            <details>
-              <summary>Review notes and validation</summary>
-              {[...(value.validation || []), ...(value.notes || [])]
-                .filter((note: unknown) => typeof note === "string")
-                .map((note: string, index: number) => (
-                  <Markdown key={index} content={note} />
-                ))}
-            </details>
-          )}
-        </section>
-      );
-    }
-  } catch {
-    /* Incomplete streamed verdicts retain their readable response. */
-  }
-  return <Markdown content={content} />;
-});
-function Modal({
-  title,
-  onClose,
-  children,
-  className,
-  focusField = true,
-  onBack,
-}: {
-  title: string;
-  onClose: () => void;
-  /** Steps back within the dialog for Android's Back, which cancels it,
-   *  returning whether it did; otherwise Back closes it. The Escape key
-   *  always closes a dialog. */
-  onBack?: () => boolean;
-  children: ReactNode;
-  className?: string;
-  /** Starts a desktop in a text field; Settings starts on the dialog itself. */
-  focusField?: boolean;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  useEffect(() => {
-    const before = document.activeElement;
-    ref.current?.showModal();
-    ref.current?.focus();
-    // Only a desktop starts in a field: on a touch screen, focus raises the
-    // keyboard, or for a dropdown its picker. A desktop starts in the field
-    // marked to, or else in the first field when that takes text, never in
-    // a dropdown or checkbox.
-    if (desktop() && focusField) {
-      const first = ref.current?.querySelector<HTMLElement>(
-        "input:not([disabled]), textarea:not([disabled]), select:not([disabled])",
-      );
-      const target =
-        ref.current?.querySelector<HTMLElement>("[data-dialog-autofocus]") ||
-        (first?.matches(
-          "textarea, input:not([type=checkbox], [type=radio], [type=file], [type=color], [type=range])",
-        )
-          ? first
-          : undefined);
-      target?.focus();
-    }
-    // On a desktop, closing returns to where the owner was, or to the open
-    // session's message box when that is gone, such as after switching.
-    return () => {
-      if (!desktop()) return;
-      const back =
-        before instanceof HTMLElement &&
-        before.isConnected &&
-        before !== document.body
-          ? before
-          : document.querySelector<HTMLElement>(".composer textarea");
-      back?.focus({ preventScroll: true });
-    };
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className={className}
-      aria-labelledby={titleId}
-      // Focusable itself, so a dialog can open without focusing a field.
-      tabIndex={-1}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!onBack?.()) onClose();
-      }}
-      onClick={(e) => {
-        if (e.target === ref.current) onClose();
-      }}
-    >
-      <header>
-        <h2 id={titleId}>{title}</h2>
-        <button
-          className="icon-button"
-          aria-label="Close dialog"
-          onClick={onClose}
-        >
-          <Icon icon={X} />
-        </button>
-      </header>
-      {children}
-    </dialog>
-  );
-}
-const narrowScreen = window.matchMedia("(max-width: 600px)");
-/** The width up to which a session shows its conversation or its panel, as tabs (web/style.css). */
-const tabbedSession = window.matchMedia("(max-width: 850px)");
 /** A project card's line about its sessions in the overview. */
 function projectSummary(sessions: ListedSession[]) {
   if (!sessions.length) return "No active sessions";
@@ -726,263 +216,33 @@ function projectSummary(sessions: ListedSession[]) {
     .filter(Boolean)
     .join(" · ");
 }
-/** The project page a place shows, if it shows one. */
-function projectPlace(place?: Place) {
-  if (!place?.project || place.session) return undefined;
-  const tab: ProjectTab = isProjectTab(place.panel) ? place.panel : "sessions";
-  return {
-    id: place.project,
-    tab,
-    operationsView: place.operationsView,
-    batchId: place.batchId,
-  };
-}
-function NavToggle({ open, onOpen }: { open: boolean; onOpen: () => void }) {
-  return (
-    <button
-      className="nav-toggle icon-button"
-      aria-label="Open menu"
-      aria-expanded={open}
-      onClick={onOpen}
-    >
-      <Icon icon={Menu} />
-    </button>
-  );
-}
-/**
- * Scrolls a field into the visible part of the box that scrolls it, with a
- * little room around it. Only that box moves, never the page.
- */
-function reveal(field: Element | null) {
-  if (!(field instanceof HTMLElement) || field === document.body) return;
-  for (let box = field.parentElement; box; box = box.parentElement) {
-    const { overflowY } = getComputedStyle(box);
-    if (!/auto|scroll/.test(overflowY) || box.scrollHeight <= box.clientHeight)
-      continue;
-    const room = 16,
-      shown = box.getBoundingClientRect(),
-      at = field.getBoundingClientRect();
-    const below = at.bottom + room - shown.bottom,
-      above = shown.top + room - at.top;
-    // A field taller than the box shows its top, where typing starts.
-    if (above > 0 || at.height + 2 * room > shown.height)
-      box.scrollTop -= above;
-    else if (below > 0) box.scrollTop += below;
-    return;
-  }
-}
-/**
- * Safari keeps the full-height layout when the on-screen keyboard opens and
- * slides the page up to the focused field: the header leaves the screen and
- * the page scrolls past its end. While the keyboard is up, the workspace
- * takes the visible area instead and stays pinned to it. That undoes
- * Safari's slide, so the focused field is then scrolled into the visible
- * area within its own scrolling box; otherwise a field low on a page, such as
- * a form just opened below a list, stays behind the keyboard.
- */
-function useKeyboardViewport(workspace: RefObject<HTMLElement | null>) {
-  useEffect(() => {
-    const visible = window.visualViewport,
-      node = workspace.current;
-    if (!visible || !node) return;
-    const root = document.documentElement;
-    let height = 0;
-    const update = () => {
-      // Pinch zoom also shrinks the visible area; only the keyboard keeps the scale.
-      const keyboard =
-        Math.abs(visible.scale - 1) < 0.01 &&
-        visible.height < root.clientHeight - 80;
-      root.classList.toggle("keyboard-open", keyboard);
-      Object.assign(node.style, {
-        position: keyboard ? "fixed" : "",
-        inset: keyboard ? "0 0 auto 0" : "",
-        height: keyboard ? `${visible.height}px` : "",
-        transform: keyboard ? `translateY(${visible.offsetTop}px)` : "",
-      });
-      // Each time the visible area shrinks, as the keyboard opens or grows.
-      const shrank = keyboard && visible.height < height;
-      height = keyboard ? visible.height : root.clientHeight;
-      if (shrank) reveal(document.activeElement);
-    };
-    // Moving to another field with the keyboard already up.
-    const focused = (event: FocusEvent) => {
-      if (root.classList.contains("keyboard-open"))
-        requestAnimationFrame(() => reveal(event.target as Element));
-    };
-    // Closing, Safari can skip the last size report or leave the page slid up
-    // until the next touch, floating the composer above the screen's bottom.
-    // So look again as the keyboard goes; the workspace itself never scrolls.
-    let timers: ReturnType<typeof setTimeout>[] = [];
-    const settle = () => {
-      update();
-      if (
-        !root.classList.contains("keyboard-open") &&
-        Math.abs(visible.scale - 1) < 0.01 &&
-        !document.activeElement?.matches(
-          "input, textarea, select, [contenteditable]",
-        ) &&
-        (window.scrollY || visible.offsetTop)
-      )
-        window.scrollTo(0, 0);
-    };
-    const left = () => {
-      timers.forEach(clearTimeout);
-      timers = [100, 300, 600].map((delay) => setTimeout(settle, delay));
-    };
-    update();
-    visible.addEventListener("resize", update);
-    visible.addEventListener("scroll", update);
-    document.addEventListener("focusout", left);
-    document.addEventListener("focusin", focused);
-    return () => {
-      timers.forEach(clearTimeout);
-      visible.removeEventListener("resize", update);
-      visible.removeEventListener("scroll", update);
-      document.removeEventListener("focusout", left);
-      document.removeEventListener("focusin", focused);
-      root.classList.remove("keyboard-open");
-    };
-  }, [workspace]);
-}
-/**
- * On phones a sideways swipe anywhere opens the drawer, which follows the
- * finger, and a swipe back closes it. The screen's edges stay the system's
- * Back where there is one (see swipe.ts). The backdrop dims as far as the
- * drawer is open.
- */
-function useDrawerSwipe(
-  drawer: RefObject<HTMLElement | null>,
-  backdrop: RefObject<HTMLElement | null>,
-  enabled: boolean,
-  open: boolean,
-  setOpen: (open: boolean) => void,
-) {
-  useEffect(() => {
-    const node = drawer.current,
-      shade = backdrop.current;
-    if (!enabled || !node || !shade) return;
-    // Open, only its session list scrolls. Safari moves the page behind the
-    // drawer for a drag anywhere else, or one the list can't follow, being
-    // too short or already at that end, so such a drag scrolls nothing.
-    let held: { y: number; list?: HTMLElement } | undefined;
-    const holds = (e: TouchEvent) => {
-      if (!held || !e.cancelable) return false;
-      const list = held.list;
-      if (!list) return true;
-      const dy = e.touches[0].clientY - held.y;
-      if (dy > 0) return list.scrollTop <= 0;
-      if (dy < 0)
-        return list.scrollTop + list.clientHeight >= list.scrollHeight - 1;
-      return false;
-    };
-    const width = () => node.getBoundingClientRect().width;
-    const offset = (dx: number) =>
-      Math.min(0, Math.max(-width(), open ? dx : dx - width()));
-    const settle = () => {
-      node.classList.remove("dragging");
-      node.style.transform = "";
-      shade.classList.remove("dragging");
-      shade.style.opacity = "";
-    };
-    const swipe = swipeTracker({
-      // Closed, it opens from the page; open, it closes from itself or the backdrop.
-      side: (e) =>
-        open
-          ? -1
-          : node.contains(e.target as Node) ||
-              document.querySelector("dialog[open]")
-            ? undefined
-            : 1,
-      width,
-      follow: (dx) => {
-        node.classList.add("dragging");
-        shade.classList.add("dragging");
-        const x = offset(dx);
-        node.style.transform = `translateX(${x}px)`;
-        shade.style.opacity = String(1 + x / width());
-      },
-      release: (done) => {
-        settle();
-        if (done) setOpen(!open);
-      },
-    });
-    const start = (e: TouchEvent) => {
-      const list = node.querySelector("nav");
-      held = open
-        ? {
-            y: e.touches[0].clientY,
-            list: list?.contains(e.target as Node) ? list : undefined,
-          }
-        : undefined;
-      swipe.start(e);
-    };
-    const move = (e: TouchEvent) => {
-      if (holds(e)) e.preventDefault();
-      swipe.move(e);
-    };
-    document.addEventListener("touchstart", start, { passive: true });
-    document.addEventListener("touchmove", move, { passive: false });
-    document.addEventListener("touchend", swipe.end);
-    document.addEventListener("touchcancel", swipe.cancel);
-    return () => {
-      settle();
-      document.removeEventListener("touchstart", start);
-      document.removeEventListener("touchmove", move);
-      document.removeEventListener("touchend", swipe.end);
-      document.removeEventListener("touchcancel", swipe.cancel);
-    };
-  }, [drawer, backdrop, enabled, open, setOpen]);
-}
-/**
- * Reads a snapshot, refusing an answer that is not one: a gateway can send
- * an empty or foreign body with a success status. Refused as unreadable,
- * it is retried like a restarting workbench instead of breaking the view.
- */
-function readSnapshot<T>(path: string, valid: (value: unknown) => boolean) {
-  return api<T>(path, "GET", undefined, { deadline: readDeadline }).then(
-    (value) => {
-      if (!valid(value)) throw new UnreadableAnswer(200);
-      return value;
-    },
-  );
-}
-const asObj = (v: unknown): Record<string, unknown> | undefined =>
-  v && typeof v === "object" && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : undefined;
-const readView = (id: string) =>
-  readSnapshot<SessionView>(`/sessions/${id}`, (v) => {
-    const r = asObj(v);
-    return (
-      typeof r?.cursor === "number" &&
-      asObj(r.session)?.id === id &&
-      Array.isArray(r.messages) &&
-      Array.isArray(r.executions)
-    );
-  });
-const readState = () =>
-  readSnapshot<State>("/state", (v) => {
-    const r = asObj(v);
-    return (
-      typeof r?.cursor === "number" &&
-      Array.isArray(r.sessions) &&
-      Array.isArray(r.projects)
-    );
-  });
 export default function App() {
-  const [state, setState] = useState<State>(),
-    [selected, setSelected] = useState<string | undefined>(
-      // A tapped notification opens its session.
-      () =>
-        linkedProject
-          ? undefined
-          : linkedSession ||
-            localStorage.getItem("selected-session") ||
-            undefined,
-    ),
-    [view, setView] = useState<SessionView>(),
-    // The project whose page shows when no session is open.
-    [opened, setOpened] = useState<
+  const [selected, setSelected] = useState<string | undefined>(
+    // A tapped notification opens its session.
+    () =>
+      linkedProject
+        ? undefined
+        : linkedSession ||
+          localStorage.getItem("selected-session") ||
+          undefined,
+  );
+  const {
+    state,
+    view,
+    setView,
+    error,
+    setError,
+    connected,
+    selectedRef,
+    refresh,
+    action,
+    load,
+    prefetch,
+    cancelPrefetch,
+    cachedView,
+  } = useWorkbenchSync({ selected, setSelected });
+  // The project whose page shows when no session is open.
+  const [opened, setOpened] = useState<
       | {
           id: string;
           tab: ProjectTab;
@@ -1010,7 +270,6 @@ export default function App() {
         !localStorage.getItem("selected-session") &&
         currentPlace()?.page === "approvals",
     ),
-    [error, setError] = useState(""),
     [dialog, setDialog] = useState<
       "launch" | "settings" | "project" | "quota" | null
     >(null),
@@ -1018,7 +277,6 @@ export default function App() {
     [accessFocus, setAccessFocus] =
       useState<Extract<ApprovalPlace, { kind: "access" }>>(),
     [projectId, setProjectId] = useState<string>(),
-    [connected, setConnected] = useState(false),
     [sidebarCollapsed, setSidebarCollapsed] = useState(
       () => localStorage.getItem("sidebar-collapsed") === "true",
     ),
@@ -1056,775 +314,10 @@ export default function App() {
   const sidebar = useRef<HTMLElement>(null),
     backdrop = useRef<HTMLDivElement>(null),
     workspaceNode = useRef<HTMLDivElement>(null),
-    selectedRef = useRef(selected),
-    following = useRef<{
-      busy: boolean;
-      next?: [string, string, number];
-      // Each progress read asked for; a retry yields to a newer one.
-      asked: number;
-      retry?: ReturnType<typeof setTimeout>;
-    }>({
-      busy: false,
-      asked: 0,
-    }),
-    cursor = useRef(0),
-    // The furthest a snapshot moved the replay position past events the
-    // stream had delivered: events up to it reached no view open since. A
-    // view read before it, such as a hover prefetch an opening reuses, may
-    // lack them.
-    skipped = useRef(0),
-    watchTurns = useRef(turnWatcher(setSelected)),
-    // Recently opened sessions, oldest first, shown at once when the owner
-    // returns to them while a fresh view loads.
-    views = useRef(new Map<string, SessionView>()),
-    // Per session, the turn whose progress was last streamed into its view,
-    // and the cursor of the progress event that asked for it.
-    streamed = useRef(new Map<string, { at: number; executionId: string }>()),
-    // Per session, the latest progress event, which a view loaded after it
-    // was sent may not show yet.
-    progressed = useRef(
-      new Map<string, { cursor: number; executionId: string }>(),
-    ),
-    // Per session, the cursor of the latest event that changed its full
-    // view: a view whose snapshot is older, such as one a hover prefetched
-    // before a turn completed, is read again when the session opens.
-    invalidated = useRef(new Map<string, number>()),
-    // The cursors the latest state and session view snapshots cover: an
-    // event they already show, such as one a reconnected stream replays
-    // after the reconnect's own reads, needs no read of its own.
-    snapshots = useRef({ state: 0, view: { id: "", cursor: 0 } }),
-    // The application process the latest state came from.
-    stateInstance = useRef<string | undefined>(undefined),
-    // Per session, its view's read under way, and the replay position when
-    // it was asked for: its snapshot covers at least that.
-    loading = useRef(
-      new Map<string, ViewRead & { request: Promise<SessionView> }>(),
-    ),
-    // Reads of views started so far, and per session the latest started
-    // that loaded.
-    viewReads = useRef(0),
-    viewFresh = useRef(new Map<string, number>()),
-    // The first read that may follow the latest gap in the stream: one
-    // started before it can miss what the stream no longer replays, so it
-    // answers no caller afterwards.
-    viewGap = useRef(0),
-    // The open session's retry after its view failed to load, whichever
-    // read failed: one at a time, a little later each time, with the error
-    // it shows meanwhile. Only a read started at or after `from` answers
-    // it: one started after the reads that failed, and after the automatic
-    // reads asked for while it waits. Until `until`, none of those reads on
-    // its own.
-    viewRetry = useRef<{
-      id: string;
-      tries: number;
-      from: number;
-      until: number;
-      timer?: ReturnType<typeof setTimeout>;
-      shown?: string;
-    }>(undefined),
-    prefetchTimer = useRef<ReturnType<typeof setTimeout>>(undefined),
     pendingReviewModelRef = useRef<Record<string, Model>>({});
   const [pendingReviewModels, setPendingReviewModels] = useState<
     Record<string, Model>
   >({});
-  selectedRef.current = selected;
-  /** Caches a loaded view and shows it if its session is open, unless a newer one is known. */
-  function remember(next: SessionView) {
-    const id = next.session.id,
-      known = views.current.get(id);
-    if (known && known.cursor > next.cursor) return known;
-    // A full view taken before the progress event the latest streamed answer
-    // followed keeps that progress: the reply and turn as followed are newer
-    // than its own. One that covers the event already shows it, perhaps
-    // without the reply, which an unrelated later event may have put outside
-    // its message window: the answer's own cursor, moved on by that event,
-    // says nothing of this. Progress after the view is followed again.
-    const followed = streamed.current.get(id);
-    if (followed && known && next.cursor < followed.at) {
-      const replyId = `reply-${followed.executionId}`,
-        reply = known.messages.find((m) => m.id === replyId),
-        execution = known.executions.find((e) => e.id === followed.executionId);
-      next = {
-        ...next,
-        messages: reply ? upsert(next.messages, reply) : next.messages,
-        executions: execution
-          ? upsert(next.executions, execution)
-          : next.executions,
-      };
-    } else if (followed) streamed.current.delete(id);
-    views.current.delete(id);
-    views.current.set(id, next);
-    // Only a few views stay cached; they carry messages and small artifacts.
-    for (const old of views.current.keys())
-      if (views.current.size > 8 && old !== selectedRef.current)
-        views.current.delete(old);
-    if (selectedRef.current === id) setView(next);
-    return next;
-  }
-  /**
-   * Follows progress the stream announced while the session's view was
-   * missing or loading: the event is behind the cursor, and the view, read
-   * before it, cannot show it.
-   */
-  function catchUp(next: SessionView) {
-    const id = next.session.id,
-      latest = progressed.current.get(id);
-    if (latest && latest.cursor > next.cursor && selectedRef.current === id)
-      void follow(id, latest.executionId, latest.cursor);
-    return next;
-  }
-  function noteView(next: SessionView) {
-    const seen = snapshots.current.view;
-    if (seen.id !== next.session.id || seen.cursor < next.cursor)
-      snapshots.current.view = { id: next.session.id, cursor: next.cursor };
-  }
-  /**
-   * Loads a session's view: the one loader for opening, startup, refreshes
-   * and prefetches. A read already under way is shared when it was asked
-   * for at or after `after`, the replay position its snapshot must cover;
-   * by default any is. Whichever read of the open session fails, one retry
-   * follows, shared by every caller: until it is due, automatic reads of
-   * that session read nothing, only raising what the retry must cover, and
-   * fail with a ViewWaiting. Only the owner's reads go ahead.
-   */
-  function load(
-    id: string,
-    { after = -1, owner = false, retrying = false } = {},
-  ): Promise<SessionView> {
-    const pending = loading.current.get(id),
-      retry = viewRetry.current?.id === id ? viewRetry.current : undefined;
-    if (
-      pending &&
-      pending.askedAt >= after &&
-      pending.seq >= viewGap.current &&
-      (!retrying || !retry || pending.seq >= retry.from)
-    ) {
-      pending.owner ||= owner;
-      return pending.request;
-    }
-    if (!owner && !retrying && retry && Date.now() < retry.until) {
-      retry.from = viewReads.current;
-      return Promise.reject(new ViewWaiting());
-    }
-    // Whether the owner asked for it, now or by joining it later.
-    const entry: ViewRead = {
-      askedAt: cursor.current,
-      owner,
-      seq: viewReads.current++,
-    };
-    const request: Promise<SessionView> = readView(id)
-      .then(
-        (next) => {
-          noteView(next);
-          viewFresh.current.set(
-            id,
-            Math.max(viewFresh.current.get(id) ?? -1, entry.seq),
-          );
-          viewLoaded(id, entry.seq);
-          return catchUp(remember(next));
-        },
-        (error) => {
-          viewFailed(id, error, entry);
-          throw error;
-        },
-      )
-      .finally(() => {
-        if (loading.current.get(id)?.request === request)
-          loading.current.delete(id);
-      });
-    entry.request = request;
-    loading.current.set(
-      id,
-      entry as typeof entry & { request: typeof request },
-    );
-    return request;
-  }
-  /**
-   * A read of a session's view, started as `seq`, loaded. It answers the
-   * session's retry only when it started after what the retry waits for:
-   * an older read finishing after a newer one failed leaves that retry due.
-   */
-  function viewLoaded(id: string, seq: number) {
-    const retry = viewRetry.current;
-    if (retry?.id !== id || seq < retry.from) return;
-    clearTimeout(retry.timer);
-    viewRetry.current = undefined;
-    const stale = retry.shown;
-    if (stale !== undefined)
-      setError((current) => (current === stale ? "" : current));
-  }
-  /**
-   * A failed read of a session's view. Only the open session's is retried:
-   * a transient failure (a restarting proxy, a stalled or unreadable answer,
-   * a server error) is read again while the session stays open and the app
-   * is in the foreground. A server error shows meanwhile, until it loads.
-   * A read that one started after it answers for, loaded or still under
-   * way, fails without an error or a retry: the newer one decides. A view
-   * cached before it never does, whatever its cursor: after a gap in the
-   * stream, as when missed events expired, that cursor says nothing of what
-   * happened since.
-   */
-  function viewFailed(id: string, error: Error, read: ViewRead) {
-    if (sessionGone(id, error)) return;
-    if ((viewFresh.current.get(id) ?? -1) > read.seq) return;
-    const newer = loading.current.get(id);
-    if (newer && newer !== read && newer.seq > read.seq) {
-      newer.owner ||= read.owner;
-      return;
-    }
-    if (!transient(error)) return setError(error.message);
-    let retry = viewRetry.current;
-    if (retry?.id !== id) {
-      clearTimeout(retry?.timer);
-      retry = viewRetry.current = {
-        id,
-        tries: 0,
-        from: read.seq + 1,
-        until: 0,
-      };
-    }
-    retry.from = Math.max(retry.from, read.seq + 1);
-    // Asked for by the owner, even an unreachable workbench shows, as for
-    // the state; otherwise it shows as disconnected.
-    if (read.owner || !unreachable(error))
-      setError((retry.shown = String(error.message)));
-    // Another read failed while this retry waits: it answers both.
-    if (retry.timer) return;
-    const waiting = retry,
-      ms = Math.min(30_000, 1_000 * 2 ** waiting.tries++);
-    waiting.until = Date.now() + ms;
-    waiting.timer = setTimeout(() => {
-      waiting.timer = undefined;
-      whenVisible(() => {
-        if (viewRetry.current === waiting && selectedRef.current === id)
-          void load(id, {
-            after: cursor.current,
-            retrying: true,
-          }).catch(() => {});
-      });
-    }, ms);
-  }
-  /**
-   * Handles a failed load of a session's view that needs no error: one the
-   * owner already left, or one that no longer exists.
-   */
-  function sessionGone(id: string, error: Error) {
-    // An older request must never undo navigation to another session.
-    if (selectedRef.current !== id) return true;
-    if (error instanceof ApiError && error.status === 404) {
-      views.current.delete(id);
-      localStorage.setItem(
-        recentKey,
-        JSON.stringify(readRecent().filter((recent) => recent !== id)),
-      );
-      selectedRef.current = undefined;
-      // Going back to a session that is gone shows the overview in its place.
-      if (currentPlace()?.session === id) replacePlace({});
-      setSelected(undefined);
-      setView(undefined);
-      return true;
-    }
-    return false;
-  }
-  // Pausing on a session that isn't cached loads it before the click.
-  const prefetch = (id: string) => ({
-    onPointerEnter: () => {
-      clearTimeout(prefetchTimer.current);
-      if (!views.current.has(id))
-        prefetchTimer.current = setTimeout(() => {
-          // A click meanwhile may already have loaded it; a hidden app,
-          // backgrounded just after the hover, reads nothing.
-          if (!views.current.has(id) && !document.hidden)
-            void load(id).catch(() => {});
-        }, 120);
-    },
-    onPointerLeave: () => clearTimeout(prefetchTimer.current),
-  });
-  /**
-   * Reloads the parts a refresh asks for, the open session's view alongside
-   * the state, saying what each snapshot covers. A part that failed is
-   * reported as such, so the other one, loaded, isn't read again.
-   */
-  async function loadParts(want: {
-    state: boolean;
-    view: boolean;
-    owner?: boolean;
-  }): Promise<Covered> {
-    const id = selectedRef.current,
-      // The loader retries a view that failed, so a refresh never does.
-      viewing =
-        id && want.view
-          ? load(id, { after: cursor.current, owner: want.owner })
-          : undefined,
-      stating = want.state ? readState() : undefined;
-    viewing?.catch(() => {});
-    const covered: Covered = {},
-      failing = { state: false, view: false };
-    let failure: Error | undefined;
-    // The state shows as soon as it arrives, without waiting for the view.
-    if (stating)
-      await stating.then(
-        (next) => {
-          setState(next);
-          stateInstance.current = next.instance;
-          watchTurns.current(next.sessions, next.merges);
-          covered.state = next.cursor;
-          snapshots.current.state = Math.max(
-            snapshots.current.state,
-            next.cursor,
-          );
-        },
-        (error) => {
-          failure = error;
-          failing.state = true;
-        },
-      );
-    if (id && viewing)
-      await viewing.then(
-        (next) => {
-          // Its cursor covers only the session it shows: once the owner
-          // moved to another, a refresh due for that one still runs.
-          if (selectedRef.current === id) covered.view = next.cursor;
-        },
-        () => {},
-      );
-    // Where the event stream may resume: only past what every snapshot just
-    // loaded covers. The open view, read first, can be older than the state,
-    // and events between the two would otherwise never reach it. Without the
-    // open view beside it, the state says nothing of the view. A part that
-    // failed is read again whole, so what the others covered still counts:
-    // a stream opened after a failed startup state resumes from the loaded
-    // view instead of from the server's present, which would skip progress
-    // saved in between. It counts only while what it read is still what
-    // shows: a session opened meanwhile, even from the overview, may have a
-    // view older than the state, and the first stream's starting point waits
-    // for that view instead.
-    if (want.state && selectedRef.current === id && (!id || viewing)) {
-      const resume = Math.min(
-        covered.state ?? Infinity,
-        covered.view ?? Infinity,
-      );
-      if (resume !== Infinity)
-        if (resume > cursor.current) {
-          cursor.current = resume;
-          skipped.current = Math.max(skipped.current, resume);
-        }
-    }
-    if (failure) throw new PartsFailed(failure, failing);
-    return covered;
-  }
-  const latestLoad = useRef(loadParts);
-  latestLoad.current = loadParts;
-  const refresher = useRef<ReturnType<typeof createRefresher>>(undefined);
-  refresher.current ??= createRefresher({
-    load: (want) => latestLoad.current(want),
-    paused: () => document.hidden,
-    whenResumed: whenVisible,
-    setError,
-    setConnected,
-  });
-  /**
-   * Reloads the workbench state and the open session's view, or one of them.
-   * Background refreshes, which the owner didn't ask for, show an unreachable
-   * workbench as disconnected rather than as an error.
-   */
-  const refresh = (parts?: Parts, options?: { background?: boolean }) =>
-    refresher.current!(parts, options);
-  /**
-   * Follows a running turn of the open session: its progress and the part of
-   * its streaming reply this view lacks, without reloading the whole view.
-   * `at` is the cursor of the progress event that asked: a full snapshot
-   * taken at or after it already shows that progress, so the answer, which
-   * may be for a turn that finished long ago, is dropped rather than merged.
-   * Merged, a reply outside that snapshot's message window would show again
-   * after newer messages.
-   */
-  async function follow(
-    sessionId: string,
-    executionId: string,
-    at: number,
-    attempt = 0,
-  ): Promise<void> {
-    const covered = () => (views.current.get(sessionId)?.cursor ?? -1) >= at;
-    if (covered()) return;
-    // A hidden app reads nothing in the background; it follows on showing.
-    if (document.hidden)
-      return whenVisible(() => {
-        if (selectedRef.current === sessionId)
-          void follow(sessionId, executionId, at, attempt);
-      });
-    if (following.current.busy) {
-      following.current.next = [sessionId, executionId, at];
-      return;
-    }
-    following.current.busy = true;
-    clearTimeout(following.current.retry);
-    const asked = ++following.current.asked;
-    try {
-      const replyId = `reply-${executionId}`,
-        known = views.current.get(sessionId);
-      if (!known) return;
-      // What this view holds of the reply: its length locates the new part
-      // only within the same generation of its text.
-      const sent = known.messages.find((m) => m.id === replyId),
-        from = sent?.content.length ?? 0,
-        generation = sent?.replyGeneration ?? 0;
-      const live = await api<SessionLive>(
-        `/sessions/${sessionId}/live?execution=${encodeURIComponent(executionId)}&from=${from}${sent ? `&generation=${generation}` : ""}`,
-        "GET",
-        undefined,
-        { deadline: readDeadline },
-      );
-      const current = views.current.get(sessionId);
-      // A view loaded after this answer was taken, such as the completed
-      // turn's, already knows more than it, as does one loaded meanwhile
-      // that covers the event that asked.
-      if (!current || live.cursor < current.cursor || covered()) return;
-      const held = current.messages.find((m) => m.id === replyId);
-      // The view changed meanwhile, so the reply's new part no longer fits it.
-      if (
-        live.reply &&
-        !live.reply.reset &&
-        ((held?.content.length ?? 0) !== from ||
-          (held?.replyGeneration ?? 0) !== generation)
-      )
-        // Read in the background: the owner asked for none of it, and a
-        // hidden app reads it once shown.
-        return void refresh({ state: false, view: true }, { background: true });
-      // This answer is the newest progress, so no earlier one overrides it.
-      streamed.current.delete(sessionId);
-      remember({
-        ...current,
-        executions: upsert(current.executions, live.execution),
-        messages: live.reply
-          ? upsert(current.messages, {
-              ...live.reply.message,
-              content: live.reply.reset
-                ? live.reply.message.content
-                : (held?.content ?? "") + live.reply.message.content,
-            })
-          : current.messages,
-      });
-      // Recorded after the merge, whose view cursor is older than the answer.
-      streamed.current.set(sessionId, { at, executionId });
-    } catch {
-      // The event that asked is behind the cursor, and the turn may say
-      // nothing more for minutes: read again, a little later each time, while
-      // the session stays open and nothing newer asked. After about half a
-      // minute the whole view reloads instead, retrying on its own.
-      if (following.current.next || selectedRef.current !== sessionId) return;
-      if (attempt >= 5)
-        return void refresh({ state: false, view: true }, { background: true });
-      following.current.retry = setTimeout(
-        () => {
-          if (
-            following.current.asked === asked &&
-            selectedRef.current === sessionId
-          )
-            whenVisible(() => {
-              if (
-                following.current.asked === asked &&
-                selectedRef.current === sessionId
-              )
-                void follow(sessionId, executionId, at, attempt + 1);
-            });
-        },
-        1_000 * 2 ** attempt,
-      );
-    } finally {
-      following.current.busy = false;
-      const next = following.current.next;
-      following.current.next = undefined;
-      if (next && next[0] === selectedRef.current) void follow(...next);
-    }
-  }
-  useEffect(() => {
-    // Explicit foreground activity renews the login; background refreshes and
-    // event streams must not keep an unattended browser signed in forever.
-    let lastAttempt = 0;
-    const active = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus())
-        return;
-      if (Date.now() - lastAttempt < 5 * 60_000) return;
-      lastAttempt = Date.now();
-      void api("/auth/renew", "POST").catch((error) => {
-        if (error instanceof ApiError && error.status === 401)
-          setError(error.message);
-      });
-    };
-    active();
-    window.addEventListener("focus", active);
-    document.addEventListener("visibilitychange", active);
-    document.addEventListener("pointerdown", active);
-    document.addEventListener("keydown", active);
-    document.addEventListener("wheel", active, { passive: true });
-    return () => {
-      window.removeEventListener("focus", active);
-      document.removeEventListener("visibilitychange", active);
-      document.removeEventListener("pointerdown", active);
-      document.removeEventListener("keydown", active);
-      document.removeEventListener("wheel", active);
-    };
-  }, []);
-  useEffect(() => {
-    let stream: EventSource | undefined,
-      closed = false,
-      timer: ReturnType<typeof setTimeout>,
-      lastEvent = 0;
-    const parts = { state: false, view: false, cursor: 0 };
-    // Events say what changed: progress of the open session's turn streams
-    // into its view; other session events reload the state, and the view only
-    // when they concern the open session.
-    const update = (e: Event) => {
-      const event = JSON.parse((e as MessageEvent).data) as {
-        cursor: number;
-        type: string;
-        sessionId?: string;
-        data: { id?: string };
-      };
-      cursor.current = Math.max(cursor.current, event.cursor);
-      lastEvent = Date.now();
-      if (event.type === "execution.progress") {
-        if (event.sessionId && event.data.id)
-          progressed.current.set(event.sessionId, {
-            executionId: event.data.id,
-            cursor: event.cursor,
-          });
-        if (
-          event.sessionId &&
-          event.sessionId === selectedRef.current &&
-          event.data.id
-        )
-          void follow(event.sessionId, event.data.id, event.cursor);
-        return;
-      }
-      parts.state = true;
-      parts.cursor = Math.max(parts.cursor, event.cursor);
-      if (event.sessionId) {
-        invalidated.current.set(
-          event.sessionId,
-          Math.max(invalidated.current.get(event.sessionId) ?? 0, event.cursor),
-        );
-        if (event.sessionId === selectedRef.current) parts.view = true;
-      }
-      clearTimeout(timer);
-      // A snapshot that covers the event, such as one a reconnect is already
-      // reading when the stream replays what it missed, answers it.
-      timer = setTimeout(() => {
-        const next = { ...parts },
-          seen = snapshots.current;
-        parts.state = parts.view = false;
-        parts.cursor = 0;
-        if (next.cursor <= seen.state) next.state = false;
-        if (
-          seen.view.id === selectedRef.current &&
-          next.cursor <= seen.view.cursor
-        )
-          next.view = false;
-        if (next.state || next.view) void refresh(next, { background: true });
-      }, 70);
-    };
-    // A stream the proxy refused while the workbench restarted stays closed,
-    // so it reopens, a little later each time, where the state left off.
-    let retries = 0,
-      reopening: ReturnType<typeof setTimeout> | undefined,
-      opened = false,
-      // Whether the stream may have missed events since a connection last
-      // opened: an attempt failed, or hiding the app closed or kept one from
-      // opening. The replay may no longer have them.
-      attemptsFailed = false;
-    const open = () => {
-      reopening = undefined;
-      if (closed) return;
-      // Deferred while hidden, as for a tab that starts hidden: what happens
-      // until it opens may be gone from replay by then.
-      if (document.hidden) return void (attemptsFailed = true);
-      stream?.close();
-      const next = new EventSource(
-        cursor.current ? `/api/events?after=${cursor.current}` : "/api/events",
-      );
-      stream = next;
-      // Whether this connection is the first: a later one reads everything
-      // again when it opens.
-      let first = false;
-      next.onopen = () => {
-        retries = 0;
-        setConnected(true);
-        // A reopened stream may have missed what happened meanwhile. So may
-        // the first one after attempts that failed: the reads those attempts
-        // made moved the replay position, perhaps past a view still loading,
-        // such as a hover prefetch the owner then opened.
-        const missed = opened || attemptsFailed;
-        if (missed) {
-          // What it missed may be gone from replay: only views read from
-          // now on show it, never one already under way.
-          viewGap.current = viewReads.current;
-          void refresh(undefined, { background: true });
-        }
-        first = !missed;
-        opened = true;
-        attemptsFailed = false;
-      };
-      // The first stream may come from an application restarted since the
-      // state was read. What the old one showed of the worker and the host
-      // has no event to replay, such as a worker that went offline in
-      // between, so the state is read again.
-      next.addEventListener("hello", (e) => {
-        lastEvent = Date.now();
-        const { instance } = JSON.parse((e as MessageEvent).data) as {
-          instance?: string;
-        };
-        if (
-          first &&
-          stateInstance.current &&
-          instance &&
-          instance !== stateInstance.current
-        )
-          void refresh({ state: true, view: false }, { background: true });
-      });
-      next.onerror = () => {
-        setConnected(false);
-        if (next.readyState === EventSource.CLOSED) failed();
-      };
-      next.addEventListener("update", update);
-      // The server pings a quiet stream, so a quiet stream costs no reloads.
-      next.addEventListener("ping", () => (lastEvent = Date.now()));
-      // Also when this attempt started, for its deadline.
-      lastEvent = Date.now();
-    };
-    // A stream that could not open, or would not: an EventSource says nothing
-    // of why, so ordinary requests find out, showing an expired login as one
-    // rather than retrying in silence, and the stream reopens later. Until it
-    // does, each attempt (2 seconds apart, then up to 30) also brings the
-    // state and the open conversation up to date; they stop once it opens.
-    const failed = () => {
-      stream?.close();
-      stream = undefined;
-      attemptsFailed = true;
-      if (reopening || closed) return;
-      void refresh(undefined, { background: true });
-      reopening = setTimeout(open, Math.min(30_000, 2_000 * 2 ** retries++));
-    };
-    // When the owner opened another session while the first reads ran, they
-    // set no replay position: the view they read is not the one open. The
-    // stream then resumes from what the state and the open session's view
-    // both cover, never from the server's present, which would skip progress
-    // saved after that view's snapshot. A view still loading was asked for
-    // before the state answered, so it may be older and is waited for; any
-    // asked for later is newer than the state.
-    async function startingPoint() {
-      // The owner may move on while a view loads, to a session whose own
-      // read, perhaps a prefetch, is also older than the state: each one
-      // open after a wait is waited for in turn.
-      for (;;) {
-        if (cursor.current) return;
-        const asked = selectedRef.current,
-          pending = asked ? loading.current.get(asked)?.request : undefined;
-        if (!pending) break;
-        await pending.catch(() => {});
-      }
-      const id = selectedRef.current,
-        bounds = [
-          snapshots.current.state,
-          (id && views.current.get(id)?.cursor) || 0,
-        ].filter((c) => c > 0);
-      if (bounds.length) {
-        cursor.current = Math.min(...bounds);
-        skipped.current = Math.max(skipped.current, cursor.current);
-      }
-    }
-    // The stream starts where the first state left off, so it never replays
-    // history the state already shows.
-    let started = false;
-    void refresh()
-      .then(startingPoint)
-      .then(() => {
-        started = true;
-        open();
-      });
-    // A stream that neither pings nor updates has stalled somewhere between
-    // here and the server: reopening it catches up from the cursor. One still
-    // connecting after 20 seconds has failed.
-    const watchdog = setInterval(() => {
-      if (document.hidden || !stream) return;
-      if (stream.readyState === EventSource.OPEN) {
-        if (Date.now() - lastEvent > 45_000) open();
-      } else if (Date.now() - lastEvent > 20_000) {
-        setConnected(false);
-        failed();
-      }
-    }, 5_000);
-    // A hidden app (a phone's Home Screen app in the background) keeps no
-    // stream; push notifications cover it, and showing it again catches up.
-    const visibility = () => {
-      if (document.hidden) {
-        // Even before the first stream opened: one cancelled while it
-        // connected, or never started, leaves a gap its replay may not fill.
-        attemptsFailed = true;
-        clearTimeout(reopening);
-        reopening = undefined;
-        stream?.close();
-        stream = undefined;
-      } else if (started && !stream && !reopening) open();
-    };
-    document.addEventListener("visibilitychange", visibility);
-    return () => {
-      closed = true;
-      stream?.close();
-      clearTimeout(timer);
-      clearTimeout(reopening);
-      clearInterval(watchdog);
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, []);
-  useEffect(() => {
-    setFocusedSession(selected);
-    if (selected) visit({ session: selected });
-    if (selected) {
-      localStorage.setItem("selected-session", selected);
-      localStorage.setItem(
-        recentKey,
-        JSON.stringify(
-          [selected, ...readRecent().filter((id) => id !== selected)].slice(
-            0,
-            20,
-          ),
-        ),
-      );
-    } else localStorage.removeItem("selected-session");
-    // A session just started arrives with its view already loaded; one opened
-    // before shows its cached view while the current one loads.
-    setView((v) =>
-      v?.session.id === selected
-        ? v
-        : selected
-          ? views.current.get(selected)
-          : undefined,
-    );
-    if (!selected) return;
-    void load(selected).then(
-      (next) => {
-        if (selectedRef.current !== selected) return;
-        // A change announced after this view's snapshot, while the
-        // session wasn't open, isn't in it: a prefetch read it earlier.
-        // So may one the replay position skipped past. The refresh path
-        // reads it, waiting while the app is hidden.
-        if (
-          (invalidated.current.get(selected) ?? 0) > next.cursor ||
-          next.cursor < skipped.current
-        )
-          void refresh({ state: false, view: true }, { background: true });
-      },
-      // The loader shows the error and retries.
-      () => {},
-    );
-    return () => {
-      const retry = viewRetry.current;
-      if (retry?.id !== selected) return;
-      clearTimeout(retry.timer);
-      viewRetry.current = undefined;
-    };
-  }, [selected]);
   // Without an open session, the place is a project's page or the overview.
   useEffect(() => {
     if (!selected)
@@ -1899,7 +392,7 @@ export default function App() {
             JSON.stringify({ ...readMemory(session), ...shown }),
           );
         }
-        const cached = place.session && views.current.get(place.session);
+        const cached = place.session && cachedView(place.session);
         if (cached) setView(cached);
         setSelected(place.session);
       }),
@@ -2015,19 +508,10 @@ export default function App() {
       watcher?.destroy();
     };
   }, [navOpen]);
-  async function action(fn: () => Promise<unknown>) {
-    setError("");
-    try {
-      await fn();
-      await refresh();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }
   function choose(id: string) {
     // Opening the session loads it; a pending hover prefetch would repeat that.
-    clearTimeout(prefetchTimer.current);
-    const cached = views.current.get(id);
+    cancelPrefetch();
+    const cached = cachedView(id);
     if (cached) setView(cached);
     setSelected(id);
     setOpened(undefined);
@@ -2046,7 +530,7 @@ export default function App() {
     tab: ProjectTab = "sessions",
     operations?: { view: OperationsView; batchId: string },
   ) {
-    clearTimeout(prefetchTimer.current);
+    cancelPrefetch();
     setSelected(undefined);
     setOpened({
       id,
@@ -2061,7 +545,7 @@ export default function App() {
   }
   /** Opens the approvals inbox. */
   function openInbox() {
-    clearTimeout(prefetchTimer.current);
+    cancelPrefetch();
     setSelected(undefined);
     setOpened(undefined);
     setInbox(true);
@@ -5561,66 +4045,6 @@ function PushSettings() {
     </div>
   );
 }
-// Keep draft updates local: typing must not render the history or supporting panels.
-type EmptyHeight = { current?: { key: string; height: number } };
-/** Grows a message box with its draft, from one line up to its CSS max-height. */
-function fitMessage(
-  node: HTMLTextAreaElement,
-  empty: EmptyHeight,
-  placeholder: string,
-) {
-  // Measuring empties the box for a moment. Hold the space around it, or the
-  // conversation above grows meanwhile and the browser clamps its scroll.
-  const outer = node.parentElement!;
-  outer.style.minHeight = `${outer.offsetHeight}px`;
-  node.style.height = "";
-  if (node.scrollHeight) {
-    // A placeholder wrapping onto more lines sizes the empty message; the
-    // first keystroke must not shrink it under the owner's thumb.
-    const key = `${node.clientWidth}:${placeholder}`;
-    if (empty.current?.key !== key) {
-      const probe = node.cloneNode() as HTMLTextAreaElement;
-      probe.value = "";
-      probe.style.cssText = `position: absolute; visibility: hidden; width: ${node.clientWidth}px`;
-      node.after(probe);
-      empty.current = { key, height: probe.scrollHeight };
-      probe.remove();
-    }
-    const height = Math.max(node.scrollHeight, empty.current.height);
-    node.style.height = `${height + 1}px`;
-  }
-  outer.style.minHeight = "";
-}
-/**
- * A message box's keys: Shift+Tab switches the turn mode, Ctrl+Enter adds a
- * line, and Enter sends unless a touch keyboard's Return is adding one.
- */
-function messageKey(
-  ev: ReactKeyboardEvent<HTMLTextAreaElement>,
-  toggleMode: (() => void) | undefined,
-  newline: (draft: string, caret: number) => void,
-) {
-  if (ev.key === "Tab" && ev.shiftKey && toggleMode) {
-    ev.preventDefault();
-    toggleMode();
-    return;
-  }
-  if (ev.key !== "Enter" || ev.nativeEvent.isComposing) return;
-  if (ev.ctrlKey) {
-    ev.preventDefault();
-    const input = ev.currentTarget,
-      start = input.selectionStart,
-      end = input.selectionEnd;
-    newline(
-      input.value.slice(0, start) + "\n" + input.value.slice(end),
-      start + 1,
-    );
-  } else if (!ev.shiftKey && !ev.altKey) {
-    if (touchKeyboard() && !ev.metaKey) return;
-    ev.preventDefault();
-    ev.currentTarget.form?.requestSubmit();
-  }
-}
 function Composer({
   session: s,
   action,
@@ -8084,9 +6508,6 @@ const activityLabels: Record<Activity["kind"], string> = {
   error: "Error",
   event: "Event",
 };
-function atBottom(el: HTMLElement) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-}
 function ActivityPanel({ path, view }: { path: string; view: SessionView }) {
   const runs = view.executions.filter((x) => x.status !== "queued");
   const [chosen, setChosen] = useState<string>(),
@@ -8527,71 +6948,6 @@ function mergedToMain(view: SessionView) {
   if (d?.mode !== "merge_main" || d.status !== "merged" || !d.revision) return;
   return view.environment.revision === d.revision ? "current" : "changed";
 }
-/** A menu that closes on Escape, a press or focus outside it, or a choice. */
-function PopoverMenu({
-  label,
-  summary,
-  className,
-  popover = "menu-popover",
-  children,
-}: {
-  label: string;
-  summary: ReactNode;
-  className: string;
-  popover?: string;
-  children: ReactNode;
-}) {
-  const menu = useRef<HTMLDetailsElement>(null),
-    [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!open) return;
-    const close = () => {
-      if (menu.current) menu.current.open = false;
-    };
-    const press = (event: PointerEvent) => {
-      if (!menu.current?.contains(event.target as Node)) close();
-    };
-    // A press in the preview frame reaches only the window, as a blur.
-    document.addEventListener("pointerdown", press);
-    window.addEventListener("blur", close);
-    return () => {
-      document.removeEventListener("pointerdown", press);
-      window.removeEventListener("blur", close);
-    };
-  }, [open]);
-  return (
-    <details
-      ref={menu}
-      className={className}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-      onBlur={(event) => {
-        // Safari does not focus a pressed button, so a press on a choice blurs
-        // the menu towards nothing; only focus moving elsewhere closes it.
-        if (
-          event.relatedTarget &&
-          !event.currentTarget.contains(event.relatedTarget)
-        )
-          event.currentTarget.open = false;
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && event.currentTarget.open) {
-          // Handled here, so it does not also move focus to the message.
-          event.preventDefault();
-          event.currentTarget.open = false;
-          event.currentTarget.querySelector("summary")?.focus();
-        }
-      }}
-    >
-      <summary aria-label={label} title={label}>
-        {summary}
-      </summary>
-      <div className={popover}>{children}</div>
-    </details>
-  );
-}
-const closeMenu = (event: { currentTarget: HTMLElement }) => {
-  event.currentTarget.closest("details")!.open = false;
-};
 /** Whether the session can be reviewed, delivered or merged right now. */
 function deliveryState(view: SessionView, project: Project) {
   const s = view.session;
