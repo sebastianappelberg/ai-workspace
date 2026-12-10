@@ -4,6 +4,7 @@ import type { Project, Session } from "../shared/types.ts";
 import { api, Icon } from "./ui.tsx";
 import { Operations, type OperationsView } from "./Operations.tsx";
 import type { AutomationModelOptions } from "./Models.tsx";
+import type { Place } from "./places.ts";
 
 /**
  * A project's page: everything about one project in one place. Each section is
@@ -18,6 +19,18 @@ const projectTabs: { id: ProjectTab; name: string }[] = [
 ];
 export const isProjectTab = (value?: string): value is ProjectTab =>
   projectTabs.some((t) => t.id === value);
+
+/** The project page a place shows, if it shows one. */
+export function projectPlace(place?: Place) {
+  if (!place?.project || place.session) return undefined;
+  const tab: ProjectTab = isProjectTab(place.panel) ? place.panel : "sessions";
+  return {
+    id: place.project,
+    tab,
+    operationsView: place.operationsView,
+    batchId: place.batchId,
+  };
+}
 
 /** What a project works on: its repositories or where creating one stands. */
 export function repositorySummary(p: Project) {

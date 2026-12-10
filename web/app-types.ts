@@ -13,8 +13,6 @@ import type {
   SnippetName,
   TurnMode,
 } from "../shared/types.ts";
-import { isProjectTab, type ProjectTab } from "./Project.tsx";
-import type { Place } from "./places.ts";
 
 export type State = {
   projects: Project[];
@@ -189,17 +187,5 @@ export const readRecent = (): string[] => {
 
 /** No snippets yet: one empty list, so completion keeps its identity. */
 export const noSnippets: SnippetName[] = [];
-
-/** The project page a place shows, if it shows one. */
-export function projectPlace(place?: Place) {
-  if (!place?.project || place.session) return undefined;
-  const tab: ProjectTab = isProjectTab(place.panel) ? place.panel : "sessions";
-  return {
-    id: place.project,
-    tab,
-    operationsView: place.operationsView,
-    batchId: place.batchId,
-  };
-}
 
 export type ActionRunner = (fn: () => Promise<unknown>) => Promise<void>;
