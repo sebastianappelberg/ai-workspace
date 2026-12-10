@@ -12,7 +12,15 @@ import type {
 } from "../../shared/types.ts";
 import { estimateTokens, promptTokens } from "../../shared/usage.ts";
 
-export type Auth = Record<string, any>;
+export type Auth = Record<string, unknown>;
+export type StreamEvent = Record<string, unknown>;
+
+export const asRecord = (
+  value: unknown,
+): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 
 /** A subscription login: the file in an agent home and how to judge it. */
 export interface CredentialRule {
@@ -58,7 +66,7 @@ export interface MeterState {
 
 /** What one run's stream says, gathered event by event. */
 export interface StreamParser {
-  event(e: any): void;
+  event(e: StreamEvent): void;
   finish(): {
     output: string;
     nativeId?: string;
@@ -127,13 +135,13 @@ export interface HarnessAdapter {
   stream: {
     /** Each streamed reply replaces the last, or adds to it. */
     reply: "replace" | "append";
-    nativeId(e: any): unknown;
-    progress(e: any): { reply?: string; progress?: string };
-    activity(e: any): ActivityEntry[];
+    nativeId(e: StreamEvent): unknown;
+    progress(e: StreamEvent): { reply?: string; progress?: string };
+    activity(e: StreamEvent): ActivityEntry[];
     /** For harnesses whose messages arrive in pieces: one run's activity,
      * which assembles each message before recording it. */
-    activityReader?(): (e: any) => ActivityEntry[];
-    usage(e: any, meter: MeterState): void;
+    activityReader?(): (e: StreamEvent) => ActivityEntry[];
+    usage(e: StreamEvent, meter: MeterState): void;
     parser(): StreamParser;
     /** The run failed signing in before any inference or tool ran. */
     authFailure(log: string, stderr: string): boolean;
@@ -274,10 +282,14 @@ export function* entries(log: string, start: number) {
   for (const line of log.split("\n")) {
     const when: Turn = position < start ? "earlier" : "current";
     position += Buffer.byteLength(line) + 1;
+    let parsed: unknown;
     try {
-      const e = JSON.parse(line);
-      if (e && typeof e === "object") yield { e, when };
-    } catch {}
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const e = asRecord(parsed);
+    if (e) yield { e, when };
   }
 }
 
@@ -285,23 +297,28 @@ export const firstLine = (text: string) =>
   text.trim().split("\n", 1)[0].slice(0, 300) || "(empty)";
 export const pretty = (value: unknown) =>
   typeof value === "string" ? value : JSON.stringify(value, null, 2);
-export function toolSummary(name: string, input: any): string {
-  const value =
-    input?.command ??
-    input?.file_path ??
-    input?.path ??
-    input?.pattern ??
-    input?.url ??
-    input?.query ??
-    input?.description ??
-    Object.values(input ?? {}).find((v) => typeof v === "string");
+export function toolSummary(name: string, input: unknown): string {
+  const record = asRecord(input);
+  const value = record
+    ? (record.command ??
+      record.file_path ??
+      record.path ??
+      record.pattern ??
+      record.url ??
+      record.query ??
+      record.description ??
+      Object.values(record).find((v) => typeof v === "string"))
+    : undefined;
   return value === undefined ? name : `${name} · ${firstLine(String(value))}`;
 }
 export function resultText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content))
     return content
-      .map((b: any) => (b?.type === "text" ? b.text : `[${b?.type}]`))
+      .map((b) => {
+        const block = asRecord(b);
+        return block?.type === "text" ? block.text : `[${block?.type}]`;
+      })
       .join("\n");
   return pretty(content);
 }

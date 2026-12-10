@@ -122,10 +122,17 @@ process.on("SIGINT", () => void stop());
 process.channel?.unref();
 // A failed update also starts a session that fixes it (server/update-fix.ts).
 const hostNotice = (notice: unknown) => app.hostNotice(notice);
-process.on("message", (message: any) => {
+process.on("message", (message: unknown) => {
   if (message === "stop") void stop();
   // The launcher reports updates of its own checkout for the header notice.
-  else if (message?.type === "host-update") hostNotice(message.notice);
+  else if (
+    message &&
+    typeof message === "object" &&
+    "type" in message &&
+    message.type === "host-update" &&
+    "notice" in message
+  )
+    hostNotice(message.notice);
 });
 // A hosted installation's updater (deploy/update.sh) leaves its latest notice
 // here: its progress, what it did before starting the application, or why the

@@ -444,17 +444,24 @@ const operationTimer = setInterval(async () => {
       let outcome: OperationOutcome;
       try {
         if (op.kind === "prove") {
-          const { proof, ...environment } = await run("prove");
-          outcome = { status: "succeeded", environment, result: proof };
+          const { proof, ...environment } = (await run("prove")) as {
+            proof: unknown;
+            [key: string]: unknown;
+          };
+          outcome = {
+            status: "succeeded",
+            environment: environment as OperationOutcome["environment"],
+            result: proof,
+          };
         } else if (op.kind === "save-data")
           outcome = { status: "succeeded", result: await run("save-data") };
         else {
           if (op.kind === "reset-data") await run("reset-data");
           outcome = {
             status: "succeeded",
-            environment: await run(
+            environment: (await run(
               op.kind === "refresh" ? "refresh" : "prepare",
-            ),
+            )) as OperationOutcome["environment"],
           };
         }
       } catch (error) {

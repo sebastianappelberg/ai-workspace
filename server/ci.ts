@@ -45,11 +45,58 @@ const headers = (token: string) => ({
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
 });
-async function github(
+interface GhWorkflowRun {
+  id?: unknown;
+  name?: unknown;
+  display_title?: unknown;
+  html_url?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+  head_sha?: unknown;
+}
+interface GhWorkflowRunsResponse {
+  workflow_runs?: GhWorkflowRun[];
+  total_count?: unknown;
+}
+interface GhStep {
+  name?: unknown;
+  status?: string;
+  conclusion?: string | null;
+}
+interface GhJob {
+  id?: unknown;
+  name?: unknown;
+  status?: string;
+  conclusion?: string | null;
+  steps?: GhStep[];
+}
+interface GhJobsResponse {
+  jobs?: GhJob[];
+}
+interface GhAnnotation {
+  annotation_level?: unknown;
+  path?: unknown;
+  start_line?: unknown;
+  title?: unknown;
+  message?: unknown;
+}
+interface GhWorkflow {
+  state?: unknown;
+}
+interface GhWorkflowsResponse {
+  workflows?: GhWorkflow[];
+  total_count?: unknown;
+}
+interface GhContentEntry {
+  type?: unknown;
+  name?: unknown;
+}
+
+async function github<T = unknown>(
   path: string,
   token: string,
   fetcher: Fetcher,
-): Promise<any> {
+): Promise<T> {
   const r = await fetcher(`${api}${path}`, {
     headers: headers(token),
     signal: AbortSignal.timeout(30_000),
@@ -58,7 +105,7 @@ async function github(
     throw new Error(
       `GitHub returned ${r.status} for ${path.split("?")[0]}: ${redact(await r.text()).slice(-500)}`,
     );
-  return r.json();
+  return r.json() as Promise<T>;
 }
 
 /** Common secret formats, beyond the workbench's own, that CI logs print. */
@@ -189,19 +236,17 @@ export async function workflowRuns(
   token: string,
   fetcher: Fetcher = fetch,
 ) {
-  const rows: any[] = [];
+  const rows: GhWorkflowRun[] = [];
   let total = 0,
     read = 0,
     exhausted = false;
   for (let page = 1; page <= ciLimits.runPages; page++) {
-    const body = await github(
+    const body = await github<GhWorkflowRunsResponse>(
       `/repos/${repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=${ciLimits.runsPerPage}&page=${page}`,
       token,
       fetcher,
     );
-    const batch: any[] = Array.isArray(body?.workflow_runs)
-      ? body.workflow_runs
-      : [];
+    const batch = Array.isArray(body?.workflow_runs) ? body.workflow_runs : [];
     total = Math.max(total, Number(body?.total_count) || 0);
     read += batch.length;
     rows.push(...batch.filter((r) => !r.head_sha || r.head_sha === sha));
@@ -215,7 +260,7 @@ export async function workflowRuns(
     name: name(r.name ?? r.display_title, "Workflow"),
     url: String(r.html_url || ""),
     status: String(r.status || "queued"),
-    ...(r.conclusion && { conclusion: String(r.conclusion) }),
+    ...(r.conclusion ? { conclusion: String(r.conclusion) } : {}),
   }));
   const covered = exhausted && read >= total;
   const shown = [...runs]
@@ -254,13 +299,13 @@ export async function runFailures(
       truncated = true;
       break;
     }
-    const body = await github(
+    const body = await github<GhJobsResponse>(
       `/repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`,
       token,
       fetcher,
     );
-    const jobs: any[] = (Array.isArray(body?.jobs) ? body.jobs : []).filter(
-      (j: any) => failedConclusion(j.status, j.conclusion),
+    const jobs = (Array.isArray(body?.jobs) ? body.jobs : []).filter((j) =>
+      failedConclusion(j.status, j.conclusion),
     );
     if (!jobs.length) {
       if (failedConclusion(run.status, run.conclusion))
@@ -285,21 +330,21 @@ export async function runFailures(
         continue;
       }
       const steps = (Array.isArray(job.steps) ? job.steps : [])
-        .filter((s: any) => failedConclusion(s.status, s.conclusion))
-        .map((s: any) => name(s.name, "Step"))
+        .filter((s) => failedConclusion(s.status, s.conclusion))
+        .map((s) => name(s.name, "Step"))
         .slice(0, 10);
       const [annotations, log] = await Promise.all([
-        github(
+        github<GhAnnotation[]>(
           `/repos/${repo}/check-runs/${jobId}/annotations?per_page=50`,
           token,
           fetcher,
         ).then(
-          (rows: any) => {
+          (rows) => {
             const list = Array.isArray(rows) ? rows : [];
             if (list.length > ciLimits.annotations) truncated = true;
             return list
               .slice(0, ciLimits.annotations)
-              .map((a: any) =>
+              .map((a) =>
                 clip(
                   redactCi(
                     `${a.annotation_level || "notice"}${a.path && a.path !== ".github" ? ` ${a.path}${a.start_line ? `:${a.start_line}` : ""}` : ""}: ${a.title ? `${a.title}: ` : ""}${a.message || ""}`,
@@ -417,14 +462,12 @@ export async function workflowPresence(
   token: string,
   fetcher: Fetcher = fetch,
 ): Promise<"none" | "present"> {
-  const listed = await github(
+  const listed = await github<GhWorkflowsResponse>(
     `/repos/${repo}/actions/workflows?per_page=100`,
     token,
     fetcher,
   );
-  const workflows: any[] = Array.isArray(listed?.workflows)
-    ? listed.workflows
-    : [];
+  const workflows = Array.isArray(listed?.workflows) ? listed.workflows : [];
   if (
     !Array.isArray(listed?.workflows) ||
     workflows.length < (Number(listed?.total_count) || 0) ||
@@ -443,10 +486,12 @@ export async function workflowPresence(
     throw new Error(
       `GitHub returned ${r.status} for the commit's workflow files: ${redact(await r.text()).slice(-500)}`,
     );
-  const files = await r.json();
+  const files: unknown = await r.json();
   return Array.isArray(files) &&
     !files.some(
-      (f: any) => f?.type !== "dir" && workflowFile.test(String(f?.name)),
+      (f) =>
+        (f as GhContentEntry)?.type !== "dir" &&
+        workflowFile.test(String((f as GhContentEntry)?.name)),
     )
     ? "none"
     : "present";

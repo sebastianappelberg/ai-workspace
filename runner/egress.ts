@@ -1,7 +1,7 @@
 // Every request the runner makes to the outside world leaves through here. The
 // address is checked when the connection opens, not only when the URL is
 // read, so a name that later resolves somewhere private can't get through.
-import { lookup as dnsLookup } from "node:dns";
+import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
@@ -66,7 +66,11 @@ const guardedLookup =
   (
     hostname: string,
     options: { all?: boolean } & Record<string, unknown>,
-    callback: (...args: any[]) => void,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address?: string | LookupAddress[],
+      family?: number,
+    ) => void,
   ) => {
     resolver(hostname, { ...options, all: true }, (error, addresses) => {
       if (error) return callback(error);

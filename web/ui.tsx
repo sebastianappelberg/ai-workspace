@@ -70,7 +70,7 @@ export function transient(error: unknown) {
  * stopped arriving is an unreachable workbench, and one that isn't JSON is an
  * unreadable answer: neither passes for an empty one.
  */
-export async function readJson(r: Response): Promise<any> {
+export async function readJson(r: Response): Promise<unknown> {
   let text: string;
   try {
     text = await r.text();
@@ -102,7 +102,7 @@ export function statusMessage(status: number) {
  * body alike, is abandoned as an unreachable workbench, so a stalled read
  * reaches its caller's retry instead of waiting forever.
  */
-export async function api<T = any>(
+export async function api<T = unknown>(
   path: string,
   method = "GET",
   body?: unknown,
@@ -132,13 +132,21 @@ export async function api<T = any>(
     const value = await readJson(r).catch((error) => {
       if (r.ok) throw error;
     });
-    if (!r.ok)
+    if (!r.ok) {
+      const errBody =
+        value && typeof value === "object" && !Array.isArray(value)
+          ? (value as {
+              error?: unknown;
+              fields?: { field?: string; message: string }[];
+            })
+          : undefined;
       throw new ApiError(
-        (typeof value?.error === "string" && value.error) ||
+        (typeof errBody?.error === "string" && errBody.error) ||
           statusMessage(r.status),
         r.status,
-        Array.isArray(value?.fields) ? value.fields : undefined,
+        Array.isArray(errBody?.fields) ? errBody.fields : undefined,
       );
+    }
     return value as T;
   } finally {
     clearTimeout(timer);

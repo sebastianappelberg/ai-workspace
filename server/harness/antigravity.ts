@@ -6,6 +6,7 @@
 import type { Effort, HarnessModel } from "../../shared/types.ts";
 import { efforts } from "../../shared/models.ts";
 import {
+  asRecord,
   count,
   firstLine,
   isVersion,
@@ -16,6 +17,7 @@ import {
   type Auth,
   type HarnessAdapter,
   type Release,
+  type StreamEvent,
   type Tokens,
 } from "./common.ts";
 
@@ -44,11 +46,8 @@ export async function agyRelease(
   if (!isVersion(version))
     throw new Error("Unexpected version in the Antigravity update manifest");
   // Only Google's own download host, and a checksum the image build verifies.
-  let host = "";
-  try {
-    const parsed = new URL(String(download));
-    host = parsed.protocol === "https:" ? parsed.hostname : "";
-  } catch {}
+  const parsed = URL.parse(String(download));
+  const host = parsed?.protocol === "https:" ? parsed.hostname : "";
   if (host !== "storage.googleapis.com" && host !== "dl.google.com")
     throw new Error("Unexpected download in the Antigravity update manifest");
   if (typeof sha512 !== "string" || !/^[a-f0-9]{128}$/.test(sha512))
@@ -93,41 +92,45 @@ export function parseAgyModels(output: string): HarnessModel[] {
 
 /** Tokens one agy request reported. Its input excludes cache reads, and its
  * output includes thinking. */
-export const agyTokens = (u: any): Tokens => ({
-  input: count(u?.input_tokens),
-  cacheRead: count(u?.cache_read_tokens),
-  cacheWrite: 0,
-  output: count(u?.output_tokens),
-  reasoning: count(u?.thinking_tokens),
-});
+export const agyTokens = (u: unknown): Tokens => {
+  const usage = asRecord(u);
+  return {
+    input: count(usage?.input_tokens),
+    cacheRead: count(usage?.cache_read_tokens),
+    cacheWrite: 0,
+    output: count(usage?.output_tokens),
+    reasoning: count(usage?.thinking_tokens),
+  };
+};
 
-const step = (e: any) =>
-  e?.event === "step_update" &&
-  e.step_update &&
-  typeof e.step_update === "object"
-    ? e.step_update
-    : undefined;
-const result = (e: any) =>
-  e?.event === "result" && e.result && typeof e.result === "object"
-    ? e.result
-    : undefined;
-const stepKey = (s: any) => `${s.conversation_id}:${s.step_index}`;
-const toolName = (s: any) => String(s.tool_info?.name ?? s.tool_name ?? "tool");
+const step = (e: StreamEvent) =>
+  e?.event === "step_update" ? asRecord(e.step_update) : undefined;
+const result = (e: StreamEvent) =>
+  e?.event === "result" ? asRecord(e.result) : undefined;
+const stepKey = (s: Record<string, unknown>) =>
+  `${s.conversation_id}:${s.step_index}`;
+const toolName = (s: Record<string, unknown>) =>
+  String(asRecord(s.tool_info)?.name ?? s.tool_name ?? "tool");
 
 /** A run's activity, given what each reply step has said so far. */
-function activityOf(e: any, replies: Map<string, string>): ActivityEntry[] {
-  if (e?.event === "init")
+function activityOf(
+  e: StreamEvent,
+  replies: Map<string, string>,
+): ActivityEntry[] {
+  if (e?.event === "init") {
+    const init = asRecord(e.init);
     return [
       {
         kind: "event",
-        title: `Started ${e.init?.model ?? "agy"}`,
+        title: `Started ${init?.model ?? "agy"}`,
         detail: pretty({
           conversation_id: e.conversation_id,
-          model: e.init?.model,
-          permission_mode: e.init?.permission_mode,
+          model: init?.model,
+          permission_mode: init?.permission_mode,
         }),
       },
     ];
+  }
   const r = result(e);
   if (r)
     return [
@@ -147,7 +150,8 @@ function activityOf(e: any, replies: Map<string, string>): ActivityEntry[] {
     ];
   if (s.step_type === "agent_response") {
     const key = stepKey(s);
-    const text = (replies.get(key) ?? "") + (s.text_delta ?? "");
+    const delta = typeof s.text_delta === "string" ? s.text_delta : "";
+    const text = (replies.get(key) ?? "") + delta;
     if (s.state !== "DONE") {
       replies.set(key, text);
       return [];
@@ -158,7 +162,7 @@ function activityOf(e: any, replies: Map<string, string>): ActivityEntry[] {
       : [];
   }
   if (s.step_type === "tool") {
-    const info = s.tool_info ?? {};
+    const info = asRecord(s.tool_info) ?? {};
     if (s.state !== "DONE")
       return [
         {
@@ -207,19 +211,21 @@ function agyAuthFailure(log: string, stderr: string): boolean {
   let failed = false;
   for (const line of log.split("\n")) {
     if (!line.trim()) continue;
-    let event: any;
+    let parsed: unknown;
     try {
-      event = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
       return false;
     }
-    const r = result(event);
+    const event = asRecord(parsed);
+    const r = event && result(event);
     if (!r) return false;
+    const usage = asRecord(r.usage) ?? {};
     if (
       r.status !== "ERROR" ||
       r.conversation_id ||
       r.num_turns ||
-      Object.values(r.usage ?? {}).some((v) => v !== 0) ||
+      Object.values(usage).some((v) => v !== 0) ||
       !/authentication/i.test(String(r.error ?? ""))
     )
       return false;
@@ -347,12 +353,16 @@ export const agy: HarnessAdapter = {
     setting: "AGY_CREDENTIALS_FILE",
     missing: "AGY_CREDENTIALS_FILE must point to a subscription login",
     // A Google account's own sign-in, never a Cloud project or an API key.
-    valid: (auth: Auth) =>
-      auth.auth_method === "consumer" &&
-      typeof auth.token?.access_token === "string" &&
-      !!auth.token.access_token &&
-      typeof auth.token.refresh_token === "string" &&
-      !!auth.token.refresh_token,
+    valid: (auth: Auth) => {
+      const token = asRecord(auth?.token);
+      return (
+        auth?.auth_method === "consumer" &&
+        typeof token?.access_token === "string" &&
+        !!token.access_token &&
+        typeof token.refresh_token === "string" &&
+        !!token.refresh_token
+      );
+    },
     invalid:
       "Only Antigravity sign-in with a Google account is supported; no Cloud project or API key",
     forHome: (auth: Auth) => ({
@@ -361,15 +371,26 @@ export const agy: HarnessAdapter = {
       id_token_email: auth.id_token_email,
     }),
     // Google access tokens last an hour from their refresh.
-    refreshedAt: (auth: Auth) =>
-      (Date.parse(auth.token?.expiry) || 0) - 60 * 60_000,
-    expiresAt: (auth: Auth) => Date.parse(auth.token?.expiry) || 0,
-    sameAccount: (a: Auth, b: Auth) => a.id_token_email === b.id_token_email,
+    refreshedAt: (auth: Auth) => {
+      const expiry = asRecord(auth?.token)?.expiry;
+      return (
+        (typeof expiry === "string" ? Date.parse(expiry) || 0 : 0) - 60 * 60_000
+      );
+    },
+    expiresAt: (auth: Auth) => {
+      const expiry = asRecord(auth?.token)?.expiry;
+      return typeof expiry === "string" ? Date.parse(expiry) || 0 : 0;
+    },
+    sameAccount: (a: Auth, b: Auth) => a?.id_token_email === b?.id_token_email,
     horizon: 5 * 60_000,
-    plausible: (refreshed: Auth) =>
-      refreshed.auth_method === "consumer" &&
-      typeof refreshed.token?.refresh_token === "string" &&
-      !!refreshed.token.refresh_token,
+    plausible: (refreshed: Auth) => {
+      const token = asRecord(refreshed?.token);
+      return (
+        refreshed?.auth_method === "consumer" &&
+        typeof token?.refresh_token === "string" &&
+        !!token.refresh_token
+      );
+    },
   },
   login: {
     command: ["python3", "-c", agyLogin],
@@ -390,7 +411,11 @@ export const agy: HarnessAdapter = {
       result(e)?.conversation_id,
     progress(e) {
       const s = step(e);
-      if (s?.step_type === "agent_response" && s.text_delta)
+      if (
+        s?.step_type === "agent_response" &&
+        typeof s.text_delta === "string" &&
+        s.text_delta
+      )
         // Each reply step ends its text with a line break; a blank line
         // separates it from the next.
         return {
@@ -398,10 +423,10 @@ export const agy: HarnessAdapter = {
         };
       if (s?.step_type === "tool" && s.state !== "DONE")
         return {
-          progress: toolSummary(toolName(s), s.tool_info?.parameters).slice(
-            0,
-            200,
-          ),
+          progress: toolSummary(
+            toolName(s),
+            asRecord(s.tool_info)?.parameters,
+          ).slice(0, 200),
         };
       return {};
     },
@@ -431,11 +456,13 @@ export const agy: HarnessAdapter = {
         event(e) {
           const id = agy.stream.nativeId(e);
           if (typeof id === "string" && id) nativeId = id;
-          if (e?.event === "init" && typeof e.init?.model === "string")
-            actualModel = e.init.model;
+          if (e?.event === "init") {
+            const init = asRecord(e.init);
+            if (typeof init?.model === "string") actualModel = init.model;
+          }
           const s = step(e);
           if (s?.step_type === "agent_response") {
-            partial += s.text_delta ?? "";
+            partial += typeof s.text_delta === "string" ? s.text_delta : "";
             if (s.state === "DONE") {
               if (partial.trim()) replies.push(partial.trim());
               partial = "";

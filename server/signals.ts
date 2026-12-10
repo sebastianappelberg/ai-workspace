@@ -143,14 +143,23 @@ function reviewOf(view: View, executionId: string) {
   const artifact = view
     .list("artifacts", { executionId, newest: true, limit: 20 })
     .find((a) => a.kind === "review");
+  if (!artifact?.content) return { passed: false, findings: 0 };
+  let parsed: unknown;
   try {
-    const v = JSON.parse(String(artifact?.content));
-    if (typeof v?.passed === "boolean")
-      return {
-        passed: v.passed,
-        findings: Array.isArray(v.findings) ? v.findings.length : 0,
-      };
-  } catch {}
+    parsed = JSON.parse(artifact.content);
+  } catch {
+    /* Corrupt review artifacts count as unpassed. */
+    return { passed: false, findings: 0 };
+  }
+  const v =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as { passed?: unknown; findings?: unknown })
+      : undefined;
+  if (typeof v?.passed === "boolean")
+    return {
+      passed: v.passed,
+      findings: Array.isArray(v.findings) ? v.findings.length : 0,
+    };
   return { passed: false, findings: 0 };
 }
 

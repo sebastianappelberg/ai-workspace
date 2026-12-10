@@ -689,23 +689,30 @@ function handle(
       return json(405, {
         error: { code: "method", message: "A read is sent with GET." },
       });
-    let body: any;
+    let parsed: unknown;
     try {
-      body = JSON.parse(raw.toString("utf8"));
-    } catch {}
-    if (!body || typeof body !== "object" || Array.isArray(body))
+      parsed = JSON.parse(raw.toString("utf8"));
+    } catch {
+      /* Invalid JSON falls through to the object check below. */
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
       return json(400, {
         error: {
           code: "bad_request",
           message: "The body isn't a JSON object.",
         },
       });
+    const body = parsed as Record<string, unknown>;
+    const seal =
+      body.seal && typeof body.seal === "object" && !Array.isArray(body.seal)
+        ? (body.seal as Record<string, unknown>)
+        : undefined;
     const sealed = op.secretOutputs?.length;
     if (
       sealed
-        ? body.seal?.kty !== "OKP" ||
-          body.seal?.crv !== "X25519" ||
-          !/^[\w-]{43}$/.test(String(body.seal?.x))
+        ? seal?.kty !== "OKP" ||
+          seal?.crv !== "X25519" ||
+          !/^[\w-]{43}$/.test(String(seal?.x))
         : body.seal !== undefined
     )
       return json(400, {
@@ -734,7 +741,9 @@ function handle(
       reason =
         String(JSON.parse(raw.toString() || "{}").reason ?? "").slice(0, 500) ||
         undefined;
-    } catch {}
+    } catch {
+      /* Ignore malformed optional reason JSON. */
+    }
     return json(200, { result: decide(item, name, key, reason).result });
   }
   if (req.method !== "GET")

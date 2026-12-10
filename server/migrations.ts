@@ -24,25 +24,30 @@ export const migrations: Migration[] = [
   // every `repositoryId` becomes `sourceId`. Ids are kept, so sessions, reads
   // and pending sessions point at the same source.
   (store) => {
-    const renamed = (o: any) => {
-      if (!o || typeof o !== "object" || !("repositoryId" in o)) return o;
+    const isRecord = (v: unknown): v is Record<string, unknown> =>
+      !!v && typeof v === "object" && !Array.isArray(v);
+    const renamed = <T>(o: T): T => {
+      if (!isRecord(o) || !("repositoryId" in o)) return o;
       const { repositoryId, ...rest } = o;
-      return repositoryId === undefined
-        ? rest
-        : { ...rest, sourceId: repositoryId };
+      return (
+        repositoryId === undefined ? rest : { ...rest, sourceId: repositoryId }
+      ) as T;
     };
-    const sources = (repositories: any[]) =>
-      repositories.map(({ id, name, remote, ...rest }) => ({
-        id,
-        name,
-        profile: "git_source",
-        remote,
-        ...rest,
-      }));
+    const sources = (repositories: unknown) =>
+      (Array.isArray(repositories) ? repositories : []).map((raw) => {
+        const { id, name, remote, ...rest } = isRecord(raw) ? raw : {};
+        return {
+          id,
+          name,
+          profile: "git_source",
+          remote,
+          ...rest,
+        };
+      });
     // Fields a Workspace tool takes or recorded: create/update_project's
     // repositories and create_session/make_operable's repositoryId.
-    const toolInput = (o: any) => {
-      if (!o || typeof o !== "object") return o;
+    const toolInput = (o: unknown) => {
+      if (!isRecord(o)) return o;
       const { repositories, ...rest } = renamed(o);
       return repositories === undefined
         ? rest
@@ -76,13 +81,17 @@ export const migrations: Migration[] = [
       ...(p.after !== undefined && { after: toolInput(p.after) }),
     }));
     // Undo replays a recorded Workspace action with the current names.
-    rewrite(store, "actions", (a) => ({
-      ...a,
-      ...(a.undo && { undo: { ...a.undo, input: toolInput(a.undo.input) } }),
-      ...(a.applied?.fields && {
-        applied: { ...a.applied, fields: toolInput(a.applied.fields) },
-      }),
-    }));
+    rewrite(store, "actions", (a) => {
+      const undo = isRecord(a.undo) ? a.undo : undefined;
+      const applied = isRecord(a.applied) ? a.applied : undefined;
+      return {
+        ...a,
+        ...(undo && { undo: { ...undo, input: toolInput(undo.input) } }),
+        ...(applied?.fields !== undefined && {
+          applied: { ...applied, fields: toolInput(applied.fields) },
+        }),
+      };
+    });
   },
   // 19: Antigravity joins the harnesses. Settings get its provider default,
   // with no model yet, so the catalog's preferred model fills it in.
@@ -103,7 +112,11 @@ export const migrations: Migration[] = [
  * Rewrites every record of a kind in place, keeping its `updatedAt`: a
  * migration renames what is stored, it changes nothing that happened.
  */
-function rewrite(store: Store, kind: string, change: (value: any) => any) {
+function rewrite(
+  store: Store,
+  kind: string,
+  change: (value: Record<string, unknown>) => Record<string, unknown>,
+) {
   const rows = store.db
     .prepare("SELECT id, data FROM records WHERE kind=?")
     .all(kind) as { id: string; data: string }[];

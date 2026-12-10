@@ -132,8 +132,15 @@ export function createSubSessions(store: Store, domain: Domain) {
     const allowed = may(a.e, a.origin, action);
     ensure(allowed === true, allowed as string, 409);
   }
-  const reads: Record<string, (a: Acting, b: any) => unknown> = {
-    list(a, b: z.infer<typeof schemas.list>) {
+  const readAction =
+    <K extends SubSessionAction>(
+      _action: K,
+      fn: (a: Acting, b: z.infer<(typeof schemas)[K]>) => unknown,
+    ): ((a: Acting, b: unknown) => unknown) =>
+    (a, b) =>
+      fn(a, b as z.infer<(typeof schemas)[K]>);
+  const reads: Record<string, (a: Acting, b: unknown) => unknown> = {
+    list: readAction("list", (a, b) => {
       const open = domain.openSubSessions(a.s);
       const archived = b.archived
         ? store
@@ -141,8 +148,8 @@ export function createSubSessions(store: Store, domain: Domain) {
             .filter((s) => domain.isSubSessionOf(s, a.s.id))
         : [];
       return { sessions: [...open, ...archived].map(view) };
-    },
-    read(a, b: z.infer<typeof schemas.read>) {
+    }),
+    read: readAction("read", (a, b) => {
       const s = subSession(a, b.sessionId);
       const [delivery] = store.list("deliveries", {
         sessionId: s.id,
@@ -193,14 +200,30 @@ export function createSubSessions(store: Store, domain: Domain) {
           content: clip(redact(m.content), 4000),
         })),
       };
-    },
+    }),
   };
+  const writeAction =
+    <K extends SubSessionAction>(
+      _action: K,
+      fn: (
+        a: Acting,
+        b: z.infer<(typeof schemas)[K]>,
+      ) => { result: Record<string, unknown>; title: string },
+    ): ((
+      a: Acting,
+      b: unknown,
+    ) => { result: Record<string, unknown>; title: string }) =>
+    (a, b) =>
+      fn(a, b as z.infer<(typeof schemas)[K]>);
   // Each write passes the same domain checks as the owner's own request.
   const writes: Record<
     string,
-    (a: Acting, b: any) => { result: Record<string, unknown>; title: string }
+    (
+      a: Acting,
+      b: unknown,
+    ) => { result: Record<string, unknown>; title: string }
   > = {
-    start(a, b: z.infer<typeof schemas.start>) {
+    start: writeAction("start", (a, b) => {
       allow(a, "start_session");
       const build = builds(a, b.mode);
       const s = domain.createSession(a.s.ownerId, {
@@ -223,8 +246,8 @@ export function createSubSessions(store: Store, domain: Domain) {
         result: { sessionId: s.id, status: s.status },
         title: `Started sub-session “${s.title}”`,
       };
-    },
-    message(a, b: z.infer<typeof schemas.message>) {
+    }),
+    message: writeAction("message", (a, b) => {
       allow(a, "start_session");
       const s = subSession(a, b.sessionId);
       const build = builds(a, b.mode);
@@ -251,16 +274,16 @@ export function createSubSessions(store: Store, domain: Domain) {
         result: { sessionId: s.id, messageId: m.id },
         title: `Sent ${build ? "a Build request" : "a message"} to sub-session “${s.title}”`,
       };
-    },
-    stop(a, b: z.infer<typeof schemas.stop>) {
+    }),
+    stop: writeAction("stop", (a, b) => {
       const s = subSession(a, b.sessionId);
       domain.interrupt(s.id, a.s.ownerId);
       return {
         result: { sessionId: s.id, status: "paused" },
         title: `Stopped sub-session “${s.title}”`,
       };
-    },
-    resume(a, b: z.infer<typeof schemas.resume>) {
+    }),
+    resume: writeAction("resume", (a, b) => {
       allow(a, "start_session");
       const s = subSession(a, b.sessionId);
       if (domain.resumesDelivery(s.id)) allow(a, "resume_delivery");
@@ -269,16 +292,16 @@ export function createSubSessions(store: Store, domain: Domain) {
         result: { sessionId: s.id, status: value.status },
         title: `Resumed sub-session “${s.title}”`,
       };
-    },
-    archive(a, b: z.infer<typeof schemas.archive>) {
+    }),
+    archive: writeAction("archive", (a, b) => {
       const s = subSession(a, b.sessionId);
       domain.archive(s.id, a.s.ownerId, true);
       return {
         result: { sessionId: s.id, archived: true },
         title: `Archived sub-session “${s.title}”`,
       };
-    },
-    await(a, b: z.infer<typeof schemas.await>) {
+    }),
+    await: writeAction("await", (a, b) => {
       for (const id of b.sessionIds) subSession(a, id);
       const waiting = domain.awaitSubSessions(
         a.s,
@@ -301,11 +324,19 @@ export function createSubSessions(store: Store, domain: Domain) {
             },
             title: "All awaited sub-sessions had already stopped",
           };
-    },
-    merge_main: (a, b) => deliver(a, b.sessionId, "merge_main"),
-    open_draft_pr: (a, b) => deliver(a, b.sessionId, "open_draft_pr"),
-    review_fix: (a, b) => deliver(a, b.sessionId, "review_fix"),
-    retry_review: (a, b) => deliver(a, b.sessionId, "retry_review"),
+    }),
+    merge_main: writeAction("merge_main", (a, b) =>
+      deliver(a, b.sessionId, "merge_main"),
+    ),
+    open_draft_pr: writeAction("open_draft_pr", (a, b) =>
+      deliver(a, b.sessionId, "open_draft_pr"),
+    ),
+    review_fix: writeAction("review_fix", (a, b) =>
+      deliver(a, b.sessionId, "review_fix"),
+    ),
+    retry_review: writeAction("retry_review", (a, b) =>
+      deliver(a, b.sessionId, "retry_review"),
+    ),
   };
   function deliver(a: Acting, id: string, action: SessionDelivery) {
     const s = subSession(a, id);

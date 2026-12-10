@@ -379,9 +379,13 @@ async function start(develop = false) {
   const workerSupervisor = superviseService(
     () => {
       worker = spawnService("server/worker.ts", env.worker);
-      worker.on("message", (message: any) => {
+      worker.on("message", (message: unknown) => {
         if (
-          message?.type === "main-published" &&
+          message &&
+          typeof message === "object" &&
+          "type" in message &&
+          message.type === "main-published" &&
+          "remote" in message &&
           typeof message.remote === "string" &&
           origin &&
           normalizeRemote(message.remote) === normalizeRemote(origin)

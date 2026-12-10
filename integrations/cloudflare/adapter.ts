@@ -69,13 +69,122 @@ export function logLinesOf(entries: unknown): {
     : { lines };
 }
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const asList = <T>(value: unknown): T[] =>
+  Array.isArray(value) ? (value as T[]) : [];
+
+interface CfEnvelope<T = unknown> {
+  result?: T;
+  result_info?: { total_pages?: unknown };
+}
+interface CfVerifyResult {
+  status?: unknown;
+}
+interface CfAccount {
+  id?: unknown;
+  name?: unknown;
+}
+interface CfPagesDeployment {
+  id?: unknown;
+  created_on?: unknown;
+  environment?: unknown;
+  url?: unknown;
+  latest_stage?: { name?: unknown; status?: unknown };
+  deployment_trigger?: {
+    type?: unknown;
+    metadata?: {
+      branch?: unknown;
+      commit_hash?: unknown;
+      commit_message?: unknown;
+    };
+  };
+}
+interface CfPagesProject {
+  name?: unknown;
+  subdomain?: unknown;
+  production_branch?: unknown;
+  framework?: unknown;
+  uses_functions?: unknown;
+  domains?: unknown;
+  canonical_deployment?: CfPagesDeployment;
+  source?: {
+    type?: unknown;
+    config?: {
+      owner?: unknown;
+      repo_name?: unknown;
+      production_branch?: unknown;
+    };
+  };
+}
+interface CfPagesDomain {
+  name?: unknown;
+  status?: unknown;
+  zone_tag?: unknown;
+  validation_data?: { error_message?: unknown };
+  verification_data?: { error_message?: unknown };
+}
+interface CfWorkerScript {
+  id?: unknown;
+  tag?: unknown;
+  has_assets?: unknown;
+  last_deployed_from?: unknown;
+  modified_on?: unknown;
+}
+interface CfWorkerDomain {
+  hostname?: unknown;
+  service?: unknown;
+  enabled?: unknown;
+  zone_name?: unknown;
+}
+interface CfWorkerVersionRef {
+  version_id?: unknown;
+  percentage?: unknown;
+}
+interface CfWorkerDeployment {
+  id?: unknown;
+  created_on?: unknown;
+  source?: unknown;
+  versions?: CfWorkerVersionRef[];
+  annotations?: Record<string, unknown>;
+}
+interface CfBuildTriggerMeta {
+  version_id?: unknown;
+  branch?: unknown;
+  commit_hash?: unknown;
+  commit_message?: unknown;
+  repo_name?: unknown;
+  provider_account_name?: unknown;
+  provider_type?: unknown;
+}
+export interface CfBuild {
+  version_id?: unknown;
+  worker_version_id?: unknown;
+  build_uuid?: unknown;
+  status?: unknown;
+  build_outcome?: unknown;
+  created_on?: unknown;
+  build_trigger_metadata?: CfBuildTriggerMeta;
+}
+interface CfBuildsLogsResult {
+  lines?: unknown;
+  data?: unknown;
+  cursor?: unknown;
+  truncated?: unknown;
+}
+
+const envelope = <T = unknown>(value: unknown): CfEnvelope<T> =>
+  (asRecord(value) as CfEnvelope<T> | undefined) ?? {};
+
 // Cloudflare: Pages projects and Workers. One user token reads both (Workers
 // Builds refuses account-owned tokens), across every account it reaches.
 const pageSize = 25;
 const resourcesMax = 200;
 const enc = encodeURIComponent;
 const pagesStatus = (
-  d: any,
+  d: CfPagesDeployment | undefined,
   canonical: string | undefined,
 ): DeploymentStatus => {
   const stage = d?.latest_stage?.name,
@@ -90,81 +199,97 @@ const pagesStatus = (
   if (stage === "deploy") return "deploying";
   return "building";
 };
-function pagesDeployment(d: any, canonical?: string): Deployment[] {
+function pagesDeployment(raw: unknown, canonical?: string): Deployment[] {
+  const d = asRecord(raw) as CfPagesDeployment | undefined;
   const id = nameOf(d?.id),
     createdOn = time(d?.created_on);
-  if (!id || !createdOn) return [];
-  const meta = d?.deployment_trigger?.metadata ?? {};
-  const stage = [d?.latest_stage?.name, d?.latest_stage?.status]
+  if (!d || !id || !createdOn) return [];
+  const meta = d.deployment_trigger?.metadata ?? {};
+  const stage = [d.latest_stage?.name, d.latest_stage?.status]
     .filter((v) => typeof v === "string")
     .join(" · ");
   const status = pagesStatus(d, canonical);
+  const branch = clip(meta.branch, 200);
+  const commit = hash(meta.commit_hash);
+  const message = clip(meta.commit_message, 500);
+  const source = clip(d.deployment_trigger?.type, 100);
   return [
     {
       id,
-      environment: d?.environment === "production" ? "production" : "preview",
+      environment: d.environment === "production" ? "production" : "preview",
       status,
       ...(stage && { stage: stage.slice(0, 100) }),
-      ...(clip(meta.branch, 200) && { branch: clip(meta.branch, 200) }),
-      ...(hash(meta.commit_hash) && { commit: hash(meta.commit_hash) }),
-      ...(clip(meta.commit_message, 500) && {
-        message: clip(meta.commit_message, 500),
-      }),
-      ...(typeof d?.url === "string" &&
+      ...(branch && { branch }),
+      ...(commit && { commit }),
+      ...(message && { message }),
+      ...(typeof d.url === "string" &&
         d.url.startsWith("https://") && { url: d.url.slice(0, 500) }),
       createdOn,
-      ...(clip(d?.deployment_trigger?.type, 100) && {
-        source: clip(d.deployment_trigger.type, 100),
-      }),
+      ...(source && { source }),
       build: id,
     },
   ];
 }
 /** A build's state, in the shared words; a success is shown by its deployment. */
-const buildStatus = (b: any): DeploymentStatus | undefined => {
-  if (b?.status === "queued") return "queued";
-  if (b?.status === "initializing" || b?.status === "running")
-    return "building";
-  if (b?.build_outcome === "fail" || b?.build_outcome === "terminated")
+const buildStatus = (b: CfBuild): DeploymentStatus | undefined => {
+  if (b.status === "queued") return "queued";
+  if (b.status === "initializing" || b.status === "running") return "building";
+  if (b.build_outcome === "fail" || b.build_outcome === "terminated")
     return "failed";
-  if (b?.build_outcome === "cancelled") return "canceled";
-  if (b?.build_outcome === "success") return "live";
+  if (b.build_outcome === "cancelled") return "canceled";
+  if (b.build_outcome === "success") return "live";
   return undefined;
 };
 /** Builds come back as a list, or a map keyed by version or build. */
-const buildsOf = (result: any): any[] => {
-  const value = result?.builds ?? result;
-  if (Array.isArray(value)) return value;
-  if (value && typeof value === "object") return Object.values(value);
+const buildsOf = (result: unknown): CfBuild[] => {
+  const root = asRecord(result);
+  const value = root && "builds" in root ? root.builds : result;
+  if (Array.isArray(value))
+    return value.flatMap((b) => {
+      const rec = asRecord(b);
+      return rec ? [rec as CfBuild] : [];
+    });
+  const map = asRecord(value);
+  if (map)
+    return Object.values(map).flatMap((b) => {
+      const rec = asRecord(b);
+      return rec ? [rec as CfBuild] : [];
+    });
   return [];
 };
-const versionOf = (b: any) =>
-  nameOf(b?.version_id) ??
-  nameOf(b?.build_trigger_metadata?.version_id) ??
-  nameOf(b?.worker_version_id);
+const versionOf = (b: CfBuild) =>
+  nameOf(b.version_id) ??
+  nameOf(b.build_trigger_metadata?.version_id) ??
+  nameOf(b.worker_version_id);
 /**
  * Builds by the Worker version each made. Cloudflare documents
  * `result.builds` as a map keyed by version id, with no version in the build
  * itself, so the key is what ties them; a list falls back to embedded ids.
  */
 export function buildsByVersion(
-  result: any,
+  result: unknown,
   asked: readonly string[],
-): Map<string, any> {
-  const found = new Map<string, any>();
+): Map<string, CfBuild> {
+  const found = new Map<string, CfBuild>();
   const wanted = new Set(asked);
-  const value = result?.builds ?? result;
-  const entries: [string | undefined, any][] = Array.isArray(value)
-    ? value.map((b) => [versionOf(b), b])
-    : value && typeof value === "object"
-      ? Object.entries(value).map(([key, b]) => [
-          wanted.has(key) ? key : versionOf(b),
-          b,
-        ])
+  const root = asRecord(result);
+  const value = root && "builds" in root ? root.builds : result;
+  const entries: [string | undefined, unknown][] = Array.isArray(value)
+    ? value.map((b) => {
+        const rec = asRecord(b) as CfBuild | undefined;
+        return [rec ? versionOf(rec) : undefined, b];
+      })
+    : asRecord(value)
+      ? Object.entries(asRecord(value)!).map(([key, b]) => {
+          const rec = asRecord(b) as CfBuild | undefined;
+          return [wanted.has(key) ? key : rec ? versionOf(rec) : undefined, b];
+        })
       : [];
-  for (const [version, b] of entries)
-    if (version && wanted.has(version) && b && typeof b === "object")
-      found.set(version, b);
+  for (const [version, b] of entries) {
+    const rec = asRecord(b);
+    if (version && wanted.has(version) && rec)
+      found.set(version, rec as CfBuild);
+  }
   return found;
 }
 
@@ -210,20 +335,22 @@ async function workerBuilds(
   api: PlatformApi,
   path: string,
   production: string | undefined,
-): Promise<any[]> {
-  const kept: any[] = [];
-  const isProduction = (b: any) =>
-    !production || b?.build_trigger_metadata?.branch === production;
-  const finished = (b: any) => {
+): Promise<CfBuild[]> {
+  const kept: CfBuild[] = [];
+  const isProduction = (b: CfBuild) =>
+    !production || b.build_trigger_metadata?.branch === production;
+  const finished = (b: CfBuild) => {
     const status = buildStatus(b);
     return !!status && status !== "queued" && status !== "building";
   };
   for (let page = 1; page <= buildPagesRead; page++) {
-    const answer = await api.get(path, {
-      page: String(page),
-      per_page: String(buildsPerPage),
-    });
-    const list = buildsOf(answer?.result);
+    const answer = envelope(
+      await api.get(path, {
+        page: String(page),
+        per_page: String(buildsPerPage),
+      }),
+    );
+    const list = buildsOf(answer.result);
     let found = false;
     for (const b of list) {
       if (kept.length < pageSize) kept.push(b);
@@ -232,7 +359,7 @@ async function workerBuilds(
       if (isProduction(b) && finished(b)) found = true;
     }
     if (found) break;
-    const pages = answer?.result_info?.total_pages;
+    const pages = answer.result_info?.total_pages;
     if (
       list.length < buildsPerPage ||
       (typeof pages === "number" && page >= pages)
@@ -246,19 +373,21 @@ export const cloudflare: Platform = {
   name: "Cloudflare",
   areaOf: (path) => areaOf(path),
   async verify(api) {
-    const verified = await api.get("/user/tokens/verify");
-    if (verified?.result?.status && verified.result.status !== "active")
+    const verified = envelope<CfVerifyResult>(
+      await api.get("/user/tokens/verify"),
+    );
+    if (verified.result?.status && verified.result.status !== "active")
       throw new PlatformError(
         "unauthorized",
         `Cloudflare says this token is ${clip(verified.result.status, 40)}.`,
       );
-    const accounts = await api.get("/accounts", { per_page: "50" });
-    return (Array.isArray(accounts?.result) ? accounts.result : []).flatMap(
-      (a: any) =>
-        nameOf(a?.id) && /^[\w-]{1,64}$/.test(a.id)
-          ? [{ id: a.id, name: clip(a?.name, 200) ?? a.id }]
-          : [],
-    );
+    const accounts = envelope(await api.get("/accounts", { per_page: "50" }));
+    return asList<CfAccount>(accounts.result).flatMap((a) => {
+      const id = nameOf(a?.id);
+      return id && /^[\w-]{1,64}$/.test(id)
+        ? [{ id, name: clip(a?.name, 200) ?? id }]
+        : [];
+    });
   },
   async resources(api) {
     const accounts = await this.verify(api);
@@ -292,107 +421,110 @@ export const cloudflare: Platform = {
       // Pages: the repository a project builds from is on the project.
       await area("pages", async () => {
         for (let page = 1; page <= 20; page++) {
-          const listed = await api.get(`${base}/pages/projects`, {
-            page: String(page),
-            per_page: "10",
-          });
-          const list = Array.isArray(listed?.result) ? listed.result : [];
+          const listed = envelope(
+            await api.get(`${base}/pages/projects`, {
+              page: String(page),
+              per_page: "10",
+            }),
+          );
+          const list = asList<CfPagesProject>(listed.result);
           for (const p of list) {
             const name = nameOf(p?.name);
             if (!name || resources.length >= resourcesMax) continue;
             const source = p?.source?.config ?? {};
+            const repoOwner = nameOf(source.owner);
+            const repoName = nameOf(source.repo_name);
             const repository =
-              nameOf(source.owner) && nameOf(source.repo_name)
+              repoOwner && repoName
                 ? {
-                    provider: clip(p.source.type, 40) ?? "git",
-                    owner: source.owner,
-                    name: source.repo_name,
+                    provider: clip(p.source?.type, 40) ?? "git",
+                    owner: repoOwner,
+                    name: repoName,
                   }
                 : undefined;
+            const subdomainHost = hostName(p?.subdomain);
             const domains: PlatformDomain[] = [
-              ...(Array.isArray(p?.domains) ? p.domains : []).flatMap(
-                (d: unknown) => {
-                  const host = hostName(d);
-                  return host && !host.endsWith(".pages.dev")
-                    ? [{ host, kind: "custom" as const }]
-                    : [];
-                },
-              ),
-              ...(hostName(p?.subdomain)
+              ...asList(p?.domains).flatMap((d) => {
+                const host = hostName(d);
+                return host && !host.endsWith(".pages.dev")
+                  ? [{ host, kind: "custom" as const }]
+                  : [];
+              }),
+              ...(subdomainHost
                 ? [
                     {
-                      host: hostName(p.subdomain)!,
+                      host: subdomainHost,
                       kind: "platform" as const,
                       status: "active",
                     },
                   ]
                 : []),
             ];
+            const productionBranch = clip(
+              source.production_branch ?? p?.production_branch,
+              200,
+            );
+            const framework = clip(p?.framework, 100);
             resources.push({
               type: "pages-project",
               ...owner,
               name,
               ...(repository && { repository }),
-              ...(clip(
-                source.production_branch ?? p?.production_branch,
-                200,
-              ) && {
-                productionBranch: clip(
-                  source.production_branch ?? p.production_branch,
-                  200,
-                ),
-              }),
+              ...(productionBranch && { productionBranch }),
               domains: domains.slice(0, 50),
               details: {
-                ...(clip(p?.framework, 100) && {
-                  framework: clip(p.framework, 100),
-                }),
+                ...(framework && { framework }),
                 ...(typeof p?.uses_functions === "boolean" && {
                   usesFunctions: p.uses_functions,
                 }),
               },
             });
           }
-          const pages = Number(listed?.result_info?.total_pages);
+          const pages = Number(listed.result_info?.total_pages);
           if (!list.length || (pages && page >= pages)) break;
         }
       });
       // Workers: the repository comes from the build of the version that's live.
       const scripts = await area("workers", async () => {
-        const listed = await api.get(`${base}/workers/scripts`);
-        return Array.isArray(listed?.result) ? listed.result : [];
+        const listed = envelope(await api.get(`${base}/workers/scripts`));
+        return asList<CfWorkerScript>(listed.result);
       });
       if (!scripts?.length) continue;
       const hosts = new Map<string, PlatformDomain[]>();
       let subdomain: string | undefined;
       await area("workers", async () => {
-        const listed = await api.get(`${base}/workers/domains`);
-        for (const d of Array.isArray(listed?.result) ? listed.result : []) {
+        const listed = envelope(await api.get(`${base}/workers/domains`));
+        for (const d of asList<CfWorkerDomain>(listed.result)) {
           const host = hostName(d?.hostname),
             service = nameOf(d?.service);
           if (!host || !service) continue;
+          const zone = clip(d?.zone_name, 253);
           hosts.set(service, [
             ...(hosts.get(service) ?? []),
             {
               host,
               kind: "custom",
               status: d?.enabled === false ? "disabled" : "enabled",
-              ...(clip(d?.zone_name, 253) && { zone: clip(d.zone_name, 253) }),
+              ...(zone && { zone }),
             },
           ]);
         }
-        const sub = await api.get(`${base}/workers/subdomain`);
-        subdomain = hostName(sub?.result?.subdomain);
+        const sub = envelope<{ subdomain?: unknown }>(
+          await api.get(`${base}/workers/subdomain`),
+        );
+        subdomain = hostName(sub.result?.subdomain);
       });
       for (const s of scripts) {
         const name = nameOf(s?.id);
         if (!name || resources.length >= resourcesMax) continue;
         const domains = [...(hosts.get(name) ?? [])];
         if (subdomain) {
-          const enabled = await area("workers", () =>
-            api.get(`${base}/workers/scripts/${enc(name)}/subdomain`),
+          const enabled = envelope<{ enabled?: unknown }>(
+            await area("workers", () =>
+              api.get(`${base}/workers/scripts/${enc(name)}/subdomain`),
+            ),
           );
-          if (enabled?.result?.enabled)
+          if (enabled.result?.enabled)
             domains.push({
               host: `${name}.${subdomain}.workers.dev`.toLowerCase(),
               kind: "platform",
@@ -402,42 +534,47 @@ export const cloudflare: Platform = {
         let repository: PlatformResourceReport["repository"],
           productionBranch: string | undefined;
         if (!missing.has("builds")) {
-          const deployments = await area("workers", () =>
-            api.get(`${base}/workers/scripts/${enc(name)}/deployments`),
+          const deployments = envelope<{ deployments?: CfWorkerDeployment[] }>(
+            await area("workers", () =>
+              api.get(`${base}/workers/scripts/${enc(name)}/deployments`),
+            ),
           );
-          const versions = (
-            deployments?.result?.deployments?.[0]?.versions ?? []
+          const versions = asList<CfWorkerVersionRef>(
+            deployments.result?.deployments?.[0]?.versions,
           )
-            .map((v: any) => nameOf(v?.version_id))
-            .filter(Boolean)
+            .map((v) => nameOf(v?.version_id))
+            .filter((v): v is string => !!v)
             .slice(0, 20);
           const builds = versions.length
-            ? await area("builds", () =>
-                api.get(`${base}/builds/builds`, {
-                  version_ids: versions.join(","),
-                }),
+            ? envelope(
+                await area("builds", () =>
+                  api.get(`${base}/builds/builds`, {
+                    version_ids: versions.join(","),
+                  }),
+                ),
               )
             : undefined;
           const meta = buildsOf(builds?.result).find(
-            (b) => b?.build_trigger_metadata?.repo_name,
+            (b) => b.build_trigger_metadata?.repo_name,
           )?.build_trigger_metadata;
-          if (
-            meta &&
-            nameOf(meta.repo_name) &&
-            nameOf(meta.provider_account_name)
-          )
+          const repoName = nameOf(meta?.repo_name);
+          const accountName = nameOf(meta?.provider_account_name);
+          if (meta && repoName && accountName)
             repository = {
               provider: clip(meta.provider_type, 40) ?? "git",
-              owner: meta.provider_account_name,
-              name: meta.repo_name,
+              owner: accountName,
+              name: repoName,
             };
           productionBranch = clip(meta?.branch, 200);
         }
+        const tag = nameOf(s?.tag);
+        const deployedFrom = clip(s?.last_deployed_from, 100);
+        const modifiedOn = time(s?.modified_on);
         resources.push({
           type: "worker",
           ...owner,
           name,
-          ...(nameOf(s?.tag) && /^[\w-]{1,64}$/.test(s.tag) && { tag: s.tag }),
+          ...(tag && /^[\w-]{1,64}$/.test(tag) && { tag }),
           ...(repository && { repository }),
           ...(productionBranch && { productionBranch }),
           domains: domains.slice(0, 50),
@@ -445,10 +582,8 @@ export const cloudflare: Platform = {
             ...(typeof s?.has_assets === "boolean" && {
               hasAssets: s.has_assets,
             }),
-            ...(clip(s?.last_deployed_from, 100) && {
-              deployedFrom: clip(s.last_deployed_from, 100),
-            }),
-            ...(time(s?.modified_on) && { modifiedOn: time(s.modified_on) }),
+            ...(deployedFrom && { deployedFrom }),
+            ...(modifiedOn && { modifiedOn }),
           },
         });
       }
@@ -466,57 +601,60 @@ export const cloudflare: Platform = {
     const missing: PlatformArea[] = [];
     if (address.resourceType === "pages-project") {
       const path = `${base}/pages/projects/${enc(address.name)}`;
-      const project = await api.get(path);
-      const canonical = nameOf(project?.result?.canonical_deployment?.id);
+      const project = envelope<CfPagesProject>(await api.get(path));
+      const canonical = nameOf(project.result?.canonical_deployment?.id);
       // Each environment is listed on its own, so a run of previews can't
       // push a failed production build out of the page.
       const byId = new Map<string, Deployment>();
       for (const env of ["production", "preview"]) {
-        const listed = await api.get(`${path}/deployments`, {
-          env,
-          per_page: String(pageSize),
-        });
-        for (const d of (Array.isArray(listed?.result)
-          ? listed.result
-          : []
-        ).flatMap((d: any) => pagesDeployment(d, canonical)))
+        const listed = envelope(
+          await api.get(`${path}/deployments`, {
+            env,
+            per_page: String(pageSize),
+          }),
+        );
+        for (const d of asList(listed.result).flatMap((item) =>
+          pagesDeployment(item, canonical),
+        ))
           if (!byId.has(d.id)) byId.set(d.id, d);
       }
       // What's live is kept even when it's older than every listed one.
       if (canonical && !byId.has(canonical)) {
         const [embedded] = pagesDeployment(
-          project?.result?.canonical_deployment,
+          project.result?.canonical_deployment,
           canonical,
         );
         const live =
           embedded ??
           pagesDeployment(
-            (await api.get(`${path}/deployments/${enc(canonical)}`))?.result,
+            envelope(await api.get(`${path}/deployments/${enc(canonical)}`))
+              .result,
             canonical,
           )[0];
         if (live) byId.set(live.id, live);
       }
       const deployments = withinReport([...byId.values()]);
-      const statuses = await api.get(`${path}/domains`);
-      const domains: PlatformDomain[] = (
-        Array.isArray(statuses?.result) ? statuses.result : []
-      ).flatMap((d: any) => {
+      const statuses = envelope(await api.get(`${path}/domains`));
+      const domains: PlatformDomain[] = asList<CfPagesDomain>(
+        statuses.result,
+      ).flatMap((d) => {
         const host = hostName(d?.name);
         if (!host) return [];
         const message =
           clip(d?.validation_data?.error_message, 500) ??
           clip(d?.verification_data?.error_message, 500);
+        const status = clip(d?.status, 40);
         return [
           {
             host,
             kind: "custom" as const,
-            ...(clip(d?.status, 40) && { status: clip(d.status, 40) }),
+            ...(status && { status }),
             ...(message && { message }),
             ...(nameOf(d?.zone_tag) && { zone: "Cloudflare" }),
           },
         ];
       });
-      const sub = hostName(project?.result?.subdomain);
+      const sub = hostName(project.result?.subdomain);
       if (sub) domains.push({ host: sub, kind: "platform", status: "active" });
       return {
         deployments,
@@ -531,38 +669,48 @@ export const cloudflare: Platform = {
         `This runner can't collect ${address.resourceType}.`,
       );
     const path = `${base}/workers/scripts/${enc(address.name)}`;
-    const listed = await api.get(`${path}/deployments`);
-    const raw = (listed?.result?.deployments ?? []).slice(0, pageSize);
+    const listed = envelope<{ deployments?: CfWorkerDeployment[] }>(
+      await api.get(`${path}/deployments`),
+    );
+    const raw = asList<CfWorkerDeployment>(listed.result?.deployments).slice(
+      0,
+      pageSize,
+    );
     // Which commit each live version came from, where Workers Builds made it.
     const versions = [
       ...new Set(
-        raw.flatMap((d: any) =>
-          (d?.versions ?? []).map((v: any) => nameOf(v?.version_id)),
+        raw.flatMap((d) =>
+          asList<CfWorkerVersionRef>(d?.versions).map((v) =>
+            nameOf(v?.version_id),
+          ),
         ),
       ),
     ]
       .filter((v): v is string => !!v)
       .slice(0, 20);
-    const byVersion = new Map<string, any>();
-    let builds: any[] = [];
+    const byVersion = new Map<string, CfBuild>();
+    let builds: CfBuild[] = [];
     try {
       if (versions.length)
         for (const [v, b] of buildsByVersion(
-          (
+          envelope(
             await api.get(`${base}/builds/builds`, {
               version_ids: versions.join(","),
-            })
-          )?.result,
+            }),
+          ).result,
           versions,
         ))
           byVersion.set(v, b);
-      if (address.tag)
+      if (address.tag) {
+        const inferredBranch = byVersion.values().next().value
+          ?.build_trigger_metadata?.branch;
         builds = await workerBuilds(
           api,
           `${base}/builds/workers/${enc(address.tag)}/builds`,
           address.productionBranch ??
-            byVersion.values().next().value?.build_trigger_metadata?.branch,
+            (typeof inferredBranch === "string" ? inferredBranch : undefined),
         );
+      }
     } catch (error) {
       if (!(error instanceof PlatformError) || !error.area) throw error;
       missing.push("builds");
@@ -572,51 +720,53 @@ export const cloudflare: Platform = {
       const v = versionOf(b);
       if (v && versions.includes(v) && !byVersion.has(v)) byVersion.set(v, b);
     }
+    const firstBranch = byVersion.values().next().value
+      ?.build_trigger_metadata?.branch;
     const production =
       address.productionBranch ??
-      byVersion.values().next().value?.build_trigger_metadata?.branch;
-    const deployments: Deployment[] = raw.flatMap((d: any, index: number) => {
+      (typeof firstBranch === "string" ? firstBranch : undefined);
+    const deployments: Deployment[] = raw.flatMap((d, index) => {
       const id = nameOf(d?.id),
         createdOn = time(d?.created_on);
       if (!id || !createdOn) return [];
-      const split = (d?.versions ?? []).flatMap((v: any) => {
+      const split = asList<CfWorkerVersionRef>(d?.versions).flatMap((v) => {
         const vid = nameOf(v?.version_id);
         if (!vid || typeof v?.percentage !== "number") return [];
         const built = byVersion.get(vid);
         const commit = hash(built?.build_trigger_metadata?.commit_hash);
+        const buildId = nameOf(built?.build_uuid);
         return [
           {
             id: vid,
             percentage: Math.max(0, Math.min(100, v.percentage)),
             ...(commit && { commit }),
-            ...(nameOf(built?.build_uuid) && { build: built.build_uuid }),
+            ...(buildId && { build: buildId }),
           },
         ];
       });
       const main = [...split].sort((a, b) => b.percentage - a.percentage)[0];
       const build = main && byVersion.get(main.id);
       const meta = build?.build_trigger_metadata ?? {};
+      const branch = clip(meta.branch, 200);
+      const message = clip(
+        meta.commit_message ?? d?.annotations?.["workers/message"],
+        500,
+      );
+      const source = clip(d?.source, 100);
+      const buildUuid = nameOf(build?.build_uuid);
       return [
         {
           id,
           environment: "production" as const,
           status: index === 0 ? ("live" as const) : ("superseded" as const),
-          stage: clip(d?.source, 100) ?? "deployment",
-          ...(clip(meta.branch, 200) && { branch: clip(meta.branch, 200) }),
+          stage: source ?? "deployment",
+          ...(branch && { branch }),
           ...(main?.commit && { commit: main.commit }),
-          ...(clip(
-            meta.commit_message ?? d?.annotations?.["workers/message"],
-            500,
-          ) && {
-            message: clip(
-              meta.commit_message ?? d.annotations["workers/message"],
-              500,
-            ),
-          }),
+          ...(message && { message }),
           createdOn,
-          ...(clip(d?.source, 100) && { source: clip(d.source, 100) }),
+          ...(source && { source }),
           ...(split.length > 1 && { versions: split.slice(0, 10) }),
-          ...(nameOf(build?.build_uuid) && { build: build.build_uuid }),
+          ...(buildUuid && { build: buildUuid }),
         },
       ];
     });
@@ -637,6 +787,8 @@ export const cloudflare: Platform = {
           : ("production" as const);
       // A production build that succeeded shows as the deployment it made.
       if (status === "live" && environment === "production") continue;
+      const commit = hash(meta.commit_hash);
+      const message = clip(meta.commit_message, 500);
       deployments.push({
         id: buildDeploymentId(uuid),
         environment,
@@ -649,10 +801,8 @@ export const cloudflare: Platform = {
                 .join(" · ")
                 .slice(0, 100) || "build",
         ...(branch && { branch }),
-        ...(hash(meta.commit_hash) && { commit: hash(meta.commit_hash) }),
-        ...(clip(meta.commit_message, 500) && {
-          message: clip(meta.commit_message, 500),
-        }),
+        ...(commit && { commit }),
+        ...(message && { message }),
         createdOn,
         source: "workers builds",
         build: uuid,
@@ -660,31 +810,41 @@ export const cloudflare: Platform = {
     }
     deployments.sort((a, b) => b.createdOn.localeCompare(a.createdOn));
     const domains: PlatformDomain[] = [];
-    const custom = await api.get(`${base}/workers/domains`, {
-      service: address.name,
-    });
-    for (const d of Array.isArray(custom?.result) ? custom.result : []) {
+    const custom = envelope(
+      await api.get(`${base}/workers/domains`, {
+        service: address.name,
+      }),
+    );
+    for (const d of asList<CfWorkerDomain>(custom.result)) {
       const host = hostName(d?.hostname);
       if (!host || (d?.service && d.service !== address.name)) continue;
+      const zone = clip(d?.zone_name, 253);
       domains.push({
         host,
         kind: "custom",
         status: d?.enabled === false ? "disabled" : "enabled",
-        ...(clip(d?.zone_name, 253) && { zone: clip(d.zone_name, 253) }),
+        ...(zone && { zone }),
       });
     }
     const sub = hostName(
-      (await api.get(`${base}/workers/subdomain`))?.result?.subdomain,
+      envelope<{ subdomain?: unknown }>(
+        await api.get(`${base}/workers/subdomain`),
+      ).result?.subdomain,
     );
-    if (sub && (await api.get(`${path}/subdomain`))?.result?.enabled)
+    if (
+      sub &&
+      envelope<{ enabled?: unknown }>(await api.get(`${path}/subdomain`)).result
+        ?.enabled
+    )
       domains.push({
         host: `${address.name}.${sub}.workers.dev`.toLowerCase(),
         kind: "platform",
         status: "enabled",
       });
+    const liveId = nameOf(raw[0]?.id);
     return {
       deployments: withinReport(deployments),
-      ...(nameOf(raw[0]?.id) && { live: raw[0].id }),
+      ...(liveId && { live: liveId }),
       domains: domains.slice(0, 50),
       missing,
     };
@@ -692,10 +852,12 @@ export const cloudflare: Platform = {
   async buildLog(api, address, deploymentId, build) {
     const base = `/accounts/${enc(address.externalAccountId)}`;
     if (address.resourceType === "pages-project") {
-      const logs = await api.get(
-        `${base}/pages/projects/${enc(address.name)}/deployments/${enc(build ?? deploymentId)}/history/logs`,
+      const logs = envelope<{ data?: unknown }>(
+        await api.get(
+          `${base}/pages/projects/${enc(address.name)}/deployments/${enc(build ?? deploymentId)}/history/logs`,
+        ),
       );
-      return logLinesOf(logs?.result?.data);
+      return logLinesOf(logs.result?.data);
     }
     if (!build)
       throw new PlatformError(
@@ -715,28 +877,29 @@ export const cloudflare: Platform = {
         incomplete = true;
         break;
       }
-      const result = (
+      const result = envelope<unknown[] | CfBuildsLogsResult>(
         await api.get(
           `${base}/builds/builds/${enc(build)}/logs`,
           cursor ? { cursor } : undefined,
-        )
-      )?.result;
+        ),
+      ).result;
+      const resultObj = asRecord(result) as CfBuildsLogsResult | undefined;
       const entries = Array.isArray(result)
         ? result
-        : Array.isArray(result?.lines)
-          ? result.lines
-          : Array.isArray(result?.data)
-            ? result.data
+        : Array.isArray(resultObj?.lines)
+          ? resultObj.lines
+          : Array.isArray(resultObj?.data)
+            ? resultObj.data
             : [];
       total += entries.length;
       kept.push(...entries);
       if (kept.length > buildLogLines)
         kept.splice(0, kept.length - buildLogLines);
-      const next = nameOf(result?.cursor);
+      const next = nameOf(resultObj?.cursor);
       // Explicitly whole, or nothing more to ask for.
-      if (Array.isArray(result) || result?.truncated === false) break;
+      if (Array.isArray(result) || resultObj?.truncated === false) break;
       if (!next || seen.has(next) || !entries.length) {
-        if (result?.truncated === true) incomplete = true;
+        if (resultObj?.truncated === true) incomplete = true;
         break;
       }
       seen.add(next);

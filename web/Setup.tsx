@@ -14,25 +14,33 @@ const errors: Record<string, string> = {
   "github-app":
     "GitHub did not return the new app's credentials. Create the app again.",
 };
-async function request(path: string, init?: RequestInit) {
+async function request<T = unknown>(
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
   const r = await fetch(`/api/setup${path}`, init).catch(() => {
     throw new Error(statusMessage(0));
   });
   const value = await readJson(r).catch((error) => {
     if (r.ok) throw error;
   });
-  if (!r.ok)
+  if (!r.ok) {
+    const errBody =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? (value as { error?: unknown })
+        : undefined;
     throw new Error(
-      (typeof value?.error === "string" && value.error) ||
+      (typeof errBody?.error === "string" && errBody.error) ||
         statusMessage(r.status),
     );
+  }
   // Every setup answer carries details; without them the page can't go on.
   if (value === undefined)
     throw new Error("The workbench sent an unreadable answer. Try again.");
-  return value;
+  return value as T;
 }
-const post = (path: string, body: unknown) =>
-  request(path, {
+const post = <T = unknown,>(path: string, body: unknown) =>
+  request<T>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -51,7 +59,7 @@ export default function Setup({ initial }: { initial: SetupState }) {
       () =>
         errors[new URLSearchParams(location.search).get("error") || ""] || "",
     );
-  const reload = async () => setState(await request(""));
+  const reload = async () => setState(await request<SetupState>(""));
   async function claim(value: string) {
     setBusy(true);
     setError("");
@@ -80,7 +88,10 @@ export default function Setup({ initial }: { initial: SetupState }) {
     setBusy(true);
     setError("");
     try {
-      const { action, manifest } = await post("/github-app", { organization });
+      const { action, manifest } = await post<{
+        action: string;
+        manifest: string;
+      }>("/github-app", { organization });
       // GitHub accepts the manifest only as a form posted from the browser.
       const form = document.createElement("form");
       form.method = "post";

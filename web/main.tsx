@@ -18,7 +18,11 @@ if (!reloadIfUnstyled()) {
   // A hosted installation without an owner serves only its setup.
   void fetch("/api/setup")
     .then(async (r) => (r.ok ? await readJson(r) : undefined))
-    .then((setup: SetupState | { setup: false } | undefined) => {
+    .then((value) => {
+      const setup =
+        value && typeof value === "object" && !Array.isArray(value)
+          ? (value as SetupState | { setup: false })
+          : undefined;
       if (setup?.setup) render(<Setup initial={setup} />);
     })
     .catch(() => {});

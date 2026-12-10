@@ -44,33 +44,38 @@ export function publicQuotaFailure(message: string) {
     : "Quota refresh failed. Last reported values may be out of date.";
 }
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
 export function parseCodexQuota(value: unknown): QuotaReport["buckets"] {
-  const response = value as any;
-  const reported =
-    response?.rateLimitsByLimitId &&
-    typeof response.rateLimitsByLimitId === "object"
-      ? Object.entries(response.rateLimitsByLimitId)
-      : [["codex", response?.rateLimits]];
+  const response = asRecord(value);
+  const byLimitId = asRecord(response?.rateLimitsByLimitId);
+  const reported: [string, unknown][] = byLimitId
+    ? Object.entries(byLimitId)
+    : [["codex", response?.rateLimits]];
   const entries = reported.length
     ? reported
-    : [["codex", response?.rateLimits]];
+    : ([["codex", response?.rateLimits]] as [string, unknown][]);
   return entries.slice(0, 20).flatMap(([key, raw]) => {
-    const bucket = raw as any;
+    const bucket = asRecord(raw);
     if (
       !bucket ||
       typeof key !== "string" ||
       !/^[a-zA-Z0-9_-]{1,100}$/.test(key)
     )
       return [];
-    const windows = [bucket.primary, bucket.secondary].flatMap((raw) => {
+    const windows = [bucket.primary, bucket.secondary].flatMap((entry) => {
+      const win = asRecord(entry);
       const result = quotaWindowSchema.safeParse({
-        usedPercent: raw?.usedPercent,
-        windowMinutes: raw?.windowDurationMins,
+        usedPercent: win?.usedPercent,
+        windowMinutes: win?.windowDurationMins,
         resetsAt:
-          typeof raw?.resetsAt === "number" &&
-          raw.resetsAt > 0 &&
-          raw.resetsAt < 253402300800
-            ? new Date(raw.resetsAt * 1000).toISOString()
+          typeof win?.resetsAt === "number" &&
+          win.resetsAt > 0 &&
+          win.resetsAt < 253402300800
+            ? new Date(win.resetsAt * 1000).toISOString()
             : undefined,
       });
       return result.success ? [result.data] : [];
@@ -212,15 +217,17 @@ export function parseAgyQuota(
   value: unknown,
   skipped: (bucket: string, window: string) => void = () => {},
 ): QuotaReport["buckets"] {
-  const groups = (value as any)?.command?.data?.groups;
+  const groups = asRecord(asRecord(asRecord(value)?.command)?.data)?.groups;
   if (!Array.isArray(groups)) return [];
   const ids = new Set<string>();
   const label = (v: unknown) =>
     typeof v === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(v) ? v : "unknown";
-  return groups.slice(0, 20).flatMap((group: any, index: number) => {
+  return groups.slice(0, 20).flatMap((rawGroup, index: number) => {
+    const group = asRecord(rawGroup);
     const windows = (Array.isArray(group?.buckets) ? group.buckets : [])
       .slice(0, 10)
-      .flatMap((bucket: any) => {
+      .flatMap((rawBucket) => {
+        const bucket = asRecord(rawBucket);
         const remaining = bucket?.remaining_fraction;
         const resetsAt =
           typeof bucket?.reset_time === "string"
@@ -312,9 +319,10 @@ const claudeWindows = [
   ["seven_day_sonnet", "claude_sonnet", "Sonnet", 10080],
 ] as const;
 export function parseClaudeQuota(value: unknown): QuotaReport["buckets"] {
+  const root = asRecord(value);
   const buckets = new Map<string, QuotaReport["buckets"][number]>();
   for (const [key, id, name, windowMinutes] of claudeWindows) {
-    const raw = (value as any)?.[key];
+    const raw = asRecord(root?.[key]);
     const resetsAt =
       typeof raw?.resets_at === "string" ? Date.parse(raw.resets_at) : NaN;
     const result = quotaWindowSchema.safeParse({
@@ -340,11 +348,12 @@ export async function readClaudeQuota(
   fetcher: typeof fetch = fetch,
 ): Promise<QuotaReport> {
   if (!config.claudeCredentialsFile) throw new QuotaFailure("missing");
-  let login: any;
+  let login: Record<string, unknown> | undefined;
   try {
-    login = JSON.parse(
-      readFileSync(config.claudeCredentialsFile, "utf8"),
-    )?.claudeAiOauth;
+    const parsed = asRecord(
+      JSON.parse(readFileSync(config.claudeCredentialsFile, "utf8")),
+    );
+    login = asRecord(parsed?.claudeAiOauth);
   } catch (error) {
     throw new QuotaFailure(
       (error as NodeJS.ErrnoException).code === "ENOENT"

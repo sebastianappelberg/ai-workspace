@@ -279,16 +279,16 @@ export type CredentialReport = (outcome: CredentialOutcome) => void;
 // These fingerprints stay in trusted runtime storage; never send them to
 // diagnostics, agent homes, provider arguments, or logs.
 function fingerprint(value: unknown): string {
-  const stable = (v: any): any =>
-    v && typeof v === "object"
-      ? Array.isArray(v)
-        ? v.map(stable)
-        : Object.fromEntries(
-            Object.keys(v)
-              .sort()
-              .map((k) => [k, stable(v[k])]),
-          )
-      : v;
+  const stable = (v: unknown): unknown => {
+    if (!v || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(stable);
+    const rec = v as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(rec)
+        .sort()
+        .map((k) => [k, stable(rec[k])]),
+    );
+  };
   return createHash("sha256")
     .update(JSON.stringify(stable(value)))
     .digest("hex");
@@ -307,13 +307,17 @@ function readReceipt(file: string): Receipt | undefined {
   if (!existsSync(file)) return;
   if (lstatSync(file).isSymbolicLink())
     throw new Error("Unsafe subscription receipt");
-  let value: any;
+  let parsed: unknown;
   try {
-    value = JSON.parse(readFileSync(file, "utf8"));
+    parsed = JSON.parse(readFileSync(file, "utf8"));
   } catch {
     throw new Error("Unreadable subscription receipt");
   }
-  if (value.version !== 1 && value.version !== 2)
+  const value =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  if (!value || (value.version !== 1 && value.version !== 2))
     throw new Error("Unsupported subscription receipt version");
   if (
     !isHarness(value.harness) ||
@@ -323,10 +327,11 @@ function readReceipt(file: string): Receipt | undefined {
       (typeof value.container !== "string" ||
         !/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(value.container))) ||
     (value.terminated !== undefined && typeof value.terminated !== "boolean") ||
+    typeof value.generation !== "string" ||
     !/^[a-f0-9]{64}$/.test(value.generation)
   )
     throw new Error("Invalid subscription receipt");
-  return value;
+  return value as unknown as Receipt;
 }
 /**
  * Whether a credential receipt still names this home: its refreshed login

@@ -106,7 +106,7 @@ export class Store {
   private changed = false;
   private observers = new Map<
     keyof Tables,
-    ((before: any, after: any) => void)[]
+    ((before: unknown, after: unknown) => void)[]
   >();
   /** Observed records the open transaction changed, as they were before it. */
   private touched = new Map<
@@ -419,7 +419,11 @@ export class Store {
     kind: K,
     fn: (before: Tables[K] | undefined, after: Tables[K]) => void,
   ) {
-    this.observers.set(kind, [...(this.observers.get(kind) ?? []), fn]);
+    this.observers.set(kind, [
+      ...(this.observers.get(kind) ?? []),
+      (before, after) =>
+        fn(before as Tables[K] | undefined, after as Tables[K]),
+    ]);
   }
   /**
    * Runs `fn` in a savepoint inside the open transaction: if it throws, only

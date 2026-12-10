@@ -9,6 +9,7 @@ import type {
 import { efforts } from "../../shared/models.ts";
 import {
   Tally,
+  asRecord,
   contextRead,
   count,
   entries,
@@ -26,20 +27,22 @@ import {
   type ActivityEntry,
   type Auth,
   type HarnessAdapter,
+  type StreamEvent,
   type Tokens,
   type Turn,
 } from "./common.ts";
 
 // Codex counts cached and cache-written tokens as part of input_tokens.
-export function codexTokens(u: any): Tokens {
-  const cacheRead = count(u?.cached_input_tokens),
-    cacheWrite = count(u?.cache_write_input_tokens);
+export function codexTokens(u: unknown): Tokens {
+  const usage = asRecord(u);
+  const cacheRead = count(usage?.cached_input_tokens),
+    cacheWrite = count(usage?.cache_write_input_tokens);
   return {
-    input: Math.max(0, count(u?.input_tokens) - cacheRead - cacheWrite),
+    input: Math.max(0, count(usage?.input_tokens) - cacheRead - cacheWrite),
     cacheRead,
     cacheWrite,
-    output: count(u?.output_tokens),
-    reasoning: count(u?.reasoning_output_tokens),
+    output: count(usage?.output_tokens),
+    reasoning: count(usage?.reasoning_output_tokens),
   };
 }
 /**
@@ -65,19 +68,21 @@ export function codexRolloutUsage(
         return [];
       }
     });
-  const previous = counts(before).at(-1)?.total_token_usage;
-  let first: any, last: any;
+  const previous = asRecord(counts(before).at(-1)?.total_token_usage);
+  let first: Record<string, unknown> | undefined,
+    last: Record<string, unknown> | undefined;
   const requests: Tokens[] = [];
   for (const info of counts(appended)) {
+    const totalUsage = asRecord(info.total_token_usage);
+    if (!totalUsage) continue;
     // Rate-limit updates repeat the latest count without a new request.
-    if (last && JSON.stringify(last) === JSON.stringify(info.total_token_usage))
-      continue;
-    first ??= info.total_token_usage;
-    last = info.total_token_usage;
+    if (last && JSON.stringify(last) === JSON.stringify(totalUsage)) continue;
+    first ??= totalUsage;
+    last = totalUsage;
     if (info.last_token_usage)
       requests.push(codexTokens(info.last_token_usage));
   }
-  if (!last) return;
+  if (!last || !first) return;
   const end = codexTokens(last);
   // A thread whose total restarted on resume has nothing to subtract.
   if (!previous || count(first.input_tokens) < count(previous.input_tokens))
@@ -105,11 +110,15 @@ export function codexConversation(
 ): ConversationLog {
   const tally = new Tally();
   const calls = new Map<string, { name: string; label: string }>();
-  const item = (p: any, when: Turn) => {
+  const item = (raw: unknown, when: Turn) => {
+    const p = asRecord(raw);
     const type = String(p?.type ?? "");
-    if (type === "message") {
+    if (type === "message" && p) {
       const text = (Array.isArray(p.content) ? p.content : [])
-        .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+        .map((c) => {
+          const part = asRecord(c);
+          return typeof part?.text === "string" ? part.text : "";
+        })
         .join("");
       const name =
         p.role === "assistant"
@@ -120,7 +129,7 @@ export function codexConversation(
               ? "AGENTS.md"
               : "Workbench instructions";
       tally.add(name, when, textTokens(text));
-    } else if (/(^|_)call$/.test(type) && type !== "web_search_call") {
+    } else if (p && /(^|_)call$/.test(type) && type !== "web_search_call") {
       const input = String(
         p.input ?? p.arguments ?? JSON.stringify(p.action ?? ""),
       );
@@ -142,34 +151,38 @@ export function codexConversation(
         label: `${name}: ${snippet(command.replace(/\\n/g, " "))}`,
       });
       tally.add("Agent tool calls", when, textTokens(input));
-    } else if (type.endsWith("_call_output")) {
+    } else if (p && type.endsWith("_call_output")) {
       const call = calls.get(String(p.call_id));
       const output = Array.isArray(p.output) ? p.output : [p.output];
-      const tokens = output.reduce(
-        (sum: number, o: any) =>
+      const tokens = output.reduce<number>((sum, o) => {
+        const part = asRecord(o);
+        return (
           sum +
-          (o?.type === "input_image"
+          (part?.type === "input_image"
             ? imageTokens
-            : textTokens(typeof o === "string" ? o : (o?.text ?? o))),
-        0,
-      );
+            : textTokens(typeof o === "string" ? o : (part?.text ?? o)))
+        );
+      }, 0);
       tally.add(`${call?.name ?? "Tool"} results`, when, tokens, call?.label);
-    } else if (type === "reasoning")
+    } else if (p && type === "reasoning")
       tally.add(
         "Reasoning",
         when,
         textTokens(p.encrypted_content ?? p.summary ?? ""),
       );
-    else tally.add("Other", when, textTokens(p));
+    else tally.add("Other", when, textTokens(raw));
   };
   let lastPrompt: number | undefined;
   for (const { e, when } of entries(rollout, start)) {
-    const p = e.payload;
+    const p = asRecord(e.payload);
     if (e.type === "event_msg" && p?.type === "token_count")
-      lastPrompt = count(p.info?.last_token_usage?.input_tokens) || lastPrompt;
+      lastPrompt =
+        count(asRecord(asRecord(p.info)?.last_token_usage)?.input_tokens) ||
+        lastPrompt;
     else if (e.type === "session_meta") {
       const base = p?.base_instructions;
-      if (base) tally.system = textTokens(base.text ?? base);
+      const baseRec = asRecord(base);
+      if (base) tally.system = textTokens(baseRec?.text ?? base);
     } else if (e.type === "compacted") {
       tally.compact(when, lastPrompt);
       if (Array.isArray(p?.replacement_history))
@@ -191,17 +204,17 @@ function codexRefreshFailure(log: string, stderr: string): boolean {
   let failed = false;
   for (const line of log.split("\n")) {
     if (!line.trim()) continue;
-    let event: any;
+    let parsed: unknown;
     try {
-      event = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
       return false;
     }
-    if (!event || typeof event !== "object" || Array.isArray(event))
-      return false;
+    const event = asRecord(parsed);
+    if (!event || typeof event.type !== "string") return false;
     if (event.type === "turn.failed") failed = true;
-    else if (event.type?.startsWith?.("item.")) {
-      if (event.item?.type !== "error") return false;
+    else if (event.type.startsWith("item.")) {
+      if (asRecord(event.item)?.type !== "error") return false;
     } else if (
       !["thread.started", "turn.started", "error"].includes(event.type)
     )
@@ -255,16 +268,18 @@ function parseCodexModels(output: string): HarnessModel[] {
     });
 }
 
-function activity(e: any): ActivityEntry[] {
-  const item = e.item;
-  if (e.type === "turn.failed" || e.type === "error")
+function activity(e: StreamEvent): ActivityEntry[] {
+  const item = asRecord(e.item);
+  if (e.type === "turn.failed" || e.type === "error") {
+    const errMsg = asRecord(e.error)?.message ?? e.message ?? e.type;
     return [
       {
         kind: "error",
-        title: firstLine(e.error?.message ?? e.message ?? e.type),
+        title: firstLine(String(errMsg)),
         detail: pretty(e),
       },
     ];
+  }
   if (!item || !String(e.type).startsWith("item.")) {
     // Thread and turn lifecycle, including token usage.
     return [{ kind: "event", title: String(e.type), detail: pretty(e) }];
@@ -283,33 +298,43 @@ function activity(e: any): ActivityEntry[] {
           {
             kind: item.exit_code ? "error" : "output",
             title: `Exit code ${item.exit_code ?? "unknown"}`,
-            detail: item.aggregated_output || undefined,
+            detail:
+              typeof item.aggregated_output === "string"
+                ? item.aggregated_output || undefined
+                : undefined,
           },
         ];
   if (e.type !== "item.completed") return [];
-  if (item.type === "agent_message")
-    return [
-      { kind: "message", title: firstLine(item.text), detail: item.text },
-    ];
-  if (item.type === "reasoning")
-    return [
-      { kind: "thinking", title: firstLine(item.text), detail: item.text },
-    ];
-  if (item.type === "file_change")
+  if (item.type === "agent_message") {
+    const text = String(item.text ?? "");
+    return [{ kind: "message", title: firstLine(text), detail: text }];
+  }
+  if (item.type === "reasoning") {
+    const text = String(item.text ?? "");
+    return [{ kind: "thinking", title: firstLine(text), detail: text }];
+  }
+  if (item.type === "file_change") {
+    const changes = Array.isArray(item.changes) ? item.changes : [];
     return [
       {
         kind: "tool",
-        title:
-          `Changed ${(item.changes ?? []).map((c: any) => c.path).join(", ") || "files"}`.slice(
-            0,
-            300,
-          ),
+        title: `Changed ${
+          changes
+            .map((c) => asRecord(c)?.path)
+            .filter(Boolean)
+            .join(", ") || "files"
+        }`.slice(0, 300),
         detail: pretty(item.changes),
       },
     ];
+  }
   if (item.type === "error")
     return [
-      { kind: "error", title: firstLine(item.message), detail: pretty(item) },
+      {
+        kind: "error",
+        title: firstLine(String(item.message ?? "")),
+        detail: pretty(item),
+      },
     ];
   return [
     {
@@ -365,10 +390,14 @@ export const codex: HarnessAdapter = {
     configKey: "codexAuthFile",
     setting: "CODEX_AUTH_FILE",
     missing: "CODEX_AUTH_FILE must point to a subscription login",
-    valid: (auth: Auth) =>
-      !auth.OPENAI_API_KEY &&
-      typeof auth.tokens?.access_token === "string" &&
-      !!auth.tokens.access_token,
+    valid: (auth: Auth) => {
+      const tokens = asRecord(auth?.tokens);
+      return (
+        !auth?.OPENAI_API_KEY &&
+        typeof tokens?.access_token === "string" &&
+        !!tokens.access_token
+      );
+    },
     invalid:
       "Only Codex subscription authentication is supported; no paid API fallback",
     forHome: (auth: Auth) => ({
@@ -376,10 +405,14 @@ export const codex: HarnessAdapter = {
       tokens: auth.tokens,
       last_refresh: auth.last_refresh,
     }),
-    refreshedAt: (auth: Auth) => Date.parse(auth.last_refresh) || 0,
-    expiresAt: (auth: Auth) => tokenExpiry(auth.tokens?.access_token),
+    refreshedAt: (auth: Auth) =>
+      typeof auth?.last_refresh === "string"
+        ? Date.parse(auth.last_refresh) || 0
+        : 0,
+    expiresAt: (auth: Auth) =>
+      tokenExpiry(asRecord(auth?.tokens)?.access_token),
     sameAccount: (a: Auth, b: Auth) =>
-      a.tokens?.account_id === b.tokens?.account_id,
+      asRecord(a?.tokens)?.account_id === asRecord(b?.tokens)?.account_id,
     horizon: 5 * 60_000,
   },
   login: {
@@ -403,10 +436,12 @@ export const codex: HarnessAdapter = {
     reply: "replace",
     nativeId: (e) => e.thread_id,
     progress(e) {
-      if (e.item?.type === "agent_message") return { reply: e.item.text };
-      if (e.item?.type === "command_execution")
-        return { progress: `Running ${String(e.item.command).slice(0, 180)}` };
-      if (e.item?.type === "file_change")
+      const item = asRecord(e.item);
+      if (item?.type === "agent_message" && typeof item.text === "string")
+        return { reply: item.text };
+      if (item?.type === "command_execution")
+        return { progress: `Running ${String(item.command).slice(0, 180)}` };
+      if (item?.type === "file_change")
         return { progress: "Updating session files" };
       return {};
     },
@@ -423,10 +458,16 @@ export const codex: HarnessAdapter = {
         notice = "";
       return {
         event(e) {
-          nativeId = e.thread_id || nativeId;
-          actualModel = e.model || actualModel;
-          if (e.type === "item.completed" && e.item?.type === "agent_message")
-            output = e.item.text;
+          if (typeof e.thread_id === "string" && e.thread_id)
+            nativeId = e.thread_id;
+          if (typeof e.model === "string" && e.model) actualModel = e.model;
+          const item = asRecord(e.item);
+          if (
+            e.type === "item.completed" &&
+            item?.type === "agent_message" &&
+            typeof item.text === "string"
+          )
+            output = item.text;
           if (e.type === "turn.failed" || e.type === "error") {
             const text =
               errorText(e.error) ||

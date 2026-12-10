@@ -8,6 +8,7 @@ import type {
 import { modelDisplayName, efforts } from "../../shared/models.ts";
 import {
   Tally,
+  asRecord,
   contextRead,
   count,
   entries,
@@ -24,30 +25,37 @@ import {
   type ActivityEntry,
   type Auth,
   type HarnessAdapter,
+  type StreamEvent,
   type Tokens,
   type Turn,
 } from "./common.ts";
 
-export const claudeTokens = (u: any, into?: Tokens): Tokens => ({
-  input:
-    u?.input_tokens === undefined ? (into?.input ?? 0) : count(u.input_tokens),
-  cacheRead:
-    u?.cache_read_input_tokens === undefined
-      ? (into?.cacheRead ?? 0)
-      : count(u.cache_read_input_tokens),
-  cacheWrite:
-    u?.cache_creation_input_tokens === undefined
-      ? (into?.cacheWrite ?? 0)
-      : count(u.cache_creation_input_tokens),
-  output:
-    u?.output_tokens === undefined
-      ? (into?.output ?? 0)
-      : count(u.output_tokens),
-  reasoning:
-    u?.output_tokens_details?.thinking_tokens === undefined
-      ? (into?.reasoning ?? 0)
-      : count(u.output_tokens_details.thinking_tokens),
-});
+export const claudeTokens = (u: unknown, into?: Tokens): Tokens => {
+  const usage = asRecord(u);
+  const details = asRecord(usage?.output_tokens_details);
+  return {
+    input:
+      usage?.input_tokens === undefined
+        ? (into?.input ?? 0)
+        : count(usage.input_tokens),
+    cacheRead:
+      usage?.cache_read_input_tokens === undefined
+        ? (into?.cacheRead ?? 0)
+        : count(usage.cache_read_input_tokens),
+    cacheWrite:
+      usage?.cache_creation_input_tokens === undefined
+        ? (into?.cacheWrite ?? 0)
+        : count(usage.cache_creation_input_tokens),
+    output:
+      usage?.output_tokens === undefined
+        ? (into?.output ?? 0)
+        : count(usage.output_tokens),
+    reasoning:
+      details?.thinking_tokens === undefined
+        ? (into?.reasoning ?? 0)
+        : count(details.thinking_tokens),
+  };
+};
 /**
  * What a Claude conversation holds, from its session transcript: the system
  * prompt snapshot, the workbench prompt, harness reminders and context, what
@@ -65,7 +73,7 @@ export function claudeConversation(
     string,
     { when: Turn; output: number; written: number }
   >();
-  const userText = (e: any, text: string, when: Turn) =>
+  const userText = (e: StreamEvent, text: string, when: Turn) =>
     tally.add(
       e.isCompactSummary
         ? "Compaction summary"
@@ -76,12 +84,12 @@ export function claudeConversation(
       textTokens(text),
     );
   for (const { e, when } of entries(transcript, start)) {
-    const m = e.message;
+    const m = asRecord(e.message);
     if (e.type === "system" && e.subtype === "compact_boundary") {
-      tally.compact(when, count(e.compactMetadata?.preTokens));
+      tally.compact(when, count(asRecord(e.compactMetadata)?.preTokens));
       messages.clear();
     } else if (e.type === "attachment") {
-      const a = e.attachment ?? {};
+      const a = asRecord(e.attachment) ?? {};
       if (a.type === "prompt_snapshot")
         tally.system = textTokens(a.systemPrompt ?? "");
       else {
@@ -91,8 +99,10 @@ export function claudeConversation(
     } else if (e.type === "assistant" && m) {
       const id = String(m.id ?? messages.size);
       const message = messages.get(id) ?? { when, output: 0, written: 0 };
-      message.output = count(m.usage?.output_tokens) || message.output;
-      for (const b of Array.isArray(m.content) ? m.content : []) {
+      message.output =
+        count(asRecord(m.usage)?.output_tokens) || message.output;
+      for (const raw of Array.isArray(m.content) ? m.content : []) {
+        const b = asRecord(raw);
         if (b?.type === "text") {
           const tokens = textTokens(b.text);
           message.written += tokens;
@@ -111,18 +121,20 @@ export function claudeConversation(
     } else if (e.type === "user" && m) {
       if (typeof m.content === "string") userText(e, m.content, when);
       else
-        for (const b of Array.isArray(m.content) ? m.content : []) {
+        for (const raw of Array.isArray(m.content) ? m.content : []) {
+          const b = asRecord(raw);
           if (b?.type === "tool_result") {
             const tool = tools.get(String(b.tool_use_id));
             const content = Array.isArray(b.content) ? b.content : [b.content];
-            const tokens = content.reduce(
-              (sum: number, c: any) =>
+            const tokens = content.reduce<number>((sum, c) => {
+              const part = asRecord(c);
+              return (
                 sum +
-                (c?.type === "image"
+                (part?.type === "image"
                   ? imageTokens
-                  : textTokens(typeof c === "string" ? c : (c?.text ?? ""))),
-              0,
-            );
+                  : textTokens(typeof c === "string" ? c : (part?.text ?? "")))
+              );
+            }, 0);
             tally.add(
               `${tool?.name ?? "Tool"} results`,
               when,
@@ -159,18 +171,16 @@ function epochMs(value: unknown): number | undefined {
  * its own `resetsAt`, the window named by `rateLimitType`, and any
  * `unifiedWindows` entry that is itself rejected. Windows still allowed are
  * ignored, so a weekly window at 40% never delays a five-hour retry. */
-function rejectedReset(info: any): number | undefined {
-  const windows =
-    info.unifiedWindows && typeof info.unifiedWindows === "object"
-      ? info.unifiedWindows
-      : {};
+function rejectedReset(info: Record<string, unknown>): number | undefined {
+  const windows = asRecord(info.unifiedWindows) ?? {};
   const resets = [
     epochMs(info.resetsAt),
-    ...Object.entries(windows).map(([name, w]: [string, any]) =>
-      name === info.rateLimitType || w?.status === "rejected"
-        ? epochMs(w?.resetsAt)
-        : undefined,
-    ),
+    ...Object.entries(windows).map(([name, w]) => {
+      const win = asRecord(w);
+      return name === info.rateLimitType || win?.status === "rejected"
+        ? epochMs(win?.resetsAt)
+        : undefined;
+    }),
   ].filter((t): t is number => t !== undefined);
   return resets.length ? Math.max(...resets) : undefined;
 }
@@ -181,25 +191,29 @@ function claudeRefreshFailure(log: string): boolean {
   let failed = false;
   for (const line of log.split("\n")) {
     if (!line.trim()) continue;
-    let event: any;
+    let parsed: unknown;
     try {
-      event = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
       return false;
     }
-    if (!event || typeof event !== "object" || Array.isArray(event))
-      return false;
-    if (event.message?.content && !Array.isArray(event.message.content))
-      return false;
+    const event = asRecord(parsed);
+    if (!event) return false;
+    const message = asRecord(event.message);
+    if (message?.content && !Array.isArray(message.content)) return false;
+    const innerEvent = asRecord(event.event);
+    const contentBlock = asRecord(innerEvent?.content_block);
     if (
       event.type === "user" ||
       event.type === "tool" ||
-      event.message?.content?.some?.((c: any) => c?.type !== "text") ||
-      (event.event?.content_block && event.event.content_block.type !== "text")
+      (Array.isArray(message?.content) &&
+        message.content.some((c) => asRecord(c)?.type !== "text")) ||
+      (contentBlock && contentBlock.type !== "text")
     )
       return false;
     if (event.type === "result") {
-      const usage = event.usage;
+      const usage = asRecord(event.usage);
+      const modelUsage = asRecord(event.modelUsage);
       if (
         !event.is_error ||
         event.duration_api_ms !== 0 ||
@@ -210,9 +224,9 @@ function claudeRefreshFailure(log: string): boolean {
           "cache_read_input_tokens",
           "cache_creation_input_tokens",
         ].some((k) => usage[k] !== 0) ||
-        Object.keys(event.modelUsage || {}).length ||
+        Object.keys(modelUsage ?? {}).length ||
         !/Failed to authenticate: OAuth session expired and could not be refreshed/i.test(
-          event.result || "",
+          typeof event.result === "string" ? event.result : "",
         )
       )
         return false;
@@ -306,19 +320,22 @@ export function parseClaudeModels(
   return [...models.values()];
 }
 
-function activity(e: any): ActivityEntry[] {
+function activity(e: StreamEvent): ActivityEntry[] {
   if (e.type === "stream_event") return [];
   if (e.type === "assistant" || e.type === "user") {
-    const content = e.message?.content;
+    const content = asRecord(e.message)?.content;
     if (!Array.isArray(content))
       return typeof content === "string"
         ? [{ kind: "message", title: firstLine(content), detail: content }]
         : [];
-    return content.flatMap((b: any): ActivityEntry[] => {
-      if (b?.type === "text")
-        return [{ kind: "message", title: firstLine(b.text), detail: b.text }];
+    return content.flatMap((raw): ActivityEntry[] => {
+      const b = asRecord(raw);
+      if (b?.type === "text") {
+        const text = String(b.text ?? "");
+        return [{ kind: "message", title: firstLine(text), detail: text }];
+      }
       if (b?.type === "thinking")
-        return b.thinking
+        return typeof b.thinking === "string" && b.thinking
           ? [
               {
                 kind: "thinking",
@@ -365,18 +382,22 @@ function activity(e: any): ActivityEntry[] {
   ];
 }
 
-function progress(e: any): { reply?: string; progress?: string } {
-  if (e.type === "stream_event" && e.event?.delta?.type === "text_delta")
-    return { reply: e.event.delta.text };
+function progress(e: StreamEvent): { reply?: string; progress?: string } {
+  const inner = e.type === "stream_event" ? asRecord(e.event) : undefined;
+  const delta = asRecord(inner?.delta);
+  if (delta?.type === "text_delta" && typeof delta.text === "string")
+    return { reply: delta.text };
   // Separate text blocks, such as updates before and after a tool call, become paragraphs.
   if (
-    e.type === "stream_event" &&
-    e.event?.type === "content_block_start" &&
-    e.event.content_block?.type === "text"
+    inner?.type === "content_block_start" &&
+    asRecord(inner.content_block)?.type === "text"
   )
     return { reply: "\n\n" };
   if (e.type === "assistant") {
-    const tool = e.message?.content?.find((b: any) => b.type === "tool_use");
+    const content = asRecord(e.message)?.content;
+    const tool = Array.isArray(content)
+      ? content.map(asRecord).find((b) => b?.type === "tool_use")
+      : undefined;
     if (tool) return { progress: `Using ${tool.name}` };
   }
   return {};
@@ -452,24 +473,30 @@ export const claude: HarnessAdapter = {
     configKey: "claudeCredentialsFile",
     setting: "CLAUDE_CREDENTIALS_FILE",
     missing: "CLAUDE_CREDENTIALS_FILE must point to a subscription login",
-    valid: (auth: Auth) =>
-      typeof auth.claudeAiOauth?.accessToken === "string" &&
-      !!auth.claudeAiOauth.accessToken,
+    valid: (auth: Auth) => {
+      const oauth = asRecord(auth?.claudeAiOauth);
+      return typeof oauth?.accessToken === "string" && !!oauth.accessToken;
+    },
     invalid:
       "Only Claude subscription authentication is supported; no paid API fallback",
     forHome: (auth: Auth) => ({ claudeAiOauth: auth.claudeAiOauth }),
-    refreshedAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
-    expiresAt: (auth: Auth) => Number(auth.claudeAiOauth?.expiresAt) || 0,
-    sameAccount: (a: Auth, b: Auth) =>
-      !a.claudeAiOauth?.accountUuid ||
-      a.claudeAiOauth.accountUuid === b.claudeAiOauth?.accountUuid,
+    refreshedAt: (auth: Auth) =>
+      Number(asRecord(auth?.claudeAiOauth)?.expiresAt) || 0,
+    expiresAt: (auth: Auth) =>
+      Number(asRecord(auth?.claudeAiOauth)?.expiresAt) || 0,
+    sameAccount: (a: Auth, b: Auth) => {
+      const idA = asRecord(a?.claudeAiOauth)?.accountUuid;
+      return !idA || idA === asRecord(b?.claudeAiOauth)?.accountUuid;
+    },
     horizon: 2 * 24 * 60 * 60_000,
     // Its refreshedAt is the new expiry, which must lie ahead, and a refresh
     // always carries the refresh token to use next.
-    plausible: (refreshed: Auth, at: number) =>
-      at > Date.now() &&
-      typeof refreshed.claudeAiOauth?.refreshToken === "string" &&
-      !!refreshed.claudeAiOauth.refreshToken,
+    plausible: (refreshed: Auth, at: number) => {
+      const refreshToken = asRecord(refreshed?.claudeAiOauth)?.refreshToken;
+      return (
+        at > Date.now() && typeof refreshToken === "string" && !!refreshToken
+      );
+    },
   },
   login: {
     command: ["claude", "auth", "login", "--claudeai"],
@@ -483,11 +510,12 @@ export const claude: HarnessAdapter = {
     progress,
     activity,
     usage(e, meter) {
-      const event = e.type === "stream_event" ? e.event : undefined;
-      if (event?.type === "message_start" && event.message?.usage) {
-        meter.current = claudeTokens(event.message.usage);
+      const event = e.type === "stream_event" ? asRecord(e.event) : undefined;
+      const msg = asRecord(event?.message);
+      if (event?.type === "message_start" && msg?.usage) {
+        meter.current = claudeTokens(msg.usage);
         meter.requests.set(
-          String(event.message.id ?? meter.requests.size),
+          String(msg.id ?? meter.requests.size),
           meter.current,
         );
       } else if (
@@ -517,29 +545,38 @@ export const claude: HarnessAdapter = {
       const messages: string[] = [];
       return {
         event(e) {
-          nativeId = e.session_id || nativeId;
+          if (typeof e.session_id === "string" && e.session_id)
+            nativeId = e.session_id;
+          const modelUsage = asRecord(e.modelUsage);
           actualModel =
-            e.model || Object.keys(e.modelUsage || {})[0] || actualModel;
-          if (
-            e.type === "stream_event" &&
-            e.event?.delta?.type === "text_delta"
-          )
-            partial += e.event.delta.text;
+            (typeof e.model === "string" && e.model) ||
+            Object.keys(modelUsage ?? {})[0] ||
+            actualModel;
+          const inner =
+            e.type === "stream_event" ? asRecord(e.event) : undefined;
+          const delta = asRecord(inner?.delta);
+          if (delta?.type === "text_delta" && typeof delta.text === "string")
+            partial += delta.text;
           if (e.type === "assistant") {
-            const text = (e.message?.content || [])
-              .filter((b: any) => b.type === "text")
-              .map((b: any) => b.text)
+            const content = asRecord(e.message)?.content;
+            const text = (Array.isArray(content) ? content : [])
+              .map(asRecord)
+              .filter((b): b is Record<string, unknown> => b?.type === "text")
+              .map((b) => String(b.text ?? ""))
               .join("\n\n");
             if (text) messages.push(text);
             partial = "";
           }
-          if (e.type === "rate_limit_event" && e.rate_limit_info) {
-            const info = e.rate_limit_info;
+          const rateInfo =
+            e.type === "rate_limit_event"
+              ? asRecord(e.rate_limit_info)
+              : undefined;
+          if (rateInfo) {
             // Only a rejection stops the run; allowed and allowed_warning
             // events are informational, and a later allowed event lifts it.
             rejected =
-              info.status === "rejected"
-                ? { resetAt: rejectedReset(info) }
+              rateInfo.status === "rejected"
+                ? { resetAt: rejectedReset(rateInfo) }
                 : undefined;
           }
           if (e.type === "result") {
@@ -559,7 +596,9 @@ export const claude: HarnessAdapter = {
                 errorText(e.error) ||
                 errorText(e.result) ||
                 "Provider execution failed";
-            } else output = e.result || output;
+            } else if (typeof e.result === "string" && e.result) {
+              output = e.result;
+            }
           }
         },
         finish() {

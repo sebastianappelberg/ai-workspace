@@ -544,7 +544,7 @@ export function createOperationsBatches(
     let sealed = false;
     b.items.forEach((item, index) => {
       const title = item.title;
-      const body: any = inputs[index];
+      const body = inputs[index] as Record<string, unknown>;
       for (const key of Object.keys(body))
         ensure(
           ["input", "reason", "seal"].includes(key),
@@ -556,7 +556,11 @@ export function createOperationsBatches(
       );
       if (item.secretOutputs?.length)
         ensure(
-          isX25519(body.seal) && Object.keys(body.seal).length === 3,
+          !!body.seal &&
+            typeof body.seal === "object" &&
+            !Array.isArray(body.seal) &&
+            isX25519(body.seal) &&
+            Object.keys(body.seal).length === 3,
           `${title} needs a one-time key to seal its secret output to`,
         );
       else ensure(body.seal === undefined, `${title} takes no "seal"`);
@@ -565,9 +569,10 @@ export function createOperationsBatches(
         input && typeof input === "object" && !Array.isArray(input),
         `The input for ${title} isn't an object`,
       );
+      const inputObj = input as Record<string, unknown>;
       const secret = new Set(item.secretFields ?? []);
       const plain = Object.fromEntries(
-        Object.entries(input).filter(([name]) => !secret.has(name)),
+        Object.entries(inputObj).filter(([name]) => !secret.has(name)),
       );
       ensure(
         sameJson(plain, item.input ?? {}),
@@ -579,7 +584,7 @@ export function createOperationsBatches(
         `${b.resourceName} no longer offers ${title}. Propose it again.`,
         409,
       );
-      const wrong = inputProblems(spec.fields, input, { secrets: "sealed" });
+      const wrong = inputProblems(spec.fields, inputObj, { secrets: "sealed" });
       if (wrong.length)
         throw new DomainError(
           `${title}: ${wrong.map((w) => w.message).join(" ")}`,
@@ -587,11 +592,11 @@ export function createOperationsBatches(
           wrong,
         );
       for (const name of secret)
-        if (input[name] !== undefined) {
+        if (inputObj[name] !== undefined) {
           sealed = true;
           ensure(
             catalogue?.sealKey &&
-              sealedHeader(input[name])?.kid === catalogue.sealKey.kid,
+              sealedHeader(inputObj[name])?.kid === catalogue.sealKey.kid,
             `${title}: the secret wasn't sealed to the app's current key. Read its catalogue again.`,
             409,
           );
@@ -1200,10 +1205,12 @@ function sameJson(a: unknown, b: unknown): boolean {
       a.every((x, i) => sameJson(x, b[i]))
     );
   if (a && b && typeof a === "object" && typeof b === "object") {
-    const keys = Object.keys(a);
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const keys = Object.keys(recA);
     return (
-      keys.length === Object.keys(b).length &&
-      keys.every((k) => sameJson((a as any)[k], (b as any)[k]))
+      keys.length === Object.keys(recB).length &&
+      keys.every((k) => sameJson(recA[k], recB[k]))
     );
   }
   return a === b;

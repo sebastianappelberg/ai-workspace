@@ -15,6 +15,7 @@ import {
 import { platformReads } from "../contract/profiles/platform.ts";
 import { descriptions } from "../integrations/index.ts";
 import { integrations } from "../integrations/adapters.ts";
+import { platformApi, PlatformError } from "../integrations/shared/token.ts";
 import { apiFor, integrationsFor, runJob } from "../runner/core.ts";
 import { createVault } from "../runner/vault.ts";
 import type { Passkeys } from "../runner/passkeys.ts";
@@ -175,4 +176,116 @@ test("the runner refuses an operation its integration doesn't declare", async (t
     ),
     /can't run/,
   );
+});
+
+test("platformApi.get propagates response.text() read failures instead of swallowing them", async () => {
+  const api = platformApi(
+    {
+      name: "TestPlatform",
+      areaOf: () => undefined,
+      verify: async () => [],
+      resources: async () => ({
+        accounts: [],
+        proven: [],
+        missing: [],
+        complete: [],
+        resources: [],
+      }),
+      collect: async () => ({ deployments: [], missing: [] }),
+      buildLog: async () => ({ lines: [] }),
+    },
+    {
+      hasCredential: true,
+      fetch: async () =>
+        ({
+          status: 200,
+          text: async () => {
+            throw new Error("stream truncated");
+          },
+        }) as unknown as Response,
+    },
+  );
+  await assert.rejects(
+    api.get("/user"),
+    (err: unknown) =>
+      err instanceof PlatformError &&
+      err.outcome === "unreachable" &&
+      /stream truncated/.test(err.message),
+  );
+});
+
+test("ops-app propagates response.text() failures in reads and retries them in writes", async () => {
+  const ops = integrations.find((i) => i.description.id === "ops-app")!.adapter;
+  const signer = {
+    kid: "kid-1",
+    x: "x-1",
+    token: () => "tok",
+    sign: () => "sig",
+  };
+
+  // 1. Read (signedGet): response.text() rejection propagates as unreachable error message.
+  const healthOut = (await ops.run!.health!(
+    { baseUrl: "https://app.example.com" },
+    {
+      signer,
+      retryMs: 0,
+      api: {
+        hasCredential: false,
+        fetch: async () =>
+          ({
+            status: 200,
+            text: async () => {
+              throw new Error("body read aborted");
+            },
+          }) as unknown as Response,
+      },
+      report: async () => {},
+    },
+  )) as { outcome: string; message?: string };
+  assert.equal(healthOut.outcome, "unreachable");
+  assert.match(String(healthOut.message), /body read aborted/);
+
+  // 2. Write (sendRequest): response.text() rejection on attempt 1 is retried and succeeds on attempt 2.
+  let calls = 0;
+  const reported: unknown[] = [];
+  const applyOut = (await ops.run!.apply!(
+    { pending: [0] },
+    {
+      signer,
+      retryMs: 1,
+      approval: {
+        id: "app-1",
+        connectionId: "conn-1",
+        resourceId: "res-1",
+        kind: "write",
+        state: "resume",
+        address: "https://app.example.com",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        items: [{ index: 0, operation: "ping", input: {} }],
+      },
+      api: {
+        hasCredential: false,
+        fetch: async () => {
+          calls++;
+          if (calls === 1)
+            return {
+              status: 200,
+              text: async () => {
+                throw new Error("socket reset");
+              },
+            } as unknown as Response;
+          return new Response(JSON.stringify({ result: "done" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+      report: async (ev) => {
+        reported.push(ev);
+      },
+    },
+  )) as { outcome: string };
+  assert.equal(calls, 2);
+  assert.equal(applyOut.outcome, "ok");
+  assert.deepEqual(reported, [{ kind: "item", index: 0, status: "done" }]);
 });

@@ -9,8 +9,10 @@ import {
   codexRolloutUsage,
   parseProvider,
   progressEvent,
+  reviewVerdict,
   UsageMeter,
 } from "../server/providers.ts";
+import { entries } from "../server/harness/common.ts";
 import { limitRetry } from "../server/turn.ts";
 import {
   addUsage,
@@ -1123,4 +1125,40 @@ test("long commands get bounded names that completion accepts", () => {
     assert.deepEqual(context.conversation, conversation);
   }
   assert.match(claude.largest[0].name, /^Bash · cd \/repo && npm test.*…$/);
+});
+
+test("progressEvent, reviewVerdict, and entries narrow catch blocks to JSON parsing only", () => {
+  assert.deepEqual(progressEvent("claude", "not-json"), {});
+  assert.deepEqual(progressEvent("claude", "null"), {});
+  assert.deepEqual(progressEvent("claude", "[]"), {});
+  assert.deepEqual(
+    progressEvent(
+      "claude",
+      JSON.stringify({
+        session_id: "s-1",
+        type: "stream_event",
+        event: { delta: { type: "text_delta", text: "hi" } },
+      }),
+    ),
+    { nativeId: "s-1", reply: "hi" },
+  );
+
+  assert.equal(reviewVerdict("not-json"), undefined);
+  assert.equal(reviewVerdict("null"), undefined);
+  assert.equal(reviewVerdict("[1, 2]"), undefined);
+
+  const line1 = JSON.stringify({ type: "one" });
+  const raw = `${line1}\nnot-json\nnull\n${JSON.stringify({ type: "two" })}`;
+  const seen: { type: unknown; when: string }[] = [];
+  for (const { e, when } of entries(raw, Buffer.byteLength(line1) + 1)) {
+    seen.push({ type: e.type, when });
+  }
+  assert.deepEqual(seen, [
+    { type: "one", when: "earlier" },
+    { type: "two", when: "current" },
+  ]);
+
+  assert.throws(() => {
+    for (const _ of entries(line1, 0)) throw new Error("consumer failure");
+  }, /consumer failure/);
 });

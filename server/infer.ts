@@ -51,13 +51,17 @@ export function inferDefinition(
   if (d.setup || d.start) return d;
   const manifest = read("package.json");
   if (manifest !== undefined) {
-    let p: any;
+    let parsed: unknown;
     try {
-      p = JSON.parse(manifest);
+      parsed = JSON.parse(manifest);
     } catch {
       /* Keep missing setup visible. */
       return d;
     }
+    const p =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as { scripts?: Record<string, string> })
+        : {};
     const lock = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"].find(
       (file) => read(file) !== undefined,
     );
@@ -69,7 +73,8 @@ export function inferDefinition(
           ? ["corepack yarn install", "corepack yarn run"]
           : [lock ? "npm ci" : "npm install", "npm run"];
     d.setup = setup;
-    const scripts: Record<string, string> = p.scripts ?? {};
+    const scripts: Record<string, string> =
+      p.scripts && typeof p.scripts === "object" ? p.scripts : {};
     if (scripts.test) d.test = `${run} test`;
     const dev = scripts.dev?.trim() ?? "";
     const server = devServers.find((s) => s.match.test(dev));

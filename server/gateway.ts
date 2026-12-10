@@ -1,6 +1,7 @@
 import type {
   Session,
   Environment,
+  HarnessLoginState,
   Project,
   Provider,
 } from "../shared/types.ts";
@@ -17,13 +18,13 @@ export interface Gateway {
     environment: Environment,
     input?: unknown,
     project?: Project,
-  ): Promise<any>;
+  ): Promise<unknown>;
   /** Starts, answers or cancels a subscription sign-in on the worker. */
   login?(input: {
     action: "start" | "input" | "cancel";
     harness: Provider;
     code?: string;
-  }): Promise<any>;
+  }): Promise<HarnessLoginState | { ok: true }>;
 }
 export class WorkerGateway implements Gateway {
   constructor(
@@ -70,7 +71,7 @@ export class WorkerGateway implements Gateway {
         value.error || "Environment operation failed",
         r.status,
       );
-    return value;
+    return value as HarnessLoginState | { ok: true };
   }
   async login(
     input: NonNullable<Parameters<NonNullable<Gateway["login"]>>[0]>,
@@ -94,6 +95,6 @@ export class WorkerGateway implements Gateway {
     }
     const value = await r.json();
     if (!r.ok) throw new DomainError(value.error || "Sign-in failed", r.status);
-    return value;
+    return value as HarnessLoginState | { ok: true };
   }
 }

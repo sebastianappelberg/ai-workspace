@@ -35,17 +35,17 @@ export interface LogQuery {
   after?: number;
   limit?: number;
 }
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 const line = (r: Row): LogLine => ({
   id: Number(r.id),
   resourceId: String(r.connection_id),
   time: String(r.time),
   severity: Number(r.severity),
-  ...(r.severity_text && { severityText: String(r.severity_text) }),
+  ...(r.severity_text ? { severityText: String(r.severity_text) } : {}),
   body: String(r.body),
-  ...(r.attributes && { attributes: JSON.parse(String(r.attributes)) }),
+  ...(r.attributes ? { attributes: JSON.parse(String(r.attributes)) } : {}),
   ...(r.gap ? { gap: true } : {}),
-  ...(r.gap_from && { gapFrom: String(r.gap_from) }),
+  ...(r.gap_from ? { gapFrom: String(r.gap_from) } : {}),
 });
 /**
  * Attributes as stored: each value redacted by itself, because redacting the

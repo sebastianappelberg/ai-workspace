@@ -11,7 +11,7 @@ type Collected = Omit<
   QueueItem,
   "resourceId" | "queue" | "firstSeenAt" | "lastSeenAt"
 >;
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 /** Field values are redacted one by one, and withheld under credential names. */
 const safeFields = (fields: QueueField[]) =>
   fields.map((f) => ({
@@ -36,7 +36,7 @@ const itemOf = (r: Row): QueueItem & { open: boolean; closedAt?: string } => ({
   firstSeenAt: String(r.first_seen),
   lastSeenAt: String(r.last_seen),
   open: !!r.open,
-  ...(r.closed_at && { closedAt: String(r.closed_at) }),
+  ...(r.closed_at ? { closedAt: String(r.closed_at) } : {}),
 });
 
 export class OperationsQueues {

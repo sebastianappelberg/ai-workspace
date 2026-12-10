@@ -18,6 +18,7 @@ import { addUsage } from "../shared/usage.ts";
 import { harnessInfo } from "../shared/harnesses.ts";
 import {
   adapterOf,
+  asRecord,
   firstLine,
   harnesses,
   withRequests,
@@ -59,13 +60,14 @@ export class UsageMeter implements MeterState {
   turns?: number;
   constructor(private harness: Provider) {}
   line(line: string) {
-    let e: any;
+    let parsed: unknown;
     try {
-      e = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
       return;
     }
-    if (!e || typeof e !== "object") return;
+    const e = asRecord(parsed);
+    if (!e) return;
     harnesses[this.harness].stream.usage(e, this);
   }
   usage(): TokenUsage | undefined {
@@ -91,7 +93,8 @@ export function parseProvider(
   for (const line of log.split("\n"))
     try {
       meter.line(line);
-      parser.event(JSON.parse(line));
+      const parsed = asRecord(JSON.parse(line));
+      if (parsed) parser.event(parsed);
     } catch {
       // Non-JSON output, such as a CLI usage-limit notice, is failure evidence.
       if (line.trim()) stray.push(line);
@@ -153,14 +156,18 @@ export function progressEvent(
   harness: Provider,
   line: string,
 ): { reply?: string; progress?: string; nativeId?: string } {
+  let parsed: unknown;
   try {
-    const e = JSON.parse(line);
-    const stream = harnesses[harness].stream;
-    const nativeId = stream.nativeId(e);
-    const native = typeof nativeId === "string" && nativeId ? { nativeId } : {};
-    return { ...native, ...stream.progress(e) };
-  } catch {}
-  return {};
+    parsed = JSON.parse(line);
+  } catch {
+    return {};
+  }
+  const e = asRecord(parsed);
+  if (!e) return {};
+  const stream = harnesses[harness].stream;
+  const nativeId = stream.nativeId(e);
+  const native = typeof nativeId === "string" && nativeId ? { nativeId } : {};
+  return { ...native, ...stream.progress(e) };
 }
 /**
  * Everything the harness reports while working, one entry per stream event.
@@ -178,41 +185,51 @@ export function activityReader(harness: Provider) {
   const stream = harnesses[harness].stream;
   const read = stream.activityReader?.() ?? stream.activity;
   return (line: string): ActivityEntry[] => {
-    let e: any;
+    let parsed: unknown;
     try {
-      e = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
       return line.trim()
         ? [{ kind: "event", title: firstLine(line), detail: line }]
         : [];
     }
-    if (!e || typeof e !== "object") return [];
+    const e = asRecord(parsed);
+    if (!e) return [];
     return read(e);
   };
 }
 // Long texts are cut to fit the protocol rather than losing the verdict.
 const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
-const strings = (v: unknown) =>
+const strings = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string");
-const nonEmpty = (v: unknown) => typeof v === "string" && !!v.trim();
+const nonEmpty = (v: unknown): v is string =>
+  typeof v === "string" && !!v.trim();
 // Ids are stored and published, so they are identifiers, never free text.
 const isId = (v: unknown) => typeof v === "string" && reviewId.test(v.trim());
-const isFinding = (f: any): f is ReviewFinding =>
-  !!f &&
-  isId(f.id) &&
-  (severities as readonly unknown[]).includes(f.severity) &&
-  typeof f.introduced === "boolean" &&
-  nonEmpty(f.text) &&
-  (f.late == null || typeof f.late === "boolean") &&
-  (f.reproduction == null ||
-    (reproductions as readonly unknown[]).includes(f.reproduction)) &&
-  (f.evidence == null || typeof f.evidence === "string");
-const isPrior = (p: any): p is PriorFinding =>
-  !!p &&
-  isId(p.id) &&
-  (priorStatuses as readonly unknown[]).includes(p.status) &&
-  (p.why == null || typeof p.why === "string");
+const isFinding = (raw: unknown): raw is ReviewFinding => {
+  const f = asRecord(raw);
+  return (
+    !!f &&
+    isId(f.id) &&
+    (severities as readonly unknown[]).includes(f.severity) &&
+    typeof f.introduced === "boolean" &&
+    nonEmpty(f.text) &&
+    (f.late == null || typeof f.late === "boolean") &&
+    (f.reproduction == null ||
+      (reproductions as readonly unknown[]).includes(f.reproduction)) &&
+    (f.evidence == null || typeof f.evidence === "string")
+  );
+};
+const isPrior = (raw: unknown): raw is PriorFinding => {
+  const p = asRecord(raw);
+  return (
+    !!p &&
+    isId(p.id) &&
+    (priorStatuses as readonly unknown[]).includes(p.status) &&
+    (p.why == null || typeof p.why === "string")
+  );
+};
 /** Whether a stored review recorded a pass when saved, not re-derived today. */
 export function storedPass(content: string) {
   try {
@@ -254,9 +271,9 @@ export function storedReview(content: string): ReviewVerdict | undefined {
  * inside an unfinished draft or an unclosed fence never counts, nor does an
  * example quoted within a line. Only one candidate is parsed.
  */
-function verdictJson(output: string): any {
+function verdictJson(output: string): unknown {
   const text = output.trim();
-  const parse = (json: string) => {
+  const parse = (json: string): { value: unknown } | undefined => {
     try {
       return { value: JSON.parse(json) };
     } catch {
@@ -306,67 +323,79 @@ function verdictJson(output: string): any {
  * itself: passed exactly when there are no findings.
  */
 export function reviewVerdict(output: string): ReviewVerdict | undefined {
-  try {
-    const v = verdictJson(output);
-    if (
-      !v ||
-      (v.notes !== undefined && !strings(v.notes)) ||
-      (v.summary !== undefined && !nonEmpty(v.summary)) ||
-      (v.validation !== undefined && !strings(v.validation))
-    )
-      return;
-    const rest = {
-      ...(v.notes === undefined ? {} : { notes: v.notes }),
-      ...(v.summary === undefined ? {} : { summary: v.summary }),
-      ...(v.validation === undefined ? {} : { validation: v.validation }),
-    };
-    if (
-      v.prior != null &&
-      (!Array.isArray(v.prior) ||
-        v.prior.length > reviewLimits.items ||
-        !v.prior.every(isPrior))
-    )
-      return;
-    // A re-review's account of the round before; blocking is judged against
-    // it when the review is recorded (`settleVerdict`).
-    const prior: PriorFinding[] | undefined = v.prior?.map(
-      (p: PriorFinding) => ({
+  const v = asRecord(verdictJson(output));
+  if (!v) return;
+  const notes =
+    v.notes === undefined ? undefined : strings(v.notes) ? v.notes : null;
+  const summary =
+    v.summary === undefined
+      ? undefined
+      : nonEmpty(v.summary)
+        ? v.summary
+        : null;
+  const validation =
+    v.validation === undefined
+      ? undefined
+      : strings(v.validation)
+        ? v.validation
+        : null;
+  if (notes === null || summary === null || validation === null) return;
+  const rest: {
+    notes?: string[];
+    summary?: string;
+    validation?: string[];
+    prior?: PriorFinding[];
+  } = {
+    ...(notes !== undefined && { notes }),
+    ...(summary !== undefined && { summary }),
+    ...(validation !== undefined && { validation }),
+  };
+  if (
+    v.prior != null &&
+    (!Array.isArray(v.prior) ||
+      v.prior.length > reviewLimits.items ||
+      !v.prior.every(isPrior))
+  )
+    return;
+  // A re-review's account of the round before; blocking is judged against
+  // it when the review is recorded (`settleVerdict`).
+  const prior: PriorFinding[] | undefined = Array.isArray(v.prior)
+    ? v.prior.map((p) => ({
         id: p.id.trim(),
         status: p.status,
         ...(p.why?.trim() && {
           why: clip(p.why.trim(), reviewLimits.evidence),
         }),
-      }),
-    );
-    if (prior) Object.assign(rest, { prior });
-    if (v.items !== undefined) {
-      if (
-        !Array.isArray(v.items) ||
-        v.items.length > reviewLimits.items ||
-        !v.items.every(isFinding)
-      )
-        return;
-      const items: ReviewFinding[] = v.items.map((f: ReviewFinding) => ({
-        id: f.id.trim(),
-        severity: f.severity,
-        introduced: f.introduced,
-        text: clip(f.text.trim(), reviewLimits.text),
-        ...(f.late && { late: true }),
-        ...(f.reproduction && { reproduction: f.reproduction }),
-        ...(f.evidence?.trim() && {
-          evidence: clip(f.evidence.trim(), reviewLimits.evidence),
-        }),
-      }));
-      const findings = items.filter(blocks).map(findingLine);
-      return { passed: !findings.length, findings, items, ...rest };
-    }
+      }))
+    : undefined;
+  if (prior) rest.prior = prior;
+  if (v.items !== undefined) {
     if (
-      typeof v.passed === "boolean" &&
-      Array.isArray(v.findings) &&
-      v.findings.every(nonEmpty) &&
-      v.passed === (v.findings.length === 0)
+      !Array.isArray(v.items) ||
+      v.items.length > reviewLimits.items ||
+      !v.items.every(isFinding)
     )
-      return { passed: v.passed, findings: v.findings, ...rest };
-  } catch {}
+      return;
+    const items: ReviewFinding[] = v.items.map((f) => ({
+      id: f.id.trim(),
+      severity: f.severity,
+      introduced: f.introduced,
+      text: clip(f.text.trim(), reviewLimits.text),
+      ...(f.late && { late: true }),
+      ...(f.reproduction && { reproduction: f.reproduction }),
+      ...(f.evidence?.trim() && {
+        evidence: clip(f.evidence.trim(), reviewLimits.evidence),
+      }),
+    }));
+    const findings = items.filter(blocks).map(findingLine);
+    return { passed: !findings.length, findings, items, ...rest };
+  }
+  if (
+    typeof v.passed === "boolean" &&
+    Array.isArray(v.findings) &&
+    v.findings.every(nonEmpty) &&
+    v.passed === (v.findings.length === 0)
+  )
+    return { passed: v.passed, findings: v.findings, ...rest };
   return;
 }

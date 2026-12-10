@@ -7,6 +7,7 @@ import { localGitEnvironment } from "./git-credentials.ts";
 import { gitTransport, type AccessProvider } from "./sources.ts";
 import { redact } from "../contract/redact.ts";
 import { canonicalJson } from "../contract/approvals.ts";
+import type { z } from "zod";
 import {
   codeQuerySchema,
   repositoryReadOperationSchema,
@@ -246,7 +247,7 @@ async function tree(
 function cursor(query: CodeQuery, binding: string) {
   const { cursor: encoded, ...base } = query;
   const key = sha(canonicalJson({ binding, ...base, offset: undefined }));
-  let position: any = {};
+  let position: z.infer<typeof codePositionSchema> = {};
   if (encoded) {
     try {
       const value = JSON.parse(Buffer.from(encoded, "base64url").toString());
@@ -384,10 +385,16 @@ export async function inspectRepository(
     const entries = (await tree(dir, commit, query.path, true)).filter(
       (e) => e.type === "file" && e.path >= (position.path ?? ""),
     );
-    const matches: any[] = [];
+    const matches: {
+      path: string;
+      line: number;
+      text: string;
+      fileVersion?: string;
+      truncated: boolean;
+    }[] = [];
     let scanned = 0,
       skipped = 0,
-      more: any;
+      more: { path: string; line: number } | undefined;
     for (const entry of entries) {
       if ((entry.byteSize ?? 0) > 1000000) {
         skipped++;

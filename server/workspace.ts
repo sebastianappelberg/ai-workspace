@@ -37,6 +37,7 @@ import {
   repositoryPrepareSchema,
   codeToolSchema,
   newRepositorySchema,
+  type repositoryInspectSchema,
   type RepositoryReadSnapshot,
 } from "./protocol.ts";
 import { matchRepositories } from "../shared/repositories.ts";
@@ -351,6 +352,7 @@ export function createWorkspace(
       version: known?.version ?? 1,
     };
   }
+  const asRec = (value: unknown) => value as Record<string, unknown>;
   const projectUpdate = z
     .object({
       projectId: idSchema,
@@ -361,6 +363,20 @@ export function createWorkspace(
       definition: definitionSchema.optional(),
     })
     .strict();
+  const projectCreate = z
+    .object({
+      name: z.string().trim().min(1).max(100),
+      instructions: z.string().max(100_000).optional(),
+      documents: z.array(documentInput).max(100).optional(),
+      sources: z.array(sourceInput).max(30).optional(),
+      definition: definitionSchema.optional(),
+      newRepository: newRepositorySchema.optional(),
+    })
+    .strict()
+    .refine(
+      (b) => !b.newRepository || !b.sources?.length,
+      "Creating a repository cannot also select existing repositories",
+    );
   const settingsUpdate = z
     .object({
       defaultProvider: z.enum(harnessIds).optional(),
@@ -468,106 +484,103 @@ export function createWorkspace(
       target: { projectId: s.projectId, sessionId: s.id },
     };
   }
-  const writes: Record<
-    string,
-    {
-      schema: z.ZodType<any>;
-      run: (owner: string, input: any, ctx?: Context, key?: string) => Outcome;
-    }
-  > = {
-    create_project: {
-      schema: z
-        .object({
-          name: z.string().trim().min(1).max(100),
-          instructions: z.string().max(100_000).optional(),
-          documents: z.array(documentInput).max(100).optional(),
-          sources: z.array(sourceInput).max(30).optional(),
-          definition: definitionSchema.optional(),
-          newRepository: newRepositorySchema.optional(),
-        })
-        .strict()
-        .refine(
-          (b) => !b.newRepository || !b.sources?.length,
-          "Creating a repository cannot also select existing repositories",
-        ),
-      // Applied the way the owner's dialog creates a project, so a new
-      // repository is queued by the same path with the same checks. The
-      // proposal version keys the request, so a retried apply is idempotent.
-      run(owner, b, _ctx, key) {
-        const p = actions.createProject(owner, {
-          ...b,
-          ...(key && { requestId: `workspace-proposal-${key}` }),
-          ...(b.documents && {
-            documents: b.documents.map((d: any) =>
-              document({ documents: [] } as unknown as Project, d),
-            ),
-          }),
-          ...(b.sources && {
-            sources: b.sources.map((r: any) => gitSource(undefined, r)),
-          }),
-        });
-        const repo = p.repositoryCreation;
-        return {
-          result: {
-            projectId: p.id,
-            ...(repo && { repositoryCreation: repo.status }),
-          },
-          title: repo
-            ? `Created project ${p.name} and requested GitHub repository ${repo.owner}/${repo.name}`
-            : `Created project ${p.name}`,
-          target: { projectId: p.id },
-          undo: { action: "archive_project", input: { projectId: p.id } },
-          applied: { kind: "project", id: p.id, fields: { archived: false } },
-        };
-      },
-    },
-    update_project: {
-      schema: projectUpdate,
-      run(owner, b) {
-        const p = project(owner, b.projectId);
-        const { projectId: _, ...fields } = b;
-        ensure(Object.keys(fields).length, "Nothing to update");
-        const patch = {
-          ...fields,
-          documents: fields.documents?.map((d: any) => document(p, d)),
-          sources: fields.sources?.map((r: any) => gitSource(p, r)),
-        };
-        for (const k of Object.keys(patch))
-          if ((patch as any)[k] === undefined) delete (patch as any)[k];
-        const before = current(owner, { kind: "project", id: p.id, fields });
-        const previous = Object.fromEntries(
-          Object.keys(patch).map((k) => [k, (before as any)[k]]),
-        );
-        const value = actions.updateProject(owner, p.id, patch);
-        const after = current(owner, { kind: "project", id: value.id, fields });
-        return {
-          result: { projectId: p.id, updated: Object.keys(patch) },
-          title: `Updated ${Object.keys(patch).join(", ")} of project ${value.name}`,
-          target: { projectId: p.id },
-          undo: {
-            action: "update_project",
-            input: { projectId: p.id, ...previous },
-          },
-          applied: {
-            kind: "project",
-            id: p.id,
-            fields: Object.fromEntries(
-              Object.keys(patch).map((k) => [k, (after as any)[k]]),
-            ),
-          },
-        };
-      },
-    },
-    archive_project: {
-      schema: projectInput,
-      run: (owner, b) => archiveProject(owner, b.projectId, true),
-    },
-    restore_project: {
-      schema: projectInput,
-      run: (owner, b) => archiveProject(owner, b.projectId, false),
-    },
-    make_operable: {
-      schema: z
+  type WriteEntry = {
+    schema: z.ZodType;
+    run: (
+      owner: string,
+      input: unknown,
+      ctx?: Context,
+      key?: string,
+    ) => Outcome;
+  };
+  const writeAction = <S extends z.ZodType>(
+    schema: S,
+    run: (
+      owner: string,
+      input: z.output<S>,
+      ctx?: Context,
+      key?: string,
+    ) => Outcome,
+  ): WriteEntry => ({
+    schema,
+    run: (owner, input, ctx, key) => run(owner, input as z.output<S>, ctx, key),
+  });
+  const writes: Record<string, WriteEntry> = {
+    create_project: writeAction(projectCreate, (owner, b, _ctx, key) => {
+      const { documents, sources, ...rest } = b;
+      const p = actions.createProject(owner, {
+        ...rest,
+        ...(key && { requestId: `workspace-proposal-${key}` }),
+        ...(documents && {
+          documents: documents.map((d) =>
+            document({ documents: [] } as unknown as Project, d),
+          ),
+        }),
+        ...(sources && {
+          sources: sources.map((r) => gitSource(undefined, r)),
+        }),
+      });
+      const repo = p.repositoryCreation;
+      return {
+        result: {
+          projectId: p.id,
+          ...(repo && { repositoryCreation: repo.status }),
+        },
+        title: repo
+          ? `Created project ${p.name} and requested GitHub repository ${repo.owner}/${repo.name}`
+          : `Created project ${p.name}`,
+        target: { projectId: p.id },
+        undo: { action: "archive_project", input: { projectId: p.id } },
+        applied: { kind: "project", id: p.id, fields: { archived: false } },
+      };
+    }),
+    update_project: writeAction(projectUpdate, (owner, b) => {
+      const p = project(owner, b.projectId);
+      const { projectId: _, ...fields } = b;
+      ensure(Object.keys(fields).length, "Nothing to update");
+      const rawPatch = {
+        ...fields,
+        documents: fields.documents?.map((d) => document(p, d)),
+        sources: fields.sources?.map((r) => gitSource(p, r)),
+      };
+      const patch = Object.fromEntries(
+        Object.entries(rawPatch).filter(([, v]) => v !== undefined),
+      ) as Parameters<Actions["updateProject"]>[2];
+      const before = asRec(
+        current(owner, { kind: "project", id: p.id, fields }),
+      );
+      const previous = Object.fromEntries(
+        Object.keys(patch).map((k) => [k, before[k]]),
+      );
+      const value = actions.updateProject(owner, p.id, patch);
+      const after = asRec(
+        current(owner, { kind: "project", id: value.id, fields }),
+      );
+      return {
+        result: { projectId: p.id, updated: Object.keys(patch) },
+        title: `Updated ${Object.keys(patch).join(", ")} of project ${value.name}`,
+        target: { projectId: p.id },
+        undo: {
+          action: "update_project",
+          input: { projectId: p.id, ...previous },
+        },
+        applied: {
+          kind: "project",
+          id: p.id,
+          fields: Object.fromEntries(
+            Object.keys(patch).map((k) => [k, after[k]]),
+          ),
+        },
+      };
+    }),
+    archive_project: writeAction(projectInput, (owner, b) =>
+      archiveProject(owner, b.projectId, true),
+    ),
+    restore_project: writeAction(projectInput, (owner, b) =>
+      archiveProject(owner, b.projectId, false),
+    ),
+    make_operable: writeAction(
+      z
         .object({
           projectId: idSchema,
           baseUrl: z.string().max(500).optional(),
@@ -577,7 +590,7 @@ export function createWorkspace(
           followUp: z.boolean().optional(),
         })
         .strict(),
-      run(owner, b, ctx) {
+      (owner, b, ctx) => {
         const p = project(owner, b.projectId);
         const c = actions.operations.makeOperable(owner, p.id, {
           baseUrl: b.baseUrl,
@@ -601,13 +614,13 @@ export function createWorkspace(
           target: { projectId: p.id },
         };
       },
-    },
+    ),
     // Decisions on a queue's items. Nothing is sent: the owner applies the
     // batch with a passkey, and the runner checks it before sending anything.
     // Writes to an app: queue decisions, or operations with their input.
     // Secret fields stay empty for the owner, who fills them in when applying.
-    connection_propose: {
-      schema: z.union([
+    connection_propose: writeAction(
+      z.union([
         // Asking the owner for access, which only their passkey grants.
         accessRequestSchema
           .extend({
@@ -626,10 +639,10 @@ export function createWorkspace(
           .extend({ projectId: idSchema, requestId: idSchema.optional() })
           .strict(),
       ]),
-      run(owner, b, ctx) {
+      (owner, b, ctx) => {
         ensure(ctx, "Only a workspace turn can propose", 409);
         const p = project(owner, b.projectId);
-        if ("kind" in b && b.kind === "access") {
+        if ("kind" in b) {
           const { projectId: _p, kind: _k, automationId: named, ...asked } = b;
           // For the work that asks: the automation run it works for, or
           // this project's turns. The owner's own Workspace turn may ask for
@@ -711,7 +724,7 @@ export function createWorkspace(
             : actions.batches.proposeOperations(
                 owner,
                 p.id,
-                { ...(input as any), requestId },
+                { ...input, requestId },
                 by,
                 auto,
               );
@@ -740,13 +753,13 @@ export function createWorkspace(
           }),
         };
       },
-    },
-    connection_discard: {
-      schema: z.union([
+    ),
+    connection_discard: writeAction(
+      z.union([
         z.object({ batchId: idSchema }).strict(),
         z.object({ requestId: idSchema }).strict(),
       ]),
-      run(owner, b) {
+      (owner, b) => {
         if ("requestId" in b) {
           const r = actions.access.discardRequest(owner, b.requestId);
           return {
@@ -762,9 +775,9 @@ export function createWorkspace(
           target: { projectId: batch.projectId },
         };
       },
-    },
-    create_session: {
-      schema: z
+    ),
+    create_session: writeAction(
+      z
         .object({
           projectId: idSchema,
           sourceId: idSchema.optional(),
@@ -774,7 +787,7 @@ export function createWorkspace(
           followUp: z.boolean().optional(),
         })
         .strict(),
-      run(owner, b, ctx) {
+      (owner, b, ctx) => {
         const p = project(owner, b.projectId);
         // Sessions started for the owner discuss first unless asked to build.
         const mode = b.mode ?? "plan";
@@ -801,9 +814,9 @@ export function createWorkspace(
           applied: { kind: "session", id: s.id, fields: { archived: false } },
         };
       },
-    },
-    send_message: {
-      schema: z
+    ),
+    send_message: writeAction(
+      z
         .object({
           sessionId: idSchema,
           content: z.string().trim().min(1).max(100_000),
@@ -811,7 +824,7 @@ export function createWorkspace(
           followUp: z.boolean().optional(),
         })
         .strict(),
-      run(owner, b, ctx) {
+      (owner, b, ctx) => {
         const s = session(owner, b.sessionId);
         // A Build reply continues a merge waiting for the owner, and any
         // message wakes a paused session's queued delivery; only the owner's
@@ -841,17 +854,19 @@ export function createWorkspace(
           target: { projectId: s.projectId, sessionId: s.id },
         };
       },
-    },
-    update_session: {
-      schema: sessionPatch.extend({ sessionId: idSchema }).strict(),
-      run(owner, b) {
+    ),
+    update_session: writeAction(
+      sessionPatch.extend({ sessionId: idSchema }).strict(),
+      (owner, b) => {
         const s = session(owner, b.sessionId);
         const { sessionId: _, ...patch } = b;
         ensure(Object.keys(patch).length, "Nothing to update");
+        const sRec = asRec(s);
         const previous = Object.fromEntries(
-          Object.keys(patch).map((k) => [k, (s as any)[k]]),
+          Object.keys(patch).map((k) => [k, sRec[k]]),
         );
         const value = actions.updateSession(owner, s.id, patch);
+        const vRec = asRec(value);
         return {
           result: { sessionId: s.id, updated: Object.keys(patch) },
           title: `Changed ${Object.keys(patch)
@@ -866,133 +881,116 @@ export function createWorkspace(
             kind: "session",
             id: s.id,
             fields: Object.fromEntries(
-              Object.keys(patch).map((k) => [k, (value as any)[k]]),
+              Object.keys(patch).map((k) => [k, vRec[k]]),
             ),
           },
         };
       },
-    },
-    interrupt: {
-      schema: sessionInput,
-      run(owner, b) {
-        const s = session(owner, b.sessionId);
-        domain.interrupt(s.id, owner);
-        return {
-          result: { sessionId: s.id, status: "paused" },
-          title: `Paused session “${s.title}”`,
-          target: { projectId: s.projectId, sessionId: s.id },
-          undo: { action: "resume", input: { sessionId: s.id } },
-          applied: { kind: "session", id: s.id, fields: { status: "paused" } },
-        };
-      },
-    },
-    resume: {
-      schema: sessionInput,
-      run(owner, b, ctx) {
-        const s = session(owner, b.sessionId);
-        if (ctx && domain.resumesDelivery(s.id)) allow(ctx, "resume_delivery");
-        const value = domain.resume(s.id, owner);
-        return {
-          result: { sessionId: s.id, status: value.status },
-          title: `Resumed session “${s.title}”`,
-          target: { projectId: s.projectId, sessionId: s.id },
-          undo: { action: "interrupt", input: { sessionId: s.id } },
-        };
-      },
-    },
-    archive_session: {
-      schema: sessionInput,
-      run: (owner, b) => archiveSession(owner, b.sessionId, true),
-    },
-    restore_session: {
-      schema: sessionInput,
-      run: (owner, b) => archiveSession(owner, b.sessionId, false),
-    },
-    prepare_environment: {
-      schema: sessionInput,
-      run: (owner, b) => environment(owner, b.sessionId, "prepare"),
-    },
-    sleep_environment: {
-      schema: sessionInput,
-      run: (owner, b) => environment(owner, b.sessionId, "sleep"),
-    },
-    refresh_preview: {
-      schema: sessionInput,
-      run: (owner, b) => environment(owner, b.sessionId, "refresh"),
-    },
-    update_settings: {
-      schema: settingsUpdate,
-      run(_owner, b) {
-        const stored = store.require("settings", "settings");
-        // Absent means off, so undo restores an explicit value.
-        const settings = {
-          ...stored,
-          automationsPaused: !!stored.automationsPaused,
-        };
-        const next = settingsPatch.parse({
-          providers: { ...settings.providers, ...b.providers },
-          review: b.review ?? settings.review,
-          automation: b.automation ?? settings.automation,
-          defaultProvider: b.defaultProvider ?? settings.defaultProvider,
-          capacity: b.capacity ?? settings.capacity,
-          automationsPaused: b.automationsPaused ?? settings.automationsPaused,
-        });
-        const keys = Object.keys(b).filter((k) => (b as any)[k] !== undefined);
-        ensure(keys.length, "Nothing to update");
-        const value = actions.updateSettings(next);
-        return {
-          result: { updated: keys },
-          title: `Changed settings: ${keys.join(", ")}`,
-          target: {},
-          undo: {
-            action: "update_settings",
-            input: Object.fromEntries(
-              keys.map((k) => [k, (settings as any)[k]]),
-            ),
-          },
-          applied: {
-            kind: "settings",
-            id: "settings",
-            fields: Object.fromEntries(keys.map((k) => [k, (value as any)[k]])),
-          },
-        };
-      },
-    },
+    ),
+    interrupt: writeAction(sessionInput, (owner, b) => {
+      const s = session(owner, b.sessionId);
+      domain.interrupt(s.id, owner);
+      return {
+        result: { sessionId: s.id, status: "paused" },
+        title: `Paused session “${s.title}”`,
+        target: { projectId: s.projectId, sessionId: s.id },
+        undo: { action: "resume", input: { sessionId: s.id } },
+        applied: { kind: "session", id: s.id, fields: { status: "paused" } },
+      };
+    }),
+    resume: writeAction(sessionInput, (owner, b, ctx) => {
+      const s = session(owner, b.sessionId);
+      if (ctx && domain.resumesDelivery(s.id)) allow(ctx, "resume_delivery");
+      const value = domain.resume(s.id, owner);
+      return {
+        result: { sessionId: s.id, status: value.status },
+        title: `Resumed session “${s.title}”`,
+        target: { projectId: s.projectId, sessionId: s.id },
+        undo: { action: "interrupt", input: { sessionId: s.id } },
+      };
+    }),
+    archive_session: writeAction(sessionInput, (owner, b) =>
+      archiveSession(owner, b.sessionId, true),
+    ),
+    restore_session: writeAction(sessionInput, (owner, b) =>
+      archiveSession(owner, b.sessionId, false),
+    ),
+    prepare_environment: writeAction(sessionInput, (owner, b) =>
+      environment(owner, b.sessionId, "prepare"),
+    ),
+    sleep_environment: writeAction(sessionInput, (owner, b) =>
+      environment(owner, b.sessionId, "sleep"),
+    ),
+    refresh_preview: writeAction(sessionInput, (owner, b) =>
+      environment(owner, b.sessionId, "refresh"),
+    ),
+    update_settings: writeAction(settingsUpdate, (_owner, b) => {
+      const stored = store.require("settings", "settings");
+      // Absent means off, so undo restores an explicit value.
+      const settings = {
+        ...stored,
+        automationsPaused: !!stored.automationsPaused,
+      };
+      const next = settingsPatch.parse({
+        providers: { ...settings.providers, ...b.providers },
+        review: b.review ?? settings.review,
+        automation: b.automation ?? settings.automation,
+        defaultProvider: b.defaultProvider ?? settings.defaultProvider,
+        capacity: b.capacity ?? settings.capacity,
+        automationsPaused: b.automationsPaused ?? settings.automationsPaused,
+      });
+      const bRec = asRec(b);
+      const settingsRec = asRec(settings);
+      const keys = Object.keys(b).filter((k) => bRec[k] !== undefined);
+      ensure(keys.length, "Nothing to update");
+      const value = actions.updateSettings(next);
+      const vRec = asRec(value);
+      return {
+        result: { updated: keys },
+        title: `Changed settings: ${keys.join(", ")}`,
+        target: {},
+        undo: {
+          action: "update_settings",
+          input: Object.fromEntries(keys.map((k) => [k, settingsRec[k]])),
+        },
+        applied: {
+          kind: "settings",
+          id: "settings",
+          fields: Object.fromEntries(keys.map((k) => [k, vRec[k]])),
+        },
+      };
+    }),
     // Automations: the Workspace writes those that may go as far as build;
     // higher grants, and every change to the Workspace's own automations
     // but turning one off or deleting it, are proposals the owner applies
     // (see needsOwner).
-    create_automation: {
-      schema: automationCreateSchema,
-      run(owner, b, ctx) {
-        const p = automationProject(owner, b.projectId, ctx);
-        const a = actions.automations.create(owner, b);
-        return {
-          result: { automationId: a.id, enabled: a.enabled },
-          title: `Created automation “${a.name}” in ${p.name}`,
-          target: { projectId: p.id },
-          undo: { action: "delete_automation", input: { automationId: a.id } },
-          applied: {
-            kind: "automation",
-            id: a.id,
-            fields: automationFields(a),
-          },
-        };
-      },
-    },
-    update_automation: {
-      schema: automationPatchSchema.extend({ automationId: idSchema }).strict(),
-      run(owner, b, ctx) {
+    create_automation: writeAction(automationCreateSchema, (owner, b, ctx) => {
+      const p = automationProject(owner, b.projectId, ctx);
+      const a = actions.automations.create(owner, b);
+      return {
+        result: { automationId: a.id, enabled: a.enabled },
+        title: `Created automation “${a.name}” in ${p.name}`,
+        target: { projectId: p.id },
+        undo: { action: "delete_automation", input: { automationId: a.id } },
+        applied: {
+          kind: "automation",
+          id: a.id,
+          fields: automationFields(a),
+        },
+      };
+    }),
+    update_automation: writeAction(
+      automationPatchSchema.extend({ automationId: idSchema }).strict(),
+      (owner, b, ctx) => {
         const { automationId, ...patch } = b;
         const before = actions.automations.get(owner, automationId);
         automationProject(owner, before.projectId, ctx);
         ensure(Object.keys(patch).length, "Nothing to update");
         const a = actions.automations.update(owner, automationId, patch);
-        const previous = Object.fromEntries(
-          Object.keys(patch).map((k) => [
-            k,
-            (automationFields(before) as any)[k] ?? null,
-          ]),
+        const beforeFields = asRec(automationFields(before));
+        const afterFields = asRec(automationFields(a));
+        const previous: Record<string, unknown> = Object.fromEntries(
+          Object.keys(patch).map((k) => [k, beforeFields[k] ?? null]),
         );
         // Action patches merge: omission cannot undo adding an override.
         if (patch.action)
@@ -1012,20 +1010,15 @@ export function createWorkspace(
             kind: "automation",
             id: a.id,
             fields: Object.fromEntries(
-              Object.keys(patch).map((k) => [
-                k,
-                (automationFields(a) as any)[k] ?? null,
-              ]),
+              Object.keys(patch).map((k) => [k, afterFields[k] ?? null]),
             ),
           },
         };
       },
-    },
-    enable_automation: {
-      schema: z
-        .object({ automationId: idSchema, enabled: z.boolean() })
-        .strict(),
-      run(owner, b, ctx) {
+    ),
+    enable_automation: writeAction(
+      z.object({ automationId: idSchema, enabled: z.boolean() }).strict(),
+      (owner, b, ctx) => {
         const before = actions.automations.get(owner, b.automationId);
         // Turning one off takes nothing away the owner can't undo; the
         // built-in, the owner's own safety net, stays theirs to turn off.
@@ -1053,10 +1046,10 @@ export function createWorkspace(
           },
         };
       },
-    },
-    delete_automation: {
-      schema: z.object({ automationId: idSchema }).strict(),
-      run(owner, b, ctx) {
+    ),
+    delete_automation: writeAction(
+      z.object({ automationId: idSchema }).strict(),
+      (owner, b, ctx) => {
         const a = actions.automations.get(owner, b.automationId);
         // Undo can't bring back the access that names it, so deleting one
         // that access names is the owner's to apply.
@@ -1091,10 +1084,10 @@ export function createWorkspace(
           },
         };
       },
-    },
-    run_automation: {
-      schema: z.object({ automationId: idSchema }).strict(),
-      run(owner, b, ctx) {
+    ),
+    run_automation: writeAction(
+      z.object({ automationId: idSchema }).strict(),
+      (owner, b, ctx) => {
         const a = actions.automations.get(owner, b.automationId);
         automationProject(owner, a.projectId, ctx);
         // Work for an automation's run starts the next run in its chain,
@@ -1119,28 +1112,25 @@ export function createWorkspace(
           },
         };
       },
-    },
+    ),
     // Snippets: text the owner reuses as {{Name}}. Changing one in use
     // changes the instructions that use it, so that is the owner's to apply.
-    create_snippet: {
-      schema: snippetCreateSchema,
-      run(owner, b) {
-        const created = actions.snippets.create(owner, b);
-        return {
-          result: { snippetId: created.id, name: created.name },
-          title: `Created snippet “${created.name}”`,
-          undo: { action: "delete_snippet", input: { snippetId: created.id } },
-          applied: {
-            kind: "snippet",
-            id: created.id,
-            fields: snippetFields(created),
-          },
-        };
-      },
-    },
-    update_snippet: {
-      schema: snippetPatchSchema.extend({ snippetId: idSchema }).strict(),
-      run(owner, b) {
+    create_snippet: writeAction(snippetCreateSchema, (owner, b) => {
+      const created = actions.snippets.create(owner, b);
+      return {
+        result: { snippetId: created.id, name: created.name },
+        title: `Created snippet “${created.name}”`,
+        undo: { action: "delete_snippet", input: { snippetId: created.id } },
+        applied: {
+          kind: "snippet",
+          id: created.id,
+          fields: snippetFields(created),
+        },
+      };
+    }),
+    update_snippet: writeAction(
+      snippetPatchSchema.extend({ snippetId: idSchema }).strict(),
+      (owner, b) => {
         const { snippetId, ...patch } = b;
         ensure(Object.keys(patch).length, "Nothing to update");
         const before = actions.snippets.get(owner, snippetId);
@@ -1163,10 +1153,10 @@ export function createWorkspace(
           },
         };
       },
-    },
-    delete_snippet: {
-      schema: z.object({ snippetId: idSchema }).strict(),
-      run(owner, b) {
+    ),
+    delete_snippet: writeAction(
+      z.object({ snippetId: idSchema }).strict(),
+      (owner, b) => {
         const s = actions.snippets.get(owner, b.snippetId);
         actions.snippets.remove(owner, s.id);
         return {
@@ -1175,27 +1165,23 @@ export function createWorkspace(
           undo: { action: "create_snippet", input: snippetFields(s) },
         };
       },
-    },
-    open_draft_pr: {
-      schema: sessionInput,
-      run: (owner, b, ctx) => deliver(owner, b.sessionId, "open_draft_pr", ctx),
-    },
-    merge_main: {
-      schema: sessionInput,
-      run: (owner, b, ctx) => deliver(owner, b.sessionId, "merge_main", ctx),
-    },
-    review_fix: {
-      schema: sessionInput,
-      run: (owner, b, ctx) => deliver(owner, b.sessionId, "review_fix", ctx),
-    },
-    retry_review: {
-      schema: sessionInput,
-      run: (owner, b, ctx) => deliver(owner, b.sessionId, "retry_review", ctx),
-    },
+    ),
+    open_draft_pr: writeAction(sessionInput, (owner, b, ctx) =>
+      deliver(owner, b.sessionId, "open_draft_pr", ctx),
+    ),
+    merge_main: writeAction(sessionInput, (owner, b, ctx) =>
+      deliver(owner, b.sessionId, "merge_main", ctx),
+    ),
+    review_fix: writeAction(sessionInput, (owner, b, ctx) =>
+      deliver(owner, b.sessionId, "review_fix", ctx),
+    ),
+    retry_review: writeAction(sessionInput, (owner, b, ctx) =>
+      deliver(owner, b.sessionId, "retry_review", ctx),
+    ),
   };
   const digest = (value: unknown) =>
     createHash("sha256").update(canonicalJson(value)).digest("hex");
-  const ownerSchemas: Record<string, z.ZodType<any>> = {
+  const ownerSchemas: Record<string, z.ZodType> = {
     allow_container_engine: z
       .object({ projectId: idSchema, allow: z.boolean() })
       .strict(),
@@ -1209,7 +1195,7 @@ export function createWorkspace(
     owner: string,
     action: string,
     raw: Record<string, unknown>,
-  ) {
+  ): Record<string, unknown> {
     if (action === "update_project") {
       const b = projectUpdate
         .extend({
@@ -1253,36 +1239,51 @@ export function createWorkspace(
         }),
       });
     }
-    const b = (ownerSchemas[action] ?? writes[action]?.schema)?.parse(raw);
-    ensure(b, "Unsupported proposal action");
-    if (action === "create_project")
+    if (action === "create_project") {
+      const b = projectCreate.parse(raw);
       return {
         ...b,
         instructions: b.instructions ?? "",
-        documents: (b.documents ?? []).map((d: any) => {
+        documents: (b.documents ?? []).map((d) => {
           const { version, ...value } = document(
             { documents: [] } as unknown as Project,
             d,
           );
           return value;
         }),
-        sources: (b.sources ?? []).map((r: any) => sourceFields(undefined, r)),
+        sources: (b.sources ?? []).map((r) => sourceFields(undefined, r)),
         definition: b.definition ?? defaultDefinition(),
       };
-    if (action === "update_settings" && b.providers)
+    }
+    const schema = ownerSchemas[action] ?? writes[action]?.schema;
+    ensure(schema, "Unsupported proposal action");
+    const parsed = schema.parse(raw);
+    const b =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    if (
+      action === "update_settings" &&
+      b.providers &&
+      typeof b.providers === "object"
+    )
       b.providers = {
         ...store.require("settings", "settings").providers,
-        ...b.providers,
+        ...(b.providers as Record<string, unknown>),
       };
     // The Workspace's own automations are the owner's to apply here.
-    if (b.projectId)
+    if (typeof b.projectId === "string")
       if (action === "create_automation")
         automationProject(owner, b.projectId, undefined);
       else project(owner, b.projectId);
-    if (b.sessionId) session(owner, b.sessionId);
+    if (typeof b.sessionId === "string") session(owner, b.sessionId);
     return b;
   }
-  function proposalBefore(owner: string, action: string, b: any) {
+  function proposalBefore(
+    owner: string,
+    action: string,
+    b: Record<string, unknown>,
+  ): Record<string, unknown> {
     if (
       action === "create_project" ||
       action === "create_automation" ||
@@ -1290,21 +1291,23 @@ export function createWorkspace(
     )
       return {};
     if (automationActions.has(action))
-      return automationFields(actions.automations.get(owner, b.automationId));
-    if (action === "update_snippet")
-      return snippetFields(actions.snippets.get(owner, b.snippetId));
-    if (action === "update_settings") {
-      const stored = store.require("settings", "settings");
-      return Object.fromEntries(
-        Object.keys(b).map((k) => [k, (stored as any)[k]]),
+      return automationFields(
+        actions.automations.get(owner, String(b.automationId)),
       );
+    if (action === "update_snippet")
+      return snippetFields(actions.snippets.get(owner, String(b.snippetId)));
+    if (action === "update_settings") {
+      const stored = asRec(store.require("settings", "settings"));
+      return Object.fromEntries(Object.keys(b).map((k) => [k, stored[k]]));
     }
     if (action === "update_project") {
-      const p = current(owner, {
-        kind: "project",
-        id: b.projectId,
-        fields: {},
-      }) as any;
+      const p = asRec(
+        current(owner, {
+          kind: "project",
+          id: String(b.projectId),
+          fields: {},
+        }),
+      );
       return Object.fromEntries(
         Object.keys(b)
           .filter((k) => k !== "projectId")
@@ -1312,7 +1315,7 @@ export function createWorkspace(
       );
     }
     if (action === "update_session") {
-      const s = session(owner, b.sessionId) as any;
+      const s = asRec(session(owner, String(b.sessionId)));
       return Object.fromEntries(
         Object.keys(b)
           .filter((k) => k !== "sessionId")
@@ -1320,10 +1323,14 @@ export function createWorkspace(
       );
     }
     if (action === "allow_container_engine")
-      return { allow: !!project(owner, b.projectId).allowContainerEngine };
+      return {
+        allow: !!project(owner, String(b.projectId)).allowContainerEngine,
+      };
     if (action === "promote_data_on_merge")
-      return { promote: !!project(owner, b.projectId).data?.promoteOnMerge };
-    const s = session(owner, b.sessionId),
+      return {
+        promote: !!project(owner, String(b.projectId)).data?.promoteOnMerge,
+      };
+    const s = session(owner, String(b.sessionId)),
       p = project(owner, s.projectId),
       env = store.require("environments", s.id);
     return {
@@ -1334,64 +1341,88 @@ export function createWorkspace(
       data: p.data ?? null,
     };
   }
+  type ProjectDoc = { id?: string; name: string; content: string };
+  interface ProjectView {
+    name: string;
+    instructions: string;
+    documents: ProjectDoc[];
+    sources: unknown[];
+    definition: Record<string, unknown>;
+    [key: string]: unknown;
+  }
   // An update_project proposal's parts: "definition.<key>", "document:<id>",
   // "new document:<name>", or a whole field. A value read from the project
   // view `current` gives, or from the proposal's input; null when absent.
   // Several documents under a new document's name match neither its value
   // nor its absence, so the proposal is stale.
-  function partValue(v: any, key: string) {
-    if (key.startsWith("definition."))
-      return v.definition?.[key.slice(11)] ?? null;
+  function partValue(v: Record<string, unknown>, key: string) {
+    if (key.startsWith("definition.")) {
+      const def = v.definition as Record<string, unknown> | undefined;
+      return def?.[key.slice(11)] ?? null;
+    }
     if (!key.includes(":")) return v[key] ?? null;
     const id = key.slice(key.indexOf(":") + 1);
-    const ds = (v.documents ?? [])
-      .filter((x: any) =>
-        key.startsWith("new ") ? x.name === id : x.id === id,
-      )
-      .map((d: any) => ({ name: d.name, content: d.content }));
+    const docsList = Array.isArray(v.documents)
+      ? (v.documents as ProjectDoc[])
+      : [];
+    const ds = docsList
+      .filter((x) => (key.startsWith("new ") ? x.name === id : x.id === id))
+      .map((d) => ({ name: d.name, content: d.content }));
     return ds.length > 1 ? ds : (ds[0] ?? null);
   }
-  const projectView = (owner: string, id: string): any =>
-    current(owner, { kind: "project", id, fields: {} });
+  const projectView = (owner: string, id: string): ProjectView =>
+    current(owner, {
+      kind: "project",
+      id,
+      fields: {},
+    }) as unknown as ProjectView;
   /** What an update_project proposal changes: each part, as a key. */
-  function projectParts(owner: string, raw: any, b: any) {
+  function projectParts(
+    owner: string,
+    raw: Record<string, unknown>,
+    b: z.output<typeof projectUpdate>,
+  ) {
     const p = projectView(owner, b.projectId);
     const keys = ["name", "instructions", "sources"].filter((k) => k in b);
-    for (const k of [
-      ...Object.keys(raw.definition ?? {}),
-      ...(raw.removeDefinitionFields ?? []),
-    ])
+    const rawDef =
+      raw.definition && typeof raw.definition === "object"
+        ? (raw.definition as Record<string, unknown>)
+        : {};
+    const removed = Array.isArray(raw.removeDefinitionFields)
+      ? (raw.removeDefinitionFields as string[])
+      : [];
+    for (const k of [...Object.keys(rawDef), ...removed])
       keys.push(`definition.${k}`);
     if (b.documents) {
-      const ids = b.documents.map((d: any) => d.id);
+      const ids = b.documents.map((d) => d.id);
       ensure(
         new Set(ids).size === ids.length,
         "Document identifiers must be unique",
       );
       // A reorder, or a new document sharing a name, keeps the whole list.
-      const kept = p.documents.filter((d: any) => ids.includes(d.id));
-      const all = [...p.documents, ...b.documents];
+      const kept = p.documents.filter((d) => ids.includes(d.id));
+      const all: ProjectDoc[] = [...p.documents, ...b.documents];
       if (
-        kept.map((d: any) => d.id).join() !==
+        kept.map((d) => d.id).join() !==
           ids
-            .filter((id: string) => kept.some((d: any) => d.id === id))
+            .filter((id): id is string => !!id && kept.some((d) => d.id === id))
             .join() ||
         b.documents.some(
-          (d: any) =>
-            !kept.some((x: any) => x.id === d.id) &&
+          (d) =>
+            !kept.some((x) => x.id === d.id) &&
             all.some((x) => x.id !== d.id && x.name === d.name),
         )
       )
         keys.push("documents");
       else {
         for (const d of b.documents) {
-          const known = p.documents.find((x: any) => x.id === d.id);
+          const known = p.documents.find((x) => x.id === d.id);
           if (!known) keys.push(`new document:${d.name}`);
           else if (known.name !== d.name || known.content !== d.content)
             keys.push(`document:${d.id}`);
         }
         for (const d of p.documents)
-          if (!ids.includes(d.id)) keys.push(`document:${d.id}`);
+          if (d.id && !ids.includes(d.id)) keys.push(`document:${d.id}`);
       }
     }
     return Object.fromEntries(keys.map((k) => [k, digest(partValue(p, k))]));
@@ -1430,38 +1461,41 @@ export function createWorkspace(
    * over the project as it is now. Untouched definition keys and documents
    * keep their current values and places; new documents are appended.
    */
-  function proposalWrite(owner: string, p: Tables["proposals"]) {
+  function proposalWrite(
+    owner: string,
+    p: Tables["proposals"],
+  ): Record<string, unknown> {
     if (!p.parts) return p.input;
-    const b = p.input as any;
+    const b = p.input as z.output<typeof projectUpdate>;
     const v = projectView(owner, b.projectId);
-    const out: any = { ...b };
+    const out: Record<string, unknown> = { ...b };
     if (b.definition) {
-      const definition: any = { ...v.definition };
+      const defInput = b.definition as Record<string, unknown>;
+      const definition: Record<string, unknown> = { ...v.definition };
       for (const key of Object.keys(p.parts))
         if (key.startsWith("definition.")) {
           const k = key.slice(11);
-          if (k in b.definition) definition[k] = b.definition[k];
+          if (k in defInput) definition[k] = defInput[k];
           else delete definition[k];
         }
       out.definition = definitionSchema.parse(definition);
     }
     if (b.documents && !p.parts.documents) {
-      let documents = v.documents as any[];
+      let documents: ProjectDoc[] = [...v.documents];
       for (const key of Object.keys(p.parts)) {
         const id = key.slice(key.indexOf(":") + 1);
         if (key.startsWith("document:")) {
-          const d = b.documents.find((x: any) => x.id === id);
+          const d = b.documents.find((x) => x.id === id);
           documents = d
             ? documents.map((x) => (x.id === id ? d : x))
             : documents.filter((x) => x.id !== id);
         } else if (
           key.startsWith("new document:") &&
           !documents.some((x) => x.name === id)
-        )
-          documents = [
-            ...documents,
-            b.documents.find((x: any) => x.name === id),
-          ];
+        ) {
+          const added = b.documents.find((x) => x.name === id);
+          if (added) documents = [...documents, added];
+        }
       }
       out.documents = documents;
     }
@@ -1512,7 +1546,11 @@ export function createWorkspace(
       input: b,
       beforeHash: digest(before),
       ...(body.action === "update_project" && {
-        parts: projectParts(ws.ownerId, body.input, b),
+        parts: projectParts(
+          ws.ownerId,
+          body.input,
+          b as z.output<typeof projectUpdate>,
+        ),
       }),
       before: redactDeep(before),
       after: redactDeep(b),
@@ -1550,7 +1588,7 @@ export function createWorkspace(
   function needsOwner(owner: string, action: string, input: unknown) {
     if (snippetActions.has(action)) return snippetInUse(owner, input);
     if (!automationActions.has(action)) return false;
-    const b = (input ?? {}) as Record<string, any>;
+    const b = (input ?? {}) as Record<string, unknown>;
     const known =
       typeof b.automationId === "string"
         ? store.get("automations", b.automationId)
@@ -1570,9 +1608,10 @@ export function createWorkspace(
       return true;
     }
     const grant: Grant =
-      b.grant ??
-      known?.grant ??
-      (action === "create_automation" ? "build" : "read");
+      typeof b.grant === "string" &&
+      (grants as readonly string[]).includes(b.grant)
+        ? (b.grant as Grant)
+        : (known?.grant ?? (action === "create_automation" ? "build" : "read"));
     if (action === "update_automation" || action === "create_automation")
       return grants.indexOf(grant) > grants.indexOf("build");
     if (action === "enable_automation")
@@ -1783,13 +1822,17 @@ export function createWorkspace(
           p.action === "allow_container_engine" ||
           p.action === "promote_data_on_merge"
         ) {
-          const input = p.input as any;
+          const input = p.input as {
+            projectId: string;
+            allow?: boolean;
+            promote?: boolean;
+          };
           actions.updateProject(
             owner,
             input.projectId,
             p.action === "allow_container_engine"
-              ? { allowContainerEngine: input.allow }
-              : { data: { promoteOnMerge: input.promote } },
+              ? { allowContainerEngine: !!input.allow }
+              : { data: { promoteOnMerge: !!input.promote } },
           );
           out = {
             title: `Applied ${p.action.replaceAll("_", " ")}`,
@@ -1996,10 +2039,10 @@ export function createWorkspace(
       store.require("sessions", e.sessionId).ownerId,
     );
     ensure(domain.inWorkspace(ws), "Invalid Workspace origin", 403);
-    const previous = store.require("projects", e.projectId).definition;
+    const previous = asRec(store.require("projects", e.projectId).definition);
     const changes = Object.fromEntries(
       Object.entries(definition).filter(
-        ([k, v]) => canonicalJson(v) !== canonicalJson((previous as any)[k]),
+        ([k, v]) => canonicalJson(v) !== canonicalJson(previous[k]),
       ),
     );
     const removed = Object.keys(previous).filter((k) => !(k in definition));
@@ -2122,7 +2165,9 @@ export function createWorkspace(
         action: action.replace("repo_", ""),
       });
       const { source, ...query } = b;
-      let target: Session, workerSource: any, identity: Record<string, unknown>;
+      let target: Session,
+        workerSource: z.input<typeof repositoryInspectSchema>["source"],
+        identity: Record<string, unknown>;
       if (source.kind === "session") {
         target = domain.session(source.sessionId, ws.ownerId);
         if (source.revision)
@@ -2315,7 +2360,7 @@ export function createWorkspace(
   };
   const reads: Record<
     string,
-    (owner: string, input: any) => unknown | Promise<unknown>
+    (owner: string, input: unknown) => unknown | Promise<unknown>
   > = {
     snippets(owner, input) {
       z.object({}).strict().parse(input);
@@ -2817,7 +2862,10 @@ export function createWorkspace(
       ["create_project", "update_project", "update_settings"].includes(
         action,
       ) ||
-      (action === "update_session" && (input as any)?.readOnly === false) ||
+      (action === "update_session" &&
+        !!input &&
+        typeof input === "object" &&
+        asRec(input).readOnly === false) ||
       needsOwner(ws.ownerId, action, input)
     ) {
       const result = propose(e, action, input);

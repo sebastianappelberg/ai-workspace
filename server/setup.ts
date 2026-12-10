@@ -22,6 +22,7 @@ import {
   readOwner,
   secureEqual,
   writeOwner,
+  type AppEnv,
   type Config,
 } from "./auth.ts";
 
@@ -81,7 +82,7 @@ export function appManifest(origin: string) {
 }
 
 export function installSetup(
-  app: Hono<any>,
+  app: Hono<AppEnv>,
   store: Store,
   config: Config,
   fetcher = fetch,

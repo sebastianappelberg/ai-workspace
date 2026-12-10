@@ -1,4 +1,5 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { harnessIds } from "../shared/harnesses.ts";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
@@ -43,6 +44,7 @@ import {
   localHostname,
   installAuth,
   secureEqual,
+  type AppEnv,
   digest,
   type Config,
 } from "./auth.ts";
@@ -188,7 +190,7 @@ export function createApp(
   fetcher: typeof fetch = fetch,
   operationsData?: OperationsData,
 ) {
-  const app = new Hono<{ Variables: { owner: string } }>();
+  const app = new Hono<AppEnv>();
   const domain = new Domain(store);
   // An attachment sent as itself has its own, smaller limit, applied while
   // it arrives; everything else, the JSON attachment form included, this.
@@ -228,7 +230,7 @@ export function createApp(
             })),
           }),
       },
-      (e instanceof DomainError ? e.status : 500) as any,
+      (e instanceof DomainError ? e.status : 500) as ContentfulStatusCode,
     );
   });
   app.get("/api/health", (c) =>
@@ -330,8 +332,9 @@ export function createApp(
     await next();
   });
   app.post("/api/auth/renew", (c) => renewOwnerSession(c, store, config));
-  const owner = (c: any) => c.get("owner") as string;
-  const session = (c: any) => domain.session(c.req.param("id"), owner(c));
+  const owner = (c: Context<AppEnv>) => c.get("owner");
+  const session = (c: Context<AppEnv>) =>
+    domain.session(c.req.param("id") ?? "", owner(c));
   const actions = createActions(store, domain, gateway, github, operationsData);
   const { operations, batches, reads, platforms, access, jobs } = actions;
   const workspace = createWorkspace(store, domain, actions);
@@ -1268,14 +1271,29 @@ export function createApp(
               a.executionId === d.reviewExecutionId,
           );
         let evidence: string[] | undefined = d.validation;
-        try {
-          const verdict = JSON.parse(review?.content || "{}");
-          evidence ??=
-            verdict.validation ??
-            verdict.notes?.filter((note: string) =>
-              /^(checks|validation|tests)\b/i.test(note),
-            );
-        } catch {}
+        if (review?.content) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(review.content);
+          } catch {
+            /* Fall back to delivery validation if the review artifact is not JSON. */
+          }
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const verdict = parsed as {
+              validation?: unknown;
+              notes?: unknown;
+            };
+            const validStrings = (v: unknown): v is string[] =>
+              Array.isArray(v) && v.every((item) => typeof item === "string");
+            evidence ??= validStrings(verdict.validation)
+              ? verdict.validation
+              : validStrings(verdict.notes)
+                ? verdict.notes.filter((note) =>
+                    /^(checks|validation|tests)\b/i.test(note),
+                  )
+                : undefined;
+          }
+        }
         const value = store.put("deliveries", {
           ...d,
           summary: redact(b.summary),
@@ -1469,14 +1487,17 @@ export function createApp(
       .parse(await c.req.json());
     return c.json(workspace.ask(owner(c), b), 201);
   });
-  const harnessParam = (c: any) =>
+  const harnessParam = (c: Context<AppEnv>) =>
     z.enum(harnessIds).parse(c.req.param("harness"));
   const login = (input: Parameters<NonNullable<Gateway["login"]>>[0]) => {
     ensure(gateway.login, "Sign-in needs the agent worker", 503);
     return gateway.login!(input);
   };
   app.post("/api/subscriptions/:harness/login", async (c) => {
-    const state = await login({ action: "start", harness: harnessParam(c) });
+    const state = (await login({
+      action: "start",
+      harness: harnessParam(c),
+    })) as HarnessLoginState;
     return c.json(loginChanged(state));
   });
   app.post("/api/subscriptions/:harness/login/code", async (c) => {
@@ -1488,11 +1509,11 @@ export function createApp(
       "Paste the code exactly as the sign-in page shows it",
       400,
     );
-    const state = await login({
+    const state = (await login({
       action: "input",
       harness: harnessParam(c),
       code,
-    });
+    })) as HarnessLoginState;
     return c.json(loginChanged(state));
   });
   app.delete("/api/subscriptions/:harness/login", async (c) => {
@@ -2287,7 +2308,7 @@ export function createApp(
   // schedule tick on it (server/recovery.ts).
   return Object.assign(app, { hostNotice, domain });
 }
-function page(c: any) {
+function page(c: Context) {
   const n = (name: string, fallback: number, max: number) =>
     z.coerce
       .number()

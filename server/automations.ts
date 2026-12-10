@@ -647,7 +647,9 @@ export function createAutomations(store: Store, domain: Domain) {
     if (a.enabled && a.trigger.kind === "schedule.fired" && a.schedule)
       try {
         next = nextSlot(a.schedule.cron, a.schedule.tz, new Date());
-      } catch {}
+      } catch {
+        /* Omit nextAt if a stored schedule can no longer be parsed. */
+      }
     return {
       ...a,
       ...(last && { lastRun: last }),

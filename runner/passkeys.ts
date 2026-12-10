@@ -108,13 +108,17 @@ export function createPasskeys(directory: string, origin?: string) {
     type: "webauthn.create" | "webauthn.get",
     statement: string,
   ) {
-    let data: any;
+    let parsed: unknown;
     try {
-      data = JSON.parse(bytes(encoded, "client data").toString("utf8"));
+      parsed = JSON.parse(bytes(encoded, "client data").toString("utf8"));
     } catch (error) {
       if (error instanceof PasskeyRefused) throw error;
       throw new PasskeyRefused("The browser's client data isn't JSON");
     }
+    const data =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
     if (data?.type !== type)
       throw new PasskeyRefused("The signature is for a different ceremony");
     if (data.challenge !== challengeOf(statement))

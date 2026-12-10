@@ -936,7 +936,7 @@ function useDrawerSwipe(
  * an empty or foreign body with a success status. Refused as unreadable,
  * it is retried like a restarting workbench instead of breaking the view.
  */
-function readSnapshot<T>(path: string, valid: (value: any) => boolean) {
+function readSnapshot<T>(path: string, valid: (value: unknown) => boolean) {
   return api<T>(path, "GET", undefined, { deadline: readDeadline }).then(
     (value) => {
       if (!valid(value)) throw new UnreadableAnswer(200);
@@ -944,23 +944,29 @@ function readSnapshot<T>(path: string, valid: (value: any) => boolean) {
     },
   );
 }
+const asObj = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : undefined;
 const readView = (id: string) =>
-  readSnapshot<SessionView>(
-    `/sessions/${id}`,
-    (v) =>
-      typeof v?.cursor === "number" &&
-      v.session?.id === id &&
-      Array.isArray(v.messages) &&
-      Array.isArray(v.executions),
-  );
+  readSnapshot<SessionView>(`/sessions/${id}`, (v) => {
+    const r = asObj(v);
+    return (
+      typeof r?.cursor === "number" &&
+      asObj(r.session)?.id === id &&
+      Array.isArray(r.messages) &&
+      Array.isArray(r.executions)
+    );
+  });
 const readState = () =>
-  readSnapshot<State>(
-    "/state",
-    (v) =>
-      typeof v?.cursor === "number" &&
-      Array.isArray(v.sessions) &&
-      Array.isArray(v.projects),
-  );
+  readSnapshot<State>("/state", (v) => {
+    const r = asObj(v);
+    return (
+      typeof r?.cursor === "number" &&
+      Array.isArray(r.sessions) &&
+      Array.isArray(r.projects)
+    );
+  });
 export default function App() {
   const [state, setState] = useState<State>(),
     [selected, setSelected] = useState<string | undefined>(
@@ -3633,7 +3639,7 @@ function ProjectSetup({
   onClose: () => void;
   /** The project is saved, with any repository it creates ready. */
   onDone?: (p: Project) => void;
-  save: (b: any) => Promise<Project>;
+  save: (b: Record<string, unknown>) => Promise<Project>;
   archive: () => Promise<void>;
 }) {
   const page = layout === "page";
@@ -5661,8 +5667,18 @@ function Composer({
     let saved:
       { draft: string; mode?: TurnMode; requestId: string } | undefined;
     try {
-      saved = JSON.parse(localStorage.getItem(key) || "null");
-    } catch {}
+      const parsed: unknown = JSON.parse(localStorage.getItem(key) || "null");
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as { draft?: unknown }).draft === "string" &&
+        typeof (parsed as { requestId?: unknown }).requestId === "string"
+      )
+        saved = parsed as { draft: string; mode?: TurnMode; requestId: string };
+    } catch {
+      /* Ignore corrupt or unavailable localStorage; generate a fresh requestId. */
+    }
     const requestId =
       saved?.draft === draft && saved.mode === mode ? saved.requestId : uuid();
     localStorage.setItem(key, JSON.stringify({ draft, mode, requestId }));
@@ -5933,7 +5949,7 @@ function Proposal({
   }>();
   useEffect(() => {
     let current = true;
-    api(`/artifacts/${artifact.id}/proposal`)
+    api<typeof proposal>(`/artifacts/${artifact.id}/proposal`)
       .then((value) => {
         if (current) setProposal(value);
       })
@@ -7620,7 +7636,7 @@ function ResourcePanel({ path }: { path: string }) {
   } | null>();
   const [error, setError] = useState("");
   function load() {
-    api(path + "/diagnostics")
+    api<{ worker?: { resources?: typeof report } }>(path + "/diagnostics")
       .then((d) => {
         setReport(d.worker?.resources ?? null);
         setError("");
@@ -8826,7 +8842,7 @@ function Changes({
         <button
           onClick={() =>
             void action(async () => {
-              const d = await api(path + "/diff");
+              const d = await api<{ content: string | null }>(path + "/diff");
               setDiff(d.content);
             })
           }
@@ -9109,7 +9125,9 @@ function Files({
     if (file?.path === memory.file && file.version === "missing") return;
     // A file chosen meanwhile, or none, wins over this one arriving late.
     let chosen = true;
-    void api(path + "/file?path=" + encodeURIComponent(memory.file))
+    void api<{ path: string; content: string; version: string }>(
+      path + "/file?path=" + encodeURIComponent(memory.file),
+    )
       .then((v) => {
         if (!chosen) return;
         setFile(v);
@@ -9191,7 +9209,11 @@ function Files({
               disabled={s.writer !== "owner"}
               onClick={() =>
                 void action(async () => {
-                  const v = await api(path + "/file", "PUT", {
+                  const v = await api<{
+                    path: string;
+                    content: string;
+                    version: string;
+                  }>(path + "/file", "PUT", {
                     path: file.path,
                     content,
                     version: file.version,
@@ -9209,9 +9231,11 @@ function Files({
             <button
               onClick={() =>
                 void action(async () => {
-                  const v = await api(
-                    path + "/file?path=" + encodeURIComponent(file.path),
-                  );
+                  const v = await api<{
+                    path: string;
+                    content: string;
+                    version: string;
+                  }>(path + "/file?path=" + encodeURIComponent(file.path));
                   // Reload discards only the edit shown when it was asked
                   // for; one typed since, even in a later panel, stays on top.
                   const key = `file:${s.id}:${file.path}`;

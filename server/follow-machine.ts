@@ -30,12 +30,13 @@ export function changedFields(
   from: EnvironmentDefinition,
   to: EnvironmentDefinition,
 ) {
-  const keys = new Set([...Object.keys(from), ...Object.keys(to)]);
+  const fromRec = from as unknown as Record<string, unknown>;
+  const toRec = to as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(fromRec), ...Object.keys(toRec)]);
   return [...keys]
     .filter(
       (k) =>
-        canonicalJson((from as any)[k] ?? null) !==
-        canonicalJson((to as any)[k] ?? null),
+        canonicalJson(fromRec[k] ?? null) !== canonicalJson(toRec[k] ?? null),
     )
     .sort();
 }

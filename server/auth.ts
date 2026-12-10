@@ -17,6 +17,8 @@ import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { Store, entity } from "./store.ts";
+
+export type AppEnv = { Variables: { owner: string } };
 export const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export const secureEqual = (a: string, b: string) =>
@@ -317,7 +319,7 @@ export function validOwnerOrigin(headers: Headers, config: Config) {
   );
 }
 export function installAuth(
-  app: Hono<any>,
+  app: Hono<AppEnv>,
   store: Store,
   config: Config,
   fetcher = fetch,

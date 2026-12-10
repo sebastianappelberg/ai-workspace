@@ -22,6 +22,32 @@ export function description(d: Delivery, s: Session) {
   return `${body}\n\n${tail}`;
 }
 const descriptionLimit = 60_000;
+interface GhPull {
+  merged?: boolean;
+  state?: string;
+  head: { sha: string; ref: string };
+  user?: { login?: string };
+}
+interface GhReview {
+  user?: { login?: string };
+  state?: string;
+  body?: string;
+  commit_id?: string;
+  submitted_at: string;
+}
+interface GhCheckRun {
+  name: string;
+  status: string;
+  conclusion?: string | null;
+  output?: { summary?: string | null; text?: string | null } | null;
+}
+interface GhCommitStatus {
+  context: string;
+  state: string;
+  description?: string | null;
+  target_url?: string | null;
+}
+
 export async function updateDescription(
   target: DeliveryTarget,
   token: string,
@@ -39,7 +65,7 @@ export async function updateDescription(
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");
   const path = `/repos/${repo}/pulls/${d.prNumber}`;
-  const pr = await githubRequest(path, token, undefined, fetcher);
+  const pr = await githubRequest<GhPull>(path, token, undefined, fetcher);
   ensure(
     pr.head.sha === d.revision &&
       pr.head.ref === target.environment.branch &&
@@ -110,7 +136,12 @@ export async function publish(
   const repo = source.target.remote
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");
-  const info = await githubRequest(`/repos/${repo}`, token, undefined, fetcher);
+  const info = await githubRequest<{ default_branch: string }>(
+    `/repos/${repo}`,
+    token,
+    undefined,
+    fetcher,
+  );
   if (d.prNumber) {
     await githubRequest(
       `/repos/${repo}/pulls/${d.prNumber}`,
@@ -126,7 +157,7 @@ export async function publish(
       prNumber: d.prNumber,
     };
   }
-  const existing = await githubRequest(
+  const existing = await githubRequest<{ number: number; html_url: string }[]>(
     `/repos/${repo}/pulls?head=${repo.split("/")[0]}:${encodeURIComponent(target.environment.branch)}&state=open`,
     token,
     undefined,
@@ -147,7 +178,7 @@ export async function publish(
       prNumber: existing[0].number,
     };
   }
-  const pr = await githubRequest(
+  const pr = await githubRequest<{ number: number; html_url: string }>(
     `/repos/${repo}/pulls`,
     token,
     {
@@ -166,13 +197,13 @@ export async function publish(
     prNumber: pr.number,
   };
 }
-async function githubRequest(
+async function githubRequest<T = unknown>(
   path: string,
   token: string,
   body?: unknown,
   fetcher = fetch,
   method = body ? "POST" : "GET",
-) {
+): Promise<T> {
   const r = await fetcher(`https://api.github.com${path}`, {
     method,
     headers: {
@@ -188,7 +219,7 @@ async function githubRequest(
     throw new Error(
       `GitHub returned ${r.status}: ${redact(await r.text()).slice(-2000)}`,
     );
-  return r.json();
+  return r.json() as Promise<T>;
 }
 /** Failure feedback already read for a PR head, so a busy session's retries don't reread logs. */
 export type FeedbackCache = Map<string, { at: number; text: string }>;
@@ -204,21 +235,21 @@ export async function observe(
   const repo = repository.remote
     .replace("https://github.com/", "")
     .replace(/\.git$/, "");
-  const pr = await githubRequest(
+  const pr = await githubRequest<GhPull>(
     `/repos/${repo}/pulls/${d.prNumber}`,
     token,
     undefined,
     fetcher,
   );
-  if (pr.merged) return { status: "merged" };
-  if (pr.state === "closed") return { status: "closed" };
+  if (pr.merged) return { status: "merged" as const };
+  if (pr.state === "closed") return { status: "closed" as const };
   if (pr.head.sha !== d.reviewedRevision)
     return {
-      status: "blocked",
+      status: "blocked" as const,
       error:
         "Pull request revision differs from the independently reviewed revision",
     };
-  const reviews = await githubRequest(
+  const reviews = await githubRequest<GhReview[]>(
     `/repos/${repo}/pulls/${d.prNumber}/reviews`,
     token,
     undefined,
@@ -227,15 +258,20 @@ export async function observe(
   // Installation tokens cannot read /user; without a known owner identity only checks are observed.
   const owner =
     target.ownerLogin ??
-    (await githubRequest("/user", token, undefined, fetcher).then(
-      (user) => user.login as string | undefined,
+    (await githubRequest<{ login?: string }>(
+      "/user",
+      token,
+      undefined,
+      fetcher,
+    ).then(
+      (user) => user.login,
       () => undefined,
     ));
   // GitHub forbids requesting changes on your own PR, so an owner-authored PR takes owner review comments as feedback.
   const ownPullRequest = !!owner && pr.user?.login === owner;
   const feedback = reviews
     .filter(
-      (r: any) =>
+      (r) =>
         !!owner &&
         r.user?.login === owner &&
         (r.state === "CHANGES_REQUESTED" ||
@@ -246,29 +282,29 @@ export async function observe(
     .at(-1);
   if (feedback)
     return {
-      status: "blocked",
-      feedback: feedback.body,
+      status: "blocked" as const,
+      feedback: feedback.body ?? "",
       at: feedback.submitted_at,
     };
-  const checks = await githubRequest(
+  const checks = await githubRequest<{ check_runs: GhCheckRun[] }>(
     `/repos/${repo}/commits/${pr.head.sha}/check-runs`,
     token,
     undefined,
     fetcher,
   );
-  const statuses = await githubRequest(
+  const statuses = await githubRequest<{ statuses: GhCommitStatus[] }>(
     `/repos/${repo}/commits/${pr.head.sha}/status`,
     token,
     undefined,
     fetcher,
   );
   const rows = [
-    ...checks.check_runs.map((c: any) => ({
+    ...checks.check_runs.map((c) => ({
       name: c.name,
       status: c.status,
       conclusion: c.conclusion || undefined,
     })),
-    ...statuses.statuses.map((c: any) => ({
+    ...statuses.statuses.map((c) => ({
       name: c.context,
       status: c.state === "pending" ? "in_progress" : "completed",
       conclusion: c.state === "success" ? "success" : "failure",
@@ -279,33 +315,31 @@ export async function observe(
       x.status === "completed" &&
       !["success", "neutral", "skipped"].includes(x.conclusion || ""),
   );
-  return {
-    ...(failed
-      ? {
-          feedback: await cached(
-            cache,
-            `${repo}@${pr.head.sha}:${rows.map((x) => `${x.name}=${x.conclusion}`).join(",")}`,
-            () =>
-              checkFeedback(
-                repo,
-                pr.head.sha,
-                token,
-                checks.check_runs,
-                statuses.statuses,
-                fetcher,
-              ),
+  if (failed) {
+    return {
+      feedback: await cached(
+        cache,
+        `${repo}@${pr.head.sha}:${rows.map((x) => `${x.name}=${x.conclusion}`).join(",")}`,
+        () =>
+          checkFeedback(
+            repo,
+            pr.head.sha,
+            token,
+            checks.check_runs,
+            statuses.statuses,
+            fetcher,
           ),
-        }
-      : {}),
-    status: failed
-      ? "blocked"
-      : rows.some((x) => x.status !== "completed")
-        ? "checks"
-        : "owner_review",
+      ),
+      status: "blocked" as const,
+      checks: rows,
+      error: "Pull request checks failed; review the failures in this session",
+    };
+  }
+  return {
+    status: rows.some((x) => x.status !== "completed")
+      ? ("checks" as const)
+      : ("owner_review" as const),
     checks: rows,
-    error: failed
-      ? "Pull request checks failed; review the failures in this session"
-      : undefined,
   };
 }
 async function cached(
@@ -333,8 +367,8 @@ export async function checkFeedback(
   repo: string,
   sha: string,
   token: string,
-  checkRuns: any[],
-  statuses: any[],
+  checkRuns: GhCheckRun[],
+  statuses: GhCommitStatus[],
   fetcher = fetch,
 ) {
   const failing = (conclusion?: string | null) =>

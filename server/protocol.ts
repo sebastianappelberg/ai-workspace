@@ -87,9 +87,11 @@ const call =
     path,
     input,
   });
-export type Input<C> = C extends Call<infer I, any, any> ? z.input<I> : never;
-export type Parsed<C> = C extends Call<infer I, any, any> ? z.output<I> : never;
-export type Output<C> = C extends Call<any, infer O, any> ? O : never;
+export type Input<C> =
+  C extends Call<infer I, unknown, string> ? z.input<I> : never;
+export type Parsed<C> =
+  C extends Call<infer I, unknown, string> ? z.output<I> : never;
+export type Output<C> = C extends Call<z.ZodType, infer O, string> ? O : never;
 
 // Unknown fields are dropped rather than refused, so an older peer's extra
 // field never fails a call; the types keep both sides in step.

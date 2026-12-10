@@ -555,3 +555,38 @@ test("a resource two projects link to raises a signal in each and pushes once", 
   assert.equal(notices[0].body, "Reachable is down on shop.example.");
   store.close();
 });
+
+test("sessionSignals: missing or corrupt review artifacts default cleanly to unpassed", () => {
+  for (const artifacts of [
+    [],
+    [
+      {
+        id: "a",
+        sessionId: "s",
+        executionId: "e",
+        kind: "review",
+        content: "not-json",
+      },
+    ],
+    [
+      {
+        id: "a",
+        sessionId: "s",
+        executionId: "e",
+        kind: "review",
+        content: "null",
+      },
+    ],
+  ]) {
+    const [signal] = sessionSignals(
+      session({ activeExecutionId: "e", status: "working" }) as any,
+      session({ status: "idle" }) as any,
+      view({
+        executions: [{ id: "e", status: "succeeded", kind: "review" }],
+        artifacts,
+      }),
+    );
+    assert.equal(signal?.kind, "turn.finished");
+    assert.deepEqual(signal?.facts?.review, { passed: false, findings: 0 });
+  }
+});

@@ -130,8 +130,14 @@ async function claim(id: string, status: string, updatedAt: string) {
   const decide = () => {
     let shown: Shown = {};
     try {
-      shown = JSON.parse(localStorage.getItem(shownKey) ?? "{}");
-    } catch {}
+      const parsed: unknown = JSON.parse(
+        localStorage.getItem(shownKey) ?? "{}",
+      );
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+        shown = parsed as Shown;
+    } catch {
+      /* Ignore corrupt or unavailable localStorage; proceed with an empty map. */
+    }
     const now = Date.now(),
       last = shown[id];
     if (
@@ -264,7 +270,11 @@ function reportPresence(leaving = false) {
     }).catch(() => {});
 }
 
-type Call = (path: string, method?: string, body?: unknown) => Promise<any>;
+type Call = <T = unknown>(
+  path: string,
+  method?: string,
+  body?: unknown,
+) => Promise<T>;
 /**
  * Subscribes this browser and registers it with the workspace, or the reverse.
  * Call it straight from a tap: browsers ask for permission only then.
@@ -301,7 +311,7 @@ export async function setPush(on: boolean, publicKey: string, call: Call) {
     await subscription.unsubscribe();
     subscription = await registration.pushManager.subscribe(options);
   }
-  const { id } = await call(
+  const { id } = await call<{ id: string }>(
     "/push/subscriptions",
     "POST",
     subscription.toJSON(),

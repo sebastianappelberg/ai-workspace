@@ -9,6 +9,7 @@ import { harnessIds, harnessInfo, perHarness } from "../shared/harnesses.ts";
 import { createServer } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { WebSocketServer } from "ws";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
@@ -203,7 +204,7 @@ const http = new Hono();
 http.onError((e, c) =>
   c.json(
     { error: redact(e.message) },
-    (e instanceof DomainError ? e.status : 400) as any,
+    (e instanceof DomainError ? e.status : 400) as ContentfulStatusCode,
   ),
 );
 // The application's short environment calls, with the session's records.
@@ -698,7 +699,7 @@ async function deliver(target: DeliveryTarget) {
       }
     } else if (d.prNumber) {
       const result = await observe(target, secret, fetch, feedbackCache);
-      if ("feedback" in result)
+      if ("feedback" in result && typeof result.feedback === "string")
         await app(
           "deliveryFeedback",
           {
@@ -708,7 +709,7 @@ async function deliver(target: DeliveryTarget) {
           },
           d.id,
         );
-      else await app("deliveryUpdate", result as any, d.id);
+      else await app("deliveryUpdate", result, d.id);
     }
   } catch (error) {
     await app(

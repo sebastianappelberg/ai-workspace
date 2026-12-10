@@ -20,6 +20,7 @@ import {
   shouldRunFullTests,
   turnCommitMessage,
   withoutRuntime,
+  type TurnDiagnostics,
 } from "./turn-context.ts";
 import {
   reviewVerdict,
@@ -62,6 +63,7 @@ import { addUsage, freshStartLine } from "../shared/usage.ts";
 import { sessionSource, type AccessProvider } from "./sources.ts";
 import type {
   DefinitionValidation,
+  EnvironmentDefinition,
   ExecutionContext,
   FollowJob,
   MainContext,
@@ -570,7 +572,7 @@ async function runTurn(
     const diagnostics = await app("context", { leaseToken: lease }, e.id);
     const supplied = contextFor(
       resumable,
-      diagnostics.diagnostics,
+      diagnostics.diagnostics as TurnDiagnostics,
       {
         ...runtime.state(id),
         ...(e.kind === "review" && job.delivery?.mode === "merge_main"
@@ -1017,7 +1019,9 @@ async function checkAndFix(
     light: boolean;
     state: RuntimeState;
     environmentError?: string;
-    evidence: (body: any) => Promise<unknown>;
+    evidence: (
+      body: Omit<Input<AppCalls["evidence"]>, "leaseToken">,
+    ) => Promise<unknown>;
     progress: (
       title: string,
       kind?: ActivityEntry["kind"],
@@ -1302,7 +1306,7 @@ async function checkAndFix(
 export async function saveProjectDefinition(
   app: AppCall,
   job: Job,
-  state: { definition: any; revision?: string },
+  state: { definition: EnvironmentDefinition; revision?: string },
   validation: DefinitionValidation,
 ) {
   const e = job.execution;

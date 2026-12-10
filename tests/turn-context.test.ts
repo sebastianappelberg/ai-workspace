@@ -277,8 +277,8 @@ test("context.json leaves out execution token figures, which only the owner read
     { executions: [execution, execution, execution, execution] },
     {},
   );
-  assert.equal(context.diagnostics.executions.length, 3);
-  for (const e of context.diagnostics.executions) {
+  assert.equal(context.diagnostics.executions!.length, 3);
+  for (const e of context.diagnostics.executions!) {
     assert.deepEqual(e, { id: "e", status: "succeeded" });
   }
 });

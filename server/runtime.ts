@@ -1263,7 +1263,9 @@ export class Runtime {
         const used = new Date();
         try {
           utimesSync(cache, used, used);
-        } catch {}
+        } catch {
+          /* Best-effort mtime touch for LRU pruning. */
+        }
         return true;
       } catch {
         // A damaged/unavailable optimization falls back to the configured setup.
@@ -4017,7 +4019,9 @@ export class Runtime {
           durationMs: 0,
           cached: true,
         };
-    } catch {}
+    } catch {
+      /* A missing or unreadable cache entry triggers a fresh run. */
+    }
     const started = Date.now();
     const seconds = String(Math.max(1, Math.ceil(timeoutMs / 1000)));
     // The bound applies inside the container, so a hanging test stops there

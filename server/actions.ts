@@ -105,7 +105,7 @@ export function createActions(
       env(s),
       input ?? {},
       store.require("projects", s.projectId),
-    );
+    ) as Promise<Output<WorkerCalls[K]>>;
   }
   function event(s: Session, type: string, data: unknown) {
     store.event(type, data, s.projectId, s.id);

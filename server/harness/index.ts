@@ -35,9 +35,10 @@ export type {
   MeterState,
   Release,
   RunSpec,
+  StreamEvent,
   Tokens,
 } from "./common.ts";
-export { firstLine, withRequests } from "./common.ts";
+export { asRecord, firstLine, withRequests } from "./common.ts";
 // Parsers the tests and older callers reach by name.
 export { codexConversation, codexRolloutUsage } from "./codex.ts";
 export {

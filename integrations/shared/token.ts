@@ -33,7 +33,7 @@ export class PlatformError extends Error {
 }
 export interface PlatformApi {
   /** A GET to the platform's API, answering its parsed body. */
-  get(path: string, query?: Record<string, string>): Promise<any>;
+  get(path: string, query?: Record<string, string>): Promise<unknown>;
 }
 export interface Discovery {
   accounts: { id: string; name: string }[];
@@ -78,26 +78,37 @@ export function platformApi(platform: Platform, api: Api): PlatformApi {
     async get(path, query) {
       const search = new URLSearchParams(query ?? {}).toString();
       let response: Response;
+      let text: string;
       try {
         response = await api.fetch(
           `${path}${search ? `?${search}` : ""}`,
           { headers: { Accept: "application/json" } },
           { maxBytes: 5 * 1024 * 1024 },
         );
+        text = await response.text();
       } catch (error) {
         throw new PlatformError(
           "unreachable",
           redact(String((error as Error)?.message ?? error)).slice(0, 500),
         );
       }
-      let body: any;
+      let body: unknown;
       try {
-        body = JSON.parse(await response.text());
-      } catch {}
+        body = JSON.parse(text);
+      } catch {
+        /* Non-JSON error bodies are handled via HTTP status below. */
+      }
+      const errors =
+        body && typeof body === "object" && "errors" in body
+          ? (body as { errors?: unknown }).errors
+          : undefined;
+      const firstError =
+        Array.isArray(errors) && errors[0] && typeof errors[0] === "object"
+          ? (errors[0] as { message?: unknown }).message
+          : undefined;
       const said =
-        Array.isArray(body?.errors) &&
-        typeof body.errors[0]?.message === "string"
-          ? `: ${redact(body.errors[0].message).slice(0, 300)}`
+        typeof firstError === "string"
+          ? `: ${redact(firstError).slice(0, 300)}`
           : "";
       if (response.status === 401)
         throw new PlatformError(

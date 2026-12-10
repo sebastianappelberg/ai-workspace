@@ -11,7 +11,7 @@ import {
 
 export const deploymentsKept = 100;
 export const buildLogsKept = 20;
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 
 export class OperationsDeployments {
   constructor(private db: DatabaseSync) {
@@ -203,7 +203,7 @@ export class OperationsDeployments {
       lines: data.lines ?? [],
       ...(data.truncated && { truncated: true }),
       ...(data.incomplete && { incomplete: true }),
-      ...(r.error && { error: String(r.error) }),
+      ...(r.error ? { error: String(r.error) } : {}),
     };
   }
   /** Which of these deployments have a log stored. */

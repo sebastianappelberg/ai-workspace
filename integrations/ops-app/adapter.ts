@@ -136,6 +136,12 @@ async function readHealth(
         latencyMs,
         message: `The app answered HTTP ${status}.`,
       };
+    if (!isObject(body))
+      return {
+        outcome: "invalid",
+        latencyMs,
+        message: "The app's health answer isn't an object.",
+      };
     const problems = healthProblems(body);
     if (problems.length)
       return {
@@ -143,10 +149,14 @@ async function readHealth(
         latencyMs,
         message: clip(problems[0]),
       };
+    const statusValue =
+      body.status === "pass" || body.status === "warn" || body.status === "fail"
+        ? body.status
+        : undefined;
     return {
       outcome: "ok",
       latencyMs,
-      status: body.status,
+      status: statusValue,
       ...(typeof body.version === "string" && {
         version: body.version.slice(0, 200),
       }),
@@ -167,10 +177,14 @@ async function signedGet(url: string, audience: string, key: Signer, api: Api) {
     },
   });
   const latencyMs = performance.now() - started;
-  let body: any;
+  const text = await response.text();
+  let body: unknown;
   try {
-    body = JSON.parse(await response.text());
-  } catch {}
+    body = JSON.parse(text);
+  } catch {
+    /* Non-JSON bodies are handled by status checks below. */
+  }
+  const error = isObject(body) && isObject(body.error) ? body.error : undefined;
   return {
     status: response.status,
     body,
@@ -179,12 +193,12 @@ async function signedGet(url: string, audience: string, key: Signer, api: Api) {
       response.status === 401 || response.status === 403
         ? {
             outcome:
-              body?.error?.code === "clock_skew"
+              error?.code === "clock_skew"
                 ? ("clock_skew" as const)
                 : ("unauthorized" as const),
             detail:
-              typeof body?.error?.message === "string"
-                ? { message: clip(body.error.message) }
+              typeof error?.message === "string"
+                ? { message: clip(error.message) }
                 : {},
           }
         : undefined,
@@ -232,7 +246,7 @@ async function readLogs(
     return {
       outcome: "ok",
       lines,
-      ...(body.gap === true && { gap: true }),
+      ...(isObject(body) && body.gap === true && { gap: true }),
       // A cursor that didn't move means more asking wouldn't help.
       ...(all.length >= limit &&
         lines.at(-1)?.cursor !== work.after && { more: true }),
@@ -322,7 +336,7 @@ async function readQueues(
           if (size > queueReportBytes) break;
           items.push(item);
         }
-        const next = answer.body?.next;
+        const next = isObject(answer.body) ? answer.body.next : undefined;
         if (
           typeof next !== "string" ||
           !next ||
@@ -442,18 +456,20 @@ async function runRead(
     );
     if (answer.refused)
       return { outcome: answer.refused.outcome, ...answer.refused.detail };
-    const message =
-      typeof answer.body?.error?.message === "string"
-        ? clip(answer.body.error.message)
+    const error =
+      isObject(answer.body) && isObject(answer.body.error)
+        ? answer.body.error
         : undefined;
-    if (answer.status === 422)
+    const message =
+      typeof error?.message === "string" ? clip(error.message) : undefined;
+    if (answer.status === 422) {
+      const fields = fieldErrors(error?.fields);
       return {
         outcome: "invalid_input",
         message: message ?? "The app refused the input.",
-        ...(fieldErrors(answer.body?.error?.fields) && {
-          errors: fieldErrors(answer.body.error.fields),
-        }),
+        ...(fields && { errors: fields }),
       };
+    }
     if (answer.status === 404)
       return {
         outcome: "not_found",
@@ -464,15 +480,16 @@ async function runRead(
         outcome: "unreachable",
         message: message ?? `The app answered HTTP ${answer.status}.`,
       };
-    if (!isObject(answer.body?.output))
+    const output = isObject(answer.body) ? answer.body.output : undefined;
+    if (!isObject(output))
       return {
         outcome: "invalid",
         message: 'The app\'s answer has no "output" object.',
       };
     return {
       outcome: "ok",
-      output: answer.body.output,
-      outputBytes: Buffer.byteLength(JSON.stringify(answer.body.output)),
+      output,
+      outputBytes: Buffer.byteLength(JSON.stringify(output)),
     };
   } catch (error) {
     return { outcome: "unreachable", message: clip(error) };
@@ -580,28 +597,37 @@ async function sendRequest(
           body: request.body,
         },
       );
-      let body: any;
+      const text = await response.text();
+      let body: unknown;
       try {
-        body = JSON.parse(await response.text());
-      } catch {}
+        body = JSON.parse(text);
+      } catch {
+        /* Non-JSON bodies are handled by status checks below. */
+      }
+      const record = isObject(body) ? body : undefined;
+      const error = record && isObject(record.error) ? record.error : undefined;
       const message =
-        typeof body?.message === "string"
-          ? clip(body.message)
-          : typeof body?.error?.message === "string"
-            ? clip(body.error.message)
+        typeof record?.message === "string"
+          ? clip(record.message)
+          : typeof error?.message === "string"
+            ? clip(error.message)
             : undefined;
-      if (response.status === 200 && results.includes(body?.result))
+      if (
+        response.status === 200 &&
+        typeof record?.result === "string" &&
+        results.includes(record.result)
+      )
         return {
-          status: body.result,
+          status: record.result as ActionOutcome["status"],
           ...(message && { message }),
-          ...answered(request, body),
+          ...answered(request, record),
         };
       if (response.status === 401 || response.status === 403)
         return {
           status: "failed",
           stop: true,
           message:
-            body?.error?.code === "clock_skew"
+            error?.code === "clock_skew"
               ? "The app's clock looks wrong, so it refused the workbench."
               : "The app refused the workbench's signature.",
         };
@@ -624,9 +650,12 @@ async function sendRequest(
   return { status: "failed", message: last || "The app could not be reached." };
 }
 /** An operation's errors, output and sealed outputs, each kept to its limit. */
-function answered(request: Request, body: any): Partial<ActionOutcome> {
-  const errors = fieldErrors(body?.errors);
-  if (!isObject(body?.output)) return errors ? { errors } : {};
+function answered(
+  request: Request,
+  body: Record<string, unknown>,
+): Partial<ActionOutcome> {
+  const errors = fieldErrors(body.errors);
+  if (!isObject(body.output)) return errors ? { errors } : {};
   const secret = new Set(request.secretOutputs ?? []);
   const sealed: Record<string, string> = {};
   const plain: Record<string, unknown> = {};
