@@ -266,6 +266,45 @@ const modules: Record<string, Module> = {
     builtins: ["fs", "path"],
     exposes: "all",
   },
+  // Preview session hosts, one-time/share grants, and proxy target checks:
+  // shared by the application, route handlers, and preview gateway/doors.
+  previewGrants: {
+    files: ["server/preview-grants.ts"],
+    imports: ["server/store.ts", "server/auth.ts"],
+    packages: [],
+    builtins: ["crypto"],
+    exposes: "all",
+  },
+  // HTTP route registrars: reached only through server/routes/index.ts, never
+  // importing server/app.ts, server/preview.ts, or worker/runtime modules.
+  routes: {
+    files: ["server/routes/"],
+    imports: [
+      "server/routes/",
+      "server/actions.ts",
+      "server/approvals.ts",
+      "server/auth.ts",
+      "server/authority.ts",
+      "server/domain.ts",
+      "server/gateway.ts",
+      "server/github.ts",
+      "server/host-update.ts",
+      "server/preview-grants.ts",
+      "server/protocol.ts",
+      "server/push.ts",
+      "server/quotas.ts",
+      "server/signals.ts",
+      "server/store.ts",
+      "server/sub-sessions.ts",
+      "server/validation.ts",
+      "server/workspace.ts",
+      "shared/",
+      "contract/",
+    ],
+    packages: ["hono", "zod"],
+    builtins: ["crypto"],
+    exposes: ["server/routes/index.ts"],
+  },
 };
 
 const sourceFile = /\.(?:tsx?|mjs)$/;
@@ -714,4 +753,37 @@ test("the machine allowlist refuses I/O builtins and store imports", () => {
   } finally {
     machine.builtins = saved;
   }
+});
+
+test("routes stay encapsulated behind server/routes/index.ts and isolated from app, runtime, and previewGrants from hono", () => {
+  assert.ok(
+    fileViolations(
+      "routes",
+      "server/routes/sessions.ts",
+      `import type { createApp } from "../app.ts";`,
+    ).some((line) => line.includes("server/app.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "routes",
+      "server/routes/environment.ts",
+      `import { Runtime } from "../runtime.ts";`,
+    ).some((line) => line.includes("server/runtime.ts")),
+  );
+  assert.ok(
+    exposureViolations("server/index.ts", "server/routes/sessions.ts").some(
+      (line) => line.includes("reaches into routes"),
+    ),
+  );
+  assert.deepEqual(
+    exposureViolations("server/app.ts", "server/routes/index.ts"),
+    [],
+  );
+  assert.ok(
+    fileViolations(
+      "previewGrants",
+      "server/preview-grants.ts",
+      `import { Hono } from "hono";`,
+    ).some((line) => line.includes("package hono")),
+  );
 });

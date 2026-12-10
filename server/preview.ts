@@ -15,7 +15,7 @@ import {
   previewExchange,
   previewTarget,
   type PreviewRole,
-} from "./app.ts";
+} from "./preview-grants.ts";
 
 function stripGatewayCookies(request: ClientRequest) {
   const value = String(request.getHeader("cookie") || "")
