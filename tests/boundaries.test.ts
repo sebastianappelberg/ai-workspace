@@ -266,6 +266,52 @@ const modules: Record<string, Module> = {
     builtins: ["fs", "path"],
     exposes: "all",
   },
+  // Trusted Docker and session Git runtime: reached only through server/runtime.ts.
+  // Omitting "server/runtime.ts" from imports also prevents submodules under
+  // server/runtime/ from importing the facade even as a type.
+  runtime: {
+    files: ["server/runtime.ts", "server/runtime/"],
+    imports: [
+      "server/runtime/",
+      "contract/",
+      "shared/types.ts",
+      "server/auth.ts",
+      "server/engine-dns.ts",
+      "server/execution.ts",
+      "server/files.ts",
+      "server/follow-machine.ts",
+      "server/git-credentials.ts",
+      "server/harnesses.ts",
+      "server/infer.ts",
+      "server/protocol.ts",
+      "server/resources.ts",
+      "server/sources.ts",
+      "server/validation.ts",
+    ],
+    packages: [],
+    builtins: [
+      "child_process",
+      "crypto",
+      "fs",
+      "fs/promises",
+      "net",
+      "path",
+      "timers/promises",
+    ],
+    exposes: ["server/runtime.ts"],
+  },
+  // Shared runtime types and pure helpers: strict leaf with no sibling or I/O imports.
+  "runtime/types": {
+    files: ["server/runtime/types.ts"],
+    imports: [
+      "shared/types.ts",
+      "server/execution.ts",
+      "server/follow-machine.ts",
+    ],
+    packages: [],
+    builtins: ["crypto"],
+    exposes: [],
+  },
   // Core durable domain logic: orchestrates SQLite state behind the Domain
   // facade. Outside code reaches it only through server/domain.ts, and nothing
   // under server/domain/ may import server/domain.ts or I/O builtins.
@@ -833,6 +879,51 @@ test("the machine allowlist refuses I/O builtins and store imports", () => {
   } finally {
     machine.builtins = saved;
   }
+});
+
+test("runtime submodules stay behind server/runtime.ts without importing the facade or domain", () => {
+  assert.deepEqual(
+    exposureViolations("server/worker.ts", "server/runtime.ts"),
+    [],
+  );
+  assert.ok(
+    exposureViolations("server/worker.ts", "server/runtime/types.ts").some(
+      (line) => line.includes("reaches into runtime"),
+    ),
+  );
+  assert.ok(
+    exposureViolations("server/worker.ts", "server/runtime/engine.ts").some(
+      (line) => line.includes("reaches into runtime"),
+    ),
+  );
+  assert.ok(
+    fileViolations(
+      "runtime",
+      "server/runtime/engine.ts",
+      `import type { Runtime } from "../runtime.ts";`,
+    ).some((line) => line.includes("server/runtime.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "runtime",
+      "server/runtime/engine.ts",
+      `import { ensure } from "../domain.ts";`,
+    ).some((line) => line.includes("server/domain.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "runtime/types",
+      "server/runtime/types.ts",
+      `import { engineImage } from "./engine.ts";\nimport { readFileSync } from "node:fs";`,
+    ).some((line) => line.includes("server/runtime/engine.ts")),
+  );
+  assert.ok(
+    fileViolations(
+      "runtime/types",
+      "server/runtime/types.ts",
+      `import { readFileSync } from "node:fs";`,
+    ).some((line) => line.includes("builtin node:fs")),
+  );
 });
 
 test("the domain allowlist exposes only server/domain.ts and rejects domain.ts or I/O imports inside server/domain/", () => {
