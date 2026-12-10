@@ -8,6 +8,7 @@ import {
   type Environment,
   type EnvironmentDefinition,
   type PreviewState,
+  type Project,
   type StartupTiming,
 } from "../../shared/types.ts";
 import type { WorkerConfig, command } from "../execution.ts";
@@ -177,10 +178,51 @@ export const safeDiff = [
 /** Completed setup snapshots kept per project; each is a whole dependency tree. */
 export const setupCacheSnapshots = 2;
 
+/** Narrow source surface needed to clone and configure `origin`. */
+export interface CloneSource {
+  readonly target: { readonly remote: string };
+  mirror<T>(fn: (dir: string) => Promise<T>, timeout?: number): Promise<T>;
+}
+
+/** Input to `follow`, describing the target main commit and conflict handling. */
+export interface FollowInput {
+  main: string;
+  branch: string;
+  conflicts: "resolve" | "defer";
+  /** Called with the plan before the checkout changes, to save the turn's intent. */
+  intent?: (plan: GitPlan, before: string, base: string) => Promise<unknown>;
+  /**
+   * The update this turn saved before an interruption (status merging):
+   * a half-applied one is rolled back to its `before` head and base
+   * first, so the fresh plan below starts from the session's own work.
+   */
+  resume?: FollowUpdate;
+  /** Only finish a pending update; never start one (a draft PR's resolving step). */
+  only?: "continue";
+}
+
 /**
  * Dynamic host surface backed by the Runtime instance. Submodules always read
  * fields and dispatch methods through `RuntimeHost` rather than caching bound
  * references so test overrides on the facade take effect dynamically.
+ *
+ * Overridable properties and methods through `RuntimeHost`:
+ * - Mutable fields/getters: `config`, `run`, `previewWait`, `serviceWait`,
+ *   `onPreviewChanged`, `transferSignal`
+ * - Core primitives & test hooks: `state`, `save`, `lock`, `docker`, `exec`,
+ *   `git`, `gitResult`, `awaitPreview`, `logs`, `validationKey`,
+ *   `invalidateSetup`, `settleUpdate`, `workTree`, `merging`, `stageAll`
+ * - Delegated lifecycle & submodule hooks: `directory`, `repo`, `name`,
+ *   `installation`, `sessionLabels`, `labelArgs`, `hasLock`, `containers`,
+ *   `safePath`, `read`, `volume`, `sessionStates`, `engineImage`, `engineCli`,
+ *   `engineVolume`, `freeSpace`, `templates`, `isBuildingTemplate`, `infer`,
+ *   `initialize`, `clonedBranch`, `mergeHead`, `mergeConflicts`, `revision`,
+ *   `checkpointLocked`, `probeMerge`, `ancestor`, `count`, `prepareData`,
+ *   `cacheArgs`, `pathArgs`, `engineClientArgs`, `startEngine`,
+ *   `provisionEngineData`, `adoptEngineVolume`, `setupCache`,
+ *   `restoreSetupCache`, `saveSetupCache`, `publicUrl`, `stablePorts`,
+ *   `startPreview`, `stopPreview`, `refreshPreview`, `waitForPreview`,
+ *   `beginPreviewCheck`, `resumePreviewCheck`, `cancelPreviewCheck`
  */
 export interface RuntimeHost {
   readonly config: WorkerConfig;
@@ -240,4 +282,86 @@ export interface RuntimeHost {
   freeSpace(): Promise<Record<string, number | undefined>>;
   templates(): EngineTemplate[];
   isBuildingTemplate(): boolean;
+
+  infer(id: string, definition: EnvironmentDefinition): EnvironmentDefinition;
+  initialize(id: string, source?: CloneSource): Promise<string>;
+  clonedBranch(id: string): { defaultBranch?: string };
+  mergeHead(id: string): Promise<string | undefined>;
+  mergeConflicts(id: string): Promise<string[]>;
+  revision(id: string): Promise<string | undefined>;
+  checkpointLocked(
+    id: string,
+    label: string,
+    message?: string,
+  ): Promise<{
+    revision: string;
+    label: string;
+    baseRevision?: string;
+  }>;
+  probeMerge(
+    id: string,
+    revision: string,
+  ): Promise<{ clean: boolean; conflicts: string[] }>;
+  ancestor(id: string, ancestor: string, descendant: string): Promise<boolean>;
+  count(id: string, from: string, to: string): Promise<number>;
+  settleUpdate(id: string): Promise<void>;
+  invalidateSetup(id: string, from: string, extra?: string[]): Promise<void>;
+  prepareData(
+    id: string,
+    definition: EnvironmentDefinition,
+    project: Project,
+  ): Promise<void>;
+  cacheArgs(projectId: string, declared?: string[]): Promise<string[]>;
+  pathArgs(image: string, first?: string[]): Promise<string[]>;
+  engineClientArgs(id: string): Promise<string[]>;
+  startEngine(
+    id: string,
+    definition: EnvironmentDefinition,
+    restarted: boolean,
+    phase?: PreparePhase,
+    engineData?: Promise<void>,
+  ): Promise<void>;
+  provisionEngineData(
+    id: string,
+    definition: EnvironmentDefinition,
+    phase: PreparePhase,
+  ): Promise<string | undefined>;
+  adoptEngineVolume(
+    id: string,
+    state: RuntimeState,
+    adopted?: string,
+  ): Promise<void>;
+  setupCache(
+    id: string,
+    projectId: string,
+    definition: EnvironmentDefinition,
+  ): Promise<string | undefined>;
+  restoreSetupCache(
+    id: string,
+    cache: string,
+    definition: EnvironmentDefinition,
+  ): Promise<boolean>;
+  saveSetupCache(
+    id: string,
+    cache: string,
+    definition: EnvironmentDefinition,
+  ): Promise<void>;
+  publicUrl(id: string, port: number): string;
+  stablePorts(
+    id: string,
+    ports: number[],
+    previous?: Record<string, number>,
+  ): Promise<Record<string, number>>;
+  startPreview(id: string, start: string): Promise<void>;
+  stopPreview(id: string): Promise<void>;
+  refreshPreview(id: string, force?: boolean): Promise<RuntimeState>;
+  waitForPreview(id: string): Promise<RuntimeState>;
+  beginPreviewCheck(
+    id: string,
+    state: RuntimeState,
+    timeout: number,
+    timeoutKey?: string,
+  ): void;
+  resumePreviewCheck(id: string): void;
+  cancelPreviewCheck(id: string): void;
 }
