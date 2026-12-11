@@ -11,6 +11,11 @@ import { randomBytes } from "node:crypto";
 import { command, type WorkerConfig } from "./execution.ts";
 import type { FollowUpdate, Runtime, RuntimeState } from "./runtime.ts";
 import type { AppCall } from "./app-client.ts";
+import {
+  artifactName,
+  artifactStream,
+  rejectedEvidence,
+} from "./artifact-names.ts";
 import { DomainError, ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
 import {
@@ -277,7 +282,9 @@ async function runTurn(
   };
   const timer = setInterval(() => void heartbeat(), 3000);
   const evidence = (body: Omit<Input<AppCalls["evidence"]>, "leaseToken">) =>
-    app("evidence", { leaseToken: lease, ...body }, e.id);
+    app("evidence", { leaseToken: lease, ...body }, e.id).catch((error) => {
+      throw rejectedEvidence(error, body.systemArtifact);
+    });
   // After the model finished, a shutdown leaves the turn to resume by itself.
   const resumesLater = () =>
     deps.stopping() && !stopped() && !!turn.state.provider;
@@ -1179,9 +1186,11 @@ async function checkAndFix(
         const test = await runtime.validate(id);
         await s.evidence({
           systemArtifact: {
-            stream: `test:${state.definition.test}`,
+            stream: artifactStream("test:", state.definition.test),
             kind: "test",
-            name: state.definition.test,
+            name: artifactName(state.definition.test, {
+              fallback: "Test command",
+            }),
             mime: "text/plain",
             content: `Exit code: ${test.code}${test.cached ? " (reused passing result)" : ""}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
             revision,

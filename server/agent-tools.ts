@@ -14,6 +14,7 @@ import {
 } from "./environment-proof.ts";
 import { environmentReport, type ToolRequest } from "./protocol.ts";
 import { landedReport } from "./follow-main.ts";
+import { artifactName } from "./artifact-names.ts";
 import { saveProjectDefinition, type ActiveTurn } from "./turn.ts";
 
 const firstLine = (text: string) => text.trim().split("\n", 1)[0].slice(0, 300);
@@ -283,10 +284,10 @@ export async function runTool(
         systemArtifact: {
           stream: `environment-validation:${result.definition.test.slice(0, 200 - "Environment validation: ".length)}`,
           kind: "test",
-          name: `Environment validation: ${result.definition.test}`.slice(
-            0,
-            200,
-          ),
+          name: artifactName(result.definition.test, {
+            prefix: "Environment validation: ",
+            fallback: "test command",
+          }),
           mime: "text/plain",
           content: `Exit code: ${proof.validation.code}${proof.validation.cached ? " (reused passing result)" : ""}\n${proof.validation.output}`,
         },
