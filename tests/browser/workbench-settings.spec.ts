@@ -1,0 +1,1161 @@
+import { test, expect } from "./fixtures.ts";
+import { LAUNCHER, loaded } from "./workbench-helpers.ts";
+
+test("model dropdowns persist choices and keep provider and effort selections valid", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "Agents" }).click();
+  const defaults = dialog.locator("section").filter({
+    has: page.getByRole("heading", { name: "Codex default", exact: true }),
+  });
+  await expect(
+    defaults.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toBeDisabled();
+  const model = defaults.getByRole("combobox", { name: "Model", exact: true });
+  await expect(model.locator("option")).toHaveText([
+    "Codex Standard",
+    "Codex Fast",
+  ]);
+  await model.selectOption("fixture-codex-fast");
+  await expect(
+    defaults.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+  await expect(
+    defaults
+      .getByRole("combobox", { name: "Effort", exact: true })
+      .locator("option"),
+  ).toHaveText(["low", "medium"]);
+  await defaults
+    .getByRole("combobox", { name: "Effort", exact: true })
+    .selectOption("medium");
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  const state = await (await request.get("/api/state")).json();
+  expect(state.settings.providers.codex).toEqual({
+    harness: "codex",
+    model: "fixture-codex-fast",
+    effort: "medium",
+  });
+
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  await dialog
+    .getByLabel(LAUNCHER, { exact: true })
+    .fill("Explore selectable models");
+  await expect(
+    dialog.getByRole("checkbox", { name: /read-only/i }),
+  ).toHaveCount(0);
+  // Model choices stay folded into one line until opened.
+  await expect(
+    dialog.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Model settings: Codex Codex Fast medium" })
+    .click();
+  const coding = dialog.getByRole("region", { name: "Coding model" });
+  await expect(
+    coding.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-codex-fast");
+  await coding
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await expect(
+    coding
+      .getByRole("combobox", { name: "Model", exact: true })
+      .locator("option"),
+  ).toHaveText(["Opus 4.6", "Haiku 4.5"]);
+  await expect(
+    coding.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-claude");
+  await expect(
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await coding
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-claude-fast");
+  await expect(
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("low");
+  await dialog.getByRole("option", { name: /Start in Garden/ }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Explore selectable models",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: /claude Haiku 4.5/ }).click();
+  const switcher = page.locator(".session-model");
+  const sessionCoding = switcher.getByRole("region", { name: "Coding model" });
+  await sessionCoding
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("codex");
+  await expect(
+    sessionCoding.getByRole("combobox", { name: "Model", exact: true }),
+  ).toHaveValue("fixture-codex");
+  await expect(
+    sessionCoding.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await expect(
+    switcher.getByRole("button", { name: "Use model", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /codex Codex Standard/ }),
+  ).toBeVisible();
+  await expect(
+    switcher.getByRole("checkbox", { name: "Read-only lock" }),
+  ).toHaveCount(0);
+  const finalState = await (await request.get("/api/state")).json();
+  expect(
+    finalState.sessions.find(
+      (s: { title: string }) => s.title === "Explore selectable models",
+    ).model,
+  ).toEqual({ harness: "codex", model: "fixture-codex", effort: "high" });
+  const session = finalState.sessions.find(
+    (s: { title: string }) => s.title === "Explore selectable models",
+  );
+  await request.post("/api/test/review-step", {
+    headers: { origin: baseURL! },
+    data: { sessionId: session.id },
+  });
+  await expect(page.locator(".message-model")).toHaveText("Haiku 4.5");
+});
+
+test("models without effort levels hide the effort selector and persist without effort", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "Agents" }).click();
+  const agy = dialog.locator("section").filter({
+    has: page.getByRole("heading", {
+      name: "Antigravity default",
+      exact: true,
+    }),
+  });
+  await expect(
+    agy.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+  await agy
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-antigravity-orchestrator");
+  await expect(
+    agy.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  const saved = await (await request.get("/api/state")).json();
+  expect(saved.settings.providers.antigravity).toEqual({
+    harness: "antigravity",
+    model: "fixture-antigravity-orchestrator",
+  });
+
+  // Choosing it in the launcher omits effort from the folded summary, and
+  // switching back to an effort-capable model restores the Effort selector.
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  await dialog.getByRole("button", { name: /Model settings:/ }).click();
+  const coding = dialog.getByRole("region", { name: "Coding model" });
+  await coding
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("antigravity");
+  await expect(
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", {
+      name: "Model settings: Antigravity Orchestrator (Neon)",
+    }),
+  ).toBeVisible();
+  await coding
+    .getByRole("combobox", { name: "Model", exact: true })
+    .selectOption("fixture-antigravity");
+  await expect(
+    coding.getByRole("combobox", { name: "Effort", exact: true }),
+  ).toHaveValue("high");
+});
+
+test("quota shown in the sidebar and dialog resets and goes out of date on its own", async ({
+  page,
+  request,
+}) => {
+  const now = Date.now();
+  const response = await request.post("/api/worker/quotas", {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      provider: "codex",
+      // Out of date in about 6 seconds; the 5-hour window resets in 3.
+      checkedAt: new Date(now - 5 * 60_000 + 6_000).toISOString(),
+      buckets: [
+        {
+          id: "codex",
+          windows: [
+            {
+              usedPercent: 36,
+              windowMinutes: 300,
+              resetsAt: new Date(now + 3_000).toISOString(),
+            },
+            {
+              usedPercent: 38,
+              windowMinutes: 10080,
+              resetsAt: new Date(now + 86_400_000).toISOString(),
+            },
+          ],
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await page.goto("/");
+  await loaded(page);
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary.nth(1)).toHaveText("64% left");
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const codex = page
+    .getByRole("dialog")
+    .getByRole("region", { name: "Codex quota" });
+  await expect(codex.getByText("64% remaining", { exact: true })).toBeVisible();
+  // From here nothing is read and no event arrives: only time passes.
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (path.startsWith("/api/") && path !== "/api/events") reads.push(path);
+  });
+  await expect(
+    codex.getByText("Awaiting reset update", { exact: true }),
+  ).toBeVisible({ timeout: 5_000 });
+  await expect(summary.nth(1)).toHaveText("updating");
+  await expect(codex.getByText("62% remaining", { exact: true })).toBeVisible();
+  await expect(
+    codex.getByText("62% last reported remaining", { exact: true }),
+  ).toBeVisible({ timeout: 6_000 });
+  await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  await expect(page.locator(".quota-summary")).toContainText(
+    "Snapshot out of date",
+  );
+  expect(reads).toEqual([]);
+});
+
+test("account quota displays remaining windows and resets, labels stale data, and never guesses after a reset", async ({
+  page,
+  request,
+}) => {
+  const report = {
+    provider: "codex",
+    checkedAt: new Date().toISOString(),
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 36,
+            windowMinutes: 300,
+            resetsAt: new Date(Date.now() + 3600000).toISOString(),
+          },
+          {
+            usedPercent: 38,
+            windowMinutes: 10080,
+            resetsAt: new Date(Date.now() + 86400000).toISOString(),
+          },
+        ],
+      },
+    ],
+  };
+  const publish = async (body: unknown) => {
+    const response = await request.post("/api/worker/quotas", {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: body,
+    });
+    expect(response.ok()).toBe(true);
+  };
+  await publish(report);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Open menu", exact: true }).click();
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const dialog = page.getByRole("dialog");
+  const codex = dialog.getByRole("region", { name: "Codex quota" });
+  await expect(codex.getByText("64% remaining", { exact: true })).toBeVisible();
+  await expect(codex.getByText("62% remaining", { exact: true })).toBeVisible();
+  await expect(
+    codex.getByRole("progressbar", { name: "codex 5-hour remaining quota" }),
+  ).toHaveAttribute("aria-valuenow", "64");
+  await expect(codex.getByText(/^Resets /)).toHaveCount(2);
+  await expect(codex.getByText(/^Resets in (1h|59m) · /)).toBeVisible();
+  await expect(codex.getByText(/^Resets in (1d|23h 59m) · /)).toBeVisible();
+  // One aligned row per window: label, remaining, time to reset.
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary).toHaveCount(6);
+  await expect(summary.nth(0)).toHaveText("5h");
+  await expect(summary.nth(1)).toHaveText("64% left");
+  await expect(summary.nth(2)).toHaveText(/^resets (1h|59m)$/);
+  await expect(summary.nth(3)).toHaveText("Week");
+  await expect(summary.nth(4)).toHaveText("62% left");
+  await expect(summary.nth(5)).toHaveText(/^resets (1d|23h 59m)$/);
+  // Measure columns in one frame so the mobile drawer's animation cannot
+  // move the entire panel between the two row measurements.
+  const left = await summary.evaluateAll((spans) =>
+    spans.map((span) => span.getBoundingClientRect().x),
+  );
+  expect(left[3]).toBe(left[0]);
+  expect(left[5]).toBe(left[2]);
+  await expect(
+    dialog
+      .getByRole("region", { name: "Claude quota" })
+      .getByText(/needs a connected Claude subscription/),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Close dialog" }),
+  ).not.toBeFocused();
+  await publish({
+    provider: "codex",
+    buckets: [],
+    error: "internal probe failed",
+  });
+  await expect(
+    codex.getByText("64% last reported remaining", { exact: true }),
+  ).toBeVisible();
+  await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
+  const authError = "Claude usage endpoint rejected the login (HTTP 401).";
+  await publish({ provider: "claude", buckets: [], error: authError });
+  await expect(
+    dialog.getByRole("region", { name: "Claude quota" }).getByText(authError),
+  ).toBeVisible();
+  await publish({
+    ...report,
+    checkedAt: new Date().toISOString(),
+    buckets: [
+      {
+        id: "codex",
+        windows: [
+          {
+            usedPercent: 36,
+            windowMinutes: 300,
+            resetsAt: new Date(Date.now() - 1000).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  await expect(codex.getByText("Awaiting reset update")).toBeVisible();
+  await expect(codex.getByRole("progressbar")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+});
+
+test("Antigravity quota shows each model group's 5-hour and weekly windows, and the sidebar summarizes the first", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const state = await (await request.get("/api/state")).json();
+  const settings = await request.patch("/api/settings", {
+    headers: { origin: baseURL! },
+    data: { ...state.settings, defaultProvider: "antigravity" },
+  });
+  expect(settings.ok()).toBe(true);
+  const hour = 3_600_000;
+  const response = await request.post("/api/worker/quotas", {
+    headers: { Authorization: "Bearer browser-worker" },
+    data: {
+      provider: "antigravity",
+      checkedAt: new Date().toISOString(),
+      buckets: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          windows: [
+            {
+              usedPercent: 84.4,
+              windowMinutes: 300,
+              resetsAt: new Date(Date.now() + 3 * hour).toISOString(),
+            },
+            {
+              usedPercent: 34.1,
+              windowMinutes: 10080,
+              resetsAt: new Date(Date.now() + 100 * hour).toISOString(),
+            },
+          ],
+        },
+        {
+          id: "claude-and-gpt-models",
+          name: "Claude and GPT models",
+          windows: [
+            { usedPercent: 0, windowMinutes: 300 },
+            { usedPercent: 0, windowMinutes: 10080 },
+          ],
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await page.goto("/");
+  await loaded(page);
+  await expect(page.locator(".quota-launch")).toContainText(
+    "Antigravity quota",
+  );
+  const summary = page.locator(".quota-summary > span");
+  await expect(summary).toHaveCount(6);
+  await expect(summary.nth(0)).toHaveText("5h");
+  await expect(summary.nth(1)).toHaveText("16% left");
+  await expect(summary.nth(2)).toHaveText(/^resets (3h|2h 59m)$/);
+  await expect(summary.nth(3)).toHaveText("Week");
+  await expect(summary.nth(4)).toHaveText("66% left");
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const card = page
+    .getByRole("dialog")
+    .getByRole("region", { name: "Antigravity quota" });
+  await expect(card.getByRole("heading", { level: 4 })).toHaveText([
+    "Gemini Models",
+    "Claude and GPT models",
+  ]);
+  await expect(card.getByText("5-hour", { exact: true })).toHaveCount(2);
+  await expect(card.getByText("Weekly", { exact: true })).toHaveCount(2);
+  await expect(card.getByText("16% remaining", { exact: true })).toBeVisible();
+  await expect(card.getByText("66% remaining", { exact: true })).toBeVisible();
+  await expect(card.getByText("100% remaining", { exact: true })).toHaveCount(
+    2,
+  );
+  await expect(card.getByText("Reset time not reported")).toHaveCount(2);
+});
+
+test("the workspace reports updates of its own checkout until dismissed", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "abc1234",
+      message: "Workbench updated to abc1234.",
+      at: new Date().toISOString(),
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench updated to abc1234." });
+  await expect(banner).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Reload" })).toBeVisible();
+  await banner
+    .getByRole("button", { name: "Dismiss workbench update notice" })
+    .click();
+  await expect(banner).toBeHidden();
+  await page.reload();
+  await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
+});
+
+test("reloading after a workbench update clears its notice", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "abc1234",
+      message: "Workbench updated to abc1234.",
+      at: new Date().toISOString(),
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench updated to abc1234." });
+  await banner.getByRole("button", { name: "Reload" }).click();
+  await page.waitForLoadState();
+  await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
+  await expect(page.getByText("Workbench updated to abc1234.")).toBeHidden();
+});
+
+test("a page that opened on the updated release has nothing to reload", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "updated",
+      revision: "c0ffee0".padEnd(40, "0"),
+      message: "Workbench updated to c0ffee0.",
+      at: new Date().toISOString(),
+    },
+  });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
+  await expect(page.getByText("Workbench updated to c0ffee0.")).toBeHidden();
+});
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 700 },
+]) {
+  test(`the workbench update notice moves nothing on a ${viewport.width}px screen`, async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    const main = page.locator(".main");
+    const content = main.locator("> *").first();
+    await expect(content).toBeVisible();
+    const before = await content.boundingBox();
+    // The page neither grows under the notice nor gains a sideways scroll.
+    const scroll = () =>
+      page.evaluate(() => ({
+        height: document.querySelector(".main")!.scrollHeight,
+        wide: document.documentElement.scrollWidth > window.innerWidth,
+      }));
+    const scrolled = await scroll();
+    await request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: {
+        status: "updated",
+        revision: "abc1234",
+        message: "Workbench updated to abc1234.",
+        at: new Date().toISOString(),
+      },
+    });
+    const banner = page.getByRole("status").filter({ hasText: "abc1234" });
+    await expect(banner).toBeVisible();
+    // Measures the page beneath it, whichever element comes first now.
+    const after = await main
+      .locator("> :not(.host-banner-anchor)")
+      .first()
+      .boundingBox();
+    expect(after).toEqual(before);
+    const box = (await banner.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+    expect(await scroll()).toEqual(scrolled);
+    expect(scrolled.wide).toBe(false);
+    // On a phone it stays clear of the header's menu button.
+    const menu = page.getByRole("button", { name: "Open menu" });
+    if (await menu.isVisible()) {
+      const button = (await menu.boundingBox())!;
+      expect(box.y).toBeGreaterThanOrEqual(button.y + button.height);
+    }
+  });
+}
+
+for (const viewport of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 780 },
+]) {
+  test(`the workbench update notice covers no session controls on a ${viewport.width}px screen`, async ({
+    baseURL,
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    const menu = page.getByRole("button", { name: "Open menu" });
+    if (await menu.isVisible()) await menu.click();
+    await page.getByText("Think through a writing tool").first().click();
+    const header = page.locator(".session-header");
+    await expect(header).toBeVisible();
+    await request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: {
+        status: "failed",
+        revision: "def5678",
+        message:
+          "Update to def5678 did not start: Its build or tests failed. The workbench keeps running c0ffee0.",
+        at: new Date().toISOString(),
+        step: "build",
+        remote: "https://github.com/fixture/not-a-project",
+        log: "error TS2304",
+      },
+    });
+    const banner = page
+      .getByRole("status")
+      .filter({ hasText: "Update to def5678" });
+    const action = banner.getByRole("button", { name: "Open fix session" });
+    await expect(action).toBeVisible();
+    const box = (await banner.boundingBox())!;
+    // Below the header, and clear of the panel tabs beside or beneath it.
+    const bottom = (await header.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(bottom.y + bottom.height);
+    const tab = (await page
+      .getByText("Preview", { exact: true })
+      .locator("visible=true")
+      .first()
+      .boundingBox())!;
+    const clear = box.x + box.width <= tab.x || box.y >= tab.y + tab.height;
+    expect(clear, `${JSON.stringify(box)} covers ${JSON.stringify(tab)}`).toBe(
+      true,
+    );
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+    // Its action stays on one line.
+    expect((await action.boundingBox())!.height).toBeLessThan(36);
+    expect(
+      await action.evaluate(
+        (button) => button.scrollWidth <= button.clientWidth,
+      ),
+    ).toBe(true);
+  });
+}
+
+test("an update's progress stays in Settings until it needs something", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const notice = (data: object) =>
+    request.post("/api/test/host-update", {
+      headers: { origin: baseURL! },
+      data: { revision: "abc1234", at: new Date().toISOString(), ...data },
+    });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "System" }).click();
+  const settings = page.locator(".system-settings");
+  const banner = page.locator(".host-banner");
+  for (const [status, message] of [
+    ["running", "Building and testing abc1234…"],
+    ["running", "abc1234 passed its tests. Waiting for running agent turns…"],
+    ["current", "Already up to date: main is still at abc1234."],
+    ["skipped", "Updates are paused, so the workbench stays on abc1234."],
+  ]) {
+    await notice({ status, message });
+    await expect(settings).toContainText(message);
+    await expect(banner).toHaveCount(0);
+  }
+  await notice({ status: "updated", message: "Workbench updated to abc1234." });
+  await expect(settings).toContainText("Workbench updated to abc1234.");
+  await expect(banner).toContainText("Workbench updated to abc1234.");
+  await expect(banner.getByRole("button", { name: "Reload" })).toHaveCount(1);
+  await notice({
+    status: "failed",
+    message: "Could not fetch main, so the workbench stays on abc1234.",
+    step: "fetch",
+  });
+  await expect(banner).toContainText("Could not fetch main");
+});
+
+test("a local installation still hears why its update was skipped", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  // The local launcher has no Update now button, so only the header can say it.
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const { host: _host, ...state } = await response.json();
+    await route.fulfill({ response, json: state });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Settings", exact: true }),
+  ).toBeVisible();
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "skipped",
+      revision: "abc1234",
+      message:
+        "Workbench update to abc1234 skipped: the host checkout has local changes.",
+      at: new Date().toISOString(),
+    },
+  });
+  await expect(page.locator(".host-banner")).toContainText("local changes");
+});
+
+test("Update now asks the installation to update and shows what it is running", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "System" }).click();
+  const settings = page.locator(".system-settings");
+  await expect(settings).toContainText("Running c0ffee0.");
+  await settings.getByRole("button", { name: "Update now" }).click();
+  const requested = settings.getByRole("button", { name: "Update requested" });
+  await expect(requested).toBeDisabled();
+  const updater = (data: object) =>
+    request.post("/api/test/host-updater", {
+      headers: { origin: baseURL! },
+      data,
+    });
+  expect(await (await updater({})).json()).toEqual({ requested: true });
+  // The updater picks it up and answers, and the button can be pressed again.
+  await updater({ pickUp: true });
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "current",
+      revision: "c0ffee0".padEnd(40, "0"),
+      message: "Already up to date: main is still at c0ffee0.",
+      at: new Date().toISOString(),
+    },
+  });
+  await expect(settings).toContainText("Already up to date");
+  await expect(
+    settings.getByRole("button", { name: "Update now" }),
+  ).toBeEnabled();
+  // Paused updates stay paused: the button says so instead of overriding it.
+  await updater({ paused: true });
+  await expect(
+    settings.getByRole("button", { name: "Update now" }),
+  ).toBeDisabled();
+  await expect(settings).toContainText("Updates are paused");
+});
+
+test("a failed workbench update opens the session that fixes it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await request.post("/api/test/host-update", {
+    headers: { origin: baseURL! },
+    data: {
+      status: "failed",
+      revision: "def5678",
+      message: "Workbench update to def5678 failed and was rolled back.",
+      at: new Date().toISOString(),
+      step: "build",
+      remote: "https://github.com/fixture/not-a-project",
+      log: "error TS2304: Cannot find name 'x'.",
+    },
+  });
+  const banner = page
+    .getByRole("status")
+    .filter({ hasText: "Workbench update to def5678 failed" });
+  await expect(banner).toBeVisible();
+  await banner.getByRole("button", { name: "Open fix session" }).click();
+  // No project has the installation's repository, so the Workspace investigates.
+  await expect(
+    page.getByText("error TS2304: Cannot find name 'x'.").first(),
+  ).toBeVisible();
+  await expect(page.getByText(/is not a project here/).first()).toBeVisible();
+});
+
+test("workspace theme switches mode, edits colors and applies an agent theme", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const background = () =>
+    page.evaluate(
+      () => getComputedStyle(document.documentElement).backgroundColor,
+    );
+  await page.goto("/");
+  await expect.poll(background).toBe("rgb(255, 255, 255)");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  const dialog = page.getByRole("dialog");
+  const modes = dialog.getByRole("group", { name: "Color mode" });
+  await expect(modes.getByRole("button", { name: "System" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await modes.getByRole("button", { name: "Dark" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+  // Appearance is a category of its own: GitHub is under Accounts.
+  await expect(
+    dialog.getByRole("heading", { name: "Appearance", exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "GitHub", exact: true }),
+  ).toBeHidden();
+  await dialog.getByText("Customize colors").click();
+  const pageBackground = dialog.getByRole("textbox", {
+    name: "Page background (dark)",
+    exact: true,
+  });
+  await pageBackground.fill("#202040");
+  await expect.poll(background).toBe("rgb(32, 32, 64)");
+  // Enter in a color field must not submit the settings form.
+  await pageBackground.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("Customize colors · 1 changed")).toBeVisible();
+  const muted = dialog.getByRole("textbox", {
+    name: "Secondary text (dark)",
+    exact: true,
+  });
+  await muted.fill("#333333");
+  await expect(
+    muted.locator("xpath=ancestor::td").locator(".contrast-warning"),
+  ).toBeVisible();
+  await muted.fill("#a3a3a3");
+  // The stored theme applies before the app renders after a reload.
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(background).toBe("rgb(32, 32, 64)");
+  expect(
+    await page.evaluate(() => localStorage.getItem("workspace-theme")),
+  ).toBe(JSON.stringify({ mode: "dark", light: {}, dark: { bg: "#202040" } }));
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await dialog.getByText("Customize colors · 1 changed").click();
+  const json = dialog.getByRole("textbox", { name: "Theme JSON" });
+  await json.fill('{"format":"workbench-theme/1","dark":{"bg":"nope"}}');
+  await dialog.getByRole("button", { name: "Apply JSON" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "dark bg must be #rrggbb or #rrggbbaa. Theme has no valid colors",
+  );
+  await dialog.getByRole("button", { name: "Reset colors" }).click();
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Theme proposals" },
+    })
+  ).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Suggest a darker sidebar",
+        requestId: "theme-artifact",
+      },
+    })
+  ).json();
+  const step = await request.post("/api/test/review-step", {
+    headers,
+    data: {
+      sessionId: session.id,
+      artifacts: [
+        {
+          kind: "document",
+          name: "Night theme",
+          mime: "application/vnd.workbench.theme+json",
+          content: JSON.stringify({
+            format: "workbench-theme/1",
+            name: "Night",
+            dark: { bg: "#101828", unknown: "#ffffff" },
+          }),
+        },
+        {
+          kind: "document",
+          name: "Dusk theme",
+          mime: "application/vnd.workbench.theme+json",
+          content: JSON.stringify({
+            format: "workbench-theme/1",
+            name: "Dusk",
+            dark: { bg: "#301020" },
+          }),
+        },
+      ],
+    },
+  });
+  expect(step.ok()).toBe(true);
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Night theme/ })
+    .click();
+  const artifact = page.locator(".theme-artifact");
+  await expect(artifact).toContainText("Workspace theme “Night” · 1 color");
+  await expect(artifact).toContainText('Skipped: Unknown color "unknown"');
+  await artifact.getByRole("button", { name: "Apply to workspace" }).click();
+  await expect.poll(background).toBe("rgb(16, 24, 40)");
+  // Each proposal has its own apply state, so a second one can be applied after the first.
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Dusk theme/ })
+    .click();
+  await expect(artifact).toContainText("Workspace theme “Dusk” · 1 color");
+  await expect(artifact.getByRole("button", { name: "Undo" })).toHaveCount(0);
+  await artifact.getByRole("button", { name: "Apply to workspace" }).click();
+  await expect.poll(background).toBe("rgb(48, 16, 32)");
+  await artifact.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(background).toBe("rgb(16, 24, 40)");
+  await page
+    .locator(".artifact-list")
+    .getByRole("button", { name: /Night theme/ })
+    .click();
+  await expect(
+    artifact.getByRole("button", { name: "Apply to workspace" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await dialog.getByText("Customize colors · 1 changed").click();
+  await dialog.getByRole("button", { name: "Reset colors" }).click();
+  await expect.poll(background).toBe("rgb(15, 15, 15)");
+});
+
+test("turn notifications fire only for sessions the owner is not looking at", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  // Every tab of the browser gets the same stand-in, which keeps a grant.
+  await page.context().addInitScript(() => {
+    const w = window as any;
+    w.shown = [];
+    w.focused = true;
+    Document.prototype.hasFocus = () => w.focused;
+    w.Notification = class {
+      static permission = localStorage.getItem("granted") ?? "default";
+      static requestPermission = async () => {
+        localStorage.setItem("granted", "granted");
+        return (w.Notification.permission = "granted");
+      };
+      onclick?: () => void;
+      constructor(title: string, options: NotificationOptions) {
+        w.shown.push(this);
+        Object.assign(this, { title, ...options });
+      }
+      close() {}
+    };
+  });
+  const state = await (await request.get("/api/state")).json();
+  const create = async (prompt: string) =>
+    (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: state.projects[0].id,
+          prompt,
+          requestId: prompt,
+        },
+      })
+    ).json();
+  const watched = await create("Notify watched session");
+  const background = await create("Notify background session");
+  const step = async (sessionId: string, data = {}) =>
+    expect(
+      (
+        await request.post("/api/test/review-step", {
+          headers,
+          data: { sessionId, ...data },
+        })
+      ).ok(),
+    ).toBe(true);
+  const shown = () =>
+    page.evaluate(() =>
+      (window as any).shown.map(({ title, body, tag }: any) => ({
+        title,
+        body,
+        tag,
+      })),
+    );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
+  const toggle = page.getByRole("checkbox", {
+    name: "Notify when a turn finishes, asks a question or stops",
+  });
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await page.getByRole("button", { name: "Close dialog", exact: true }).click();
+  await page
+    .getByRole("button", { name: watched.title, exact: true })
+    .first()
+    .click();
+
+  // A turn ending in another session notifies; history loaded earlier does not.
+  await step(background.id);
+  await expect.poll(shown).toEqual([
+    {
+      title: background.title,
+      body: "Turn finished",
+      tag: `turn:${background.id}`,
+    },
+  ]);
+
+  // The focused session ends quietly.
+  await step(watched.id, { output: "Watched turn done" });
+  await expect(
+    page.getByRole("article").filter({ hasText: "Watched turn done" }),
+  ).toBeVisible();
+  expect(await shown()).toHaveLength(1);
+
+  // With another application in front, the selected session notifies too.
+  await request.post(`/api/sessions/${watched.id}/messages`, {
+    headers,
+    data: { content: "Ask me first", mode: "build", requestId: "ask" },
+  });
+  await expect(page.locator(".status-pill .status-dot")).toHaveClass(/queued/);
+  await page.evaluate(() => {
+    (window as any).focused = false;
+    dispatchEvent(new Event("blur"));
+  });
+  await step(watched.id, { output: "Which option?", question: true });
+  await expect
+    .poll(async () => (await shown()).at(-1))
+    .toEqual({
+      title: watched.title,
+      body: "Agent has a question",
+      tag: `turn:${watched.id}`,
+    });
+
+  // With a second tab open, a turn end notifies in only one of them.
+  const other = await page.context().newPage();
+  await other.goto("/");
+  await expect(
+    other.getByRole("button", { name: watched.title, exact: true }).first(),
+  ).toBeVisible();
+  await other.evaluate(() => {
+    (window as any).focused = false;
+    dispatchEvent(new Event("blur"));
+  });
+  await request.post(`/api/sessions/${watched.id}/messages`, {
+    headers,
+    data: { content: "The first one", mode: "build", requestId: "answer" },
+  });
+  await expect(other.locator(".status-pill .status-dot")).toHaveClass(/queued/);
+  await step(watched.id, { output: "Answered" });
+  const finished = async () =>
+    [
+      ...(await shown()),
+      ...(await other.evaluate(() =>
+        (window as any).shown.map(({ body }: any) => ({ body })),
+      )),
+    ].filter(({ body }) => body === "Turn finished");
+  await expect.poll(async () => (await finished()).length).toBe(2);
+  await page.waitForTimeout(500);
+  expect(await finished()).toHaveLength(2);
+  await other.close();
+
+  // Clicking a notification opens its session.
+  await page.evaluate(() => (window as any).shown[0].onclick());
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
+    .toBe(background.id);
+});
+
+test("the workspace installs as an app, subscribes this device to push and opens linked sessions", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  // Headless browsers have no push service: this one hands out a fixed address.
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.Notification = class {
+      static permission = "granted";
+      static requestPermission = async () => "granted";
+      close() {}
+    };
+    let subscription: any = null;
+    (PushManager.prototype as any).subscribe = async (options: any) => {
+      return (subscription = {
+        endpoint: "https://fcm.googleapis.com/fcm/send/browser-test",
+        options,
+        toJSON: () => ({
+          endpoint: "https://fcm.googleapis.com/fcm/send/browser-test",
+          keys: { p256dh: "B" + "A".repeat(86), auth: "A".repeat(22) },
+        }),
+        unsubscribe: async () => !(subscription = null),
+      });
+    };
+    (PushManager.prototype as any).getSubscription = async () => subscription;
+  });
+  const manifest = await (await request.get("/manifest.webmanifest")).json();
+  expect(manifest).toMatchObject({ display: "standalone", start_url: "/" });
+  expect((await request.get(manifest.icons[0].src)).ok()).toBe(true);
+  // Installed on iOS, the page reaches the home indicator; only a covering
+  // viewport exposes the safe-area insets the layout keeps clear of.
+  expect(await (await request.get("/")).text()).toMatch(
+    /<meta\s+name="viewport"\s+content="[^"]*viewport-fit=cover/,
+  );
+
+  // A notification's address opens its session.
+  const state = await (await request.get("/api/state")).json();
+  const linked = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Linked from a notification",
+        requestId: "push-linked",
+      },
+    })
+  ).json();
+  await page.goto(`/?session=${linked.id}`);
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("selected-session")))
+    .toBe(linked.id);
+  expect(new URL(page.url()).search).toBe("");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        async () =>
+          (await navigator.serviceWorker.getRegistration())?.active?.scriptURL,
+      ),
+    )
+    .toMatch(/\/sw\.js$/);
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
+  const toggle = page.getByRole("checkbox", {
+    name: "Push to this device, even when the workspace is closed",
+  });
+  await expect(toggle).toBeEnabled();
+  // It turns on once this device subscribed.
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  const devices = page.getByRole("list", { name: "Push devices" });
+  await expect(
+    devices.getByText("This device", { exact: false }),
+  ).toBeVisible();
+  expect((await (await request.get("/api/push")).json()).devices).toHaveLength(
+    1,
+  );
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(devices).toBeHidden();
+  expect((await (await request.get("/api/push")).json()).devices).toEqual([]);
+});
+
+test("the workspace starts on plain HTTP where notifications are unavailable", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "isSecureContext", { value: false });
+    delete (Crypto.prototype as Partial<Crypto>).randomUUID;
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Notifications" }).click();
+  await expect(
+    page.getByRole("checkbox", {
+      name: "Notify when a turn finishes, asks a question or stops",
+    }),
+  ).toBeDisabled();
+  await expect(
+    page.getByText("They need HTTPS or localhost", { exact: false }),
+  ).toBeVisible();
+});
