@@ -330,3 +330,158 @@ test("a session header stays within the page at tablet widths", async ({
     ).toBeVisible();
   }
 });
+
+test("the session list scrollbar keeps clear of the rows' trailing buttons", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const sidebar = page.locator("aside.sidebar");
+  const nav = sidebar.locator("nav");
+  const add = nav.getByRole("button", { name: "New session in Garden" });
+  const toggle = sidebar.getByRole("button", { name: "Collapse sidebar" });
+  await expect(add).toBeVisible();
+  const right = async (l: typeof add) => {
+    const box = (await l.boundingBox())!;
+    return Math.round(box.x + box.width);
+  };
+  const scrolls = () => nav.evaluate((el) => el.scrollHeight > el.clientHeight);
+  // Both sidebar paddings: the wide one and the narrower one below 1100px.
+  for (const width of [1440, 1000]) {
+    // Unscrolled, the + lines up with the collapse button above it.
+    await page.setViewportSize({ width, height: 2000 });
+    await expect.poll(scrolls).toBe(false);
+    expect(await right(add)).toBe(await right(toggle));
+    // A window shorter than the list makes it scroll.
+    await page.setViewportSize({ width, height: 320 });
+    await expect.poll(scrolls).toBe(true);
+    const clearance = await nav.evaluate((el) => {
+      const scrollport =
+        el.getBoundingClientRect().left + el.clientLeft + el.clientWidth;
+      const trailing = Math.max(
+        ...[...el.querySelectorAll("button")].map(
+          (b) => b.getBoundingClientRect().right,
+        ),
+      );
+      return scrollport - trailing;
+    });
+    // An overlay scrollbar (macOS) draws inside the scrollport's edge, so the
+    // rows leave room for one there; a classic one sits outside it.
+    expect(clearance).toBeGreaterThanOrEqual(8);
+    expect(
+      await sidebar.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(0);
+  }
+});
+
+test("settings dialog scrollbars keep clear of controls without horizontal overflow", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.locator("dialog.settings-dialog");
+  await expect(dialog).toBeVisible();
+  const nav = dialog.locator(".settings-nav");
+  const panel = dialog.locator(".settings-panel");
+  const tabs = nav.locator('[role="tab"]');
+
+  const minClearance = (root: HTMLElement, selector: string) => {
+    const edge =
+      root.getBoundingClientRect().left + root.clientLeft + root.clientWidth;
+    const rects = [...root.querySelectorAll<HTMLElement>(selector)]
+      .filter((el) => el.getClientRects().length)
+      .map((el) => el.getBoundingClientRect().right);
+    return rects.length ? edge - Math.max(...rects) : Infinity;
+  };
+
+  let scrolledPanels = 0;
+  const count = await tabs.count();
+  for (let i = 0; i < count; i++) {
+    await tabs.nth(i).click();
+    const overflows = await panel.evaluate(
+      (el) => el.scrollHeight > el.clientHeight,
+    );
+    if (overflows) {
+      scrolledPanels++;
+      const clearance = await panel.evaluate(
+        minClearance,
+        "button, select, input, textarea, a[href], summary",
+      );
+      expect(clearance).toBeGreaterThanOrEqual(12);
+    }
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(0);
+  }
+  expect(scrolledPanels).toBeGreaterThan(0);
+
+  // A short window makes the category list scroll as well.
+  await page.setViewportSize({ width: 1280, height: 320 });
+  await expect
+    .poll(() => nav.evaluate((el) => el.scrollHeight > el.clientHeight))
+    .toBe(true);
+  const navClearance = await nav.evaluate(minClearance, '[role="tab"]');
+  expect(navClearance).toBeGreaterThanOrEqual(10);
+  const gapToPanel = await dialog.evaluate((el) => {
+    const panelLeft = el
+      .querySelector(".settings-panel")!
+      .getBoundingClientRect().left;
+    const maxTabRight = Math.max(
+      ...[
+        ...el.querySelectorAll<HTMLElement>('.settings-nav [role="tab"]'),
+      ].map((b) => b.getBoundingClientRect().right),
+    );
+    return panelLeft - maxTabRight;
+  });
+  expect(gapToPanel).toBeGreaterThan(0);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(0);
+});
+
+test("launcher results scrollbar keeps clear of rows without horizontal overflow", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const project = state.projects.find((p: any) => p.name === "Garden");
+  for (let i = 0; i < 8; i++) {
+    const res = await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: `Launcher scroll item ${i}`,
+        mode: "plan",
+        requestId: `launcher-scroll-${i}`,
+      },
+    });
+    expect(res.ok(), await res.text()).toBe(true);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 420 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Search or start" }).click();
+  const dialog = page.locator("dialog[open]");
+  const results = dialog.locator(".switch-results");
+  await expect(results).toBeVisible();
+  await expect
+    .poll(() => results.evaluate((el) => el.scrollHeight > el.clientHeight))
+    .toBe(true);
+
+  const clearance = await results.evaluate((el) => {
+    const edge =
+      el.getBoundingClientRect().left + el.clientLeft + el.clientWidth;
+    const trailing = Math.max(
+      ...[...el.querySelectorAll<HTMLElement>("button, kbd")]
+        .filter((node) => node.getClientRects().length)
+        .map((node) => node.getBoundingClientRect().right),
+    );
+    return edge - trailing;
+  });
+  expect(clearance).toBeGreaterThanOrEqual(12);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(0);
+});

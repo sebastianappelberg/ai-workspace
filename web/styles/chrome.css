@@ -121,7 +121,7 @@
 .file-picker-popover ul {
   list-style: none;
   margin: 0;
-  padding: 4px;
+  padding: 4px 12px 4px 4px;
   max-height: calc(10 * 30px + 8px);
   overflow-y: auto;
 }

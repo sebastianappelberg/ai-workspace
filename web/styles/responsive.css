@@ -22,6 +22,10 @@
     padding-left: 10px;
     padding-right: 10px;
   }
+  .sidebar nav {
+    margin-right: -10px;
+    padding-right: 10px;
+  }
   .model-name {
     display: none;
   }
@@ -162,6 +166,8 @@
      on: Safari otherwise scrolls the conversation behind it. */
   .sidebar nav {
     overscroll-behavior: contain;
+    margin-right: -16px;
+    padding-right: 16px;
   }
   .nav-open :is(.main, .conversation-scroll, .panel-content) {
     overflow: hidden;
@@ -286,6 +292,10 @@
   dialog {
     padding: 22px;
   }
+  .switch-results {
+    margin-right: -22px;
+    padding-right: 22px;
+  }
   .model-fields {
     flex-wrap: wrap;
   }
@@ -379,6 +389,7 @@
     width: auto;
     max-height: calc(100dvh - 80px);
     overflow-y: auto;
+    padding-right: 14px;
   }
   .panel-tabs {
     padding: 6px 0;

@@ -381,7 +381,7 @@
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 6px 13px;
+  padding: 6px 18px 6px 13px;
   cursor: default;
 }
 .activity-entry > summary {
@@ -443,8 +443,8 @@
   color: var(--faint);
 }
 .activity-entry pre {
-  margin: 0 13px 8px 79px;
-  padding: 8px 10px;
+  margin: 0 18px 8px 79px;
+  padding: 8px 14px 8px 10px;
   max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
@@ -826,6 +826,7 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   line-height: 1.5;
+  padding-right: 12px;
 }
 .inline-notice button {
   font-size: 10px;

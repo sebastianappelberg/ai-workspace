@@ -139,7 +139,7 @@ dialog .inline + details {
   justify-content: space-between;
   gap: 10px;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 16px 0 10px;
   font-size: 12px;
   cursor: pointer;
 }
@@ -284,6 +284,8 @@ dialog .inline + details {
   margin-top: 16px;
   max-height: 55dvh;
   overflow: auto;
+  margin-right: -29px;
+  padding-right: 29px;
 }
 .switch-results > button {
   width: 100%;

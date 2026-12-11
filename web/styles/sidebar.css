@@ -254,6 +254,15 @@ button.inbox-button.selected {
 .sidebar nav {
   overflow: auto;
   flex: 1;
+  /* The list scrolls in the sidebar's right padding (matched wherever that
+     changes), so its scrollbar, an overlay one included, never sits on the
+     rows' trailing + and fold toggles, which still line up with the heading. */
+  margin-right: -16px;
+  padding-right: 16px;
+}
+.sidebar.collapsed nav {
+  margin-right: -10px;
+  padding-right: 10px;
 }
 .project-group {
   margin-bottom: 26px;

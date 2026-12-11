@@ -518,6 +518,8 @@ div.archived-bar {
   border-top: 1px solid var(--line);
   overflow: auto;
   overflow-wrap: anywhere;
+  margin-right: -13px;
+  padding-right: 13px;
 }
 .stopped-delivery-details p {
   margin: 0;
@@ -545,7 +547,7 @@ div.archived-bar {
 .composer textarea {
   display: block;
   border: 0;
-  padding: 0;
+  padding: 0 12px 0 0;
   max-height: 230px;
   overflow-y: auto;
   resize: none;
