@@ -1,0 +1,293 @@
+.main {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  position: relative;
+}
+.overview {
+  max-width: 1060px;
+  margin: auto;
+  padding: 48px 58px;
+}
+/* The centered overview and project pages scroll in .main; keeping the
+   scrollbar's space when it is absent stops the column shifting sideways as
+   a tab's content grows past the window. Sessions scroll in their own panels,
+   so their pages reserve nothing. */
+.main:has(> .overview) {
+  scrollbar-gutter: stable;
+}
+.overview-header {
+  margin-bottom: 32px;
+}
+.overview-title {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--faint);
+  font-weight: 600;
+  margin-bottom: 16px;
+}
+.overview-header h1 {
+  flex: 1;
+  min-width: 0;
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: -0.8px;
+  margin: 0;
+}
+.overview-header .primary {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 11px 16px;
+  font-size: 13px;
+  gap: 8px;
+}
+.overview .primary .ui-icon,
+.section-title button .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 17px;
+}
+.section-title h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.section-title button {
+  font-size: 12px;
+  padding: 6px 10px;
+  gap: 6px;
+}
+.projects {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.section-title,
+.projects > .empty {
+  grid-column: 1/-1;
+}
+.projects > .empty {
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  padding: 44px 26px;
+}
+.project-card {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 21px;
+}
+.project-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 11px;
+}
+.project-card header > div {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+/* The name gives way on its own, so a long one never clips the health dot. */
+.project-card h3 {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+}
+.project-card .project-icon {
+  flex-shrink: 0;
+}
+.project-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+}
+.project-card header button {
+  border: 0;
+  padding: 0;
+  background: none;
+}
+.project-card > p {
+  color: var(--faint);
+  font-size: 11px;
+  margin: 13px 0 23px;
+  overflow-wrap: anywhere;
+}
+/* The card's name stretches over the card: all of it opens the project. */
+.project-card {
+  position: relative;
+}
+.project-card h3 button.project-card-open {
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-card-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+}
+.project-card-open:focus-visible {
+  outline: none;
+}
+.project-card:has(.project-card-open:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (hover: hover) {
+  .project-card:has(.project-card-open:hover) {
+    border-color: var(--line-strong);
+  }
+}
+.project-card header > .ui-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--faint);
+  flex-shrink: 0;
+}
+.project-card > p.project-card-summary {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: -12px;
+}
+/* Starting a session stays its own button above the stretched name. */
+.project-card .project-start {
+  position: relative;
+  z-index: 1;
+}
+.project-start {
+  font-size: 11px;
+  margin-top: 16px;
+  padding: 9px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  width: 100%;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  color: var(--muted);
+}
+.notice {
+  background: var(--warn-soft);
+  border: 1px solid var(--line);
+  padding: 16px 20px;
+  border-radius: 8px;
+  font-size: 12px;
+  margin-bottom: 24px;
+  color: var(--ink);
+}
+.notice strong {
+  font-size: 12px;
+}
+.notice p {
+  margin: 6px 0 0;
+}
+.attention {
+  margin-bottom: 37px;
+}
+.attention h2 {
+  font-size: 14px;
+}
+.attention h2 > span {
+  font-size: 11px;
+  margin-left: 9px;
+  color: var(--faint);
+}
+.attention > button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  text-align: left;
+  padding: 15px 16px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+.attention > button > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.attention small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.attention .status-label {
+  flex-shrink: 0;
+}
+/* Phones show the status under the title instead of beside it. */
+.attention small > span {
+  display: none;
+}
+.status-label {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 11px;
+}
+.error-banner {
+  padding: 12px 20px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+}
+.error-banner button {
+  margin-left: auto;
+  border: 0;
+  background: none;
+}
+.error-text {
+  color: var(--danger);
+  font-size: 12px;
+}
+.empty {
+  padding: 50px 26px;
+  text-align: center;
+  color: var(--faint);
+}
+.empty h3 {
+  font-weight: 500;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.empty p {
+  font-size: 12px;
+  line-height: 1.7;
+  max-width: 300px;
+  margin: 0 auto 22px;
+}
+.empty button {
+  font-size: 12px;
+}
+.loading {
+  padding: 60px;
+  font-size: 13px;
+  color: var(--muted);
+}

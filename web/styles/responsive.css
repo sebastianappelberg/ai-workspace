@@ -1,0 +1,427 @@
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (min-width: 1600px) {
+  .conversation-scroll {
+    padding: 40px 60px;
+  }
+  .composer,
+  .archived-bar {
+    margin: 0 48px max(32px, env(safe-area-inset-bottom));
+  }
+  .support {
+    padding-right: 32px;
+    padding-left: 20px;
+  }
+}
+@media (max-width: 1100px) {
+  .sidebar {
+    width: 205px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .model-name {
+    display: none;
+  }
+  .session-header {
+    padding: 0 20px;
+  }
+  .conversation-scroll {
+    padding: 25px 22px;
+  }
+  .composer,
+  .archived-bar {
+    margin: 0 16px max(16px, env(safe-area-inset-bottom));
+  }
+  .support {
+    padding: 0 12px max(12px, env(safe-area-inset-bottom)) 3px;
+  }
+  .panel-tabs button {
+    font-size: 9px;
+    padding: 6px;
+  }
+  .overview {
+    padding: 36px 35px;
+  }
+  .projects {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 850px) {
+  .sidebar {
+    width: 180px;
+  }
+  .workbench-body {
+    display: flex !important;
+  }
+  .conversation,
+  .support {
+    display: none;
+    flex: 1;
+  }
+  .conversation.mobile-active,
+  .support.mobile-active {
+    display: flex;
+  }
+  .resize {
+    display: none;
+  }
+  /* One row of views replaces the panel's own tabs: Conversation stays at
+     the start while the panel tabs scroll beside it. */
+  .mobile-tabs {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 4px 14px;
+    gap: 4px;
+  }
+  .mobile-tabs > [role="tablist"] {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    gap: 2px;
+  }
+  .mobile-panel-tabs {
+    position: relative;
+    display: flex;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-left: 1px solid var(--line);
+    padding-left: 4px;
+    margin-left: 2px;
+  }
+  .mobile-panel-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .mobile-tabs button {
+    flex-shrink: 0;
+    background: none;
+    border: 0;
+    padding: 6px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .mobile-tabs button[aria-selected="true"] {
+    background: var(--surface-selected);
+    color: var(--ink);
+  }
+  .panel-tabs {
+    display: none;
+  }
+  .support {
+    padding: 10px 16px max(16px, env(safe-area-inset-bottom));
+  }
+  .session-tools {
+    gap: 5px;
+  }
+  .session-model {
+    flex-wrap: wrap;
+  }
+  .session-model-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .mode-toggle kbd {
+    display: none;
+  }
+  /* The sidebar becomes a drawer that slides in from the header menu. */
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    width: min(300px, 85vw);
+    padding: 20px 16px max(16px, env(safe-area-inset-bottom));
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform 0.2s ease,
+      box-shadow 0.2s ease,
+      visibility 0s linear 0.2s;
+  }
+  .sidebar.open {
+    transform: none;
+    visibility: visible;
+    box-shadow: 0 0 40px var(--shadow);
+    transition:
+      transform 0.2s ease,
+      box-shadow 0.2s ease;
+  }
+  .sidebar:focus {
+    outline: none;
+  }
+  /* Only the session list scrolls in the drawer, and never hands the scroll
+     on: Safari otherwise scrolls the conversation behind it. */
+  .sidebar nav {
+    overscroll-behavior: contain;
+  }
+  .nav-open :is(.main, .conversation-scroll, .panel-content) {
+    overflow: hidden;
+  }
+  /* A swipe moves the drawer with the finger until it settles. */
+  .sidebar.dragging {
+    visibility: visible;
+    box-shadow: 0 0 40px var(--shadow);
+    transition: none;
+  }
+  /* The backdrop fades with the drawer and, during a swipe, follows it. */
+  .nav-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: var(--overlay);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    touch-action: none;
+    transition:
+      opacity 0.2s ease,
+      visibility 0s linear 0.2s;
+  }
+  .nav-backdrop.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.2s ease;
+  }
+  .nav-backdrop.dragging {
+    visibility: visible;
+    transition: none;
+  }
+  button.nav-toggle {
+    display: inline-flex;
+    flex-shrink: 0;
+    margin-left: -6px;
+    border: 0;
+    background: none;
+  }
+  .sidebar kbd {
+    display: none;
+  }
+  .overview {
+    padding: 16px 16px 42px;
+  }
+  .overview-title {
+    gap: 10px;
+  }
+  .overview-header h1 {
+    font-size: 22px;
+  }
+  .overview-header .primary {
+    padding: 9px 12px;
+  }
+  /* Phones that report a fine pointer still have no keyboard to press. */
+  .overview-header .keyboard-hint {
+    display: none;
+  }
+  .merge-target {
+    display: none;
+  }
+  .conversation-scroll {
+    padding: 16px 20px 25px;
+  }
+  /* Phones read the conversation larger than the dense desktop layout. */
+  .message-content {
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  .message-content h1 {
+    font-size: 17px;
+  }
+  .message-content h2 {
+    font-size: 16px;
+  }
+  .message-content h3 {
+    font-size: 15px;
+  }
+  .message-content code {
+    font-size: 13px;
+  }
+  .message-content pre,
+  .message-content pre code,
+  .message-content td,
+  .message-content th {
+    font-size: 12.5px;
+  }
+  .message-label {
+    font-size: 11px;
+  }
+  .message.system {
+    font-size: 13px;
+  }
+  .message-attachments,
+  .message-artifacts button,
+  .message-label .origin-link {
+    font-size: 11px;
+  }
+  .agent-progress,
+  .agent-progress .text-button {
+    font-size: 12px;
+  }
+  /* Nothing on a phone is smaller than 10px. */
+  .message-label small,
+  .composer-footer span,
+  .artifact-list small,
+  .artifact-group-name,
+  .activity-kind,
+  .activity-entry time,
+  .checkpoints small,
+  .panel-tabs > div button {
+    font-size: 10px;
+  }
+  .composer-footer > div:first-child > span {
+    display: none;
+  }
+  .status-label {
+    display: none;
+  }
+  dialog {
+    padding: 22px;
+  }
+  .model-fields {
+    flex-wrap: wrap;
+  }
+  .settings-form .model-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .model-fields > label {
+    width: 100%;
+    margin: 10px 0 0;
+  }
+  .session-model .model-fields > label {
+    width: auto;
+  }
+  .overview .notice code {
+    font-size: 10px;
+  }
+  .attention > button {
+    padding: 12px;
+  }
+  .attention small > span {
+    display: inline;
+  }
+  .attention > button > .ui-icon {
+    margin-left: auto;
+  }
+  .brand:hover {
+    background: none;
+  }
+}
+/* Single-pane and short screens gather the secondary header controls in the
+   session menu and show the status dot beside the title, so the header never
+   overflows beside the sidebar. */
+@media (max-width: 850px), (max-height: 500px) {
+  .session-heading {
+    flex: 1;
+  }
+  .session-heading h1 {
+    max-width: none;
+  }
+  .heading-status {
+    display: flex;
+  }
+  .session-tools > .status-pill,
+  .session-tools > .model-button,
+  .session-tools > .settings-button,
+  .delivery-actions > .review-menu {
+    display: none;
+  }
+  .session-tools .session-menu {
+    display: block;
+  }
+}
+/* Phones, upright or on their side, keep the session header to one compact
+   row and span the session menu across the screen width. */
+@media (max-width: 600px), (max-height: 500px) {
+  .session-header {
+    position: relative;
+    height: auto;
+    padding: 6px 14px;
+    gap: 8px;
+  }
+  .breadcrumb {
+    margin-bottom: 2px;
+  }
+  .session-heading h1 {
+    font-size: 13px;
+  }
+  .session-tools {
+    gap: 4px;
+  }
+  .session-tools > button,
+  .delivery-actions > button,
+  .session-tools .menu > summary {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 10px;
+  }
+  .session-tools > button.icon-only,
+  .session-tools .session-menu > summary {
+    width: 26px;
+    padding: 0;
+  }
+  /* Anchor the session menu to the header so it spans the screen width. */
+  .session-tools .menu {
+    position: static;
+  }
+  .session-tools .menu-popover {
+    left: 14px;
+    right: 14px;
+    width: auto;
+    max-height: calc(100dvh - 80px);
+    overflow-y: auto;
+  }
+  .panel-tabs {
+    padding: 6px 0;
+  }
+  .panel-toolbar {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .conversation-scroll {
+    padding-top: 16px;
+  }
+}
+/* Phone controls are sized for a fingertip rather than a pointer. */
+@media (max-width: 600px) and (pointer: coarse),
+  (max-height: 500px) and (pointer: coarse) {
+  .session-tools > button,
+  .delivery-actions > button,
+  .session-tools .menu > summary {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+  .session-tools > button.icon-only,
+  .session-tools .session-menu > summary {
+    width: 32px;
+    padding: 0;
+  }
+  .mobile-tabs button,
+  .panel-tabs > div button {
+    min-height: 34px;
+    padding: 6px 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse,
+  .streaming-dot {
+    animation: none;
+  }
+  .sidebar,
+  .sidebar.open,
+  .nav-backdrop,
+  .nav-backdrop.open,
+  .checkbox input::before {
+    transition: none;
+  }
+}

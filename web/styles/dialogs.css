@@ -1,0 +1,459 @@
+dialog {
+  width: 620px;
+  max-width: calc(100vw - 30px);
+  max-height: 90dvh;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 26px 29px;
+  color: var(--ink);
+  box-shadow: 0 20px 70px var(--shadow);
+  background: var(--surface);
+}
+/* A dialog holds focus itself only until a field takes it; that needs no ring. */
+dialog:focus {
+  outline: none;
+}
+dialog::backdrop {
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
+}
+dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
+dialog h2 {
+  font-size: 19px;
+  font-weight: 600;
+  margin: 0;
+}
+dialog > header button {
+  border: 0;
+  background: none;
+  font-size: 21px;
+  padding: 0 3px;
+}
+dialog p {
+  font-size: 12px;
+  line-height: 1.7;
+}
+dialog input,
+dialog select,
+dialog textarea {
+  font-size: 12px;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 24px;
+}
+.dialog-actions button {
+  font-size: 12px;
+}
+.hint {
+  font-size: 11px;
+  color: var(--faint);
+  line-height: 1.7;
+}
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 400;
+}
+/* Drawn here rather than with accent-color: iOS always draws a light check on
+   the accent fill, which disappears on the light accent of dark themes. */
+.checkbox input {
+  appearance: none;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.checkbox input::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: var(--on-accent);
+  clip-path: polygon(14% 44%, 0 59%, 38% 96%, 100% 22%, 85% 8%, 37% 66%);
+  transform: scale(0);
+  transition: transform 0.1s;
+}
+.checkbox input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.checkbox input:checked::before {
+  transform: scale(1);
+}
+.checkbox input:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.inline {
+  display: flex;
+  gap: 8px;
+}
+.inline button {
+  white-space: nowrap;
+  font-size: 11px;
+}
+dialog .inline + details {
+  margin-top: 16px;
+}
+.repository {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  padding: 8px 0;
+}
+.repository button {
+  border: 0;
+  background: none;
+  font-size: 17px;
+}
+.repository-picker {
+  list-style: none;
+  margin: 8px 0 16px;
+  padding: 0;
+  /* Five rows at a fixed height: loading, filtering and empty never resize the dialog. */
+  height: calc(5 * 34px + 2px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.repository-picker li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.repository-picker li.active {
+  background: var(--surface-hover);
+}
+.repository-picker li > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.repository-picker li > span small {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.repository-picker em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.repository-picker li > small {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+.repository-picker li > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.repository-picker .repository-picker-note {
+  height: 100%;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  color: var(--faint);
+  cursor: default;
+}
+.code-input {
+  font: 11px var(--mono);
+}
+.document-edit {
+  margin: 15px 0;
+}
+.document-edit button {
+  font-size: 10px;
+}
+.settings-section + .settings-section {
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 22px;
+}
+.settings-section h3 {
+  margin-bottom: 4px;
+}
+.settings-section h3 + p {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.settings-form label {
+  font-size: 12px;
+}
+.settings-section > label:first-of-type {
+  margin-top: 14px;
+}
+.settings-group {
+  margin-top: 20px;
+}
+.settings-group h4 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.settings-group label {
+  margin: 10px 0 0;
+}
+.settings-form .model-fields {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr) 110px;
+}
+.settings-form .capacity {
+  margin-top: 20px;
+}
+.settings-form .capacity input {
+  display: block;
+  width: 130px;
+}
+.settings-form button {
+  font-size: 12px;
+}
+.github-settings h3 + p {
+  margin-bottom: 12px;
+}
+/* A one-time code under its label, with the page to enter it level with it. */
+.github-authorization {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+}
+.github-authorization label {
+  margin: 0;
+  font-size: 12px;
+}
+.github-code {
+  display: block;
+  width: 13ch;
+  height: 36px;
+  margin-top: 6px;
+  padding: 0 10px;
+  font-family: var(--mono);
+  font-size: 15px;
+  letter-spacing: 0.05em;
+  text-align: center;
+  cursor: text;
+}
+.github-authorization a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  font-size: 12px;
+}
+.github-authorization a .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.switch-results {
+  margin-top: 16px;
+  max-height: 55dvh;
+  overflow: auto;
+}
+.switch-results > button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  margin-top: 6px;
+  border: 0;
+  font-size: 12px;
+  padding: 12px;
+}
+.switch-results small {
+  display: block;
+  color: var(--faint);
+  margin-top: 5px;
+  font-size: 10px;
+}
+.switch-results [aria-selected="true"] {
+  background: var(--surface-selected);
+  border-color: var(--line-strong);
+}
+.switch-results kbd {
+  margin-left: auto;
+}
+.switch-archived {
+  margin-top: 12px;
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.switch-archived:hover {
+  background: none;
+  text-decoration: underline;
+}
+/* The launcher's box grows with the work being described. */
+.launcher-input {
+  resize: none;
+  max-height: 30dvh;
+  overflow: auto;
+  font-size: 13px;
+}
+/* Keep focused fields readable without Safari zooming the viewport. Include
+   tablets and touch laptops regardless of their current viewport width, and
+   override compact toolbar and dialog field styles as well. */
+@media (any-pointer: coarse) {
+  :root :is(input, select, textarea) {
+    font-size: 16px !important;
+  }
+  .composer-preview {
+    font-size: 16px;
+  }
+}
+/* Devices without a mouse or trackpad usually have no keyboard either. */
+@media not all and (any-pointer: fine) {
+  .sidebar kbd,
+  .mode-toggle kbd,
+  .switch-results kbd:not(.busy),
+  .keyboard-hint {
+    display: none;
+  }
+}
+.launcher-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 11px;
+}
+.launcher-options .select {
+  max-width: 45%;
+}
+.launcher-options .select > select {
+  width: auto;
+  max-width: 100%;
+  padding: 5px 24px 5px 9px;
+  font-size: 11px;
+}
+.launcher-options .select > .ui-icon {
+  right: 7px;
+  width: 12px;
+  height: 12px;
+}
+.launcher-options .mode-toggle,
+.model-summary {
+  font-size: 11px;
+  padding: 5px 9px;
+}
+.model-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  background: transparent;
+}
+.model-summary .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.launcher-options + .model-fields {
+  margin-top: 12px;
+}
+/* A phone's new session: the project in the header, the message box below. */
+.new-session-repository {
+  display: block;
+  max-width: 260px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.new-session-hint {
+  margin: 0 0 16px;
+}
+/* A long draft gives up its own height before Start leaves the screen: the
+   keyboard shrinks the visible area without changing 100dvh. */
+.new-session .composer,
+.new-session .composer-input {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.new-session .composer textarea {
+  max-height: 40dvh;
+  min-height: 1.8em;
+}
+.new-session .composer-footer {
+  flex-shrink: 0;
+}
+.new-session .composer-footer > div:first-child .model-summary {
+  border: 1px solid var(--line);
+  font-size: 11px;
+  padding: 5px 7px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.new-session .model-summary .ui-icon {
+  flex-shrink: 0;
+}
+.new-session .composer-footer > div:first-child {
+  min-width: 0;
+}
+.switch-results .start-row q {
+  quotes: "“" "”";
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  margin-top: 3px;
+}
+.dialog-actions .archive-project {
+  margin-right: auto;
+}
+.archived-projects {
+  grid-column: 1 / -1;
+}
+.archived-project {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.archived-project button {
+  font-size: 11px;
+  padding: 5px 8px;
+}

@@ -1,0 +1,257 @@
+/* DM Sans and Manrope are self-hosted from @fontsource-variable (web/main.tsx). */
+:root {
+  font-family: "DM Sans Variable", "DM Sans", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  font-synthesis: none;
+  /* iOS keeps our type sizes in landscape instead of inflating them. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --display: "Manrope Variable", Manrope, system-ui, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button,
+a,
+input,
+select,
+textarea {
+  outline-offset: 4px;
+}
+button:focus-visible,
+a:focus-visible,
+input:is([type="checkbox"], [type="radio"], [type="color"]):focus-visible {
+  outline: 2px solid var(--accent);
+}
+/* Rows and tabs packed into a scrolling list or strip ring focus inside their
+   own edge: outside it, the ring is clipped and runs into their neighbours. */
+.sidebar nav button:focus-visible,
+.panel-tabs button:focus-visible,
+.mobile-tabs button:focus-visible {
+  outline-width: 1.5px;
+  outline-offset: -1.5px;
+}
+/* Fields show focus in their own border with a soft ring, not an outline. */
+input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+button {
+  cursor: pointer;
+  color: inherit;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 7px;
+  padding: 8px 12px;
+  transition: background 0.12s;
+}
+/* Touch screens keep :hover after a tap, so hover styles need a real pointer. */
+@media (hover: hover) {
+  button:hover {
+    background: var(--surface-hover);
+  }
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+/* A tap still shows feedback while the finger is down. */
+@media (hover: none) {
+  button:active:not(:disabled),
+  .menu > summary:active,
+  .preview-actions > summary:active {
+    background: var(--surface-hover);
+  }
+  .primary:active:not(:disabled),
+  .delivery-actions > button.merge-main:active:not(:disabled) {
+    background: var(--accent-hover);
+  }
+}
+.ui-icon {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 6px;
+}
+button:has(> .ui-icon),
+a:has(> .ui-icon) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+/* List rows read from the left even when their trailing hint or label is
+   hidden, which would otherwise leave the icon rule above centering them.
+   Each selector outranks button:has(> .ui-icon). */
+.attention > button,
+button.new-button,
+button.project-start,
+.switch-results > button,
+button.session-link,
+button.project-session {
+  justify-content: flex-start;
+}
+.sidebar-toggle .ui-icon {
+  width: 22px;
+  height: 22px;
+}
+.ui-icon.illustration-icon {
+  width: 48px;
+  height: 48px;
+}
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mode-toggle[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.mode-toggle kbd {
+  font-size: 10px;
+  padding: 2px 4px;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+input,
+select,
+textarea {
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  border-radius: 7px;
+  padding: 10px 12px;
+  color: var(--ink);
+  width: 100%;
+}
+textarea {
+  resize: vertical;
+  line-height: 1.6;
+}
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  margin: 16px 0 7px;
+}
+label input,
+label textarea,
+label .select {
+  margin-top: 7px;
+}
+/* Select draws its own chevron; platform arrows sit at different insets. */
+.select {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.select > select {
+  appearance: none;
+  padding-right: 34px;
+  text-overflow: ellipsis;
+}
+.select > .ui-icon {
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  width: 16px;
+  height: 16px;
+  translate: 0 -50%;
+  color: var(--muted);
+  pointer-events: none;
+}
+.select > select:disabled + .ui-icon {
+  opacity: 0.45;
+}
+h1,
+h2,
+h3,
+p {
+  margin-top: 0;
+}
+h1,
+h2,
+h3 {
+  font-family: var(--display);
+}
+h2 {
+  font-size: 17px;
+}
+h3 {
+  font-size: 15px;
+}
+kbd {
+  font: 11px var(--mono);
+  color: var(--faint);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 5px;
+}
+code,
+pre {
+  font-family: var(--mono);
+}
+pre {
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+details {
+  border-top: 1px solid var(--line);
+  padding: 16px 0;
+}
+summary {
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style-position: inside;
+}
+details[open] > summary {
+  margin-bottom: 15px;
+}
+.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 500;
+}
+@media (hover: hover) {
+  .primary:hover {
+    background: var(--accent-hover);
+  }
+}

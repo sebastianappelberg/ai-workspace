@@ -1,0 +1,662 @@
+.workbench {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.session-header {
+  height: 68px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 28px;
+  background: var(--bg);
+  gap: 20px;
+}
+.breadcrumb {
+  font-size: 10px;
+  color: var(--faint);
+  display: block;
+  margin-bottom: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-heading {
+  min-width: 0;
+}
+.breadcrumb .parent-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--muted);
+}
+.breadcrumb .parent-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+.session-heading h1 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40vw;
+}
+.session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+/* Compact screens show the status beside the title and gather the less used
+   controls in the session menu; wider ones show the pill and every control. */
+.heading-status,
+.session-tools .session-menu {
+  display: none;
+}
+.menu-popover .session-menu-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  color: var(--ink);
+  text-transform: capitalize;
+}
+.session-tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+/* Every header control shares one height, type size, and chip shape; only
+   Merge to main is filled, as the primary action. */
+.session-tools > button,
+.delivery-actions > button,
+.session-tools .menu > summary,
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+}
+@media (hover: hover) {
+  .session-tools > button:hover:not(:disabled),
+  .session-tools .menu > summary:hover {
+    background: var(--surface-hover);
+  }
+}
+.session-tools .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.session-tools > button.icon-only {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.session-tools > button.icon-only .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.session-tools .session-menu > summary {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.session-tools .session-menu > summary .ui-icon {
+  width: 16px;
+  height: 16px;
+}
+.delivery-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.session-tools .menu > summary {
+  cursor: pointer;
+  padding-right: 7px;
+}
+.session-tools .menu-popover {
+  width: 260px;
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+}
+.session-tools .menu-popover button {
+  font-size: 11px;
+  color: var(--ink);
+  padding: 7px 10px;
+}
+.delivery-actions > button.merge-main {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+@media (hover: hover) {
+  .delivery-actions > button.merge-main:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+}
+.model-name {
+  color: var(--faint);
+  padding-left: 2px;
+}
+.status-pill {
+  gap: 6px;
+  border-color: var(--line-strong);
+  border-radius: 14px;
+  color: var(--muted);
+  background: var(--surface-selected);
+  text-transform: capitalize;
+}
+.session-model {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  padding: 12px 25px;
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--line);
+}
+.session-model .model-fields {
+  flex: 1;
+}
+.session-model-groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
+  width: 100%;
+}
+.model-group h4 {
+  margin: 0 0 6px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.launcher-models {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.launcher-options + .launcher-models {
+  margin-top: 12px;
+}
+.session-model label {
+  margin: 0;
+  font-size: 10px;
+}
+.session-model button {
+  font-size: 11px;
+}
+.model-fields {
+  display: flex;
+  gap: 12px;
+}
+.model-fields > label:nth-child(2) {
+  flex: 1;
+}
+.model-fields input,
+.model-fields select {
+  font-size: 12px;
+}
+.workbench-body {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.conversation {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.conversation-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 29px 32px 30px;
+  scroll-behavior: auto;
+}
+/* Sending on a phone hands focus here, which is not a place to type. */
+.conversation-scroll:focus {
+  outline: none;
+}
+.message {
+  margin-bottom: 29px;
+}
+.message-label {
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  color: var(--faint);
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+.message-label > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.message-label small {
+  font-size: 9px;
+  color: var(--faint);
+}
+.message.user .message-label {
+  color: var(--ink);
+}
+/* The owner's own messages sit in a soft block; Workspace and report-back
+   messages arrive as user turns but are agent output. */
+.message.own {
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+/* A parent's report: one compact row per sub-session outcome. */
+.sub-session-reports {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.message-content .sub-session-reports {
+  padding-left: 0;
+}
+.sub-session-reports button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  color: var(--ink);
+  text-align: left;
+}
+.sub-session-reports button strong {
+  min-width: 0;
+}
+.sub-session-reports button:hover strong {
+  text-decoration: underline;
+}
+.sub-session-reports .report-outcome {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.message-content .sub-session-reports p {
+  margin: 2px 0 0 15px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.message.system {
+  font-size: 12px;
+  color: var(--faint);
+}
+.message-content {
+  font-size: 13px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.message-content p {
+  margin-bottom: 13px;
+}
+.message-content p:last-child {
+  margin: 0;
+}
+.message-content h1,
+.message-content h2,
+.message-content h3 {
+  font-size: 14px;
+}
+.message-content ul,
+.message-content ol {
+  padding-left: 22px;
+}
+.message-content blockquote {
+  margin: 0 0 13px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--muted);
+}
+.message-content blockquote:last-child {
+  margin-bottom: 0;
+}
+.message-content img {
+  max-width: 100%;
+  height: auto;
+}
+.message-content pre {
+  padding: 13px;
+  background: var(--surface-muted);
+  border-radius: 7px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.message-content code {
+  font-size: 11px;
+}
+/* Wide tables scroll inside their own strip instead of scrolling the
+   conversation or breaking words mid-letter. */
+.markdown-table {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: 13px;
+}
+.markdown-table:last-child {
+  margin-bottom: 0;
+}
+.message-content table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.message-content td,
+.message-content th {
+  border: 1px solid var(--line);
+  padding: 6px;
+  font-size: 11px;
+  overflow-wrap: break-word;
+}
+.message-attachments {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 10px;
+}
+.message-attachments span {
+  background: var(--surface-muted);
+  border-radius: 4px;
+  padding: 5px 7px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.message-artifacts {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.message-artifacts button {
+  font-size: 10px;
+  border-color: transparent;
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 5px 7px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.agent-progress {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-size: 11px;
+  color: var(--faint);
+  margin: 22px 0;
+}
+.agent-progress > span:not(.pulse) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pulse,
+.streaming-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 2s infinite;
+}
+.composer {
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: var(--surface);
+  margin: 0 24px max(24px, env(safe-area-inset-bottom));
+  padding: 15px;
+  box-shadow: 0 2px 5px color-mix(in srgb, var(--shadow) 30%, transparent);
+}
+.stop-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.archived-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  margin: 0 24px max(24px, env(safe-area-inset-bottom));
+  padding: 12px 15px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 11px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.archived-bar button {
+  font-size: 11px;
+  padding: 6px 9px;
+}
+/* It sits on the message box, which keeps the margin below them. */
+div.archived-bar {
+  margin-bottom: 8px;
+}
+/* A stopped delivery sits on the message box, like the archived bar. */
+.stopped-delivery {
+  margin: 0 24px 8px;
+  padding: 11px 13px 11px 15px;
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--danger);
+  border-radius: 11px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.stopped-delivery-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.stopped-delivery-reason {
+  flex: 1;
+  min-width: 0;
+}
+.stopped-delivery-reason strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink);
+  font-weight: 500;
+}
+/* A long error stays two lines here; Details shows all of it. */
+.stopped-delivery-reason span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.stopped-delivery-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.stopped-delivery-actions button {
+  font-size: 11px;
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+.stopped-delivery-details {
+  max-height: 30vh;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.stopped-delivery-details p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.stopped-delivery-details ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+@media (max-width: 600px) {
+  .stopped-delivery {
+    margin: 0 16px 8px;
+  }
+  .stopped-delivery-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 9px;
+  }
+  .stopped-delivery-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+/* The message starts at one line; the composer grows it with the draft. */
+.composer textarea {
+  display: block;
+  border: 0;
+  padding: 0;
+  max-height: 230px;
+  overflow-y: auto;
+  resize: none;
+  font-size: 12px;
+  background: none;
+  line-height: 1.8;
+}
+.composer textarea:focus {
+  outline: none;
+  box-shadow: none;
+}
+.composer textarea::placeholder {
+  color: var(--faint);
+}
+.composer-footer,
+.composer-footer > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.composer-footer {
+  justify-content: space-between;
+  margin-top: 12px;
+}
+.composer-footer span {
+  font-size: 9px;
+  color: var(--faint);
+}
+.composer-footer button {
+  font-size: 11px;
+  padding: 6px 9px;
+}
+.composer-footer > div:first-child button {
+  border: 0;
+  font-size: 20px;
+  padding: 0 5px;
+  color: var(--muted);
+}
+.composer-footer > div:first-child .mode-toggle {
+  padding: 5px 7px;
+  font-size: 11px;
+}
+.composer-footer .send {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.composer-footer .send span {
+  font-size: 14px;
+  color: var(--on-accent);
+}
+.attachment-list {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+@media (max-width: 600px) {
+  .composer textarea {
+    max-height: 70px;
+  }
+  /* Away from the message, the phone composer is one line beside its main
+     button, leaving the conversation room. */
+  .composer.collapsed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 8px;
+    padding: 8px 8px 8px 14px;
+  }
+  .composer.collapsed .attachment-list {
+    flex-basis: 100%;
+  }
+  .composer.collapsed .composer-input {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  .composer.collapsed textarea {
+    overflow: hidden;
+    color: transparent;
+  }
+  .composer.collapsed textarea::placeholder {
+    color: transparent;
+  }
+  .composer-preview {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    line-height: 1.8;
+    pointer-events: none;
+  }
+  .composer-placeholder {
+    color: var(--faint);
+  }
+  .composer.collapsed .composer-footer {
+    margin-top: 0;
+  }
+  .composer.collapsed .composer-footer > div:first-child,
+  .composer.collapsed .send:disabled {
+    display: none;
+  }
+}
+.attachment-list button {
+  font-size: 10px;
+  padding: 4px 6px;
+  background: var(--surface-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}

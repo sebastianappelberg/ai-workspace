@@ -1,0 +1,521 @@
+/* A project's Operations section. */
+.operations {
+  display: grid;
+  gap: 18px;
+}
+.operations h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+/* A wrapper that groups sections, to show or hide them together, leaves them
+   in the page's grid, so they keep its gap: grouping never crowds them. */
+.operations > div:not([hidden]) {
+  display: contents;
+}
+.operations-banner {
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-soft);
+}
+.operations-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.operations-list > li {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+}
+.operations-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.operations-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.operations-row > strong {
+  overflow-wrap: anywhere;
+}
+.operations-row small,
+.operations-detail {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+/* A row's controls, times and status end on the row's right edge, so they
+   line up from row to row whatever the text before them. */
+.operations-row .operations-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.operations-actions select {
+  width: auto;
+  max-width: 100%;
+}
+/* A field in a row takes the room its buttons leave. */
+.operations-row > input {
+  flex: 1 1 200px;
+  width: auto;
+  min-width: 0;
+}
+.operations-state {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+  background: var(--surface-muted);
+  color: var(--muted);
+}
+.operations-state.ok {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.operations-state.degraded,
+.operations-state.blocked,
+.operations-state.stale {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.operations-state.down {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.operations-problems {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--danger);
+}
+.operations-form {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.operations-form label {
+  display: grid;
+  gap: 3px;
+}
+.operations-form .operations-buttons,
+.operations-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.message-untrusted details {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.message-untrusted summary {
+  overflow-wrap: anywhere;
+}
+.message-untrusted pre {
+  max-height: 20em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.automation-limits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+}
+.automation-limits input {
+  width: 6em;
+}
+.operations-form label.checkbox {
+  display: flex;
+  align-items: center;
+}
+/* Room between a list and the buttons or form under it. */
+.operations-list + :is(.operations-add, .operations-form) {
+  margin-top: 10px;
+}
+.operations-primary {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.operations-production,
+.operations-deployments {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.operations-production code,
+.operations-deployments code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.connection-settings h4 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+}
+/* Status in the status column: a common width, so short and long states line
+   up at the right edge. */
+.operations-actions > .operations-state:last-child {
+  min-width: 9ch;
+  text-align: center;
+}
+.operations-views.segmented {
+  justify-self: start;
+  max-width: 100%;
+  margin-top: 0;
+  overflow-x: auto;
+}
+.operations-views.segmented button {
+  white-space: nowrap;
+}
+.operations-logs {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.operations-log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.operations-log-filters input[type="search"] {
+  flex: 1 1 180px;
+  width: auto;
+  min-width: 0;
+}
+.operations-log-filters select {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+}
+.operations-log-filters label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.operations-log-lines {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  max-height: min(65vh, 720px);
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.operations-log-lines ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.operations-log-lines li {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  padding: 1px 0;
+}
+.operations-log-lines time,
+.operations-log-lines small {
+  color: var(--muted);
+}
+.operations-log-level {
+  min-width: 5ch;
+  color: var(--muted);
+}
+.operations-log-body {
+  flex: 1 1 20ch;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.operations-log-lines li.warn .operations-log-level {
+  color: var(--warn);
+}
+.operations-log-lines li.error .operations-log-level,
+.operations-log-lines li.error .operations-log-body {
+  color: var(--danger);
+}
+.operations-log-lines li.operations-log-gap {
+  margin: 4px 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.operations-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--success);
+}
+/* Prefixed because a bare state name is a page section's class: .attention's
+   bottom margin once lifted a red dot far above its project's name. */
+.operations-dot.health-attention {
+  background: var(--danger);
+}
+.operations-dot.health-stale {
+  background: var(--warn);
+}
+/* Queues, batches and activity in Operations. */
+.operations-queues,
+.operations-queue,
+.operations-runs {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.operations-queues h3,
+.operations-queue h3,
+.operations-runs h3 {
+  margin: 0;
+  font-size: 13px;
+}
+/* In Runs, the grid's gap spaces the title, and each group's heading stands
+   further from the list above it than from its own. */
+.operations-runs > h2 {
+  margin: 0;
+}
+.operations-runs > ul + h3 {
+  margin-top: 8px;
+}
+/* "Waiting" and "History" headings sit a little above their lists. */
+:is(.operations-queues, .operations-catalogue) > section > h3 {
+  margin-bottom: 8px;
+}
+.operations-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+/* A field beside buttons lines up with them: no label margins below it, and
+   the buttons' own height. */
+.operations-buttons label {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+.operations-buttons label input {
+  margin-top: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.passkey-settings > .operations-buttons {
+  margin-top: 14px;
+}
+.passkey-approvals li {
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.passkey-waiting {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+.passkey-waiting p {
+  margin: 0 0 10px;
+  line-height: 1.6;
+}
+.passkey-code {
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.operations-batch-items {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+}
+.operations-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.operations-sections dl {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-muted);
+}
+.operations-sections h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+}
+.operations-sections dl > div {
+  display: grid;
+  grid-template-columns: minmax(80px, auto) 1fr;
+  gap: 6px;
+}
+.operations-sections dt {
+  color: var(--muted);
+}
+.operations-sections dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+/* Actions: an app's operations, each with a form drawn from its schema. */
+.operations-catalogue {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.operations-catalogue h3 {
+  margin: 0;
+  font-size: 13px;
+}
+.operations-group h4 {
+  margin: 6px 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.operations-field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.operations-field legend {
+  padding: 0;
+}
+.operations-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.operations-check input {
+  width: auto;
+}
+.operations-input {
+  margin: 4px 0 0;
+  display: grid;
+  gap: 4px;
+}
+.operations-input > div {
+  display: grid;
+  grid-template-columns: minmax(80px, auto) 1fr;
+  gap: 6px;
+  align-items: center;
+}
+.operations-input dt {
+  color: var(--muted);
+}
+.operations-input dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.operations-errors {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.operations-output {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.operations-secret {
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-soft);
+}
+.operations-secret code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+/* How the session stands with its default branch; it follows by itself. */
+.main-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  max-width: 280px;
+  padding: 0 9px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  background: var(--surface);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.main-chip.warn {
+  border-color: var(--warn);
+  color: var(--ink);
+  background: var(--warn-soft);
+}
+@media (max-width: 900px) {
+  .main-chip {
+    display: none;
+  }
+}
+/* A quiet timeline line where the session followed its default branch. */
+.main-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px 8px;
+  margin: 4px 0;
+  color: var(--faint);
+  font-size: 11px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.checkpoint-tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: normal;
+}
