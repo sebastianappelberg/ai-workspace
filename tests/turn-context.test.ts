@@ -456,22 +456,22 @@ test("reviews are given the review bar and return rated items", () => {
     /This is a re-review: context\.delivery\.rounds[\s\S]*"prior"[\s\S]*"late":true/,
   );
   assert.doesNotMatch(promptFor(reReview), /mark nothing late/);
-  // A repair that grows the change is a strategic defect, fixed by cutting back.
+  // Scope still matters when the repairer replaces the implementation.
   assert.match(
     promptFor(reReview),
-    /A repair that grows the change well beyond what the owner's request needs is a strategic P1, fixed by cutting back\./,
+    /Expanding scope well beyond the owner's request is a strategic P1/,
   );
-  assert.doesNotMatch(prompt, /A repair that grows the change/);
   // Introduced means worse than the base, and fixes stay within the request.
   assert.match(
     prompt,
     /a scenario where the change behaves no worse than the base, such as new best-effort handling that doesn't cover every case, is a P2 follow-up and not introduced, unless it is the very case the owner asked to fix\./,
   );
-  assert.match(
-    prompt,
-    /Describe the smallest fix within the owner's request: removing or narrowing a part the owner didn't ask for is always acceptable, and never ask for mechanisms or features the owner didn't request\./,
+  assert.match(prompt, /"text":"location, scenario, cause and impact"/);
+  assert.match(prompt, /underlying design problems/);
+  assert.doesNotMatch(
+    promptFor(reReview),
+    /smallest fix|fixed by cutting back/,
   );
-  assert.match(prompt, /impact and smallest fix"/);
   // The late-P1 rule is the structured reproduction claim, not the evidence text.
   assert.match(
     promptFor(reReview),

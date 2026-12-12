@@ -592,6 +592,9 @@ test("retrying a merge with open findings integrates, repairs them, and only the
       retryRepair.execution.messageId,
     ).content;
     assert.match(instructions, /Check that each still applies/);
+    const [firstRound, lastRound] = blocked.rounds!;
+    assert.ok(instructions.includes(lastRound.artifactVersion!));
+    assert.ok(!instructions.includes(firstRound.artifactVersion!));
     for (const finding of open) assert.ok(instructions.includes(finding));
     assert.equal(f.store.require("deliveries", d.id).status, "repairing");
     assert.equal(f.store.require("deliveries", d.id).repairs, 0);

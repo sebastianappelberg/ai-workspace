@@ -619,7 +619,15 @@ test("on-demand review and fix is repeatable, bounded, and never requests public
   assert.equal(repair.execution.kind, "repair");
   assert.equal(repair.execution.editable, true);
   assert.equal(repair.execution.parentExecutionId, review.execution.id);
-  assert.ok(!repair.messages.at(-1)!.content.includes("Optional idea"));
+  const instructions = repair.messages.at(-1)!.content;
+  assert.doesNotMatch(instructions, /Optional idea/);
+  const reviewArtifact = store
+    .latestArtifacts(session.id)
+    .find((a) => a.kind === "review")!;
+  assert.ok(instructions.includes(reviewArtifact.id));
+  assert.deepEqual(JSON.parse(reviewArtifact.content).notes, [
+    "Optional idea; leave unchanged",
+  ]);
   finish(domain, repair, { revision: "b".repeat(40) });
   const verification = domain.claim()!;
   assert.equal(verification.execution.kind, "review");

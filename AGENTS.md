@@ -16,7 +16,7 @@ When changing these mechanisms, read the relevant [architecture](docs/architectu
 
 ## Review bar
 
-Only what a change introduces can block its delivery: an introduced P0 or P1. A pre-existing item never blocks, P0 included; reviewers still report it for the owner. Behaving no worse than the base is not introduced unless it is the case the owner asked to fix; fixes are the smallest within the owner's request, and repairs that grow the change get cut back. Credential masking in review and diagnostic text is best-effort defence in depth: a missed credential format is P2 hardening, and P0 only when a change adds a new place that stores or publishes text without the existing redaction. See `reviewInstruction` in `server/turn-context.ts` and `blocks` in `shared/review.ts`.
+Only what a change introduces can block its delivery: an introduced P0 or P1. A pre-existing item never blocks, P0 included; reviewers still report it for the owner. Behaving no worse than the base is not introduced unless it is the case the owner asked to fix. Aim for the simplest correct implementation within the owner's request, redesigning the change when warranted. Credential masking in review and diagnostic text is best-effort defence in depth: a missed credential format is P2 hardening, and P0 only when a change adds a new place that stores or publishes text without the existing redaction. See `reviewInstruction` in `server/turn-context.ts` and `blocks` in `shared/review.ts`.
 
 ## Operation
 

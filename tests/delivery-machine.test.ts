@@ -379,10 +379,8 @@ test("a review-and-fix cycle repairs once and verifies once", () => {
   const findings = { passed: false, findings: ["file:1: bug"] };
   const fix = afterReviewFixStep(step({ review: findings, revision: a }));
   assert.equal(fix?.kind, "repair");
-  assert.match(
-    fix!.content,
-    /^Fix only these blocking review findings.*Make the smallest change that fixes each blocking finding's cause within the owner's request.*ask the owner rather than building more\.\nfile:1: bug$/s,
-  );
+  assert.ok(fix!.content.endsWith("\nfile:1: bug"));
+  assert.doesNotMatch(fix!.content, /operation artifact|undefined/);
   assert.equal(afterReviewFixStep(step({ kind: "repair" }))?.kind, "review");
   assert.equal(
     afterReviewFixStep(
@@ -673,26 +671,29 @@ test("automatic repairs stop on a spent budget, a blocker not fixed, or no fewer
   assert.equal(review(passed, ["F1"]).next?.kind, "repair");
 });
 
-test("every repair makes the smallest fix of blockers and cuts back or asks instead of growing", () => {
-  for (const carried of [false, true]) {
-    const { content } = repairFindings(["file:1: bug", "file:2: bug"], carried);
-    assert.match(
-      content,
-      /within the owner's requested scope\. Make the smallest change that fixes each blocking finding's cause within the owner's request, also where the same defect recurs in code this change added/,
-    );
-    // Every blocker is fixed, the requested defect included; non-blocking
-    // and other pre-existing items are follow-ups, not repairs.
-    assert.match(
-      content,
-      /Fix every blocker, including the defect the owner asked to fix; leave items that don't block, and other defects that were already there before the change, as follow-ups\./,
-    );
-    // An unrequested mechanism is cut back, or the owner is asked.
-    assert.match(
-      content,
-      /remove or narrow the part with the defect instead; if that would drop something the owner asked for, ask the owner rather than building more\./,
-    );
-    // The repairer accounts per finding id, for the next re-review.
-    assert.match(content, /End your reply by stating, per finding id,[^\n]*\n/);
-    assert.ok(content.endsWith("\nfile:1: bug\nfile:2: bug"));
-  }
+test("repairs share the full review for context and keep only blockers in scope", () => {
+  const review = {
+    passed: false,
+    findings: ["F1 (P1): bug", "F2 (P1): related bug"],
+    notes: ["Optional idea"],
+  };
+  const failed = step({ review, revision: a, artifactVersion: "v2" });
+  const draft = afterStep(delivery(), failed, "Title");
+  const repair = draft.next!;
+  assert.deepEqual(afterReviewFixStep(failed), repair);
+  assert.match(repair.content, /redesigning your change/);
+  assert.match(repair.content, /sub-sessions for important unrelated issues/);
+  assert.match(repair.content, /regression tests/);
+  assert.match(repair.content, /each blocker id/);
+  assert.match(repair.content, /artifact \{action:"read",id:"v2"\}/);
+  assert.doesNotMatch(repair.content, /Optional idea|smallest change/);
+  assert.ok(repair.content.endsWith("\n" + review.findings.join("\n")));
+
+  // Retrying a failed repair retains the reference even without a new review.
+  const stopped = afterStep(
+    draft.delivery,
+    step({ kind: "repair", status: "failed" }),
+    "Title",
+  ).delivery;
+  assert.ok(retryDelivery(stopped, "main").content.endsWith(repair.content));
 });

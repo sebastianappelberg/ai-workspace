@@ -984,9 +984,12 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await expect(
     page.getByRole("tab", { name: "Changes", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+  // The failed verification can still be the last visible result while the
+  // new verdict is arriving. Open the artifact attached to the passing review.
   await page
+    .getByRole("article")
+    .filter({ hasText: "Independent review passed" })
     .getByLabel("Published results")
-    .last()
     .getByRole("button", { name: /^Independent review(?: v\d+)?$/ })
     .click();
   const supporting = page.getByLabel("Supporting panel", { exact: true });
