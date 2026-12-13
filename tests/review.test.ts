@@ -5,6 +5,7 @@ import {
   blocks,
   findingLine,
   followUps,
+  requiredPrior,
   reviewLimits,
   settleVerdict,
   withFollowUps,
@@ -16,6 +17,7 @@ import { appCalls } from "../server/protocol.ts";
 import { redact, redactJson } from "../contract/redact.ts";
 import type {
   Delivery,
+  PriorFinding,
   ReviewFinding,
   ReviewRound,
   ReviewVerdict,
@@ -443,4 +445,116 @@ test("masking or clipping evidence and why text never changes what blocks", () =
     false,
     ["F2"],
   ]);
+});
+
+// A delivery whose last round blocked on F7, F13 and F14, and on three late
+// items that still blocked: F15 and F16 late P1s with a claimed reproduction,
+// F17 a late P0. F18 is a late P1 without one, which doesn't block.
+const lateBlockers = () =>
+  withRound(
+    [],
+    { reviewExecutionId: "r2", revision: "b".repeat(40) },
+    {
+      passed: false,
+      findings: [],
+      items: [
+        item("F7", "P1"),
+        item("F13", "P1"),
+        item("F14", "P0"),
+        item("F15", "P1", true, {
+          late: true,
+          reproduction: "failed",
+          evidence: "npm test fails",
+        }),
+        item("F16", "P1", true, { late: true, reproduction: "steps" }),
+        item("F17", "P0", true, { late: true }),
+        item("F18", "P1", true, { late: true }),
+      ],
+    },
+  );
+const allRequired = ["F7", "F13", "F14", "F15", "F16", "F17"];
+
+test("blockers an earlier review marked late are listed for the reviewer by the validator's own rule", async () => {
+  const { promptFor } = await import("../server/turn-context.ts");
+  const rounds = lateBlockers();
+  assert.deepEqual(requiredPrior(rounds), allRequired);
+  // The stored round keeps late only on F18, which doesn't block.
+  assert.deepEqual(
+    rounds[0].items.filter((f) => f.late).map((f) => f.id),
+    ["F18"],
+  );
+  const prompt = (r: ReviewRound[]) =>
+    promptFor({
+      execution: { kind: "review", editable: false },
+      session: { title: "Meetup" },
+      project: { definition: {} },
+      delivery: { rounds: r },
+      messages: [],
+      artifacts: [],
+    } as never);
+  assert.match(
+    prompt(rounds),
+    /exactly one entry for each of these ids, and no others: F7, F13, F14, F15, F16, F17\./,
+  );
+  assert.doesNotMatch(prompt(rounds), /not marked late/);
+  // A last round without blockers asks for no prior.
+  const clean = withRound(
+    [],
+    { reviewExecutionId: "r1", revision: "a".repeat(40) },
+    {
+      passed: true,
+      findings: [],
+      items: [item("F18", "P1", true, { late: true })],
+    },
+  );
+  assert.deepEqual(requiredPrior(clean), []);
+  assert.match(prompt(clean), /left no blockers, so add no "prior"/);
+  // The Stockholm re-review: F7, F13 and F14 accounted for, F15 rated again,
+  // F15, F16 and F17 missing from prior. It is incomplete, as before.
+  const settled = settleVerdict(
+    {
+      passed: false,
+      findings: [],
+      items: [item("F7", "P1"), item("F15", "P1")],
+      prior: [
+        { id: "F7", status: "not-fixed" },
+        { id: "F13", status: "fixed" },
+        { id: "F14", status: "fixed" },
+      ],
+    },
+    rounds,
+  );
+  assert.match(
+    (settled as { incomplete: string }).incomplete,
+    /F15 needs exactly one account in prior, found 0/,
+  );
+});
+
+test("late items below the bar are follow-ups no re-review must account for", () => {
+  const rounds = lateBlockers();
+  const prior: PriorFinding[] = allRequired.map((id) => ({
+    id,
+    status: "fixed",
+  }));
+  // An account for the non-blocking F18 is dropped, and a new late P1
+  // without a reproduction doesn't block.
+  const settled = settleVerdict(
+    {
+      passed: false,
+      findings: [],
+      items: [item("F19", "P1", true, { late: true })],
+      prior: [...prior, { id: "F18", status: "fixed" }],
+    },
+    rounds,
+  );
+  assert.ok(!("incomplete" in settled));
+  assert.equal(settled.passed, true);
+  assert.deepEqual(
+    settled.prior?.map((p) => p.id),
+    allRequired,
+  );
+  assert.deepEqual(
+    followUps(settled.items!).map((n) => n.split(":")[1].trim()),
+    ["F19 (P1, late)"],
+  );
 });

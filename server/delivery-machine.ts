@@ -10,8 +10,8 @@ import type {
   ReviewVerdict,
 } from "../shared/types.ts";
 import {
-  blocks,
   followUps,
+  requiredPrior,
   withFollowUps,
   withRound,
 } from "../shared/review.ts";
@@ -117,8 +117,7 @@ export const repairBudget = 3;
  * blockers than the round before. Undefined means repair again.
  */
 export type RepairStop = "legacy" | "budget" | "not-fixed" | "not-converging";
-const open = (r?: ReviewRound) =>
-  r?.items.filter(blocks).map((f) => f.id) ?? [];
+const open = (r?: ReviewRound) => requiredPrior(r ? [r] : []);
 /** Blockers of the round before that the last review reported not fixed. */
 const notFixed = (d: Pick<Delivery, "rounds">) =>
   (d.rounds?.at(-1)?.prior ?? [])

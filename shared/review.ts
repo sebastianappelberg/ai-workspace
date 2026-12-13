@@ -88,9 +88,18 @@ export const withFollowUps = (
   ...earlier.filter((n) => n.startsWith(followUp) && !notes.includes(n)),
 ];
 /**
+ * The ids a re-review must account for in `prior`: every item that blocks in
+ * the last round, by its stored rating. A stored round keeps `late` only on
+ * items that don't block (`withRound`), so a late P0 or a late P1 with a
+ * reproduction is listed like any blocker. The validator (`settleVerdict`)
+ * and the reviewer's instructions both read this list, so they can't differ.
+ */
+export const requiredPrior = (rounds: readonly ReviewRound[] = []) =>
+  (rounds.at(-1)?.items ?? []).filter(blocks).map((f) => f.id);
+/**
  * A verdict judged against the delivery's earlier rounds, or why it is
  * incomplete. A re-review accounts in `prior`, exactly once each, for every
- * item that blocked in the last round: a not-fixed one is rated again and
+ * required id (`requiredPrior`): a not-fixed one is rated again and
  * still blocks, a fixed or withdrawn one is not rated again, and a
  * withdrawal says why. Accounts for other ids are dropped. `late` counts
  * only in a re-review and never for an item still open. Blocking is derived
@@ -100,7 +109,7 @@ export function settleVerdict(
   v: ReviewVerdict,
   rounds: readonly ReviewRound[] = [],
 ): ReviewVerdict | { incomplete: string } {
-  const open = (rounds.at(-1)?.items ?? []).filter(blocks).map((f) => f.id);
+  const open = requiredPrior(rounds);
   // A verdict without rated items (the older reply format) states its own
   // result whole, as before rounds, unless blockers are open: those need
   // rated items and an account in prior.
