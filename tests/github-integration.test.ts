@@ -28,6 +28,7 @@ import {
   githubToken,
   listen,
   sha,
+  type Release,
 } from "./github-fixture.ts";
 
 const resource = {
@@ -101,7 +102,7 @@ async function fake(t: test.TestContext, token = githubToken) {
   return { state, repo, ctx, apply, read, writes };
 }
 
-test("GitHub's description is a source integration of one resource type, with two reads and one external write", () => {
+test("GitHub's description is a source integration of one resource type, with two reads and two external writes", () => {
   assert.equal(description.auth.type, "source");
   assert.deepEqual(description.profiles, {
     platform: ["resources"],
@@ -117,6 +118,7 @@ test("GitHub's description is a source integration of one resource type, with tw
       ["tags", "read"],
       ["releases", "read"],
       ["create_tag", "write"],
+      ["create_release", "write"],
     ],
   );
   for (const w of ops.filter((o) => o.kind === "write")) {
@@ -447,15 +449,14 @@ test("a repository deleted or made inaccessible since it was linked is named as 
   assert.match(unknown.message!, /isn't on GitHub; merge or push it first/);
 });
 
-test("only create_tag is a write: an item naming create_release sends nothing to GitHub", async (t) => {
+test("an item naming a write GitHub doesn't have sends nothing to GitHub", async (t) => {
   const f = await fake(t);
   const [result] = await f.apply([
-    { operation: "create_release", input: { tag: "v1", target: "DEADBEEF" } },
+    { operation: "delete_tag", input: { tag: "v1" } },
   ]);
   assert.equal(result.status, "failed");
-  assert.match(result.message!, /GitHub has no write "create_release"/);
+  assert.match(result.message!, /GitHub has no write "delete_tag"/);
   assert.deepEqual(f.state.requests, [], "Nothing was asked of GitHub");
-  assert.equal(f.repo.releases.length, 0);
 });
 
 test("a credential GitHub refuses fails the item and sends nothing more", async (t) => {
@@ -479,6 +480,654 @@ test("a credential GitHub refuses fails the item and sends nothing more", async 
     /no longer accepts the sources' credential/,
   );
   assert.equal(f.state.requests.length, 1, "The second wasn't sent");
+});
+
+/** The releases POSTed, with what was sent. */
+const releasesSent = (f: Awaited<ReturnType<typeof fake>>) =>
+  f.state.requests
+    .filter((r) => r.method === "POST" && r.path.endsWith("/releases"))
+    .map((r) => r.body as Record<string, unknown>);
+const release = (id: number, tag: string, draft = false): Release => ({
+  id,
+  tag_name: tag,
+  target_commitish: "main",
+  name: null,
+  body: null,
+  draft,
+  prerelease: false,
+  published_at: draft ? null : "2026-12-01T00:00:00Z",
+  html_url: `https://github.com/acme/garden/releases/tag/${draft ? `untagged-${id}` : tag}`,
+});
+
+test("create_release publishes for a tag already on GitHub, at its commit, and refuses one that isn't there", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  // No tag: refused, nothing sent, never made.
+  const [missing] = await f.apply([
+    { operation: "create_release", input: { tag: "v1", name: "One" } },
+  ]);
+  assert.equal(missing.status, "refused", missing.message);
+  assert.match(missing.message!, /create it first with create_tag/);
+  assert.equal(missing.errors?.[0].field, "tag");
+  assert.deepEqual(f.writes(), [], "Nothing was sent");
+  assert.equal(f.repo.tags.has("v1"), false);
+  // A lightweight tag: published at its commit, sent with the tag.
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  const [published] = await f.apply([
+    {
+      operation: "create_release",
+      input: { tag: "v1", name: "One", notes: "Notes", generateNotes: true },
+    },
+  ]);
+  assert.equal(published.status, "done", published.message);
+  assert.deepEqual(published.output, {
+    tag: "v1",
+    commit: one,
+    draft: false,
+    prerelease: false,
+    url: "https://github.com/acme/garden/releases/tag/v1",
+  });
+  assert.deepEqual(releasesSent(f), [
+    {
+      tag_name: "v1",
+      target_commitish: one,
+      name: "One",
+      body: "Notes",
+      generate_release_notes: true,
+      draft: false,
+      prerelease: false,
+    },
+  ]);
+  // An annotated tag is peeled to its commit.
+  const object = sha("annotated-v2");
+  f.repo.tagObjects.set(object, {
+    tag: "v2",
+    message: "Two",
+    object: { sha: two, type: "commit" },
+  });
+  f.repo.tags.set("v2", { sha: object, type: "tag" });
+  const [annotated] = await f.apply([
+    { operation: "create_release", input: { tag: "v2", prerelease: true } },
+  ]);
+  assert.equal(annotated.status, "done", annotated.message);
+  assert.equal(annotated.output!.commit, two);
+  assert.equal(releasesSent(f).at(-1)!.target_commitish, two);
+  // Proposed together, the tag first: both done.
+  const both = await f.apply([
+    { operation: "create_tag", input: { tag: "v3", commit: two } },
+    { operation: "create_release", input: { tag: "v3" } },
+  ]);
+  assert.deepEqual(
+    both.map((r) => r.status),
+    ["done", "done"],
+    JSON.stringify(both),
+  );
+  assert.equal(releasesSent(f).at(-1)!.target_commitish, two);
+  // Fields it doesn't take, or that aren't right: refused, nothing sent.
+  const count = f.writes().length;
+  const refused = await f.apply([
+    { operation: "create_release", input: { tag: "v1", target: "main" } },
+    { operation: "create_release", input: { tag: "v1", draft: "yes" } },
+    { operation: "create_release", input: { tag: "-v1" } },
+  ]);
+  assert.deepEqual(
+    refused.map((r) => [r.status, r.errors?.[0].field]),
+    [
+      ["refused", "target"],
+      ["refused", "draft"],
+      ["refused", "tag"],
+    ],
+  );
+  assert.equal(f.writes().length, count);
+});
+
+test("an existing published release is already_done at its tag's commit, a conflict when the tag moved; drafts are never searched for", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  f.repo.releases.push(release(1, "v1"));
+  const results = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+    { operation: "create_release", input: { tag: "v1", draft: true } },
+  ]);
+  for (const r of results) {
+    assert.equal(r.status, "already_done", r.message);
+    assert.deepEqual(r.output, {
+      tag: "v1",
+      commit: one,
+      url: "https://github.com/acme/garden/releases/tag/v1",
+    });
+  }
+  // The tag moves between tries: what's there now isn't followed.
+  f.repo.tags.set("v2", { sha: one, type: "commit" });
+  f.repo.releases.push(release(2, "v2"));
+  let moved = false;
+  f.state.failing = (method, path) => {
+    if (moved || method !== "GET" || !path.endsWith("/releases/tags/v2"))
+      return undefined;
+    moved = true;
+    f.repo.tags.set("v2", { sha: two, type: "commit" });
+    return 503;
+  };
+  const [conflict] = await f.apply([
+    { operation: "create_release", input: { tag: "v2" } },
+  ]);
+  assert.equal(conflict.status, "conflict", conflict.message);
+  assert.equal(conflict.output!.commit, two);
+  f.state.failing = undefined;
+  // Moved before anything is published: a conflict too, and nothing sent.
+  f.repo.tags.set("v3", { sha: one, type: "commit" });
+  moved = false;
+  f.state.failing = (method, path) => {
+    if (moved || method !== "GET" || !path.endsWith("/releases/tags/v3"))
+      return undefined;
+    moved = true;
+    f.repo.tags.set("v3", { sha: two, type: "commit" });
+    return 503;
+  };
+  const [unpublished] = await f.apply([
+    { operation: "create_release", input: { tag: "v3" } },
+  ]);
+  assert.equal(unpublished.status, "conflict", unpublished.message);
+  assert.match(unpublished.message!, /was moved/);
+  f.state.failing = undefined;
+  assert.deepEqual(releasesSent(f), [], "Nothing was sent");
+
+  // Someone else's draft for a tag doesn't stand in the way.
+  f.repo.tags.set("v4", { sha: two, type: "commit" });
+  f.repo.releases.push(release(4, "v4", true));
+  const [past] = await f.apply([
+    { operation: "create_release", input: { tag: "v4" } },
+  ]);
+  assert.equal(past.status, "done", past.message);
+  // A draft is sent once; resumed, it isn't sent again: unknown.
+  f.repo.tags.set("v5", { sha: two, type: "commit" });
+  const [draft] = await f.apply([
+    { operation: "create_release", input: { tag: "v5", draft: true } },
+  ]);
+  assert.equal(draft.status, "done", draft.message);
+  assert.equal(draft.output!.draft, true);
+  const sent = releasesSent(f).length;
+  const [resumed] = await f.apply(
+    [{ operation: "create_release", input: { tag: "v5", draft: true } }],
+    "resume",
+  );
+  assert.equal(resumed.status, "unknown");
+  assert.match(resumed.message!, /interrupted.*never sends again/);
+  assert.equal(releasesSent(f).length, sent);
+  // A published release resumes by finding what it made.
+  const [again] = await f.apply(
+    [{ operation: "create_release", input: { tag: "v4" } }],
+    "resume",
+  );
+  assert.equal(again.status, "already_done");
+  assert.ok(
+    !f.state.requests.some((r) => /\/releases\?/.test(r.path)),
+    "The list of releases is never read",
+  );
+});
+
+test("create_release works the same on a repository with thousands of releases", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  for (let i = 0; i < 3500; i++)
+    f.repo.releases.push(release(i + 1, `old-${i}`, i % 2 === 0));
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  f.repo.tags.set("v2", { sha: two, type: "commit" });
+  const results = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+    { operation: "create_release", input: { tag: "v2", draft: true } },
+  ]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ["done", "done"],
+    JSON.stringify(results),
+  );
+  assert.equal(f.repo.releases.length, 3502);
+  const [again] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(again.status, "already_done");
+  assert.ok(!f.state.requests.some((r) => /\/releases\?/.test(r.path)));
+});
+
+test("a release whose answer is lost is already_done only when it's found at its commit, and unknown otherwise", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  for (const tag of ["v1", "v2", "v3", "v4", "v5", "v6"])
+    f.repo.tags.set(tag, { sha: one, type: "commit" });
+  const lose = (then?: () => void) => {
+    f.state.loseAnswer = (method, path) => {
+      if (method !== "POST" || path !== "/releases") return false;
+      then?.();
+      return true;
+    };
+  };
+  // Found again at its commit.
+  lose();
+  const [found] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(found.status, "already_done", found.message);
+  assert.equal(f.repo.releases.length, 1, "Published once");
+  // GitHub fails every look afterwards.
+  lose(() => {
+    f.state.failing = (m) => (m === "GET" ? 503 : undefined);
+  });
+  const [unreachable] = await f.apply([
+    { operation: "create_release", input: { tag: "v2" } },
+  ]);
+  f.state.failing = undefined;
+  // The credential stops working: unknown, and nothing more is sent.
+  lose(() => {
+    f.state.token = "ghs_rotated-000000";
+  });
+  const refused = await f.apply([
+    { operation: "create_release", input: { tag: "v3" } },
+    { operation: "create_release", input: { tag: "v4" } },
+  ]);
+  f.state.token = githubToken;
+  // The tag is deleted, or moved, right after: the release outlives it.
+  lose(() => f.repo.tags.delete("v5"));
+  const [deleted] = await f.apply([
+    { operation: "create_release", input: { tag: "v5" } },
+  ]);
+  lose(() => f.repo.tags.set("v6", { sha: two, type: "commit" }));
+  const [moved] = await f.apply([
+    { operation: "create_release", input: { tag: "v6" } },
+  ]);
+  assert.deepEqual(
+    [unreachable, ...refused, deleted, moved].map((r) => r.status),
+    ["unknown", "unknown", "failed", "unknown", "unknown"],
+    JSON.stringify([unreachable, ...refused, deleted, moved]),
+  );
+  assert.match(refused[1].message!, /^GitHub no longer accepts/);
+  // A draft whose answer is lost isn't sent again: unknown.
+  f.repo.tags.set("v7", { sha: one, type: "commit" });
+  lose();
+  const [draft] = await f.apply([
+    { operation: "create_release", input: { tag: "v7", draft: true } },
+  ]);
+  assert.equal(draft.status, "unknown");
+  assert.match(draft.message!, /answer was lost.*draft releases/);
+  assert.equal(
+    releasesSent(f).filter((b) => b.tag_name === "v7").length,
+    1,
+    "Sent once",
+  );
+});
+
+test("a tag whose answer is lost and whose check fails for any reason is unknown, never failed (F6)", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/git/refs") return false;
+    f.state.token = "ghs_rotated-000000";
+    return true;
+  };
+  const results = await f.apply([
+    { operation: "create_tag", input: { tag: "v1", commit: one } },
+    { operation: "create_tag", input: { tag: "v2", commit: two } },
+  ]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ["unknown", "failed"],
+  );
+  assert.match(results[0].message!, /may have been made/);
+  assert.equal(f.repo.tags.get("v1")?.sha, one, "It was made");
+  assert.match(results[1].message!, /^GitHub no longer accepts/);
+  assert.equal(f.writes().length, 1, "The second wasn't sent");
+
+  // A repository gone meanwhile: unknown too.
+  const g = await fake(t);
+  g.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/git/refs") return false;
+    g.state.forbidden.add("acme/garden");
+    return true;
+  };
+  const [gone] = await g.apply([
+    { operation: "create_tag", input: { tag: "v1", commit: one } },
+  ]);
+  assert.equal(gone.status, "unknown", gone.message);
+  // While a refusal GitHub answered outright is a failure: nothing was made.
+  const h = await fake(t);
+  h.state.failing = (method) => (method === "POST" ? 403 : undefined);
+  const [refused] = await h.apply([
+    { operation: "create_tag", input: { tag: "v1", commit: one } },
+  ]);
+  assert.equal(refused.status, "failed", refused.message);
+});
+
+test("a read reports more when it left entries out to honour its limit (F7)", async (t) => {
+  const f = await fake(t);
+  const commits = Array.from({ length: 150 }, (_, i) => sha(`c${i}`));
+  commits.forEach((c, i) =>
+    f.repo.tags.set(`v0.${i}`, { sha: c, type: "commit" }),
+  );
+  for (let i = 0; i < 45; i++) f.repo.releases.push(release(i + 1, `r${i}`));
+  // The second page isn't full, but 30 of its 50 were left out.
+  const tags = await f.read("tags", { limit: 120 });
+  assert.equal((tags.output!.tags as unknown[]).length, 120);
+  assert.equal(tags.output!.more, true);
+  const all = await f.read("tags", { limit: 150 });
+  assert.equal((all.output!.tags as unknown[]).length, 150);
+  assert.equal(all.output!.more, undefined);
+  const releases = await f.read("releases", { limit: 40 });
+  assert.equal((releases.output!.releases as unknown[]).length, 40);
+  assert.equal(releases.output!.more, true);
+  const every = await f.read("releases", { limit: 100 });
+  assert.equal((every.output!.releases as unknown[]).length, 45);
+  assert.equal(every.output!.more, undefined);
+});
+
+test("annotated tags are peeled however deep, and a loop is an error, not a conflict (F8)", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  // Seven annotated tags, each tagging the next, the last the commit.
+  let target: { sha: string; type: "commit" | "tag" } = {
+    sha: one,
+    type: "commit",
+  };
+  for (let i = 0; i < 7; i++) {
+    const object = sha(`deep-${i}`);
+    f.repo.tagObjects.set(object, { tag: "deep", message: "", object: target });
+    target = { sha: object, type: "tag" };
+  }
+  f.repo.tags.set("deep", target);
+  const deep = await f.apply([
+    { operation: "create_tag", input: { tag: "deep", commit: one } },
+    { operation: "create_release", input: { tag: "deep" } },
+  ]);
+  assert.deepEqual(
+    deep.map((r) => r.status),
+    ["already_done", "done"],
+    JSON.stringify(deep),
+  );
+  // Two tag objects tagging each other.
+  const a = sha("loop-a");
+  const b = sha("loop-b");
+  f.repo.tagObjects.set(a, {
+    tag: "loop",
+    message: "",
+    object: { sha: b, type: "tag" },
+  });
+  f.repo.tagObjects.set(b, {
+    tag: "loop",
+    message: "",
+    object: { sha: a, type: "tag" },
+  });
+  f.repo.tags.set("loop", { sha: a, type: "tag" });
+  const count = f.writes().length;
+  const loop = await f.apply([
+    { operation: "create_tag", input: { tag: "loop", commit: one } },
+    { operation: "create_release", input: { tag: "loop" } },
+  ]);
+  for (const r of loop) {
+    assert.equal(r.status, "failed", r.message);
+    assert.match(r.message!, /never reaches a commit/);
+  }
+  assert.equal(f.writes().length, count, "Nothing was sent");
+});
+
+test("a lost publish whose tag is then deleted, or whose release lookup is refused, is unknown, never failed", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  f.repo.tags.set("v2", { sha: one, type: "commit" });
+  // Deleted tag, and the credential refused on the look that follows.
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/releases") return false;
+    f.repo.tags.delete("v1");
+    f.state.token = "ghs_rotated-000000";
+    return true;
+  };
+  const [deleted] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(deleted.status, "unknown", deleted.message);
+  assert.equal(f.repo.releases.length, 1, "The release outlived its tag");
+  f.state.token = githubToken;
+  // Only the release lookup refused.
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/releases") return false;
+    f.state.failing = (m, p) =>
+      m === "GET" && p.endsWith("/releases/tags/v2") ? 403 : undefined;
+    return true;
+  };
+  const [refused] = await f.apply([
+    { operation: "create_release", input: { tag: "v2" } },
+  ]);
+  assert.equal(refused.status, "unknown", refused.message);
+  assert.equal(releasesSent(f).length, 2, "Neither was sent again");
+});
+
+test("a release found by its tag is checked against where the tag is after the lookup, not before", async (t) => {
+  const f = await fake(t);
+  const [one, two] = f.repo.commits;
+  /** While the release is looked up, someone moves the tag and publishes. */
+  const meanwhile = (tag: string, change: () => void) => {
+    let once = false;
+    f.state.failing = (method, path) => {
+      if (!once && method === "GET" && path.endsWith(`/releases/tags/${tag}`)) {
+        once = true;
+        change();
+      }
+      return undefined;
+    };
+  };
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  meanwhile("v1", () => {
+    f.repo.tags.set("v1", { sha: two, type: "commit" });
+    f.repo.releases.push(release(1, "v1"));
+  });
+  const [fresh] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(fresh.status, "conflict", fresh.message);
+  assert.equal(fresh.output!.commit, two);
+  assert.deepEqual(releasesSent(f), [], "Nothing was sent");
+  // After a lost answer, the tag moved or deleted during the check: unknown.
+  for (const [tag, change] of [
+    ["v2", () => f.repo.tags.set("v2", { sha: two, type: "commit" })],
+    ["v3", () => f.repo.tags.delete("v3")],
+  ] as const) {
+    f.repo.tags.set(tag, { sha: one, type: "commit" });
+    f.state.loseAnswer = (method, path) => {
+      if (method !== "POST" || path !== "/releases") return false;
+      meanwhile(tag, change);
+      return true;
+    };
+    const [lost] = await f.apply([
+      { operation: "create_release", input: { tag } },
+    ]);
+    assert.equal(lost.status, "unknown", `${tag}: ${lost.message}`);
+  }
+  f.state.failing = undefined;
+});
+
+test("a publication whose answer is lost is never sent again, even when no release is found", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  // Published, then removed by someone else before it's checked.
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/releases") return false;
+    f.repo.releases = f.repo.releases.filter((r) => r.tag_name !== "v1");
+    return true;
+  };
+  const [lost] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(lost.status, "unknown", lost.message);
+  assert.match(lost.message!, /wasn't sent again/);
+  assert.equal(releasesSent(f).length, 1, "Published at most once");
+  assert.equal(f.repo.releases.length, 0);
+});
+
+test("a resumed approval never sends a write again: done when GitHub shows it, unknown when it was removed meanwhile", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  // The first run made a tag and published a release, then stopped
+  // before reporting them.
+  const items = [
+    { operation: "create_tag", input: { tag: "v1", commit: one } },
+    { operation: "create_release", input: { tag: "v1", name: "One" } },
+  ];
+  const first = await f.apply(items);
+  assert.deepEqual(
+    first.map((r) => r.status),
+    ["done", "done"],
+  );
+  const sent = f.writes().length;
+  // Resumed with both there: already done.
+  const resumed = await f.apply(items, "resume");
+  assert.deepEqual(
+    resumed.map((r) => r.status),
+    ["already_done", "already_done"],
+    JSON.stringify(resumed),
+  );
+  // Someone removes the release, then the tag: resumed, neither is made
+  // again.
+  f.repo.releases.length = 0;
+  const [release] = await f.apply([items[1]], "resume");
+  assert.equal(release.status, "unknown", release.message);
+  assert.match(release.message!, /never sends again/);
+  f.repo.tags.delete("v1");
+  const removed = await f.apply(items, "resume");
+  assert.deepEqual(
+    removed.map((r) => r.status),
+    ["unknown", "unknown"],
+    JSON.stringify(removed),
+  );
+  assert.match(removed[0].message!, /never sends again/);
+  assert.equal(f.writes().length, sent, "Nothing was sent on resume");
+  assert.equal(f.repo.tags.has("v1"), false);
+  assert.equal(f.repo.releases.length, 0);
+});
+
+test("after a lost publish, a tag found pointing at something other than a commit is unknown, not a conflict", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/releases") return false;
+    f.repo.tags.set("v1", { sha: sha("a-tree"), type: "tree" as "commit" });
+    return true;
+  };
+  const [lost] = await f.apply([
+    { operation: "create_release", input: { tag: "v1" } },
+  ]);
+  assert.equal(lost.status, "unknown", lost.message);
+  assert.equal(releasesSent(f).length, 1);
+});
+
+test("a write whose answer is lost and whose repository then disappears is unknown, not an absence", async (t) => {
+  for (const operation of ["create_tag", "create_release"] as const) {
+    const f = await fake(t);
+    const [one] = f.repo.commits;
+    f.repo.tags.set("v0", { sha: one, type: "commit" });
+    const path = operation === "create_tag" ? "/git/refs" : "/releases";
+    f.state.loseAnswer = (method, p) => {
+      if (method !== "POST" || p !== path) return false;
+      f.state.repos.delete("acme/garden");
+      return true;
+    };
+    const [result] = await f.apply([
+      operation === "create_tag"
+        ? { operation, input: { tag: "v1", commit: one } }
+        : { operation, input: { tag: "v0" } },
+    ]);
+    assert.equal(result.status, "unknown", `${operation}: ${result.message}`);
+    assert.match(result.message!, /wasn't found on GitHub/);
+  }
+});
+
+test("a resumed approval reports what it can't check as unknown, and never sends a draft again", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  f.repo.tags.set("v2", { sha: one, type: "commit" });
+  // The first run saved a draft and published a release, then stopped
+  // before reporting them; the credential is refused on resume.
+  await f.apply([
+    { operation: "create_release", input: { tag: "v1", draft: true } },
+    { operation: "create_release", input: { tag: "v2" } },
+  ]);
+  const sent = f.writes().length;
+  f.state.token = "ghs_rotated-000000";
+  const refused = await f.apply(
+    [
+      { operation: "create_release", input: { tag: "v1", draft: true } },
+      { operation: "create_release", input: { tag: "v2" } },
+      { operation: "create_tag", input: { tag: "v3", commit: one } },
+    ],
+    "resume",
+  );
+  assert.deepEqual(
+    refused.map((r) => r.status),
+    ["unknown", "unknown", "unknown"],
+    JSON.stringify(refused),
+  );
+  f.state.token = githubToken;
+  // The tag was deleted since: the release may outlive it, so unknown.
+  f.repo.tags.delete("v2");
+  const [deleted] = await f.apply(
+    [{ operation: "create_release", input: { tag: "v2" } }],
+    "resume",
+  );
+  assert.equal(deleted.status, "unknown", deleted.message);
+  assert.equal(f.writes().length, sent, "Nothing was sent again");
+  // Resumed, nothing is sent again, even where GitHub shows nothing made.
+  f.repo.tags.set("v9", { sha: one, type: "commit" });
+  const [never] = await f.apply(
+    [{ operation: "create_release", input: { tag: "v9" } }],
+    "resume",
+  );
+  assert.equal(never.status, "unknown", never.message);
+  assert.equal(f.writes().length, sent, "Nothing was sent on resume");
+});
+
+test("create_tag refuses an abbreviated commit that names more than one, even where a tag starts with it", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  const abbreviated = one.slice(0, 7);
+  const twin = abbreviated + "0".repeat(33);
+  f.repo.commits.push(twin);
+  f.repo.tags.set("v1", { sha: one, type: "commit" });
+  const [ambiguous] = await f.apply([
+    { operation: "create_tag", input: { tag: "v1", commit: abbreviated } },
+  ]);
+  assert.equal(ambiguous.status, "refused", ambiguous.message);
+  assert.equal(ambiguous.errors?.[0].field, "commit");
+  // After a lost answer the same ambiguity can't settle it: unknown.
+  f.repo.commits.pop();
+  f.state.loseAnswer = (method, path) => {
+    if (method !== "POST" || path !== "/git/refs") return false;
+    f.repo.commits.push(twin);
+    return true;
+  };
+  const [lost] = await f.apply([
+    { operation: "create_tag", input: { tag: "v2", commit: abbreviated } },
+  ]);
+  assert.equal(lost.status, "unknown", lost.message);
+  assert.equal(f.repo.tags.get("v2")?.sha, one, "It was made");
+});
+
+test("a write whose answer is lost on its last try is still checked once", async (t) => {
+  const f = await fake(t);
+  const [one] = f.repo.commits;
+  let failures = 2;
+  f.state.failing = (method, path) =>
+    method === "GET" && path.includes("/commits/") && failures-- > 0
+      ? 503
+      : undefined;
+  f.state.loseAnswer = (method, path) =>
+    method === "POST" && path === "/git/refs";
+  const [result] = await f.apply([
+    { operation: "create_tag", input: { tag: "v1", commit: one } },
+  ]);
+  assert.equal(result.status, "already_done", result.message);
+  assert.equal(f.writes().length, 1);
 });
 
 /**
@@ -609,7 +1258,7 @@ test("a project whose source is on GitHub gets its repository linked by itself, 
   assert.equal(source.described, true);
   assert.deepEqual(
     source.operations.map((o: { id: string }) => o.id),
-    ["tags", "releases", "create_tag"],
+    ["tags", "releases", "create_tag", "create_release"],
   );
   const activity = (await w.request(`/api/projects/${garden.id}/operations`))
     .body.activity;

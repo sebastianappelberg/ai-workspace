@@ -317,7 +317,7 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   expect(overflow).toBeLessThanOrEqual(1);
 });
 
-test("operations platforms: a project's GitHub repository is linked with no setup, and its Actions offer create_tag under its label", async ({
+test("operations platforms: a project's GitHub repository is linked with no setup, and its Actions offer create_tag and create_release under its label", async ({
   baseURL,
   page,
   request,
@@ -424,4 +424,20 @@ test("operations platforms: a project's GitHub repository is linked with no setu
     form.getByRole("textbox", { name: "Tag", exact: true }),
   ).toBeVisible();
   await expect(form.getByRole("textbox", { name: /^Commit\b/ })).toBeVisible();
+  // Create release: for a tag, and whether it's a draft.
+  const release = actions
+    .getByRole("listitem")
+    .filter({ hasText: "Create release" });
+  await expect(release).toContainText("Acts outside the app");
+  await release.getByRole("button", { name: "Open" }).click();
+  const releaseForm = actions.getByRole("form", { name: "Create release" });
+  await expect(
+    releaseForm.getByRole("textbox", { name: "Tag", exact: true }),
+  ).toBeVisible();
+  await expect(
+    releaseForm.getByRole("textbox", { name: /^Target\b/ }),
+  ).toHaveCount(0);
+  await expect(
+    releaseForm.getByRole("checkbox", { name: "Draft" }),
+  ).toBeVisible();
 });

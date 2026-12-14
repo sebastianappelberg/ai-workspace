@@ -33,6 +33,7 @@ export interface FakeRepository {
   releases: Release[];
   /** Branches, by name, to their commit. */
   branches: Map<string, string>;
+  defaultBranch: string;
 }
 export function githubState() {
   const repos = new Map<string, FakeRepository>();
@@ -55,6 +56,9 @@ export function githubState() {
     /** Repositories renamed or transferred: GitHub redirects to their id. */
     moved: new Set<string>(),
     before: undefined as ((method: string, path: string) => void) | undefined,
+    /** Answers a request with this status instead, as a failing GitHub would. */
+    failing: undefined as
+      ((method: string, path: string) => number | undefined) | undefined,
     /** The answer to the next write is lost after it's stored. */
     loseAnswer: undefined as
       ((method: string, path: string) => boolean) | undefined,
@@ -68,6 +72,7 @@ export function githubState() {
         tagObjects: new Map(),
         releases: [],
         branches: new Map([["main", commits.at(-1)!]]),
+        defaultBranch: "main",
       };
       repos.set(full.toLowerCase(), repo);
       return repo;
@@ -102,6 +107,8 @@ export function githubApi(state: GitHubState): Server {
         type === "application/json" ? JSON.stringify(answer.body) : answer.body,
       );
     };
+    const failed = state.failing?.(method, url.pathname);
+    if (failed) return send(json(failed, { message: "Server Error" }));
     if (req.headers.authorization !== `Bearer ${state.token}`)
       return send(json(401, { message: "Bad credentials" }));
     const m = /^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/.exec(url.pathname);
@@ -154,6 +161,7 @@ export function githubApi(state: GitHubState): Server {
           owner: { login: repo.owner },
           private: true,
           pushed_at: "2026-12-01T10:00:00Z",
+          default_branch: repo.defaultBranch,
           // Never collected.
           permissions: { admin: true },
         }),
@@ -161,9 +169,13 @@ export function githubApi(state: GitHubState): Server {
     let c: RegExpExecArray | null;
     if (method === "GET" && (c = /^\/commits\/(.+)$/.exec(rest))) {
       const ref = c[1];
+      const matching = repo.commits.filter((x) =>
+        x.startsWith(ref.toLowerCase()),
+      );
+      // An abbreviation more than one commit starts with names none.
       const found =
         repo.branches.get(ref) ??
-        repo.commits.find((x) => x.startsWith(ref.toLowerCase()));
+        (matching.length === 1 ? matching[0] : undefined);
       if (!found)
         return send(json(422, { message: `No commit found for SHA: ${ref}` }));
       if (req.headers.accept === "application/vnd.github.sha")
@@ -222,6 +234,50 @@ export function githubApi(state: GitHubState): Server {
       });
     if (method === "GET" && rest === "/releases")
       return send(json(200, page([...repo.releases].reverse())));
+    // Published releases only: GitHub doesn't find a draft by its tag.
+    if (method === "GET" && (c = /^\/releases\/tags\/(.+)$/.exec(rest))) {
+      const tag = c[1];
+      const found = repo.releases.find((r) => !r.draft && r.tag_name === tag);
+      if (!found) return send(json(404, { message: "Not Found" }));
+      return send(json(200, found));
+    }
+    if (method === "POST" && rest === "/releases")
+      return write(rest, () => {
+        const tag = String(body.tag_name);
+        if (repo.releases.some((r) => !r.draft && r.tag_name === tag))
+          return json(422, {
+            message: "Validation Failed",
+            errors: [{ resource: "Release", code: "already_exists" }],
+          });
+        const target = String(body.target_commitish ?? repo.defaultBranch);
+        const commit =
+          repo.branches.get(target) ??
+          repo.commits.find((x) => x === target.toLowerCase());
+        if (!repo.tags.has(tag) && !commit)
+          return json(422, { message: "Validation Failed" });
+        // Publishing makes the tag at the target; a draft makes none.
+        if (!body.draft && !repo.tags.has(tag))
+          repo.tags.set(tag, { sha: commit!, type: "commit" });
+        const id = repo.releases.reduce((n, r) => Math.max(n, r.id), 0) + 1;
+        const release: Release = {
+          id,
+          tag_name: tag,
+          target_commitish: target,
+          name: body.name ?? null,
+          body:
+            [body.body, body.generate_release_notes && "## What's Changed"]
+              .filter(Boolean)
+              .join("\n\n") || null,
+          draft: !!body.draft,
+          prerelease: !!body.prerelease,
+          published_at: body.draft ? null : "2026-12-14T00:00:00Z",
+          html_url: body.draft
+            ? `https://github.com/${repo.owner}/${repo.name}/releases/tag/untagged-${id}`
+            : `https://github.com/${repo.owner}/${repo.name}/releases/tag/${tag}`,
+        };
+        repo.releases.push(release);
+        return json(201, release);
+      });
     send(json(404, { message: "Not Found" }));
   });
 }
