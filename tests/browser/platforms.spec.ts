@@ -106,7 +106,10 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
   await expect(list).toContainText("Connected", { timeout: 15_000 });
   await expect(list).toContainText("Acme");
 
-  const discover = await claim((w) => w.operation === "resources");
+  // The project's repository is listed with the sources' credential too.
+  const discover = await claim(
+    (w) => w.operation === "resources" && w.adapter === "cloudflare",
+  );
   await report(discover, {
     credentialVersion: 1,
     outcome: "ok",
@@ -312,4 +315,113 @@ test("operations platforms: a sealed Cloudflare token finds the project's site, 
     () => document.documentElement.scrollWidth - window.innerWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
+});
+
+test("operations platforms: a project's GitHub repository is linked with no setup, and its Actions offer create_tag under its label", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const runner = {
+    Authorization: "Bearer browser-runner",
+    "Content-Type": "application/json",
+  };
+  const intake = await createIntakeKey();
+  const created = await (
+    await request.post("/api/projects", {
+      headers: { origin: baseURL! },
+      data: {
+        name: "Seed Vault",
+        sources: [
+          {
+            id: "seed-vault",
+            name: "acme/seed-vault",
+            profile: "git_source",
+            remote: "https://github.com/acme/seed-vault.git",
+          },
+        ],
+      },
+    })
+  ).json();
+  expect(created.id, JSON.stringify(created)).toBeTruthy();
+  // The runner's part: a listing of exactly the project's repository, asked
+  // for with nothing set up.
+  let listing: any;
+  await expect
+    .poll(
+      async () => {
+        const { jobs } = await (
+          await request.post("/api/runner/claim", {
+            headers: runner,
+            data: {
+              protocol: runnerProtocol,
+              capacity: 32,
+              intakeKey: intake.publicKey,
+            },
+          })
+        ).json();
+        listing ??= jobs.find(
+          (j: any) =>
+            j.operation === "resources" && j.adapter === "github-repos",
+        );
+        return !!listing;
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+  expect(listing.input.repositories).toContain("acme/seed-vault");
+  const reported = await request.post(`/api/runner/jobs/${listing.id}/report`, {
+    headers: runner,
+    data: {
+      leaseToken: listing.leaseToken,
+      operation: "resources",
+      output: {
+        credentialVersion: listing.input.credentialVersion,
+        outcome: "ok",
+        accounts: [{ id: "acme", name: "acme" }],
+        proven: [],
+        missing: [],
+        complete: [],
+        resources: [
+          {
+            type: "repository",
+            externalAccountId: "acme",
+            name: "seed-vault",
+            repository: {
+              provider: "github",
+              owner: "acme",
+              name: "seed-vault",
+            },
+            domains: [],
+            details: {},
+          },
+        ],
+      },
+    },
+  });
+  expect(reported.status(), await reported.text()).toBe(200);
+
+  await page.goto("/");
+  await page
+    .locator(".project-card", { hasText: "Seed Vault" })
+    .getByRole("button", { name: "Open Seed Vault" })
+    .click();
+  await page.getByRole("tab", { name: "Operations", exact: true }).click();
+  const panel = page.getByRole("tabpanel");
+  await panel
+    .getByRole("navigation", { name: "Operations views" })
+    .getByRole("button", { name: /Actions/ })
+    .click();
+  const actions = panel.getByRole("region", {
+    name: "Actions of seed-vault · acme",
+  });
+  await expect(actions).toContainText("Create tag", { timeout: 15_000 });
+  const row = actions.getByRole("listitem").filter({ hasText: "Create tag" });
+  await expect(row).toContainText("Acts outside the app");
+  await row.getByRole("button", { name: "Open" }).click();
+  const form = actions.getByRole("form", { name: "Create tag" });
+  await expect(
+    form.getByRole("textbox", { name: "Tag", exact: true }),
+  ).toBeVisible();
+  await expect(form.getByRole("textbox", { name: /^Commit\b/ })).toBeVisible();
 });

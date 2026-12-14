@@ -6,9 +6,15 @@ import assert from "node:assert/strict";
 import { runnerProtocol } from "../contract/runner-protocol.ts";
 import { owner, setup } from "./connections-fixture.ts";
 const claim = { protocol: runnerProtocol, capacity: 4 };
+/** The project's repository, listed with the sources' credential, goes first. */
+function listed(t: ReturnType<typeof setup>) {
+  const [listing] = t.connections.jobs.claim(claim);
+  assert.equal(listing?.operation, "resources");
+}
 
 test("a waiting claim answers as soon as something asks for work", async () => {
   const t = setup();
+  listed(t);
   const { jobs, operations } = t.connections;
   const started = Date.now();
   const waiting = jobs.claimWaiting({ ...claim, wait: 15_000 });
@@ -35,6 +41,7 @@ test("a waiting claim answers as soon as something asks for work", async () => {
 
 test("a report is checked against its operation before it's applied", async () => {
   const t = setup();
+  listed(t);
   const { jobs, operations } = t.connections;
   const probe = operations.addProbe(owner, "garden", {
     url: "https://garden.example/",

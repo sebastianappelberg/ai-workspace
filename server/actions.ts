@@ -29,6 +29,7 @@ import type {
   Delivery,
   Environment,
   ListedSession,
+  Project,
   RecentMerge,
   Session,
   Settings,
@@ -85,6 +86,14 @@ export function createActions(
   store.observe("meta", (before, after) => {
     if (after.id === statusKey && before?.value !== after.value)
       platforms.sourceCredentialChanged();
+  });
+  // A project made, archived or restored, or its sources changed: what its
+  // owner's sources reach is listed again at once.
+  store.observe("projects", (before, after) => {
+    const remotes = (p?: Project) =>
+      p && !p.archivedAt ? p.sources.map((r) => r.remote ?? "").join("\n") : "";
+    if (remotes(before) !== remotes(after))
+      platforms.sourcesChanged(after.ownerId);
   });
   const automations = createAutomations(store, domain);
   // A deleted automation leaves every access grant that named it.

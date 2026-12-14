@@ -458,14 +458,19 @@ export function createPlatformOperations(
         "discovered",
       );
     }
+    // Its label, as wherever the owner decides; one that names its type
+    // already isn't preceded by it.
+    const types = describe(r.adapter)?.resources;
+    const label = destinationOf(r, types);
+    const named = types && types.length > 1 ? label : `the ${kind} ${label}`;
     operations.activity({
       ownerId: r.ownerId,
       projectId: project.id,
       kind: "resource.linked",
       title:
         origin === "discovered"
-          ? `Found the ${kind} ${r.name} on ${integrationName(r.adapter)}${hosted ? " and started monitoring it" : ""}.`
-          : `Linked the ${kind} ${r.name} on ${integrationName(r.adapter)}.`,
+          ? `Found ${named} on ${integrationName(r.adapter)}${hosted ? " and started monitoring it" : ""}.`
+          : `Linked ${named} on ${integrationName(r.adapter)}.`,
       refs: { resourceId: r.id },
     });
     changed(r);
@@ -567,8 +572,21 @@ export function createPlatformOperations(
    * ignored when it comes back and asks again.
    */
   function sourceCredentialChanged() {
+    listSourcesAgain();
+  }
+  /**
+   * An owner's projects' sources changed: a project was made, archived or
+   * restored, or its sources changed. Their source connections list again
+   * now, so a repository a project newly uses appears at once. A listing
+   * still out asked about the repositories before, so, as for a new
+   * credential, its version moves on and its report is ignored.
+   */
+  function sourcesChanged(ownerId: string) {
+    listSourcesAgain(ownerId);
+  }
+  function listSourcesAgain(ownerId?: string) {
     storage.transaction(() => {
-      for (const a of storage.all("connections"))
+      for (const a of storage.all("connections", ownerId ? { ownerId } : {}))
         if (fromSources(a.adapter))
           connectionChanged(
             storage.put("connections", {
@@ -1396,6 +1414,7 @@ export function createPlatformOperations(
     reportDiscovery,
     reportResource,
     sourceCredentialChanged,
+    sourcesChanged,
     deployments,
     buildLog,
     requestLog,

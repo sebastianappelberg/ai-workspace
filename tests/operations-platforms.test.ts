@@ -886,7 +886,9 @@ test("one token connects each project's sites by itself, and nothing else holds 
     .activity;
   assert.ok(
     activity.some((a: any) =>
-      /Found the Pages project site on Cloudflare/.test(a.title),
+      /Found site \(Pages project\) · Acme \(acc1\) on Cloudflare/.test(
+        a.title,
+      ),
     ),
     JSON.stringify(activity),
   );

@@ -7,11 +7,13 @@ import {
   type IntegrationDescription,
 } from "../contract/integration.ts";
 import { description as cloudflare } from "./cloudflare/description.ts";
+import { description as github } from "./github-repos/description.ts";
 import { description as opsApp } from "./ops-app/description.ts";
 import { description as site } from "./site/description.ts";
 
 export const descriptions: readonly IntegrationDescription[] = [
   cloudflare,
+  github,
   opsApp,
   site,
 ];

@@ -274,6 +274,8 @@ test("operations shows a project's production health, with no token anywhere", a
     Authorization: "Bearer browser-runner",
     "Content-Type": "application/json",
   };
+  // The projects' repositories are listed with the sources' credential too;
+  // this journey is about the app's checks, so those listings are left be.
   const claim = async () =>
     (
       await (
@@ -282,7 +284,7 @@ test("operations shows a project's production health, with no token anywhere", a
           data: { protocol: runnerProtocol, capacity: 4 },
         })
       ).json()
-    ).jobs;
+    ).jobs.filter((w: Job) => w.operation !== "resources");
   /** Reports a job's output, as the runner does. */
   const report = (job: Job, output: object) =>
     request.post(`/api/runner/jobs/${job.id}/report`, {

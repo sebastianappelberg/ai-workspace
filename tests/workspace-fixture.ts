@@ -9,10 +9,16 @@ import type { Gateway } from "../server/gateway.ts";
 import type { GitHubConnection } from "../server/github.ts";
 import type { Job } from "../shared/types.ts";
 import { config, configured, closeAfterTest } from "./fixtures.ts";
+import type { Config } from "../server/auth.ts";
 
 export const owner = "local-owner";
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-export function setup(t: TestContext, github?: GitHubConnection) {
+export function setup(
+  t: TestContext,
+  github?: GitHubConnection,
+  /** Settings beside the fixture's own, such as the runner's token. */
+  more: Partial<Config> = {},
+) {
   const domain = new Domain(closeAfterTest(t, new Store())),
     store = domain.store;
   store.put("settings", {
@@ -39,7 +45,7 @@ export function setup(t: TestContext, github?: GitHubConnection) {
   const operationsData = closeAfterTest(t, new OperationsData());
   const app = createApp(
     store,
-    config,
+    { ...config, ...more },
     gateway,
     github,
     undefined,
@@ -131,6 +137,7 @@ export function setup(t: TestContext, github?: GitHubConnection) {
     return { job, act, finish };
   }
   return {
+    app,
     domain,
     store,
     operationsData,
