@@ -25,6 +25,7 @@ import {
 import { ciHeadline } from "../shared/ci.ts";
 import { filesChangedAfterReview } from "./delivery-machine.ts";
 import { batchSent, linkedProjects, summarize } from "./connections/index.ts";
+import { describe } from "../integrations/index.ts";
 import { ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
 
@@ -313,6 +314,9 @@ export const connectionSignals: Derivation<"connections"> = (
 ) => {
   if (
     after.status !== "needs_sign_in" ||
+    // The sources' credential isn't replaced in Settings → Connections: it
+    // has its own sign-in.
+    describe(after.adapter)?.auth.type === "source" ||
     !before ||
     before.status === "needs_sign_in" ||
     before.status === "connecting"

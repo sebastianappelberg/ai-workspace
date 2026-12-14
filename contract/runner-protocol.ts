@@ -28,7 +28,7 @@ export {
 } from "./profiles/platform.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 11;
+export const runnerProtocol = 12;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
 const leased = { leaseToken: z.string().min(1).max(200) };
@@ -229,8 +229,13 @@ export interface JobInputs {
     sealed?: SealedSecret;
   };
   disconnect: { requestId: string; credentialVersion: number };
-  /** The application's credential version when it asked. */
-  resources: { credentialVersion: number };
+  /**
+   * The application's credential version when it asked. For an integration
+   * that signs in with the sources' credential, the only repositories
+   * (`owner/name`, lower case) it wants: the projects' sources and those
+   * already linked. Nothing else is kept.
+   */
+  resources: { credentialVersion: number; repositories?: string[] };
   deployments: ResourceAddress;
   "build-log": ResourceAddress & { deploymentId: string; build?: string };
   register: PasskeyInput;
@@ -241,7 +246,9 @@ export interface JobInputs {
 }
 /**
  * One job: an adapter's operation, with its input. `credential` names the
- * vault entry it runs with: a platform connection's token, or an app's key.
+ * credential it runs with, as access grants bind it: a vault entry (a
+ * platform connection's token, or an app's key), or `source:{connection}`
+ * for the sources' credential, which comes with the job.
  * The id is the application's, and opaque to the runner.
  */
 export type Job = {
@@ -256,9 +263,21 @@ export type Job = {
     approval?: JobApproval;
     /** The access grant it runs under, when it isn't built in. */
     access?: JobAccess;
+    /**
+     * For an integration that signs in with the sources' credential: that
+     * credential, sealed to the runner's intake key for this job alone
+     * (`sourceSealId`). The runner uses it for this job and never keeps it.
+     */
+    sourceCredential?: SealedSecret;
   };
 }[JobOperation];
 export type JobOf<O extends JobOperation> = Extract<Job, { operation: O }>;
+/**
+ * What a job's source credential is sealed for: the job and its lease, so it
+ * opens for no other job, nor this one after it's handed out again.
+ */
+export const sourceSealId = (job: Pick<Job, "id" | "leaseToken">) =>
+  `${job.id}|${job.leaseToken}`;
 /** Longest a claim may wait for work to arrive. */
 export const claimWaitMs = 20_000;
 export const runnerClaimSchema = z.object({

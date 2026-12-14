@@ -37,6 +37,7 @@ import {
 import {
   deploymentActive,
   githubRepository,
+  reportedRepository,
   hostOf,
   settleCheck,
   type DeploymentView,
@@ -60,15 +61,23 @@ import {
   projectResources,
   resourceChanged,
   resourcesInUse,
+  credentialOf,
+  credentialFor,
+  sourceConnection,
 } from "./links.ts";
 import type { IntakeKey } from "../../contract/seal.ts";
 import { sealedSchema } from "../../contract/runner-protocol.ts";
-import { fillTemplate } from "../../contract/integration.ts";
+import {
+  declares,
+  fillTemplate,
+  sendsCredential,
+} from "../../contract/integration.ts";
 import {
   describe,
   integrationName,
   resourceTypeName,
   signsInWithToken,
+  sourceIntegrations,
   appIntegration,
   appType,
   checkIntegration,
@@ -103,6 +112,21 @@ export const primaryHostSchema = z.object({
   host: z.string().trim().toLowerCase().max(253),
 });
 export { resourceKey };
+/** Whether a resource's integration declares an operation, so it's scheduled. */
+const scheduled = (
+  r: { adapter: string },
+  operation: "deployments" | "build-log",
+) => declares(describe(r.adapter), operation);
+/** Whether a connection's credential is listed with: a token's, or the sources'. */
+const listed = (adapter: string) => {
+  const d = describe(adapter);
+  return !!d && sendsCredential(d) && declares(d, "resources");
+};
+/** Whether a connection signs in with the sources' credential. */
+const fromSources = (adapter: string) =>
+  describe(adapter)?.auth.type === "source";
+/** The most repositories one listing asks for: what one report may hold. */
+const repositoriesMax = 500;
 /** The area of its service a resource type is in, as its description says. */
 const areaOf = (r: { adapter: string; type: string }) =>
   describe(r.adapter)?.resources.find((t) => t.type === r.type)?.area;
@@ -171,11 +195,11 @@ export function createPlatformOperations(
         (c) =>
           !!c.platform && (!connectionId || c.connectionId === connectionId),
       );
-  /** A project's platform resources. */
+  /** A project's platform resources whose deployments are collected. */
   const projectPlatform = (projectId: string) =>
     projectResources(storage, projectId)
       .map((x) => x.resource)
-      .filter((c) => !!c.platform);
+      .filter((c) => !!c.platform && scheduled(c, "deployments"));
   const projectsOf = (owner: string) =>
     ports.projects.list(owner).filter((p) => !p.workspace && !p.archived);
 
@@ -333,6 +357,32 @@ export function createPlatformOperations(
     (r.platform?.domains ?? [])
       .map((d) => d.host)
       .filter((h) => !h.includes("*"));
+  /** Whether any project link names a resource, one the owner removed too. */
+  const everLinked = (resourceId: string) =>
+    storage.all("projectLinks").some((l) => l.resourceId === resourceId);
+  /**
+   * The repositories a connection signing in with the sources' credential
+   * wants, lowercased: its owner's projects' sources, and those of its
+   * resources a project links or once linked. Nothing else is kept.
+   */
+  function wantedRepositories(a: Connection): Set<string> {
+    const wanted = new Set<string>();
+    for (const p of projectsOf(a.ownerId))
+      for (const source of p.sources) {
+        const name = source.remote && githubRepository(source.remote);
+        if (name) wanted.add(name);
+      }
+    for (const r of platformResources(a.id)) {
+      const repo = repoOf(r);
+      if (repo && everLinked(r.id)) wanted.add(repo);
+    }
+    return wanted;
+  }
+  /** Forgets a source connection's resources no project wants or links. */
+  function forgetUnwanted(a: Connection, keep: Set<string>) {
+    for (const r of platformResources(a.id))
+      if (!keep.has(r.id) && !everLinked(r.id)) forgetResource(r);
+  }
   function evidence(owner: string) {
     const projects = projectsOf(owner);
     const byRepo = new Map<string, ProjectRef[]>(),
@@ -379,11 +429,13 @@ export function createPlatformOperations(
     origin: ProjectLink["origin"],
   ) {
     const kind = resourceTypeName(r.type);
+    const hosted = scheduled(r, "deployments");
     // Collected from now on, if no project was using it.
-    if (!linkedProjects(storage, r.id).length)
+    if (hosted && !linkedProjects(storage, r.id).length)
       storage.put("resources", { ...r, nextDeploymentsAt: now() });
     linkResource(storage, r, project.id, origin);
-    // Site checks on its own domains, or its platform address without any.
+    // Site checks on its own domains, or its platform address without any:
+    // only a hosting platform serves them.
     const probed = new Set(
       projectResources(storage, project.id)
         .filter((x) => x.resource.adapter === checkIntegration)
@@ -393,7 +445,7 @@ export function createPlatformOperations(
       (d) => !d.host.includes("*") && !badDomain.has(d.status ?? ""),
     );
     const custom = usable.filter((d) => d.kind === "custom");
-    for (const d of (custom.length ? custom : usable).slice(
+    for (const d of (!hosted ? [] : custom.length ? custom : usable).slice(
       0,
       probesPerResource,
     )) {
@@ -412,7 +464,7 @@ export function createPlatformOperations(
       kind: "resource.linked",
       title:
         origin === "discovered"
-          ? `Found the ${kind} ${r.name} on ${integrationName(r.adapter)} and started monitoring it.`
+          ? `Found the ${kind} ${r.name} on ${integrationName(r.adapter)}${hosted ? " and started monitoring it" : ""}.`
           : `Linked the ${kind} ${r.name} on ${integrationName(r.adapter)}.`,
       refs: { resourceId: r.id },
     });
@@ -496,6 +548,37 @@ export function createPlatformOperations(
     if (storage.get("meta", "runner:intake")?.value === value) return;
     storage.put("meta", { ...entity("runner:intake"), value });
   }
+  /**
+   * Each owner with a project has a connection to every integration that
+   * signs in with the sources' credential and lists what it reaches: there's
+   * nothing for the owner to set up.
+   */
+  function ensureSourceConnections() {
+    const listing = sourceIntegrations.filter((d) => listed(d.id));
+    if (!listing.length) return;
+    for (const ownerId of ports.projects.owners())
+      for (const d of listing)
+        if (!storage.get("connections", `${d.id}:${ownerId}`))
+          connectionChanged(sourceConnection(storage, ownerId, d.id));
+  }
+  /**
+   * The sources' credential changed: what it reaches is listed again now.
+   * Its version moves on, so a listing still out with the previous one is
+   * ignored when it comes back and asks again.
+   */
+  function sourceCredentialChanged() {
+    storage.transaction(() => {
+      for (const a of storage.all("connections"))
+        if (fromSources(a.adapter))
+          connectionChanged(
+            storage.put("connections", {
+              ...a,
+              credentialVersion: a.credentialVersion + 1,
+              discoverRequestedAt: now(),
+            }),
+          );
+    });
+  }
   const due = (value?: string) => !value || Date.parse(value) <= Date.now();
   const address = (c: Resource): ResourceAddress => ({
     resourceType: c.type,
@@ -559,6 +642,7 @@ export function createPlatformOperations(
         if (work.length >= b.capacity) break;
         const wanted = c.logRequests?.[0];
         if (!wanted || c.status === "needs_sign_in") continue;
+        if (!scheduled(c, "build-log")) continue;
         const lease = grantLease();
         storage.put("resources", { ...c, ...lease });
         const known = data.deployments.get(c.id, wanted);
@@ -567,7 +651,7 @@ export function createPlatformOperations(
           leaseToken: lease.leaseToken,
           adapter: c.adapter,
           operation: "build-log",
-          credential: c.connectionId,
+          credential: credentialFor(storage, c),
           input: {
             ...address(c),
             deploymentId: wanted,
@@ -575,12 +659,26 @@ export function createPlatformOperations(
           },
         });
       }
+      ensureSourceConnections();
       for (const a of storage.all("connections")) {
         if (work.length >= b.capacity) break;
-        if (!signsInWithToken(a.adapter)) continue;
+        if (!listed(a.adapter)) continue;
         if (a.leaseToken && !leaseExpired(a)) continue;
         if (a.status === "connecting" || changing.has(a.id)) continue;
         if (!a.discoverRequestedAt && !due(a.nextCheckAt)) continue;
+        // The sources' credential is asked only about what projects use.
+        const repositories = fromSources(a.adapter)
+          ? [...wantedRepositories(a)].sort().slice(0, repositoriesMax)
+          : undefined;
+        if (repositories && !repositories.length) {
+          forgetUnwanted(a, new Set());
+          storage.put("connections", {
+            ...a,
+            discoverRequestedAt: undefined,
+            nextCheckAt: after(discoverEvery),
+          });
+          continue;
+        }
         const lease = grantLease();
         storage.put("connections", { ...a, ...lease });
         work.push({
@@ -588,8 +686,11 @@ export function createPlatformOperations(
           leaseToken: lease.leaseToken,
           adapter: a.adapter,
           operation: "resources",
-          credential: a.id,
-          input: { credentialVersion: a.credentialVersion },
+          credential: credentialOf(a),
+          input: {
+            credentialVersion: a.credentialVersion,
+            ...(repositories && { repositories }),
+          },
         });
       }
       for (const c of resources.sort((x, y) =>
@@ -597,6 +698,7 @@ export function createPlatformOperations(
       )) {
         if (work.length >= b.capacity) break;
         if (c.status === "needs_sign_in" || !due(c.nextDeploymentsAt)) continue;
+        if (!scheduled(c, "deployments")) continue;
         const current = storage.get("resources", c.id)!;
         if (current.leaseToken && !leaseExpired(current)) continue;
         const lease = grantLease();
@@ -606,7 +708,7 @@ export function createPlatformOperations(
           leaseToken: lease.leaseToken,
           adapter: c.adapter,
           operation: "deployments",
-          credential: c.connectionId,
+          credential: credentialFor(storage, c),
           input: address(c),
         });
       }
@@ -682,7 +784,9 @@ export function createPlatformOperations(
   function blockResources(a: Connection, message?: string) {
     for (const c of platformResources(a.id)) {
       if (c.status === "paused") continue;
-      if (message && c.status !== "needs_sign_in") {
+      // Nothing is collected about it, so there's nothing to block; one
+      // blocked all the same is let go when the credential works again.
+      if (message && c.status !== "needs_sign_in" && c.capabilities.length) {
         const next = storage.put("resources", {
           ...c,
           status: "needs_sign_in",
@@ -760,14 +864,15 @@ export function createPlatformOperations(
         nextCheckAt: after(discoverEvery),
       });
       const seen = new Set<string>();
+      // The sources' credential keeps only what projects use, whatever came.
+      const wanted = fromSources(a.adapter) ? wantedRepositories(a) : undefined;
+      const collected = declares(describe(a.adapter), "deployments");
       for (const found of b.resources) {
+        const repository = reportedRepository(found);
+        if (wanted && !wanted.has(repository ?? "")) continue;
         const key = resourceKey(a.id, found);
         seen.add(key);
         const known = storage.get("resources", key);
-        const repository =
-          found.repository && /^(github|git)$/i.test(found.repository.provider)
-            ? `${found.repository.owner}/${found.repository.name}`.toLowerCase()
-            : undefined;
         storage.put("resources", {
           ...(known ?? {
             ...entity(key),
@@ -776,9 +881,9 @@ export function createPlatformOperations(
             adapter: a.adapter,
             type: found.type,
             name: found.name,
-            capabilities: ["deployments"],
-            status:
-              a.status === "needs_sign_in" ? "needs_sign_in" : "connected",
+            capabilities: collected ? ["deployments"] : [],
+            // The listing worked, so the credential does.
+            status: "connected",
             checks: {},
           }),
           platform: {
@@ -802,13 +907,15 @@ export function createPlatformOperations(
       }
       // Gone from the platform, where the listing was complete. One a project
       // still uses stays, so what was collected about it isn't lost unasked.
-      for (const r of platformResources(a.id))
-        if (
-          !seen.has(r.id) &&
-          b.complete.includes(areaOf(r) ?? "") &&
-          !linkedProjects(storage, r.id).length
-        )
-          forgetResource(r);
+      if (wanted) forgetUnwanted(a, seen);
+      else
+        for (const r of platformResources(a.id))
+          if (
+            !seen.has(r.id) &&
+            b.complete.includes(areaOf(r) ?? "") &&
+            !linkedProjects(storage, r.id).length
+          )
+            forgetResource(r);
       blockResources(next);
       place(a.ownerId);
       connectionChanged(next);
@@ -952,6 +1059,7 @@ export function createPlatformOperations(
           .find((d) => d.status !== "queued" && d.status !== "building");
         const log = failed && data.deployments.log(c.id, failed.id);
         if (
+          scheduled(c, "build-log") &&
           failed?.status === "failed" &&
           failed.build &&
           (!log || log.error) &&
@@ -1099,6 +1207,11 @@ export function createPlatformOperations(
     return storage.transaction(() => {
       const c = projectResource(owner, projectId, resourceId);
       ensure(
+        scheduled(c, "build-log"),
+        `${integrationName(c.adapter)} has no build logs to fetch`,
+        409,
+      );
+      ensure(
         data.deployments.get(c.id, deploymentId),
         "Deployment not found",
         404,
@@ -1120,7 +1233,10 @@ export function createPlatformOperations(
     const resources = projectResources(storage, projectId).map(
       (x) => x.resource,
     );
-    const platformsOf = resources.filter((c) => !!c.platform);
+    // Hosting platforms' resources: what serves the project's domains.
+    const platformsOf = resources.filter(
+      (c) => !!c.platform && scheduled(c, "deployments"),
+    );
     // Each resource's live deployment, however much history the others have.
     const names = new Map(platformsOf.map((c) => [c.id, c.name]));
     const deliveries = deliveriesByCommit(projectId);
@@ -1279,6 +1395,7 @@ export function createPlatformOperations(
     reportRequest,
     reportDiscovery,
     reportResource,
+    sourceCredentialChanged,
     deployments,
     buildLog,
     requestLog,

@@ -57,6 +57,10 @@ export const tokenIntegrations = descriptions.filter(
 );
 export const signsInWithToken = (id: string) =>
   describe(id)?.auth.type === "token";
+/** Integrations that sign in with the credential of the projects' sources. */
+export const sourceIntegrations = descriptions.filter(
+  (d) => d.auth.type === "source",
+);
 /** A resource type's name, from whichever integration describes it. */
 export function resourceTypeName(type: string): string {
   for (const d of [...descriptions, ...standIns.values()])

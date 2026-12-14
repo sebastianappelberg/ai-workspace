@@ -2,7 +2,7 @@
 // keeps the records and checks what it can; the runner checks the owner's
 // passkey over exactly what it would send before sending anything, so a batch
 // the application alone marked approved never runs.
-import { keyNameOf, projectResources } from "./links.ts";
+import { credentialFor, projectResources } from "./links.ts";
 import { z } from "zod";
 import { DomainError, ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
@@ -887,7 +887,7 @@ export function createOperationsBatches(
           leaseToken: lease.leaseToken,
           adapter: c.adapter,
           operation: "apply",
-          credential: keyNameOf(storage, c) ?? "",
+          credential: credentialFor(storage, c),
           input: {
             pending: batch.items.flatMap((item, index) =>
               item.status === "pending" ? [index] : [],

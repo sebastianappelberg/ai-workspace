@@ -93,6 +93,8 @@ export interface GitHubConnection {
   stop(): Promise<void>;
 }
 
+/** The record the connection's state is kept in: its changes are its own. */
+export const statusKey = "github:status";
 export function createGitHubConnection(
   store: Store,
   dataDir: string,
@@ -106,7 +108,7 @@ export function createGitHubConnection(
   const save = (value: GitHubConnectionState) => {
     store.transaction(() => {
       store.put("meta", {
-        ...entity("github:status"),
+        ...entity(statusKey),
         value: JSON.stringify(value),
       });
       store.event("github.connection.updated", value);
@@ -127,7 +129,7 @@ export function createGitHubConnection(
     save(missing.length ? { ...rest, missingScopes: missing } : rest);
   };
   const status = (): GitHubConnectionState => {
-    const record = store.get("meta", "github:status");
+    const record = store.get("meta", statusKey);
     const value: GitHubConnectionState = record
       ? JSON.parse(record.value)
       : { status: "disconnected" };

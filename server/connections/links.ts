@@ -9,6 +9,7 @@ import {
 } from "../../contract/connections.ts";
 import type { Resource } from "../../contract/operations.ts";
 import {
+  describe,
   integrationName,
   appIntegration,
   checkIntegration,
@@ -78,6 +79,55 @@ export function keyNameOf(
   r: Pick<Resource, "connectionId">,
 ): string | undefined {
   return storage.get("connections", r.connectionId)?.keyName;
+}
+/**
+ * The credential a connection's jobs run with, as access grants bind it:
+ * none for site checks; `source:{id}` for the sources' credential, which
+ * comes with each job; otherwise its vault entry, an app's key or a token.
+ * No vault entry's name has a colon, so they never meet.
+ */
+export function credentialOf(
+  c: Pick<Connection, "adapter" | "id" | "keyName">,
+) {
+  const type = describe(c.adapter)?.auth.type;
+  if (type === "none") return "";
+  if (type === "source") return `source:${c.id}`;
+  return c.keyName ?? c.id;
+}
+/** The credential a resource's jobs run with: its connection's. */
+export function credentialFor(
+  storage: Storage,
+  r: Pick<Resource, "connectionId">,
+): string {
+  const c = storage.get("connections", r.connectionId);
+  return c ? credentialOf(c) : "";
+}
+/**
+ * An owner's connection to an integration that signs in with the sources'
+ * credential: there's nothing to set up, so it's made when first needed.
+ */
+export function sourceConnection(
+  storage: Storage,
+  ownerId: string,
+  integration: string,
+): Connection {
+  const id = `${integration}:${ownerId}`;
+  return (
+    storage.get("connections", id) ??
+    storage.put("connections", {
+      ...entity(id),
+      ownerId,
+      adapter: integration,
+      name: integrationName(integration),
+      status: "connected",
+      accounts: [],
+      proven: [],
+      missing: [],
+      credentialVersion: 0,
+      // What its credential reaches is listed straight away.
+      discoverRequestedAt: new Date().toISOString(),
+    })
+  );
 }
 /** The owner's one connection for site checks, which needs no credential. */
 export function siteConnection(storage: Storage, ownerId: string): Connection {

@@ -283,3 +283,20 @@ test("a listed write runs without a passkey only when its description says it ma
   );
   assert.deepEqual(ran, ["write create_tag garden"]);
 });
+
+test("a built-in read names exactly one resource, as a granted one does", async (t) => {
+  const { env, ran, read } = setup(t);
+  const out = async (job: Job) => (await runJob(job, env)) as JobOutput<"read">;
+  // "tags" is built in: no grant is asked for, but the target still is.
+  for (const job of [
+    read("tags", undefined),
+    read("tags", garden, undefined, "https://elsewhere.example.com"),
+  ]) {
+    const answer = await out(job);
+    assert.equal(answer.outcome, "unauthorized");
+    assert.match(answer.message ?? "", /exactly one resource/);
+  }
+  assert.deepEqual(ran, [], "The adapter never ran");
+  assert.equal((await out(read("tags", garden))).outcome, "ok");
+  assert.deepEqual(ran, ["read tags garden"]);
+});

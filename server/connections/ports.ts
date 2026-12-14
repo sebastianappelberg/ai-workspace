@@ -59,6 +59,8 @@ export interface Projects {
   list(ownerId: string): ProjectRef[];
   /** Ids of archived projects, whose resources aren't collected. */
   archived(): Set<string>;
+  /** Owners with a project that isn't archived. */
+  owners(): string[];
   /** Commits the workbench merged to a project's main, and which delivery did. */
   merged(
     projectId: string,
@@ -110,12 +112,21 @@ export interface Authority {
    */
   mayWrite(ownerId: string, principal: AccessPrincipal): true | string;
 }
+/**
+ * The credential of the owner's projects' sources, which the host holds:
+ * what an integration that signs in with it uses, one job at a time.
+ */
+export interface Sources {
+  /** The credential now, or nothing when there's none to give; never throws. */
+  credential(ownerId: string): Promise<string | undefined>;
+}
 export interface Ports {
   storage: Storage;
   events: Events;
   projects: Projects;
   sessions: Sessions;
   authority: Authority;
+  sources: Sources;
 }
 
 export const now = () => new Date().toISOString();

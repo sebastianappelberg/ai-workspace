@@ -20,6 +20,7 @@ export type {
   ProjectRef,
   Projects,
   Sessions,
+  Sources,
   Storage,
 } from "./ports.ts";
 export { OperationsData, startOperationsRetention } from "./data.ts";
@@ -82,6 +83,7 @@ export function createConnections(
     reads,
     batches,
     access,
+    ports.sources,
   );
   wake = jobs.wake;
   const approvals = createConnectionApprovals(ports.storage, batches, access);

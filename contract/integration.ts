@@ -45,6 +45,22 @@ const auth = z.discriminatedUnion("type", [
    * every request is signed with it, as workbench-ops/1 says.
    */
   z.object({ type: z.literal("key") }),
+  /**
+   * The credential of the projects' sources, which the application already
+   * holds: nothing to set up. The application seals it to the runner for
+   * each job that needs it, and the runner never keeps it.
+   */
+  z
+    .object({
+      type: z.literal("source"),
+      /** The header a request carries it in, and its scheme. */
+      header: z.string().regex(/^[A-Za-z-]{1,40}$/),
+      scheme: z
+        .string()
+        .regex(/^[A-Za-z]{1,20}$/)
+        .optional(),
+    })
+    .strict(),
   /** A token the owner pastes, sealed in the browser to the runner. */
   z.object({
     type: z.literal("token"),
@@ -156,6 +172,14 @@ export function describedOperations(d: IntegrationDescription): {
     ),
   };
 }
+/** Whether a description declares an operation, so the core may schedule it. */
+export const declares = (
+  d: IntegrationDescription | undefined,
+  operation: ProfileOperation,
+) => !!d && declaredOperations(d).has(operation);
+/** Whether its requests carry a credential the runner adds to a header. */
+export const sendsCredential = (d: IntegrationDescription) =>
+  d.auth.type === "token" || d.auth.type === "source";
 /** Whether a description offers a profile. */
 export const offers = (d: IntegrationDescription, profile: ProfileName) =>
   !!d.profiles[profile]?.length;

@@ -16,7 +16,7 @@ import {
   newRepositorySchema,
   repositoryRetrySchema,
 } from "./protocol.ts";
-import type { GitHubConnection } from "./github.ts";
+import { statusKey, type GitHubConnection } from "./github.ts";
 import { createConnections, OperationsData } from "./connections/index.ts";
 import { connectionsHost } from "./connections-host.ts";
 import { createAutomations } from "./automations.ts";
@@ -80,7 +80,12 @@ export function createActions(
   operationsData = new OperationsData(),
 ) {
   const { operations, platforms, reads, batches, approvals, access, jobs } =
-    createConnections(connectionsHost(store, domain), operationsData);
+    createConnections(connectionsHost(store, domain, github), operationsData);
+  // A changed source credential is listed with again at once.
+  store.observe("meta", (before, after) => {
+    if (after.id === statusKey && before?.value !== after.value)
+      platforms.sourceCredentialChanged();
+  });
   const automations = createAutomations(store, domain);
   // A deleted automation leaves every access grant that named it.
   const removeAutomation = automations.remove;

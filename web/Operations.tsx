@@ -11,7 +11,11 @@ import type {
   OperationsSignal,
   RunnerState,
 } from "../contract/operations.ts";
-import { logFloors, logLevelName } from "../contract/operations.ts";
+import {
+  destinationOf,
+  logFloors,
+  logLevelName,
+} from "../contract/operations.ts";
 import { api } from "./ui.tsx";
 import { Activity, Queues } from "./OperationsQueues.tsx";
 import { Deployments, ProductionCard } from "./OperationsDeployments.tsx";
@@ -20,6 +24,7 @@ import { Automations } from "./Automations.tsx";
 import type { AutomationModelOptions } from "./Models.tsx";
 import {
   appIntegration,
+  describe,
   areaName,
   integrationName,
   resourceTypeName,
@@ -145,10 +150,12 @@ function ResourceRow({
     [editing, setEditing] = useState(false);
   const contract = c.adapter === appIntegration;
   const platform = !!c.platform;
+  // A platform's resource with its account, as wherever the owner decides.
+  const label = destinationOf(c, describe(c.adapter)?.resources);
   return (
     <li>
       <div className="operations-row">
-        <strong>{c.name}</strong>
+        <strong>{label}</strong>
         <small>
           {platform
             ? `${integrationName(c.adapter)} ${resourceTypeName(c.type)}`
@@ -189,9 +196,9 @@ function ResourceRow({
           </button>
           <button
             type="button"
-            aria-label={`Remove ${c.name}`}
+            aria-label={`Remove ${label}`}
             onClick={() => {
-              if (confirm(`Stop monitoring ${c.name} and forget its history?`))
+              if (confirm(`Stop monitoring ${label} and forget its history?`))
                 void act(
                   `/projects/${projectId}/operations/resources/${c.id}`,
                   "DELETE",
@@ -207,7 +214,11 @@ function ResourceRow({
       </div>
       <div className="operations-detail">
         {platform
-          ? [c.platform!.repository, `checked ${ago(c.platform!.okAt)}`]
+          ? [
+              c.platform!.repository,
+              // Only what's collected was ever checked.
+              c.capabilities.length > 0 && `checked ${ago(c.platform!.okAt)}`,
+            ]
               .filter(Boolean)
               .join(" · ")
           : c.baseUrl || "The session will record the address."}

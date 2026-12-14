@@ -457,6 +457,8 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
     for (const l of storage.all("projectLinks", { ownerId: owner })) {
       const c = resources.get(l.resourceId);
       if (!c || l.dismissed) continue;
+      // Nothing is watched on it, such as a repository only acted on.
+      if (!c.capabilities.length && !Object.keys(c.checks).length) continue;
       byProject.set(l.projectId, [...(byProject.get(l.projectId) ?? []), c]);
     }
     return Object.fromEntries(

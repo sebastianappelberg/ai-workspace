@@ -12,10 +12,12 @@
 // description declares, so no adapter ever holds a credential.
 import { redact } from "../contract/redact.ts";
 import { openSecret } from "../contract/seal.ts";
+import { reportedRepository } from "../contract/platforms.ts";
 import { guardedFetch, type EgressOptions } from "./egress.ts";
 import {
   claimWaitMs,
   runnerProtocol,
+  sourceSealId,
   type Job,
   type JobApproval,
   type JobInputs,
@@ -25,6 +27,7 @@ import {
 import {
   declaredOperations,
   describedOperations,
+  sendsCredential,
   type AdapterContext,
   type Api,
   type Integration,
@@ -84,23 +87,25 @@ export interface RunnerEnv {
   retryMs?: number;
 }
 /**
- * Whether a read or write names exactly one target, and it's the one its
- * grant or approval was signed for. An app's address is checked against the
- * signed one; a platform resource's id is made from what names it, so
- * another resource's name can't pass as this one, and naming none at all
- * never passes for it.
+ * Whether a read or write names exactly one target, and, when it runs under
+ * a grant or approval, it's the one that was signed for. An app's address is
+ * checked against the signed one; a platform resource's id is made from
+ * what names it, so another resource's name can't pass as this one, and
+ * naming none at all never passes. A built-in read has nothing signed, so
+ * it's held to naming exactly one.
  */
 function boundTo(
   job: Job,
-  signed: { connectionId: string; resourceId: string },
+  signed?: { connectionId: string; resourceId: string },
 ) {
   if (job.operation !== "read" && job.operation !== "apply") return true;
   const r = job.input.resource;
   const address =
     job.operation === "read" ? job.input.baseUrl : job.approval?.address;
   if (!r) return !!address;
+  if (address) return false;
   return (
-    !address &&
+    !signed ||
     resourceKey(signed.connectionId, {
       type: r.resourceType,
       externalAccountId: r.externalAccountId,
@@ -160,7 +165,7 @@ export function apiFor(
   const own =
     d.hosts.includes("{address}") && address ? hostOf(address) : undefined;
   return {
-    hasCredential: d.auth.type !== "token" || !!token,
+    hasCredential: !sendsCredential(d) || !!token,
     async fetch(url, init = {}, options = {}) {
       const absolute = /^https?:\/\//i.test(url);
       if (!absolute && !base)
@@ -178,7 +183,7 @@ export function apiFor(
           `${d.name} may only reach the hosts it declares, not ${target.hostname}`,
         );
       const headers = { ...init.headers };
-      if (d.auth.type === "token" && token)
+      if ((d.auth.type === "token" || d.auth.type === "source") && token)
         headers[d.auth.header] = d.auth.scheme
           ? `${d.auth.scheme} ${token}`
           : token;
@@ -195,12 +200,43 @@ const signerOf = (key: ContractKey): Signer => ({
   x: key.x,
   token: (audience, options) => signToken(key, audience, options),
 });
+/**
+ * The sources' credential a job brought, opened for this job and its lease
+ * alone; nothing when there's none, or it was sealed for anything else. It's
+ * never written anywhere.
+ */
+async function sourceToken(
+  job: Job,
+  d: IntegrationDescription,
+  env: RunnerEnv,
+) {
+  if (d.auth.type !== "source" || !job.sourceCredential) return undefined;
+  try {
+    const token = (
+      await openSecret(
+        (await env.vault.intake()).privateJwk,
+        job.sourceCredential,
+        sourceSealId(job),
+        d.id,
+      )
+    ).trim();
+    return /^[!-~]{8,1000}$/.test(token) ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
 /** What an adapter is given for one job: never the credential itself. */
-function contextFor(
+async function contextFor(
   job: Job,
   integration: Integration,
   env: RunnerEnv,
-): { ctx: AdapterContext; scrub: <T>(value: T) => T; version?: number } {
+): Promise<{
+  ctx: AdapterContext;
+  scrub: <T>(value: T) => T;
+  version?: number;
+  /** Why it has no credential, for an integration that needs one each job. */
+  missing?: string;
+}> {
   const d = integration.description;
   const stored =
     d.auth.type === "token" && job.credential
@@ -210,11 +246,19 @@ function contextFor(
     d.auth.type === "key" && job.credential
       ? env.vault.key(job.credential)
       : undefined;
-  const scrub = <T>(value: T) => scrubbed(value, stored?.token);
+  const source = await sourceToken(job, d, env);
+  const token = stored?.token ?? source;
+  const scrub = <T>(value: T) => scrubbed(value, token);
   const report = env.report ?? (async () => {});
   return {
+    ...(d.auth.type === "source" &&
+      !source && {
+        missing: job.sourceCredential
+          ? "The sources' credential came sealed for another job, so nothing was sent."
+          : "The workbench has no credential for the projects' sources right now, so nothing was sent.",
+      }),
     ctx: {
-      api: apiFor(d, env, addressOf(job), stored?.token),
+      api: apiFor(d, env, addressOf(job), token),
       ...(key && { signer: signerOf(key) }),
       report: (output) => report(scrub(output)),
       retryMs: env.retryMs ?? 2_000,
@@ -240,6 +284,12 @@ export async function runJob(
   const integration = env.integrations[job.adapter];
   if (!integration) return unsupported(job, env.vault);
   const { description: d, adapter } = integration;
+  // The sources' credential goes only to an integration that signs in with it.
+  if (job.sourceCredential && d.auth.type !== "source")
+    return refuse(
+      job,
+      `${d.name} doesn't sign in with the sources' credential, so nothing ran.`,
+    );
   switch (job.operation) {
     case "key": {
       if (d.auth.type !== "key")
@@ -264,9 +314,13 @@ export async function runJob(
   ) as
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined;
   if (!handler && job.operation !== "apply") return unsupported(job, env.vault);
-  const { ctx, scrub, version } = contextFor(job, integration, env);
+  const { ctx, scrub, version, missing } = await contextFor(
+    job,
+    integration,
+    env,
+  );
   if (job.operation === "apply")
-    return runApproved(job, env, ctx, integration, handler, scrub);
+    return runApproved(job, env, ctx, integration, handler, scrub, missing);
   const listed = listedOf(d);
   if (
     job.operation === "read" &&
@@ -277,6 +331,9 @@ export async function runJob(
       outcome: "not_found",
       message: `${d.name} lists no read "${clip(job.input.operation, 64)}"`,
     };
+  // Built in or granted, a read names exactly one resource.
+  if (!boundTo(job))
+    return refuse(job, "The job doesn't name exactly one resource");
   const free = d.builtIn;
   if (free !== "*" && !free.includes(readName(job)))
     try {
@@ -304,14 +361,30 @@ export async function runJob(
       if (!(error instanceof PasskeyRefused)) throw error;
       return refuse(job, clip(error.message));
     }
+  // Nothing goes out without the credential that comes with each job.
+  if (missing) return withoutCredential(job, missing);
   const output = scrub(await handler!(job.input, ctx));
-  // What a token can see is about the token the runner holds, so a report
-  // about one since replaced is ignored.
-  if (job.operation === "resources" && output && version !== undefined)
+  if (job.operation === "resources" && output) {
+    const listed = output as JobOutput<"resources">;
+    // Only the repositories asked for leave the runner.
+    const wanted = job.input.repositories && new Set(job.input.repositories);
     return {
-      ...(output as JobOutput<"resources">),
-      credentialVersion: version,
+      ...listed,
+      ...(wanted && {
+        resources: listed.resources.filter((r) =>
+          wanted.has(reportedRepository(r) ?? ""),
+        ),
+      }),
+      // What a token can see is about the token the runner holds, so a
+      // report about one since replaced is ignored. A credential that comes
+      // with the job is the one the application asked with.
+      credentialVersion:
+        version ??
+        (d.auth.type === "source"
+          ? job.input.credentialVersion
+          : listed.credentialVersion),
     };
+  }
   return output;
 }
 /** Each vault's token changes still running, by connection. */
@@ -420,6 +493,7 @@ async function runApproved(
   handler:
     ((input: unknown, ctx: unknown) => Promise<JobOutput | void>) | undefined,
   scrub: <T>(value: T) => T,
+  missing?: string,
 ): Promise<JobOutput<"apply">> {
   const { passkeys } = env;
   const refused = (message: string): JobOutput<"apply"> => ({
@@ -444,6 +518,8 @@ async function runApproved(
     return refused(
       `${integration.description.name} lists no such write, so nothing ran.`,
     );
+  // Refused before it's used, so it can run once the credential is back.
+  if (missing) return refused(missing);
   const statement = statementOf(a);
   let state: ReturnType<Passkeys["approve"]>;
   try {
@@ -535,17 +611,27 @@ async function automatic(
   const verdict = await vet(a, ctx);
   if (verdict !== true) throw new PasskeyRefused(verdict);
 }
+/** A job that came without the credential its integration needs each time. */
+function withoutCredential(job: Job, message: string): JobOutput {
+  if (job.operation === "read")
+    return { outcome: "credential_missing", message: clip(message) };
+  return unsupported(job, undefined, message);
+}
 /** A job for an adapter or operation this runner doesn't have. */
-function unsupported(job: Job, vault: Vault): JobOutput {
+function unsupported(
+  job: Job,
+  vault: Vault | undefined,
+  message = `This runner doesn't know ${job.adapter}.`,
+): JobOutput {
   const missing = {
     outcome: "credential_missing" as const,
-    message: `This runner doesn't know ${job.adapter}.`,
+    message: clip(message),
   };
   switch (job.operation) {
     case "connect":
       return { ok: false, error: missing.message };
     case "disconnect":
-      if (job.credential) vault.forgetCredential(job.credential);
+      if (job.credential) vault?.forgetCredential(job.credential);
       return { ok: true };
     case "resources":
       return {

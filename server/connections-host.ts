@@ -11,6 +11,7 @@ import {
   type Project,
 } from "../shared/types.ts";
 import { may } from "./authority.ts";
+import type { GitHubConnection } from "./github.ts";
 
 const ref = (p: Project): ProjectRef => ({
   id: p.id,
@@ -20,7 +21,11 @@ const ref = (p: Project): ProjectRef => ({
   sources: p.sources.map((r) => ({ id: r.id, remote: r.remote })),
 });
 
-export function connectionsHost(store: Store, domain: Domain): Ports {
+export function connectionsHost(
+  store: Store,
+  domain: Domain,
+  github?: GitHubConnection,
+): Ports {
   return {
     storage: store,
     events: store,
@@ -37,6 +42,13 @@ export function connectionsHost(store: Store, domain: Domain): Ports {
             .list("projects", { archived: true, limit: 500 })
             .map((p) => p.id),
         ),
+      owners: () => [
+        ...new Set(
+          store
+            .list("projects", { archived: false, limit: 500 })
+            .map((p) => p.ownerId),
+        ),
+      ],
       merged: (projectId) =>
         store.list("deliveries", { projectId, limit: 500 }).flatMap((d) =>
           d.status === "merged" && d.squash?.revision
@@ -69,6 +81,17 @@ export function connectionsHost(store: Store, domain: Domain): Ports {
           );
       },
       sessionOf: (origin) => workspaceVia(origin as Origin)?.sessionId,
+    },
+    // Today every source is a repository Connect GitHub's token reaches, as
+    // the worker's `sourceAccess` answers too.
+    sources: {
+      credential: async () => {
+        try {
+          return (await github?.token()) || undefined;
+        } catch {
+          return undefined;
+        }
+      },
     },
     authority: {
       automations: (ownerId) =>

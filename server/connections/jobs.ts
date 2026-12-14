@@ -7,6 +7,7 @@
 import {
   claimWaitMs,
   jobOutputs,
+  sourceSealId,
   type Job,
   type JobOperation,
   type RunnerClaim,
@@ -24,7 +25,9 @@ import type { PlatformOperations } from "./platforms.ts";
 import type { OperationsReads } from "./reads.ts";
 import type { OperationsBatches } from "./batches.ts";
 import type { ConnectionAccess } from "./access.ts";
-import type { Storage } from "./ports.ts";
+import type { Sources, Storage } from "./ports.ts";
+import { sealSecret, type IntakeKey } from "../../contract/seal.ts";
+import { describe } from "../../integrations/index.ts";
 
 /** The operations each kind of job may report. */
 const reported: Record<JobKind, readonly JobOperation[]> = {
@@ -63,6 +66,7 @@ export function createJobs(
   reads: OperationsReads,
   batches: OperationsBatches,
   access: ConnectionAccess,
+  sources: Sources,
 ) {
   /**
    * What the owner is waiting on goes first: passkeys and access grants,
@@ -92,6 +96,50 @@ export function createJobs(
     });
     return [...first, ...platform, ...rest];
   }
+  /**
+   * Gives each job of an integration that signs in with the sources'
+   * credential that credential, sealed to the runner's intake key for the
+   * job and its lease alone. It's asked for now, once per owner, and kept
+   * nowhere: not on a record, an event or a lease. A job that can't have
+   * it goes without, and the runner answers that it's missing.
+   */
+  async function withSourceCredentials(jobs: Job[]): Promise<Job[]> {
+    const needing = jobs.filter(
+      (j) => describe(j.adapter)?.auth.type === "source",
+    );
+    if (!needing.length) return jobs;
+    const value = storage.get("meta", "runner:intake")?.value;
+    const intake = value ? (JSON.parse(value) as IntakeKey) : undefined;
+    if (!intake) return jobs;
+    const tokens = new Map<string, Promise<string | undefined>>();
+    const sealed = new Map<Job, string>();
+    for (const job of needing) {
+      const connectionId = job.credential?.startsWith("source:")
+        ? job.credential.slice("source:".length)
+        : undefined;
+      const ownerId =
+        connectionId && storage.get("connections", connectionId)?.ownerId;
+      if (!ownerId) continue;
+      if (!tokens.has(ownerId))
+        tokens.set(
+          ownerId,
+          sources.credential(ownerId).catch(() => undefined),
+        );
+      const token = await tokens.get(ownerId);
+      if (!token) continue;
+      try {
+        sealed.set(
+          job,
+          await sealSecret(intake, token, sourceSealId(job), job.adapter),
+        );
+      } catch {
+        // An intake key it can't seal to: the job goes without.
+      }
+    }
+    return jobs.map((j) =>
+      sealed.has(j) ? { ...j, sourceCredential: sealed.get(j) } : j,
+    );
+  }
   const waiting = new Set<() => void>();
   /** Something changed that may be work: waiting claims look again. */
   function wake() {
@@ -111,7 +159,7 @@ export function createJobs(
       const jobs = claim(b);
       const left = until - Date.now();
       if (jobs.length || left <= 0 || !b.capacity || signal?.aborted)
-        return { jobs };
+        return { jobs: await withSourceCredentials(jobs) };
       await new Promise<void>((done) => {
         const finish = () => {
           clearTimeout(timer);
@@ -188,5 +236,5 @@ export function createJobs(
         } as Report<"grant" | "narrow">);
     }
   }
-  return { claim, claimWaiting, wake, renew, report };
+  return { claim, claimWaiting, wake, renew, report, withSourceCredentials };
 }

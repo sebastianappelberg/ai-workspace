@@ -34,6 +34,8 @@ export function setup() {
       grant: string;
     }
   >();
+  /** The sources' credential the host holds, if any. */
+  const source: { token?: string } = {};
   const ports: Ports = {
     storage: store,
     events: store,
@@ -43,7 +45,9 @@ export function setup() {
       archived: () =>
         new Set([...known.values()].filter((p) => p.archived).map((p) => p.id)),
       merged: () => [],
+      owners: () => [owner],
     },
+    sources: { credential: async () => source.token },
     sessions: {
       start: (ownerId, input) => {
         started.push({ ownerId, ...input });
@@ -83,5 +87,6 @@ export function setup() {
     automations,
     connections,
     claim,
+    source,
   };
 }

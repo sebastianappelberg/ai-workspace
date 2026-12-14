@@ -162,6 +162,17 @@ export function settleCheck<
     ...(state !== check.state && { sinceAt: at }),
   };
 }
+/**
+ * The repository a platform reported a resource builds from, as `owner/name`
+ * lowercased, the way projects' sources are matched; or nothing.
+ */
+export function reportedRepository(r: {
+  repository?: { provider: string; owner: string; name: string };
+}): string | undefined {
+  return r.repository && /^(github|git)$/i.test(r.repository.provider)
+    ? `${r.repository.owner}/${r.repository.name}`.toLowerCase()
+    : undefined;
+}
 /** `owner/name` from a GitHub remote, lowercased, or nothing. */
 export function githubRepository(remote: string): string | undefined {
   const m =

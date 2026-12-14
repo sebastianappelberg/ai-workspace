@@ -49,6 +49,7 @@ import { entity, now, type Ports } from "./ports.ts";
 import { jobId, type Leased } from "./job-types.ts";
 import type { OperationsData } from "./data.ts";
 import { describe } from "../../integrations/index.ts";
+import { credentialOf } from "./links.ts";
 
 const opId = z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,63}$/);
 const ops = z.array(opId).max(200);
@@ -118,9 +119,8 @@ export const accessNarrowSchema = z
   .object({ scope: accessScopeSchema })
   .strict();
 const clip = (value: string, max = 500) => redact(value).slice(0, max);
-/** The vault entry a connection's jobs run with: what a grant is bound to. */
-export const credentialOf = (c: Connection) =>
-  describe(c.adapter)?.auth.type === "none" ? "" : (c.keyName ?? c.id);
+/** The credential a connection's jobs run with: what a grant is bound to. */
+export { credentialOf };
 export { automaticProblem };
 
 export type ConnectionAccess = ReturnType<typeof createConnectionAccess>;

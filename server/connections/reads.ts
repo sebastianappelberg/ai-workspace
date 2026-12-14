@@ -3,7 +3,7 @@
 // catalogue and queues the read; the runner sends it and reports what came
 // back. Reads change nothing, so they need no approval, but they're
 // limited per connection and each one is recorded in the activity feed.
-import { keyNameOf, projectResources } from "./links.ts";
+import { credentialFor, projectResources } from "./links.ts";
 import { z } from "zod";
 import { DomainError, ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
@@ -256,7 +256,7 @@ export function createOperationsReads(
         leaseToken: lease.leaseToken,
         adapter: c.adapter,
         operation: "read",
-        credential: keyNameOf(storage, c) ?? "",
+        credential: credentialFor(storage, c),
         input: {
           ...target,
           operation: r.operation,
