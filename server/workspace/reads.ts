@@ -7,7 +7,7 @@ import {
 } from "../connections/index.ts";
 import { matchRepositories } from "../../shared/repositories.ts";
 import { describe as integration } from "../../integrations/index.ts";
-import { declaredOperations } from "../../contract/integration.ts";
+import { describedOperations } from "../../contract/integration.ts";
 import {
   platformReads,
   type PlatformRead,
@@ -48,21 +48,15 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
   const { store, domain, actions, project } = helpers;
 
   /**
-   * A project's resources whose integration lists its own operations in its
-   * description, answered here from what its profiles collect.
+   * A project's resources whose integration lists reads in its description
+   * that are answered here, from what its profiles collect. The rest of what
+   * it lists is the resource's catalogue, which its adapter runs.
    */
   const describedResources = (owner: string, projectId: string) =>
     actions.operations.overview(owner, projectId).resources.flatMap((r) => {
       const description = integration(r.adapter);
-      const listed = description?.operations;
-      if (!description || !Array.isArray(listed)) return [];
-      const offered = declaredOperations(description);
-      const operations = listed.filter(
-        (o) =>
-          o.kind === "read" &&
-          o.id in platformReads &&
-          offered.has(platformReads[o.id as PlatformRead]),
-      );
+      if (!description) return [];
+      const operations = describedOperations(description).collected;
       return operations.length
         ? [{ resource: r, description, operations }]
         : [];
@@ -513,26 +507,45 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
       };
     },
     // What each resource offers to be done, whatever its integration: an
-    // app's own catalogue, or the reads its integration's description lists.
+    // app's own catalogue, or what its integration's description lists, both
+    // the reads answered from what's collected and what its adapter runs.
     connection_catalogue(owner, input) {
       const b = z
         .object({ projectId: idSchema, resourceId: idSchema.optional() })
         .strict()
         .parse(input);
-      const apps = actions.operations
+      const catalogues = actions.operations
         .catalogues(owner, b.projectId)
-        .map(({ sealKey: _s, ...c }) => c);
-      const described = describedResources(owner, b.projectId).map((x) => ({
-        resourceId: x.resource.id,
-        name: x.resource.name,
-        integration: x.description.name,
-        state: "ok" as const,
-        count: x.operations.length,
-        operations: x.operations,
-      }));
+        .map(({ sealKey: _s, described: _d, ...c }) => c);
+      const collected = describedResources(owner, b.projectId);
+      const resources = [
+        ...catalogues.map((c) => {
+          const more = collected.find((x) => x.resource.id === c.resourceId);
+          if (!more) return c;
+          const operations = [...more.operations, ...c.operations];
+          return {
+            ...c,
+            integration: more.description.name,
+            count: operations.length,
+            operations,
+          };
+        }),
+        ...collected
+          .filter(
+            (x) => !catalogues.some((c) => c.resourceId === x.resource.id),
+          )
+          .map((x) => ({
+            resourceId: x.resource.id,
+            name: x.resource.name,
+            integration: x.description.name,
+            state: "ok" as const,
+            count: x.operations.length,
+            operations: x.operations,
+          })),
+      ];
       return {
         untrusted: true,
-        resources: [...apps, ...described].filter(
+        resources: resources.filter(
           (c) => !b.resourceId || c.resourceId === b.resourceId,
         ),
       };

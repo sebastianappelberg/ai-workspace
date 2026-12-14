@@ -631,8 +631,12 @@ export interface ConnectionApproval extends Entity {
   /** For writes, empty, and the title is "Operations". */
   queue: string;
   queueTitle: string;
-  /** Where its items go. One signed for one address never runs at another. */
-  baseUrl: string;
+  /**
+   * Where its items go, for an app. One signed for one address never runs
+   * at another. A platform resource has none: its id, which the passkey
+   * signs and the runner checks against what it names, is enough.
+   */
+  baseUrl?: string;
   items: ConnectionApprovalItem[];
   status: ConnectionApprovalStatus;
   /** The work that proposed it, as the host recorded it; absent: the owner. */
@@ -706,6 +710,8 @@ export interface CatalogueSource {
   since?: string;
   message?: string;
   count: number;
+  /** Listed by its integration's description: never read, so never stale. */
+  described?: true;
 }
 /** One read, run on the app for the owner or an agent. Its output is kept briefly. */
 export interface OpsRead extends Entity {
@@ -869,6 +875,71 @@ export function queueSource(
     ...(state === "blocked" && { message: c.lastError }),
   };
 }
+/** Whether a resource can be acted on now, from its status alone. */
+const reachable = (status: Resource["status"]) =>
+  status === "paused"
+    ? "paused"
+    : status === "needs_sign_in" || status === "clock_skew"
+      ? "blocked"
+      : status !== "connected" && status !== "failing"
+        ? "waiting"
+        : undefined;
+/**
+ * A resource as the owner sees it wherever they choose or confirm one: a
+ * platform resource with its type's name when its integration's description
+ * lists more than one type, and its account's stable id, with the display
+ * name beside it when there is one. A resource is one name of one type in
+ * one account, so no two share a label; a display name never tells two
+ * apart alone. `types` is the description's resource types, which every
+ * caller passes, so none can leave the type out.
+ */
+export function destinationOf(
+  c: Pick<Resource, "name" | "type" | "platform">,
+  types: readonly { type: string; name: string }[] | undefined,
+) {
+  const p = c.platform;
+  if (!p) return c.name;
+  const shown = p.externalAccountName?.trim();
+  const account =
+    shown && shown !== p.externalAccountId
+      ? `${shown} (${p.externalAccountId})`
+      : p.externalAccountId;
+  const type =
+    types && types.length > 1
+      ? (types.find((t) => t.type === c.type)?.name ?? c.type)
+      : undefined;
+  return `${c.name}${type ? ` (${type})` : ""} · ${account}`;
+}
+/**
+ * A resource whose integration's description lists its operations: they're
+ * there whenever the resource can be reached.
+ */
+export function describedSource(
+  c: Pick<
+    Resource,
+    "id" | "name" | "type" | "status" | "lastError" | "platform"
+  >,
+  count: number,
+  types: Parameters<typeof destinationOf>[1],
+): CatalogueSource {
+  const state = reachable(c.status) ?? "live";
+  return {
+    resourceId: c.id,
+    name: destinationOf(c, types),
+    state,
+    count,
+    described: true,
+    ...(state === "blocked" && { message: c.lastError }),
+  };
+}
+/**
+ * What changes when a project's catalogues need reading again: one read
+ * since, or a resource in or out. A described one is never read, so its
+ * resource being swapped for another is the only change it makes.
+ */
+export const catalogueStamp = (
+  sources: Pick<CatalogueSource, "resourceId" | "okAt">[],
+) => sources.map((s) => `${s.resourceId}@${s.okAt ?? ""}`).join();
 /** Whether a resource's catalogue can be trusted to be current, if it has one. */
 export function catalogueSource(
   c: Pick<
@@ -879,20 +950,15 @@ export function catalogueSource(
 ): CatalogueSource | undefined {
   if (!c.capabilities?.includes("operations")) return undefined;
   const state: CatalogueSource["state"] =
-    c.status === "paused"
-      ? "paused"
-      : c.status === "needs_sign_in" || c.status === "clock_skew"
-        ? "blocked"
-        : c.status !== "connected" && c.status !== "failing"
-          ? "waiting"
-          : (c.operationErrors ?? 0) >= logFailuresShown
-            ? "unavailable"
-            : !c.operations?.okAt
-              ? "waiting"
-              : at - Date.parse(c.operations.okAt) >
-                  catalogueIntervalMs * staleIntervals + 5_000
-                ? "stale"
-                : "live";
+    reachable(c.status) ??
+    ((c.operationErrors ?? 0) >= logFailuresShown
+      ? "unavailable"
+      : !c.operations?.okAt
+        ? "waiting"
+        : at - Date.parse(c.operations.okAt) >
+            catalogueIntervalMs * staleIntervals + 5_000
+          ? "stale"
+          : "live");
   return {
     resourceId: c.id,
     name: c.name,
@@ -922,4 +988,23 @@ export function connectionApprovalView({
       approvedAt: (approval ?? b.auto)!.approvedAt,
     }),
   };
+}
+/**
+ * Whether a write could ever run without asking: one its catalogue says
+ * isn't destructive or external, and that takes and gives no secrets. The
+ * application holds a grant and a proposal to it, and the runner holds a
+ * write the adapter can't vet itself to it, from the description it runs.
+ */
+export function automaticProblem(spec: OperationSpec | undefined) {
+  if (!spec) return "Not offered now";
+  if (spec.kind !== "write") return "Not a write";
+  if (spec.destructive !== false) return "Destructive: always asks you";
+  if (
+    spec.fields.some((f) => "secret" in f && f.secret) ||
+    spec.secretOutputs?.length
+  )
+    return "Takes or gives secrets: always asks you";
+  if (spec.external !== false && spec.external !== undefined)
+    return "Acts outside the app: always asks you";
+  return undefined;
 }

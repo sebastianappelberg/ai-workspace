@@ -174,6 +174,15 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
     await expect(row).toContainText("Only what's built in");
     await row.getByRole("button", { name: "Add access" }).click();
     const form = row.getByRole("form", { name: "Access on Larder" });
+    // Its one resource is shown, and chosen by name once the project that
+    // uses it is; everything the connection finds later is the owner's own,
+    // visible, choice.
+    const resources = form.getByRole("group", { name: "Resources" });
+    await expect(
+      resources.getByLabel("All of Larder, including any found later"),
+    ).not.toBeChecked();
+    await expect(resources.getByRole("checkbox")).toHaveCount(2);
+    await expect(resources.getByRole("checkbox").nth(1)).not.toBeChecked();
     await form.getByLabel("Label a shelf", { exact: true }).check();
     await form.getByLabel("Run Label a shelf without asking").check();
     await form.getByLabel("Empty a shelf", { exact: true }).check();
@@ -185,12 +194,16 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
       form.getByLabel("Workspace automation Pantry rounds"),
     ).not.toBeChecked();
     await form.getByLabel("Turns in Larder").check();
+    await expect(resources.getByRole("checkbox").nth(1)).toBeChecked();
     await form.getByRole("button", { name: "Sign with passkey" }).click();
     // The runner checks the signature over exactly what was signed.
     const signed = await claim(
       (w) => w.adapter === "passkeys" && w.operation === "grant",
     );
     expect(signed.input.grant.scope.autoApprove).toEqual(["shelf.label"]);
+    expect(signed.input.grant.scope.resources).toEqual([
+      { id: made.id, address: "https://larder.example/ops" },
+    ]);
     expect(signed.input.grant.scope.to).toEqual({
       projects: [created.id],
       automations: [],
@@ -303,6 +316,36 @@ test("access: Settings signs access with a passkey, the runner verifies it, and 
     expect(revoked.input.revoked).toBe(true);
     await report(revoked, runAccess("narrow", revoked.input, access));
     await expect(newest).toContainText("Revoked", { timeout: 15_000 });
+
+    // A Workspace automation uses none of the connection's resources, so
+    // nothing is chosen for it: the owner must, and it's never all of them
+    // by omission.
+    await row.getByRole("button", { name: "Add access" }).click();
+    await form.getByLabel("Workspace automation Pantry rounds").check();
+    await expect(resources.getByRole("checkbox").nth(0)).not.toBeChecked();
+    await expect(resources.getByRole("checkbox").nth(1)).not.toBeChecked();
+    const sign = form.getByRole("button", { name: "Sign with passkey" });
+    await expect(sign).toBeDisabled();
+    await expect(form).toContainText(
+      "Choose the resources it covers, or all of them, including any found later.",
+    );
+    await resources.getByRole("checkbox").nth(1).check();
+    await expect(form).not.toContainText("Choose the resources it covers");
+    await expect(sign).toBeEnabled();
+    await sign.click();
+    const chosen = await claim(
+      (w) => w.adapter === "passkeys" && w.operation === "grant",
+    );
+    expect(chosen.input.grant.scope.resources).toEqual([
+      { id: made.id, address: "https://larder.example/ops" },
+    ]);
+    expect(chosen.input.grant.scope.to.projects).toEqual([]);
+    expect(chosen.input.grant.scope.to.automations).toHaveLength(1);
+    await report(chosen, runAccess("grant", chosen.input, access));
+    await expect(section.getByRole("status")).toContainText(
+      "Access on Larder is active.",
+      { timeout: 15_000 },
+    );
   } finally {
     rmSync(vault, { recursive: true, force: true });
   }

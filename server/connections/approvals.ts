@@ -10,10 +10,12 @@ import {
 } from "../../contract/approvals.ts";
 import {
   connectionApprovalView,
+  destinationOf,
   type ConnectionApprovalStatus,
   type ConnectionApprovalView,
 } from "../../contract/operations.ts";
 import type { Storage } from "./ports.ts";
+import { describe } from "../../integrations/index.ts";
 import type { OperationsBatches } from "./batches.ts";
 import type { ConnectionAccess } from "./access.ts";
 import {
@@ -173,7 +175,9 @@ export function createConnectionApprovals(
   /** Resources by id, for a scope's words. */
   const namer = (owner: string) => {
     const resources = new Map(
-      storage.all("resources", { ownerId: owner }).map((r) => [r.id, r.name]),
+      storage
+        .all("resources", { ownerId: owner })
+        .map((r) => [r.id, destinationOf(r, describe(r.adapter)?.resources)]),
     );
     return (id: string) => resources.get(id) ?? id;
   };

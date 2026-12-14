@@ -2,7 +2,7 @@
 // their tokens can see, which project each resource belongs to, and what's
 // deployed where. The runner holds the tokens and makes the calls; a token
 // reaches the application only sealed to the runner's intake key.
-import { createHash } from "node:crypto";
+import { resourceKey } from "../../contract/resource-key.ts";
 import { z } from "zod";
 import { ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
@@ -24,12 +24,12 @@ import type { OperationsData } from "./data.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import type {
   Job,
-  PlatformResourceReport,
   ResourceAddress,
   RunnerClaim,
 } from "../../contract/runner-protocol.ts";
 import { jobId, type Leased, type Report } from "./job-types.ts";
 import {
+  destinationOf,
   signalState,
   type Resource,
   type OperationsCheck,
@@ -102,15 +102,7 @@ export const linkSchema = z.object({ projectId: z.string().min(1).max(100) });
 export const primaryHostSchema = z.object({
   host: z.string().trim().toLowerCase().max(253),
 });
-/** A resource's identity, the same however often it's discovered. */
-export const resourceKey = (
-  connectionId: string,
-  r: Pick<PlatformResourceReport, "type" | "externalAccountId" | "name">,
-) =>
-  `res-${createHash("sha256")
-    .update(JSON.stringify([connectionId, r.type, r.externalAccountId, r.name]))
-    .digest("hex")
-    .slice(0, 32)}`;
+export { resourceKey };
 /** The area of its service a resource type is in, as its description says. */
 const areaOf = (r: { adapter: string; type: string }) =>
   describe(r.adapter)?.resources.find((t) => t.type === r.type)?.area;
@@ -463,6 +455,7 @@ export function createPlatformOperations(
           connectionId: r.connectionId,
           type: r.type,
           name: r.name,
+          label: destinationOf(r, describe(r.adapter)?.resources),
           ...(r.platform?.externalAccountName && {
             externalAccountName: r.platform.externalAccountName,
           }),

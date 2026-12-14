@@ -13,6 +13,26 @@ export const accessDefaultMs = 90 * 24 * 3600_000;
 export const accessMaxMs = 365 * 24 * 3600_000;
 /** How long before it expires a grant is offered for renewal. */
 export const accessRenewMs = 14 * 24 * 3600_000;
+/** The most resources a grant names one by one; past that, it's all of them. */
+export const accessResourcesMax = 200;
+/** Why a grant may not name no resources: it's never "all" by omission. */
+export const accessResourcesNone =
+  "Choose the resources it covers, or all of them, including any found later.";
+/** Why a grant may not name more than `accessResourcesMax` one by one. */
+export const accessResourcesTooMany = `Access can name at most ${accessResourcesMax} resources one by one. Choose fewer, or all of them, including any found later.`;
+/**
+ * What's wrong with a grant's resources, if anything: it names at least one
+ * and at most `accessResourcesMax`, or explicitly all of them. The server's
+ * schema and the editor both hold to it.
+ */
+export function accessResourcesProblem(
+  resources: "*" | readonly unknown[],
+): string | undefined {
+  if (resources === "*") return undefined;
+  if (!resources.length) return accessResourcesNone;
+  if (resources.length > accessResourcesMax) return accessResourcesTooMany;
+  return undefined;
+}
 
 /** One resource a grant covers, at the address it was signed for, if any. */
 export interface AccessResource {
@@ -48,6 +68,23 @@ export interface AccessPrincipal {
   automationId?: string;
 }
 
+/**
+ * The resources a new grant starts from: those linked to the projects it's
+ * for, none until there's one. All of a connection's, including those found
+ * later, is only ever the owner's own choice.
+ */
+export function linkedResources(
+  resources: { id: string; address?: string; projects: string[] }[],
+  projects: "*" | string[],
+): AccessResource[] {
+  return resources
+    .filter((r) =>
+      projects === "*"
+        ? r.projects.length > 0
+        : r.projects.some((p) => projects.includes(p)),
+    )
+    .map((r) => ({ id: r.id, ...(r.address && { address: r.address }) }));
+}
 const sorted = (list: string[]) => [...new Set(list)].sort();
 /** A scope in its one canonical form: what's signed, stored and compared. */
 export function normalScope(s: AccessScope): AccessScope {
@@ -303,7 +340,7 @@ export function scopeWords(s: AccessScope, names: (id: string) => string) {
   const list = (x: "*" | string[], all: string) =>
     x === "*" ? all : x.length ? x.join(", ") : "none";
   return [
-    `Resources: ${s.resources === "*" ? "all" : s.resources.map((r) => names(r.id)).join(", ") || "none"}`,
+    `Resources: ${s.resources === "*" ? "all, including any found later" : s.resources.map((r) => names(r.id)).join(", ") || "none"}`,
     `Reads: ${list(s.reads, "all")}`,
     `Writes: ${list(s.writes, "all")}`,
     ...(s.autoApprove.length

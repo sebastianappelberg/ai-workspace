@@ -61,6 +61,8 @@ function setup(t: test.TestContext) {
     kind: "write",
     connectionId: "conn",
     resourceId: "res",
+    // Every write names where it goes: here an app's address.
+    address: "https://app.example.com",
     items: [
       { index: 0, operation: "send", input: { to: "a@example.com" } },
       { index: 1, operation: "send", input: { to: "b@example.com" } },

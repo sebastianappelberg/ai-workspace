@@ -11,6 +11,9 @@ import { operationsState } from "./operations-fake.ts";
 import { runnerProtocol } from "../contract/runner-protocol.ts";
 import { putResource } from "./resource-fixture.ts";
 import { setup, owner } from "./workspace-fixture.ts";
+import { standInDescription, standInId } from "./integration-fake.ts";
+import { registerDescription } from "../integrations/index.ts";
+import type { OperationSpec } from "../contract/operations.ts";
 
 test("the Workspace reads a project's production logs, marked untrusted and cut to fit", async (t) => {
   const { turn, store, domain, operationsData } = setup(t);
@@ -780,4 +783,106 @@ test("the Workspace runs reads at once, and proposes writes whose secrets only t
   assert.equal(batch.items[0].destructive, false);
   assert.equal(batch.items[0].reversible, false);
   build.finish("Proposed.");
+});
+
+test("the Workspace sees an integration's listed operations once per resource, and its reads run where they're answered", async (t) => {
+  const listed = standInDescription();
+  t.after(
+    registerDescription(
+      standInDescription({
+        profiles: { platform: ["deployments"], actions: ["read", "apply"] },
+        operations: [
+          {
+            id: "deployments",
+            title: "Deployments",
+            kind: "read",
+            fields: [],
+          },
+          ...(listed.operations as OperationSpec[]),
+        ],
+        builtIn: ["tags", "deployments"],
+      }),
+    ),
+  );
+  const { turn, store, domain, operationsData } = setup(t);
+  const project = domain.createProject(owner, "Releases");
+  const account = store.put("connections", {
+    ...entity(),
+    ownerId: owner,
+    adapter: standInId,
+    name: "Stand-in",
+    status: "connected",
+    accounts: [{ id: "acme", name: "Acme" }],
+    proven: [],
+    missing: [],
+    credentialVersion: 1,
+  });
+  const c = putResource(store, {
+    ownerId: owner,
+    projectId: project.id,
+    name: "releases",
+    adapter: standInId,
+    type: "repository",
+    connectionId: account.id,
+    origin: "owner",
+    capabilities: ["deployments"],
+    status: "connected",
+    checks: {},
+    platform: {
+      externalAccountId: "acme",
+      details: {},
+      seenAt: new Date().toISOString(),
+      domains: [],
+    },
+  });
+  const plan = turn("What can I do with releases?", "plan");
+  const catalogue = await plan.act("connection_catalogue", {
+    projectId: project.id,
+  });
+  assert.equal(catalogue.status, 200, JSON.stringify(catalogue.body));
+  assert.equal(catalogue.body.resources.length, 1, "One resource, once");
+  assert.deepEqual(
+    catalogue.body.resources[0].operations.map((o: { id: string }) => o.id),
+    ["deployments", "tags", "releases", "create_tag", "delete_tag"],
+  );
+  // Collected: answered here, at once.
+  const collected = await plan.act("connection_read", {
+    projectId: project.id,
+    operation: "deployments",
+  });
+  assert.equal(collected.status, 200, JSON.stringify(collected.body));
+  assert.equal(collected.body.status, "done");
+  // Its adapter's: a read for the runner, for the resource's identity.
+  const ports = connectionsHost(store, domain);
+  const reads = createOperationsReads(
+    ports,
+    operationsData,
+    createProjectOperations(ports, operationsData),
+    createConnectionAccess(ports, operationsData),
+  );
+  const pending = plan.act("connection_read", {
+    projectId: project.id,
+    operation: "tags",
+    input: { limit: 2 },
+  });
+  let work;
+  for (let tries = 0; !work && tries < 200; tries++) {
+    await new Promise((done) => setTimeout(done, 20));
+    work = reads.claim(4)[0];
+  }
+  assert.ok(work, "The read was queued for the runner");
+  assert.deepEqual(work.input.resource, {
+    resourceType: "repository",
+    externalAccountId: "acme",
+    name: "releases",
+  });
+  reads.report(work.id.replace(/^read:/, ""), {
+    leaseToken: work.leaseToken,
+    outcome: "ok",
+    output: { tags: ["v1.0"] },
+  });
+  const answer = await pending;
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.output, { tags: ["v1.0"] });
+  assert.equal(answer.body.resourceId, c.id);
 });

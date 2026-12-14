@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { owner, setup } from "./connections-fixture.ts";
 import { putResource } from "./resource-fixture.ts";
 import { entity } from "../server/store.ts";
-import type { AccessScope } from "../contract/access.ts";
+import { accessResourcesNone, type AccessScope } from "../contract/access.ts";
 import type { Job, JobOf } from "../contract/runner-protocol.ts";
 import type { OperationSpec } from "../contract/operations.ts";
 
@@ -266,6 +266,11 @@ test("a request can't ask for what could never be granted, and can be turned dow
     /Destructive/,
   );
   assert.throws(() => ask({ resourceIds: ["elsewhere"] }), /no resource/);
+  // Naming none is never all of them by omission.
+  assert.throws(
+    () => ask({ resourceIds: [], reads: ["list"] }),
+    (e: Error) => e.message.includes(accessResourcesNone),
+  );
   assert.throws(() => ask({}), /Choose what it may read or write/);
   const r = ask({ reads: ["list"] });
   assert.deepEqual(r.scope.to, { projects: ["garden"], automations: [] });

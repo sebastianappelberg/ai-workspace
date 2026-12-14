@@ -21,6 +21,8 @@ export function setup() {
   };
   const known = new Map([[garden.id, garden]]);
   const started: { ownerId: string; projectId: string; prompt: string }[] = [];
+  /** What was reported back to the work that proposed it. */
+  const reported: { ownerId: string; origin: unknown; outcome: unknown }[] = [];
   /** The host's automations, as the authority port answers for them. */
   const automations = new Map<
     string,
@@ -47,7 +49,8 @@ export function setup() {
         started.push({ ownerId, ...input });
         return { id: `session-${started.length}` };
       },
-      report: () => {},
+      report: (ownerId, request, outcome) =>
+        void reported.push({ ownerId, origin: request.origin, outcome }),
       sessionOf: () => undefined,
     },
     authority: {
@@ -76,6 +79,7 @@ export function setup() {
     garden,
     known,
     started,
+    reported,
     automations,
     connections,
     claim,

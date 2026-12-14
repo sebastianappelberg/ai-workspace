@@ -131,6 +131,8 @@ export interface ResourcePlacement {
   connectionId: string;
   type: string;
   name: string;
+  /** What the owner sees it as: its name with its account (`destinationOf`). */
+  label: string;
   externalAccountName?: string;
   repository?: string;
   hosts: string[];

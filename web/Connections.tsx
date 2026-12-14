@@ -213,11 +213,8 @@ function Resources({
         {resources.map((r) => (
           <li key={r.resourceId}>
             <div className="operations-row">
-              <strong>{r.name}</strong>
-              <small>
-                {resourceTypeName(r.type)}
-                {r.externalAccountName && ` · ${r.externalAccountName}`}
-              </small>
+              <strong>{r.label}</strong>
+              <small>{resourceTypeName(r.type)}</small>
               {r.projects.length ? (
                 <span className="operations-state ok">
                   In {r.projects.map((p) => p.name).join(", ")}
@@ -234,7 +231,7 @@ function Resources({
             {r.reason && <div className="operations-detail">{r.reason}</div>}
             <div className="operations-row">
               <select
-                aria-label={`Project for ${r.name}`}
+                aria-label={`Project for ${r.label}`}
                 value={choice[r.resourceId] ?? ""}
                 onChange={(event) =>
                   setChoice({ ...choice, [r.resourceId]: event.target.value })
@@ -258,7 +255,7 @@ function Resources({
                   }).then(
                     () => {
                       setError("");
-                      changed(`Linked ${r.name}.`);
+                      changed(`Linked ${r.label}.`);
                     },
                     (e) => setError((e as Error).message),
                   )

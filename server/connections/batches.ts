@@ -15,6 +15,8 @@ import {
   requireLease,
 } from "../leases.ts";
 import type { OperationsData } from "./data.ts";
+import { identityOf, targetOf } from "./catalogues.ts";
+import { describe } from "../../integrations/index.ts";
 import { jobId, type Leased } from "./job-types.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import {
@@ -47,6 +49,7 @@ import {
   approvalItemsMax,
   connectionApprovalView,
   decisionInput,
+  destinationOf,
   itemOperation,
   writeItemsMax,
   writeInputsBytes,
@@ -276,8 +279,8 @@ export function createOperationsBatches(
     });
   }
   /**
-   * Proposes writes to an app's operations. Each must be a write the latest
-   * catalogue offers, with its input checked against it and its secret
+   * Proposes writes to a resource's operations: an app's, or those its
+   * integration lists. Each must be a write the latest catalogue offers, with its input checked against it and its secret
    * fields empty: only the owner fills them in, when applying.
    */
   function proposeOperations(
@@ -295,28 +298,17 @@ export function createOperationsBatches(
     ensure(!p.workspace && !p.archived, "This project can't be operated", 409);
     const b = operationsProposalSchema.parse(input);
     return storage.dedupe(`ops-batch:${projectId}`, b.requestId, () => {
-      const offering = projectResources(storage, projectId)
-        .map((x) => x.resource)
-        .filter((c) => c.capabilities.includes("operations"))
-        .filter((c) => !b.resourceId || c.id === b.resourceId);
-      const c = offering.find((x) =>
-        data.catalogues
-          .get(x.id)
-          ?.operations.some((o) => o.id === b.items[0].operation),
+      const { c } = data.catalogues.offering(
+        projectResources(storage, projectId).map((x) => x.resource),
+        b.resourceId,
+        b.items[0].operation,
       );
       ensure(
-        c,
-        b.resourceId
-          ? `That connection offers no operation "${b.items[0].operation}"`
-          : `No connection of this project offers an operation "${b.items[0].operation}"`,
-        404,
-      );
-      ensure(
-        c.status === "connected" && c.baseUrl,
+        c.status === "connected" && targetOf(c),
         `${c.name} isn't connected right now, so nothing can be sent to it`,
         409,
       );
-      const catalogue = data.catalogues.get(c.id)!;
+      const catalogue = data.catalogues.of(c)!;
       const items: ConnectionApprovalItem[] = b.items.map((asked, index) => {
         const spec = catalogue.operations.find((o) => o.id === asked.operation);
         ensure(
@@ -396,11 +388,11 @@ export function createOperationsBatches(
         projectId,
         connectionId: c.connectionId,
         resourceId: c.id,
-        resourceName: c.name,
+        resourceName: destinationOf(c, describe(c.adapter)?.resources),
         kind: "write",
         queue: "",
         queueTitle: "Operations",
-        baseUrl: c.baseUrl!,
+        ...(c.baseUrl && { baseUrl: c.baseUrl }),
         items,
         status: grant ? "approved" : "proposed",
         ...(proposedBy && { proposedBy }),
@@ -540,7 +532,8 @@ export function createOperationsBatches(
       "Together the inputs are over 1 MB. Apply fewer at once.",
       413,
     );
-    const catalogue = data.catalogues.get(b.resourceId);
+    const resource = storage.get("resources", b.resourceId);
+    const catalogue = resource && data.catalogues.of(resource);
     let sealed = false;
     b.items.forEach((item, index) => {
       const title = item.title;
@@ -874,6 +867,7 @@ export function createOperationsBatches(
           }
           access = stopped;
         }
+        const identity = identityOf(c);
         const lease = grantLease();
         storage.put("approvals", {
           ...batch,
@@ -899,6 +893,9 @@ export function createOperationsBatches(
               item.status === "pending" ? [index] : [],
             ),
             ...(Object.keys(secretOutputs).length && { secretOutputs }),
+            // A platform resource has no address: the runner checks this
+            // names the resource the approval was signed for.
+            ...(!batch.baseUrl && identity && { resource: identity }),
           },
           // Everything the statement is rebuilt from, as it was signed: the
           // address it was proposed for, so a changed one fails the signature.

@@ -446,11 +446,14 @@ async function runRead(
   api: Api,
 ): Promise<JobOutput<"read">> {
   if (!key) return { outcome: "credential_missing" };
+  const baseUrl = work.baseUrl;
+  if (!baseUrl)
+    return { outcome: "invalid", message: "No app address to read from." };
   try {
     const path = `${operationPath(work.operation)}${work.query ? `?${work.query}` : ""}`;
     const answer = await signedGet(
-      `${work.baseUrl.replace(/\/+$/, "")}${path}`,
-      work.baseUrl,
+      `${baseUrl.replace(/\/+$/, "")}${path}`,
+      baseUrl,
       key,
       limited(api, outputBytes + 1024),
     );

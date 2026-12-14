@@ -10,16 +10,24 @@ import { resolve } from "node:path";
 import { createServer } from "node:http";
 import {
   declaredOperations,
+  describedOperations,
   integrationDescriptionSchema,
 } from "../contract/integration.ts";
-import { platformReads } from "../contract/profiles/platform.ts";
-import { descriptions } from "../integrations/index.ts";
+import { actionsOutputs } from "../contract/profiles/actions.ts";
+import {
+  describe,
+  descriptions,
+  registerDescription,
+  tokenIntegrations,
+} from "../integrations/index.ts";
+import { standInDescription, standInId } from "./integration-fake.ts";
 import { integrations } from "../integrations/adapters.ts";
 import { platformApi, PlatformError } from "../integrations/shared/token.ts";
 import { apiFor, integrationsFor, runJob } from "../runner/core.ts";
 import { createVault } from "../runner/vault.ts";
 import type { Passkeys } from "../runner/passkeys.ts";
 import type { Job } from "../contract/runner-protocol.ts";
+import type { IntegrationDescription } from "../contract/integration.ts";
 import { tmpdir } from "node:os";
 
 const root = resolve(import.meta.dirname, "..");
@@ -53,19 +61,7 @@ test("every registered integration has a valid description and an adapter for ex
     assert.ok(description.hosts.length, `${description.id} declares hosts`);
     if (description.auth.type === "token")
       assert.ok(adapter.verify, `${description.id} can check a token`);
-    const listed = Array.isArray(description.operations)
-      ? description.operations
-      : [];
-    // Its own reads are ones the core can answer from what it collects.
-    for (const op of listed)
-      assert.ok(
-        op.kind === "read" &&
-          op.id in platformReads &&
-          declaredOperations(description).has(
-            platformReads[op.id as keyof typeof platformReads],
-          ),
-        `${description.id}'s ${op.id} is a read its profiles answer`,
-      );
+    assertListedOperations(description);
     for (const r of description.resources)
       if (r.area)
         assert.ok(
@@ -73,6 +69,91 @@ test("every registered integration has a valid description and an adapter for ex
           `${description.id}'s ${r.type} names a known area`,
         );
   }
+});
+
+/**
+ * An integration's own operations are each one the core answers from what
+ * it collects, or one its adapter runs; each in the catalogue's shape, and
+ * none taking or giving secrets, which only an app's own key can seal.
+ */
+function assertListedOperations(description: IntegrationDescription) {
+  const listed = Array.isArray(description.operations)
+    ? description.operations
+    : [];
+  const { collected, run } = describedOperations(description);
+  for (const op of listed) {
+    assert.ok(
+      collected.includes(op) || run.includes(op),
+      `${description.id}'s ${op.id} is answered from what it collects, or its adapter runs it`,
+    );
+    assert.ok(
+      actionsOutputs.catalogue.shape.operations.safeParse([op]).success,
+      `${description.id}'s ${op.id} is in the catalogue's shape`,
+    );
+    assert.ok(
+      !op.fields.some((f) => "secret" in f && f.secret) &&
+        !op.secretOutputs?.length,
+      `${description.id}'s ${op.id} takes and gives no secrets`,
+    );
+  }
+}
+
+test("an integration's own reads and writes are its adapter's, unless it collects them", () => {
+  const d = standInDescription();
+  assertListedOperations(d);
+  assert.deepEqual(
+    describedOperations(d).run.map((o) => o.id),
+    ["tags", "releases", "create_tag", "delete_tag"],
+  );
+  // Without the actions profile's read and apply, its adapter runs none.
+  const bare = standInDescription({ profiles: { platform: ["deployments"] } });
+  assert.deepEqual(describedOperations(bare), { collected: [], run: [] });
+  assert.throws(() => assertListedOperations(bare));
+});
+
+test("a test's stand-in description is known by id only, until it's undone, and only tests register one", () => {
+  const undo = registerDescription(standInDescription());
+  try {
+    assert.equal(describe(standInId)?.name, "Stand-in");
+    assert.ok(!descriptions.some((d) => d.id === standInId));
+    assert.ok(!tokenIntegrations.some((d) => d.id === standInId));
+    assert.throws(
+      () => registerDescription(standInDescription()),
+      /already registered/,
+    );
+    assert.throws(
+      () => registerDescription(descriptions[0]),
+      /already registered/,
+    );
+  } finally {
+    undo();
+  }
+  assert.equal(describe(standInId), undefined);
+  const callers: string[] = [];
+  for (const dir of [
+    "server",
+    "runner",
+    "web",
+    "contract",
+    "shared",
+    "integrations",
+    "scripts",
+  ])
+    for (const name of readdirSync(resolve(root, dir), {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      if (!/\.(?:tsx?|mjs)$/.test(name)) continue;
+      const file = `${dir}/${name}`;
+      if (file === "integrations/index.ts") continue;
+      if (
+        /\bregisterDescription\b/.test(
+          readFileSync(resolve(root, file), "utf8"),
+        )
+      )
+        callers.push(file);
+    }
+  assert.deepEqual(callers, [], "Only tests register a stand-in");
 });
 
 test("no core code names an integration", () => {

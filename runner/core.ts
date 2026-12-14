@@ -24,6 +24,7 @@ import {
 } from "../contract/runner-protocol.ts";
 import {
   declaredOperations,
+  describedOperations,
   type AdapterContext,
   type Api,
   type Integration,
@@ -36,6 +37,8 @@ import { createVault, type Vault } from "./vault.ts";
 import { createPasskeys, PasskeyRefused, type Passkeys } from "./passkeys.ts";
 import { createAccess, type Access } from "./access.ts";
 import { statementOf } from "./approvals.ts";
+import { automaticProblem } from "../contract/operations.ts";
+import { resourceKey } from "../contract/resource-key.ts";
 import { runInternal, internalAdapter } from "./adapters/passkeys.ts";
 
 /** Jobs running at once, across all connections. */
@@ -79,6 +82,40 @@ export interface RunnerEnv {
   /** Reports output as it goes, for an operation such as `apply`. */
   report?: (output: JobOutput) => Promise<void>;
   retryMs?: number;
+}
+/**
+ * Whether a read or write names exactly one target, and it's the one its
+ * grant or approval was signed for. An app's address is checked against the
+ * signed one; a platform resource's id is made from what names it, so
+ * another resource's name can't pass as this one, and naming none at all
+ * never passes for it.
+ */
+function boundTo(
+  job: Job,
+  signed: { connectionId: string; resourceId: string },
+) {
+  if (job.operation !== "read" && job.operation !== "apply") return true;
+  const r = job.input.resource;
+  const address =
+    job.operation === "read" ? job.input.baseUrl : job.approval?.address;
+  if (!r) return !!address;
+  return (
+    !address &&
+    resourceKey(signed.connectionId, {
+      type: r.resourceType,
+      externalAccountId: r.externalAccountId,
+      name: r.name,
+    }) === signed.resourceId
+  );
+}
+/**
+ * The operations an integration's description lists for its adapter to
+ * run, by id, or nothing when it lists none: then a resource's catalogue is
+ * its own, and the service checks what's asked of it.
+ */
+function listedOf(d: IntegrationDescription) {
+  if (!Array.isArray(d.operations)) return undefined;
+  return new Map(describedOperations(d).run.map((o) => [o.id, o]));
 }
 /** What a job reads, by the name a grant lists it under. */
 const readName = (job: Job) =>
@@ -230,6 +267,16 @@ export async function runJob(
   const { ctx, scrub, version } = contextFor(job, integration, env);
   if (job.operation === "apply")
     return runApproved(job, env, ctx, integration, handler, scrub);
+  const listed = listedOf(d);
+  if (
+    job.operation === "read" &&
+    listed &&
+    listed.get(job.input.operation)?.kind !== "read"
+  )
+    return {
+      outcome: "not_found",
+      message: `${d.name} lists no read "${clip(job.input.operation, 64)}"`,
+    };
   const free = d.builtIn;
   if (free !== "*" && !free.includes(readName(job)))
     try {
@@ -239,6 +286,10 @@ export async function runJob(
         );
       if (!env.access)
         throw new PasskeyRefused("This runner keeps no access grants");
+      if (!boundTo(job, job.access))
+        throw new PasskeyRefused(
+          "The job doesn't name the one resource its access covers",
+        );
       env.access.check(
         job.access,
         {
@@ -382,6 +433,17 @@ async function runApproved(
     return refused(
       `This runner can't run writes for ${job.adapter}: update it.`,
     );
+  if (!boundTo(job, a))
+    return refused("The job doesn't name the one resource that was approved.");
+  const listed = listedOf(integration.description);
+  if (
+    listed &&
+    a.kind === "write" &&
+    !a.items.every((item) => listed.get(item.operation)?.kind === "write")
+  )
+    return refused(
+      `${integration.description.name} lists no such write, so nothing ran.`,
+    );
   const statement = statementOf(a);
   let state: ReturnType<Passkeys["approve"]>;
   try {
@@ -426,7 +488,7 @@ async function automatic(
   a: JobApproval,
   env: RunnerEnv,
   ctx: AdapterContext,
-  { adapter }: Integration,
+  { adapter, description }: Integration,
 ) {
   const access = job.access;
   if (!access)
@@ -456,6 +518,16 @@ async function automatic(
     job.credential,
   );
   const vet = adapter.automatic;
+  const listed = listedOf(description);
+  // An integration that lists its own writes says what each is, in code
+  // this runner runs: none destructive, external or secret runs unasked.
+  if (!vet && listed) {
+    for (const item of a.items) {
+      const problem = automaticProblem(listed.get(item.operation));
+      if (problem) throw new PasskeyRefused(`${item.operation}: ${problem}`);
+    }
+    return;
+  }
   if (!vet)
     throw new PasskeyRefused(
       `${job.adapter} can't confirm a write is safe to run without your approval`,

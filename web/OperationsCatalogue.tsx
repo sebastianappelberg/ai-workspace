@@ -9,6 +9,7 @@ import type {
   OpsReadView,
   SealKey,
 } from "../contract/operations.ts";
+import { catalogueStamp } from "../contract/operations.ts";
 import { api, ApiError } from "./ui.tsx";
 import { ago, BatchCard, forgetShownSecrets } from "./OperationsBatch.tsx";
 import { usePasskeys } from "./OperationsQueues.tsx";
@@ -316,7 +317,7 @@ export function Catalogue({
   const passkeys = usePasskeys();
   // Secret outputs opened here are forgotten once the owner leaves the view.
   useEffect(() => forgetShownSecrets, []);
-  const stamp = sources.map((s) => s.okAt).join();
+  const stamp = catalogueStamp(sources);
   useEffect(() => {
     void api<{ resources: Listed[] }>(
       `/projects/${project.id}/operations/catalogue`,
@@ -424,16 +425,20 @@ export function Catalogue({
               <div className="operations-row">
                 <h3>{c.name}</h3>
                 <small>
-                  {c.operations.length} actions · read {ago(c.okAt)}
+                  {c.operations.length} actions
+                  {!c.described && <> · read {ago(c.okAt)}</>}
                 </small>
-                <div className="operations-actions">
-                  <button
-                    type="button"
-                    onClick={() => void refresh(c.resourceId)}
-                  >
-                    Refresh
-                  </button>
-                </div>
+                {/* Listed by its integration: there's nothing to read again. */}
+                {!c.described && (
+                  <div className="operations-actions">
+                    <button
+                      type="button"
+                      onClick={() => void refresh(c.resourceId)}
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                )}
               </div>
               {!shown.length && (
                 <p className="hint">

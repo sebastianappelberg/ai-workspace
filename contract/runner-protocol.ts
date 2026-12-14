@@ -28,7 +28,7 @@ export {
 } from "./profiles/platform.ts";
 
 /** Raised when the two sides stop understanding each other. */
-export const runnerProtocol = 10;
+export const runnerProtocol = 11;
 /** What of an output is kept and shown to agents: the owner sees it all. */
 export const outputKeptBytes = 64 * 1024;
 const leased = { leaseToken: z.string().min(1).max(200) };
@@ -125,6 +125,15 @@ export interface ResourceAddress {
   productionBranch?: string;
 }
 /**
+ * The one platform resource a read or write of its integration's own
+ * operations is for: only what its id is made from (`resourceKey`), so the
+ * runner can tell that it's the resource a grant or approval was signed for.
+ */
+export type ResourceIdentity = Pick<
+  ResourceAddress,
+  "resourceType" | "externalAccountId" | "name"
+>;
+/**
  * The owner's approval a write job runs under: everything the statement
  * (`approveStatement`) is rebuilt from, and the signature. The runner checks
  * it before the adapter runs, and the adapter runs only these items, each
@@ -177,6 +186,8 @@ export interface AccessInput {
  */
 export interface ApplyInput {
   pending: number[];
+  /** A platform resource's identity, for a resource with no address. */
+  resource?: ResourceIdentity;
   /** Output properties the service seals, by item index: never passed on as they are. */
   secretOutputs?: Record<string, string[]>;
 }
@@ -197,8 +208,18 @@ export interface JobInputs {
   logs: { baseUrl: string; after?: string };
   queues: { baseUrl: string };
   catalogue: { baseUrl: string };
-  /** One of the app's read operations, its input already encoded as a query. */
-  read: { baseUrl: string; operation: string; query: string };
+  /**
+   * One of a resource's read operations: on an app at its address, its
+   * input already encoded as a query; or on a platform resource, by its
+   * identity. Either way the input as checked against the catalogue too.
+   */
+  read: {
+    baseUrl?: string;
+    resource?: ResourceIdentity;
+    operation: string;
+    query: string;
+    input?: Record<string, unknown>;
+  };
   apply: ApplyInput;
   probe: { url: string; expectText?: string };
   /** The token sealed to the runner's intake key, for this request. */

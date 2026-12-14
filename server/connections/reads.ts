@@ -1,6 +1,7 @@
-// Reads an owner or agent runs on an app: the application checks the input
-// against the catalogue and queues the read; the runner sends it and reports
-// what came back. Reads change nothing, so they need no approval, but they're
+// Reads an owner or agent runs on an app, or on a platform resource whose
+// integration lists them: the application checks the input against the
+// catalogue and queues the read; the runner sends it and reports what came
+// back. Reads change nothing, so they need no approval, but they're
 // limited per connection and each one is recorded in the activity feed.
 import { keyNameOf, projectResources } from "./links.ts";
 import { z } from "zod";
@@ -15,6 +16,8 @@ import {
   requireLease,
 } from "../leases.ts";
 import type { OperationsData } from "./data.ts";
+import { targetOf } from "./catalogues.ts";
+import { describe } from "../../integrations/index.ts";
 import { jobId, type Leased } from "./job-types.ts";
 import type { ProjectOperations } from "./project-operations.ts";
 import type { ConnectionAccess } from "./access.ts";
@@ -23,6 +26,7 @@ import type { JobOf } from "../../contract/runner-protocol.ts";
 import { inputProblems, operationQuery } from "../../docs/operations/check.mjs";
 import { outputKeptBytes } from "../../contract/runner-protocol.ts";
 import {
+  destinationOf,
   readKeptMs,
   readsPerMinute,
   type OpsRead,
@@ -62,22 +66,10 @@ export function createOperationsReads(
     );
   /** The connection offering an operation, and the operation as last read. */
   function find(projectId: string, resourceId: string | undefined, id: string) {
-    const offering = projectResources(storage, projectId)
-      .map((x) => x.resource)
-      .filter((c) => c.capabilities.includes("operations"))
-      .filter((c) => !resourceId || c.id === resourceId);
-    for (const c of offering) {
-      const spec = data.catalogues
-        .get(c.id)
-        ?.operations.find((o) => o.id === id);
-      if (spec) return { c, spec };
-    }
-    throw new DomainError(
-      resourceId
-        ? `That connection offers no operation "${id}"`
-        : `No connection of this project offers an operation "${id}"`,
-      404,
+    const offering = projectResources(storage, projectId).map(
+      (x) => x.resource,
     );
+    return data.catalogues.offering(offering, resourceId, id);
   }
   /** Checks a read and queues it for the runner. */
   function request(
@@ -104,7 +96,7 @@ export function createOperationsReads(
         409,
       );
       ensure(
-        c.status === "connected" && c.baseUrl,
+        c.status === "connected" && targetOf(c),
         `${c.name} isn't connected right now, so nothing can be read from it`,
         409,
       );
@@ -141,7 +133,7 @@ export function createOperationsReads(
         ownerId: owner,
         projectId,
         resourceId: c.id,
-        resourceName: c.name,
+        resourceName: destinationOf(c, describe(c.adapter)?.resources),
         operation: spec.id,
         title: spec.title,
         input: b.input,
@@ -153,7 +145,7 @@ export function createOperationsReads(
         ownerId: owner,
         projectId,
         kind: "operation.read",
-        title: `${requestedBy.kind === "workspace" ? "Workspace read" : "Read"} “${spec.title}” on ${c.name}`,
+        title: `${requestedBy.kind === "workspace" ? "Workspace read" : "Read"} “${spec.title}” on ${destinationOf(c, describe(c.adapter)?.resources)}`,
         refs: {
           resourceId: c.id,
           readId: r.id,
@@ -223,10 +215,15 @@ export function createOperationsReads(
       if (work.length >= capacity) break;
       if (r.leaseToken && !leaseExpired(r)) continue;
       const c = storage.get("resources", r.resourceId);
-      if (!c?.baseUrl || c.status === "paused") {
+      const target = c && targetOf(c);
+      if (!c || !target || c.status === "paused") {
         finish(r, {
           status: "failed",
-          error: c ? `${c.name} is paused` : "Its resource was removed",
+          error: !c
+            ? "Its resource was removed"
+            : c.status === "paused"
+              ? `${c.name} is paused`
+              : `${c.name} has nothing to send it to`,
         });
         continue;
       }
@@ -261,9 +258,10 @@ export function createOperationsReads(
         operation: "read",
         credential: keyNameOf(storage, c) ?? "",
         input: {
-          baseUrl: c.baseUrl,
+          ...target,
           operation: r.operation,
           query: operationQuery(r.input),
+          input: r.input,
         },
         ...(g &&
           r.access && {

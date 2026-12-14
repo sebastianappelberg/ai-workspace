@@ -6,6 +6,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { Project } from "../shared/types.ts";
 import {
   accessDefaultMs,
+  accessResourcesProblem,
+  linkedResources,
   normalScope,
   scopeWithin,
   scopeWords,
@@ -27,7 +29,12 @@ interface AccessConnection {
   name: string;
   adapter: string;
   credential: string;
-  resources: { id: string; name: string; address?: string }[];
+  resources: {
+    id: string;
+    name: string;
+    address?: string;
+    projects: string[];
+  }[];
   reads: { id: string; title: string }[];
   writes: { id: string; title: string; alwaysAsks?: string }[];
 }
@@ -107,7 +114,10 @@ function AccessForm({
   const [scope, setScope] = useState<AccessScope>(
     request?.scope ??
       existing?.scope ?? {
-        resources: "*",
+        // The resources of the projects it's for, as they're chosen below:
+        // covering whatever the connection finds later is the owner's own
+        // choice, never the default.
+        resources: [],
         reads: "*",
         writes: [],
         autoApprove: [],
@@ -139,7 +149,31 @@ function AccessForm({
       cancelled = true;
     };
   }, [key, narrowing]);
-  const set = (patch: Partial<AccessScope>) => setScope({ ...scope, ...patch });
+  // A new grant's resources follow whose work it's for, until the owner
+  // picks them.
+  const [picked, setPicked] = useState(!!(request || existing));
+  const set = (patch: Partial<AccessScope>) => {
+    const next = { ...scope, ...patch };
+    if (picked || !patch.to) return setScope(next);
+    const p = next.to.projects;
+    const automations = next.to.automations.flatMap(
+      (id) => state.automations.find((a) => a.id === id)?.projectId ?? [],
+    );
+    setScope({
+      ...next,
+      resources: linkedResources(
+        connection.resources,
+        p === "*" ? "*" : [...p, ...automations],
+      ),
+    });
+  };
+  const pick = (resources: AccessScope["resources"]) => {
+    setPicked(true);
+    setScope({ ...scope, resources });
+  };
+  // None, or more than a grant can name one by one: the server would refuse
+  // it, so the owner chooses; it's never all of them by omission.
+  const resourcesProblem = accessResourcesProblem(scope.resources);
   const nobody =
     scope.to.projects !== "*" &&
     !scope.to.projects.length &&
@@ -187,46 +221,44 @@ function AccessForm({
           : {request.reason} Change anything before you sign it.
         </p>
       )}
-      {connection.resources.length > 1 && (
-        <fieldset>
-          <legend>Resources</legend>
-          <label>
-            <input
-              type="checkbox"
-              checked={scope.resources === "*"}
-              onChange={(e) => set({ resources: e.target.checked ? "*" : [] })}
-            />
-            All of {connection.name}
-          </label>
-          {scope.resources !== "*" &&
-            connection.resources.map((r) => (
-              <label key={r.id}>
-                <input
-                  type="checkbox"
-                  checked={(scope.resources as { id: string }[]).some(
-                    (x) => x.id === r.id,
-                  )}
-                  onChange={(e) =>
-                    set({
-                      resources: e.target.checked
-                        ? [
-                            ...(scope.resources as { id: string }[]),
-                            {
-                              id: r.id,
-                              ...(r.address && { address: r.address }),
-                            },
-                          ]
-                        : (scope.resources as { id: string }[]).filter(
-                            (x) => x.id !== r.id,
-                          ),
-                    })
-                  }
-                />
-                {r.name}
-              </label>
-            ))}
-        </fieldset>
-      )}
+      <fieldset>
+        <legend>Resources</legend>
+        <label>
+          <input
+            type="checkbox"
+            checked={scope.resources === "*"}
+            onChange={(e) => pick(e.target.checked ? "*" : [])}
+          />
+          All of {connection.name}, including any found later
+        </label>
+        {scope.resources !== "*" &&
+          connection.resources.map((r) => (
+            <label key={r.id}>
+              <input
+                type="checkbox"
+                checked={(scope.resources as { id: string }[]).some(
+                  (x) => x.id === r.id,
+                )}
+                onChange={(e) =>
+                  pick(
+                    e.target.checked
+                      ? [
+                          ...(scope.resources as { id: string }[]),
+                          {
+                            id: r.id,
+                            ...(r.address && { address: r.address }),
+                          },
+                        ]
+                      : (scope.resources as { id: string }[]).filter(
+                          (x) => x.id !== r.id,
+                        ),
+                  )
+                }
+              />
+              {r.name}
+            </label>
+          ))}
+      </fieldset>
       <fieldset>
         <legend>Reads</legend>
         <label>
@@ -382,7 +414,9 @@ function AccessForm({
           type="button"
           className="primary"
           onClick={() => void submit()}
-          disabled={busy || nobody || (!narrowing && !prepared)}
+          disabled={
+            busy || nobody || !!resourcesProblem || (!narrowing && !prepared)
+          }
         >
           {busy
             ? "Saving…"
@@ -397,6 +431,7 @@ function AccessForm({
       {nobody && (
         <p className="hint">Choose the projects or automations it's for.</p>
       )}
+      {resourcesProblem && <p className="hint">{resourcesProblem}</p>}
       {error && (
         <p role="alert" className="error-text">
           {error}

@@ -11,6 +11,7 @@ import {
   type ProfileOperation,
 } from "./profiles/index.ts";
 import type { OperationSpec } from "./operations.ts";
+import { platformReads } from "./profiles/platform.ts";
 export { profileOperations, type ProfileName, type ProfileOperation };
 
 /**
@@ -101,9 +102,11 @@ export const integrationDescriptionSchema = z
       .max(10)
       .optional(),
     /**
-     * Its own operations, in the workbench-ops/1 shape, answered by the
-     * core from what its profiles collect; or `remote`, when each resource
-     * publishes its catalogue itself, as an app does.
+     * Its own operations, in the workbench-ops/1 shape: each resource's
+     * catalogue. A read its platform profile collects is answered by the
+     * core from that; any other read, and every write, its adapter runs
+     * (`actions`: `read`, `apply`), as it would an app's. Or `remote`, when
+     * each resource publishes its catalogue itself, as an app does.
      */
     operations: z
       .union([z.literal("remote"), z.array(z.custom<OperationSpec>())])
@@ -129,6 +132,30 @@ export const declaredOperations = (d: IntegrationDescription) =>
   new Set<string>(
     Object.values(d.profiles).flatMap((ops) => (ops ?? []) as string[]),
   );
+/**
+ * A description's own operations, as the core treats them: reads it answers
+ * from what the platform profile collects, and the operations its adapter
+ * runs, which act as each of its resources' catalogue. One its adapter can't
+ * run (a read without `read`, a write without `apply`) is in neither.
+ */
+export function describedOperations(d: IntegrationDescription): {
+  collected: OperationSpec[];
+  run: OperationSpec[];
+} {
+  const listed = Array.isArray(d.operations) ? d.operations : [];
+  const offered = declaredOperations(d);
+  const isCollected = (o: OperationSpec) =>
+    o.kind === "read" &&
+    o.id in platformReads &&
+    offered.has(platformReads[o.id as keyof typeof platformReads]);
+  return {
+    collected: listed.filter(isCollected),
+    run: listed.filter(
+      (o) =>
+        !isCollected(o) && offered.has(o.kind === "read" ? "read" : "apply"),
+    ),
+  };
+}
 /** Whether a description offers a profile. */
 export const offers = (d: IntegrationDescription, profile: ProfileName) =>
   !!d.profiles[profile]?.length;

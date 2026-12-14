@@ -13,6 +13,9 @@ import {
   accessGrantView,
   accessMaxMs,
   accessRequestView,
+  accessResourcesMax,
+  accessResourcesNone,
+  accessResourcesTooMany,
   normalScope,
   scopeWithin,
   type AccessAsk,
@@ -29,7 +32,12 @@ import {
   type JobOf,
 } from "../../contract/runner-protocol.ts";
 import type { Connection } from "../../contract/connections.ts";
-import type { OperationSpec, Resource } from "../../contract/operations.ts";
+import {
+  automaticProblem,
+  destinationOf,
+  type OperationSpec,
+  type Resource,
+} from "../../contract/operations.ts";
 import {
   grantLease,
   leaseExpired,
@@ -58,7 +66,8 @@ export const accessScopeSchema = z
             })
             .strict(),
         )
-        .max(200),
+        .min(1, accessResourcesNone)
+        .max(accessResourcesMax, accessResourcesTooMany),
     ]),
     reads: z.union([z.literal("*"), ops]),
     writes: ops,
@@ -94,7 +103,11 @@ export const accessGrantSchema = z
 export const accessRequestSchema = z
   .object({
     connectionId: z.string().min(1).max(100),
-    resourceIds: z.array(z.string().min(1).max(100)).max(50).optional(),
+    resourceIds: z
+      .array(z.string().min(1).max(100))
+      .min(1, accessResourcesNone)
+      .max(50)
+      .optional(),
     reads: z.union([z.literal("*"), ops]).default([]),
     writes: ops.default([]),
     autoApprove: ops.default([]),
@@ -108,24 +121,7 @@ const clip = (value: string, max = 500) => redact(value).slice(0, max);
 /** The vault entry a connection's jobs run with: what a grant is bound to. */
 export const credentialOf = (c: Connection) =>
   describe(c.adapter)?.auth.type === "none" ? "" : (c.keyName ?? c.id);
-/**
- * Whether a write could ever run without asking: one the service says isn't
- * destructive or external, and that takes and gives no secrets. The runner asks the
- * service again before it runs one.
- */
-export function automaticProblem(spec: OperationSpec | undefined) {
-  if (!spec) return "Not offered now";
-  if (spec.kind !== "write") return "Not a write";
-  if (spec.destructive !== false) return "Destructive: always asks you";
-  if (
-    spec.fields.some((f) => "secret" in f && f.secret) ||
-    spec.secretOutputs?.length
-  )
-    return "Takes or gives secrets: always asks you";
-  if (spec.external !== false && spec.external !== undefined)
-    return "Acts outside the app: always asks you";
-  return undefined;
-}
+export { automaticProblem };
 
 export type ConnectionAccess = ReturnType<typeof createConnectionAccess>;
 export function createConnectionAccess(ports: Ports, data: OperationsData) {
@@ -158,7 +154,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
     const found = new Map<string, OperationSpec>();
     for (const r of resourcesOf(c)) {
       if (resources !== "*" && !resources.includes(r.id)) continue;
-      for (const spec of data.catalogues.get(r.id)?.operations ?? [])
+      for (const spec of data.catalogues.of(r)?.operations ?? [])
         if (!found.has(spec.id)) found.set(spec.id, spec);
     }
     return found;
@@ -173,7 +169,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
         ensure(found, `${c.name} has no resource ${r.id}`, 404);
         ensure(
           (found.baseUrl ?? "") === (r.address ?? ""),
-          `${found.name}'s address changed. Reload and sign again.`,
+          `${destinationOf(found, describe(found.adapter)?.resources)}'s address changed. Reload and sign again.`,
           409,
         );
       }
@@ -527,7 +523,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
     });
     if (!g)
       throw new DomainError(
-        `Nothing grants access to read "${operation}" on ${r.name}. Ask the owner for it with connection_propose {kind:"access"}.`,
+        `Nothing grants access to read "${operation}" on ${destinationOf(r, describe(r.adapter)?.resources)}. Ask the owner for it with connection_propose {kind:"access"}.`,
         403,
       );
     return g;
@@ -561,6 +557,14 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
     const asked = requests(owner).filter(
       (r) => r.status === "pending" && !answering(owner, r.id),
     );
+    // Each resource's projects, which a new grant starts from.
+    const linked = new Map<string, string[]>();
+    for (const l of storage.all("projectLinks", { ownerId: owner }))
+      if (!l.dismissed)
+        linked.set(l.resourceId, [
+          ...(linked.get(l.resourceId) ?? []),
+          l.projectId,
+        ]);
     const connections = storage
       .all("connections", { ownerId: owner })
       .filter((c) => describe(c.adapter)?.auth.type !== "none")
@@ -574,8 +578,9 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
           credential: credentialOf(c),
           resources: resourcesOf(c).map((r) => ({
             id: r.id,
-            name: r.name,
+            name: destinationOf(r, describe(r.adapter)?.resources),
             ...(r.baseUrl && { address: r.baseUrl }),
+            projects: linked.get(r.id) ?? [],
           })),
           reads: offered
             .filter((o) => o.kind === "read")

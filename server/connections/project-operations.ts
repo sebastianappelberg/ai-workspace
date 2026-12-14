@@ -14,6 +14,7 @@ import {
   requireLease,
 } from "../leases.ts";
 import { OperationsData, type OperationsSample } from "./data.ts";
+import { describedCatalogue } from "./catalogues.ts";
 import {
   addLogsPrompt,
   addOperationsPrompt,
@@ -37,6 +38,7 @@ import {
   connectionApprovalView,
   catalogueIntervalMs,
   catalogueSource,
+  describedSource,
   queueSource,
   queuesIntervalMs,
   type OpsActivity,
@@ -75,6 +77,7 @@ import {
   appIntegration,
   appType,
   checkIntegration,
+  describe,
   checkType,
 } from "../../integrations/index.ts";
 
@@ -281,7 +284,7 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
       resources: linked.map((x) => view(x.resource, x.link.origin)),
       logs: resources.flatMap((c) => logSource(c, at) ?? []),
       queues: resources.flatMap((c) => queueSource(c, at) ?? []),
-      catalogues: resources.flatMap((c) => catalogueSource(c, at) ?? []),
+      catalogues: resources.flatMap((c) => sourceOf(c, at) ?? []),
       // Everything still open, then the latest of what's finished.
       batches: [
         ...batches.filter((b) => !approvalTerminal.has(b.status)),
@@ -366,20 +369,35 @@ export function createProjectOperations(ports: Ports, data: OperationsData) {
       }),
     });
   };
-  /** What a project's apps offer to be done, as last read, by resource. */
+  /**
+   * Where a resource's catalogue stands: an app's, as last read, or the
+   * operations its integration's description lists.
+   */
+  function sourceOf(c: Resource, at: number) {
+    const listed = describedCatalogue(c);
+    return (
+      catalogueSource(c, at) ??
+      (listed.length
+        ? describedSource(c, listed.length, describe(c.adapter)?.resources)
+        : undefined)
+    );
+  }
+  /** What a project's resources offer to be done, by resource. */
   function catalogues(owner: string, projectId: string) {
     projectOf(projects, owner, projectId);
     const at = Date.now();
-    return resourcesOf(projectId)
-      .filter((c) => c.capabilities.includes("operations"))
-      .map((c) => {
-        const catalogue = data.catalogues.get(c.id);
-        return {
-          ...catalogueSource(c, at)!,
+    return resourcesOf(projectId).flatMap((c) => {
+      const source = sourceOf(c, at);
+      if (!source) return [];
+      const catalogue = data.catalogues.of(c);
+      return [
+        {
+          ...source,
           ...(catalogue?.sealKey && { sealKey: catalogue.sealKey }),
           operations: catalogue?.operations ?? [],
-        };
-      });
+        },
+      ];
+    });
   }
   /** Records what happened, keeping each project's newest entries. */
   function activity(
