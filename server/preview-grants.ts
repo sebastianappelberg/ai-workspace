@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { digest, localHostname, type Config } from "./auth.ts";
+import { digest, hostCookieName, localHostname, type Config } from "./auth.ts";
 import { entity, type Store } from "./store.ts";
 
 export function previewHost(config: Config, sessionId: string, port: number) {
@@ -7,6 +7,10 @@ export function previewHost(config: Config, sessionId: string, port: number) {
   base.hostname = `s-${sessionId}-p-${port}.${base.hostname}`;
   return base;
 }
+
+/** The cookie that keeps a browser in a preview, held by that preview's host. */
+export const previewCookie = (config: Config) =>
+  hostCookieName(config.previewOrigin!, "workbench_preview");
 
 // A local Docker engine also runs on hosted installations. Its loopback
 // address is useful only when the browser reaches the workbench locally.

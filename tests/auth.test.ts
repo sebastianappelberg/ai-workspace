@@ -24,7 +24,7 @@ const fetcher = (async (url: string | URL) =>
   )) as typeof fetch;
 const appFor = (store: Store) =>
   createApp(store, config, undefined, undefined, undefined, fetcher);
-const cookie = "workspace_session=fixture-session";
+const cookie = "__Host-workspace_session=fixture-session";
 const sessionId = `session:${digest("fixture-session")}`;
 function saveSession(store: Store, expires: number, login = "owner") {
   store.put("meta", {
@@ -173,9 +173,137 @@ test("GitHub sign-in sets a thirty-day cookie and returns only to a saved local 
       assert.equal(response.headers.get("location"), origin + expected);
       assert.match(
         response.headers.get("set-cookie")!,
-        /workspace_session=.*Max-Age=2592000/,
+        /__Host-workspace_session=.*Max-Age=2592000/,
       );
     }
+  } finally {
+    store.close();
+  }
+});
+/** A preview's cookie for the shared parent domain, on either side of ours. */
+const withInjected = (real: string, injected: string) => [
+  `${injected}; ${real}`,
+  `${real}; ${injected}`,
+];
+test("over HTTPS a parent-domain cookie under the old name never displaces the owner's login", async () => {
+  const injected = "workspace_session=injected";
+  for (const both of withInjected(cookie, injected)) {
+    const store = new Store();
+    try {
+      const app = appFor(store);
+      saveSession(store, Date.now() + 86400_000);
+      const headers = { cookie: both };
+      assert.equal(
+        (await request(app, "/api/state", "GET", headers)).status,
+        200,
+      );
+      const renewed = await request(app, "/api/auth/renew", "POST", headers);
+      assert.equal(renewed.status, 200);
+      assert.match(
+        renewed.headers.get("set-cookie")!,
+        /^__Host-workspace_session=fixture-session;/,
+      );
+      // Signing out revokes the real login, not the injected value.
+      const out = await request(app, "/auth/logout", "POST", headers);
+      assert.equal(out.status, 200);
+      assert.equal(store.get("meta", sessionId), undefined);
+      const cleared = out.headers.getSetCookie();
+      assert.equal(cleared.length, 1);
+      assert.match(
+        cleared[0],
+        /^__Host-workspace_session=; Max-Age=0; Path=\//,
+      );
+      assert.match(cleared[0], /; Secure/);
+      assert.doesNotMatch(cleared[0], /Domain/i);
+    } finally {
+      store.close();
+    }
+  }
+});
+test("over HTTPS the old cookie name alone is not a login, even with a valid token", async () => {
+  const store = new Store();
+  try {
+    const app = appFor(store);
+    saveSession(store, Date.now() + 86400_000);
+    const response = await request(app, "/api/state", "GET", {
+      cookie: "workspace_session=fixture-session",
+    });
+    assert.equal(response.status, 401);
+    assert.equal((await response.json()).auth.reason, "cookie_missing");
+  } finally {
+    store.close();
+  }
+});
+test("GitHub sign-in completes beside an injected state cookie, which alone is refused", async () => {
+  const store = new Store();
+  try {
+    const app = appFor(store);
+    const begin = async () => {
+      const start = await app.request(origin + "/auth/github");
+      const line = start.headers.get("set-cookie")!;
+      assert.match(line, /^__Host-workspace_oauth=[a-f0-9]{64}; .*Path=\//);
+      assert.match(line, /; HttpOnly; Secure; SameSite=Lax/);
+      assert.doesNotMatch(line, /Domain/i);
+      return {
+        real: line.split(";")[0],
+        state: new URL(start.headers.get("location")!).searchParams.get(
+          "state",
+        )!,
+      };
+    };
+    const finish = (state: string, sent: string) =>
+      app.request(`${origin}/auth/callback?code=fixture-code&state=${state}`, {
+        headers: { cookie: sent },
+      });
+    for (const position of [0, 1]) {
+      const { real, state } = await begin();
+      const response = await finish(
+        state,
+        withInjected(real, "workspace_oauth=injected")[position],
+      );
+      assert.equal(response.status, 302);
+      const [cleared, login] = response.headers.getSetCookie();
+      assert.match(cleared, /^__Host-workspace_oauth=; Max-Age=0; Path=\//);
+      assert.match(cleared, /; Secure/);
+      assert.match(login, /^__Host-workspace_session=[a-f0-9]{64};/);
+    }
+    // A planted state must not sign this browser in to someone else's attempt.
+    const { state } = await begin();
+    assert.equal((await finish(state, `workspace_oauth=${state}`)).status, 403);
+  } finally {
+    store.close();
+  }
+});
+test("plain HTTP on localhost keeps the unprefixed sign-in cookies", async () => {
+  const local = "http://localhost:3000";
+  const store = new Store();
+  try {
+    const app = createApp(
+      store,
+      { ...config, origin: local },
+      undefined,
+      undefined,
+      undefined,
+      fetcher,
+    );
+    const start = await app.request(local + "/auth/github");
+    const saved = start.headers.get("set-cookie")!;
+    assert.match(saved, /^workspace_oauth=/);
+    assert.doesNotMatch(saved, /Secure/);
+    const state = new URL(start.headers.get("location")!).searchParams.get(
+      "state",
+    );
+    const back = await app.request(
+      `${local}/auth/callback?code=fixture-code&state=${state}`,
+      { headers: { cookie: saved.split(";")[0] } },
+    );
+    const login = back.headers.getSetCookie().at(-1)!;
+    assert.match(login, /^workspace_session=/);
+    assert.doesNotMatch(login, /Secure/);
+    const read = await app.request(local + "/api/state", {
+      headers: { cookie: login.split(";")[0] },
+    });
+    assert.equal(read.status, 200);
   } finally {
     store.close();
   }

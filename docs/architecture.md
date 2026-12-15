@@ -325,8 +325,8 @@ An app on a server the owner runs implements a small contract, [`workbench-ops/1
 
 Each session and port has a separate hostname, `s-SESSION-p-PORT.preview.example.com`.
 
-- **Preview links:** they exchange a session- and port-bound, expiring capability for an HTTP-only, Secure, SameSite=None, partitioned cookie.
+- **Preview links:** they exchange a session- and port-bound, expiring capability for an HTTP-only, Secure, SameSite=None, partitioned cookie, with a `__Host-` name over HTTPS.
 - **Stable addresses:** each port also has `http://s-SESSION.localhost:PORT` (the door), which admits owners through a one-time grant and visitors through seven-day share links.
 - **Owner header:** requests forwarded for the owner carry `X-Workbench-Owner`, an HMAC that browser-supplied headers cannot forge.
-- **What gateways forward:** they resolve only registered loopback services or a remote engine's publish host. They strip workspace cookies and authorization, and validate WebSocket origins.
+- **What gateways forward:** they resolve only registered loopback services or a remote engine's publish host. They strip workspace cookies, with or without the `__Host-` prefix, and authorization, and validate WebSocket origins.
 - **No API access:** preview origins never reach owner or worker APIs.

@@ -12,20 +12,20 @@ import { ownerHeader, previewOwnerToken, type Config } from "./auth.ts";
 import {
   previewSession,
   previewAccess,
+  previewCookie,
   previewExchange,
   previewTarget,
   type PreviewRole,
 } from "./preview-grants.ts";
 
+// Applications in previews never receive these, under the `__Host-` names used
+// over HTTPS or the bare ones.
+const gatewayCookie =
+  /^\s*(?:__Host-)?(?:workbench_preview|workbench_door(?:_\d+)?|workbench_local_\d+|workspace_session|workspace_oauth|workspace_setup)\s*=/;
 function stripGatewayCookies(request: ClientRequest) {
   const value = String(request.getHeader("cookie") || "")
     .split(";")
-    .filter(
-      (part) =>
-        !/^\s*(?:workbench_preview|workbench_door(?:_\d+)?|workbench_local_\d+|workspace_session|workspace_oauth)\s*=/.test(
-          part,
-        ),
-    )
+    .filter((part) => !gatewayCookie.test(part))
     .join(";");
   if (value.trim()) request.setHeader("cookie", value);
   else request.removeHeader("cookie");
@@ -81,7 +81,7 @@ export function previewGateway(store: Store, config: Config) {
       env &&
       env.status === "ready" &&
       (!env.preview || env.preview.status === "ready") &&
-      previewAccess(store, id, port, cookies(req).workbench_preview);
+      previewAccess(store, id, port, cookies(req)[previewCookie(config)]);
     if (!env || !role) return;
     const service = env.services.find((x) => x.port === port);
     if (service && !previewTarget(service.target, config)) return;

@@ -31,16 +31,19 @@ function hosted(dataDir: string, env: NodeJS.ProcessEnv = {}) {
     ...env,
   });
 }
-/** A browser: keeps the cookies the workbench sets. */
-function browser(app: ReturnType<typeof createApp>) {
+/**
+ * A browser: keeps the cookies the workbench sets, and sends any others, such
+ * as ones a preview set on a shared parent domain, before them.
+ */
+function browser(app: ReturnType<typeof createApp>, others: string[] = []) {
   const jar = new Map<string, string>();
   return async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
-    if (jar.size)
-      headers.set(
-        "cookie",
-        [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
-      );
+    const sent = [
+      ...others,
+      ...[...jar].map(([name, value]) => `${name}=${value}`),
+    ];
+    if (sent.length) headers.set("cookie", sent.join("; "));
     if (init.method && init.method !== "GET") headers.set("origin", origin);
     const response = await app.request(`${origin}${path}`, {
       ...init,
@@ -262,6 +265,56 @@ test("the setup code holder creates the sign-in app on GitHub and becomes the ow
   const restarted = hosted(dataDir);
   assert.equal(restarted.setup, false);
   assert.equal(restarted.allowedLogin, "owner-login");
+});
+
+test("setup completes in a browser carrying cookies a preview planted under the old names", async () => {
+  using dataDirDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-setup-"),
+  );
+  const dataDir = dataDirDir.path;
+  const config = hosted(dataDir);
+  const code = readFileSync(ensureSetupCode(dataDir), "utf8").trim();
+  const { fetcher } = github();
+  const app = createApp(
+    new Store(),
+    config,
+    gateway,
+    undefined,
+    undefined,
+    fetcher,
+  );
+  const owner = browser(app, [
+    "workspace_setup=injected",
+    "workspace_oauth=injected",
+    "workspace_session=injected",
+  ]);
+  const claimed = await owner("/api/setup/claim", post({ code }));
+  const line = claimed.headers.get("set-cookie")!;
+  assert.match(line, /^__Host-workspace_setup=[a-f0-9]{64}; .*Path=\//);
+  assert.match(line, /; HttpOnly; Secure; SameSite=Lax/);
+  assert.doesNotMatch(line, /Domain/i);
+  assert.equal((await (await owner("/api/setup")).json()).claimed, true);
+  // The old name does not carry a setup session, even with its real token.
+  const token = /=([a-f0-9]{64})/.exec(line)![1];
+  const old = browser(app, [`workspace_setup=${token}`]);
+  assert.equal((await (await old("/api/setup")).json()).claimed, false);
+
+  const created = await (await owner("/api/setup/github-app", post({}))).json();
+  const made = new URL(created.action).searchParams.get("state");
+  await owner(`/auth/setup/github?code=manifest-code&state=${made}`);
+  const start = await owner("/auth/github");
+  const state = new URL(start.headers.get("location")!).searchParams.get(
+    "state",
+  );
+  const signedIn = await owner(`/auth/callback?code=user-code&state=${state}`);
+  assert.equal(signedIn.status, 302);
+  assert.ok(
+    signedIn.headers
+      .getSetCookie()
+      .some((x) => /^__Host-workspace_setup=; Max-Age=0; .*Secure/.test(x)),
+  );
+  assert.equal(config.allowedLogin, "owner-login");
+  assert.equal((await owner("/api/state")).status, 200);
 });
 
 test("repeated wrong setup codes are refused for a while", async () => {

@@ -328,7 +328,7 @@ test("hosted preview tabs and shares use the HTTPS gateway even with local engin
   });
   const app = createApp(store, hosted, gateway);
   const headers = {
-    cookie: "workspace_session=hosted-owner",
+    cookie: "__Host-workspace_session=hosted-owner",
     origin: hosted.origin,
   };
   const open = `${hosted.origin}/api/sessions/${session.id}/preview/open?port=5173`;
@@ -345,8 +345,10 @@ test("hosted preview tabs and shares use the HTTPS gateway even with local engin
   assert.equal(previewAccess(store, session.id, 3000, token), false);
   const admitted = await app.request(entry);
   assert.equal(admitted.status, 302);
-  assert.match(admitted.headers.get("set-cookie")!, /HttpOnly/);
-  assert.match(admitted.headers.get("set-cookie")!, /Secure/);
+  const kept = admitted.headers.get("set-cookie")!;
+  assert.match(kept, /^__Host-workbench_preview=[a-f0-9]{64}; .*Path=\//);
+  assert.match(kept, /; HttpOnly; Secure; SameSite=None; Partitioned/);
+  assert.doesNotMatch(kept, /Domain/i);
   assert.equal((await app.request(entry)).status, 403);
   const share = await app.request(
     `${hosted.origin}/api/sessions/${session.id}/preview/share`,

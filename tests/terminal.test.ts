@@ -433,6 +433,45 @@ test("close reasons fit the WebSocket limit", () => {
   assert.ok(long.endsWith("…"));
 });
 
+test("over HTTPS the terminal takes the owner's login beside an injected cookie, never the old name", async () => {
+  const hosted = {
+    ...config,
+    origin: "https://work.example.com",
+    previewOrigin: "https://preview.example.com",
+    devAuth: false,
+    allowedLogin: "local-owner",
+  };
+  const t = await setup(
+    (ws) => ws.on("message", (data) => ws.send(`echo:${data}`)),
+    hosted,
+  );
+  try {
+    t.store.put("meta", {
+      ...entity(`session:${digest("terminal-login")}`),
+      value: JSON.stringify({
+        login: "local-owner",
+        expires: Date.now() + 60_000,
+      }),
+    });
+    const real = "__Host-workspace_session=terminal-login",
+      injected = "workspace_session=injected";
+    for (const sent of [`${injected}; ${real}`, `${real}; ${injected}`])
+      assert.equal(
+        (await t.connect({ origin: hosted.origin, cookie: sent }, "hi"))
+          .received,
+        "echo:hi",
+      );
+    const old = await t.connect({
+      origin: hosted.origin,
+      cookie: "workspace_session=terminal-login",
+    });
+    assert.equal(old.code, terminalClose.denied);
+    assert.equal(t.contacted.length, 2);
+  } finally {
+    t.close();
+  }
+});
+
 test(
   "an open terminal closes, passing nothing either way, once its login expires or signs out",
   { timeout: 10_000 },

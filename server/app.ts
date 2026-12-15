@@ -25,7 +25,11 @@ import { installSetup } from "./setup.ts";
 import { createPush } from "./push.ts";
 import { WorkerGateway, type Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
-import { previewExchange, previewSession } from "./preview-grants.ts";
+import {
+  previewCookie,
+  previewExchange,
+  previewSession,
+} from "./preview-grants.ts";
 import { attachmentBytes, mediaType, registerRoutes } from "./routes/index.ts";
 
 export {
@@ -109,7 +113,7 @@ export function createApp(
       if (c.req.path === "/__auth") {
         const grant = previewExchange(store, id, port, c.req.query("token"));
         if (!grant) return c.text("Preview access denied", 403);
-        setCookie(c, "workbench_preview", grant.cookie, {
+        setCookie(c, previewCookie(config), grant.cookie, {
           httpOnly: true,
           // Previews are embedded across origins. Partitioning confines the
           // capability to this workspace's top-level browser site.

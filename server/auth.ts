@@ -30,6 +30,33 @@ export const localOwnerCookie = (origin: string) =>
   `workbench_local_${new URL(origin).port || "80"}`;
 export const localOwnerKey = (workerToken: string) =>
   digest(`local-owner:${workerToken}`);
+/**
+ * Previews run untrusted code on sibling or nested hostnames, which may set
+ * cookies for a shared parent domain. Browsers refuse a `__Host-` name set
+ * that way, so over HTTPS only the host itself can have set one. Plain HTTP
+ * keeps the bare name, since browsers differ on the prefix there.
+ */
+export const hostCookieName = (origin: string, name: string) =>
+  new URL(origin).protocol === "https:" ? `__Host-${name}` : name;
+/** A sign-in cookie of this installation, read and written under one name. */
+export function signInCookie(origin: string, baseName: string) {
+  const name = hostCookieName(origin, baseName);
+  const options = {
+    httpOnly: true,
+    secure: new URL(origin).protocol === "https:",
+    sameSite: "Lax" as const,
+    path: "/",
+  };
+  return {
+    read: (c: Context) => getCookie(c, name),
+    /** `maxAge` is in seconds. */
+    write: (c: Context, value: string, maxAge: number) =>
+      setCookie(c, name, value, { ...options, maxAge }),
+    clear: (c: Context) => void deleteCookie(c, name, options),
+  };
+}
+export const sessionCookie = (config: Config) =>
+  signInCookie(config.origin, "workspace_session");
 /** Lifetime of a one-time local sign-in code; the launcher opens it at once. */
 const signInCodeLifetime = 120_000;
 /** Hosted logins expire after thirty days without foreground use. */
@@ -236,7 +263,7 @@ export function authentication(
       ? { owner: "local-owner" }
       : { reason: key ? "session_invalid" : "cookie_missing" };
   }
-  const token = getCookie(c, "workspace_session");
+  const token = sessionCookie(config).read(c);
   if (!token) return { reason: "cookie_missing" };
   const session = store.get("meta", `session:${digest(token)}`);
   if (!session) return { reason: "session_invalid" };
@@ -257,23 +284,16 @@ function authenticated(c: Context, store: Store, config: Config) {
 /** Only called after owner authentication and the API's origin check. */
 export function renewOwnerSession(c: Context, store: Store, config: Config) {
   if (config.devAuth) return c.json({ ok: true });
-  const record = store.require(
-    "meta",
-    `session:${digest(getCookie(c, "workspace_session")!)}`,
-  );
+  const cookie = sessionCookie(config),
+    token = cookie.read(c)!;
+  const record = store.require("meta", `session:${digest(token)}`);
   const value = ownerSessionSchema.parse(JSON.parse(record.value));
   // Bound writes during frequent activity; ordinary polling never reaches this route.
   if (value.expires - Date.now() <= ownerSessionLifetime - 5 * 60_000) {
     value.expires = Date.now() + ownerSessionLifetime;
     store.put("meta", { ...record, value: JSON.stringify(value) });
   }
-  setCookie(c, "workspace_session", getCookie(c, "workspace_session")!, {
-    httpOnly: true,
-    secure: config.origin.startsWith("https:"),
-    sameSite: "Lax",
-    path: "/",
-    maxAge: Math.floor((value.expires - Date.now()) / 1000),
-  });
+  cookie.write(c, token, Math.floor((value.expires - Date.now()) / 1000));
   return c.json({ ok: true });
 }
 /** OAuth returns only to this installation, never a supplied external URL. */
@@ -329,12 +349,8 @@ export function installAuth(
    */
   claim?: (c: Context, login: string) => boolean,
 ) {
-  const cookie = {
-    httpOnly: true,
-    secure: config.origin.startsWith("https:"),
-    sameSite: "Lax" as const,
-    path: "/",
-  };
+  const loginCookie = sessionCookie(config),
+    oauthCookie = signInCookie(config.origin, "workspace_oauth");
   const localHint =
     "Open the workspace with npm run local:open; it signs this browser in.";
   // The launcher asks for a one-time code and opens the browser with it, so
@@ -366,7 +382,13 @@ export function installAuth(
       c,
       localOwnerCookie(config.origin),
       localOwnerKey(config.workerToken),
-      { ...cookie, maxAge: 400 * 86400 },
+      {
+        httpOnly: true,
+        secure: config.origin.startsWith("https:"),
+        sameSite: "Lax",
+        path: "/",
+        maxAge: 400 * 86400,
+      },
     );
     return c.redirect("/");
   });
@@ -383,7 +405,7 @@ export function installAuth(
         returnTo: returnPath(c.req.query("returnTo")),
       }),
     });
-    setCookie(c, "workspace_oauth", state, { ...cookie, maxAge: 600 });
+    oauthCookie.write(c, state, 600);
     const url = new URL("https://github.com/login/oauth/authorize");
     url.search = new URLSearchParams({
       client_id: config.githubClientId!,
@@ -399,12 +421,12 @@ export function installAuth(
   app.get("/auth/callback", async (c) => {
     const state = c.req.query("state");
     const code = c.req.query("code");
-    const saved = getCookie(c, "workspace_oauth");
+    const saved = oauthCookie.read(c);
     if (!state || !saved || !code || !secureEqual(state, saved))
       return c.json({ error: "Invalid OAuth state" }, 403);
     const record = store.get("meta", `oauth:${digest(state)}`);
     store.remove("meta", `oauth:${digest(state)}`);
-    deleteCookie(c, "workspace_oauth", { path: "/" });
+    oauthCookie.clear(c);
     if (!record || JSON.parse(record.value).expires < Date.now())
       return c.json({ error: "OAuth session expired" }, 403);
     const response = await fetcher(
@@ -451,10 +473,7 @@ export function installAuth(
         expires: Date.now() + ownerSessionLifetime,
       }),
     });
-    setCookie(c, "workspace_session", session, {
-      ...cookie,
-      maxAge: ownerSessionLifetime / 1000,
-    });
+    loginCookie.write(c, session, ownerSessionLifetime / 1000);
     return c.redirect(
       config.origin + returnPath(JSON.parse(record.value).returnTo),
     );
@@ -462,9 +481,9 @@ export function installAuth(
   app.post("/auth/logout", (c) => {
     if (c.req.header("origin") !== config.origin)
       return c.json({ error: "Invalid origin" }, 403);
-    const token = getCookie(c, "workspace_session");
+    const token = loginCookie.read(c);
     if (token) store.remove("meta", `session:${digest(token)}`);
-    deleteCookie(c, "workspace_session", { path: "/" });
+    loginCookie.clear(c);
     return c.json({ ok: true });
   });
 }

@@ -14,13 +14,13 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import type { Context, Hono } from "hono";
-import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { z } from "zod";
 import { Store, entity } from "./store.ts";
 import {
   digest,
   readOwner,
   secureEqual,
+  signInCookie,
   writeOwner,
   type AppEnv,
   type Config,
@@ -59,7 +59,6 @@ function setupCode(dataDir: string) {
 }
 
 const sessionLifetime = 3600_000;
-const cookieName = "workspace_setup";
 /** GitHub App names are unique on GitHub and at most 34 characters long. */
 export function appName(origin: string) {
   return `Workspace ${new URL(origin).hostname}`.slice(0, 34);
@@ -87,16 +86,11 @@ export function installSetup(
   config: Config,
   fetcher = fetch,
 ) {
-  const cookie = {
-    httpOnly: true,
-    secure: config.origin.startsWith("https:"),
-    sameSite: "Lax" as const,
-    path: "/",
-  };
+  const cookie = signInCookie(config.origin, "workspace_setup");
   const key = (token: string) => `setup:${digest(token)}`;
   /** This browser's setup session, while setup lasts. */
   const current = (c: Context) => {
-    const token = getCookie(c, cookieName);
+    const token = cookie.read(c);
     const record = config.setup && token && store.get("meta", key(token));
     if (!record) return;
     const value = JSON.parse(record.value) as {
@@ -144,10 +138,7 @@ export function installSetup(
       ...entity(key(token)),
       value: JSON.stringify({ expires: Date.now() + sessionLifetime }),
     });
-    setCookie(c, cookieName, token, {
-      ...cookie,
-      maxAge: sessionLifetime / 1000,
-    });
+    cookie.write(c, token, sessionLifetime / 1000);
     return c.json({ ok: true });
   });
   // The browser posts the manifest to GitHub itself; GitHub returns to
@@ -252,7 +243,7 @@ export function installSetup(
     store.db
       .prepare("DELETE FROM records WHERE kind='meta' AND id LIKE 'setup:%'")
       .run();
-    deleteCookie(c, cookieName, { path: "/" });
+    cookie.clear(c);
     return true;
   };
 }
