@@ -28,35 +28,41 @@ const actions: [string, Action][] = [
   // Connections: reading within access, and a write approved on its own.
   ["connection_read", "connection_read"],
   ["connection_write", "connection_write"],
+  // The installation's own updates: no turn, whoever started it.
+  ["host_updates", "host_updates"],
 ];
 // Rows: who acts; columns follow `actions`. 1 = allowed.
 const table: [string, Origin | undefined, number[]][] = [
-  ["owner", undefined, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]],
-  ["workspace", workspace, [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1]],
-  ["report", report, [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0]],
-  ["automation read", automation("read"), [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0]],
-  ["automation build", automation("build"), [1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]],
+  ["owner", undefined, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]],
+  ["workspace", workspace, [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0]],
+  ["report", report, [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0]],
+  ["automation read", automation("read"), [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0]],
+  [
+    "automation build",
+    automation("build"),
+    [1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0],
+  ],
   [
     "automation review_fix",
     automation("review_fix"),
-    [1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0],
   ],
   [
     "automation draft_pr",
     automation("draft_pr"),
-    [1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0],
   ],
   [
     "automation merge_main",
     automation("merge_main"),
-    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
   ],
   // Delegated by a Workspace turn working for the run: its grant, and the
   // Workspace's rule that definitions are proposed.
   [
     "automation merge_main via the Workspace",
     { ...(automation("merge_main") as any), via: { sessionId: "ws" } },
-    [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0],
   ],
 ];
 
@@ -76,6 +82,9 @@ test("may() answers every action for every origin from one table", () => {
     String(may(undefined, report, { deliver: "draft_pr" })),
     /report-back turn can't/,
   );
+  // The owner in Settings acts without a turn.
+  assert.equal(may(undefined, undefined, "host_updates"), true);
+  assert.equal(typeof may(undefined, workspace, "host_updates"), "string");
 });
 
 test("an automation's effective grant is the lower of its recorded and current grants, read once off", () => {

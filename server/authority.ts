@@ -20,7 +20,9 @@ export type Action =
    * Having a connection write approved with no passkey, when an access
    * grant lets it run on its own. Proposing one is `propose`.
    */
-  | "connection_write";
+  | "connection_write"
+  /** Changing what the installation itself follows and when it updates. */
+  | "host_updates";
 
 /** A delivery control an agent uses on another session. */
 export type SessionDelivery =
@@ -63,6 +65,11 @@ export function may(
 ): true | string {
   if (action === "edit" && execution && !execution.editable)
     return "This turn can't edit: it needs a Build turn without the read-only lock";
+  // Only the owner, in Settings: no turn may, not even one the owner started.
+  if (action === "host_updates")
+    return execution || origin
+      ? "Only the owner can change how the workbench updates, in Settings → System"
+      : true;
   // Reads change nothing: every origin may, within what access covers.
   if (action === "connection_read") return true;
   switch (origin?.kind) {

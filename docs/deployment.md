@@ -16,7 +16,7 @@ It asks for a Hetzner Cloud token (read & write) and a Cloudflare API token with
 2. creates an Ubuntu 24.04 server (`--type cx33`, `--location fsn1`) with Hetzner's daily backups switched on;
 3. points `work.example.com` and `*.preview.example.com` at it (`--app`, `--preview`), unproxied; it reuses records that already point there, refuses to take over ones that point elsewhere, and records only the ones it created;
 4. when the repository is private, gives the server its own read-only deploy key (through `gh` when it is signed in, otherwise it shows the key to add);
-5. runs `deploy/install.sh` over SSH, handing it the DNS token on its input rather than a command line, and opens `https://work.example.com/setup` with the setup code.
+5. runs `deploy/install.sh` over SSH (installing the latest release, unless you add `--channel main`; `--manual-updates` makes later ones wait for you), handing it the DNS token on its input rather than a command line, and opens `https://work.example.com/setup` with the setup code.
 
 The receipt (`~/.config/ai-workspace/<app host>.json`) records resource ownership and progress, without API tokens. Keep it. If a launch stops, rerun the **same `up` command** on the same computer: it reuses the server and other recorded resources, replaces the uploaded installer, and finishes installation. Existing receipts remain supported. It preserves installed settings and data. A per-receipt OS lock prevents simultaneous launch/teardown commands on that computer. New resources carry an installation-specific marker so a lost create response can be recovered without creating another server. An unresolved create is reported rather than blindly retried.
 
@@ -53,13 +53,22 @@ Teardown covers launcher-owned resources. Your domain, provider accounts/API tok
 On any Debian, Ubuntu or Raspberry Pi OS host (amd64 or arm64) with systemd, public ports 80 and 443 (forwarded, for a home network) and DNS records for the app host and `*.` the preview host, run the installer yourself:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/deploy/install.sh | \
-  sudo bash -s -- --app work.example.com --preview preview.example.com --repo https://github.com/OWNER/REPO
+repo=sebastianappelberg/ai-workspace
+clone=$(mktemp -d)
+git clone --quiet --bare --filter=blob:none "https://github.com/$repo" "$clone"
+tag=$(git -C "$clone" tag --merged refs/heads/main --sort=-version:refname |
+  grep -E '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' | head -1)
+echo "Latest release: ${tag:?This repository has no release on main yet}"
+commit=$(git -C "$clone" rev-parse "refs/tags/$tag^{commit}")
+curl -fsSL "https://raw.githubusercontent.com/$repo/${commit:?}/deploy/install.sh" | \
+  sudo bash -s -- --app work.example.com --preview preview.example.com --repo "https://github.com/$repo"
 ```
+
+This installs the latest release and keeps following releases. The clone, which holds history without file contents, is there to ignore tags that are not on `main`, as the updater does; delete it afterwards. To follow `main`, as a [fork](#forks) usually should, skip it, use `main` in place of `$commit` and add `--channel main`. `--manual-updates` makes later updates wait for Update now.
 
 From a checkout, `sudo bash deploy/install.sh --app … --preview …` uses its origin. For a private repository give the SSH URL (`git@github.com:OWNER/REPO.git`); the installer prints a deploy key to add read-only, and `sudo bash deploy/install.sh deploy-key` prints it again. A Raspberry Pi needs 8 GB or more and should boot from an SSD.
 
-The installer verifies and installs the pinned Node.js and GitHub CLI releases (`deploy/versions.env`), builds Caddy with its Cloudflare DNS module from source in a pinned Go container, creates the service accounts, writes `/etc/ai-workspace/{app,worker,caddy}.env`, builds the first agent image, enables unattended security upgrades with a nightly reboot window and the update timer, and deploys `main`. Running it again keeps existing configuration and data.
+The installer verifies and installs the pinned Node.js and GitHub CLI releases (`deploy/versions.env`), builds Caddy with its Cloudflare DNS module from source in a pinned Go container, creates the service accounts, writes `/etc/ai-workspace/{app,worker,caddy}.env`, builds the first agent image, enables unattended security upgrades with a nightly reboot window and the update timer, and deploys the latest release (or `main`). Running it again keeps existing configuration and data; `--channel` and `--manual-updates` then change those settings only when given, and a different `--repo` [moves the host](#forks). It also installs a newer version, except where updates are manual: there it only reports one. It waits for an update that is running.
 
 ## Setup in the browser
 
@@ -77,11 +86,60 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 
 ## Keeping itself current
 
-- **Code.** `ai-workspace-update.timer` runs `deploy/update.sh` every half hour, and **Settings → System → Update now** runs it at once. When `main` moved, it builds and tests the revision as the application user, installs host tools the revision pins, lets running agent turns finish (the worker claims nothing new and exits on `SIGUSR2`), stops the application, switches `/opt/ai-workspace/current` and checks health. A release that fails to build or test leaves the running one alone; one that does not become healthy is rolled back to the previous release, Node.js and the database copy migrations took (`workbench.sqlite.pre-vN`). A failed revision is not retried until `main` moves again (`bash deploy/update.sh --now` retries). The header shows a result that needs you: Reload after an update, or a failure. Settings → System shows the running revision, an update's progress and the latest result. The button leaves an empty `update-requested` file in the data directory and `ai-workspace-update.path` starts the updater, so the unprivileged application can ask for an update to `main` but not choose what is deployed. A press also retries a failed revision, answers in Settings even when `main` has not moved, and during another update waits for that one to end. Only the owner's browser can press it; agents cannot. When the build, tests or health check fail, the workbench starts a Build session with the output in the project whose repository is this installation's origin (or a Workspace session to investigate when none is), and the header links it; turn this off in Settings. Merging its fix moves `main`, so the next run retries. `touch /var/lib/ai-workspace/workbench/updates-paused` pauses updates, including the button; `sudo bash deploy/update.sh --source /path/to/checkout` deploys a reviewed checkout instead. The three newest releases are kept.
+- **Code.** `ai-workspace-update.timer` runs `deploy/update.sh` every half hour, and **Settings → System → Update now** runs it at once. Settings → System also holds the two choices, which apply from the next check:
+  - **Follow**: *Releases*, the highest tag `vMAJOR.MINOR.PATCH` on the repository's `main` (no suffix; Git tags, not GitHub Release objects), or *main*, every commit there. New hosts follow releases (`--channel release|main` at install). A host without this setting, as every host from before it, follows main.
+  - **Install updates automatically**: on by default (`--manual-updates` at install turns it off). When off, the timer still checks, the header and Settings say that a version is available, and only Update now installs it.
+- **An update** builds and tests the version as the application user, installs host tools it pins, lets running agent turns finish (the worker claims nothing new and exits on `SIGUSR2`), stops the application, switches `/opt/ai-workspace/current` and checks health. One that fails to build or test leaves the running release alone; one that does not become healthy is rolled back to the previous release, Node.js and the database copy migrations took (`workbench.sqlite.pre-vN`). A failed version is not retried by the timer until there is a newer one; Update now, or `sudo bash /opt/ai-workspace/current/deploy/update.sh --now`, retries it. The three newest releases are kept.
+- **Never back.** Migrated data refuses older code, so a version is installed only when it contains the running revision. Otherwise Settings says why, and the host waits: after switching from main to a release that is older, after `main` was rewritten, or in a [fork](#forks) with its own commits. It also waits when it cannot read which revision it runs. `sudo bash /opt/ai-workspace/current/deploy/update.sh --source /path/to/checkout` deploys a reviewed checkout as it is.
+- **What you see.** The header speaks when something needs you: an available version, Reload after an update, or a failure. Settings → System shows the running version, progress and the latest result. When the build, tests or health check fail, the workbench starts a Build session with the output in the project whose repository is this installation's origin, and the header links it; when no project matches, a Workspace session investigates and drafts an issue for you to post if the repository isn't yours. Turn this off in Settings. On Releases a fix arrives only once it is merged and [released](#releasing).
+- **Who decides.** The unprivileged application leaves empty files in its data directory (`update-requested`, `follow-releases`, `manual-updates`), and root's updater looks only at whether they exist. So the application can choose between this repository's main and its releases, never other code. Only the owner's browser can change them; agents cannot. `sudo touch /var/lib/ai-workspace/workbench/updates-paused` freezes updates on the host, including the button, until you remove the file.
+
+Check a host's update state with `cat /opt/ai-workspace/current/.revision` (and `.version` on Releases), `sudo cat /var/lib/ai-workspace/host-update.json` and `journalctl -u ai-workspace-update -n 50`.
+
 - **Agent image and harness CLIs.** The worker checks npm for new Codex and Claude Code releases, and Google's update manifest for the Antigravity CLI, every six hours (`AGENT_IMAGE_UPDATE_HOURS`, `0` turns it off) and when its image definition changes; it replaces the image only after a candidate built and still accepts every flag the worker passes.
-- **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in `deploy/versions.env` on `main`, each verified against its published checksum or the Go checksum database.
+- **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in the installed version's `deploy/versions.env`, each verified against its published checksum or the Go checksum database.
 - **Certificates.** Caddy obtains and renews the app certificate and the preview wildcard through Cloudflare DNS.
 - **System.** Unattended upgrades install security updates and reboot at 04:30 when needed; services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources. Installing Docker's buildx plugin (`docker-buildx-plugin` or `docker-buildx`) is recommended: Docker then builds with BuildKit, and the worker keeps the build cache under 2 GB.
+
+### Releasing
+
+Hosts on Releases install a version once its tag is on GitHub; nothing else is needed, and a GitHub Release object is optional. From a checkout of the repository, with `main` as you want to release it:
+
+```sh
+git fetch origin main
+git tag -a v1.4.0 -m "v1.4.0" origin/main
+git push origin v1.4.0
+git ls-remote --tags origin v1.4.0    # verify: prints the tag
+```
+
+The tag must be higher than the last one, without a suffix, and on `main`: `v1.4.0-rc.1` and tags on other branches are ignored. To withdraw a version before hosts take it, delete its tag at the origin (`git push origin :refs/tags/v1.4.0`). A host that already installed it keeps it, so release a fix with a higher version.
+
+### Forks
+
+An installation follows the repository it came from: the checkout's origin, or `--repo`.
+
+- **Follow main in a fork** (`--channel main`, or Settings → System on a running installation). A fork's `main` moves only when you sync it or merge to it, so you still decide when updates arrive. GitHub copies only the default branch to a fork, without tags, and Sync fork updates branches, not tags, so "No release to install" is normal there.
+- **To follow releases in a fork instead**, copy the tags. Sync the fork's `main` first, since only tags on it count:
+
+  ```sh
+  git remote add upstream https://github.com/sebastianappelberg/ai-workspace.git
+  git fetch upstream --tags
+  git push origin --tags
+  git ls-remote --tags origin 'v*'    # verify: lists the versions
+  ```
+
+- **A fork with its own commits** should follow main or [tag its own releases](#releasing): upstream's releases never contain those commits, so they are never installed over them.
+- **Move a host to a fork** by running its installer with the new address. Configuration, data and update settings stay:
+
+  ```sh
+  sudo bash /opt/ai-workspace/current/deploy/install.sh --app work.example.com --preview preview.example.com \
+    --repo https://github.com/YOU/ai-workspace
+  sudo git -C /opt/ai-workspace/source remote get-url origin    # verify
+  ```
+
+  For a private fork give the SSH address. The installer prints the host's deploy key; **a person** adds it, read-only, under the fork's Settings → Deploy keys. GitHub accepts a key on one repository only, so remove it from the old one first, then run the installer again. Nothing changes until the host can read the fork. If the fork is behind what the host runs, the host waits until it catches up.
+  For a server made by `scripts/launch.py`, then set `"repository"` in its receipt to the same address: `up` passes that repository to the installer each time, and would move the host back.
+- **A local checkout** moves with Git alone: see [local updates](local.md#updates).
 
 ## Authentication and networking
 
@@ -116,7 +174,7 @@ Hosted acceptance requires the actual host, valid provider logins, and an explic
 ### Rolling back
 
 - **A release fails its health check.** `deploy/update.sh` rolls back by itself: the previous release, its Node.js, and the database copy migrations took.
-- **A release starts but is bad.** Nothing rolls this back automatically. Migrated data refuses older code, so going back to an earlier release means restoring its `workbench.sqlite.pre-vN` copy and losing everything written since. Fixing forward on `main` is the normal route.
+- **A release starts but is bad.** Nothing rolls this back automatically. Migrated data refuses older code, so going back to an earlier release means restoring its `workbench.sqlite.pre-vN` copy and losing everything written since. Fixing forward is the normal route: merge the fix to `main`, and [release it](#releasing) for hosts on Releases.
 - **The whole host needs recovering.** `sudo deploy/rollback.sh /path/to/backup.tar.gz` runs `deploy/restore.sh` on a backup made earlier with `deploy/backup.sh`, then starts the application. It replaces **all** data with the backup's, and starts the application without the verification `restore.sh` asks for, so verify locally before starting Caddy and the worker. Updates make no such backup, so take one before you might need it.
 
 ### Session process and thread limits

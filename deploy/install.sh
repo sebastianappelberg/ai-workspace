@@ -6,11 +6,17 @@
 # keeps existing configuration and data.
 #
 #   sudo bash deploy/install.sh --app work.example.com --preview preview.example.com \
-#       [--repo https://github.com/OWNER/REPO]
+#       [--repo https://github.com/OWNER/REPO] [--channel release|main] [--manual-updates]
 #   sudo bash deploy/install.sh deploy-key    # print the key to add as a read-only deploy key
 #
 # The zone-scoped Cloudflare token (Zone.Zone read and Zone.DNS edit) is read from
 # CLOUDFLARE_API_TOKEN or asked for; only Caddy receives it.
+#
+# A new host installs the latest release (a tag vMAJOR.MINOR.PATCH on main) and
+# then updates itself. --channel main follows main instead, and --manual-updates
+# waits for Update now in Settings. On an existing host either option changes
+# that setting, leaving it out keeps it, and a different --repo moves the host
+# to that repository.
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 deploy_key=/etc/ai-workspace/deploy-key
@@ -20,18 +26,21 @@ if [[ ${1:-} == deploy-key ]]; then
     cat "$deploy_key.pub"
     exit 0
 fi
-app_host='' preview_host='' repo=''
+app_host='' preview_host='' repo='' channel='' manual_updates=false
 while (( $# )); do
     case $1 in
         --app) app_host=$2; shift 2 ;;
         --preview) preview_host=$2; shift 2 ;;
         --repo) repo=$2; shift 2 ;;
+        --channel) channel=$2; shift 2 ;;
+        --manual-updates) manual_updates=true; shift ;;
         *) echo "Unknown option $1" >&2; exit 1 ;;
     esac
 done
 host_name='^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
 [[ $app_host =~ $host_name && $preview_host =~ $host_name && $app_host != "$preview_host" ]] \
     || { echo 'Give distinct --app and --preview hostnames, e.g. work.example.com and preview.example.com.' >&2; exit 1; }
+[[ $channel =~ ^(release|main)?$ ]] || { echo 'Give --channel release or --channel main.' >&2; exit 1; }
 # shellcheck source=/dev/null
 . /etc/os-release
 [[ $ID == ubuntu || $ID == debian || $ID == raspbian || ${ID_LIKE:-} == *debian* ]] \
@@ -49,28 +58,121 @@ apt=(apt-get -q -o DPkg::Lock::Timeout=900)
 # Obtain the repository for its pinned tools and application release, but keep
 # executing this installer: an interrupted host may have an older checkout.
 source_repo=/opt/ai-workspace/source
+repo_given=$repo
 here=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || true)
 if [[ -z $repo && -n $here && -d $here/../.git ]]; then repo=$(git -C "$here/.." remote get-url origin); fi
 [[ -n $repo ]] || { echo 'Give --repo with the repository the host follows.' >&2; exit 1; }
-git_ssh=()
 if [[ $repo == git@* || $repo == ssh://* ]]; then
     if [[ ! -f $deploy_key ]]; then
         install -d -m 0700 /etc/ai-workspace
         ssh-keygen -q -t ed25519 -N '' -C "ai-workspace@$(hostname)" -f "$deploy_key"
     fi
-    git_ssh=(env "GIT_SSH_COMMAND=ssh -i $deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new")
 fi
+export GIT_TERMINAL_PROMPT=0
+git_ssh=()
+[[ ! -f $deploy_key ]] || git_ssh=(env "GIT_SSH_COMMAND=ssh -i $deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new")
+no_access() {
+    echo "Could not read main of $repo." >&2
+    if [[ $repo == git@* || $repo == ssh://* ]]; then
+        echo "Add this read-only deploy key to it, then run the installer again. GitHub accepts a key on one repository only, so remove it from any other first:" >&2
+        cat "$deploy_key.pub" >&2
+    else
+        echo 'If it is private, give its SSH address instead: --repo git@github.com:OWNER/REPO.git' >&2
+    fi
+    exit 1
+}
+# The updater's own lock, so no update runs while this changes what it reads:
+# the repository it follows, its settings and the host's tools.
+install -d -m 0700 /var/lib/ai-workspace-update
+exec 9> /var/lib/ai-workspace-update/lock
+flock -n 9 || { echo 'An update is running; waiting for it to finish.'; flock 9; }
 if [[ ! -d $source_repo/.git ]]; then
     install -d -m 0755 /opt/ai-workspace
-    if ! "${git_ssh[@]}" git clone --quiet --branch main "$repo" "$source_repo"; then
-        [[ ${#git_ssh[@]} == 0 ]] || { echo "Add this read-only deploy key to $repo, then run the installer again:" >&2; cat "$deploy_key.pub" >&2; }
+    "${git_ssh[@]}" git clone --quiet --branch main "$repo" "$source_repo" || no_access
+fi
+# An installed host uses its running release's tools and updater: the clone's
+# files stay where the first installation left them.
+installed=false deploy_dir=$source_repo/deploy
+if [[ -d /opt/ai-workspace/current/deploy ]]; then
+    installed=true deploy_dir=$(readlink -f /opt/ai-workspace/current)/deploy
+fi
+# Only a new host gets the defaults; an existing one keeps its settings.
+if [[ $installed == false && ! -e /etc/ai-workspace/app.env ]]; then channel=${channel:-release}; fi
+
+remote_id() { # the same for every https and ssh address of one repository
+    local remote=${1,,}
+    if [[ $remote == *://* ]]; then
+        sed -E 's#^[^:]+://##; s#^[^/@]*@##; s#^([^/:]+):[0-9]+/#\1/#; s#/+$##; s#\.git$##' <<< "$remote"
+    else
+        sed -E 's#^[^/@:]+@([^/:]+):/*#\1/#; s#/+$##; s#\.git$##' <<< "$remote"
+    fi
+}
+origin=$(git -C "$source_repo" remote get-url origin)
+moving=false
+if [[ $(remote_id "$repo") != "$(remote_id "$origin")" ]]; then
+    if [[ -n $repo_given ]]; then
+        moving=true
+    else
+        echo "This host follows $origin, not this checkout's origin. To move it, run the installer again with --repo $repo"
+    fi
+fi
+# An older updater knows none of this: it would install main, even an older one.
+supported() {
+    if ! grep -qs follow-releases "$deploy_dir/update.sh"; then
+        echo "$1" >&2
         exit 1
+    fi
+}
+move() {
+    git -C "$source_repo" remote set-url origin "$repo"
+    echo "This host now follows $repo instead of $origin."
+}
+# The same as in lib.sh, which is not read before its version is chosen: on
+# Releases nothing from an unreleased main may run here.
+latest_release() { # checkout
+    local tag commit tags
+    mapfile -t tags < <(git -C "$1" for-each-ref --format='%(refname:lstrip=3)' refs/workbench/releases \
+        | { grep -E '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || true; } | sort -Vr)
+    for tag in "${tags[@]}"; do
+        commit=$(git -C "$1" rev-parse --quiet --verify "refs/workbench/releases/$tag^{commit}") || continue
+        git -C "$1" merge-base --is-ancestor "$commit" refs/remotes/origin/main || continue
+        echo "$tag $commit"
+        return 0
+    done
+}
+if [[ $installed == true && ( $moving == true || -n $channel || $manual_updates == true ) ]]; then
+    supported 'This host runs a version from before update settings and moving to another repository. Nothing was changed. Update it first (sudo bash /opt/ai-workspace/current/deploy/update.sh --now), then run the installer again.'
+fi
+if [[ $moving == true ]]; then
+    "${git_ssh[@]}" git ls-remote --exit-code "$repo" refs/heads/main >/dev/null || no_access
+    # An installed host moves together with its settings, below.
+    [[ $installed == true ]] || move
+fi
+# Nothing runs yet, so the clone's files become those of the version to install.
+if [[ $installed == false ]]; then
+    target=$channel
+    if [[ -z $target ]]; then
+        target=main
+        [[ ! -e /var/lib/ai-workspace/workbench/follow-releases ]] || target=release
+    fi
+    "${git_ssh[@]}" git -C "$source_repo" fetch --quiet --prune --no-tags origin \
+        '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v*:refs/workbench/releases/v*' || no_access
+    if [[ $target == main ]]; then
+        git -C "$source_repo" checkout --quiet --detach refs/remotes/origin/main
+    else
+        read -r tag commit <<< "$(latest_release "$source_repo")"
+        if [[ -z $tag ]]; then
+            echo "$repo has no release to install: no vMAJOR.MINOR.PATCH tag on its main. Nothing is installed yet. Either run the installer again with --channel main, which is the better choice for a fork (its main moves only when you sync or merge), or tag main with a version such as v1.0.0. In a fork this is normal: GitHub copies and syncs branches, not tags. To copy them, in a clone of the fork that has the original repository as the remote 'upstream': git fetch upstream --tags && git push origin --tags" >&2
+            exit 1
+        fi
+        git -C "$source_repo" checkout --quiet --detach "$commit"
+        supported "Release $tag of $repo is from before this installer. Install main instead with --channel main, or bring main up to date (in a fork: Sync fork on GitHub) and tag a new release."
     fi
 fi
 # shellcheck source=deploy/versions.env
-source "$source_repo/deploy/versions.env"
+source "$deploy_dir/versions.env"
 # shellcheck source=deploy/lib.sh
-source "$source_repo/deploy/lib.sh"
+source "$deploy_dir/lib.sh"
 host_arch >/dev/null
 install_node "$NODE_VERSION"
 install_gh "$GH_VERSION"
@@ -102,6 +204,20 @@ else
     echo 'Keeping the existing /etc/docker/daemon.json; session networks must stay within 172.16.0.0/12.'
 fi
 systemctl enable --now docker
+
+# The updater reads only whether these files exist (deploy/update.sh). They come
+# before app.env, so an interrupted first install resumes with them, and are
+# made by the application's user, whose directory this is.
+setting() { # file on|off
+    local change=(rm -f)
+    [[ $2 == off ]] || change=(touch)
+    runuser -u workspace -- "${change[@]}" "/var/lib/ai-workspace/workbench/$1"
+}
+# An interruption here leaves the narrower choice: releases, installed on request.
+[[ $manual_updates == false ]] || setting manual-updates on
+[[ $channel != release ]] || setting follow-releases on
+[[ $installed == false || $moving == false ]] || move
+[[ $channel != main ]] || setting follow-releases off
 
 umask 077
 # Recover an interrupted first install from either side of the credential pair.
@@ -203,17 +319,26 @@ PY
 )
     codex_version=$(sed -n 1p <<< "$versions")
     claude_version=$(sed -n 2p <<< "$versions")
-    docker build --pull -f "$source_repo/deploy/agent.Dockerfile" \
+    docker build --pull -f "$deploy_dir/agent.Dockerfile" \
         --build-arg "CODEX_VERSION=$codex_version" --build-arg "CLAUDE_VERSION=$claude_version" \
         --build-arg "AGY_VERSION=$(sed -n 3p <<< "$versions")" --build-arg "AGY_URL=$(sed -n 4p <<< "$versions")" \
         --build-arg "AGY_SHA512=$(sed -n 5p <<< "$versions")" \
-        --build-arg "AGENT_REVISION=$(sha256sum "$source_repo/deploy/agent.Dockerfile" | cut -c1-12)" \
-        -t workspace-agent:local "$source_repo/deploy"
+        --build-arg "AGENT_REVISION=$(sha256sum "$deploy_dir/agent.Dockerfile" | cut -c1-12)" \
+        -t workspace-agent:local "$deploy_dir"
 fi
 
 # An older checkout has no runner yet; its own update brings one.
 if declare -F ensure_runner >/dev/null; then ensure_runner || echo 'The operations runner could not be set up; monitoring stays paused.'; fi
-bash "$source_repo/deploy/update.sh" --now
+# The running release's updater, which knows the settings; on a first install the target's.
+# Where updates are manual it only reports what is available, as the timer does.
+flock -u 9
+exec 9>&-
+if [[ $installed == true && -e /var/lib/ai-workspace/workbench/manual-updates ]]; then
+    echo 'Updates are manual on this host. To install a newer version: Update now in Settings → System, or sudo bash /opt/ai-workspace/current/deploy/update.sh --now'
+    bash "$deploy_dir/update.sh"
+else
+    bash "$deploy_dir/update.sh" --now
+fi
 # update.sh can return early for an already selected revision. Finish a launch
 # interrupted between switching that revision and starting its services.
 # Starting an active systemd service leaves its existing process alone.
@@ -235,3 +360,4 @@ if [[ -f $code_file ]]; then
 else
     echo "The workspace is running at https://$app_host."
 fi
+echo 'It updates as Settings → System says: follow releases or main, automatically or with Update now.'

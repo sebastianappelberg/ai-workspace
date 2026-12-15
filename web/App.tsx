@@ -547,7 +547,7 @@ export default function App() {
           {state?.hostUpdate &&
             showsHostUpdate(state.hostUpdate, hostSeen, {
               ...hostLoaded.current,
-              hosted: Boolean(state.host),
+              hosted: Boolean(state.host && !state.host.local),
             }) && (
               <div className="host-banner-anchor">
                 <div

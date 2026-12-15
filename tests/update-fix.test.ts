@@ -1,5 +1,8 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { closeAfterTest } from "./fixtures.ts";
 import { OperationsData } from "../server/connections/data.ts";
 import { Store } from "../server/store.ts";
@@ -15,7 +18,7 @@ import { fixPrompt } from "../server/update-fix.ts";
 import { ensureBuiltIns } from "../server/automations.ts";
 import { outputTail } from "../server/supervisor.ts";
 
-const config: Config = {
+const shared: Config = {
   origin: "http://localhost:3080",
   devAuth: true,
   workerToken: "worker-test-secret",
@@ -36,7 +39,12 @@ const failed = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-function setup(t: TestContext) {
+function setup(t: TestContext, ownData = false) {
+  const config = { ...shared };
+  if (ownData) {
+    config.dataDir = mkdtempSync(resolve(tmpdir(), "workbench-update-fix-"));
+    t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
+  }
   const domain = new Domain(closeAfterTest(t, new Store())),
     store = domain.store;
   const project = domain.createProject(owner, "Workbench");
@@ -67,7 +75,7 @@ function setup(t: TestContext) {
       .all("sessions")
       .map((s) => ({ ...s, project: store.require("projects", s.projectId) }));
   const shown = () => JSON.parse(store.require("meta", "host:update").value);
-  return { store, app, project, other, sessions, shown };
+  return { store, app, config, project, other, sessions, shown };
 }
 
 test("a failed update starts one Build session in the installation's project", (t) => {
@@ -107,6 +115,22 @@ test("a failed update starts one Build session in the installation's project", (
   // A newer failed revision gets its own session.
   app.hostNotice(failed({ revision: "fedcba9" }));
   assert.equal(sessions().length, 2);
+});
+
+test("a notice is stored without the credentials its message may quote", (t) => {
+  const { app, shown } = setup(t);
+  app.hostNotice(
+    failed({
+      step: "fetch",
+      message:
+        "Could not fetch main: fatal: unable to access 'https://x-access-token:hunter2hunter2@github.com/o/r.git/': password=swordfish ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    }),
+  );
+  assert.match(
+    shown().message,
+    /Could not fetch main: fatal: unable to access/,
+  );
+  assert.doesNotMatch(shown().message, /hunter2|swordfish|ghp_/);
 });
 
 test("updates, skips, non-code failures and the setting off start nothing", (t) => {
@@ -211,6 +235,44 @@ for (const path of ["project", "workspace", "fallback"] as const)
     store.close();
   });
 
+test("on releases, a run in the installation's project says the fix must be released", (t) => {
+  const { app, store, config } = setup(t, true);
+  writeFileSync(resolve(config.dataDir, "follow-releases"), "");
+  // The owner's own wording of the instructions stays, and gets it too.
+  const builtIn = ensureBuiltIns(store, owner);
+  store.put("automations", {
+    ...builtIn,
+    action: { ...builtIn.action, prompt: "My own instructions." },
+  });
+  const prompt = (over: Record<string, unknown>) =>
+    store.list("messages", { sessionId: app.hostNotice(failed(over))! })[0]
+      .content;
+  const released = /merged and then released, by tagging a commit on main/;
+  assert.match(prompt({}), released);
+  assert.match(prompt({}), /My own instructions\./);
+  // Elsewhere the owner may be able to do neither.
+  assert.doesNotMatch(
+    prompt({ revision: "aaaaaaa", remote: "https://github.com/someone/else" }),
+    /tagging|must be merged/,
+  );
+  rmSync(resolve(config.dataDir, "follow-releases"));
+  assert.doesNotMatch(prompt({ revision: "bbbbbbb" }), released);
+});
+
+test("for a repository the owner may not maintain, the run drafts an issue and posts nothing", () => {
+  for (const releases of [false, true]) {
+    const prompt = fixPrompt(
+      failed({ remote: "https://github.com/someone/else" }) as any,
+      false,
+      releases,
+    );
+    assert.match(prompt, /Don't assume the owner maintains that repository/);
+    assert.match(prompt, /draft an issue in your reply for the owner to post/);
+    assert.match(prompt, /don't post the issue, comment, open a pull request/);
+    assert.doesNotMatch(prompt, /the owner will ask|must be merged|tagging/);
+  }
+});
+
 test("an archived project is not a match", (t) => {
   const { app, store, project, sessions } = setup(t);
   store.put("projects", {
@@ -243,7 +305,7 @@ test("the kept output is its last whole lines", () => {
 });
 
 test("Settings saves the choice on the built-in automation", async (t) => {
-  const { app, store } = setup(t);
+  const { app, store, config } = setup(t);
   const model = { harness: "codex", model: "test-model", effort: "high" };
   const request = (method: string, path: string, body?: unknown) =>
     app.request(config.origin + path, {

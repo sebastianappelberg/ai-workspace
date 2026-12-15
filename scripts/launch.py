@@ -407,6 +407,21 @@ def ensure_resource(path, receipt, field, find, create):
     save(path, receipt)
 
 
+def install_command(app_host, preview_host, repository, args):
+    """The uploaded installer's command line, from the options of `up`.
+
+    An option the owner left out is not passed: the installer has the defaults
+    for a new host, and repeating `up` keeps an existing host's settings.
+    """
+    command = ["bash", "/root/ai-workspace-install.sh",
+               "--app", app_host, "--preview", preview_host, "--repo", repository]
+    if getattr(args, "channel", None):
+        command += ["--channel", args.channel]
+    if getattr(args, "manual_updates", False):
+        command += ["--manual-updates"]
+    return shlex.join(command)
+
+
 def up(args):
     path = receipt_path(args)
     with receipt_lock(path):
@@ -450,7 +465,17 @@ def _up(args, path, receipt):
         check=True, capture_output=True, text=True).stdout.strip()
     repository = github_repository(remote)
     if receipt.get("repository") and github_repository(receipt["repository"]).lower() != repository.lower():
-        raise RuntimeError("This receipt belongs to a different GitHub repository")
+        recorded = receipt["repository"]
+        new = f"https://github.com/{repository}" if remote.startswith("https:") else f"git@github.com:{repository}.git"
+        address = (receipt.get("addresses") or ["SERVER_ADDRESS"])[0]
+        move = shlex.join(["bash", "/opt/ai-workspace/current/deploy/install.sh",
+                           "--app", app_host, "--preview", preview_host, "--repo", new])
+        raise RuntimeError(
+            f"{path} belongs to a different GitHub repository: {recorded}, not {repository}.\n"
+            f"To continue that installation, rerun this command with --repo {recorded}\n"
+            f"To move it to {repository}, run: ssh root@{address} {shlex.quote(move)}\n"
+            f'Then set "repository" to "{new}" in {path}, so later commands use it. '
+            "See Forks in docs/deployment.md.")
     if receipt.get("ssh_public_key") and receipt["ssh_public_key"].split()[:2] != public_key.split()[:2]:
         raise RuntimeError("Use the SSH key this installation was created with")
     # Never reclassify a private checkout because of an anonymous network failure.
@@ -523,8 +548,7 @@ def _up(args, path, receipt):
     # Installer is replaced even on a legacy, partially installed server.
     host.run("cat > /root/ai-workspace-install.sh", stdin=(ROOT / "deploy" / "install.sh").read_text(encoding="utf-8"))
     host.run("read -r CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN && "
-             "bash /root/ai-workspace-install.sh --app " + shlex.quote(app_host) +
-             " --preview " + shlex.quote(preview_host) + " --repo " + shlex.quote(clone),
+             + install_command(app_host, preview_host, clone, args),
              stdin=dns_token + "\n")
     checkpoint(path, receipt, "Checking installed services")
     host.run("for service in ai-workspace ai-workspace-worker ai-workspace-runner caddy; do "
@@ -779,6 +803,10 @@ def main():
     launch.add_argument("--location", default="fsn1")
     launch.add_argument("--ssh-key", default="~/.ssh/id_ed25519.pub", help="public key for root SSH")
     launch.add_argument("--repo", help="repository the host follows (default: this checkout's origin)")
+    launch.add_argument("--channel", choices=("release", "main"),
+                        help="install and follow the latest release tag, or main (default for a new host: release)")
+    launch.add_argument("--manual-updates", action="store_true",
+                        help="report updates and install them only with Update now in Settings")
     launch.add_argument("--receipt", help="default ~/.config/ai-workspace/<app host>.json")
     launch.add_argument("--no-browser", action="store_true")
     show = commands.add_parser("status")

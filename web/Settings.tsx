@@ -720,9 +720,62 @@ function HostUpdateButton({ host }: { host: NonNullable<State["host"]> }) {
         <span className="hint">Updates are paused on this installation.</span>
       ) : (
         <span className="hint">
-          Tests main, waits for running agent turns, then restarts.
+          {host.local ? "Builds" : "Tests"}{" "}
+          {host.follow === "releases" ? "the latest release" : "main"}, waits
+          for running agent turns, then restarts.
         </span>
       )}
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  );
+}
+
+/** What the installation follows, and whether it installs updates by itself. */
+function HostUpdateSettings({ host }: { host: NonNullable<State["host"]> }) {
+  const [saving, setSaving] = useState(false),
+    [error, setError] = useState("");
+  const save = async (patch: {
+    follow?: "releases" | "main";
+    automatic?: boolean;
+  }) => {
+    setSaving(true);
+    setError("");
+    try {
+      await api("/host", "PATCH", patch);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="host-update-settings">
+      <label>
+        Follow{" "}
+        <select
+          value={host.follow}
+          disabled={saving}
+          onChange={(e) =>
+            void save({ follow: e.target.value as "releases" | "main" })
+          }
+        >
+          <option value="releases">Releases</option>
+          <option value="main">main</option>
+        </select>
+      </label>
+      <label className="checkbox">
+        <input
+          type="checkbox"
+          checked={host.automatic}
+          disabled={saving}
+          onChange={(e) => void save({ automatic: e.target.checked })}
+        />
+        Install updates automatically
+      </label>
+      <p className="hint">
+        Applies from the next check,{" "}
+        {host.local ? "every minute" : "every half hour"}, or Update now.
+      </p>
       {error && <span className="error-text">{error}</span>}
     </div>
   );
@@ -787,7 +840,13 @@ function SystemSettings({ state }: { state: State }) {
             <dt>Workbench</dt>
             <dd>
               {state.host?.revision && (
-                <div>Running {state.host.revision.slice(0, 7)}.</div>
+                <div>
+                  Running{" "}
+                  {state.host.version
+                    ? `${state.host.version} (${state.host.revision.slice(0, 7)})`
+                    : state.host.revision.slice(0, 7)}
+                  .
+                </div>
               )}
               {state.hostUpdate && (
                 <div role="status">
@@ -795,7 +854,12 @@ function SystemSettings({ state }: { state: State }) {
                   <span className="hint">{when(state.hostUpdate.at)}</span>
                 </div>
               )}
-              {state.host && <HostUpdateButton host={state.host} />}
+              {state.host && (
+                <>
+                  <HostUpdateButton host={state.host} />
+                  <HostUpdateSettings host={state.host} />
+                </>
+              )}
             </dd>
           </>
         )}

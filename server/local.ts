@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { Store } from "./store.ts";
+import { changeHostSettings } from "./host-update.ts";
 import type { Provider } from "../shared/types.ts";
 import { harnessInfo } from "../shared/harnesses.ts";
 import { adapters } from "./harness/index.ts";
@@ -40,7 +41,7 @@ export interface LocalConfig {
   home: string;
   /** Application listen address. */
   host: string;
-  /** Follow origin/main of the checkout (scripts/local.ts). */
+  /** Update the checkout as Settings say (scripts/local.ts); false freezes it. */
   autoUpdate: boolean;
   /** Open the workspace in a signed-in browser when the launcher starts. */
   openBrowser: boolean;
@@ -54,18 +55,9 @@ export interface LocalConfig {
   agentImageUpdateHours: string;
 }
 
-function setupLocal(home: string, autoUpdate = true): string {
-  const path = resolve(home, ".env.local");
-  if (!existsSync(path)) {
-    const token = randomBytes(32).toString("hex");
-    writeFileSync(
-      path,
-      `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${token}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\nAGY_CREDENTIALS_FILE=.local/login/.gemini/antigravity-cli/antigravity-oauth-token\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\nAGY_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Fast-forward this checkout to origin/main and restart when main moves.\nAUTO_UPDATE=${autoUpdate}\n# Hours between the worker's checks for new Codex, Claude Code and Antigravity CLI releases (0 turns them off).\nAGENT_IMAGE_UPDATE_HOURS=\n`,
-      { flag: "wx", mode: 0o600 },
-    );
-  }
-  return path;
-}
+/** A new installation's .env.local. */
+const newProfile = (autoUpdate: boolean) =>
+  `# Local hosting only. This file is ignored by Git.\n# npm run local loads this profile, independently of .env and shell API keys.\nPORT=3080\nDATA_DIR=.local/workbench-data\nEXECUTION_DIR=.local/workbench-runtime\nREPOSITORY_ROOT=.local/repositories\nWORKER_TOKEN=${randomBytes(32).toString("hex")}\nAGENT_IMAGE=workspace-agent:local\n# npm run local:login stores subscription credentials at these locations.\nCODEX_AUTH_FILE=.local/login/.codex/auth.json\nCLAUDE_CREDENTIALS_FILE=.local/login/.claude/.credentials.json\nAGY_CREDENTIALS_FILE=.local/login/.gemini/antigravity-cli/antigravity-oauth-token\n# Optional initial defaults; unset models follow the worker's catalog. Change them in Settings.\nCODEX_MODEL=\nCLAUDE_MODEL=\nAGY_MODEL=\n# Optional repository-scoped GitHub token for private fetches and PR delivery.\nDELIVERY_TOKEN=\n# Update this checkout as Settings → System says; false pauses updates.\nAUTO_UPDATE=${autoUpdate}\n# Hours between the worker's checks for new Codex, Claude Code and Antigravity CLI releases (0 turns them off).\nAGENT_IMAGE_UPDATE_HOURS=\n`;
 
 // Locations, addresses and worker resource settings may also come from the launching environment, for
 // example a workbench started inside a session preview. Credentials never do.
@@ -97,9 +89,10 @@ export function loadLocal(
   // WORKBENCH_HOME relocates the profile and its state, leaving the code here.
   const home = parent.WORKBENCH_HOME ? resolve(parent.WORKBENCH_HOME) : root;
   // A relocated installation runs from a checkout it does not own.
-  const envFile = setupLocal(home, home === root);
+  const envFile = resolve(home, ".env.local");
+  const created = existsSync(envFile) ? undefined : newProfile(home === root);
   const env: Record<string, string | undefined> = parseEnv(
-    readFileSync(envFile, "utf8"),
+    created ?? readFileSync(envFile, "utf8"),
   );
   for (const name of relocatable) if (parent[name]) env[name] = parent[name];
   // Shells may export HOST as a machine name; only an address is a listen address.
@@ -186,6 +179,16 @@ export function loadLocal(
     config.runnerDir,
   ])
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // New installations follow releases. Without the file an installation
+  // follows main, as every one from before this choice does.
+  if (created && !existsSync(resolve(config.dataDir, "workbench.sqlite")))
+    changeHostSettings(
+      { dataDir: config.dataDir, hostUpdates: "launcher" },
+      { follow: "releases" },
+    );
+  // Last, because a profile marks the installation as existing: one that was
+  // interrupted before this starts over instead of following main.
+  if (created) writeFileSync(envFile, created, { flag: "wx", mode: 0o600 });
   return config;
 }
 
@@ -223,6 +226,7 @@ export function localEnvironments(
     CODEX_MODEL: config.codexModel,
     CLAUDE_MODEL: config.claudeModel,
     AGY_MODEL: config.agyModel,
+    LAUNCHER_UPDATES: config.autoUpdate ? "on" : "paused",
     // Set by an enclosing workbench for an installation running in its preview.
     ...(parent.WORKBENCH_OWNER_TOKEN
       ? { WORKBENCH_OWNER_TOKEN: parent.WORKBENCH_OWNER_TOKEN }

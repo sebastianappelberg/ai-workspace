@@ -142,6 +142,8 @@ const kinds = [
       revision: z.string().max(64),
       /** The installation's repository, normalized. */
       remote: z.string().max(500).optional(),
+      /** It follows release tags, so a fix on main alone never reaches it. */
+      releases: z.boolean().optional(),
       message: text,
     }),
   }),

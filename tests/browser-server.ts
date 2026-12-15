@@ -328,8 +328,9 @@ const config = {
   dataDir: root,
   workerToken: "browser-worker",
   runnerToken: "browser-runner",
-  hostUpdates: true,
+  hostUpdates: "updater" as const,
   hostRevision: "c0ffee0".padEnd(40, "0"),
+  hostVersionFile: resolve(root, "version"),
 };
 let githubOutput: ((chunk: string) => void) | undefined,
   authorizeGithub: (() => void) | undefined,
@@ -743,7 +744,8 @@ app.post("/api/test/session-event", async (c) => {
 });
 // What deploy/update.sh and an owner on the server do to these files.
 app.post("/api/test/host-updater", async (c) => {
-  const { paused, pickUp } = await c.req.json();
+  const { paused, pickUp, version } = await c.req.json();
+  if (version) writeFileSync(config.hostVersionFile, version);
   const pause = resolve(root, "updates-paused"),
     request = resolve(root, "update-requested");
   if (paused) writeFileSync(pause, "");

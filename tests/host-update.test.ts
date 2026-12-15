@@ -20,6 +20,8 @@ import {
   type Config,
 } from "../server/auth.ts";
 import type { Gateway } from "../server/gateway.ts";
+import { createActions } from "../server/actions.ts";
+import type { Execution } from "../shared/types.ts";
 
 const revision = "0123456789abcdef0123456789abcdef01234567";
 const gateway: Gateway = { call: async () => ({ ok: true }) };
@@ -32,8 +34,9 @@ function setup(over: Partial<Config> = {}) {
     devAuth: true,
     workerToken: "worker-test-secret",
     dataDir,
-    hostUpdates: true,
+    hostUpdates: "updater",
     hostRevision: revision,
+    hostVersionFile: resolve(dataDir, "version"),
     ...over,
   };
   const store = new Domain(new Store()).store;
@@ -46,7 +49,15 @@ function setup(over: Partial<Config> = {}) {
       origin: config.origin,
       cookie,
     },
-  ) => app.request(config.origin + path, { method, headers });
+    body?: unknown,
+  ) =>
+    app.request(config.origin + path, {
+      method,
+      headers,
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+  const change = (body: unknown) =>
+    request("/api/host", "PATCH", { origin: config.origin, cookie }, body);
   const host = async () => (await (await request("/api/state")).json()).host;
   return {
     app,
@@ -54,7 +65,9 @@ function setup(over: Partial<Config> = {}) {
     store,
     request,
     host,
+    change,
     cookie,
+    file: (name: string) => resolve(dataDir, name),
     requestFile: resolve(dataDir, "update-requested"),
     pauseFile: resolve(dataDir, "updates-paused"),
     done: () => rmSync(dataDir, { recursive: true, force: true }),
@@ -64,7 +77,15 @@ function setup(over: Partial<Config> = {}) {
 test("pressing Update now leaves an empty request and tells every open page", async (t) => {
   const { request, host, requestFile, store, done } = setup();
   t.after(done);
-  assert.deepEqual(await host(), { revision, paused: false, requested: false });
+  // Without the settings files, as before them: main, by itself.
+  assert.deepEqual(await host(), {
+    revision,
+    local: false,
+    follow: "main",
+    automatic: true,
+    paused: false,
+    requested: false,
+  });
   const cursor = store.cursor();
   const pressed = await request("/api/host/update", "POST");
   assert.equal(pressed.status, 202);
@@ -92,6 +113,110 @@ test("only the owner's browser can press Update now", async (t) => {
   await denied({ origin: config.previewOrigin!, cookie }, 403);
 });
 
+test("the owner chooses what to follow and when to install, as empty files", async (t) => {
+  const { host, change, file, store, done } = setup();
+  t.after(done);
+  const cursor = store.cursor();
+  const response = await change({ follow: "releases", automatic: false });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).follow, "releases");
+  assert.ok(store.cursor() > cursor, "open pages hear of it");
+  for (const name of ["follow-releases", "manual-updates"]) {
+    assert.equal(readFileSync(file(name), "utf8"), "");
+    assert.equal(statSync(file(name)).mode & 0o777, 0o600);
+  }
+  // It installs nothing by itself.
+  assert.equal((await host()).requested, false);
+  // Each setting changes alone.
+  assert.equal((await change({ automatic: true })).status, 200);
+  assert.equal(existsSync(file("manual-updates")), false);
+  assert.equal(existsSync(file("follow-releases")), true);
+  assert.equal((await change({ follow: "main" })).status, 200);
+  assert.deepEqual(
+    [(await host()).follow, (await host()).automatic],
+    ["main", true],
+  );
+  // Nothing but this repository's main or releases can be asked for.
+  for (const body of [
+    { follow: "https://example.com/other" },
+    { follow: "v1.0.0" },
+    { follow: "releases", revision },
+  ])
+    assert.equal((await change(body)).status, 400);
+  assert.equal(existsSync(file("follow-releases")), false);
+});
+
+test("only the owner changes update settings: no turn may", async (t) => {
+  const { app, request, file, cookie, config, done } = setup();
+  t.after(done);
+  for (const [headers, status] of [
+    [{ origin: config.origin }, 401],
+    [{ origin: "https://elsewhere.example", cookie }, 403],
+  ] as const)
+    assert.equal(
+      (await request("/api/host", "PATCH", headers, { follow: "releases" }))
+        .status,
+      status,
+    );
+  const actions = createActions(
+    app.domain.store,
+    app.domain,
+    gateway,
+    undefined,
+    undefined,
+    config,
+  );
+  for (const acting of [
+    // A turn the owner started carries no origin, and is refused all the same.
+    { e: { editable: true } as Execution },
+    { origin: { kind: "workspace", sessionId: "ws" } as const },
+    { origin: { kind: "report", workspaceSessionId: "ws" } as const },
+  ])
+    assert.throws(
+      () => actions.updateHost({ follow: "releases" }, acting),
+      /Only the owner/,
+    );
+  assert.equal(existsSync(file("follow-releases")), false);
+});
+
+test("the running release is named only while following releases", async (t) => {
+  const { host, change, file, done } = setup();
+  t.after(done);
+  writeFileSync(file("version"), "v1.3.0\n");
+  assert.equal((await host()).version, undefined);
+  await change({ follow: "releases" });
+  assert.equal((await host()).version, "v1.3.0");
+  writeFileSync(file("version"), "<script>\n");
+  assert.equal((await host()).version, undefined);
+});
+
+test("a local installation has the same controls, from its launcher", async (t) => {
+  const { config, host, change, request, file, requestFile, done } = setup({
+    hostUpdates: "launcher",
+    hostRevision: undefined,
+  });
+  t.after(done);
+  writeFileSync(file("running-revision"), `${revision}\n`);
+  writeFileSync(file("running-version"), "v1.3.0\n");
+  await change({ follow: "releases" });
+  assert.deepEqual(await host(), {
+    revision,
+    version: "v1.3.0",
+    local: true,
+    follow: "releases",
+    automatic: true,
+    paused: false,
+    requested: false,
+  });
+  assert.equal((await request("/api/host/update", "POST")).status, 202);
+  assert.equal(existsSync(requestFile), true);
+  rmSync(requestFile);
+  // AUTO_UPDATE=false freezes it, whatever Settings say.
+  config.hostUpdatesPaused = true;
+  assert.equal((await host()).paused, true);
+  assert.equal((await request("/api/host/update", "POST")).status, 409);
+});
+
 test("paused updates refuse a press rather than being overridden", async (t) => {
   const { request, host, requestFile, pauseFile, done } = setup();
   t.after(done);
@@ -104,12 +229,13 @@ test("paused updates refuse a press rather than being overridden", async (t) => 
 });
 
 test("an installation the updater does not keep current has no button", async (t) => {
-  const { request, host, requestFile, done } = setup({
-    hostUpdates: false,
+  const { request, host, change, requestFile, done } = setup({
+    hostUpdates: undefined,
     hostRevision: undefined,
   });
   t.after(done);
   assert.equal(await host(), undefined);
+  assert.equal((await change({ follow: "main" })).status, 404);
   assert.equal((await request("/api/host/update", "POST")).status, 404);
   assert.equal(existsSync(requestFile), false);
 });
@@ -117,7 +243,7 @@ test("an installation the updater does not keep current has no button", async (t
 test("progress and up-to-date notices start no fix session and reach the page", async (t) => {
   const { app, request, store, done } = setup();
   t.after(done);
-  for (const status of ["running", "current"]) {
+  for (const status of ["running", "current", "available", "waiting"]) {
     const notice = {
       status,
       revision,
@@ -142,8 +268,16 @@ test("a hosted installation is recognised by its existing notice file", () => {
   // Existing installations keep their app.env, so no new variable reaches them.
   assert.equal(
     readConfig({ ...env, HOST_NOTICE_FILE: "/tmp/notice.json" }).hostUpdates,
-    true,
+    "updater",
   );
+  for (const [value, paused] of [
+    ["on", false],
+    ["paused", true],
+  ] as const) {
+    const local = readConfig({ ...env, LAUNCHER_UPDATES: value });
+    assert.equal(local.hostUpdates, "launcher");
+    assert.equal(local.hostUpdatesPaused, paused);
+  }
 });
 
 test("an open page hears when the host pauses or resumes updates", async (t) => {

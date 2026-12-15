@@ -15,6 +15,7 @@ import { untrustedParts } from "./untrusted.ts";
 import {
   describeSignal,
   ensureBuiltIns,
+  fixReaches,
   fixUpdatesElsewhere,
   fixUpdatesPrompt,
 } from "./automations.ts";
@@ -29,6 +30,8 @@ const codeSteps = new Set(["install", "build", "test", "start", "health"]);
 export function updateSignal(
   notice: Notice,
   ownerId: string,
+  /** The installation follows releases rather than main. */
+  releases = false,
 ): SignalOf<"host.update_failed"> | undefined {
   if (notice.status !== "failed" || !codeSteps.has(notice.step ?? "")) return;
   const remote = notice.remote && normalizeRemote(notice.remote);
@@ -40,6 +43,7 @@ export function updateSignal(
       step: notice.step!,
       revision: notice.revision,
       ...(remote && { remote }),
+      ...(releases && { releases }),
       message: redact(notice.message),
     },
     ...(notice.log?.trim() && {
@@ -49,20 +53,21 @@ export function updateSignal(
 }
 
 /** The built-in automation's prompt for a notice, in a project or the Workspace. */
-export function fixPrompt(notice: Notice, project: boolean) {
-  const signal = updateSignal(notice, "owner")!;
-  return `${describeSignal(signal)}\n\n${project ? fixUpdatesPrompt : fixUpdatesElsewhere(signal.facts.remote ?? "unknown")}`;
+export function fixPrompt(notice: Notice, project: boolean, releases = false) {
+  const signal = updateSignal(notice, "owner", releases)!;
+  return `${describeSignal(signal)}${project ? `${fixReaches(signal)}\n\n${fixUpdatesPrompt}` : `\n\n${fixUpdatesElsewhere(signal.facts.remote ?? "unknown")}`}`;
 }
 
 export function createHostNotices(
   store: Store,
   /** The installation's owner, once set up. */
   owner: () => string | undefined,
+  releases: () => boolean,
 ) {
   /** The session the built-in automation started for this failure, if any. */
   function fix(notice: Notice) {
     const who = owner();
-    const signal = who && updateSignal(notice, who);
+    const signal = who && updateSignal(notice, who, releases());
     if (!who || !signal) return;
     const automation = ensureBuiltIns(store, who);
     return store.transaction(() => {
@@ -87,7 +92,8 @@ export function createHostNotices(
       );
     }
     // The output and remote went to the session; the banner needs neither.
-    const { log: _log, remote: _remote, ...shown } = notice;
+    const { log: _log, remote: _remote, ...rest } = notice;
+    const shown = { ...rest, message: redact(rest.message) };
     store.transaction(() => {
       store.put("meta", {
         ...entity("host:update"),

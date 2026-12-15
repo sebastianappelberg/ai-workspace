@@ -46,10 +46,17 @@ export type State = {
   automations?: AutomationView[];
   /** The owner's snippets, by name, for completing {{ as it is typed. */
   snippets?: SnippetName[];
-  /** A hosted installation, whose owner can ask it to update now. */
+  /** An installation that updates itself, as its owner chooses. */
   host?: {
     /** The revision the application runs. */
     revision?: string;
+    /** The release it is, when it follows releases. */
+    version?: string;
+    /** The local launcher updates it, rather than a host's updater. */
+    local: boolean;
+    follow: "releases" | "main";
+    /** Installs updates by itself, not only on Update now. */
+    automatic: boolean;
     paused: boolean;
     /** Update now was pressed and the updater has not picked it up yet. */
     requested: boolean;
@@ -57,7 +64,14 @@ export type State = {
 };
 
 export type HostUpdate = {
-  status: "running" | "current" | "updated" | "skipped" | "failed";
+  status:
+    | "running"
+    | "current"
+    | "updated"
+    | "skipped"
+    | "failed"
+    | "available"
+    | "waiting";
   revision: string;
   message: string;
   at: string;
@@ -66,8 +80,8 @@ export type HostUpdate = {
 };
 
 /**
- * The header only speaks when there is something to do: reload or look at a
- * failure. Settings → System shows everything else about an update.
+ * The header only speaks when there is something to do: reload, install an
+ * update or look at a failure. Settings → System shows everything else about an update.
  */
 export function showsHostUpdate(
   update: HostUpdate,
@@ -76,8 +90,8 @@ export function showsHostUpdate(
   page: { revision?: string; hosted: boolean },
 ) {
   if (update.at === seen) return false;
-  if (update.status === "running" || update.status === "current") return false;
-  // A local launcher's skip needs its checkout looked at, and it has no button.
+  if (["running", "current", "waiting"].includes(update.status)) return false;
+  // A local launcher's skip needs its checkout looked at.
   if (update.status === "skipped" && page.hosted) return false;
   // This page already loaded that release, so it has nothing to reload.
   if (update.status === "updated" && update.revision === page.revision)

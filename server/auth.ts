@@ -111,10 +111,17 @@ export interface Config {
   previewOwner?: string;
   /** Host where a remote engine publishes preview ports. */
   publishHost?: string;
-  /** deploy/update.sh keeps this installation current, so the owner can ask it to run. */
-  hostUpdates?: boolean;
-  /** The revision of the release this application runs, on such an installation. */
+  /**
+   * What keeps this installation current, so the owner can ask it to run:
+   * deploy/update.sh on a host, or the local launcher.
+   */
+  hostUpdates?: "updater" | "launcher";
+  /** The local profile turns updates off (AUTO_UPDATE=false). */
+  hostUpdatesPaused?: boolean;
+  /** The revision of the release this application runs, on a host. */
   hostRevision?: string;
+  /** Where a host's release names its tag; by default beside the code. */
+  hostVersionFile?: string;
 }
 // The owner's GitHub sign-in app and login, once set up in the browser.
 // Environment variables, when all set, take precedence. Deleting the file
@@ -228,8 +235,13 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // Every hosted installation has this variable; deploy/update.sh leaves the
     // release's revision in the working directory.
     ...(env.HOST_NOTICE_FILE && {
-      hostUpdates: true,
+      hostUpdates: "updater" as const,
       hostRevision: releaseRevision(),
+    }),
+    // The local launcher sets this one.
+    ...(env.LAUNCHER_UPDATES && {
+      hostUpdates: "launcher" as const,
+      hostUpdatesPaused: env.LAUNCHER_UPDATES === "paused",
     }),
   };
 }

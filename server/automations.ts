@@ -148,9 +148,20 @@ const stepNames: Record<string, string> = {
 /** The built-in automation's instructions in the installation's own project. */
 export const fixUpdatesPrompt =
   "Find the cause on main and fix it so the update succeeds. Reproduce it with the project's test command where the step allows. If the failure cannot be reproduced in a session (for example a health check against production data), explain what you found instead of guessing. Do not merge; the owner will ask.";
-/** Its instructions when the installation's repository is not a project here. */
+/**
+ * Where a fix has to go, for a run in the installation's own project. Added to
+ * each run rather than to the instructions, which the owner may have edited.
+ */
+export const fixReaches = (signal: Signal) =>
+  signal.kind === "host.update_failed" && signal.facts.releases
+    ? "\n\nThis installation follows releases, so a fix only on main won't be picked up: it must be merged and then released, by tagging a commit on main with the next version (vMAJOR.MINOR.PATCH). Say so when you report the fix."
+    : "";
+/**
+ * Its instructions when the installation's repository is not a project here:
+ * often the owner only follows it, and cannot merge or release there.
+ */
 export const fixUpdatesElsewhere = (where: string) =>
-  `The installation's repository (${where}) is not a project here. Investigate the failure and, if a project fits, start a Build session there to fix it. Do not deliver; the owner will ask.`;
+  `The installation's repository (${where}) is not a project here. Investigate the failure first: find its cause, and whether it is this installation's own (its host, data or settings) or the repository's.\n\nDon't assume the owner maintains that repository. If they don't, the fix is its maintainers' to make: draft an issue in your reply for the owner to post, with a title, what failed and at which revision, the relevant output without secrets or personal details, and the likely cause. If the owner does maintain it and a project fits, start a Build session there to fix it instead. If you can't tell, draft the issue and ask.\n\nOnly draft: don't post the issue, comment, open a pull request or deliver anything.`;
 
 /** What happened, in the workbench's own words: the trusted part of a run's prompt. */
 export function describeSignal(signal: Signal, a?: Pick<Automation, "name">) {
@@ -364,7 +375,7 @@ export function createAutomations(store: Store, domain: Domain) {
               ...("sourceId" in where && {
                 sourceId: where.sourceId,
               }),
-              prompt: `${intro}\n\n${a.action.prompt}`,
+              prompt: `${intro}${fixReaches(signal)}\n\n${a.action.prompt}`,
               model,
               mode,
               // Explicit, so no wording in the prompt becomes a delivery.

@@ -1,7 +1,9 @@
 import test from "node:test";
 import { harnessIds } from "../shared/harnesses.ts";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   writeFileSync,
@@ -21,7 +23,9 @@ import {
 } from "../server/local.ts";
 import {
   hostUpdatePlan,
+  inspectCheckout,
   normalizeRemote,
+  runningCheckout,
   sourceGraph,
   type HostCheckout,
 } from "../server/supervisor.ts";
@@ -156,6 +160,7 @@ test("development reload restarts only the service whose source graph changed", 
 });
 test("the host follows origin/main only from a clean main checkout it can fast-forward", () => {
   const checkout = (patch: Partial<HostCheckout> = {}): HostCheckout => ({
+    releases: false,
     branch: "main",
     dirty: false,
     head: "a".repeat(40),
@@ -202,6 +207,136 @@ test("the host follows origin/main only from a clean main checkout it can fast-f
     restart: true,
     relaunch: true,
   });
+});
+test("the host moves to a release only forward, from main or a checked-out tag", () => {
+  const checkout = (patch: Partial<HostCheckout> = {}): HostCheckout => ({
+    releases: true,
+    release: "v1.3.0",
+    branch: "main",
+    dirty: false,
+    head: "a".repeat(40),
+    remote: "b".repeat(40),
+    behind: true,
+    ahead: false,
+    changed: ["README.md"],
+    launcherFiles: [],
+    ...patch,
+  });
+  const plan = (patch?: Partial<HostCheckout>) =>
+    hostUpdatePlan(checkout(patch)) as { action: string; reason?: string };
+  assert.equal(plan().action, "update");
+  assert.equal(plan({ branch: "" }).action, "update");
+  // On main, the same checkout says how to return to a branch.
+  assert.match(
+    plan({ releases: false, release: undefined, branch: "" }).reason!,
+    /detached HEAD, not main; run git switch main/,
+  );
+  assert.equal(plan({ branch: "feature" }).action, "skip");
+  assert.equal(plan({ dirty: true }).action, "skip");
+  assert.equal(plan({ remote: "a".repeat(40) }).action, "current");
+  const newer = plan({ behind: false, ahead: true });
+  assert.equal(newer.action, "wait");
+  assert.match(
+    newer.reason!,
+    /aaaaaaa is newer than the latest release, v1\.3/,
+  );
+  // A fork's own commits are in none of the original's releases.
+  const own = plan({ behind: false });
+  assert.equal(own.action, "wait");
+  assert.match(own.reason!, /does not contain the running revision aaaaaaa/);
+  assert.match(own.reason!, /tag your own there, or follow main/);
+  // A fork has no tags until its owner copies them.
+  const none = plan({ release: undefined, remote: "a".repeat(40) });
+  assert.equal(none.action, "wait");
+  assert.match(none.reason!, /change Follow in Settings/);
+  assert.match(none.reason!, /git fetch upstream --tags && git push origin/);
+});
+test("the newest release is the highest version tag on the origin's main", async () => {
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-tags-"));
+  const origin = resolve(rootDir.path, "origin"),
+    clone = resolve(rootDir.path, "clone");
+  const run = (cwd: string, args: string[]) =>
+    spawnSync(
+      "git",
+      ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@e.com", ...args],
+      { encoding: "utf8" },
+    );
+  const git = (cwd: string, ...args: string[]) => {
+    const r = run(cwd, args);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = (name: string) => {
+    git(origin, "commit", "-q", "--allow-empty", "-m", name);
+    return git(origin, "rev-parse", "HEAD");
+  };
+  mkdirSync(origin);
+  git(origin, "init", "-q", "-b", "main");
+  const first = commit("first");
+  git(rootDir.path, "clone", "-q", origin, clone);
+  const hostGit = async (args: string[]) => {
+    const r = run(clone, args);
+    return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+  };
+  const inspect = (releases = true) => inspectCheckout(hostGit, releases, []);
+  assert.equal((await inspect()).release, undefined);
+  git(origin, "tag", "v1.9.0");
+  const second = commit("second");
+  git(origin, "tag", "-a", "v1.10.0", "-m", "annotated");
+  const third = commit("third");
+  for (const tag of ["v2.0.0-rc.1", "v2.0", "2.0.0", "v02.0.0", "nightly"])
+    git(origin, "tag", tag);
+  git(origin, "checkout", "-qb", "side");
+  commit("off main");
+  git(origin, "tag", "v9.0.0");
+  git(origin, "checkout", "-q", "main");
+  const found = await inspect();
+  assert.deepEqual(
+    [found.release, found.remote, found.behind],
+    ["v1.10.0", second, true],
+  );
+  assert.equal((await inspect(false)).remote, third);
+  // The owner's own tags are neither read nor changed.
+  git(clone, "tag", "v7.0.0");
+  assert.equal((await inspect()).release, "v1.10.0");
+  assert.equal(git(clone, "tag"), "v7.0.0");
+  assert.deepEqual(await runningCheckout(hostGit), {
+    revision: first,
+    version: "v1.9.0",
+  });
+  // One withdrawn at the origin is gone here too.
+  git(origin, "tag", "-d", "v1.10.0");
+  assert.equal((await inspect()).release, "v1.9.0");
+  git(clone, "merge", "-q", "--ff-only", "origin/main");
+  const ahead = await inspect();
+  assert.deepEqual([ahead.ahead, ahead.behind], [true, false]);
+});
+test("only a new local profile starts on releases", () => {
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-local-"));
+  const root = rootDir.path;
+  const follows = resolve(root, ".local/workbench-data/follow-releases");
+  loadLocal(root);
+  assert.equal(existsSync(follows), true);
+  // Interrupted before it finished, the first launch starts over: the profile,
+  // which makes an installation an existing one, is written last.
+  rmSync(resolve(root, ".env.local"));
+  rmSync(resolve(root, ".local"), { recursive: true });
+  mkdirSync(follows, { recursive: true });
+  assert.throws(() => loadLocal(root), { code: "EISDIR" });
+  assert.equal(existsSync(resolve(root, ".env.local")), false);
+  rmSync(follows, { recursive: true });
+  loadLocal(root);
+  assert.equal(existsSync(follows), true);
+  assert.equal(existsSync(resolve(root, ".env.local")), true);
+  // The owner's later choice of main stays.
+  rmSync(follows);
+  loadLocal(root);
+  assert.equal(existsSync(follows), false);
+  // A profile written again for existing data keeps following main.
+  writeFileSync(resolve(root, ".local/workbench-data/workbench.sqlite"), "");
+  rmSync(resolve(root, ".env.local"));
+  loadLocal(root);
+  assert.equal(existsSync(follows), false);
 });
 test("merge notifications match the host origin regardless of remote spelling", () => {
   const origin = normalizeRemote(

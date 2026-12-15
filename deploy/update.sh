@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Keeps a hosted installation on its repository's main. The timer runs this
-# every half hour, and the owner's Update now button starts it through
-# ai-workspace-update.path: when main moved, it builds and tests the new revision as
+# Keeps a hosted installation on its repository's releases, or on its main. The
+# timer runs this every half hour, and the owner's Update now button starts it
+# through ai-workspace-update.path: when there is a newer one, it builds and tests the new revision as
 # the application user, updates the pinned host tools, lets running agent
 # turns finish, switches releases and checks health. Anything that fails
 # before the switch leaves the running release alone; a release that does
 # not become healthy is rolled back with its data. The worker keeps the agent
 # image and harness CLIs current itself.
 #
-#   bash update.sh                 follow main (what the timer and the button run)
-#   bash update.sh --now           also retry a revision that failed before
+#   bash update.sh                 follow it (what the timer and the button run)
+#   bash update.sh --now           also install when updates are manual, and
+#                                  retry a revision that failed before
 #   bash update.sh --source DIR    deploy a reviewed checkout instead
+#
+# Data migrated by newer code refuses older code, so a revision that does not
+# contain the running one is never installed, except with --source.
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 source_repo=/opt/ai-workspace/source
@@ -34,13 +38,24 @@ done
 install -d -m 0700 "$state"
 exec 9> "$state/lock"
 # A request waits its turn: leaving now would keep it on disk and start this
-# service again at once. The timer has another chance in half an hour.
-if [[ -z $manual && -e $request ]]; then
-    flock 9
+# service again at once. --now waits too, since its caller expects the result.
+# The timer has another chance in half an hour.
+if [[ $now == true || ( -z $manual && -e $request ) ]]; then
+    flock -n 9 || { echo 'Another update is running; waiting for it to finish.'; flock 9; }
 else
     flock -n 9 || { echo 'Another update is running.'; exit 0; }
 fi
+# The owner's choices in Settings, which work the same way: the application
+# can choose between this repository's main and its release tags, nothing else.
+# A host without these files follows main and installs updates by itself. They
+# are read under the lock, which install.sh holds while it changes them and the
+# repository.
+channel=main automatic=true
+[[ ! -e $data/follow-releases ]] || channel=release
+[[ ! -e $data/manual-updates ]] || automatic=false
 
+# shellcheck source=deploy/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 log() { echo "[update] $*"; }
 # A failure names its step and keeps the tail of its output, so the workbench
 # can start a session in the project of this origin that fixes it.
@@ -69,6 +84,25 @@ except (LookupError, OSError):
     os.chmod(temporary, 0o644)
 os.replace(temporary, path)
 PY
+}
+# These notices describe how things stand rather than what a run did.
+standing() { grep -qsE '"status": "(available|waiting)"' "$notice_file"; }
+# How things stand, written once and not at every run of the timer, which would
+# show a dismissed notice again. A press is always answered.
+report() { # status revision message
+    log "$3"
+    if [[ $requested != true ]] && python3 - "$notice_file" "$@" <<'PY'
+import json, sys
+path, *expected = sys.argv[1:]
+try:
+    with open(path) as source:
+        notice = json.load(source)
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit([notice.get(key) for key in ("status", "revision", "message")] != expected)
+PY
+    then return 0; fi
+    notice "$@"
 }
 data_version() { if [[ -f $database ]]; then sqlite3 -readonly "$database" 'PRAGMA user_version;'; else echo 0; fi; }
 healthy() {
@@ -101,6 +135,9 @@ request_unit() {
 current=$(readlink -f /opt/ai-workspace/current 2>/dev/null || true)
 running_revision=$(cat "$current/.revision" 2>/dev/null || true)
 here=${running_revision:-0000000}
+# A release is called by its tag, and main by its short revision.
+running_name=${here:0:7}
+[[ $channel == main ]] || running_name=$(cat "$current/.version" 2>/dev/null || echo "$running_name")
 # A progress notice that ends without a result would stay on screen.
 in_progress=false
 finish() {
@@ -123,7 +160,7 @@ fi
 # The owner can pause updates; a reviewed checkout is still deployed on request.
 if [[ -z $manual && -e $data/updates-paused ]]; then
     echo 'Updates are paused.'
-    [[ $requested != true ]] || notice skipped "$here" "Updates are paused, so the workbench stays on ${here:0:7}."
+    [[ $requested != true ]] || notice skipped "$here" "Updates are paused, so the workbench stays on $running_name."
     exit 0
 fi
 # The release that introduced the operations runner was delivered by the update
@@ -145,30 +182,79 @@ if [[ -f $current/deploy/ai-workspace-runner.service && ! -f /etc/systemd/system
         log 'The operations runner could not be set up; monitoring stays paused.'
     fi
 fi
+version=''
 if [[ -n $manual ]]; then
     revision=$(git -C "$manual" rev-parse HEAD 2>/dev/null || echo 0000000)
 else
-    [[ $requested != true ]] || notice running "$here" 'Checking main for updates…'
-    if ! git_source fetch --quiet origin main 2> "$state/fetch.log"; then
-        cat "$state/fetch.log" >&2
-        [[ $requested != true ]] || notice failed "$here" "Could not fetch main, so the workbench stays on ${here:0:7}." fetch "$state/fetch.log"
+    # Only a host without a release has no revision. On any other, an unknown one
+    # could be newer than the target, so it must not pass for a first install.
+    if [[ -z $running_revision && ( -L /opt/ai-workspace/current || -e /opt/ai-workspace/current ) ]]; then
+        report waiting "$here" "The running revision could not be read from /opt/ai-workspace/current/.revision, and updates never go back, so nothing is installed. The workbench checks again at the next update. If this stays, restore that file with the commit the host runs, or deploy a reviewed checkout with update.sh --source."
         exit 1
     fi
-    revision=$(git_source rev-parse FETCH_HEAD)
+    if [[ $channel == release ]]; then
+        what='the releases' fetch=(--prune --no-tags origin "${release_refspecs[@]}")
+    else
+        what=main fetch=(origin main)
+    fi
+    [[ $requested != true ]] || notice running "$here" "Checking $what for updates…"
+    if ! git_source fetch --quiet "${fetch[@]}" 2> "$state/fetch.log"; then
+        cat "$state/fetch.log" >&2
+        [[ $requested != true ]] || notice failed "$here" "Could not fetch $what, so the workbench stays on $running_name." fetch "$state/fetch.log"
+        exit 1
+    fi
+    if [[ $channel == release ]]; then
+        read -r version revision <<< "$(latest_release "$source_repo")"
+        if [[ -z $version ]]; then
+            report waiting "$here" "No release to install: the repository has no vMAJOR.MINOR.PATCH tag on its main, so the workbench stays on $running_name. To follow main instead, change Follow in Settings → System. $fork_tags"
+            exit 0
+        fi
+        name=$version
+    else
+        revision=$(git_source rev-parse FETCH_HEAD)
+        name=${revision:0:7}
+    fi
     if [[ $revision == "$running_revision" ]]; then
-        [[ $requested != true ]] || notice current "$revision" "Already up to date: main is still at ${revision:0:7}."
+        # The running commit may have been tagged after it was deployed.
+        [[ -z $version || $version == "$(cat "$current/.version" 2>/dev/null)" ]] || echo "$version" > "$current/.version"
+        if [[ $requested == true ]] || standing; then
+            if [[ -n $version ]]; then
+                notice current "$revision" "Already up to date: $version is the latest release."
+            else
+                notice current "$revision" "Already up to date: main is still at $name."
+            fi
+        fi
+        exit 0
+    fi
+    if [[ -n $running_revision ]] && ! git_source merge-base --is-ancestor "$running_revision" "$revision" 2>/dev/null; then
+        if [[ $channel == main ]]; then
+            report waiting "$here" "main is at $name, which does not contain the running revision ${here:0:7}, and updates never go back. The workbench waits until main contains it. This follows a rewritten main, a move to another repository, or a deployment with --source."
+        elif git_source merge-base --is-ancestor "$revision" "$running_revision" 2>/dev/null; then
+            report waiting "$here" "The running revision ${here:0:7} is newer than the latest release, $name, and updates never go back. The workbench waits for a release that contains it. In a fork with its own commits, that is a release you tag there; or follow main in Settings → System."
+        else
+            report waiting "$here" "The latest release, $name, does not contain the running revision ${here:0:7}, and updates never go back. The workbench waits for a release that does. In a fork with its own commits, the original repository's releases never will: tag your own there, or follow main in Settings → System."
+        fi
         exit 0
     fi
     if [[ $now != true && $revision == "$(cat "$state/failed-revision" 2>/dev/null)" ]]; then
-        log "Main is still at ${revision:0:7}, which failed before; waiting for a newer revision."
+        if [[ $channel == main ]]; then
+            log "Main is still at $name, which failed before; waiting for a newer revision."
+        else
+            log "$name is still the latest release, which failed before; waiting for a newer one."
+        fi
+        exit 0
+    fi
+    if [[ $now != true && $automatic != true ]]; then
+        report available "$revision" "Workbench $name is available. Install it with Update now in Settings → System."
         exit 0
     fi
 fi
 short=${revision:0:7}
+name=${version:-$short}
 release_id=$(date -u +%Y%m%dT%H%M%S%NZ)-$short
 release="$releases/$release_id"
-log "Preparing $short as $release_id."
-notice running "$revision" "Preparing $short…"
+log "Preparing $name as $release_id."
+notice running "$revision" "Preparing $name…"
 install -d -m 0755 "$releases"
 mkdir "$release"
 if [[ -n $manual ]]; then
@@ -178,11 +264,12 @@ else
     git_source archive "$revision" | tar -C "$release" -xf -
 fi
 echo "$revision" > "$release/.revision"
+[[ -z $version ]] || echo "$version" > "$release/.version"
 failed() { # message step [output file]: nothing switched yet, so the running release stays
     log "$1"
     rm -rf "$release"
     [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
-    notice failed "$revision" "Update to $short did not start: $1 The workbench keeps running ${running_revision:0:7}." "$2" "${3:-}"
+    notice failed "$revision" "Update to $name did not start: $1 The workbench keeps running $running_name." "$2" "${3:-}"
     exit 1
 }
 
@@ -194,7 +281,7 @@ source "$release/deploy/lib.sh"
 previous_node=$(readlink /opt/node 2>/dev/null || true)
 install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed." host
 chown -R workspace:workspace "$release"
-notice running "$revision" "Building and testing $short…"
+notice running "$revision" "Building and testing $name…"
 # shellcheck disable=SC2016 # $1 expands in the inner shell.
 if ! runuser -u workspace -- sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
     tail -40 "$state/build.log" >&2
@@ -210,11 +297,11 @@ build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_
 # Agent turns finish first: the worker claims nothing new and exits when idle.
 if systemctl is-active --quiet ai-workspace-worker; then
     log 'Waiting for running agent turns to finish…'
-    notice running "$revision" "$short passed its tests. Waiting for running agent turns to finish before restarting…"
+    notice running "$revision" "$name passed its tests. Waiting for running agent turns to finish before restarting…"
     systemctl kill --kill-whom=main --signal=SIGUSR2 ai-workspace-worker
     while systemctl is-active --quiet ai-workspace-worker; do sleep 5; done
 fi
-notice running "$revision" "Restarting on $short…"
+notice running "$revision" "Restarting on $name…"
 # A worker that crashed while draining may be restarting; its turns resume later.
 # The runner kept monitoring meanwhile, and stops just before the application.
 systemctl stop ai-workspace-runner 2>/dev/null || true
@@ -249,7 +336,7 @@ switch "$release"
 # Before the application starts, so it reads the runner's credential.
 ensure_runner || log 'The operations runner could not be set up; monitoring stays paused.'
 # The application shows the latest notice from the moment it starts.
-notice updated "$revision" "Workbench updated to $short."
+notice updated "$revision" "Workbench updated to $name."
 systemctl start ai-workspace
 if ! healthy; then
     log "Release $release_id did not become healthy; rolling back."
@@ -266,7 +353,7 @@ if ! healthy; then
             chown workspace:workspace "$database"
         fi
         [[ -n $manual ]] || echo "$revision" > "$state/failed-revision"
-        notice failed "$revision" "Update to $short did not start and was rolled back to ${running_revision:0:7}." health "$state/start.log"
+        notice failed "$revision" "Update to $name did not start and was rolled back to $running_name." health "$state/start.log"
         systemctl start ai-workspace
         if healthy; then
             systemctl start ai-workspace-worker
@@ -297,4 +384,4 @@ done
 for dir in /opt/node-v*; do
     [[ $dir == "$(readlink /opt/node)" || $dir == "$previous_node" ]] || rm -rf "$dir"
 done
-log "Running $short ($release_id)."
+log "Running $name ($release_id)."

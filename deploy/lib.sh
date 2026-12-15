@@ -9,6 +9,27 @@ host_arch() {
         *) echo 'Only amd64 and arm64 hosts are supported.' >&2; return 1 ;;
     esac
 }
+# Where a checkout keeps the origin's main and release tags: refs of their own,
+# so tags deleted or moved there follow. For `git fetch --prune --no-tags origin`.
+# shellcheck disable=SC2034 # Used by the scripts that source this file.
+release_refspecs=('+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v*:refs/workbench/releases/v*')
+# The newest release among them, as "TAG COMMIT", or nothing: the highest tag
+# vMAJOR.MINOR.PATCH, without a suffix, whose commit is on main. install.sh has
+# the same function, because it selects a version before it reads any of its files.
+latest_release() { # checkout
+    local tag commit tags
+    mapfile -t tags < <(git -C "$1" for-each-ref --format='%(refname:lstrip=3)' refs/workbench/releases \
+        | { grep -E '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || true; } | sort -Vr)
+    for tag in "${tags[@]}"; do
+        commit=$(git -C "$1" rev-parse --quiet --verify "refs/workbench/releases/$tag^{commit}") || continue
+        git -C "$1" merge-base --is-ancestor "$commit" refs/remotes/origin/main || continue
+        echo "$tag $commit"
+        return 0
+    done
+}
+# Why a fork often has no release, for the messages that offer main instead.
+# shellcheck disable=SC2034
+fork_tags="In a fork this is normal: GitHub copies and syncs branches, not tags. To copy them, in a clone of the fork that has the original repository as the remote 'upstream': git fetch upstream --tags && git push origin --tags"
 # Installs an exact Node.js release beside earlier ones and points /opt/node at
 # it. A rollback points the link back; old releases stay until pruned.
 install_node() {

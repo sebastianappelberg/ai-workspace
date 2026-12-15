@@ -11,6 +11,7 @@ import { createWorkspace } from "./workspace.ts";
 import { createSubSessions } from "./sub-sessions.ts";
 import { createApprovals } from "./approvals.ts";
 import { createHostNotices } from "./update-fix.ts";
+import { followsReleases } from "./host-update.ts";
 import {
   authentication,
   renewOwnerSession,
@@ -197,7 +198,14 @@ export function createApp(
     await next();
   });
   app.post("/api/auth/renew", (c) => renewOwnerSession(c, store, config));
-  const actions = createActions(store, domain, gateway, github, operationsData);
+  const actions = createActions(
+    store,
+    domain,
+    gateway,
+    github,
+    operationsData,
+    config,
+  );
   const workspace = createWorkspace(store, domain, actions);
   const subSessions = createSubSessions(store, domain);
   const approvals = createApprovals([workspace.approvals, actions.approvals]);
@@ -216,7 +224,11 @@ export function createApp(
     push,
   });
   // Updates of the installation itself (server/index.ts relays them).
-  const hostNotice = createHostNotices(store, () => installationOwner(config));
+  const hostNotice = createHostNotices(
+    store,
+    () => installationOwner(config),
+    () => followsReleases(config),
+  );
   // The server's recovery runs on this Domain: automations installed the
   // schedule tick on it (server/recovery.ts).
   return Object.assign(app, { hostNotice, domain });

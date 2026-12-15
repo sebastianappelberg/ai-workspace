@@ -1,5 +1,5 @@
 [Unit]
-Description=Check the AI Workspace's main for updates every half hour
+Description=Check for AI Workspace updates every half hour
 
 [Timer]
 OnBootSec=10min

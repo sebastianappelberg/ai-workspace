@@ -240,8 +240,18 @@ const hostUpdateSteps = [
 // Reported by the local launcher (or left by deploy/update.sh) about updates
 // of the installation's own checkout.
 export const hostNoticeSchema = z.object({
-  // "running" reports progress; "current" answers a press when main has not moved.
-  status: z.enum(["running", "current", "updated", "skipped", "failed"]),
+  // "running" reports progress; "current" answers a press when there is nothing
+  // newer. "available" waits for the owner, and "waiting" for a release or
+  // commit this installation can move to.
+  status: z.enum([
+    "running",
+    "current",
+    "updated",
+    "skipped",
+    "failed",
+    "available",
+    "waiting",
+  ]),
   revision: z.string().regex(/^[a-f0-9]{7,64}$/),
   message: z.string().max(1000),
   at: z.string().max(100),

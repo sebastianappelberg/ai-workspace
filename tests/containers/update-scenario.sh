@@ -2,8 +2,9 @@
 # Runs deploy/update.sh as root in a disposable container against stubbed
 # systemd, npm, health checks and SQLite, through a first deployment, an
 # unchanged main, a failing build, a release that migrates data and never
-# becomes healthy, a good release, and presses of Update now. /deploy holds the
-# code under test.
+# becomes healthy, a good release, and presses of Update now; then through
+# releases, manual updates, revisions it must not go back from, and a fork.
+# /deploy holds the code under test.
 set -euo pipefail
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p /stub /state
@@ -184,10 +185,13 @@ git -C /opt/ai-workspace/source remote set-url origin /origin
 # A step that stops without reporting does not leave progress on screen.
 echo unexpected > /origin/change; j=$(commit unexpected)
 mv /opt/ai-workspace/releases /opt/ai-workspace/releases.away
+running=$(readlink /opt/ai-workspace/current)
+ln -sfn "/opt/ai-workspace/releases.away/${running##*/}" /opt/ai-workspace/current
 : > /opt/ai-workspace/releases
 update && fail 'an update without a releases directory succeeded'
 rm /opt/ai-workspace/releases
 mv /opt/ai-workspace/releases.away /opt/ai-workspace/releases
+ln -sfn "$running" /opt/ai-workspace/current
 [[ $(notice) == "failed ${j:0:7} The update stopped unexpectedly"* ]] || fail "unexpected stop: $(notice)"
 # A progress notice that outlived its run, as after a reboot, is closed.
 update || fail 'the update after an unexpected stop'
@@ -241,6 +245,29 @@ wait "$waiting" || fail 'the press that waited'
 [[ ! -e $request ]] || fail 'the press that waited kept its request'
 [[ $(notice) == "current ${head:0:7} "* ]] || fail "the press that waited: $(notice)"
 
+# --now waits as well, and what the lock protects is read once it is free: the
+# installer holds it while it changes the repository and the settings.
+git clone -q /origin /moved
+git -C /moved checkout -q main
+echo moved > /moved/change; git -C /moved commit -qam moved
+git -C /moved tag v0.1.0
+echo unreleased > /moved/change; git -C /moved commit -qam unreleased
+exec 8> /var/lib/ai-workspace-update/lock
+flock 8
+update --now & waiting=$!
+/bin/sleep 1
+kill -0 "$waiting" 2>/dev/null || fail '--now did not wait for the lock'
+git -C /opt/ai-workspace/source remote set-url origin /moved
+touch /var/lib/ai-workspace/workbench/follow-releases
+flock -u 8
+exec 8>&-
+wait "$waiting" || { cat /state/out; fail 'the --now that waited'; }
+[[ $(current) == "$(git -C /moved rev-parse v0.1.0)" ]] || fail "a run that waited used the settings from before: $(notice)"
+rm /var/lib/ai-workspace/workbench/follow-releases
+git -C /opt/ai-workspace/source remote set-url origin /origin
+git -C /origin pull -q /moved v0.1.0
+head=$(current)
+
 touch /var/lib/ai-workspace/workbench/updates-paused
 echo paused > /origin/change; commit paused > /dev/null
 update || fail 'paused update'
@@ -251,4 +278,141 @@ update || fail 'a press while paused'
 [[ ! -e $request ]] || fail 'a press while paused kept its request'
 [[ $(notice) == "skipped ${head:0:7} Updates are paused, so the workbench stays on ${head:0:7}." ]] || fail "paused press: $(notice)"
 [[ $(current) == "$head" ]] || fail 'a press overrode the pause'
+rm /var/lib/ai-workspace/workbench/updates-paused
+
+# Everything above ran without the settings files, as every host from before
+# them does: it follows main and installs by itself.
+data=/var/lib/ai-workspace/workbench
+quiet() { # a timer run that must change neither the notice nor the release
+    local notice_before release_before
+    notice_before=$(cat /var/lib/ai-workspace/host-update.json) release_before=$(readlink /opt/ai-workspace/current)
+    update || { cat /state/out; fail "$1"; }
+    [[ $(cat /var/lib/ai-workspace/host-update.json) == "$notice_before" ]] || fail "$1 wrote a notice: $(notice)"
+    [[ $(readlink /opt/ai-workspace/current) == "$release_before" ]] || fail "$1 deployed"
+}
+version() { cat /opt/ai-workspace/current/.version 2>/dev/null || echo none; }
+update || fail 'the update after the pause'
+head=$(current)
+[[ $(version) == none ]] || fail 'following main recorded a release'
+
+# main went back or was rewritten: the running revision is never replaced by
+# one that lacks it, and a press says why.
+git -C /origin branch keep
+git -C /origin reset -q --hard HEAD~1
+back=$(git -C /origin rev-parse --short=7 HEAD)
+update || fail 'a main that went back'
+[[ $(current) == "$head" && $(notice) == "waiting ${head:0:7} main is at $back, which does not contain the running revision ${head:0:7}"* ]] || fail "main went back: $(notice)"
+quiet 'main that is still back'
+touch "$request"
+update || fail 'a press on a main that went back'
+[[ $(current) == "$head" && $(notice) == "waiting "* ]] || fail "pressed on a main that went back: $(notice)"
+# A reviewed checkout is the way out, and is deployed as it is.
+update --source /origin || { cat /state/out; fail 'deploying an older reviewed checkout'; }
+[[ $(current) == "$(git -C /origin rev-parse HEAD)" ]] || fail '--source did not deploy its checkout'
+git -C /origin reset -q --hard keep
+update || fail 'main that returned'
+[[ $(current) == "$head" ]] || fail 'the returned main was not deployed'
+
+# Releases without a release, as in a fork: GitHub copies no tags there. Tags
+# that are pre-releases, not versions or not on main don't count.
+touch "$data/follow-releases"
+echo next > /origin/change; n1=$(commit 'not released')
+git -C /origin tag v1.0.0-rc.1; git -C /origin tag v1.0; git -C /origin tag nightly
+git -C /origin checkout -qb side; echo side > /origin/side; commit side > /dev/null
+git -C /origin tag v9.0.0
+git -C /origin checkout -q main
+update || { cat /state/out; fail 'no release'; }
+[[ $(current) == "$head" ]] || fail 'without a release something was deployed'
+[[ $(notice) == "waiting ${head:0:7} No release to install: "*'To follow main instead, change Follow in Settings'*'git fetch upstream --tags && git push origin --tags' ]] || fail "no release: $(notice)"
+quiet 'still no release'
+touch "$request"
+before=$(cat /var/lib/ai-workspace/host-update.json)
+update || fail 'a press without a release'
+[[ ! -e $request && $(notice) == "waiting "* && $(cat /var/lib/ai-workspace/host-update.json) != "$before" ]] || fail 'a press without a release got no answer'
+
+# The highest release wins, by number; an annotated tag counts as its commit.
+git -C /origin tag v1.2.0 HEAD~1
+git -C /origin tag -a v1.10.0 -m 'release' HEAD
+echo unreleased > /origin/change; n2=$(commit 'after the release')
+update || { cat /state/out; fail 'a release'; }
+[[ $(current) == "$n1" && $(version) == v1.10.0 ]] || fail "the release is not current: $(current) $(version)"
+[[ $(notice) == "updated ${n1:0:7} Workbench updated to v1.10.0." ]] || fail "release: $(notice)"
+quiet 'main moved past the release'
+touch "$request"
+update || fail 'a press on the latest release'
+[[ $(notice) == "current ${n1:0:7} Already up to date: v1.10.0 is the latest release." ]] || fail "latest release: $(notice)"
+
+# Manual updates: said once, installed on a press, and a failed one is not offered again.
+touch "$data/manual-updates"
+git -C /origin tag v1.11.0
+update || fail 'a manual release'
+[[ $(current) == "$n1" && $(notice) == "available ${n2:0:7} Workbench v1.11.0 is available."* ]] || fail "available: $(notice)"
+quiet 'an update already reported'
+touch "$request"
+update || { cat /state/out; fail 'a press on an available release'; }
+[[ $(current) == "$n2" && $(version) == v1.11.0 ]] || fail 'a press did not install the available release'
+touch /origin/UNHEALTHY; n3=$(commit 'never starts'); git -C /origin tag v1.12.0
+touch "$request"
+update && fail 'an unhealthy release succeeded'
+[[ $(current) == "$n2" && $(version) == v1.11.0 ]] || fail 'the release was not rolled back'
+[[ $(notice) == "failed ${n3:0:7} Update to v1.12.0 did not start and was rolled back to v1.11.0." ]] || fail "release rollback: $(notice)"
+quiet 'a failed manual release'
+# A release withdrawn at the origin is no longer offered.
+rm /origin/UNHEALTHY; commit fixed > /dev/null; git -C /origin tag v1.13.0
+update || fail 'a release after the failed one'
+[[ $(notice) == "available "*" Workbench v1.13.0 is available."* ]] || fail "after a failure: $(notice)"
+git -C /origin tag -d v1.13.0 > /dev/null; git -C /origin tag -d v1.12.0 > /dev/null
+update || fail 'a withdrawn release'
+[[ $(notice) == "current ${n2:0:7} Already up to date: v1.11.0 is the latest release." ]] || fail "withdrawn: $(notice)"
+rm "$data/manual-updates"
+
+# Newer than the latest release, as after switching from main: nothing goes back.
+rm "$data/follow-releases"
+update || fail 'following main again'
+head=$(current)
+[[ $(version) == none && $(notice) == "updated ${head:0:7} Workbench updated to ${head:0:7}." ]] || fail "main again: $(version) $(notice)"
+touch "$data/follow-releases"
+update || fail 'a release older than what runs'
+[[ $(current) == "$head" && $(notice) == "waiting ${head:0:7} The running revision ${head:0:7} is newer than the latest release, v1.11.0,"* ]] || fail "newer than the release: $(notice)"
+# An unreadable running revision is not a first install: the older release stays
+# out, by itself and with --now, and the next good run says how things stand.
+release=$(readlink -f /opt/ai-workspace/current)
+mv "$release/.revision" /state/revision
+for options in '' --now; do
+    # shellcheck disable=SC2086 # No option is no argument.
+    update $options && fail "an unknown running revision was accepted ($options)"
+    [[ $(readlink -f /opt/ai-workspace/current) == "$release" ]] || fail "an unknown running revision was replaced ($options)"
+    [[ $(notice) == "waiting 0000000 The running revision could not be read"* ]] || fail "unknown revision: $(notice)"
+done
+: > "$release/.revision"
+update && fail 'an empty running revision was accepted'
+[[ $(readlink -f /opt/ai-workspace/current) == "$release" ]] || fail 'an empty running revision was replaced'
+mv /state/revision "$release/.revision"
+update || fail 'a running revision that can be read again'
+[[ $(current) == "$head" && $(notice) == "waiting ${head:0:7} The running revision ${head:0:7} is newer"* ]] || fail "readable again: $(notice)"
+# The running commit itself is released: only its name changes.
+git -C /origin tag v2.0.0 "$head"
+: > /state/systemctl.log
+update || fail 'the running commit became a release'
+[[ $(version) == v2.0.0 && $(notice) == "current ${head:0:7} Already up to date: v2.0.0 is the latest release." ]] || fail "tagged later: $(version) $(notice)"
+[[ ! -s /state/systemctl.log ]] || fail 'naming the running release touched services'
+
+# A fork with its own commits: the original's releases never contain them.
+git clone -q /origin /fork
+git -C /fork checkout -q main
+echo own > /fork/own; git -C /fork add -A; git -C /fork commit -qm own
+git -C /opt/ai-workspace/source remote set-url origin /fork
+rm "$data/follow-releases"
+update || { cat /state/out; fail 'following a fork'; }
+own=$(git -C /fork rev-parse HEAD)
+[[ $(current) == "$own" ]] || fail 'the fork was not followed'
+echo upstream > /origin/change; commit upstream > /dev/null; git -C /origin tag v2.1.0
+git -C /fork fetch -q origin --tags
+git -C /fork merge -q origin/main -m 'sync'
+touch "$data/follow-releases"
+update || fail 'a release without the fork own commits'
+[[ $(current) == "$own" && $(notice) == "waiting ${own:0:7} The latest release, v2.1.0, does not contain the running revision ${own:0:7}, "*'tag your own there, or follow main'* ]] || fail "fork: $(notice)"
+git -C /fork tag v2.1.1
+update || fail 'the fork own release'
+[[ $(current) == "$(git -C /fork rev-parse HEAD)" && $(version) == v2.1.1 ]] || fail 'the fork own release was not deployed'
 echo PASS

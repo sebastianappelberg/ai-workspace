@@ -122,6 +122,16 @@ process.on("SIGINT", () => void stop());
 process.channel?.unref();
 // A failed update also starts a session that fixes it (server/update-fix.ts).
 const hostNotice = (notice: unknown) => app.hostNotice(notice);
+// The launcher reports again what still holds, so what an earlier one last
+// said about how things stood, or was doing, does not outlive it.
+if (config.hostUpdates === "launcher") {
+  const last = store.get("meta", "host:update");
+  if (
+    last &&
+    ["available", "waiting", "running"].includes(JSON.parse(last.value).status)
+  )
+    store.remove("meta", last.id);
+}
 process.on("message", (message: unknown) => {
   if (message === "stop") void stop();
   // The launcher reports updates of its own checkout for the header notice.

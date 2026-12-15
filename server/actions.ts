@@ -24,11 +24,16 @@ import { createSnippets, ensureFits, filledLimits } from "./snippets.ts";
 import { projectPatch } from "./validation.ts";
 import { canonicalJson } from "../contract/approvals.ts";
 import { idSchema, modelSchema } from "../shared/types.ts";
+import type { Config } from "./auth.ts";
+import { may } from "./authority.ts";
+import { changeHostSettings, type hostSettingsPatch } from "./host-update.ts";
 import type {
   DefinitionValidation,
   Delivery,
   Environment,
+  Execution,
   ListedSession,
+  Origin,
   Project,
   RecentMerge,
   Session,
@@ -79,6 +84,7 @@ export function createActions(
   gateway: Gateway,
   github?: GitHubConnection,
   operationsData = new OperationsData(),
+  config?: Config,
 ) {
   const { operations, platforms, reads, batches, approvals, access, jobs } =
     createConnections(connectionsHost(store, domain, github), operationsData);
@@ -494,6 +500,16 @@ export function createActions(
       return value;
     });
   }
+  /** The installation's own updates: the owner's alone, so no agent tool has it. */
+  function updateHost(
+    patch: z.infer<typeof hostSettingsPatch>,
+    acting: { e?: Execution; origin?: Origin } = {},
+  ) {
+    const allowed = may(acting.e, acting.origin, "host_updates");
+    ensure(allowed === true, String(allowed), 403);
+    ensure(config, "This installation does not update this way", 404);
+    changeHostSettings(config, patch);
+  }
   // Preparing, resetting and rebuilding run as operations the worker claims;
   // the environment reports their progress. Sleeping is quick and runs now.
   // Checks throw before any work starts, so a caller that lets the work run
@@ -573,6 +589,7 @@ export function createActions(
     retuneProject,
     updateSession,
     updateSettings,
+    updateHost,
     environmentAction,
     refreshPreview,
     githubRepositories,

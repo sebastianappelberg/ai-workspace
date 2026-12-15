@@ -5,8 +5,10 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   watch as watchFiles,
+  writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { relative, resolve } from "node:path";
@@ -25,6 +27,13 @@ import {
   verifyAdapters,
 } from "../server/harnesses.ts";
 import { localOwnerCookie, localOwnerKey } from "../server/auth.ts";
+import {
+  followsReleases,
+  runningRevisionFile,
+  runningVersionFile,
+  updateRequestFile,
+  updatesManually,
+} from "../server/host-update.ts";
 import { harnessIds, harnessInfo, isHarness } from "../shared/harnesses.ts";
 import { command } from "../server/execution.ts";
 import { killChild, serviceStopGraceMs } from "../server/child-process.ts";
@@ -34,10 +43,12 @@ import {
   drainChild,
   graphPaths,
   hostUpdatePlan,
+  inspectCheckout,
   normalizeRemote,
   outputTail,
   restoreDataBackup,
   running,
+  runningCheckout,
   sourceGraph,
   stopChild,
   superviseService,
@@ -152,48 +163,12 @@ function buildStale() {
   ].some((path) => newer(resolve(root, path)));
 }
 // The host checkout is the owner's: Git runs with their normal configuration.
+const hostGit = (args: string[]) => hostCommand("git", ["-C", root, ...args]);
 async function git(args: string[]) {
-  const r = await hostCommand("git", ["-C", root, ...args]);
+  const r = await hostGit(args);
   if (r.code)
     throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
   return r.stdout.trim();
-}
-async function inspectCheckout(): Promise<HostCheckout> {
-  await git([
-    "fetch",
-    "--quiet",
-    "--no-tags",
-    "origin",
-    "+refs/heads/main:refs/remotes/origin/main",
-  ]);
-  const head = await git(["rev-parse", "HEAD"]);
-  const remote = await git(["rev-parse", "refs/remotes/origin/main"]);
-  const ancestor = async (a: string, b: string) =>
-    (
-      await hostCommand("git", [
-        "-C",
-        root,
-        "merge-base",
-        "--is-ancestor",
-        a,
-        b,
-      ])
-    ).code === 0;
-  return {
-    branch: await git(["branch", "--show-current"]),
-    dirty: !!(await git(["status", "--porcelain", "--untracked-files=no"])),
-    head,
-    remote,
-    behind: await ancestor(head, remote),
-    ahead: await ancestor(remote, head),
-    changed:
-      head === remote
-        ? []
-        : (await git(["diff", "--name-only", head, remote]))
-            .split("\n")
-            .filter(Boolean),
-    launcherFiles: graphPaths(root, "scripts/local.ts"),
-  };
 }
 // Host tools act as the owner by presenting the owner cookie, never a link.
 const ownerFetch = (path: string, init: RequestInit = {}) =>
@@ -269,7 +244,7 @@ async function start(develop = false) {
     ? {
         status: "updated",
         revision: process.env.WORKBENCH_UPDATED_TO,
-        message: `Workbench updated to ${short(process.env.WORKBENCH_UPDATED_TO)}.`,
+        message: `Workbench updated to ${process.env.WORKBENCH_UPDATED_VERSION || short(process.env.WORKBENCH_UPDATED_TO)}.`,
         at: new Date().toISOString(),
       }
     : undefined;
@@ -445,8 +420,21 @@ async function start(develop = false) {
     }
     return false;
   };
+  // What Settings shows as running, which the application reads from here.
+  const recordRunning = async () => {
+    const at = await runningCheckout(hostGit).catch(() => undefined);
+    for (const [file, value] of [
+      [runningRevisionFile, at?.revision],
+      [runningVersionFile, at?.version],
+    ] as const) {
+      const path = resolve(config.dataDir, file);
+      if (value) writeFileSync(path, `${value}\n`, { mode: 0o600 });
+      else rmSync(path, { force: true });
+    }
+  };
   const startServices = async () => {
     if (stopping) return;
+    await recordRunning();
     startApp();
     const ready = await healthy(app, 600);
     if (stopping) return;
@@ -517,14 +505,18 @@ async function start(develop = false) {
   };
   // A changed launcher cannot replace itself in place: a successor with the
   // same arguments takes over once this one has stopped the services.
-  const relaunch = (revision: string) => {
+  const relaunch = (revision: string, version = "") => {
     console.log("The launcher itself changed; starting its updated version…");
     successor = spawn(
       process.execPath,
       [...process.execArgv, ...process.argv.slice(1)],
       {
         cwd: root,
-        env: { ...process.env, WORKBENCH_UPDATED_TO: revision },
+        env: {
+          ...process.env,
+          WORKBENCH_UPDATED_TO: revision,
+          WORKBENCH_UPDATED_VERSION: version,
+        },
         stdio: "inherit",
       },
     );
@@ -537,26 +529,94 @@ async function start(develop = false) {
   const changed = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let skipped = "";
-  // The installation follows its origin's main: whenever main moves, a clean
-  // host checkout fast-forwards, reinstalls if dependencies changed, and
-  // restarts after running agent turns finish. Anything unexpected is skipped
-  // or rolled back and reported, never forced.
+  // The target that last failed, which manual updates don't offer again.
+  let failedTarget = "";
+  const requestFile = resolve(config.dataDir, updateRequestFile);
+  // The installation follows its origin's releases or main, as Settings say:
+  // whenever there is a newer one, a clean host checkout fast-forwards,
+  // reinstalls if dependencies changed, and restarts after running agent turns
+  // finish. With manual updates it only says so until the owner presses Update
+  // now, which leaves a file here. Anything unexpected is skipped or rolled
+  // back and reported, never forced.
   const hostUpdate = (trigger: string) =>
     serialized(async () => {
       if (stopping || successor || !config.autoUpdate) return;
+      const requested = existsSync(requestFile);
+      rmSync(requestFile, { force: true });
+      const releases = followsReleases(config);
+      const say = (
+        status: HostNotice["status"],
+        revision: string,
+        message: string,
+        more?: Pick<HostNotice, "step">,
+      ) =>
+        report({
+          status,
+          revision,
+          message,
+          at: new Date().toISOString(),
+          ...more,
+        });
       let checkout: HostCheckout;
       try {
-        checkout = await inspectCheckout();
+        checkout = await inspectCheckout(
+          hostGit,
+          releases,
+          graphPaths(root, "scripts/local.ts"),
+        );
+        origin = await git(["remote", "get-url", "origin"]);
       } catch (error) {
         console.error(`Workbench update check failed: ${describe(error)}`);
+        const head =
+          requested && (await git(["rev-parse", "HEAD"]).catch(() => ""));
+        if (head)
+          say(
+            "failed",
+            head,
+            `Could not fetch ${releases ? "the releases" : "main"}, so the workbench stays on ${short(head)}. The terminal that runs the workbench shows Git's error.`,
+            { step: "fetch" },
+          );
         return;
       }
       if (stopping) return;
+      // A commit can be tagged while it runs.
+      await recordRunning();
       const plan = hostUpdatePlan(checkout);
-      if (plan.action === "current") return;
-      const target = short(checkout.remote);
+      const target = checkout.release ?? short(checkout.remote);
+      // How things stand is said once, and again only when it changes or the
+      // owner asks; a press is always answered.
+      const stands = (
+        status: "available" | "waiting",
+        revision: string,
+        message: string,
+      ) => {
+        if (
+          requested ||
+          notice?.status !== status ||
+          notice.revision !== revision ||
+          notice.message !== message
+        )
+          say(status, revision, message);
+      };
+      if (plan.action === "current") {
+        if (
+          requested ||
+          notice?.status === "available" ||
+          notice?.status === "waiting"
+        )
+          say(
+            "current",
+            checkout.head,
+            checkout.release
+              ? `Already up to date: ${target} is the latest release.`
+              : `Already up to date: main is at ${target}.`,
+          );
+        return;
+      }
+      if (plan.action === "wait")
+        return stands("waiting", checkout.head, plan.reason);
       if (plan.action === "skip") {
-        if (skipped === checkout.remote + plan.reason) return;
+        if (!requested && skipped === checkout.remote + plan.reason) return;
         skipped = checkout.remote + plan.reason;
         report({
           status: "skipped",
@@ -567,6 +627,21 @@ async function start(develop = false) {
         return;
       }
       skipped = "";
+      if (!requested && updatesManually(config)) {
+        if (failedTarget !== checkout.remote)
+          stands(
+            "available",
+            checkout.remote,
+            `Workbench ${target} is available. Install it with Update now in Settings → System.`,
+          );
+        return;
+      }
+      if (requested)
+        say(
+          "running",
+          checkout.remote,
+          `Updating to ${target}. Running agent turns finish first…`,
+        );
       console.log(`Updating the workbench to ${target} after ${trigger}…`);
       updating = true;
       const version = dataVersionAt(database);
@@ -600,7 +675,7 @@ async function start(develop = false) {
         if (!develop && buildStale()) await npmStep("run", "build");
         if (stopping) return;
         step = "start";
-        if (plan.relaunch) return relaunch(checkout.remote);
+        if (plan.relaunch) return relaunch(checkout.remote, checkout.release);
         notice = {
           status: "updated",
           revision: checkout.remote,
@@ -608,9 +683,11 @@ async function start(develop = false) {
           at: new Date().toISOString(),
         };
         if (live && plan.restart) await startServices();
+        else await recordRunning();
         report(notice);
       } catch (error) {
         if (stopping) return;
+        failedTarget = checkout.remote;
         console.error(
           `Workbench update to ${target} failed; restoring ${short(checkout.head)}: ${describe(error)}`,
         );
@@ -711,14 +788,21 @@ async function start(develop = false) {
   try {
     if (config.autoUpdate) {
       origin = await git(["remote", "get-url", "origin"]).catch(() => "");
-      // Catch up before starting, so the services start on the current main.
+      // Catch up before starting, so the services start on the current version.
       if (!process.env.WORKBENCH_UPDATED_TO) await hostUpdate("start");
       if (successor) return await done;
     }
     await startServices();
     if (develop) watchSources();
-    if (config.autoUpdate)
+    if (config.autoUpdate) {
       setInterval(() => void hostUpdate("a poll"), 60_000).unref();
+      let answering = false;
+      setInterval(() => {
+        if (answering || !existsSync(requestFile)) return;
+        answering = true;
+        void hostUpdate("Update now").finally(() => (answering = false));
+      }, 1000).unref();
+    }
     // A relaunch after an update keeps the tabs that are already open.
     const opened =
       config.openBrowser &&
@@ -728,7 +812,7 @@ async function start(develop = false) {
         return false;
       }));
     console.log(
-      `\nWorkspace: ${config.origin}${opened ? " (opened in your browser, signed in)" : ""}\nOpen it signed in from another browser with npm run local:open.\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\nAgent worker is running locally. Sign in from Settings → Subscriptions.\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? "The workbench follows origin/main of this checkout (AUTO_UPDATE=false in .env.local turns this off).\n" : ""}Press Ctrl+C to stop.\n`,
+      `\nWorkspace: ${config.origin}${opened ? " (opened in your browser, signed in)" : ""}\nOpen it signed in from another browser with npm run local:open.\nPreviews: ${config.previewOrigin}\nData: ${config.dataDir}\nAgent worker is running locally. Sign in from Settings → Subscriptions.\n${develop ? "Development mode: the UI hot-reloads, the application restarts on server changes, and the worker restarts once no agent turn is running.\n" : ""}${config.autoUpdate ? `The workbench follows ${followsReleases(config) ? "the releases" : "main"} of this checkout's origin${updatesManually(config) ? " and updates when you press Update now" : ""} (Settings → System; AUTO_UPDATE=false in .env.local pauses updates).\n` : ""}Press Ctrl+C to stop.\n`,
     );
     await done;
   } catch (error) {

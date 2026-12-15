@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import { streamSSE } from "hono/streaming";
 import { authentication } from "../auth.ts";
 import { ensure, redact } from "../domain.ts";
-import { hostStatus, requestHostUpdate } from "../host-update.ts";
+import {
+  hostSettingsPatch,
+  hostStatus,
+  requestHostUpdate,
+} from "../host-update.ts";
 import { owner, type App, type AppDeps } from "./context.ts";
 
 export function registerEventRoutes(app: App, deps: AppDeps) {
@@ -128,6 +132,10 @@ export function registerEventRoutes(app: App, deps: AppDeps) {
     requestHostUpdate(config);
     checkHost();
     return c.json({ requested: true }, 202);
+  });
+  app.patch("/api/host", async (c) => {
+    actions.updateHost(hostSettingsPatch.parse(await c.req.json()));
+    return c.json(observeHost());
   });
 
   app.get("/api/events", (c) => {

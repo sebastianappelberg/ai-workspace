@@ -663,10 +663,11 @@ test("a local installation still hears why its update was skipped", async ({
   page,
   request,
 }) => {
-  // The local launcher has no Update now button, so only the header can say it.
+  // Only a person at the local checkout can clear this, so the header says it.
   await page.route("**/api/state", async (route) => {
     const response = await route.fetch();
-    const { host: _host, ...state } = await response.json();
+    const state = await response.json();
+    state.host.local = true;
     await route.fulfill({ response, json: state });
   });
   await page.goto("/");
@@ -726,6 +727,59 @@ test("Update now asks the installation to update and shows what it is running", 
     settings.getByRole("button", { name: "Update now" }),
   ).toBeDisabled();
   await expect(settings).toContainText("Updates are paused");
+});
+
+test("Settings chooses releases or main and manual updates, and a release waits for Update now", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const post = (path: string, data: object) =>
+    request.post(`/api/test/${path}`, { headers: { origin: baseURL! }, data });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "System" }).click();
+  const settings = page.locator(".system-settings");
+  const follow = settings.getByLabel("Follow");
+  const automatic = settings.getByLabel("Install updates automatically");
+  // An installation from before these settings follows main by itself.
+  await expect(follow).toHaveValue("main");
+  await expect(automatic).toBeChecked();
+  await post("host-updater", { version: "v1.3.0" });
+  await expect(settings).toContainText("Running c0ffee0.");
+  await follow.selectOption("releases");
+  await expect(settings).toContainText("Running v1.3.0 (c0ffee0).");
+  await automatic.click();
+  await expect(automatic).not.toBeChecked();
+  // Both are the installation's, not this page's.
+  await page.reload();
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "System" }).click();
+  await expect(follow).toHaveValue("releases");
+  await expect(automatic).not.toBeChecked();
+  // Waiting for a release needs nothing from the owner: only Settings says so.
+  await post("host-update", {
+    status: "waiting",
+    revision: "c0ffee0".padEnd(40, "0"),
+    message: "No release to install: the repository has no tag on its main.",
+    at: new Date().toISOString(),
+  });
+  await expect(settings).toContainText("No release to install");
+  await expect(page.locator(".host-banner")).toBeHidden();
+  await post("host-update", {
+    status: "available",
+    revision: "abc1234",
+    message: "Workbench v1.4.0 is available.",
+    at: new Date(Date.now() + 1000).toISOString(),
+  });
+  await expect(settings).toContainText("Workbench v1.4.0 is available.");
+  await expect(page.locator(".host-banner")).toContainText(
+    "Workbench v1.4.0 is available.",
+  );
+  await settings.getByRole("button", { name: "Update now" }).click();
+  await expect(
+    settings.getByRole("button", { name: "Update requested" }),
+  ).toBeDisabled();
 });
 
 test("a failed workbench update opens the session that fixes it", async ({

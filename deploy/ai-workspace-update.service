@@ -1,5 +1,5 @@
 [Unit]
-Description=Update the AI Workspace to its repository's main
+Description=Update the AI Workspace from its repository
 After=network-online.target docker.service
 Wants=network-online.target
 

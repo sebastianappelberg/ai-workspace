@@ -7,7 +7,7 @@ import { command } from "../../server/execution.ts";
 
 // deploy/update.sh as root against stubbed systemd, npm and health checks
 // (tests/containers/update-scenario.sh), in the agent image for its tools.
-test("the hosted updater follows main, keeps failed builds out and rolls back unhealthy releases with their data", async () => {
+test("the hosted updater follows main or releases, never goes back, keeps failed builds out and rolls back unhealthy releases with their data", async () => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-update-"));
   const root = rootDir.path;
   cpSync("deploy", resolve(root, "deploy"), { recursive: true });

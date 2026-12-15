@@ -330,10 +330,32 @@ class ResilientLaunchTests(unittest.TestCase):
 
     def test_changed_repository_rejected_before_cloud_calls(self):
         self.legacy(repository="git@github.com:another/repo.git")
-        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "different GitHub"):
+        with self.patch_launch(), self.assertRaisesRegex(RuntimeError, "different GitHub") as refused:
             launch.up(self.args)
+        # It says how to go on either way, with commands to run as they are.
+        message = str(refused.exception)
+        self.assertIn("--repo git@github.com:another/repo.git", message)
+        self.assertIn("ssh root@203.0.113.5 'bash /opt/ai-workspace/current/deploy/install.sh --app work.example.com"
+                      " --preview preview.example.com --repo https://github.com/owner/repo'", message)
+        self.assertIn(f'"repository" to "https://github.com/owner/repo" in {self.path}', message)
         self.cloud.create_server.assert_not_called()
         self.cloud.server.assert_not_called()
+
+    def test_update_options_reach_the_installer_only_when_given(self):
+        def installs():
+            return [call.args[0].split("&& ")[-1] for call in self.host.run.call_args_list
+                    if call.args[0].startswith("read -r")]
+        plain = ("bash /root/ai-workspace-install.sh --app work.example.com --preview preview.example.com"
+                 " --repo https://github.com/owner/repo")
+        with self.patch_launch():
+            self.args.channel, self.args.manual_updates = "main", True
+            launch.up(self.args)
+            # Repeating it without them must not change an existing host.
+            self.args.channel, self.args.manual_updates = None, False
+            launch.up(self.args)
+        self.assertEqual(installs(), [plain + " --channel main --manual-updates", plain])
+        self.assertEqual(launch.install_command("a.example.com", "b.example.com", "x y", SimpleNamespace()),
+                         "bash /root/ai-workspace-install.sh --app a.example.com --preview b.example.com --repo 'x y'")
 
     def test_invalid_domain_rejected_before_remote_execution(self):
         self.args.domain = "example.com;echo injected"
@@ -612,7 +634,7 @@ cloud-init() { :; }
 id() { return 0; }
 usermod() { :; }
 systemctl() { :; }
-git() { return 1; }
+git() { case "$*" in *"get-url origin") echo https://github.com/owner/repo.git ;; esac; }
 install() {
     for arg in "$@"; do
         case "$arg" in "$FIXTURE_ROOT"/*) mkdir -p "$arg" ;; esac
@@ -805,6 +827,295 @@ install() {
         install = self.deploy_text("install.sh")
         self.assertIn("ensure_runner", install)
         self.assertLess(install.index("ensure_runner"), install.index('update.sh" --now'))
+
+    def test_updates_never_go_back_and_read_only_whether_settings_exist(self):
+        update = self.deploy_text("update.sh")
+        for name in ("follow-releases", "manual-updates", "update-requested"):
+            uses = [line for line in update.splitlines() if "$data/" + name in line]
+            self.assertTrue(uses)
+            for line in uses:
+                self.assertRegex(line, r"! -e \$data/|^request=")
+        self.assertIn("channel=main automatic=true\n", update, "A host without the files behaves as before them")
+        check = update.index('merge-base --is-ancestor "$running_revision" "$revision"')
+        self.assertLess(check, update.index('mkdir "$release"'))
+        self.assertLess(update.index('if [[ -n $manual ]]; then\n    revision='), check, "--source is exempt")
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Installer runs on a Linux host")
+class InstallerUpdateTests(unittest.TestCase):
+    """deploy/install.sh against real repositories, with the host's tools stubbed."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.source = self.root / "opt/ai-workspace/source"
+        self.config = self.root / "etc/ai-workspace"
+        self.data = self.root / "var/lib/ai-workspace/workbench"
+        self.lock = self.root / "var/lib/ai-workspace-update/lock"
+        for folder in (self.config, self.data, self.root / "run/systemd/system", self.root / "etc/apt/apt.conf.d"):
+            folder.mkdir(parents=True)
+        (self.root / "etc/os-release").write_text("ID=ubuntu\n")
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                    "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        self.origin = self.repository("origin")
+
+    def git(self, folder, *args):
+        return subprocess.run(["git", "-C", str(folder), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def repository(self, name):
+        folder = self.root / name
+        shutil.copytree(Path(__file__).resolve().parent.parent / "deploy", folder / "deploy")
+        self.git(folder, "init", "-q", "-b", "main")
+        self.commit(folder, name)
+        return folder
+
+    def commit(self, folder, text):
+        (folder / "change").write_text(text)
+        self.git(folder, "add", "-A")
+        self.git(folder, "commit", "-qm", text)
+        return self.git(folder, "rev-parse", "HEAD")
+
+    def prepare(self, *options, repo=None):
+        """The installer's command and environment. Each run of the updater adds its options to `updates`."""
+        script = (Path(__file__).resolve().parent.parent / "deploy/install.sh").read_text()
+        script = script.replace("[[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }", ":")
+        self.assertEqual(script.count('bash "$deploy_dir/update.sh"'), 2)
+        script = script.replace('bash "$deploy_dir/update.sh"', 'updater "$deploy_dir/update.sh"')
+        for prefix in ("/etc/ai-workspace", "/etc/apt", "/etc/docker", "/etc/caddy", "/etc/os-release", "/opt/ai-workspace",
+                       "/run/systemd/system", "/var/lib/ai-workspace", "/var/lib/workspace", "/var/lib/caddy"):
+            script = script.replace(prefix, str(self.root) + prefix)
+        # Host tools and accounts are another test's business.
+        script = script.replace("host_arch >/dev/null\n", "install_node() { :; }; install_gh() { :; }; build_caddy() { :; }; ensure_runner() { :; }\n")
+        installer = self.root / "install.sh"
+        installer.write_text(script)
+        stubs = self.root / "stubs.sh"
+        stubs.write_text("""apt-get() { :; }
+cloud-init() { :; }
+id() { return 0; }
+usermod() { :; }
+systemctl() { :; }
+docker() { :; }
+ufw() { :; }
+curl() { :; }
+sleep() { :; }
+updater() {
+    flock -n "$FIXTURE_ROOT/var/lib/ai-workspace-update/lock" true || { echo 'the updater is locked out' >&2; return 1; }
+    echo "run ${*:2}" >> "$FIXTURE_ROOT/updates"
+}
+runuser() { shift 3; "$@"; }
+install() { for arg in "$@"; do case "$arg" in "$FIXTURE_ROOT"/*) mkdir -p "$arg" ;; esac; done; }
+ssh-keygen() { echo key > "${@: -1}"; echo 'ssh-ed25519 AAAAhost' > "${@: -1}.pub"; }
+""")
+        return dict(args=["bash", str(installer), "--app", "work.example.com", "--preview", "preview.example.com",
+                          "--repo", str(repo or self.origin), *options],
+                    env=dict(self.env, BASH_ENV=str(stubs), FIXTURE_ROOT=str(self.root),
+                             CLOUDFLARE_API_TOKEN="dns-fixture"), text=True)
+
+    def install(self, *options, repo=None):
+        return subprocess.run(**self.prepare(*options, repo=repo), capture_output=True)
+
+    def updates(self):
+        log = self.root / "updates"
+        runs = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return [run.strip() for run in runs]
+
+    def settings(self):
+        return sorted(path.name for path in self.data.iterdir())
+
+    def running(self, revision="HEAD"):
+        """As deploy/update.sh leaves it once a release runs."""
+        release = self.root / "opt/ai-workspace/releases/one"
+        release.mkdir(parents=True)
+        shutil.copytree(self.origin / "deploy", release / "deploy")
+        (release / ".revision").write_text(self.git(self.origin, "rev-parse", revision))
+        (self.root / "opt/ai-workspace/current").symlink_to(release)
+        return release
+
+    def test_a_new_host_takes_the_latest_release_and_follows_releases(self):
+        released = self.git(self.origin, "rev-parse", "HEAD")
+        self.git(self.origin, "tag", "v1.9.0")
+        self.git(self.origin, "tag", "-a", "v1.10.0", "-m", "release")
+        self.commit(self.origin, "not released")
+        self.git(self.origin, "tag", "v2.0.0-rc.1")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), released, "Its tools must match the release")
+        self.assertEqual(self.settings(), ["follow-releases"])
+        # An interrupted first install resumes with what it chose.
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), released)
+        self.assertEqual(self.settings(), ["follow-releases"])
+
+    def test_a_new_host_on_releases_runs_nothing_from_an_unreleased_main(self):
+        self.git(self.origin, "tag", "v1.0.0")
+        for name in ("lib.sh", "versions.env"):
+            with open(self.origin / "deploy" / name, "a") as out:
+                out.write('\ntouch "$FIXTURE_ROOT/unreleased"\n')
+        self.commit(self.origin, "not released")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "unreleased").exists())
+        # The fixture would show it.
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.assertTrue((self.root / "unreleased").exists())
+
+    def test_the_installer_and_the_updater_select_releases_alike(self):
+        deploy = Path(__file__).resolve().parent.parent / "deploy"
+        functions = [re.search(r"^latest_release\(\) \{.*?^\}$", (deploy / name).read_text(), re.M | re.S)[0]
+                     for name in ("install.sh", "lib.sh")]
+        self.assertEqual(*functions)
+
+    def test_the_documented_command_fetches_the_installer_of_a_release_on_main(self):
+        docs = (Path(__file__).resolve().parent.parent / "docs/deployment.md").read_text()
+        block = next(b for b in re.findall(r"```sh\n(.*?)```", docs, re.S) if "raw.githubusercontent.com" in b)
+        self.assertIn('"https://github.com/$repo" "$clone"', block)
+        stubs = self.root / "bin"
+        stubs.mkdir()
+        (stubs / "curl").write_text('#!/bin/sh\necho "$2" > "$FIXTURE_ROOT/fetched"\n')
+        (stubs / "sudo").write_text("#!/bin/sh\ncat > /dev/null\n")
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+
+        def fetched():
+            (self.root / "fetched").unlink(missing_ok=True)
+            result = subprocess.run(
+                ["bash", "-c", block.replace('"https://github.com/$repo"', f'"file://{self.origin}"')],
+                env=dict(self.env, PATH=f"{stubs}:{os.environ['PATH']}", TMPDIR=str(self.root),
+                         FIXTURE_ROOT=str(self.root)), capture_output=True, text=True)
+            url = self.root / "fetched"
+            return url.read_text().split("/")[5] if url.exists() else result.stderr
+
+        self.git(self.origin, "checkout", "-qb", "side")
+        self.commit(self.origin, "not on main")
+        self.git(self.origin, "tag", "v9.0.0")
+        self.git(self.origin, "checkout", "-q", "main")
+        self.assertIn("no release on main yet", fetched())
+        released = self.git(self.origin, "rev-parse", "HEAD")
+        self.git(self.origin, "tag", "v1.9.0")
+        self.git(self.origin, "tag", "-a", "v1.10.0", "-m", "release")
+        self.commit(self.origin, "not released")
+        self.git(self.origin, "tag", "v2.0.0-rc.1")
+        self.assertEqual(fetched(), released)
+
+    def test_running_the_installer_again_installs_only_where_updates_are_automatic(self):
+        self.git(self.origin, "tag", "v1.0.0")
+        self.assertEqual(self.install("--manual-updates").returncode, 0)
+        self.assertEqual(self.updates(), ["run --now"], "A new host needs its first version")
+        self.running()
+        for options in ((), ("--channel", "main"), ("--manual-updates",)):
+            result = self.install(*options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.updates(), ["run"], "Without --now it reports, and installs on request")
+        self.assertIn("Update now in Settings", result.stdout)
+        (self.data / "manual-updates").unlink()
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.updates(), ["run --now"])
+
+    def test_a_host_moves_and_changes_settings_only_between_updates(self):
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.running()
+        fork = self.root / "fork"
+        self.git(self.root, "clone", "-q", str(self.origin), str(fork))
+        seen = lambda: (self.git(self.source, "remote", "get-url", "origin"), self.settings())
+        import fcntl
+        with open(self.lock, "w") as running_update:
+            fcntl.flock(running_update, fcntl.LOCK_EX)
+            installer = subprocess.Popen(**self.prepare("--channel", "release", repo=fork), stdout=subprocess.PIPE)
+            for line in installer.stdout:
+                if "waiting for it to finish" in line:
+                    break
+            else:
+                self.fail("The installer did not wait for the running update")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                installer.wait(timeout=0.5)
+            self.assertEqual(seen(), (str(self.origin), []))
+        installer.communicate(timeout=60)
+        self.assertEqual(installer.returncode, 0)
+        self.assertEqual(seen(), (str(fork), ["follow-releases"]))
+        # It keeps updates out until both have changed: a failure before that changes neither.
+        command = self.prepare("--channel", "main", repo=self.origin)
+        script = Path(command["args"][1])
+        marker = "# An interruption here leaves"
+        self.assertEqual(script.read_text().count(marker), 1)
+        script.write_text(script.read_text().replace(
+            marker, 'flock -n "$FIXTURE_ROOT/var/lib/ai-workspace-update/lock" true || { echo held; exit 7; }\n' + marker))
+        stopped = subprocess.run(**command, capture_output=True)
+        self.assertEqual((stopped.returncode, "held" in stopped.stdout), (7, True), stopped.stderr)
+        self.assertEqual(seen(), (str(fork), ["follow-releases"]))
+
+    def test_a_new_host_can_follow_main_and_update_manually(self):
+        result = self.install("--channel", "main", "--manual-updates")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.settings(), ["manual-updates"])
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "HEAD"))
+        self.assertNotEqual(self.install("--channel", "nightly").returncode, 0)
+
+    def test_a_new_host_without_a_release_stops_with_both_ways_on(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        for words in ("--channel main", "better choice for a fork", "git fetch upstream --tags", "git push origin --tags"):
+            self.assertIn(words, result.stderr)
+        self.assertEqual(self.settings(), [])
+        self.assertFalse((self.config / "app.env").exists())
+        # Following that advice is still a first install.
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.assertTrue((self.config / "app.env").exists())
+
+    def test_an_existing_host_keeps_its_settings_unless_told(self):
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.running()
+        self.git(self.origin, "tag", "v1.0.0")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.settings(), [], "An existing host on main stays there")
+        self.assertEqual(self.install("--channel", "release").returncode, 0)
+        self.assertEqual(self.settings(), ["follow-releases"])
+        self.assertEqual(self.install("--manual-updates").returncode, 0)
+        self.assertEqual(self.settings(), ["follow-releases", "manual-updates"])
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.assertEqual(self.settings(), ["manual-updates"])
+
+    def test_an_explicit_repo_moves_a_host_to_a_fork(self):
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        release = self.running()
+        fork = self.root / "fork"
+        self.git(self.root, "clone", "-q", str(self.origin), str(fork))
+        result = self.install(repo=fork)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.source, "remote", "get-url", "origin"), str(fork))
+        self.assertIn(f"now follows {fork} instead of {self.origin}", result.stdout)
+        # One it cannot read changes nothing, and a private one gets the key to add.
+        missing = self.install(repo=self.root / "missing")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("Could not read main", missing.stderr)
+        private = self.install(repo="git@github.invalid:owner/fork.git")
+        self.assertEqual(private.returncode, 1)
+        self.assertIn("ssh-ed25519 AAAAhost", private.stderr)
+        self.assertIn("one repository only", private.stderr)
+        self.assertEqual(self.git(self.source, "remote", "get-url", "origin"), str(fork))
+        # An updater from before this could go back to an older main, so it must update first.
+        (release / "deploy/update.sh").write_text("# follows main\n")
+        old = self.install()
+        self.assertEqual(old.returncode, 1)
+        self.assertIn("Update it first", old.stderr)
+        self.assertEqual(self.git(self.source, "remote", "get-url", "origin"), str(fork))
+
+    def test_the_spelling_of_an_address_is_not_a_move(self):
+        self.assertEqual(self.install("--channel", "main").returncode, 0)
+        self.running()
+        for recorded in ("https://github.com/Owner/Repo.git", "git@github.com:owner/repo.git"):
+            self.git(self.source, "remote", "set-url", "origin", recorded)
+            for given in ("https://github.com/owner/repo", "https://x@github.com/owner/repo/",
+                          "git@github.com:owner/repo.git", "ssh://git@github.com/owner/repo",
+                          "ssh://git@github.com:22/owner/repo.git"):
+                result = self.install(repo=given)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("now follows", result.stdout)
+                self.assertEqual(self.git(self.source, "remote", "get-url", "origin"), recorded)
 
 
 if __name__ == "__main__":

@@ -108,24 +108,133 @@ export function normalizeRemote(remote: string) {
   return `${host}/${path.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "")}`.toLowerCase();
 }
 
+/** Runs Git in the host checkout, without throwing when it fails. */
+export type Git = (
+  args: string[],
+) => Promise<{ code: number; stdout: string; stderr: string }>;
+async function gitOutput(git: Git, args: string[]) {
+  const r = await git(args);
+  if (r.code)
+    throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
+  return r.stdout.trim();
+}
+
+// The origin's release tags live in refs of their own, so the owner's tags in
+// this checkout are never touched, and tags deleted at the origin go too.
+const releaseRefs = "refs/workbench/releases";
+const releaseTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+/** The tags that name releases, vMAJOR.MINOR.PATCH without a suffix, newest first. */
+export function releaseTags(tags: string[]) {
+  const parts = (tag: string) => releaseTag.exec(tag)!.slice(1).map(Number);
+  return tags
+    .filter((tag) => releaseTag.test(tag))
+    .sort((a, b) => {
+      const [x, y] = [parts(a), parts(b)];
+      return y[0] - x[0] || y[1] - x[1] || y[2] - x[2];
+    });
+}
+const releaseRefNames = async (git: Git, ...filter: string[]) =>
+  releaseTags(
+    (
+      await gitOutput(git, [
+        "for-each-ref",
+        "--format=%(refname:lstrip=3)",
+        ...filter,
+        releaseRefs,
+      ])
+    ).split("\n"),
+  );
+/** What the checkout runs: its revision, and the release that tags it. */
+export async function runningCheckout(git: Git) {
+  return {
+    revision: await gitOutput(git, ["rev-parse", "HEAD"]),
+    version: (await releaseRefNames(git, "--points-at=HEAD"))[0] as
+      string | undefined,
+  };
+}
+
+const remoteMain = "refs/remotes/origin/main";
+/** Fetches the origin and compares the checkout with its main or newest release. */
+export async function inspectCheckout(
+  git: Git,
+  releases: boolean,
+  launcherFiles: string[],
+): Promise<HostCheckout> {
+  const out = (...args: string[]) => gitOutput(git, args);
+  const ancestor = async (a: string, b: string) =>
+    (await git(["merge-base", "--is-ancestor", a, b])).code === 0;
+  await out(
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    ...(releases ? ["--prune"] : []),
+    "origin",
+    `+refs/heads/main:${remoteMain}`,
+    ...(releases ? [`+refs/tags/v*:${releaseRefs}/v*`] : []),
+  );
+  const head = await out("rev-parse", "HEAD");
+  let remote = await out("rev-parse", remoteMain);
+  let release: string | undefined;
+  if (releases) {
+    for (const tag of await releaseRefNames(git)) {
+      const commit = await git([
+        "rev-parse",
+        "--quiet",
+        "--verify",
+        `${releaseRefs}/${tag}^{commit}`,
+      ]);
+      const revision = commit.stdout.trim();
+      if (commit.code || !(await ancestor(revision, remoteMain))) continue;
+      [release, remote] = [tag, revision];
+      break;
+    }
+    if (!release) remote = head;
+  }
+  return {
+    releases,
+    ...(release && { release }),
+    branch: await out("branch", "--show-current"),
+    dirty: !!(await out("status", "--porcelain", "--untracked-files=no")),
+    head,
+    remote,
+    behind: await ancestor(head, remote),
+    ahead: await ancestor(remote, head),
+    changed:
+      head === remote
+        ? []
+        : (await out("diff", "--name-only", head, remote))
+            .split("\n")
+            .filter(Boolean),
+    launcherFiles,
+  };
+}
+
 export interface HostCheckout {
+  /** It follows release tags rather than main. */
+  releases: boolean;
+  /** The newest release's tag, when there is one. */
+  release?: string;
   branch: string;
   /** Tracked files differ from HEAD. */
   dirty: boolean;
   head: string;
+  /** The commit to run: the remote main's, or the newest release's. */
   remote: string;
-  /** HEAD is an ancestor of the remote main. */
+  /** HEAD is an ancestor of it. */
   behind: boolean;
-  /** The remote main is an ancestor of HEAD. */
+  /** It is an ancestor of HEAD. */
   ahead: boolean;
-  /** Paths changed between HEAD and the remote main. */
+  /** Paths changed between HEAD and it. */
   changed: string[];
   /** Paths the running launcher itself loads. */
   launcherFiles: string[];
 }
 export type HostUpdatePlan =
   | { action: "current" }
+  /** The checkout needs attention before it can update. */
   | { action: "skip"; reason: string }
+  /** Nothing it can move to exists yet. */
+  | { action: "wait"; reason: string }
   | {
       action: "update";
       install: boolean;
@@ -135,14 +244,36 @@ export type HostUpdatePlan =
 const runtimePath =
   /^(?:server|shared|web|scripts)\/|^(?:package(?:-lock)?\.json|index\.html|vite\.config\.ts|tsconfig\.json)$/;
 export function hostUpdatePlan(c: HostCheckout): HostUpdatePlan {
-  if (c.head === c.remote || c.ahead) return { action: "current" };
-  if (c.branch !== "main")
+  const running = c.head.slice(0, 7);
+  if (c.releases && !c.release)
+    return {
+      action: "wait",
+      reason: `No release to install: the repository has no vMAJOR.MINOR.PATCH tag on its main, so the workbench stays on ${running}. To follow main instead, change Follow in Settings → System. In a fork this is normal: GitHub copies and syncs branches, not tags. To copy them, in a clone of the fork that has the original repository as the remote 'upstream': git fetch upstream --tags && git push origin --tags`,
+    };
+  if (c.head === c.remote) return { action: "current" };
+  // Data migrated by newer code refuses older code, so nothing goes back.
+  if (c.ahead)
+    return c.releases
+      ? {
+          action: "wait",
+          reason: `The running revision ${running} is newer than the latest release, ${c.release}, and updates never go back. The workbench waits for a release that contains it. In a fork with its own commits, that is a release you tag there; or follow main in Settings → System.`,
+        }
+      : { action: "current" };
+  // A checkout of a tag has no branch, and moves to the next tag as it is.
+  if (c.branch !== "main" && !(c.releases && !c.branch))
     return {
       action: "skip",
-      reason: `the host checkout is on ${c.branch || "a detached HEAD"}, not main`,
+      reason: c.branch
+        ? `the host checkout is on ${c.branch}, not main`
+        : "the host checkout is on a detached HEAD, not main; run git switch main there",
     };
   if (c.dirty)
     return { action: "skip", reason: "the host checkout has local changes" };
+  if (!c.behind && c.releases)
+    return {
+      action: "wait",
+      reason: `The latest release, ${c.release}, does not contain the running revision ${running}, and updates never go back. The workbench waits for a release that does. In a fork with its own commits, the original repository's releases never will: tag your own there, or follow main in Settings → System.`,
+    };
   if (!c.behind)
     return {
       action: "skip",
@@ -157,7 +288,14 @@ export function hostUpdatePlan(c: HostCheckout): HostUpdatePlan {
 }
 
 export interface HostNotice {
-  status: "updated" | "skipped" | "failed";
+  status:
+    | "running"
+    | "current"
+    | "updated"
+    | "skipped"
+    | "failed"
+    | "available"
+    | "waiting";
   revision: string;
   message: string;
   at: string;
