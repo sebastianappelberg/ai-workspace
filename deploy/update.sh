@@ -278,14 +278,14 @@ failed() { # message step [output file]: nothing switched yet, so the running re
 source "$release/deploy/versions.env"
 # shellcheck source=deploy/lib.sh
 source "$release/deploy/lib.sh"
-previous_node=$(readlink /opt/node 2>/dev/null || true)
+previous_node=$(readlink /opt/ai-workspace/node 2>/dev/null || true)
 install_node "$NODE_VERSION" || failed "Node.js $NODE_VERSION could not be installed." host
 chown -R workspace:workspace "$release"
 notice running "$revision" "Building and testing $name…"
 # shellcheck disable=SC2016 # $1 expands in the inner shell.
-if ! runuser -u workspace -- sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
+if ! runuser -u workspace -- env "PATH=$tools_path" sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && npm test' sh "$release" > "$state/build.log" 2>&1; then
     tail -40 "$state/build.log" >&2
-    [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
+    [[ -z $previous_node ]] || use_node "$previous_node"
     failed "Its build or tests failed (see $state/build.log)." test "$state/build.log"
 fi
 chown -R root:root "$release"
@@ -311,12 +311,11 @@ previous=$current
 switch() {
     ln -sfn "$1" /opt/ai-workspace/current.next
     mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
-    install -m 0644 "$1/deploy/ai-workspace.service" "$1/deploy/ai-workspace-worker.service" \
-        "$1/deploy/caddy.service" "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer" \
-        /etc/systemd/system/
+    install_units "$1/deploy/ai-workspace.service" "$1/deploy/ai-workspace-worker.service" \
+        "$1/deploy/caddy.service" "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer"
     # A release from before the operations runner has no unit, and no routes for it.
     if [[ -f $1/deploy/ai-workspace-runner.service ]]; then
-        install -m 0644 "$1/deploy/ai-workspace-runner.service" /etc/systemd/system/
+        install_units "$1/deploy/ai-workspace-runner.service"
     else
         systemctl disable --quiet ai-workspace-runner 2>/dev/null || true
         rm -f /etc/systemd/system/ai-workspace-runner.service
@@ -345,7 +344,7 @@ if ! healthy; then
     cat "$state/start.log" >&2
     if [[ -n $previous ]]; then
         switch "$previous"
-        [[ -z $previous_node ]] || { ln -sfn "$previous_node" /opt/node.next && mv -Tf /opt/node.next /opt/node; }
+        [[ -z $previous_node ]] || use_node "$previous_node"
         # The new code never became ready, so nothing wrote to the migrated data since its copy.
         if (( $(data_version) > version_before )) && [[ -f $database.pre-v$version_before ]]; then
             rm -f "$database-wal" "$database-shm"
@@ -381,7 +380,8 @@ done
 { docker image ls --format '{{.Tag}}' workspace-agent 2>/dev/null || true; } | { grep -E '^[0-9]{8}T[0-9]{6}Z$' || true; } | while read -r tag; do
     docker image rm "workspace-agent:$tag" >/dev/null || true
 done
-for dir in /opt/node-v*; do
-    [[ $dir == "$(readlink /opt/node)" || $dir == "$previous_node" ]] || rm -rf "$dir"
+# Only the workbench's own directory: any Node.js elsewhere is the host's.
+for dir in "$tools_dir"/node-v* "$tools_dir"/.download.*; do
+    [[ $dir == "$(readlink /opt/ai-workspace/node)" || $dir == "$previous_node" ]] || rm -rf "$dir"
 done
 log "Running $name ($release_id)."

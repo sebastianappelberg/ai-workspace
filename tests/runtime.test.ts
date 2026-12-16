@@ -2581,15 +2581,20 @@ test("unused engine images and their CLI copies are removed", async () => {
     "volume rm workbench-engine-cli-cccccccccccc",
   ]);
 });
-test("the default builder's cache is capped only when buildx is installed", async () => {
+test("the default builder's cache is capped with buildx, unless that is off", async () => {
   using rootDir = mkdtempDisposableSync(
     resolve(tmpdir(), "workbench-prune-builder-"),
   );
   const root = rootDir.path;
-  for (const buildx of [true, false]) {
+  for (const [buildx, buildCacheLimit, expected] of [
+    [true, undefined, "2GB"],
+    [true, "20GB", "20GB"],
+    [true, "off", undefined],
+    [false, undefined, undefined],
+  ] as const) {
     const calls: string[] = [];
     const r = new Runtime(
-      { root, repositoryRoot: root, image: "agent" },
+      { root, repositoryRoot: root, image: "agent", buildCacheLimit },
       async (cmd, args, options) => {
         if (cmd !== "docker") return command(cmd, args, options);
         calls.push(args.join(" "));
@@ -2601,7 +2606,7 @@ test("the default builder's cache is capped only when buildx is installed", asyn
     await r.pruneImages();
     assert.deepEqual(
       calls.filter((c) => c.startsWith("builder ")),
-      buildx ? ["builder prune --force --keep-storage 2GB"] : [],
+      expected ? [`builder prune --force --keep-storage ${expected}`] : [],
     );
   }
 });
@@ -2636,12 +2641,14 @@ test("archived projects' caches are released; other projects' caches stay", asyn
   assert.ok(removed.every((v) => v.startsWith("workbench-cache-project-1-")));
   assert.ok(![...docker.volumes].some((v) => v.includes("project-1")));
   assert.ok(docker.volumes.has("workbench-cache-project-2-npm"));
-  // The volumes carry the project they belong to.
+  // The volumes carry the project they belong to, and the installation, by
+  // which deploy/uninstall.sh tells them from others' volumes.
   assert.ok(
     docker.calls.some(
       (a) =>
         a[1] === "create" &&
         a.includes("workbench.cache=project-2") &&
+        a.some((arg) => /^workbench\.installation=[0-9a-f]{12}$/.test(arg)) &&
         a.at(-1) === "workbench-cache-project-2-npm",
     ),
   );

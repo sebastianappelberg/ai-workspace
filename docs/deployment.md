@@ -4,7 +4,7 @@ Deploy privately for one owner on one Docker host. The application runs as an un
 
 ## Launch
 
-One command on your machine creates everything on Hetzner Cloud with Cloudflare DNS; everything after that happens in the browser.
+One command on your machine creates everything on Hetzner Cloud with Cloudflare DNS; everything after that happens in the browser. For a server you already have, see [below](#on-a-server-you-have).
 
 ```sh
 python3 scripts/launch.py up --domain example.com
@@ -14,7 +14,7 @@ It asks for a Hetzner Cloud token (read & write) and a Cloudflare API token with
 
 1. uploads your SSH public key (`--ssh-key`, default `~/.ssh/id_ed25519.pub`) and creates a cloud firewall that admits only SSH, HTTP and HTTPS;
 2. creates an Ubuntu 24.04 server (`--type cx33`, `--location fsn1`) with Hetzner's daily backups switched on;
-3. points `work.example.com` and `*.preview.example.com` at it (`--app`, `--preview`), unproxied; it reuses records that already point there, refuses to take over ones that point elsewhere, and records only the ones it created;
+3. points `work.example.com` and `*.preview.example.com` at it (`--app`, `--preview`, as labels below `--domain` or as whole [hostnames](#hostnames)), unproxied; it reuses records that already point there, refuses to take over ones that point elsewhere or are proxied, and records only the ones it created;
 4. when the repository is private, gives the server its own read-only deploy key (through `gh` when it is signed in, otherwise it shows the key to add);
 5. runs `deploy/install.sh` over SSH (installing the latest release, unless you add `--channel main`; `--manual-updates` makes later ones wait for you), handing it the DNS token on its input rather than a command line, and opens `https://work.example.com/setup` with the setup code.
 
@@ -48,9 +48,41 @@ Cleanup progress is saved after each resource. A provider failure does not stop 
 
 Teardown covers launcher-owned resources. Your domain, provider accounts/API tokens, separately created snapshots, and the GitHub sign-in app created during browser setup remain under your control.
 
-### Any other host
+## On a server you have
 
-On any Debian, Ubuntu or Raspberry Pi OS host (amd64 or arm64) with systemd, public ports 80 and 443 (forwarded, for a home network) and DNS records for the app host and `*.` the preview host, run the installer yourself:
+The installer runs on Debian, Ubuntu or Raspberry Pi OS (amd64 or arm64) with systemd, new or already running other things. It keeps what is there: an existing Docker is not upgraded, reconfigured or restarted, an existing firewall only gains rules (ufw) or stays untouched (others), and your own Node.js and GitHub CLI stay as they are. What it cannot leave alone it reports first, before it changes anything.
+
+It needs:
+
+- root, or a user with passwordless `sudo`;
+- TCP ports 80 and 443 for the workbench alone, reachable from the internet (forwarded, for a home network). It runs its own Caddy and cannot share these ports with another web server yet;
+- TCP ports 3000, 3002 and 3081 free on the server;
+- 10 GB of free disk for the install and 30 GB or more for projects, also where Docker keeps its data; 4 CPUs and 8 GB of memory are recommended. A Raspberry Pi should boot from an SSD;
+- the user and group names `workspace`, `workspace-worker`, `workspace-runner` and `caddy` unused: the installer makes these accounts itself, and one of them controls the server through Docker. It accepts existing ones only from an installation it recorded, or from a finished one of an earlier version;
+- two [hostnames](#hostnames) in a domain whose DNS is at Cloudflare.
+
+**Only a person can do these**, each with the command that verifies it:
+
+| Step | Verify |
+| --- | --- |
+| Create a Cloudflare API token at <https://dash.cloudflare.com/profile/api-tokens> with **Zone → Zone → Read** and **Zone → DNS → Edit**, for that zone only, and put it in `CLOUDFLARE_API_TOKEN` | `curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify` |
+| Only without `launch.py install`: add the two DNS records, with the proxy off | `getent ahosts ai.example.com; getent ahosts test.preview.ai.example.com` |
+| Forward ports 80 and 443, or open them in the provider's firewall, if there is one in front of the server | from another machine, once it runs: `nc -zvw5 ai.example.com 443` |
+| [Setup in the browser](#setup-in-the-browser) | `curl -fsS https://ai.example.com/api/health`, then sign in |
+
+### Install from your computer
+
+```sh
+python3 scripts/launch.py install --host root@203.0.113.5 \
+  --app ai.example.com --preview preview.ai.example.com --check    # only checks
+python3 scripts/launch.py install --host root@203.0.113.5 \
+  --app ai.example.com --preview preview.ai.example.com
+python3 scripts/launch.py status --app ai.example.com              # verify
+```
+
+`--host` is any SSH destination, including a name from `~/.ssh/config`; the launcher uses your own SSH configuration and known hosts, or `--ssh-key`. It runs the [checks](#checks), creates the two DNS records when `CLOUDFLARE_API_TOKEN` is set (it refuses to go on while any record of these names points elsewhere or is proxied; `--check` says so too), gives a private repository its deploy key, installs, and then tests from your computer that ports 80 and 443 can be reached and that the worker's internal gateway does not answer. Like `up`, it keeps a receipt, can be rerun after an interruption, and takes `--repo`, `--channel` and `--manual-updates`. It installs the repository of your checkout's origin, so in a [fork](#forks) without release tags add `--channel main`.
+
+### Install on the server itself
 
 ```sh
 repo=sebastianappelberg/ai-workspace
@@ -61,14 +93,95 @@ tag=$(git -C "$clone" tag --merged refs/heads/main --sort=-version:refname |
 echo "Latest release: ${tag:?This repository has no release on main yet}"
 commit=$(git -C "$clone" rev-parse "refs/tags/$tag^{commit}")
 curl -fsSL "https://raw.githubusercontent.com/$repo/${commit:?}/deploy/install.sh" | \
-  sudo bash -s -- --app work.example.com --preview preview.example.com --repo "https://github.com/$repo"
+  sudo --preserve-env=CLOUDFLARE_API_TOKEN bash -s -- --check \
+  --app ai.example.com --preview preview.ai.example.com --repo "https://github.com/$repo"
 ```
 
-This installs the latest release and keeps following releases. The clone, which holds history without file contents, is there to ignore tags that are not on `main`, as the updater does; delete it afterwards. To follow `main`, as a [fork](#forks) usually should, skip it, use `main` in place of `$commit` and add `--channel main`. `--manual-updates` makes later updates wait for Update now.
+That only checks; run the last command again without `--check` to install. It installs the latest release and keeps following releases. The clone, which holds history without file contents, is there to ignore tags that are not on `main`, as the updater does; delete it afterwards. To follow `main`, as a [fork](#forks) usually should, skip it, use `main` in place of `$commit` and add `--channel main`. `--manual-updates` makes later updates wait for Update now.
 
-From a checkout, `sudo bash deploy/install.sh --app … --preview …` uses its origin. For a private repository give the SSH URL (`git@github.com:OWNER/REPO.git`); the installer prints a deploy key to add read-only, and `sudo bash deploy/install.sh deploy-key` prints it again. A Raspberry Pi needs 8 GB or more and should boot from an SSD.
+From a checkout, `sudo bash deploy/install.sh --app … --preview …` uses its origin. For a private repository give the SSH URL (`git@github.com:OWNER/REPO.git`); the installer prints a deploy key to add read-only, and `sudo bash deploy/install.sh deploy-key` prints it again.
 
-The installer verifies and installs the pinned Node.js and GitHub CLI releases (`deploy/versions.env`), builds Caddy with its Cloudflare DNS module from source in a pinned Go container, creates the service accounts, writes `/etc/ai-workspace/{app,worker,caddy}.env`, builds the first agent image, enables unattended security upgrades with a nightly reboot window and the update timer, and deploys the latest release (or `main`). Running it again keeps existing configuration and data; `--channel` and `--manual-updates` then change those settings only when given, and a different `--repo` [moves the host](#forks). It also installs a newer version, except where updates are manual: there it only reports one. It waits for an update that is running.
+Running the installer again keeps existing configuration and data; `--channel` and `--manual-updates` then change those settings only when given, and a different `--repo` [moves the host](#forks). It also installs a newer version, except where updates are manual: there it only reports one. It waits for an update that is running.
+
+### Checks
+
+`--check` changes nothing. The install runs the same checks first and stops before its first change if one fails. Each line starts with one of:
+
+- `OK`.
+- `WARN`: worth knowing; the install goes ahead.
+- `WILL CHANGE`: what the install would change on this server.
+- `NEEDS SETUP`: stops the install. The lines below it give the fix and how to verify it. `[person]` marks what a command cannot do, and what is yours to decide: where something that is not the workbench's is in the way, such as an account, a directory or a program on one of its ports, the checks say what they found and which choices you have, and print no command that removes or stops it. `look:` gives commands that only read.
+
+Exit status 0 means ready, 1 means something needs setup and 2 means wrong usage.
+
+| Option | Use it when |
+| --- | --- |
+| `--no-auto-reboot` | **other things run on this server.** Security updates still install themselves, but without it the server also reboots at 04:30 whenever one needs that. Settings of your own for unattended upgrades always win. |
+| `--public-ip ADDRESS` | the server itself has only private addresses (cloud NAT, home network), so the DNS check cannot recognize its public one. Repeat it for IPv6. `launch.py install` gives it by itself where it can. |
+| `--no-firewall` | you look after the firewall yourself, or want none. The installer then neither looks at it nor changes it. If one filters the server, let in TCP 80 and 443 and, from `172.16.0.0/12`, TCP 3081. |
+
+`--no-firewall` is remembered for later runs. To undo it: `sudo sed -i '/^no-firewall$/d' /var/lib/ai-workspace-update/installed`.
+
+A check that gets no answer, because a command failed, also stops the install, with a line that starts with "couldn't check" and names the command.
+
+**Firewall.** With ufw active, the installer adds rules for 80, 443 and, from `172.16.0.0/12` only, 3081. With no firewall at all, it turns ufw on, after allowing every port SSH answers on and every other port a program listens on at that moment. With firewalld it prints the commands to run, for the zone of every interface that has the default route or a public address; with another packet filter it prints the rules to add.
+
+Rules of yours that deny, reject or drop something stay as they are: the checks list them word for word, since they cannot tell whether one of them blocks the workbench. If ufw is off and has such rules saved, it stays off, because turning it on would apply them and one may be about SSH; the server then stays without a firewall, as before. ufw keeps one rule per port and source, so where you have one for a port the workbench needs, the installer adds none of its own, which would replace yours. A `WARN` says so in both cases, and what it means for the server.
+
+Whether the ports work is tested instead. At its end the installer calls the worker from a container on a network made as session networks are. If that fails, it exits with an error, says the likely cause and lists those rules again; once it is solved, run it again. Ports 80 and 443 cannot be tested from the server itself: `launch.py install` tests them from your computer and fails in the same way, and the installer on its own prints the command to run from another machine.
+
+Port 3081 is the worker's internal gateway, which session containers call. It does not depend on the firewall: the worker hangs up on every peer except the server itself and the ranges in `WORKER_PEERS`, which its service sets to `172.16.0.0/12`, before it reads anything. Machines of a private network in that range, such as the default network at AWS (`172.31.0.0/16`), can connect, and need a token as containers do. To check it from another machine: `curl http://ai.example.com:3081` must fail.
+
+**Docker networks.** Session containers must get addresses within `172.16.0.0/12`, and Docker's defaults also hand out `192.168.x.x`. On a Docker that was there before, the checks print the setting to add to `/etc/docker/daemon.json`. They look at what Docker runs with and at what that file sets for its next restart. A Docker that is not running is never asked anything, since that could start it: start it first. The setting takes a Docker restart, so you choose the moment: unless `live-restore` is on, it stops your other containers, and those without a restart policy stay stopped. New networks of every program on that Docker then come from the same range.
+
+**Build cache.** The worker keeps Docker's build cache under 2 GB (`BUILD_CACHE_LIMIT` in `/etc/ai-workspace/worker.env`, a size such as `5GB` or `off`). Docker cannot limit that to one program's builds, so it is `off` on a Docker that was there before the workbench; prune it yourself with `docker builder prune`.
+
+### What the installer adds
+
+Docker (`docker.io`) and packages such as `sqlite3` and `unattended-upgrades` only if missing, the pinned Node.js and GitHub CLI releases (`deploy/versions.env`) under `/opt/ai-workspace` for the workbench alone, Caddy with its Cloudflare DNS module built from source in a pinned Go container, the service accounts, `/etc/ai-workspace/{app,worker,runner,caddy}.env`, the systemd services and the update timer, and the first agent image. It records its changes to the server in `/var/lib/ai-workspace-update/installed`, which [removal](#remove-it-from-a-server-that-stays) follows.
+
+### Hostnames
+
+The workbench needs two names: one for the application and one below which every preview gets its own, such as `ai.example.com` and `preview.ai.example.com`. `--app` and `--preview` take whole hostnames; in `launch.py` a single label such as `work` is completed with `--domain`.
+
+- **Whole hostnames only.** The workbench cannot live under a path such as `example.com/ai`.
+- **DNS only at Cloudflare** (grey cloud) for both `ai.example.com` and `*.preview.ai.example.com`. Cloudflare's proxy has no certificate for names that deep, and the checks refuse it.
+- **Not a domain whose other sites set domain-wide cookies.** A preview runs code written by agents, and the browser sends it every cookie set for a parent domain. If `shop.example.com` sets its login for `.example.com`, previews below `example.com` receive it. Use a separate domain for `--preview` then. The workbench's own cookies are bound to their exact host ([details](#authentication-and-networking)).
+- The application's name must not lie below the preview name.
+
+### Moving to another hostname
+
+The installer does not rename an installation. Do this while no agent turn is running:
+
+1. **[person]** Add DNS-only records for the new names: `NEW_APP` and `*.NEW_PREVIEW`. Verify: `getent ahosts NEW_APP; getent ahosts test.NEW_PREVIEW`. If they are in another Cloudflare zone, the token needs that zone too: put one that covers it in `CLOUDFLARE_API_TOKEN` in `/etc/ai-workspace/caddy.env`.
+2. **[person]** On GitHub, under Settings → Developer settings → GitHub Apps, open the workbench's sign-in app and change its Callback URL to `https://NEW_APP/auth/callback`, and its Homepage URL. Signing in at the new address verifies it.
+3. On the server:
+
+   ```sh
+   app=ai.example.org preview=preview.ai.example.org
+   sudo sed -i "s#^APP_ORIGIN=.*#APP_ORIGIN=https://$app#; s#^PREVIEW_ORIGIN=.*#PREVIEW_ORIGIN=https://$preview#" /etc/ai-workspace/app.env
+   sudo sed -i "s#^APP_HOST=.*#APP_HOST=$app#; s#^PREVIEW_HOST=.*#PREVIEW_HOST=$preview#" /etc/ai-workspace/caddy.env
+   sudo sed -i "s#^RUNNER_APP_ORIGIN=.*#RUNNER_APP_ORIGIN=https://$app#" /etc/ai-workspace/runner.env
+   sudo systemctl restart ai-workspace ai-workspace-runner caddy
+   curl -fsS "https://$app/api/health"    # verify; the certificate can take a minute
+   ```
+4. **[person]** Sign in at the new address and turn push notifications on again on each device. Passkeys are bound to the old name, so if you use them, [reset them](#authentication-and-networking) (`sudo rm /var/lib/workspace-runner/passkeys/owner.json`) and add new ones straight away in Settings.
+5. **[person]** Remove the old DNS records. Verify: `getent ahosts OLD_APP` prints nothing.
+
+A receipt made by `launch.py` keeps the old names. `down` with the old `--app` still works, and leaves the new DNS records to you; don't rerun `up` or `install` with the old names, which would recreate the old records.
+
+### Remove it from a server that stays
+
+```sh
+python3 scripts/launch.py down --app ai.example.com            # stop it
+python3 scripts/launch.py down --app ai.example.com --purge    # delete it
+```
+
+`down` stops and disables the services and session containers, then removes the DNS records and last the deploy key the launcher created. It stops at the first step that fails, and running it again goes on from there. Data, configuration and firewall rules stay, and the same `install` command resumes it. It leaves a deploy key unless it is certain that the launcher gave the server that access, and tells you so. `--purge` also deletes what the installer recorded as its own: projects, sessions, sign-ins, configuration, accounts, and its firewall and update settings, with the Docker containers, volumes and images labelled as this installation's. Both need Docker running, because only Docker can say that no container of the workbench runs any more. If it does not answer, or anything cannot be stopped or deleted, the command fails and keeps its record, the receipt, the DNS records and the deploy key. Volumes merely named `workbench-*`, as older versions made them, and directories the installer did not record are listed for you to decide. Installed packages, including Docker with its configuration, stay, as does everything that was there before; it lists what is left. If you added ufw rules since, ufw stays on. Nothing ever deletes the server.
+
+Without the launcher, on the server: `sudo bash /opt/ai-workspace/current/deploy/uninstall.sh`, with `--purge` to delete. The DNS records and the deploy key are then yours to remove.
+
+Before `--purge`, make a backup and copy it off the server: `sudo bash /opt/ai-workspace/current/deploy/backup.sh /root/ai-workspace-backup.tar.gz`. It stops and includes every Docker container and volume whose name starts with `workbench-`, also ones that are not the workbench's.
 
 ## Setup in the browser
 
@@ -97,9 +210,9 @@ To set the owner up again, delete `owner.json` and restart the application: it w
 Check a host's update state with `cat /opt/ai-workspace/current/.revision` (and `.version` on Releases), `sudo cat /var/lib/ai-workspace/host-update.json` and `journalctl -u ai-workspace-update -n 50`.
 
 - **Agent image and harness CLIs.** The worker checks npm for new Codex and Claude Code releases, and Google's update manifest for the Antigravity CLI, every six hours (`AGENT_IMAGE_UPDATE_HOURS`, `0` turns it off) and when its image definition changes; it replaces the image only after a candidate built and still accepts every flag the worker passes.
-- **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in the installed version's `deploy/versions.env`, each verified against its published checksum or the Go checksum database.
+- **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in the installed version's `deploy/versions.env`, each verified against its published checksum or the Go checksum database. Node.js and the GitHub CLI live in `/opt/ai-workspace/tools` and `/opt/ai-workspace/bin`. Earlier versions put them in `/opt/node*`, `/usr/bin/{node,npm,npx}` and `/usr/local/bin/gh`; updates move by themselves and never touch those again, so remove them if you like once the host runs this version.
 - **Certificates.** Caddy obtains and renews the app certificate and the preview wildcard through Cloudflare DNS.
-- **System.** Unattended upgrades install security updates and reboot at 04:30 when needed; services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources. Installing Docker's buildx plugin (`docker-buildx-plugin` or `docker-buildx`) is recommended: Docker then builds with BuildKit, and the worker keeps the build cache under 2 GB.
+- **System.** Unattended upgrades install security updates and reboot at 04:30 when needed (not with `--no-auto-reboot`); services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources. Installing Docker's buildx plugin (`docker-buildx-plugin` or `docker-buildx`) is recommended: Docker then builds with BuildKit, and the worker keeps the [build cache](#checks) under 2 GB.
 
 ### Releasing
 
@@ -137,7 +250,7 @@ An installation follows the repository it came from: the checkout's origin, or `
   sudo git -C /opt/ai-workspace/source remote get-url origin    # verify
   ```
 
-  For a private fork give the SSH address. The installer prints the host's deploy key; **a person** adds it, read-only, under the fork's Settings → Deploy keys. GitHub accepts a key on one repository only, so remove it from the old one first, then run the installer again. Nothing changes until the host can read the fork. If the fork is behind what the host runs, the host waits until it catches up.
+  For a private fork give the SSH address. The installer prints the host's deploy key; **a person** adds it, read-only, under the fork's Settings → Deploy keys. GitHub accepts a key on one repository only, so if the old one still has it, take it away there first, which ends the host's access to that repository, then run the installer again. Nothing changes until the host can read the fork. If the fork is behind what the host runs, the host waits until it catches up.
   For a server made by `scripts/launch.py`, then set `"repository"` in its receipt to the same address: `up` passes that repository to the installer each time, and would move the host back.
 - **A local checkout** moves with Git alone: see [local updates](local.md#updates).
 
@@ -157,7 +270,7 @@ The operations runner (`ai-workspace-runner`) runs under its own `workspace-runn
 
 **Passkeys.** The runner checks every passkey signature against `RUNNER_APP_ORIGIN` in `runner.env`. The install and every update write it from `APP_ORIGIN` in `app.env`, and the application has no way to change it. Passkeys are bound to that exact hostname, so moving the workbench to another hostname means adding them again. The runner keeps only their public keys, in `/var/lib/workspace-runner/passkeys/`. If every passkey is lost, reset them on the host, which the application can't do: `sudo rm /var/lib/workspace-runner/passkeys/owner.json`. Keep `journal.json`: it lists the approvals the runner used, so one can't run twice or resume after a reset. Keep `access.json` too: it holds what was narrowed or revoked of the owner's access grants. Without it, a revoked grant still in the application's records would verify again. The next passkey added in Settings is then accepted on its own, so add it straight away. Monitoring and reads carry on meanwhile. Only applying batches waits.
 
-The application uses `WORKER_URL=http://127.0.0.1:3081`. The worker uses `WORKSPACE_URL=http://127.0.0.1:3000`, `WORKER_PORT=3081`, and the same randomly generated `WORKER_TOKEN`. Session containers reach the worker's capability-authenticated tools at `host.docker.internal:3081`: Docker gives session networks addresses from `172.20.0.0/14` and the firewall admits port 3081 only from `172.16.0.0/12`. Never expose the Docker daemon.
+The application uses `WORKER_URL=http://127.0.0.1:3081`. The worker uses `WORKSPACE_URL=http://127.0.0.1:3000`, `WORKER_PORT=3081`, and the same randomly generated `WORKER_TOKEN`. Session containers reach the worker's capability-authenticated tools at `host.docker.internal:3081`: Docker gives session networks addresses from `172.20.0.0/14`, and the worker accepts connections only from the server itself and `172.16.0.0/12` (`WORKER_PEERS` in its systemd unit; comma-separated ranges in `worker.env` take precedence, and a range it cannot read stops it from starting). The firewall the installer sets up admits port 3081 from that range only as well. Never expose the Docker daemon.
 
 Application variables contain data storage, the worker gateway credential, initial model defaults and the update notice file; the owner's sign-in app lives in `owner.json`. The worker environment contains only its callback credential, runtime paths, image, subscription credential paths, and optional GitHub delivery override. Caddy's environment holds the hostnames and the zone-scoped DNS token. Session containers receive none of these infrastructure credentials. Provider credentials go only to the executing provider's home.
 

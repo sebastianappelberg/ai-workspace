@@ -16,9 +16,11 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Runtime, hash, type RuntimeState } from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
+import { restrictPeers } from "./worker-peers.ts";
 import { saveProjectData } from "./data-snapshots.ts";
 import {
   command,
+  buildCacheLimit,
   containerPidsLimit,
   credentialGeneration,
   hasCredentialReceipt,
@@ -85,6 +87,7 @@ const config: WorkerConfig = {
       ? undefined
       : Number(process.env.CONTAINER_PIDS_LIMIT),
   ),
+  buildCacheLimit: buildCacheLimit(process.env.BUILD_CACHE_LIMIT || undefined),
   codexAuthFile: process.env.CODEX_AUTH_FILE,
   claudeCredentialsFile: process.env.CLAUDE_CREDENTIALS_FILE,
   // Installations from before Antigravity keep its login beside Codex's.
@@ -259,6 +262,7 @@ http.post("/tools", async (c) => {
 });
 const server = createServer(getRequestListener(http.fetch)),
   sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+restrictPeers(server, process.env.WORKER_PEERS);
 server.on(
   "upgrade",
   workerTerminalUpgrade({

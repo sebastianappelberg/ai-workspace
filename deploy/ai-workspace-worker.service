@@ -10,9 +10,13 @@ User=workspace-worker
 Group=workspace-worker
 SupplementaryGroups=docker
 WorkingDirectory=/opt/ai-workspace/current
+# Who may connect to the gateway besides this host: Docker's networks. A
+# WORKER_PEERS in worker.env takes precedence.
+Environment=WORKER_PEERS=172.16.0.0/12
 EnvironmentFile=/etc/ai-workspace/worker.env
 Environment=HOME=/var/lib/workspace-worker
-ExecStart=/usr/bin/node --import tsx server/worker.ts
+Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/ai-workspace/bin/node --import tsx server/worker.ts
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=90

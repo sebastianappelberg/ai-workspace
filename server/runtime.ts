@@ -455,7 +455,13 @@ export class Runtime {
       // Agent containers join the session network.
       const network = this.name(id, "network");
       const found = await this.run("docker", ["network", "inspect", network]);
-      if (found.code) await this.docker(["network", "create", network]);
+      if (found.code)
+        await this.docker([
+          "network",
+          "create",
+          ...this.labelArgs(id),
+          network,
+        ]);
       return state;
     });
   }

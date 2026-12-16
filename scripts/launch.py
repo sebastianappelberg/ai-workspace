@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""Launch the AI Workspace on a new Hetzner Cloud server with Cloudflare DNS.
+"""Launch the AI Workspace on a new Hetzner Cloud server, or on one you have.
 
 Runs on your machine, never on the server: the cloud token stays here. Each
 step can be re-run; a receipt records what was created so `down` removes
 exactly that. The server receives only the zone-scoped DNS token Caddy needs
 to renew the wildcard certificate, and nothing secret goes into cloud-init.
 
-  python3 scripts/launch.py up --domain example.com
-  python3 scripts/launch.py status --domain example.com
-  python3 scripts/launch.py down --domain example.com
+  python3 scripts/launch.py up --domain example.com          a new Hetzner server
+  python3 scripts/launch.py install --host root@IP \\
+      --app ai.example.com --preview preview.ai.example.com  a server you have
+  python3 scripts/launch.py status --app ai.example.com
+  python3 scripts/launch.py down --app ai.example.com
 
-HCLOUD_TOKEN (read & write) and CLOUDFLARE_API_TOKEN (Zone → Zone → Read and
-Zone → DNS → Edit, for the domain's zone only) are read from the environment
-or asked for.
+--app and --preview take whole hostnames, or single labels below --domain.
+HCLOUD_TOKEN (read & write, only for `up`) and CLOUDFLARE_API_TOKEN (Zone →
+Zone → Read and Zone → DNS → Edit, for the domain's zone only) are read from
+the environment or asked for.
 """
 import argparse
 from contextlib import contextmanager
+import errno
 import getpass
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import shlex
@@ -194,41 +200,95 @@ class Hetzner:
         raise RuntimeError(f"Deletion of {kind}/{resource_id} did not finish; retry down")
 
 
+def address_id(address):
+    """The same for every spelling of one address."""
+    try:
+        return str(ipaddress.ip_address(address))
+    except ValueError:
+        return address
+
+
 class Cloudflare:
     """DNS: the app host and the wildcard below the preview host, unproxied."""
 
     def __init__(self, token, domain, installation=None):
+        """Takes the zone's name or any hostname inside it."""
         self.token = token
         self.installation = installation
-        zones = self.api("GET", f"/zones?name={domain}")["result"]
-        if not zones:
-            raise RuntimeError(f"The Cloudflare token cannot see a zone named {domain}")
-        self.zone = zones[0]["id"]
+        labels = domain.split(".")
+        for start in range(len(labels) - 1):  # the longest suffix that is a zone
+            name = ".".join(labels[start:])
+            zones = self.api("GET", f"/zones?name={name}")["result"]
+            if zones:
+                self.zone, self.zone_name = zones[0]["id"], name
+                return
+        raise RuntimeError(f"The Cloudflare token cannot see a zone for {domain}. It needs Zone → Zone → Read and "
+                           "Zone → DNS → Edit for the zone that holds this name")
 
     def api(self, method, path, data=None, missing_ok=False):
         return request(method, "https://api.cloudflare.com/client/v4" + path, self.token, data, missing_ok)
 
     def records(self, name, kind):
-        return self.api("GET", f"/zones/{self.zone}/dns_records?type={kind}&name={name}")["result"]
+        found = self.api("GET", f"/zones/{self.zone}/dns_records?type={kind}&name={name}").get("result")
+        if not isinstance(found, list):  # no answer is not "no records"
+            raise RuntimeError(f"Cloudflare returned no list of the {kind} records of {name}; retry")
+        return found
 
-    def upsert(self, name, kind, content, created):
+    def owns(self, record, created):
+        return record["id"] in created or bool(self.installation and record.get("comment") == f"AI Workspace {self.installation}")
+
+    def refuse_conflicts(self, name, kind, existing, addresses, created):
+        """Every record of the name that isn't ours must already lead here, or
+        some visitors would end up elsewhere."""
+        for found in existing:
+            if self.owns(found, created):
+                continue
+            if kind == "CNAME" or address_id(found["content"]) not in {address_id(a) for a in addresses}:
+                raise RuntimeError(f"{kind} {name} already points to {found['content']}. [person] Your choice: point that record here or give it up, and what the name "
+                                   "leads to now can no longer be reached by it; or choose other hostnames"
+                                   + ("" if kind == "CNAME" else f". If it is an address of the server you install on: --public-ip {found['content']}"))
+            if found.get("proxied"):
+                raise RuntimeError(f"{kind} {name} goes through Cloudflare's proxy, whose certificates do not cover the "
+                                   "previews' names. [person] In the Cloudflare dashboard, under DNS → Records, switch it to DNS only, then rerun. "
+                                   "For that name, Cloudflare's cache, firewall and attack protection then no longer apply, and everyone can "
+                                   "see the server's address. Or choose other hostnames")
+
+    def check(self, name, addresses, created):
+        """What `upsert` would refuse, and CNAME records. Changes nothing."""
+        for kind in ("A", "AAAA", "CNAME"):
+            self.refuse_conflicts(name, kind, self.records(name, kind), addresses, created)
+
+    def upsert(self, name, kind, content, created, addresses=()):
         """Returns the record's ID and whether this installation created it.
 
         A record this installation created follows its address; an existing
         one is reused only when it already points here, and is never owned.
+        `addresses` are all that the name may have. One answer decides it all,
+        so nothing that appears meanwhile is overwritten.
         """
+        existing = self.records(name, kind)
+        self.refuse_conflicts(name, kind, existing, (content, *addresses), created)
+        wanted = {address_id(a) for a in (content, *addresses)}
+        here = [r for r in existing if address_id(r["content"]) == address_id(content)]
+        for found in here:
+            if not self.owns(found, created):
+                return found["id"], False
         record = {"type": kind, "name": name, "content": content, "ttl": 60, "proxied": False,
                   "comment": "AI Workspace " + (self.installation or "(scripts/launch.py)")}
-        existing = self.records(name, kind)
-        for found in existing:
-            if found["id"] in created or (self.installation and found.get("comment") == record["comment"]):
-                self.api("PUT", f"/zones/{self.zone}/dns_records/{found['id']}", record)
-                return found["id"], True
-        for found in existing:
-            if found["content"] != content:
-                raise RuntimeError(f"{kind} {name} already points to {found['content']}; remove it or choose other hostnames")
-            return found["id"], False
+        # Ours with this address, or ours with one the server no longer has.
+        for found in here + [r for r in existing if self.owns(r, created) and address_id(r["content"]) not in wanted]:
+            self.api("PUT", f"/zones/{self.zone}/dns_records/{found['id']}", record)
+            return found["id"], True
         return self.api("POST", f"/zones/{self.zone}/dns_records", record)["result"]["id"], True
+
+    def drop_stale(self, name, addresses, created):
+        """Records of ours for addresses the server no longer has."""
+        wanted = {address_id(a) for a in addresses}
+        for kind in ("A", "AAAA"):
+            for found in self.records(name, kind):
+                if self.owns(found, created) and address_id(found["content"]) not in wanted:
+                    self.api("DELETE", f"/zones/{self.zone}/dns_records/{found['id']}", missing_ok=True)
+                    yield found["id"]
 
     def delete(self, record_ids, addresses):
         preserved = False
@@ -313,6 +373,58 @@ class Host:
         raise RuntimeError("The server did not accept SSH within five minutes")
 
 
+class ExistingHost(Host):
+    """A server its owner already reaches: their own SSH configuration and known hosts."""
+
+    def __init__(self, target, identity=None):
+        if not re.fullmatch(r"(?:ssh://)?(?:[\w.-]+@)?[\w.:\[\]%]+[\w.:\[\]%-]*/?", target):
+            raise RuntimeError(f"--host {target} is not an SSH destination such as root@203.0.113.5 or a name from ~/.ssh/config")
+        self.base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        if identity:
+            self.base += ["-i", identity]
+        self.target = target
+        self.sudo = False
+
+    def run(self, command, stdin=None, capture=False, check=True):
+        if self.sudo:
+            command = "sudo -n bash -c " + shlex.quote(command)
+        return super().run(command, stdin=stdin, capture=capture, check=check)
+
+    def connect(self):
+        """Becomes root there, and returns the machine's own identity."""
+        self.sudo = False
+        result = self.run("id -u", capture=True, check=False)
+        if result.returncode:
+            reason = (result.stderr.strip().splitlines() or ["no answer"])[-1]
+            raise RuntimeError(f"Cannot connect: ssh {self.target}: {reason}\n"
+                               f"[person] Run ssh {self.target} once in a terminal: check the server's fingerprint when it asks, "
+                               "and load a key that has a passphrase with ssh-add.\n"
+                               f"Verify: ssh -o BatchMode=yes {self.target} true")
+        if result.stdout.strip() != "0":
+            self.sudo = True
+            if self.run("true", capture=True, check=False).returncode:
+                raise RuntimeError(f"{self.target} is neither root nor allowed to use sudo without a password. "
+                                   "Give --host root@ADDRESS, or a user with passwordless sudo")
+        return self.run("cat /etc/machine-id", capture=True).stdout.strip()
+
+    def exists(self, path):
+        """Asks for a word, since a failed connection or sudo has an exit status too."""
+        answer = self.run(f"if test -e {shlex.quote(path)}; then echo yes; else echo no; fi", capture=True, check=False).stdout.strip()
+        if answer not in ("yes", "no"):
+            raise RuntimeError(f"{self.target} did not answer whether {path} exists; rerun the same command")
+        return answer == "yes"
+
+    def addresses(self):
+        """The public addresses the SSH destination stands for."""
+        config = subprocess.run([*self.base, "-G", self.target], check=True, capture_output=True, text=True).stdout
+        name = next((line.split(" ", 1)[1] for line in config.splitlines() if line.startswith("hostname ")), "")
+        try:
+            found = {entry[4][0] for entry in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
+        except OSError:
+            found = set()
+        return sorted((a for a in found if ipaddress.ip_address(a.split("%")[0]).is_global), key=lambda a: (":" in a, a))
+
+
 @contextmanager
 def receipt_lock(path):
     """OS locks release on crashes, including on Windows; the file is not a flag."""
@@ -351,12 +463,43 @@ def hostname(value):
     return value
 
 
+def full_hostname(args, option):
+    """--app or --preview: a whole hostname, or a single label below --domain."""
+    value = hostname(getattr(args, option))
+    domain = hostname(args.domain) if getattr(args, "domain", None) else None
+    if domain and "." not in domain:
+        raise RuntimeError("Give a domain with --domain, e.g. example.com")
+    if "." not in value:
+        if not domain:
+            raise RuntimeError(f"Give the whole hostname with --{option}, or --domain for the label {value}")
+        return hostname(f"{value}.{domain}")
+    if domain and not value.endswith("." + domain):
+        raise RuntimeError(f"--{option} {value} is not inside {domain}. Give its whole hostname, or a single label")
+    return value
+
+
+def hostnames(args):
+    app_host, preview_host = full_hostname(args, "app"), full_hostname(args, "preview")
+    if app_host == preview_host:
+        raise RuntimeError("Give distinct --app and --preview hostnames")
+    if app_host.endswith("." + preview_host):
+        raise RuntimeError(f"{app_host} lies under {preview_host}, where every name belongs to a preview. "
+                           "Choose an --app outside it, e.g. ai.example.com with --preview preview.ai.example.com")
+    return app_host, preview_host
+
+
+def require_zone(cloudflare, *hosts):
+    for host in hosts:
+        if host != cloudflare.zone_name and not host.endswith("." + cloudflare.zone_name):
+            raise RuntimeError(f"{host} is not in the Cloudflare zone {cloudflare.zone_name}; both hostnames must be in one zone")
+
+
 def receipt_path(args):
     if getattr(args, "receipt", None):
         return Path(args.receipt).expanduser().resolve()
-    if not getattr(args, "domain", None):
-        raise RuntimeError("Give --domain or --receipt")
-    host = hostname(f"{args.app}.{hostname(args.domain)}")
+    if not getattr(args, "domain", None) and "." not in args.app:
+        raise RuntimeError("Give --domain, the whole hostname with --app, or --receipt")
+    host = full_hostname(args, "app")
     return Path.home() / ".config" / "ai-workspace" / f"{host}.json"
 
 
@@ -407,59 +550,53 @@ def ensure_resource(path, receipt, field, find, create):
     save(path, receipt)
 
 
-def install_command(app_host, preview_host, repository, args):
-    """The uploaded installer's command line, from the options of `up`.
+def install_command(app_host, preview_host, repository, args, check=False, dns_ready=False):
+    """The uploaded installer's command line, from the options of `up` and `install`.
 
     An option the owner left out is not passed: the installer has the defaults
-    for a new host, and repeating `up` keeps an existing host's settings.
+    for a new host, and repeating the command keeps an existing host's settings.
     """
-    command = ["bash", "/root/ai-workspace-install.sh",
+    # A check leaves nothing behind, so it takes the script from its input.
+    command = ["bash", *(["-s", "--", "--check"] if check else ["/root/ai-workspace-install.sh"]),
                "--app", app_host, "--preview", preview_host, "--repo", repository]
     if getattr(args, "channel", None):
         command += ["--channel", args.channel]
     if getattr(args, "manual_updates", False):
         command += ["--manual-updates"]
+    for address in getattr(args, "public_ip", None) or []:
+        command += ["--public-ip", address]
+    for option in ("no_firewall", "no_auto_reboot"):
+        if getattr(args, option, False):
+            command += ["--" + option.replace("_", "-")]
+    if dns_ready:  # known from Cloudflare itself; a resolver may still have old answers
+        command += ["--skip-dns-check"]
     return shlex.join(command)
 
 
-def up(args):
-    path = receipt_path(args)
-    with receipt_lock(path):
-        receipt = load_receipt(path)
-        if not receipt and path.with_suffix(".removed.json").exists() and path.with_suffix(".known_hosts").exists():
-            # A deliberate fresh install gets a new pin; resumes keep the old pin.
-            path.with_suffix(".known_hosts").rename(path.with_suffix(f".known_hosts.{uuid.uuid4().hex}"))
-        try:
-            _up(args, path, receipt)
-        except (Exception, KeyboardInterrupt) as error:
-            if receipt:
-                receipt["last_error"] = ("Interrupted" if isinstance(error, KeyboardInterrupt)
-                                         else str(error))[:1000]
-                save(path, receipt)
-                print(f"Stopped during {receipt.get('step', 'preflight')}. Receipt: {path}\n"
-                      "Rerun the same up command to continue.", file=sys.stderr)
-            raise
+def resumable(action):
+    """Runs `up` or `install` under the receipt's lock, and keeps in it why one stopped."""
+    def run(args):
+        path = receipt_path(args)
+        with receipt_lock(path):
+            receipt = load_receipt(path)
+            if not receipt and path.with_suffix(".removed.json").exists() and path.with_suffix(".known_hosts").exists():
+                # A deliberate fresh install gets a new pin; resumes keep the old pin.
+                path.with_suffix(".known_hosts").rename(path.with_suffix(f".known_hosts.{uuid.uuid4().hex}"))
+            try:
+                action(args, path, receipt)
+            except (Exception, KeyboardInterrupt) as error:
+                if receipt:
+                    receipt["last_error"] = ("Interrupted" if isinstance(error, KeyboardInterrupt)
+                                             else str(error))[:1000]
+                    save(path, receipt)
+                    print(f"Stopped during {receipt.get('step', 'preflight')}. Receipt: {path}\n"
+                          f"Rerun the same {args.command if hasattr(args, 'command') else 'up'} command to continue.", file=sys.stderr)
+                raise
+    return run
 
 
-def _up(args, path, receipt):
-    domain = hostname(args.domain)
-    app_label, preview_label = hostname(args.app), hostname(args.preview)
-    if "." in app_label or "." in preview_label:
-        raise RuntimeError("--app and --preview must each be a single DNS label")
-    app_host = hostname(f"{app_label}.{domain}")
-    preview_host = hostname(f"{preview_label}.{domain}")
-    if app_host == preview_host or "." not in domain:
-        raise RuntimeError("Give a domain and distinct --app and --preview labels")
-    if receipt.get("teardown"):
-        raise RuntimeError("Teardown has started; finish down before starting a new installation")
-    if receipt and (receipt.get("app_host") != app_host or receipt.get("preview_host") != preview_host
-                    or receipt.get("domain") != domain):
-        raise RuntimeError(f"{path} belongs to a different installation")
-    public_key_path = Path(args.ssh_key).expanduser().resolve()
-    public_key = public_key_path.read_text(encoding="utf-8").strip()
-    identity = str(public_key_path.with_suffix("")) if public_key_path.suffix == ".pub" else None
-    if identity and not Path(identity).is_file():
-        raise RuntimeError(f"Matching SSH private key does not exist: {identity}")
+def choose_repository(args, path, receipt, app_host, preview_host, root):
+    """The repository the host follows, as OWNER/NAME, whether it is public, and its address."""
     remote = args.repo or receipt.get("repository") or subprocess.run(
         ["git", "-C", str(ROOT), "remote", "get-url", "origin"],
         check=True, capture_output=True, text=True).stdout.strip()
@@ -467,27 +604,133 @@ def _up(args, path, receipt):
     if receipt.get("repository") and github_repository(receipt["repository"]).lower() != repository.lower():
         recorded = receipt["repository"]
         new = f"https://github.com/{repository}" if remote.startswith("https:") else f"git@github.com:{repository}.git"
-        address = (receipt.get("addresses") or ["SERVER_ADDRESS"])[0]
         move = shlex.join(["bash", "/opt/ai-workspace/current/deploy/install.sh",
                            "--app", app_host, "--preview", preview_host, "--repo", new])
         raise RuntimeError(
             f"{path} belongs to a different GitHub repository: {recorded}, not {repository}.\n"
             f"To continue that installation, rerun this command with --repo {recorded}\n"
-            f"To move it to {repository}, run: ssh root@{address} {shlex.quote(move)}\n"
+            f"To move it to {repository}, run: ssh {root} {shlex.quote(move)}\n"
             f'Then set "repository" to "{new}" in {path}, so later commands use it. '
             "See Forks in docs/deployment.md.")
-    if receipt.get("ssh_public_key") and receipt["ssh_public_key"].split()[:2] != public_key.split()[:2]:
-        raise RuntimeError("Use the SSH key this installation was created with")
     # Never reclassify a private checkout because of an anonymous network failure.
     public = not receipt["repository"].startswith("git@") if receipt.get("repository") else public_repository(repository)
-    clone = f"https://github.com/{repository}" if public else f"git@github.com:{repository}.git"
+    return repository, public, f"https://github.com/{repository}" if public else f"git@github.com:{repository}.git"
+
+
+def point_records(cloudflare, path, receipt, names):
+    created = set(receipt.get("dns_record_ids", []))
+    reused = set(receipt.get("dns_records_reused", []))
+
+    def progress():
+        receipt["dns_record_ids"] = sorted(created)
+        receipt["dns_records_reused"] = sorted(reused - created)
+        save(path, receipt)
+    for name in names:
+        for address in receipt["addresses"]:
+            record_id, ours = cloudflare.upsert(name, "AAAA" if ":" in address else "A", address, created, receipt["addresses"])
+            (created if ours else reused).add(record_id)
+            progress()
+        for record_id in cloudflare.drop_stale(name, receipt["addresses"], created):
+            created.discard(record_id)
+            progress()
+
+
+def give_deploy_key(host, path, receipt, repository, app_host, new_server=False):
+    """The host's own read-only key for a private repository.
+
+    `down` takes back only access that certainly came from here: GitHub said
+    that it added the key, or the key itself was made just now. A server that
+    stays may have had its key, and GitHub may have known it.
+    """
+    key_is_new = new_server or not host.exists("/etc/ai-workspace/deploy-key")
+    # The installer makes it, and records what that adds to the server.
+    key = host.run("bash -s -- deploy-key", stdin=installer(), capture=True).stdout.strip()
+    if key_is_new:
+        receipt["deploy_key_new"] = True
+    receipt["deploy_public_key"] = key
+    save(path, receipt)  # persist the exact identity BEFORE changing GitHub
+    if not receipt.get("deploy_key_added") and not receipt.get("deploy_key_reused"):
+        result = add_deploy_key(repository, key, app_host)
+        if result == "exists":
+            try:
+                elsewhere = matching_deploy_key(repository, key) is None
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                elsewhere = False  # unknown; the installer finds out whether the key works
+            if elsewhere:
+                raise RuntimeError(f"GitHub already has this server's deploy key, but at another repository than {repository}, and takes a key only once. "
+                                   "[person] Take it away there (Settings → Deploy keys), which ends this server's access to that repository, "
+                                   "then rerun the same command")
+        receipt["deploy_key_added" if result == "added" or receipt.get("deploy_key_new") else "deploy_key_reused"] = True
+        if receipt.get("deploy_key_reused"):
+            print(f"{repository} uses a deploy key this server had before, and it is not certain that the launcher added it there. `down` will leave it.")
+        save(path, receipt)
+    if receipt.get("deploy_key_added") and shutil.which("gh"):
+        # Manual setup and SSH access do not require a working gh login.
+        # The exact public key already identifies the key for later cleanup.
+        try:
+            key_id = matching_deploy_key(repository, key)
+            if key_id is not None:
+                receipt["deploy_key_id"] = key_id
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            print("GitHub deploy-key ID lookup is unavailable; the public key is saved for cleanup.", file=sys.stderr)
+    save(path, receipt)
+
+
+def installer():
+    return (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+
+WITH_TOKEN = "read -r CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN && "
+SERVICES_HEALTHY = ("for service in ai-workspace ai-workspace-worker ai-workspace-runner caddy; do "
+                    'systemctl is-active --quiet "$service" || exit 1; done; '
+                    "curl -fsS --max-time 10 http://127.0.0.1:3000/api/health > /dev/null")
+
+
+def setup_url(host, receipt):
+    code = host.run("cat /var/lib/ai-workspace/workbench/setup-code 2>/dev/null || true", capture=True).stdout.strip()
+    return f"https://{receipt['app_host']}/setup" + (f"#code={code}" if code else "")
+
+
+def finish_setup(host, path, receipt, args):
+    receipt["installed"] = True
+    receipt["step"] = "Installed"
+    save(path, receipt)
+    url = setup_url(host, receipt)
+    print(f"\nReceipt: {path}\nFinish setup in your browser: {url}\n"
+          "Services are healthy. Public HTTPS may need a little longer for DNS and certificates.")
+    if "#code=" in url and not args.no_browser:
+        webbrowser.open(url)
+
+
+@resumable
+def up(args, path, receipt):
+    domain = hostname(args.domain) if args.domain else None
+    app_host, preview_host = hostnames(args)
+    if receipt.get("kind") == "host":
+        raise RuntimeError(f"{path} belongs to an installation on your own server; use install --host")
+    if receipt.get("teardown"):
+        raise RuntimeError("Teardown has started; finish down before starting a new installation")
+    if receipt and (receipt.get("app_host") != app_host or receipt.get("preview_host") != preview_host
+                    or (domain and receipt.get("domain") not in (None, domain))):
+        raise RuntimeError(f"{path} belongs to a different installation")
+    public_key_path = Path(args.ssh_key).expanduser().resolve()
+    public_key = public_key_path.read_text(encoding="utf-8").strip()
+    identity = str(public_key_path.with_suffix("")) if public_key_path.suffix == ".pub" else None
+    if identity and not Path(identity).is_file():
+        raise RuntimeError(f"Matching SSH private key does not exist: {identity}")
+    repository, public, clone = choose_repository(args, path, receipt, app_host, preview_host,
+                                                  "root@" + (receipt.get("addresses") or ["SERVER_ADDRESS"])[0])
+    if receipt.get("ssh_public_key") and receipt["ssh_public_key"].split()[:2] != public_key.split()[:2]:
+        raise RuntimeError("Use the SSH key this installation was created with")
     receipt.update({"version": 2, "installation": receipt.get("installation") or uuid.uuid4().hex,
-                    "app_host": app_host, "preview_host": preview_host, "domain": domain,
+                    "app_host": app_host, "preview_host": preview_host, "domain": domain or receipt.get("domain"),
                     "repository": clone, "ssh_identity": identity, "ssh_public_key": public_key})
     checkpoint(path, receipt, "Preparing cloud resources")
     hetzner = Hetzner(secret("HCLOUD_TOKEN", "Hetzner Cloud API token (read & write): "), receipt["installation"])
-    dns_token = secret("CLOUDFLARE_API_TOKEN", f"Cloudflare API token (Zone Read and DNS Edit for {domain} only): ")
-    cloudflare = Cloudflare(dns_token, domain, receipt["installation"])
+    dns_token = secret("CLOUDFLARE_API_TOKEN", f"Cloudflare API token (Zone Read and DNS Edit for the zone of {domain or app_host} only): ")
+    cloudflare = Cloudflare(dns_token, receipt["domain"] or app_host, receipt["installation"])
+    require_zone(cloudflare, app_host, preview_host)
+    receipt["domain"] = receipt["domain"] or cloudflare.zone_name
     if receipt.get("zone_id") and receipt["zone_id"] != cloudflare.zone:
         raise RuntimeError("Cloudflare zone differs from the receipt")
     receipt["zone_id"] = cloudflare.zone
@@ -511,58 +754,168 @@ def _up(args, path, receipt):
         receipt["backups_enabled"] = True
         save(path, receipt)
     checkpoint(path, receipt, "Configuring DNS")
-    created = set(receipt.get("dns_record_ids", []))
-    reused = set(receipt.get("dns_records_reused", []))
-    for name in (app_host, f"*.{preview_host}"):
-        for kind, address in zip(("A", "AAAA"), receipt["addresses"]):
-            record_id, ours = cloudflare.upsert(name, kind, address, created)
-            (created if ours else reused).add(record_id)
-            receipt["dns_record_ids"] = sorted(created)
-            receipt["dns_records_reused"] = sorted(reused - created)
-            save(path, receipt)
+    point_records(cloudflare, path, receipt, (app_host, f"*.{preview_host}"))
     checkpoint(path, receipt, "Connecting to SSH")
     host = Host(receipt["addresses"][0], path.with_suffix(".known_hosts"), identity)
     host.wait()
     if not public:
-        key = host.run("install -d -m 0700 /etc/ai-workspace && "
-                       "{ test -f /etc/ai-workspace/deploy-key || ssh-keygen -q -t ed25519 -N '' "
-                       "-C ai-workspace -f /etc/ai-workspace/deploy-key; } && cat /etc/ai-workspace/deploy-key.pub",
-                       capture=True).stdout.strip()
-        receipt["deploy_public_key"] = key
-        save(path, receipt)  # persist the exact identity BEFORE changing GitHub
-        if not receipt.get("deploy_key_added"):
-            add_deploy_key(repository, key, app_host)
-            receipt["deploy_key_added"] = True
-        if shutil.which("gh"):
-            # Manual setup and SSH access do not require a working gh login.
-            # The exact public key already identifies the key for later cleanup.
-            try:
-                key_id = matching_deploy_key(repository, key)
-                if key_id is not None:
-                    receipt["deploy_key_id"] = key_id
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                print("GitHub deploy-key ID lookup is unavailable; the public key is saved for cleanup.", file=sys.stderr)
-        save(path, receipt)
+        give_deploy_key(host, path, receipt, repository, app_host, new_server=True)
     receipt["installed"] = False
     checkpoint(path, receipt, "Installing workspace")
     # Installer is replaced even on a legacy, partially installed server.
-    host.run("cat > /root/ai-workspace-install.sh", stdin=(ROOT / "deploy" / "install.sh").read_text(encoding="utf-8"))
-    host.run("read -r CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN && "
-             + install_command(app_host, preview_host, clone, args),
-             stdin=dns_token + "\n")
+    host.run("cat > /root/ai-workspace-install.sh", stdin=installer())
+    host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, dns_ready=True), stdin=dns_token + "\n")
     checkpoint(path, receipt, "Checking installed services")
-    host.run("for service in ai-workspace ai-workspace-worker ai-workspace-runner caddy; do "
-             'systemctl is-active --quiet "$service" || exit 1; done; '
-             "curl -fsS --max-time 10 http://127.0.0.1:3000/api/health > /dev/null")
+    host.run(SERVICES_HEALTHY)
+    finish_setup(host, path, receipt, args)
+
+
+def optional_dns_token(app_host):
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    if not token and sys.stdin.isatty():
+        token = getpass.getpass(f"Cloudflare API token (Zone Read and DNS Edit for the zone of {app_host} only; "
+                                "empty to create the DNS records yourself): ")
+    return token.strip()
+
+
+def reachable(address, port):
+    """None when this computer cannot ask: it has no network, or none for IPv6."""
+    try:
+        with socket.create_connection((address, port), timeout=5):
+            return True
+    except OSError as error:
+        return None if error.errno in (errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT) else False
+
+
+def check_outside(host, receipt):
+    """Ports 80 and 443 from here, which the server cannot see itself."""
+    answers = {(address, port): reachable(address, port) for address in receipt["addresses"] for port in (80, 443)}
+    command = lambda targets: "; ".join(f"nc -zvw5 {address} {port}" for address, port in targets)
+    untested = [target for target, answer in answers.items() if answer is None]
+    closed = [target for target, answer in answers.items() if answer is False]
+    if untested:
+        print(f"Not tested: {', '.join(f'{address} port {port}' for address, port in untested)}, which this computer has no network for. "
+              f"From another machine: {command(untested)}")
+    if not closed:
+        return
+    print(f"\nThe services run. If another machine does reach the ports below, finish setup in your browser: {setup_url(host, receipt)}")
+    raise RuntimeError(
+        f"This computer cannot reach {', '.join(f'{address} port {port}' for address, port in closed)}, so nobody may reach the workbench.\n"
+        "Likely cause: a firewall or router in front of the server that does not let them in or forward them, or one of the server's own "
+        "firewall rules, which the installer lists above if any deny connections. From inside the server's own network, a router may also "
+        "not lead back to it.\n"
+        f"Verify from another machine: {command(closed)}\nThen rerun the same command, which goes on from here and tests again")
+
+
+def gateway_answers(address):
+    """Whether the worker talks to this computer. It must close the connection
+    at once, where a firewall lets one through at all."""
+    try:
+        with socket.create_connection((address, 3081), timeout=5) as connection:
+            connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            return bool(connection.recv(1))
+    except OSError:
+        return False
+
+
+@resumable
+def install(args, path, receipt):
+    """On a server that exists and may run other things (deploy/install.sh has the checks)."""
+    app_host, preview_host = hostnames(args)
+    if receipt and receipt.get("kind") != "host":
+        raise RuntimeError(f"{path} belongs to a Hetzner server made by `up`; use up for it, or choose other hostnames")
+    if receipt and (receipt["app_host"] != app_host or receipt["preview_host"] != preview_host):
+        raise RuntimeError(f"{path} belongs to {receipt['app_host']} with previews below {receipt['preview_host']}. "
+                           "To move it to other hostnames, see Moving to another hostname in docs/deployment.md")
+    target = args.host or receipt.get("host")
+    if not target:
+        raise RuntimeError("Give the server with --host, e.g. --host root@203.0.113.5")
+    repository, public, clone = choose_repository(args, path, receipt, app_host, preview_host, target)
+    identity = str(Path(args.ssh_key).expanduser().resolve()) if args.ssh_key else receipt.get("ssh_identity")
+    host = ExistingHost(target, identity)
+    machine = host.connect()
+    if receipt.get("machine") and receipt["machine"] != machine:
+        raise RuntimeError(f"{target} is a different server than the one in {path} ({receipt['host']}). Nothing was changed")
+    addresses = [str(ipaddress.ip_address(a)) for a in args.public_ip or []] or receipt.get("addresses") or host.addresses()
+    if not addresses:
+        raise RuntimeError(f"{target} has no public address that can be seen from here. Add it with --public-ip ADDRESS")
+    # The installer remembers no addresses, so it gets them each time.
+    args.public_ip = addresses
+    token = optional_dns_token(app_host)
+    names = (app_host, f"*.{preview_host}")
+    installation = receipt.get("installation") or uuid.uuid4().hex
+    has_token = host.exists("/etc/ai-workspace/caddy.env")
+
+    print(f"Checking {target}:\n", flush=True)
+    checked = host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, check=True, dns_ready=bool(token)),
+                       stdin=token + "\n" + installer(), check=False).returncode
+    cloudflare = None
+    if token:
+        # What the installer cannot see, and was told to skip (--skip-dns-check).
+        try:
+            cloudflare = Cloudflare(token, receipt.get("domain") or app_host, installation)
+            require_zone(cloudflare, app_host, preview_host)
+            if receipt.get("zone_id") and receipt["zone_id"] != cloudflare.zone:
+                raise RuntimeError("Cloudflare zone differs from the receipt")
+            for name in names:
+                cloudflare.check(name, addresses, set(receipt.get("dns_record_ids", [])))
+            print(f"OK           DNS at Cloudflare: nothing there leads {app_host} or *.{preview_host} elsewhere")
+        except (RuntimeError, OSError) as error:
+            cloudflare = None
+            print(f"NEEDS SETUP  DNS at Cloudflare: {error}")
+    if not token:
+        print("\n[person] These DNS records are needed, at Cloudflare with the proxy off (DNS only):")
+        for name in names:
+            for address in addresses:
+                print(f"    {name}  {'AAAA' if ':' in address else 'A'}  {address}")
+        print(f"Verify: getent ahosts {app_host}; getent ahosts test.{preview_host}\n"
+              "With CLOUDFLARE_API_TOKEN set, this command creates them itself.")
+        if not has_token:
+            raise RuntimeError("A Cloudflare API token is needed, because Caddy obtains the certificates through it. [person] For the domain's "
+                               "zone only, create one with Zone → Zone → Read and Zone → DNS → Edit at https://dash.cloudflare.com/profile/api-tokens, "
+                               "set CLOUDFLARE_API_TOKEN to it here, then rerun the same command. The server was only checked")
+    if checked == 1:
+        raise RuntimeError("The server is not ready: fix the lines marked NEEDS SETUP above, then rerun the same command. "
+                           "It was only checked; nothing on it was changed")
+    if checked:
+        raise RuntimeError(f"The checks on the server did not finish (exit status {checked})")
+    if token and not cloudflare:
+        raise RuntimeError("DNS is not ready: see the last line marked NEEDS SETUP above, then rerun the same command. Nothing was changed")
+    if args.check:
+        return
+    receipt.update({"version": 2, "kind": "host", "installation": installation,
+                    "app_host": app_host, "preview_host": preview_host, "repository": clone, "host": target,
+                    "machine": machine, "ssh_identity": identity, "addresses": addresses, "installed": False})
+    receipt.pop("stopped", None)
+    receipt.pop("teardown", None)
+    if token:
+        receipt.update({"zone_id": cloudflare.zone, "domain": cloudflare.zone_name})
+        checkpoint(path, receipt, "Configuring DNS")  # saved first, so `down` finds a record whose creation was interrupted
+        point_records(cloudflare, path, receipt, names)
+    if not public:
+        checkpoint(path, receipt, "Giving the server read access to the repository")
+        give_deploy_key(host, path, receipt, repository, app_host)
+    checkpoint(path, receipt, "Installing workspace")
+    host.run("cat > /root/ai-workspace-install.sh", stdin=installer())
+    result = host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, dns_ready=bool(token)),
+                      stdin=token + "\n", check=False)
+    if result.returncode:
+        raise RuntimeError("The installer stopped; its last lines above say why")
+    checkpoint(path, receipt, "Checking installed services")
+    if host.run(SERVICES_HEALTHY, check=False).returncode:
+        raise RuntimeError("Not every service runs. On the server: sudo journalctl -u 'ai-workspace*' -u caddy -n 50")
+    # From outside, which the server cannot see itself.
+    exposed = [address for address in addresses if gateway_answers(address)]
+    if exposed:
+        receipt["installed"] = True
+        raise RuntimeError(
+            f"The worker's internal gateway on {exposed[0]}:3081 answers this computer. Its requests need a token, but it must accept only the "
+            "server itself and session containers. On the server, WORKER_PEERS must be 172.16.0.0/12, as its service sets it: "
+            "systemctl cat ai-workspace-worker; sudo grep WORKER_PEERS /etc/ai-workspace/worker.env\n"
+            f"Verify: curl http://{exposed[0]}:3081 must fail, then rerun this command")
     receipt["installed"] = True
-    receipt["step"] = "Installed"
-    save(path, receipt)
-    code = host.run("cat /var/lib/ai-workspace/workbench/setup-code 2>/dev/null || true", capture=True).stdout.strip()
-    url = f"https://{app_host}/setup" + (f"#code={code}" if code else "")
-    print(f"\nReceipt: {path}\nFinish setup in your browser: {url}\n"
-          "Services are healthy. Public HTTPS may need a little longer for DNS and certificates.")
-    if code and not args.no_browser:
-        webbrowser.open(url)
+    check_outside(host, receipt)
+    finish_setup(host, path, receipt, args)
 
 
 def record_network(receipt, server):
@@ -576,11 +929,13 @@ def record_network(receipt, server):
 
 def github_keys(repository):
     if not shutil.which("gh"):
-        raise RuntimeError("Install/sign in to gh to remove the installation's GitHub deploy key")
+        raise RuntimeError("Install/sign in to gh to remove the installation's GitHub deploy key, or remove it under the "
+                           "repository's Settings → Deploy keys and rerun down with --deploy-key-removed")
     result = subprocess.run(["gh", "api", "--paginate", "--slurp", f"repos/{repository}/keys"],
                             capture_output=True, text=True, encoding="utf-8")
     if result.returncode:
-        raise RuntimeError(f"Cannot list deploy keys for {repository}; check gh authentication and repository administration access")
+        raise RuntimeError(f"Cannot list deploy keys for {repository}; check gh authentication and repository administration access. "
+                           "Or remove the key under Settings → Deploy keys and rerun down with --deploy-key-removed")
     try:
         pages = json.loads(result.stdout)
         keys = [key for page in pages for key in page]
@@ -618,7 +973,8 @@ def remove_deploy_key(receipt):
 
 
 def add_deploy_key(repository, key, app_host):
-    """A private repository gets the server's own read-only deploy key."""
+    """Gives a private repository the server's read-only key: "added", "exists"
+    when GitHub has it already, or "asked" when a person was asked to add it."""
     if shutil.which("gh"):
         with tempfile.NamedTemporaryFile("w", suffix=".pub", delete=False) as file:
             file.write(key + "\n")
@@ -627,12 +983,15 @@ def add_deploy_key(repository, key, app_host):
                                      "--title", f"AI Workspace {app_host}"], capture_output=True, text=True)
         finally:
             os.unlink(file.name)
-        if result.returncode == 0 or "key is already in use" in result.stderr:
+        if result.returncode == 0:
             print(f"Added the server's read-only deploy key to {repository}.")
-            return
+            return "added"
+        if "key is already in use" in result.stderr:
+            return "exists"
         print("gh could not add the deploy key; check GitHub authentication and repository administration access.", file=sys.stderr)
     print(f"\nAdd this read-only deploy key to {repository} (Settings → Deploy keys):\n\n{key}\n")
     input("Press Enter once it is added… ")
+    return "asked"
 
 
 def status(args):
@@ -643,6 +1002,8 @@ def status(args):
     if receipt.get("removed"):
         print(f"{receipt['app_host']}: removed. Receipt: {path.with_suffix('.removed.json')}")
         return
+    if receipt.get("kind") == "host":
+        return host_status(path, receipt)
     hetzner = Hetzner(secret("HCLOUD_TOKEN", "Hetzner Cloud API token: "))
     server = hetzner.server(receipt["server_id"]) if receipt.get("server_id") else None
     print(json.dumps({
@@ -652,11 +1013,144 @@ def status(args):
         "installed": receipt.get("installed", False), "step": receipt.get("step"),
         "last_error": receipt.get("last_error"), "teardown": receipt.get("teardown"),
     }, indent=2))
+    public_health(receipt)
+
+
+def public_health(receipt):
     try:
         with urllib.request.urlopen(f"https://{receipt['app_host']}/api/health", timeout=10) as response:
             print("Health:", json.load(response))
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, ValueError):
         print("Health: unreachable (check DNS, certificates and installed services)")
+
+
+def recorded_host(receipt):
+    """Connects to the receipt's server, and to no other that took over its address."""
+    host = ExistingHost(receipt["host"], receipt.get("ssh_identity"))
+    if host.connect() != receipt["machine"]:
+        raise RuntimeError(f"{receipt['host']} is a different server than the one this was installed on; nothing was changed there")
+    return host
+
+
+def host_status(path, receipt):
+    units = ("ai-workspace", "ai-workspace-worker", "ai-workspace-runner", "caddy", "ai-workspace-update.timer")
+    try:
+        states = recorded_host(receipt).run("systemctl is-active " + " ".join(units) + " || true", capture=True).stdout.split()
+        server = dict(zip(units, states))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        server = {"error": str(error)}
+    print(json.dumps({
+        "app": f"https://{receipt['app_host']}", "receipt": str(path), "host": receipt["host"], "services": server,
+        "installed": receipt.get("installed", False), "stopped": receipt.get("stopped", False), "step": receipt.get("step"),
+        "last_error": receipt.get("last_error"), "teardown": receipt.get("teardown"),
+    }, indent=2))
+    if not receipt.get("stopped"):
+        public_health(receipt)
+
+
+def teardown_steps(path, receipt, go_on=True):
+    """Runs each cleanup once and saves after each. A failure is kept in the
+    receipt, and stops the rest unless the steps may go on without it."""
+    state = receipt.setdefault("teardown", {"done": [], "errors": {}})
+    state["errors"] = {}
+    save(path, receipt)
+
+    def cleanup(name, action):
+        if name in state["done"]:
+            return
+        try:
+            result = action()
+            state["done"].append(name)
+            if result is False:
+                state.setdefault("preserved", []).append(name)
+            save(path, receipt)
+            print(f"{'Preserved' if result is False else 'Removed or already absent'}: {name}")
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            state["errors"][name] = str(error)[:1000]
+            save(path, receipt)
+            print(f"Remaining {name}: {error}", file=sys.stderr)
+            if not go_on:
+                raise RuntimeError(f"Not finished: {name}. Nothing after it was done. Rerun the same command to go on from there. "
+                                   f"If the server no longer exists, delete {path} yourself") from None
+    return state, cleanup
+
+
+def find_own_records(dns, path, receipt):
+    """Includes records whose POST succeeded just before an interrupted receipt write."""
+    records = set(receipt.get("dns_record_ids", []))
+    for name in (receipt["app_host"], "*." + receipt["preview_host"]):
+        for kind in ("A", "AAAA"):
+            for record in dns.records(name, kind):
+                if record.get("comment") == "AI Workspace " + receipt["installation"]:
+                    records.add(record["id"])
+    receipt["dns_record_ids"] = sorted(records)
+    save(path, receipt)
+
+
+def archive_receipt(path, receipt):
+    receipt["removed"] = True
+    receipt["installed"] = False
+    save(path, receipt)
+    archive = path.with_suffix(".removed.json")
+    if archive.exists():
+        archive.rename(path.with_suffix(f".removed.{uuid.uuid4().hex}.json"))
+    path.replace(archive)
+    print(f"Installation removed. Archived receipt: {archive}")
+
+
+def down_host(args, path, receipt):
+    """The server stays. Without --purge, so do its data and configuration."""
+    target, purge = receipt["host"], getattr(args, "purge", False)
+    if purge:
+        print(f"Delete the workbench {receipt['app_host']} from {target}, with its data, sign-ins, configuration and Docker volumes?\n"
+              "The server, its other programs and installed packages stay. Make a backup first if you may need the data:\n"
+              f"  ssh {target} sudo bash /opt/ai-workspace/current/deploy/backup.sh /root/ai-workspace-backup.tar.gz\n"
+              "then copy it and its .sha256 file off the server.")
+    else:
+        print(f"Stop the workbench {receipt['app_host']} on {target} and remove the DNS records and deploy key this launcher created?\n"
+              "Its data and configuration stay on the server; rerunning install resumes it.")
+    confirm = getattr(args, "confirm", None)
+    if confirm is not None and confirm != target:
+        raise RuntimeError(f"Confirm with --confirm {target}")
+    if confirm is None and not getattr(args, "yes", False):
+        if input(f"{'Delete it and its data' if purge else 'Stop it'}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled. Nothing changed.")
+            return
+    # In this order, each only once the one before is confirmed: what may still
+    # run needs its names, and the access to the repository goes last.
+    state, cleanup = teardown_steps(path, receipt, go_on=False)
+    # What was stopped may have been started since, so the server is asked again.
+    state["done"] = [step for step in state["done"] if step != "services"]
+
+    def uninstall():
+        host = recorded_host(receipt)
+        script = "/root/ai-workspace-uninstall.sh"
+        host.run(f"cat > {script}", stdin=(ROOT / "deploy" / "uninstall.sh").read_text(encoding="utf-8"))
+        if host.run(f"bash {script}{' --purge --yes' if purge else ''} && rm -f {script}", check=False).returncode:
+            raise RuntimeError(f"The uninstaller on {target} stopped; its last lines above say why")
+    cleanup("workbench-and-data" if purge else "services", uninstall)
+
+    if receipt.get("zone_id"):
+        def remove_records():
+            dns = Cloudflare(secret("CLOUDFLARE_API_TOKEN", "Cloudflare API token: "), receipt["domain"], receipt["installation"])
+            if dns.zone != receipt["zone_id"]:
+                raise RuntimeError("Cloudflare zone differs from the receipt")
+            find_own_records(dns, path, receipt)
+            return dns.delete(receipt["dns_record_ids"], set(receipt["addresses"]))
+        cleanup("dns-records", remove_records)
+    if receipt.get("deploy_key_added") or receipt.get("deploy_key_new"):
+        cleanup("github-key", lambda: None if getattr(args, "deploy_key_removed", False) else remove_deploy_key(receipt))
+    elif receipt.get("deploy_public_key"):
+        print(f"[person] The server's deploy key may still have access to {receipt['repository']}, and it is not certain that the launcher gave it. "
+              "To take it back, remove it under the repository's Settings → Deploy keys.")
+    for field in ("dns_record_ids", "dns_records_reused", "zone_id", "deploy_key_added", "deploy_key_id",
+                  "deploy_key_reused", "deploy_key_new", "deploy_public_key", "teardown", "last_error"):
+        receipt.pop(field, None)
+    if purge:
+        return archive_receipt(path, receipt)
+    receipt.update({"installed": False, "stopped": True, "step": "Stopped"})
+    save(path, receipt)
+    print(f"Stopped. Data and configuration are still on {target}. To resume, rerun install; to delete them, rerun down with --purge.")
 
 
 def down(args):
@@ -668,6 +1162,10 @@ def down(args):
                 print("This installation has already been removed.")
                 return
             raise RuntimeError(f"No receipt at {path}; nothing deleted")
+        if receipt.get("kind") == "host":
+            return down_host(args, path, receipt)
+        if getattr(args, "purge", False):
+            raise RuntimeError("--purge is for installations on your own server; down already deletes this Hetzner server with its data")
         print(f"Remove {receipt['app_host']} (server {receipt.get('server_id', 'not created')})?\n"
               "This permanently deletes its server, data, provider backups and owned DNS, firewall, IPs and keys.\n"
               "Reused or reassigned resources and unrelated snapshots are preserved.")
@@ -678,10 +1176,8 @@ def down(args):
             if input("Delete this installation? [y/N] ").strip().lower() not in ("y", "yes"):
                 print("Cancelled. Nothing deleted.")
                 return
-        state = receipt.setdefault("teardown", {"done": [], "errors": {}})
+        state, cleanup = teardown_steps(path, receipt)
         done = state["done"]
-        state["errors"] = {}
-        save(path, receipt)
         clients = {}
 
         def cloud():
@@ -702,21 +1198,6 @@ def down(args):
                     clients["dns_error"] = error
                     raise
             return clients["dns"]
-
-        def cleanup(name, action):
-            if name in done:
-                return
-            try:
-                result = action()
-                done.append(name)
-                if result is False:
-                    state.setdefault("preserved", []).append(name)
-                save(path, receipt)
-                print(f"{'Preserved' if result is False else 'Removed or already absent'}: {name}")
-            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-                state["errors"][name] = str(error)[:1000]
-                save(path, receipt)
-                print(f"Remaining {name}: {error}", file=sys.stderr)
 
         # Recover IDs before destroying the only host that knows its deploy key.
         # A crash after a create POST must not orphan resources on teardown either.
@@ -763,70 +1244,59 @@ def down(args):
             cleanup("firewall", lambda: cloud().remove("firewalls", receipt["firewall_id"], receipt.get("server_id")))
         if receipt.get("ssh_key_created") and receipt.get("ssh_key_id"):
             cleanup("ssh-key", lambda: cloud().remove("ssh_keys", receipt["ssh_key_id"]))
-        # Include records whose POST succeeded just before an interrupted receipt write.
-        def discover_dns():
-            if receipt.get("installation") and receipt.get("addresses"):
-                records = set(receipt.get("dns_record_ids", []))
-                for name in (receipt["app_host"], "*." + receipt["preview_host"]):
-                    for kind in ("A", "AAAA"):
-                        for record in dns().records(name, kind):
-                            if record.get("comment") == "AI Workspace " + receipt["installation"]:
-                                records.add(record["id"])
-                receipt["dns_record_ids"] = sorted(records)
-                save(path, receipt)
         if receipt.get("installation") and receipt.get("addresses"):
-            cleanup("dns-discovery", discover_dns)
+            cleanup("dns-discovery", lambda: find_own_records(dns(), path, receipt))
         for record_id in receipt.get("dns_record_ids", []):
             cleanup(f"dns:{record_id}", lambda record_id=record_id: dns().delete([record_id], set(receipt.get("addresses", []))))
         if state["errors"]:
             raise RuntimeError(f"Cleanup incomplete: {', '.join(state['errors'])}. Receipt retained at {path}. "
                                f"Retry: python scripts/launch.py down --receipt {shlex.quote(str(path))}")
-        receipt["removed"] = True
-        receipt["installed"] = False
-        save(path, receipt)
-        archive = path.with_suffix(".removed.json")
-        if archive.exists():
-            archive.rename(path.with_suffix(f".removed.{uuid.uuid4().hex}.json"))
-        path.replace(archive)
-        print(f"Installation removed. Archived receipt: {archive}")
+        archive_receipt(path, receipt)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    launch = commands.add_parser("up", help="create or finish an installation")
-    launch.add_argument("--domain", required=True, help="Cloudflare zone, e.g. example.com")
-    launch.add_argument("--app", default="work", help="app hostname label (default work)")
-    launch.add_argument("--preview", default="preview", help="preview hostname label (default preview)")
+    launch = commands.add_parser("up", help="create or finish an installation on a new Hetzner server")
     launch.add_argument("--name", default="ai-workspace", help="server name")
     launch.add_argument("--type", default="cx33", help="Hetzner server type (default cx33: 4 vCPU, 8 GB)")
     launch.add_argument("--location", default="fsn1")
     launch.add_argument("--ssh-key", default="~/.ssh/id_ed25519.pub", help="public key for root SSH")
-    launch.add_argument("--repo", help="repository the host follows (default: this checkout's origin)")
-    launch.add_argument("--channel", choices=("release", "main"),
-                        help="install and follow the latest release tag, or main (default for a new host: release)")
-    launch.add_argument("--manual-updates", action="store_true",
-                        help="report updates and install them only with Update now in Settings")
-    launch.add_argument("--receipt", help="default ~/.config/ai-workspace/<app host>.json")
-    launch.add_argument("--no-browser", action="store_true")
-    show = commands.add_parser("status")
-    for command in (show,):
-        selector = command.add_mutually_exclusive_group(required=True)
+    existing = commands.add_parser("install", help="install on a server you have, or resume there")
+    existing.add_argument("--host", help="SSH destination: root@IP, a user with passwordless sudo, or a name from ~/.ssh/config")
+    existing.add_argument("--ssh-key", help="private key to use (default: as your SSH configuration says)")
+    existing.add_argument("--check", action="store_true", help="only check the server, and change nothing")
+    existing.add_argument("--public-ip", action="append", metavar="ADDRESS",
+                          help="the server's public address, when --host does not give it; repeat for IPv6")
+    existing.add_argument("--no-firewall", action="store_true", help="leave the server's firewall to you: neither judge nor change it")
+    existing.add_argument("--no-auto-reboot", action="store_true",
+                          help="install security updates without the nightly reboot (recommended where other things run)")
+    for command in (launch, existing):
+        command.add_argument("--domain", help="Cloudflare zone for the labels of --app and --preview, e.g. example.com")
+        command.add_argument("--app", default="work", help="app hostname, or a label below --domain (default work)")
+        command.add_argument("--preview", default="preview", help="preview hostname, or a label below --domain (default preview)")
+        command.add_argument("--repo", help="repository the host follows (default: this checkout's origin)")
+        command.add_argument("--channel", choices=("release", "main"),
+                             help="install and follow the latest release tag, or main (default for a new host: release)")
+        command.add_argument("--manual-updates", action="store_true",
+                             help="report updates and install them only with Update now in Settings")
+        command.add_argument("--receipt", help="default ~/.config/ai-workspace/<app host>.json")
+        command.add_argument("--no-browser", action="store_true")
+    show = commands.add_parser("status", help="what the receipt records, the services and public health")
+    remove = commands.add_parser("down", help="remove what the receipt records; a server of your own stays")
+    for command in (show, remove):
+        selector = command.add_mutually_exclusive_group()
         selector.add_argument("--domain")
         selector.add_argument("--receipt")
-        command.add_argument("--app", default="work")
-    remove = commands.add_parser("down", help="delete exactly what the receipt records")
-    selector = remove.add_mutually_exclusive_group(required=True)
-    selector.add_argument("--domain")
-    selector.add_argument("--receipt")
-    remove.add_argument("--app", default="work")
+        command.add_argument("--app", default="work", help="whole hostname, or a label below --domain (default work)")
     confirmation = remove.add_mutually_exclusive_group()
-    confirmation.add_argument("--confirm", help="the server ID from the receipt (legacy noninteractive confirmation)")
-    confirmation.add_argument("--yes", action="store_true", help="confirm deletion without prompting")
+    confirmation.add_argument("--confirm", help="the server ID or --host destination from the receipt (noninteractive confirmation)")
+    confirmation.add_argument("--yes", action="store_true", help="confirm without prompting")
+    remove.add_argument("--purge", action="store_true", help="on your own server: also delete the workbench's data and everything it added")
     remove.add_argument("--deploy-key-removed", action="store_true", help="acknowledge manual deletion of this host's GitHub deploy key")
     args = parser.parse_args()
     try:
-        {"up": up, "status": status, "down": down}[args.command](args)
+        {"up": up, "install": install, "status": status, "down": down}[args.command](args)
     except KeyboardInterrupt:
         print("Interrupted. Rerun the same command to continue.", file=sys.stderr)
         return 130

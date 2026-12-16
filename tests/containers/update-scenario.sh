@@ -7,70 +7,10 @@
 # /deploy holds the code under test.
 set -euo pipefail
 fail() { echo "FAIL: $*" >&2; exit 1; }
-mkdir -p /stub /state
-export PATH="/stub:$PATH"
-useradd --system workspace
-cat > /stub/systemctl <<'EOF'
-#!/usr/bin/env bash
-echo "$*" >> /state/systemctl.log
-case $1 in
-    is-active) shift; [[ $1 == --quiet ]] && shift; [[ -e /state/active-$1 ]] ;;
-    start)
-        for unit in "${@:2}"; do
-            touch "/state/active-$unit"
-            release=$(readlink -f /opt/ai-workspace/current)
-            # Starting a release that migrates data does what the application does.
-            if [[ $unit == ai-workspace && -e $release/MIGRATES && $(cat /db.version) == 1 ]]; then
-                cp /var/lib/ai-workspace/workbench/workbench.sqlite /var/lib/ai-workspace/workbench/workbench.sqlite.pre-v1
-                echo migrated > /var/lib/ai-workspace/workbench/workbench.sqlite
-                echo 2 > /db.version
-            fi
-        done ;;
-    stop) for unit in "${@:2}"; do rm -f "/state/active-$unit"; done ;;
-    kill)
-        cp /var/lib/ai-workspace/host-update.json /state/notice-while-draining
-        rm -f /state/active-ai-workspace-worker ;;
-    *) ;;
-esac
-EOF
-cat > /stub/curl <<'EOF'
-#!/usr/bin/env bash
-release=$(readlink -f /opt/ai-workspace/current)
-[[ -e /state/active-ai-workspace && ! -e $release/UNHEALTHY ]]
-EOF
-cat > /stub/npm <<'EOF'
-#!/usr/bin/env bash
-cp /var/lib/ai-workspace/host-update.json /state/notice-while-building
-[[ ! -e FAILS_BUILD ]] || { echo 'not ok 1 - the build fixture fails'; exit 1; }
-EOF
-cat > /stub/runuser <<'EOF'
-#!/usr/bin/env bash
-shift 3; exec "$@"
-EOF
-cat > /stub/sqlite3 <<'EOF'
-#!/usr/bin/env bash
-cat /db.version
-EOF
-printf '#!/bin/sh\necho "the release did not start (fixture)"\n' > /stub/journalctl
-printf '#!/bin/sh\n' > /stub/sleep
-chmod +x /stub/*
-printf '#!/bin/sh\necho "gh version 2.102.0 (fixture)"\n' > /usr/local/bin/gh && chmod +x /usr/local/bin/gh
-# Pinned tools are already in place, so nothing is downloaded or built.
-# shellcheck source=/dev/null
-source /deploy/versions.env
-arch=$([[ $(dpkg --print-architecture) == amd64 ]] && echo x64 || echo arm64)
-mkdir -p "/opt/node-v$NODE_VERSION-linux-$arch/bin" /usr/local/lib
-cp "$(command -v node)" "/opt/node-v$NODE_VERSION-linux-$arch/bin/node"
-echo "caddy $CADDY_VERSION cloudflare $CADDY_CLOUDFLARE_VERSION" > /usr/local/lib/caddy-build
-touch /usr/local/bin/caddy && chmod +x /usr/local/bin/caddy
-mkdir -p /etc/systemd/system /etc/caddy /var/lib/ai-workspace/workbench
-echo original > /var/lib/ai-workspace/workbench/workbench.sqlite
-echo 1 > /db.version
+# shellcheck source=tests/containers/update-host.sh
+source /update-host.sh
 
 # The repository the host follows.
-git config --global user.email test@example.com
-git config --global user.name test
-git config --global init.defaultBranch main
 git init -q /origin
 cp -r /deploy /origin/deploy
 commit() { git -C /origin add -A && git -C /origin commit -qm "$1" && git -C /origin rev-parse HEAD; }

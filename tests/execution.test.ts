@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import {
   command,
   containerPidsArg,
+  buildCacheLimit,
   containerPidsLimit,
   pipeCommands,
   stopSubscriptionContainer,
@@ -134,4 +135,12 @@ test("project container pids limits default to 1024 and always remain finite", (
   );
   for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
     assert.throws(() => containerPidsLimit(value), /positive safe integer/);
+});
+
+test("the build cache limit is a size or off, 2GB unless set", () => {
+  assert.equal(buildCacheLimit(), "2GB");
+  for (const value of ["off", "500MB", "20GB"])
+    assert.equal(buildCacheLimit(value), value);
+  for (const value of ["", "0GB", "2", "2 GB", "all", "2GB --all"])
+    assert.throws(() => buildCacheLimit(value), /BUILD_CACHE_LIMIT must be/);
 });

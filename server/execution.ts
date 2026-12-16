@@ -32,6 +32,8 @@ export interface WorkerConfig {
   image: string;
   /** Finite process/thread limit for project containers; defaults to 1024. */
   containerPidsLimit?: number;
+  /** Build cache the worker keeps, such as 2GB (the default), or "off". */
+  buildCacheLimit?: string;
   codexAuthFile?: string;
   claudeCredentialsFile?: string;
   agyCredentialsFile?: string;
@@ -49,6 +51,16 @@ export interface WorkerConfig {
 export function containerPidsLimit(value = 1024): number {
   if (!Number.isSafeInteger(value) || value <= 0)
     throw new Error("CONTAINER_PIDS_LIMIT must be a positive safe integer");
+  return value;
+}
+/**
+ * How much of the Docker builder's cache the worker keeps, or "off" to never
+ * prune it. Docker cannot tell whose cache is whose, so pruning covers
+ * everything built on that Docker (see pruneImages).
+ */
+export function buildCacheLimit(value = "2GB"): string {
+  if (value !== "off" && !/^[1-9]\d*(KB|MB|GB|TB)$/.test(value))
+    throw new Error('BUILD_CACHE_LIMIT must be a size such as 2GB, or "off"');
   return value;
 }
 export function containerPidsArg(config: WorkerConfig): string {

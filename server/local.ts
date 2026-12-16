@@ -10,6 +10,7 @@ import { harnessInfo } from "../shared/harnesses.ts";
 import { adapters } from "./harness/index.ts";
 import {
   command,
+  buildCacheLimit,
   containerPidsLimit,
   loginContainerArgs,
 } from "./execution.ts";
@@ -27,6 +28,8 @@ export interface LocalConfig {
   image: string;
   /** Finite process/thread limit passed to the worker. */
   containerPidsLimit: number;
+  /** "off" unless set: this Docker also holds the developer's own builds. */
+  buildCacheLimit: string;
   workerToken: string;
   runnerToken: string;
   runnerDir: string;
@@ -72,6 +75,7 @@ const relocatable = [
   "PREVIEW_PORTS",
   "AGENT_IMAGE_UPDATE_HOURS",
   "CONTAINER_PIDS_LIMIT",
+  "BUILD_CACHE_LIMIT",
   "AUTO_UPDATE",
   "OPEN_BROWSER",
 ];
@@ -135,6 +139,7 @@ export function loadLocal(
         ? undefined
         : Number(env.CONTAINER_PIDS_LIMIT),
     ),
+    buildCacheLimit: buildCacheLimit(env.BUILD_CACHE_LIMIT || "off"),
     workerToken: env.WORKER_TOKEN!,
     // Derived, so an existing .env.local needs no new line.
     runnerToken:
@@ -254,6 +259,7 @@ export function localEnvironments(
     REPOSITORY_ROOT: config.repositoryRoot,
     AGENT_IMAGE: config.image,
     CONTAINER_PIDS_LIMIT: String(config.containerPidsLimit),
+    BUILD_CACHE_LIMIT: config.buildCacheLimit,
     CODEX_AUTH_FILE: config.codexAuthFile,
     CLAUDE_CREDENTIALS_FILE: config.claudeCredentialsFile,
     AGY_CREDENTIALS_FILE: config.agyCredentialsFile,

@@ -14,6 +14,7 @@ import {
   type EnvironmentDefinition,
   type Project,
 } from "../../shared/types.ts";
+import { buildCacheLimit } from "../execution.ts";
 import { revisionLabel as agentRevisionLabel } from "../harnesses.ts";
 import {
   hostResources,
@@ -29,7 +30,11 @@ import {
   type RuntimeHost,
 } from "./types.ts";
 
-/** Creates a volume if missing, owned by the runtime user unless `owned` is false. */
+/**
+ * Creates a volume if missing, owned by the runtime user unless `owned` is
+ * false. Its label says which installation it belongs to, as the name does
+ * not: deploy/uninstall.sh deletes by that.
+ */
 export async function volume(
   host: RuntimeHost,
   name: string,
@@ -41,7 +46,9 @@ export async function volume(
   await host.docker([
     "volume",
     "create",
-    ...labels.flatMap((label) => ["--label", label]),
+    ...[
+      ...new Set([...labels, `workbench.installation=${host.installation()}`]),
+    ].flatMap((label) => ["--label", label]),
     name,
   ]);
   if (owned)
@@ -393,7 +400,9 @@ export async function releaseOrphans(host: RuntimeHost) {
  * replaced, unless a container still uses them. Only images this
  * installation built or the agent image's own builds are considered, along
  * with engine images and agent base images the workbench no longer uses.
- * With buildx installed, the default builder's cache is kept under 2 GB.
+ * With buildx installed, the default builder's cache is kept under
+ * BUILD_CACHE_LIMIT. That cache is the whole Docker's, whoever built, so the
+ * setting is off where Docker also serves others.
  */
 export async function pruneImages(host: RuntimeHost) {
   for (const label of [
@@ -407,13 +416,17 @@ export async function pruneImages(host: RuntimeHost) {
       "--filter",
       `label=${label}`,
     ]);
-  if ((await host.run("docker", ["buildx", "version"])).code === 0)
+  const cache = buildCacheLimit(host.config.buildCacheLimit);
+  if (
+    cache !== "off" &&
+    (await host.run("docker", ["buildx", "version"])).code === 0
+  )
     await host.run("docker", [
       "builder",
       "prune",
       "--force",
       "--keep-storage",
-      "2GB",
+      cache,
     ]);
   // Docker refuses to remove a volume or image a container still uses, so
   // sessions whose engine still runs an earlier image keep it.

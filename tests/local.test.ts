@@ -455,6 +455,12 @@ test("the local launcher validates and forwards profile and shell container pids
     localEnvironments(loadLocal(root, parent), parent);
   assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "1024");
   assert.equal(environments().app.CONTAINER_PIDS_LIMIT, undefined);
+  // This Docker holds the developer's own build cache too.
+  assert.equal(environments().worker.BUILD_CACHE_LIMIT, "off");
+  assert.equal(
+    environments({ BUILD_CACHE_LIMIT: "5GB" }).worker.BUILD_CACHE_LIMIT,
+    "5GB",
+  );
   writeFileSync(defaults.envFile, profile + "\nCONTAINER_PIDS_LIMIT=2048\n");
   assert.equal(environments().worker.CONTAINER_PIDS_LIMIT, "2048");
   assert.equal(

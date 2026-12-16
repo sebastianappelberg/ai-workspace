@@ -18,6 +18,7 @@ The application and the worker talk only through the contract in [`server/protoc
 - **Worker → application** (`appCalls`, under `/api/worker`, bearer `WORKER_TOKEN`): claim work, renew leases, report progress and results, read what a call needs.
 - **Application → worker** (`workerCalls`, `POST /rpc`): short environment calls for the owner (files, editor reads and writes, diff, logs, checkpoints, restore, commands, interrupt, sleep, configure, manual start). Each call carries the session's current records; the application has already checked who may make it, and the worker does not ask again.
 - **Agent → worker** (`toolSchema`, `POST /tools`, bearer capability): the session tools of one running turn ([session tools](agent-interface.md)).
+- **Who can connect to the worker:** it listens on every address, because containers reach it at their network's gateway. When `WORKER_PEERS` lists address ranges, as the systemd unit does, [`server/worker-peers.ts`](../server/worker-peers.ts) closes any other connection as soon as it is accepted, going by the socket's own peer address; loopback is always allowed. Unset, as for local use and remote engines, it accepts every peer. The tokens above apply either way.
 
 ## State
 

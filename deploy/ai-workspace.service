@@ -9,7 +9,8 @@ User=workspace
 Group=workspace
 WorkingDirectory=/opt/ai-workspace/current
 EnvironmentFile=/etc/ai-workspace/app.env
-ExecStart=/usr/bin/node --import tsx server/index.ts
+Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/ai-workspace/bin/node --import tsx server/index.ts
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60

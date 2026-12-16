@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   mkdirSync,
@@ -209,11 +210,13 @@ test("a new session's checkout records the default branch it was cloned from", a
   const f = await fixture("master");
   try {
     const runner = f.runtime.run;
-    // Only the checkout's network needs Docker.
-    f.runtime.run = async (executable, args, options) =>
-      executable === "docker"
-        ? { code: 0, stdout: "", stderr: "" }
-        : runner(executable, args, options);
+    // Only the checkout's network needs Docker, and there is none yet.
+    const docker: string[] = [];
+    f.runtime.run = async (executable, args, options) => {
+      if (executable !== "docker") return runner(executable, args, options);
+      docker.push(args.join(" "));
+      return { code: args[1] === "inspect" ? 1 : 0, stdout: "", stderr: "" };
+    };
     const session = { ...f.target.session, id: "fresh" };
     const state = await f.runtime.checkout(
       session,
@@ -225,6 +228,17 @@ test("a new session's checkout records the default branch it was cloned from", a
       sourceFor(f.runtime, f.target.project, "repo", "fixture"),
     );
     assert.equal(state.defaultBranch, "master");
+    // As for every session: deploy/uninstall.sh --purge deletes by this label.
+    const installation = createHash("sha256")
+      .update(f.root)
+      .digest("hex")
+      .slice(0, 12);
+    assert.ok(
+      docker.includes(
+        `network create --label workbench.session=fresh --label workbench.installation=${installation} workbench-fresh-network`,
+      ),
+      docker.join("\n"),
+    );
     assert.equal(f.runtime.state("fresh")!.defaultBranch, "master");
     assert.equal(
       await f.runtime.git("fresh", ["symbolic-ref", "HEAD"]),
