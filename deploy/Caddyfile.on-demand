@@ -1,0 +1,22 @@
+# For --tls on-demand, with any DNS provider: Caddy obtains a certificate for
+# each hostname by itself, over ports 80 and 443. The application's comes when
+# Caddy starts, and a preview's when it is first opened, if the application says
+# on loopback that it serves that hostname (server/tls-ask.ts).
+{
+	on_demand_tls {
+		ask http://127.0.0.1:3002/tls/ask
+	}
+}
+
+{$APP_HOST} {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:3000
+}
+
+# Each session/port gets a distinct origin beneath PREVIEW_HOST.
+*.{$PREVIEW_HOST} {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:3000
+}

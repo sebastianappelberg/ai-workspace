@@ -45,6 +45,15 @@ if [[ $now == true || ( -z $manual && -e $request ) ]]; then
 else
     flock -n 9 || { echo 'Another update is running.'; exit 0; }
 fi
+# Noted and removed before anything below can stop this run, the check of
+# caddy.env above all: ai-workspace-update.path starts this service for as long as
+# the file is there, so a run that stops and leaves it would be started again at
+# once, over and over until systemd gives up.
+requested=false
+if [[ -z $manual && -e $request ]]; then
+    requested=true now=true
+    rm -f "$request"
+fi
 # The owner's choices in Settings, which work the same way: the application
 # can choose between this repository's main and its release tags, nothing else.
 # A host without these files follows main and installs updates by itself. They
@@ -89,9 +98,9 @@ PY
 standing() { grep -qsE '"status": "(available|waiting)"' "$notice_file"; }
 # How things stand, written once and not at every run of the timer, which would
 # show a dismissed notice again. A press is always answered.
-report() { # status revision message
+report() { # status revision message [step] [output file]
     log "$3"
-    if [[ $requested != true ]] && python3 - "$notice_file" "$@" <<'PY'
+    if [[ $requested != true ]] && python3 - "$notice_file" "${@:1:3}" <<'PY'
 import json, sys
 path, *expected = sys.argv[1:]
 try:
@@ -147,22 +156,38 @@ finish() {
     fi
 }
 trap finish EXIT
+# Before everything else, also while updates are paused: every installation has
+# caddy.env, and one without it is not touched until somebody looks at it. Read
+# once, so one run never treats the same Caddy in two ways.
+front_lost="$front_file is missing, cannot be read, or has a choice this version does not know"
+if ! front=$(front_door 2> "$state/front.log"); then
+    cat "$state/front.log" >&2
+    report failed "$here" "$front_lost, so the workbench stays on $running_name. Nothing is updated until that file is back." host "$state/front.log"
+    exit 1
+fi
+if grep -qsF "$front_lost" "$notice_file"; then
+    notice current "$here" "$front_file is back, so updates go on as before."
+fi
 # This run holds the lock, so a notice still in progress outlived its run (a reboot, say).
 if grep -qs '"status": "running"' "$notice_file"; then
     notice skipped "$here" "The last update was interrupted before it finished."
 fi
 [[ -z $current ]] || request_unit "$current" || log 'Could not set up the Update now button.'
-requested=false
-if [[ -z $manual && -e $request ]]; then
-    requested=true now=true
-    rm -f "$request"
-fi
 # The owner can pause updates; a reviewed checkout is still deployed on request.
 if [[ -z $manual && -e $data/updates-paused ]]; then
     echo 'Updates are paused.'
     [[ $requested != true ]] || notice skipped "$here" "Updates are paused, so the workbench stays on $running_name."
     exit 0
 fi
+# Where the proxy is the owner's, nothing named Caddy on this host is the
+# workbench's, and no line below touches one.
+if ! own_caddy=$(managed_caddy "$front" 2> "$state/front.log"); then
+    cat "$state/front.log" >&2
+    notice failed "$here" "What is in front of the workbench could not be established, so it stays on $running_name." host "$state/front.log"
+    exit 1
+fi
+caddy_unit=(caddy)
+[[ $own_caddy == true ]] || caddy_unit=()
 # The release that introduced the operations runner was delivered by the update
 # script before it, which didn't know about it. This is the first run that does,
 # whether or not main has moved since. The application restarts briefly to read
@@ -273,6 +298,11 @@ failed() { # message step [output file]: nothing switched yet, so the running re
     exit 1
 }
 
+# One from before this choice would put its own Caddy, set up for Cloudflare, in
+# place of what is there. Only --source can select one.
+if [[ $front != cloudflare ]] && ! grep -qs '^front_door()' "$release/deploy/lib.sh"; then
+    failed "It is from before --tls on-demand and --proxy external, and this host uses $front." host
+fi
 # Host tools the new revision pins. Node is installed beside the running one.
 # shellcheck source=deploy/versions.env
 source "$release/deploy/versions.env"
@@ -290,8 +320,10 @@ if ! runuser -u workspace -- env "PATH=$tools_path" sh -c 'cd "$1" && npm ci --n
 fi
 chown -R root:root "$release"
 install_gh "$GH_VERSION" || log "gh $GH_VERSION could not be installed; keeping the current gh."
-caddy_before=$(cat /usr/local/lib/caddy-build 2>/dev/null || true)
-build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_IMAGE" \
+# Another file there means another Caddy, which only a restart puts to use.
+caddy_binary() { stat -c '%i %Y' /usr/local/bin/caddy 2>/dev/null || true; }
+caddy_before=$(caddy_binary)
+[[ $own_caddy == false ]] || build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_IMAGE" \
     || log "Caddy $CADDY_VERSION could not be built; keeping the current Caddy."
 
 # Agent turns finish first: the worker claims nothing new and exits when idle.
@@ -300,6 +332,11 @@ if systemctl is-active --quiet ai-workspace-worker; then
     notice running "$revision" "$name passed its tests. Waiting for running agent turns to finish before restarting…"
     systemctl kill --kill-whom=main --signal=SIGUSR2 ai-workspace-worker
     while systemctl is-active --quiet ai-workspace-worker; do sleep 5; done
+fi
+# Asked again, since the build and running turns can take hours.
+if [[ $(managed_caddy "$front" 2> "$state/front.log") != "$own_caddy" ]]; then
+    systemctl start ai-workspace-worker || true
+    failed "Its Caddy would replace one that is no longer known as the workbench's." host "$state/front.log"
 fi
 notice running "$revision" "Restarting on $name…"
 # A worker that crashed while draining may be restarting; its turns resume later.
@@ -312,7 +349,7 @@ switch() {
     ln -sfn "$1" /opt/ai-workspace/current.next
     mv -Tf /opt/ai-workspace/current.next /opt/ai-workspace/current
     install_units "$1/deploy/ai-workspace.service" "$1/deploy/ai-workspace-worker.service" \
-        "$1/deploy/caddy.service" "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer"
+        "$1/deploy/ai-workspace-update.service" "$1/deploy/ai-workspace-update.timer"
     # A release from before the operations runner has no unit, and no routes for it.
     if [[ -f $1/deploy/ai-workspace-runner.service ]]; then
         install_units "$1/deploy/ai-workspace-runner.service"
@@ -320,7 +357,10 @@ switch() {
         systemctl disable --quiet ai-workspace-runner 2>/dev/null || true
         rm -f /etc/systemd/system/ai-workspace-runner.service
     fi
-    install -m 0644 "$1/deploy/Caddyfile" /etc/caddy/Caddyfile
+    if [[ $own_caddy == true ]]; then
+        replace "$1/deploy/caddy.service" "$caddy_service"
+        install_caddyfile "$1" "$front"
+    fi
     systemctl daemon-reload
     request_unit "$1" || log 'Could not set up the Update now button.'
 }
@@ -362,10 +402,11 @@ if ! healthy; then
     exit 1
 fi
 rm -f "$state/failed-revision"
-systemctl enable --quiet ai-workspace ai-workspace-worker caddy ai-workspace-update.timer
+systemctl enable --quiet ai-workspace ai-workspace-worker "${caddy_unit[@]}" ai-workspace-update.timer
 systemctl start ai-workspace-worker
 start_runner
-if [[ $(cat /usr/local/lib/caddy-build 2>/dev/null || true) != "$caddy_before" ]]; then
+if [[ $own_caddy == false ]]; then :
+elif [[ $(caddy_binary) != "$caddy_before" ]]; then
     systemctl restart caddy
 else
     systemctl reload-or-restart caddy

@@ -151,20 +151,132 @@ EOF
     fi
     chmod 0600 "$config/app.env" "$config/runner.env"
 }
+# The functions from here to "end of the copies" are also in install.sh, and all
+# but the last in uninstall.sh: both run before, or without, this file.
+# Whether something is at a path: 0 it is, 1 it is not, 2 could not look. A shell
+# test answers "no" to the last as well.
+look() {
+    local said
+    said=$(LC_ALL=C stat -- "$1" 2>&1) && return 0
+    [[ $said != *'No such file or directory'* ]] || return 1
+    echo "Could not look whether $1 is there: $said" >&2
+    return 2
+}
+# For where "no" leads to replacing or deleting something, or to reporting
+# success: without an answer the run ends here. Not for subshells.
+there() {
+    local status=0
+    look "$1" || status=$?
+    (( status != 2 )) || exit 1
+    return "$status"
+}
+# What is in front of the application, as caddy.env says: "cloudflare" or
+# "on-demand" for the workbench's own Caddy, by how it obtains certificates, or
+# "external" for a web server of the owner's. A host from before there was a
+# choice has neither key, and uses Cloudflare. Every installation has the file,
+# so one that is missing is no answer.
+front_file=/etc/ai-workspace/caddy.env
+front_door() { # [caddy.env]
+    local file=${1:-$front_file} text line proxy='' tls=''
+    # It holds a token, so nothing that was read is ever printed. Why it could not
+    # be read is said by cat itself.
+    if ! text=$(cat "$file"); then
+        echo "$file could not be read, and only it says what is in front of the workbench. [person] Put it back, from a backup or by hand: APP_HOST= and PREVIEW_HOST= with the hostnames, and then PROXY=external for a web server of yours, TLS=on-demand, or CLOUDFLARE_API_TOKEN= with the token" >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        case $line in PROXY=*) proxy=${line#*=} ;; TLS=*) tls=${line#*=} ;; esac
+    done <<< "$text" || return 1
+    case ${proxy:-caddy}/${tls:-cloudflare} in
+        caddy/cloudflare|caddy/on-demand) echo "${tls:-cloudflare}" ;;
+        external/cloudflare) echo external ;;
+        *) echo "$file has a PROXY or TLS which this version does not know" >&2; return 1 ;;
+    esac
+}
+# Whose Caddy is on this host: ours, none, theirs or unreadable. Only its unit
+# says so, which has had this line in every version. Whatever stops, replaces or
+# deletes the unit, the Caddyfile, the binary or /var/lib/caddy asks this first
+# and goes on only with "ours". That stays true when something is interrupted,
+# because the unit is the first of them to come and the last to go.
+caddy_service=/etc/systemd/system/caddy.service
+whose_caddy() {
+    local status=0 text
+    look "$caddy_service" || status=$?
+    if (( status == 1 )); then echo none
+    elif (( status == 2 )) || ! text=$(cat "$caddy_service"); then echo unreadable
+    elif [[ $'\n'$text$'\n' == *$'\n'"Description=Caddy, the AI Workspace's TLS front end"$'\n'* ]]; then echo ours
+    else echo theirs
+    fi
+}
+# The first sign of a Caddy that is not the workbench's, or nothing.
+other_caddy() {
+    local path status
+    for path in "$caddy_service" /etc/caddy/Caddyfile /usr/local/bin/caddy /usr/bin/caddy /lib/systemd/system/caddy.service; do
+        status=0
+        look "$path" || status=$?
+        (( status != 2 )) || return 1
+        if (( status == 0 )); then echo "$path"; return 0; fi
+    done
+}
+# end of the copies
+lib_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Whether the Caddy here is the workbench's to act on: "true", or "false" behind
+# a web server of the owner's. Fails where the host is not what caddy.env says.
+managed_caddy() { # what front_door says
+    [[ $1 != external ]] || { echo false; return 0; }
+    case $(whose_caddy) in
+        ours) echo true; return 0 ;;
+        none) echo "$front_file says that the workbench has its own Caddy, but $caddy_service is missing. To put it back, run the installer again: sudo bash /opt/ai-workspace/current/deploy/install.sh, with --app and --preview" >&2 ;;
+        theirs) echo "$front_file says that the workbench has its own Caddy, but $caddy_service is not the workbench's, so it stays as it is. [person] If that Caddy is yours, the workbench can run behind it: run the installer again with --proxy external" >&2 ;;
+    esac
+    return 1
+}
+# Replaces a file in one step. It is prepared in the workbench's own directory:
+# what else lies beside the target is not its to replace.
+replace() { # file, target
+    local next=/etc/ai-workspace/${2##*/}.next
+    install -m 0644 "$1" "$next" && mv -f "$next" "$2"
+}
+# Comes before anything else of Caddy: puts the unit in place that makes the rest
+# the workbench's, where there is no other Caddy.
+claim_caddy() {
+    local whose other
+    whose=$(whose_caddy)
+    [[ $whose != ours ]] || return 0
+    [[ $whose != unreadable ]] || return 1
+    other=$(other_caddy) || return 1
+    if [[ -z $other ]]; then replace "$lib_dir/caddy.service" "$caddy_service"; return; fi
+    echo "This server has a Caddy that is not the workbench's ($other), so it stays as it is." >&2
+    return 1
+}
+# The configuration a release has for the workbench's own Caddy.
+install_caddyfile() { # release, cloudflare or on-demand
+    local file=$1/deploy/Caddyfile
+    [[ $2 != on-demand ]] || file+=.on-demand
+    install -d -m 0755 /etc/caddy && replace "$file" /etc/caddy/Caddyfile
+}
+# Which Caddy was built, in the directory that is about this host only. Earlier
+# versions kept it at the second path, which is only ever read: nothing says who
+# wrote the file there. The newer of the two counts, as after running such a
+# version again.
+caddy_built=/var/lib/ai-workspace-update/caddy-build
+caddy_built_before=/usr/local/lib/caddy-build
 # Caddy with the Cloudflare DNS module, built from source in a pinned Go
 # container; Go verifies every module against its checksum database.
 build_caddy() {
-    local caddy=$1 dns=$2 xcaddy=$3 image=$4 arch out
+    local caddy=$1 dns=$2 xcaddy=$3 image=$4 arch out next built=$caddy_built
     local want="caddy $caddy cloudflare $dns"
-    if [[ -x /usr/local/bin/caddy && $(cat /usr/local/lib/caddy-build 2>/dev/null) == "$want" ]]; then return 0; fi
+    claim_caddy || return 1
+    [[ ! $caddy_built_before -nt $caddy_built ]] || built=$caddy_built_before
+    if [[ -x /usr/local/bin/caddy && $(cat "$built" 2>/dev/null) == "$want" ]]; then return 0; fi
     arch=$(host_arch); out=$(mktemp -d)
     docker run --rm -v "$out:/out" -e CGO_ENABLED=0 -e GOARCH="$arch" -e GOFLAGS=-trimpath "$image" \
         sh -c "go install github.com/caddyserver/xcaddy/cmd/xcaddy@$xcaddy && /go/bin/xcaddy build $caddy --with github.com/caddy-dns/cloudflare@$dns --output /out/caddy"
     "$out/caddy" list-modules | grep -x 'dns.providers.cloudflare' >/dev/null \
         || { rm -rf "$out"; echo 'The Caddy build lacks the Cloudflare DNS module' >&2; return 1; }
-    install -m 0755 "$out/caddy" /usr/local/bin/caddy.next
-    mv -f /usr/local/bin/caddy.next /usr/local/bin/caddy
-    install -d /usr/local/lib
-    echo "$want" > /usr/local/lib/caddy-build
+    next=$(mktemp /usr/local/bin/caddy.XXXXXX) || { rm -rf "$out"; return 1; }
+    { install -m 0755 "$out/caddy" "$next" && mv -f "$next" /usr/local/bin/caddy \
+        && install -d -m 0700 "${caddy_built%/*}" && echo "$want" > "$caddy_built"; } \
+        || { rm -rf "$out" "$next"; echo 'The Caddy build could not be put in place' >&2; return 1; }
     rm -rf "$out"
 }

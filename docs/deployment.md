@@ -1,6 +1,6 @@
 # Hosted deployment
 
-Deploy privately for one owner on one Docker host. The application runs as an unprivileged user without Docker access; a separate trusted worker owns Docker and narrowly authenticated gateway operations. Caddy terminates TLS in front of both. Multi-host scheduling and teams are outside this release.
+Deploy privately for one owner on one Docker host. The application runs as an unprivileged user without Docker access; a separate trusted worker owns Docker and narrowly authenticated gateway operations. The workbench's own Caddy terminates TLS in front of both, or [a web server of yours](#behind-your-own-web-server) does. Multi-host scheduling and teams are outside this release.
 
 ## Launch
 
@@ -28,7 +28,7 @@ python scripts/launch.py up --domain example.com --repo https://github.com/OWNER
 
 If the key has a passphrase, load it into `ssh-agent` first. SSH uploads use UTF-8 bytes with Linux line endings on every platform, for both the shell script and the DNS token. Tokens are entered privately; the cloud token never reaches the server and nothing secret goes into cloud-init, which session containers might read through the provider's metadata service.
 
-Installation success means the application, worker and Caddy are active and local application health responds. DNS propagation and the first public HTTPS certificate may take longer. Check the server, application health and any unfinished step with:
+Installation success means the application, worker and Caddy are active and local application health responds. DNS propagation and the first public HTTPS certificate may take longer. `--tls on-demand` keeps the Cloudflare token off the server ([certificates](#certificates)); `up` itself still needs it for the DNS records. Check the server, application health and any unfinished step with:
 
 ```sh
 python3 scripts/launch.py status --domain example.com
@@ -55,19 +55,28 @@ The installer runs on Debian, Ubuntu or Raspberry Pi OS (amd64 or arm64) with sy
 It needs:
 
 - root, or a user with passwordless `sudo`;
-- TCP ports 80 and 443 for the workbench alone, reachable from the internet (forwarded, for a home network). It runs its own Caddy and cannot share these ports with another web server yet;
+- TCP ports 80 and 443 reachable from the internet (forwarded, for a home network), and free for the workbench's own Caddy. If a web server already has them, put the workbench [behind it](#behind-your-own-web-server);
 - TCP ports 3000, 3002 and 3081 free on the server;
 - 10 GB of free disk for the install and 30 GB or more for projects, also where Docker keeps its data; 4 CPUs and 8 GB of memory are recommended. A Raspberry Pi should boot from an SSD;
-- the user and group names `workspace`, `workspace-worker`, `workspace-runner` and `caddy` unused: the installer makes these accounts itself, and one of them controls the server through Docker. It accepts existing ones only from an installation it recorded, or from a finished one of an earlier version;
-- two [hostnames](#hostnames) in a domain whose DNS is at Cloudflare.
+- the user and group names `workspace`, `workspace-worker`, `workspace-runner` and, for its own Caddy, `caddy` unused: the installer makes these accounts itself, and one of them controls the server through Docker. It accepts existing ones only from an installation it recorded, or from a finished one of an earlier version;
+- two [hostnames](#hostnames) in a domain of yours, at any DNS provider.
+
+Then choose what is in front of it. All three run the same version and can be [changed later](#changing-it-later).
+
+| You have | Options | Certificates |
+| --- | --- | --- |
+| DNS at Cloudflare (recommended) | none, or `--tls cloudflare` | a wildcard through DNS, before anybody visits; needs an API token |
+| DNS anywhere else | `--tls on-demand` | one per hostname, when it is first opened; no token ([what that means](#certificates)) |
+| a web server on ports 80 and 443 | `--proxy external` | your web server's ([how](#behind-your-own-web-server)) |
 
 **Only a person can do these**, each with the command that verifies it:
 
 | Step | Verify |
 | --- | --- |
-| Create a Cloudflare API token at <https://dash.cloudflare.com/profile/api-tokens> with **Zone → Zone → Read** and **Zone → DNS → Edit**, for that zone only, and put it in `CLOUDFLARE_API_TOKEN` | `curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify` |
-| Only without `launch.py install`: add the two DNS records, with the proxy off | `getent ahosts ai.example.com; getent ahosts test.preview.ai.example.com` |
+| Only with `--tls cloudflare`: create an API token at <https://dash.cloudflare.com/profile/api-tokens> with **Zone → Zone → Read** and **Zone → DNS → Edit**, for that zone only, and put it in `CLOUDFLARE_API_TOKEN` | `curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify` |
+| Unless `launch.py install` has a Cloudflare token: add the [DNS records](#dns-records) | `getent ahosts ai.example.com; getent ahosts test.preview.ai.example.com` |
 | Forward ports 80 and 443, or open them in the provider's firewall, if there is one in front of the server | from another machine, once it runs: `nc -zvw5 ai.example.com 443` |
+| Only with `--proxy external`: give your web server the two hostnames and certificates for them | `python3 deploy/check-proxy.py --app ai.example.com --preview preview.ai.example.com` |
 | [Setup in the browser](#setup-in-the-browser) | `curl -fsS https://ai.example.com/api/health`, then sign in |
 
 ### Install from your computer
@@ -80,7 +89,7 @@ python3 scripts/launch.py install --host root@203.0.113.5 \
 python3 scripts/launch.py status --app ai.example.com              # verify
 ```
 
-`--host` is any SSH destination, including a name from `~/.ssh/config`; the launcher uses your own SSH configuration and known hosts, or `--ssh-key`. It runs the [checks](#checks), creates the two DNS records when `CLOUDFLARE_API_TOKEN` is set (it refuses to go on while any record of these names points elsewhere or is proxied; `--check` says so too), gives a private repository its deploy key, installs, and then tests from your computer that ports 80 and 443 can be reached and that the worker's internal gateway does not answer. Like `up`, it keeps a receipt, can be rerun after an interruption, and takes `--repo`, `--channel` and `--manual-updates`. It installs the repository of your checkout's origin, so in a [fork](#forks) without release tags add `--channel main`.
+`--host` is any SSH destination, including a name from `~/.ssh/config`; the launcher uses your own SSH configuration and known hosts, or `--ssh-key`. It runs the [checks](#checks), creates the two DNS records when `CLOUDFLARE_API_TOKEN` is set, whichever options you chose (it refuses to go on while any record of these names points elsewhere or is proxied; `--check` says so too), gives a private repository its deploy key, installs, and then tests from your computer that ports 80 and 443 can be reached and that the worker's internal gateway does not answer. Like `up`, it keeps a receipt, can be rerun after an interruption, and takes `--repo`, `--channel` and `--manual-updates`. `--tls` and `--proxy` are passed on; with `--proxy external` it tests your web server from your computer instead, and does not judge port 80. It installs the repository of your checkout's origin, so in a [fork](#forks) without release tags add `--channel main`.
 
 ### Install on the server itself
 
@@ -97,11 +106,11 @@ curl -fsSL "https://raw.githubusercontent.com/$repo/${commit:?}/deploy/install.s
   --app ai.example.com --preview preview.ai.example.com --repo "https://github.com/$repo"
 ```
 
-That only checks; run the last command again without `--check` to install. It installs the latest release and keeps following releases. The clone, which holds history without file contents, is there to ignore tags that are not on `main`, as the updater does; delete it afterwards. To follow `main`, as a [fork](#forks) usually should, skip it, use `main` in place of `$commit` and add `--channel main`. `--manual-updates` makes later updates wait for Update now.
+Add `--tls on-demand` or `--proxy external` at the end if you chose one; neither needs `CLOUDFLARE_API_TOKEN`. That only checks; run the last command again without `--check` to install. It installs the latest release and keeps following releases. The clone, which holds history without file contents, is there to ignore tags that are not on `main`, as the updater does; delete it afterwards. To follow `main`, as a [fork](#forks) usually should, skip it, use `main` in place of `$commit` and add `--channel main`. `--manual-updates` makes later updates wait for Update now.
 
 From a checkout, `sudo bash deploy/install.sh --app … --preview …` uses its origin. For a private repository give the SSH URL (`git@github.com:OWNER/REPO.git`); the installer prints a deploy key to add read-only, and `sudo bash deploy/install.sh deploy-key` prints it again.
 
-Running the installer again keeps existing configuration and data; `--channel` and `--manual-updates` then change those settings only when given, and a different `--repo` [moves the host](#forks). It also installs a newer version, except where updates are manual: there it only reports one. It waits for an update that is running.
+Running the installer again keeps existing configuration and data, including `--tls` and `--proxy`; `--channel` and `--manual-updates` then change those settings only when given, and a different `--repo` [moves the host](#forks). It also installs a newer version, except where updates are manual: there it only reports one. It waits for an update that is running.
 
 ### Checks
 
@@ -128,7 +137,7 @@ A check that gets no answer, because a command failed, also stops the install, w
 
 Rules of yours that deny, reject or drop something stay as they are: the checks list them word for word, since they cannot tell whether one of them blocks the workbench. If ufw is off and has such rules saved, it stays off, because turning it on would apply them and one may be about SSH; the server then stays without a firewall, as before. ufw keeps one rule per port and source, so where you have one for a port the workbench needs, the installer adds none of its own, which would replace yours. A `WARN` says so in both cases, and what it means for the server.
 
-Whether the ports work is tested instead. At its end the installer calls the worker from a container on a network made as session networks are. If that fails, it exits with an error, says the likely cause and lists those rules again; once it is solved, run it again. Ports 80 and 443 cannot be tested from the server itself: `launch.py install` tests them from your computer and fails in the same way, and the installer on its own prints the command to run from another machine.
+Whether the ports work is tested instead. At its end the installer calls the worker from a container on a network made as session networks are. If that fails, it exits with an error, says the likely cause and lists those rules again; once it is solved, run it again. Ports 80 and 443 cannot be tested from the server itself: `launch.py install` tests them from your computer and fails in the same way, and the installer on its own prints the command to run from another machine. If Caddy does not run, the installer fails too, with the command that shows its log.
 
 Port 3081 is the worker's internal gateway, which session containers call. It does not depend on the firewall: the worker hangs up on every peer except the server itself and the ranges in `WORKER_PEERS`, which its service sets to `172.16.0.0/12`, before it reads anything. Machines of a private network in that range, such as the default network at AWS (`172.31.0.0/16`), can connect, and need a token as containers do. To check it from another machine: `curl http://ai.example.com:3081` must fail.
 
@@ -136,16 +145,152 @@ Port 3081 is the worker's internal gateway, which session containers call. It do
 
 **Build cache.** The worker keeps Docker's build cache under 2 GB (`BUILD_CACHE_LIMIT` in `/etc/ai-workspace/worker.env`, a size such as `5GB` or `off`). Docker cannot limit that to one program's builds, so it is `off` on a Docker that was there before the workbench; prune it yourself with `docker builder prune`.
 
+### DNS records
+
+| | Records | When |
+| --- | --- | --- |
+| `--tls cloudflare` | `ai.example.com` and `*.preview.ai.example.com`, A and/or AAAA, to the server, DNS only | visitors need them; certificates do not wait for them |
+| `--tls on-demand` | the same two, at any provider that has wildcard records | **first**: Let's Encrypt visits the hostname before it gives a certificate |
+| `--proxy external` | the same two, to wherever visitors meet your web server | as your certificates need them |
+
+An AAAA record must work as well as the A record, since Let's Encrypt prefers it. **[person]** Add them in the provider's DNS settings. Verify: `getent ahosts ai.example.com; getent ahosts test.preview.ai.example.com`, each with an address that leads to the server.
+
+### Certificates
+
+With **`--tls cloudflare`**, the default, Caddy proves through Cloudflare's DNS that the domain is yours and obtains one certificate for the application and one wildcard for all previews. Choose it if your DNS is there.
+
+With **`--tls on-demand`**, Caddy obtains a certificate for each hostname by itself, over ports 80 and 443, with any DNS provider and no token on the server. The application's comes when Caddy starts and can reach Let's Encrypt, a preview's when it is first opened. Before it asks for one, Caddy asks the application on `127.0.0.1:3002`, which agrees only to its own hostname and to ports that a session declares while it is not archived; nobody can make the server fetch certificates for other names. Know that:
+
+- the first visit to a new preview waits a few seconds;
+- Let's Encrypt gives out about 50 new certificates per registered domain (`example.com`) a week, and every session and port is one. Renewals do not count. When they are used up, new previews show a TLS error until some are free again, which takes hours; the application and earlier previews go on;
+- session hostnames (`s-SESSION-p-PORT.preview.ai.example.com`) appear in the public certificate-transparency logs. They hold random IDs and grant nothing: a preview still asks for your sign-in or a share link;
+- both ports must be open to the whole internet.
+
+Verify either one: `curl -fsS https://ai.example.com/api/health`. If it fails, `sudo journalctl -u caddy -n 50` on the server says why. Caddy tries again by itself after DNS or a firewall is corrected, after a while; `sudo systemctl restart caddy` tries at once.
+
+### Behind your own web server
+
+With `--proxy external` the workbench brings no Caddy and does not look at, change or remove one that is there. The application listens on `127.0.0.1:3000` of the server only, and your web server brings both hostnames to it. It must
+
+- answer HTTPS for `ai.example.com` and `*.preview.ai.example.com`, each with a valid certificate;
+- keep the **Host** header as the browser sent it: it decides which session's preview answers;
+- pass on WebSockets (terminals, previews), and pass on answers as they come (event streams), without a short timeout or a small limit for uploads;
+- run on the server itself. **In a container** it needs the host's network (`network_mode: host`), because `127.0.0.1` in a container is the container.
+
+Three examples follow; replace the hostnames. The tests run them as they are here, with nginx, Caddy and Traefik.
+
+**nginx**, for instance as `/etc/nginx/conf.d/ai-workspace.conf`. The wildcard name needs a certificate obtained through DNS, such as with certbot's plugin for your DNS provider (`certbot certonly --dns-PROVIDER -d ai.example.com -d '*.preview.ai.example.com'`), or one you have:
+
+```nginx
+map $http_upgrade $workbench_connection {
+    default upgrade;
+    ""      close;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name ai.example.com *.preview.ai.example.com;
+    ssl_certificate     /etc/letsencrypt/live/ai.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ai.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $workbench_connection;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        client_max_body_size 0;
+    }
+}
+```
+
+Test and load it: `sudo nginx -t && sudo systemctl reload nginx`.
+
+**Caddy**, of your own. It can obtain its certificates on demand from any DNS provider's records, and ask the workbench about each name as [above](#certificates), with the same limits. The first block holds global options, of which a Caddyfile has one, at its top: add `on_demand_tls` to yours if you have it. If that already asks something else, use a wildcard through DNS instead (`tls { dns PROVIDER … }` in place of `on_demand`, with that provider's module).
+
+```caddyfile
+{
+	on_demand_tls {
+		ask http://127.0.0.1:3002/tls/ask
+	}
+}
+
+ai.example.com {
+	reverse_proxy 127.0.0.1:3000
+}
+
+*.preview.ai.example.com {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:3000
+}
+```
+
+Test and load it: `sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy`.
+
+**Traefik**, as a file for its [file provider](https://doc.traefik.io/traefik/providers/file/). `websecure` is your entry point on port 443, and `letsencrypt` your certificate resolver, which needs a DNS challenge for the wildcard. With a certificate you already have, write `tls: {}` and list it under `tls.certificates`.
+
+```yaml
+http:
+  routers:
+    workbench:
+      rule: Host(`ai.example.com`) || HostRegexp(`^[^.]+\.preview\.ai\.example\.com$`)
+      entryPoints: [websecure]
+      service: workbench
+      tls:
+        certResolver: letsencrypt
+        domains:
+          - main: ai.example.com
+          - main: "*.preview.ai.example.com"
+  services:
+    workbench:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+```
+
+**Verify** from any computer with a checkout, or on the server with `/opt/ai-workspace/current/deploy/check-proxy.py`:
+
+```sh
+python3 deploy/check-proxy.py --app ai.example.com --preview preview.ai.example.com
+```
+
+It asks for both hostnames over HTTPS and says, line by line, whether this workbench answers with the Host header intact and whether WebSockets get through. `FAILED` says what came back instead. `NOT TESTED` means that it could not ask, which is not a pass. The installer and `launch.py install` run the same test and fail when it does. The order does not matter: install first and configure your web server after, or the other way round, then run the installer again. It never reads your web server's configuration.
+
+### Changing it later
+
+Run the installer again on the server, or `launch.py install` from your computer, with the new choice. Without these options it keeps what is there. `--check` first shows what would change.
+
+```sh
+sudo bash /opt/ai-workspace/current/deploy/install.sh --app ai.example.com --preview preview.ai.example.com --tls on-demand
+sudo bash /opt/ai-workspace/current/deploy/install.sh --app ai.example.com --preview preview.ai.example.com --proxy external
+sudo bash /opt/ai-workspace/current/deploy/install.sh --app ai.example.com --preview preview.ai.example.com --proxy caddy
+```
+
+The server keeps working as before until the end of the run. If Caddy does not start with a new `--tls`, the one before comes back and the run fails with what to look at.
+
+- To `--tls cloudflare`, the token is read from `CLOUDFLARE_API_TOKEN` (with `sudo --preserve-env=CLOUDFLARE_API_TOKEN`) or asked for. To anything else, it is deleted from the server: **[person]** revoke it at Cloudflare if nothing else uses it.
+- To `--proxy external`, the workbench's own Caddy is stopped and deleted with its certificates, so ports 80 and 443 are free for yours. Nobody reaches the workbench until your web server answers.
+- To `--proxy caddy`, ports 80 and 443 must be free first: **[person]** decide what becomes of the web server there. Add `--tls on-demand` unless your DNS is at Cloudflare.
+
+The choice is in `/etc/ai-workspace/caddy.env` (`PROXY` and `TLS`; neither means Cloudflare). Change it with the installer, not there, because more than that file belongs to it. Without that file the installer, updates, backups, restores and removal stop and say so, since nothing else tells whose web server this is: put it back, from a backup or by hand.
+
+Whether a Caddy on the server is the workbench's is decided by its unit, `/etc/systemd/system/caddy.service`, which describes itself as `Caddy, the AI Workspace's TLS front end`. One with any other description is yours, and nothing of it is stopped, replaced or deleted. If you make a unit of your own from the workbench's, give it a description of its own.
+
 ### What the installer adds
 
-Docker (`docker.io`) and packages such as `sqlite3` and `unattended-upgrades` only if missing, the pinned Node.js and GitHub CLI releases (`deploy/versions.env`) under `/opt/ai-workspace` for the workbench alone, Caddy with its Cloudflare DNS module built from source in a pinned Go container, the service accounts, `/etc/ai-workspace/{app,worker,runner,caddy}.env`, the systemd services and the update timer, and the first agent image. It records its changes to the server in `/var/lib/ai-workspace-update/installed`, which [removal](#remove-it-from-a-server-that-stays) follows.
+Docker (`docker.io`) and packages such as `sqlite3` and `unattended-upgrades` only if missing, the pinned Node.js and GitHub CLI releases (`deploy/versions.env`) under `/opt/ai-workspace` for the workbench alone, Caddy with its Cloudflare DNS module built from source in a pinned Go container (not with `--proxy external`), the service accounts, `/etc/ai-workspace/{app,worker,runner,caddy}.env`, the systemd services and the update timer, and the first agent image. It records its changes to the server in `/var/lib/ai-workspace-update/installed`, which [removal](#remove-it-from-a-server-that-stays) follows; for Caddy, its [unit](#changing-it-later) has to say that it is the workbench's as well.
 
 ### Hostnames
 
 The workbench needs two names: one for the application and one below which every preview gets its own, such as `ai.example.com` and `preview.ai.example.com`. `--app` and `--preview` take whole hostnames; in `launch.py` a single label such as `work` is completed with `--domain`.
 
 - **Whole hostnames only.** The workbench cannot live under a path such as `example.com/ai`.
-- **DNS only at Cloudflare** (grey cloud) for both `ai.example.com` and `*.preview.ai.example.com`. Cloudflare's proxy has no certificate for names that deep, and the checks refuse it.
+- **DNS only** (grey cloud) for both `ai.example.com` and `*.preview.ai.example.com`, if your DNS is at Cloudflare. Its proxy has no certificate for names that deep, and the checks refuse it, except with `--proxy external`, where they warn.
 - **Not a domain whose other sites set domain-wide cookies.** A preview runs code written by agents, and the browser sends it every cookie set for a parent domain. If `shop.example.com` sets its login for `.example.com`, previews below `example.com` receive it. Use a separate domain for `--preview` then. The workbench's own cookies are bound to their exact host ([details](#authentication-and-networking)).
 - The application's name must not lie below the preview name.
 
@@ -153,7 +298,7 @@ The workbench needs two names: one for the application and one below which every
 
 The installer does not rename an installation. Do this while no agent turn is running:
 
-1. **[person]** Add DNS-only records for the new names: `NEW_APP` and `*.NEW_PREVIEW`. Verify: `getent ahosts NEW_APP; getent ahosts test.NEW_PREVIEW`. If they are in another Cloudflare zone, the token needs that zone too: put one that covers it in `CLOUDFLARE_API_TOKEN` in `/etc/ai-workspace/caddy.env`.
+1. **[person]** Add [DNS records](#dns-records) for the new names: `NEW_APP` and `*.NEW_PREVIEW`. Verify: `getent ahosts NEW_APP; getent ahosts test.NEW_PREVIEW`. Behind your own web server, add the names and certificates there too. With `--tls cloudflare`, if they are in another Cloudflare zone, the token needs that zone too: put one that covers it in `CLOUDFLARE_API_TOKEN` in `/etc/ai-workspace/caddy.env`.
 2. **[person]** On GitHub, under Settings → Developer settings → GitHub Apps, open the workbench's sign-in app and change its Callback URL to `https://NEW_APP/auth/callback`, and its Homepage URL. Signing in at the new address verifies it.
 3. On the server:
 
@@ -162,7 +307,7 @@ The installer does not rename an installation. Do this while no agent turn is ru
    sudo sed -i "s#^APP_ORIGIN=.*#APP_ORIGIN=https://$app#; s#^PREVIEW_ORIGIN=.*#PREVIEW_ORIGIN=https://$preview#" /etc/ai-workspace/app.env
    sudo sed -i "s#^APP_HOST=.*#APP_HOST=$app#; s#^PREVIEW_HOST=.*#PREVIEW_HOST=$preview#" /etc/ai-workspace/caddy.env
    sudo sed -i "s#^RUNNER_APP_ORIGIN=.*#RUNNER_APP_ORIGIN=https://$app#" /etc/ai-workspace/runner.env
-   sudo systemctl restart ai-workspace ai-workspace-runner caddy
+   sudo systemctl restart ai-workspace ai-workspace-runner caddy    # without caddy behind your own web server
    curl -fsS "https://$app/api/health"    # verify; the certificate can take a minute
    ```
 4. **[person]** Sign in at the new address and turn push notifications on again on each device. Passkeys are bound to the old name, so if you use them, [reset them](#authentication-and-networking) (`sudo rm /var/lib/workspace-runner/passkeys/owner.json`) and add new ones straight away in Settings.
@@ -177,7 +322,7 @@ python3 scripts/launch.py down --app ai.example.com            # stop it
 python3 scripts/launch.py down --app ai.example.com --purge    # delete it
 ```
 
-`down` stops and disables the services and session containers, then removes the DNS records and last the deploy key the launcher created. It stops at the first step that fails, and running it again goes on from there. Data, configuration and firewall rules stay, and the same `install` command resumes it. It leaves a deploy key unless it is certain that the launcher gave the server that access, and tells you so. `--purge` also deletes what the installer recorded as its own: projects, sessions, sign-ins, configuration, accounts, and its firewall and update settings, with the Docker containers, volumes and images labelled as this installation's. Both need Docker running, because only Docker can say that no container of the workbench runs any more. If it does not answer, or anything cannot be stopped or deleted, the command fails and keeps its record, the receipt, the DNS records and the deploy key. Volumes merely named `workbench-*`, as older versions made them, and directories the installer did not record are listed for you to decide. Installed packages, including Docker with its configuration, stay, as does everything that was there before; it lists what is left. If you added ufw rules since, ufw stays on. Nothing ever deletes the server.
+`down` stops and disables the services and session containers, then removes the DNS records and last the deploy key the launcher created. It stops at the first step that fails, and running it again goes on from there. Data, configuration and firewall rules stay, and the same `install` command resumes it. It leaves a deploy key unless it is certain that the launcher gave the server that access, and tells you so. `--purge` also deletes what the installer recorded as its own: projects, sessions, sign-ins, configuration, accounts, and its firewall and update settings, with the Docker containers, volumes and images labelled as this installation's. Both need Docker running, because only Docker can say that no container of the workbench runs any more. If it does not answer, or anything cannot be stopped or deleted, the command fails and keeps its record, the receipt, the DNS records and the deploy key. Volumes merely named `workbench-*`, as older versions made them, and directories the installer did not record are listed for you to decide. Installed packages, including Docker with its configuration, stay, as does everything that was there before, including a Caddy of yours; it lists what is left. Earlier versions wrote one line about their Caddy build to `/usr/local/lib/caddy-build`. Nothing in that file says whose it is, so it stays too, also after a switch to `--proxy external`. If you added ufw rules since, ufw stays on. Nothing ever deletes the server.
 
 Without the launcher, on the server: `sudo bash /opt/ai-workspace/current/deploy/uninstall.sh`, with `--purge` to delete. The DNS records and the deploy key are then yours to remove.
 
@@ -211,7 +356,7 @@ Check a host's update state with `cat /opt/ai-workspace/current/.revision` (and 
 
 - **Agent image and harness CLIs.** The worker checks npm for new Codex and Claude Code releases, and Google's update manifest for the Antigravity CLI, every six hours (`AGENT_IMAGE_UPDATE_HOURS`, `0` turns it off) and when its image definition changes; it replaces the image only after a candidate built and still accepts every flag the worker passes.
 - **Host tools.** Node.js, the GitHub CLI and Caddy follow the pins in the installed version's `deploy/versions.env`, each verified against its published checksum or the Go checksum database. Node.js and the GitHub CLI live in `/opt/ai-workspace/tools` and `/opt/ai-workspace/bin`. Earlier versions put them in `/opt/node*`, `/usr/bin/{node,npm,npx}` and `/usr/local/bin/gh`; updates move by themselves and never touch those again, so remove them if you like once the host runs this version.
-- **Certificates.** Caddy obtains and renews the app certificate and the preview wildcard through Cloudflare DNS.
+- **Certificates.** The workbench's Caddy obtains and renews them by itself, in the way you [chose](#certificates). Behind your own web server, they are yours to renew.
 - **System.** Unattended upgrades install security updates and reboot at 04:30 when needed (not with `--no-auto-reboot`); services start in order after boot. Docker container logs are capped, and the worker removes dangling images and orphaned resources. Installing Docker's buildx plugin (`docker-buildx-plugin` or `docker-buildx`) is recommended: Docker then builds with BuildKit, and the worker keeps the [build cache](#checks) under 2 GB.
 
 ### Releasing
@@ -258,7 +403,7 @@ An installation follows the repository it came from: the checkout's origin, or `
 
 GitHub owner logins last thirty days and renew during interaction with a visible, focused workspace window, at most once every five minutes. Background polling and event streams do not renew them. Login records stay in SQLite across restarts and updates, and sign-out revokes the current login. Reauthentication returns to the selected session with its unsent message preserved in that browser. API authentication failures include a credential-free `auth.reason`: `cookie_missing`, `session_invalid`, `session_expired`, or `owner_changed`.
 
-Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Open in tab and share links use this gateway on hosted installations, even when the local container engine also reports a `.localhost` address. Those local addresses are used only when Workbench itself is opened locally. Caddy routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
+Session previews use `s-SESSION-p-PORT.PREVIEW_HOST` with a distinct HTTPS `PREVIEW_ORIGIN`. Open in tab and share links use this gateway on hosted installations, even when the local container engine also reports a `.localhost` address. Those local addresses are used only when Workbench itself is opened locally. Caddy, or your own web server, routes both the application and wildcard preview hostnames to the application listener on loopback port 3000; WebSocket upgrades pass through for terminals and HMR. Do not enable development authentication remotely.
 
 Over HTTPS, the cookies for owner sign-in, setup and preview access have `__Host-` names, which browsers accept only from the exact host. Code in a preview therefore cannot replace them through a shared parent domain such as `example.com`, and the unprefixed names are never accepted. Plain `http://localhost` keeps the unprefixed names. One limit remains: when the application and previews share a parent domain, a preview can still flood that domain with cookies, pushing the real ones out of the browser or making requests too large, which denies access but does not grant any. Clearing the domain's cookies recovers. Only a preview host on a separate registrable domain prevents it.
 
@@ -272,7 +417,9 @@ The operations runner (`ai-workspace-runner`) runs under its own `workspace-runn
 
 The application uses `WORKER_URL=http://127.0.0.1:3081`. The worker uses `WORKSPACE_URL=http://127.0.0.1:3000`, `WORKER_PORT=3081`, and the same randomly generated `WORKER_TOKEN`. Session containers reach the worker's capability-authenticated tools at `host.docker.internal:3081`: Docker gives session networks addresses from `172.20.0.0/14`, and the worker accepts connections only from the server itself and `172.16.0.0/12` (`WORKER_PEERS` in its systemd unit; comma-separated ranges in `worker.env` take precedence, and a range it cannot read stops it from starting). The firewall the installer sets up admits port 3081 from that range only as well. Never expose the Docker daemon.
 
-Application variables contain data storage, the worker gateway credential, initial model defaults and the update notice file; the owner's sign-in app lives in `owner.json`. The worker environment contains only its callback credential, runtime paths, image, subscription credential paths, and optional GitHub delivery override. Caddy's environment holds the hostnames and the zone-scoped DNS token. Session containers receive none of these infrastructure credentials. Provider credentials go only to the executing provider's home.
+A second listener, `127.0.0.1:3002` (`TLS_ASK_PORT`), tells a proxy on the server whether the workbench serves a hostname, for [certificates on demand](#certificates). It answers 200 or 404 and nothing else, only there: no request from outside reaches it, also not through the proxy. `/api/front-door` is public and shows a visitor the Host header their own request arrived with and which run of the application answered, for the [proxy test](#behind-your-own-web-server).
+
+Application variables contain data storage, the worker gateway credential, initial model defaults and the update notice file; the owner's sign-in app lives in `owner.json`. The worker environment contains only its callback credential, runtime paths, image, subscription credential paths, and optional GitHub delivery override. Caddy's environment holds the hostnames and, with `--tls cloudflare`, the zone-scoped DNS token. Session containers receive none of these infrastructure credentials. Provider credentials go only to the executing provider's home.
 
 ## Operation
 
@@ -280,7 +427,7 @@ Draft PRs stay drafts while checks run: review the result and merge on GitHub, b
 
 Code checkpoints restore Git code only. Development databases and caches live in named Docker volumes. Sleeping or stopping the worker preserves them. Resetting development data deletes only that session's volumes and requires an explicit owner action.
 
-Hetzner's daily backups cover the whole disk. For a consistent backup of your own, `deploy/backup.sh` stops the worker, session containers, application and Caddy, and backs up the application/runtime/login storage, configuration, releases, TLS material and the `workbench-*` Docker volumes; a filesystem backup of only SQLite does not include backing-service data. Restore trusted backups with `deploy/restore.sh` on an isolated host, verify SQLite integrity and volume contents, and rehearse owner authentication and preview isolation before starting the worker. `scripts/hetzner-lifecycle.py` snapshots, restores and retires a Hetzner server around such a rehearsal.
+Hetzner's daily backups cover the whole disk. For a consistent backup of your own, `deploy/backup.sh` stops the worker, session containers, application and the workbench's own Caddy, and backs up the application/runtime/login storage, configuration, releases, that Caddy's TLS material and the `workbench-*` Docker volumes; a filesystem backup of only SQLite does not include backing-service data. Restore trusted backups with `deploy/restore.sh` on an isolated host where the workbench is installed, verify SQLite integrity and volume contents, and rehearse owner authentication and preview isolation before starting the worker. What is in front of the workbench belongs to the host: a backup from a host with another choice brings its hostnames, and the host keeps its own web server or its own Caddy. Where both have the workbench's Caddy, the backup's settings and certificates come along. A backup whose release is from before `--proxy external` cannot be restored behind your own web server. `scripts/hetzner-lifecycle.py` snapshots, restores and retires a Hetzner server around such a rehearsal.
 
 Hosted acceptance requires the actual host, valid provider logins, and an explicitly selected disposable GitHub repository. It must include both providers, an interactive preview, warm reload, a backing database, terminal reconnect, and a reviewed draft PR. Do not claim hosted acceptance from local fixture tests.
 
@@ -288,7 +435,7 @@ Hosted acceptance requires the actual host, valid provider logins, and an explic
 
 - **A release fails its health check.** `deploy/update.sh` rolls back by itself: the previous release, its Node.js, and the database copy migrations took.
 - **A release starts but is bad.** Nothing rolls this back automatically. Migrated data refuses older code, so going back to an earlier release means restoring its `workbench.sqlite.pre-vN` copy and losing everything written since. Fixing forward is the normal route: merge the fix to `main`, and [release it](#releasing) for hosts on Releases.
-- **The whole host needs recovering.** `sudo deploy/rollback.sh /path/to/backup.tar.gz` runs `deploy/restore.sh` on a backup made earlier with `deploy/backup.sh`, then starts the application. It replaces **all** data with the backup's, and starts the application without the verification `restore.sh` asks for, so verify locally before starting Caddy and the worker. Updates make no such backup, so take one before you might need it.
+- **The whole host needs recovering.** `sudo deploy/rollback.sh /path/to/backup.tar.gz` runs `deploy/restore.sh` on a backup made earlier with `deploy/backup.sh`, then starts the application. It replaces **all** data with the backup's, and starts the application without the verification `restore.sh` asks for, so verify locally before starting the worker and, unless the web server is yours, Caddy. Updates make no such backup, so take one before you might need it.
 
 ### Session process and thread limits
 

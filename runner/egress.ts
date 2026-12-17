@@ -32,7 +32,7 @@ for (const [address, prefix] of [
 ] as const)
   blocked.addSubnet(address, prefix, "ipv6");
 // The workbench's own services and the local Docker API, on any address.
-const blockedPorts = new Set(["2375", "2376", "3000", "3080", "3081"]);
+const blockedPorts = new Set(["2375", "2376", "3000", "3002", "3080", "3081"]);
 
 export const addressBlocked = (address: string) => {
   const family = isIP(address);

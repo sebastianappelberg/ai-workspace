@@ -8,6 +8,9 @@ Type=simple
 User=workspace
 Group=workspace
 WorkingDirectory=/opt/ai-workspace/current
+# Where a proxy that obtains certificates on demand asks about a hostname, on
+# loopback only. A TLS_ASK_PORT in app.env takes precedence.
+Environment=TLS_ASK_PORT=3002
 EnvironmentFile=/etc/ai-workspace/app.env
 Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/opt/ai-workspace/bin/node --import tsx server/index.ts

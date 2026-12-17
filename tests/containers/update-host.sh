@@ -67,7 +67,10 @@ mkdir -p /opt/ai-workspace/bin /usr/local/lib
 printf '#!/bin/sh\necho "gh version %s (fixture)"\n' "$GH_VERSION" > /opt/ai-workspace/bin/gh && chmod +x /opt/ai-workspace/bin/gh
 echo "caddy $CADDY_VERSION cloudflare $CADDY_CLOUDFLARE_VERSION" > /usr/local/lib/caddy-build
 touch /usr/local/bin/caddy && chmod +x /usr/local/bin/caddy
-mkdir -p /etc/systemd/system /etc/caddy /var/lib/ai-workspace/workbench
+mkdir -p /etc/systemd/system /etc/caddy /etc/ai-workspace /var/lib/ai-workspace/workbench
+# As its installer left it: what is in front, and the unit that says whose Caddy this is.
+printf 'APP_HOST=work.example.com\nPREVIEW_HOST=preview.example.com\nCLOUDFLARE_API_TOKEN=fixture\n' > /etc/ai-workspace/caddy.env
+cp /deploy/caddy.service /etc/systemd/system/caddy.service
 echo original > /var/lib/ai-workspace/workbench/workbench.sqlite
 echo 1 > /db.version
 git config --global user.email test@example.com

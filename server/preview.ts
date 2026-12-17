@@ -65,6 +65,12 @@ function vouch(
   };
 }
 
+/** On every answer from a preview's hostname, whichever proxy is in front. */
+const previewHeaders = {
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+};
+
 export function previewGateway(store: Store, config: Config) {
   const proxy = httpProxy.createProxyServer({
     ws: true,
@@ -116,7 +122,7 @@ export function previewGateway(store: Store, config: Config) {
       r.headers["set-cookie"] = r.headers["set-cookie"].map((x) =>
         x.replace(/;\s*Domain=[^;]+/gi, ""),
       );
-    r.headers["referrer-policy"] = "no-referrer";
+    Object.assign(r.headers, previewHeaders);
   });
   proxy.on("error", (_e, _req, res) => {
     if ("writeHead" in res) {
@@ -128,7 +134,11 @@ export function previewGateway(store: Store, config: Config) {
   return {
     http(req: IncomingMessage, res: ServerResponse) {
       const match = previewSession(req.headers.host || "", config);
-      if (!match || req.url?.startsWith("/__auth?")) return false;
+      if (!match) return false;
+      // Also on the sign-in that the application answers, and on refusals.
+      for (const [name, value] of Object.entries(previewHeaders))
+        res.setHeader(name, value);
+      if (req.url?.startsWith("/__auth?")) return false;
       const service = target(req);
       if (!service) {
         res.writeHead(403);

@@ -63,7 +63,10 @@ def snapshot(args):
     subprocess.run([
         "ssh", "-o", "BatchMode=yes", args.ssh,
         "sudo /opt/ai-workspace/current/deploy/checkpoint.sh && "
-        "sudo systemctl disable ai-workspace ai-workspace-worker caddy && sudo sync",
+        "sudo systemctl disable ai-workspace ai-workspace-worker && "
+        # With --proxy external a Caddy there is the owner's.
+        "{ sudo grep -qx PROXY=external /etc/ai-workspace/caddy.env; proxy=$?; "
+        "[ $proxy -eq 0 ] || { [ $proxy -eq 1 ] && sudo systemctl disable caddy; }; } && sudo sync",
     ], check=True)
     wait_action(api("POST", f"/servers/{args.server}/actions/shutdown", {})["action"])
     for _ in range(120):

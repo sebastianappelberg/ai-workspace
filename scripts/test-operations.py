@@ -96,6 +96,13 @@ ufw() { case "$*" in 'show added') printf 'ufw allow %s\\n' 80/tcp 443/tcp 'from
 """
 
 
+def front_door_answer(command, env=None):
+    """What a server says of /etc/ai-workspace/caddy.env, or nothing to another question."""
+    if "/etc/ai-workspace/caddy.env; then" not in command:
+        return ""
+    return "no\n" if env is None else "yes\n" + "".join(line + "\n" for line in env.split() if line.startswith(("PROXY=", "TLS=")))
+
+
 class FakeCloudflare(launch.Cloudflare):
     """Cloudflare's DNS API over a dictionary of records."""
 
@@ -222,7 +229,7 @@ class LaunchTests(unittest.TestCase):
 
                 def run(self, command, stdin=None, capture=False, check=True):
                     commands.append((command, stdin))
-                    return SimpleNamespace(stdout="ABCD-EFGH\n" if "setup-code" in command else "", returncode=0)
+                    return SimpleNamespace(stdout="ABCD-EFGH\n" if "setup-code" in command else front_door_answer(command), returncode=0)
 
             args = SimpleNamespace(domain="Example.com", app="work", preview="preview", name="ai-workspace",
                                    type="cx33", location="fsn1", ssh_key=str(key), repo="https://github.com/owner/repo",
@@ -278,7 +285,7 @@ class ResilientLaunchTests(unittest.TestCase):
         self.cloud.server.return_value = self.server
         self.dns = FakeCloudflare()
         self.host = unittest.mock.MagicMock()
-        self.host.run.return_value = SimpleNamespace(stdout="", stderr="", returncode=0)
+        self.host.run.return_value = SimpleNamespace(stdout="no\n", stderr="", returncode=0)
 
     def patch_launch(self):
         stack = contextlib.ExitStack()
@@ -341,7 +348,7 @@ class ResilientLaunchTests(unittest.TestCase):
             if command.startswith("read -r") and not failed:
                 failed = True
                 raise subprocess.CalledProcessError(2, ["ssh", "install"])
-            return SimpleNamespace(stdout="", returncode=0)
+            return SimpleNamespace(stdout=front_door_answer(command), returncode=0)
         self.host.run.side_effect = run
         with self.patch_launch():
             with self.assertRaises(subprocess.CalledProcessError):
@@ -363,7 +370,7 @@ class ResilientLaunchTests(unittest.TestCase):
         def run(command, **kwargs):
             if "systemctl is-active" in command:
                 raise subprocess.CalledProcessError(3, ["ssh", "health"])
-            return SimpleNamespace(stdout="", returncode=0)
+            return SimpleNamespace(stdout=front_door_answer(command), returncode=0)
         self.host.run.side_effect = run
         with self.patch_launch(), self.assertRaises(subprocess.CalledProcessError):
             launch.up(self.args)
@@ -634,7 +641,7 @@ class ResilientLaunchTests(unittest.TestCase):
     def test_manual_deploy_key_with_unusable_gh_completes_install_and_retry(self):
         key = "ssh-ed25519 AAAAserver-public-key server"
         def host_run(command, **kwargs):
-            return SimpleNamespace(stdout=key if command == "bash -s -- deploy-key" else "", returncode=0)
+            return SimpleNamespace(stdout=key if command == "bash -s -- deploy-key" else front_door_answer(command), returncode=0)
         self.host.run.side_effect = host_run
         with self.patch_launch(), patch.object(launch, "public_repository", return_value=False), \
                 patch.object(launch.shutil, "which", return_value="gh"), \
@@ -671,7 +678,7 @@ class ResilientLaunchTests(unittest.TestCase):
         marker = self.root / "older-installer-ran"
         (deploy / "install.sh").write_text(f"#!/bin/bash\ntouch {shlex.quote(str(marker))}\nexit 0\n")
         (deploy / "versions.env").write_text("NODE_VERSION=24.0.0\nGH_VERSION=2.0.0\n")
-        (deploy / "lib.sh").write_text("host_arch() { echo amd64; }\ninstall_node() { :; }\ninstall_gh() { :; }\ntools_dir=/unused\n")
+        (deploy / "lib.sh").write_text("host_arch() { echo amd64; }\ninstall_node() { :; }\ninstall_gh() { :; }\ntools_dir=/unused\nfront_door() { echo cloudflare; }\nclaim_caddy() { :; }\n")
         config = self.root / "etc/ai-workspace"
         config.mkdir(parents=True)
         token = "a" * 64
@@ -715,7 +722,9 @@ install() {
                 token = "a" * 64
                 original = f"WORKER_TOKEN={token}\nCUSTOM_SETTING=preserved\n"
                 (folder / (survivor + ".env")).write_text(original)
-                script = "set -euo pipefail\napp_host=work.example.com\npreview_host=preview.example.com\ndocker=ours\n" + block
+                script = ("set -euo pipefail\napp_host=work.example.com\npreview_host=preview.example.com\ndocker=ours\n"
+                          "installed=false front=cloudflare front_now='' switching=true front_file=/etc/ai-workspace/caddy.env\n"
+                          "[[ ! -e $front_file ]] || { front_now=cloudflare; switching=false; }\n" + block)
                 script = script.replace("/etc/ai-workspace", directory).replace("python3 -", shlex.quote(sys.executable) + " -")
                 result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CLOUDFLARE_API_TOKEN="dns-fixture"),
                                         capture_output=True, text=True)
@@ -890,8 +899,7 @@ install() {
         self.assertIn("ai-workspace-runner.service", restore)
         self.assertIn('restore.sh" "$1" --replace-data', self.deploy_text("rollback.sh"), "which installs the units")
         self.assertIn("systemctl stop ai-workspace-runner", self.deploy_text("checkpoint.sh"))
-        launch_text = (Path(__file__).resolve().parent / "launch.py").read_text()
-        self.assertIn("ai-workspace ai-workspace-worker ai-workspace-runner caddy", launch_text)
+        self.assertIn("in ai-workspace ai-workspace-worker ai-workspace-runner caddy;", launch.services_healthy("cloudflare"))
         install = self.deploy_text("install.sh")
         self.assertIn("ensure_runner", install)
         self.assertLess(install.index("ensure_runner"), install.index('update.sh" --now'))
@@ -923,12 +931,19 @@ class InstallerHost(unittest.TestCase):
         self.lock = self.root / "var/lib/ai-workspace-update/lock"
         for folder in (self.root / "run/systemd/system", self.root / "etc/apt/apt.conf.d"):
             folder.mkdir(parents=True)
+        (self.root / "etc/systemd/system").mkdir(parents=True)
         (self.root / "etc/os-release").write_text("ID=ubuntu\n")
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                     "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        # The release has a library that acts on this host only.
         self.origin = self.repository("origin")
+
+    # What the scripts touch, which the fixtures have below a directory of their own.
+    PATHS = ("/etc/ai-workspace", "/etc/apt", "/etc/docker", "/etc/caddy", "/etc/os-release", "/etc/systemd", "/opt/ai-workspace",
+             "/run/systemd/system", "/var/lib/ai-workspace", "/var/lib/workspace", "/var/lib/caddy", "/usr/local/bin/caddy",
+             "/usr/local/lib/caddy", "/usr/bin/caddy", "/lib/systemd")
 
     def git(self, folder, *args):
         return subprocess.run(["git", "-C", str(folder), *args], env=self.env, check=True,
@@ -937,9 +952,16 @@ class InstallerHost(unittest.TestCase):
     def repository(self, name):
         folder = self.root / name
         shutil.copytree(Path(__file__).resolve().parent.parent / "deploy", folder / "deploy")
+        library = folder / "deploy/lib.sh"
+        library.write_text(self.here(library.read_text()))
         self.git(folder, "init", "-q", "-b", "main")
         self.commit(folder, name)
         return folder
+
+    def here(self, script):
+        for prefix in self.PATHS:
+            script = script.replace(prefix, str(self.root) + prefix)
+        return script
 
     def commit(self, folder, text):
         (folder / "change").write_text(text)
@@ -953,9 +975,7 @@ class InstallerHost(unittest.TestCase):
         script = script.replace("[[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }", ":")
         self.assertEqual(script.count('bash "$deploy_dir/update.sh"'), 2)
         script = script.replace('bash "$deploy_dir/update.sh"', 'updater "$deploy_dir/update.sh"')
-        for prefix in ("/etc/ai-workspace", "/etc/apt", "/etc/docker", "/etc/caddy", "/etc/os-release", "/etc/systemd", "/opt/ai-workspace",
-                       "/run/systemd/system", "/var/lib/ai-workspace", "/var/lib/workspace", "/var/lib/caddy"):
-            script = script.replace(prefix, str(self.root) + prefix)
+        script = self.here(script)
         # Host tools and accounts are another test's business.
         script = script.replace("host_arch >/dev/null\n", "install_node() { :; }; install_gh() { :; }; build_caddy() { :; }; ensure_runner() { :; }\n")
         installer = self.root / "install.sh"
@@ -972,7 +992,11 @@ updater() {
     echo "run ${*:2}" >> "$FIXTURE_ROOT/updates"
 }
 runuser() { shift 3; "$@"; }
-install() { for arg in "$@"; do case "$arg" in "$FIXTURE_ROOT"/*) mkdir -p "$arg" ;; esac; done; }
+install() {
+    local arg
+    if [[ " $* " != *' -d '* ]]; then cp "${*: -2:1}" "${*: -1}"; return; fi
+    for arg in "$@"; do case "$arg" in "$FIXTURE_ROOT"/*) mkdir -p "$arg" ;; esac; done
+}
 ssh-keygen() { echo key > "${@: -1}"; echo 'ssh-ed25519 AAAAhost' > "${@: -1}.pub"; }
 """ + stubs)
         return dict(args=["bash", str(installer), "--app", "work.example.com", "--preview", "preview.example.com",
@@ -1202,7 +1226,7 @@ esac""",
 class PreflightTests(unittest.TestCase):
     """install.sh --check on fake hosts. No command of this computer is reachable but for text tools."""
 
-    TEXT_TOOLS = ("bash", "awk", "grep", "sed", "cut", "tr", "sort", "head", "tail", "cat", "readlink", "printf", "find")
+    TEXT_TOOLS = ("bash", "awk", "grep", "sed", "cut", "tr", "sort", "head", "tail", "cat", "readlink", "printf", "find", "stat")
     # Everything a check may ask a host. Anything else, or another argument, is a change or a hazard.
     READS = re.compile(r"""^(
         dpkg\ --print-architecture | dpkg-query\ -W\ -f\ .* | nproc\ | df\ -Pk\ .* | pgrep\ -a\ -x\ dockerd
@@ -1349,6 +1373,17 @@ class PreflightTests(unittest.TestCase):
         self.setUp()
         self.finished_before_the_record()
         yield "an installation from before the record"
+        self.setUp()
+        self.behind_the_owners_web_server()
+        yield "behind a web server of the owner's"
+        self.setUp()
+        self.docker_ce()
+        self.put("etc/ai-workspace/caddy.env", "APP_HOST=work.example.com\nPREVIEW_HOST=preview.example.com\nPROXY=caddy\nTLS=on-demand\n")
+        self.put("var/lib/ai-workspace-update/installed", "install\nuser caddy\n")
+        self.own_caddy()
+        self.pids = {"caddy": 10}
+        self.listening.append(("tcp", "*:443", "caddy", 10))
+        yield "certificates on demand"
 
     def test_a_question_without_an_answer_is_never_a_yes(self):
         """Every call to every command in turn fails once."""
@@ -1472,6 +1507,16 @@ class PreflightTests(unittest.TestCase):
         for line in output.splitlines():
             self.assertRegex(line, r"^((OK|WARN|WILL CHANGE|NEEDS SETUP) +\S.*: .+| {13}\S.*|Ready: .*|)$")
 
+    def test_choices_that_contradict_each_other_are_wrong_usage(self):
+        for options in (("--tls", "dns"), ("--proxy", "nginx"), ("--tls",), ("--tls", "on-demand", "--proxy", "external")):
+            result = subprocess.run(["bash", str(self.script), "--app", "work.example.com", "--preview", "preview.example.com", *options], capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertTrue(result.stderr)
+        self.behind_the_owners_web_server()
+        result = subprocess.run(["bash", str(self.script), "--app", "work.example.com", "--preview", "preview.example.com", "--tls", "on-demand"], capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("--proxy caddy", result.stderr)
+
     def test_wrong_usage_has_its_own_exit_status(self):
         for options in (["--nonsense"], ["--channel"], ["--channel", "nightly"], ["--public-ip", "example.com"], ["--preview", "work.example.com"]):
             result = subprocess.run(["bash", str(self.script), "--check", "--app", "work.example.com", "--preview", "preview.example.com", *options],
@@ -1508,8 +1553,8 @@ class PreflightTests(unittest.TestCase):
             self.listening = [*base, ("tcp", f"*:{port}", "nginx", 812)]
             item = self.blocked(f"Port {port}: used by nginx (pid 812)")
             self.assertIn(f"sport = :{port}", item)
-            # It must not advertise what does not exist.
-            self.assertNotIn("--proxy", item)
+            # A web server may stay where it is. Nothing else can share its port.
+            self.assertEqual("--proxy external" in item, port in (80, 443))
         # Only loopback matters for 3000 and 3002.
         self.listening = [*base, ("tcp", "10.0.0.5:3000", "grafana", 9)]
         self.ready()
@@ -1538,8 +1583,95 @@ class PreflightTests(unittest.TestCase):
             (self.root / file).unlink()
         self.put("etc/caddy/Caddyfile", "ours")
         self.put("etc/ai-workspace/caddy.env", "APP_HOST=work.example.com\n")
+        # Its unit says so, and never the record.
         self.put("var/lib/ai-workspace-update/installed", "install\ncaddy\n")
-        self.ready("the Cloudflare token is already on this server")
+        self.blocked("its own Caddy", "etc/caddy/Caddyfile")
+        self.own_caddy()
+        self.assertNotIn("WILL CHANGE  Web server", self.ready("the Cloudflare token is already on this server"))
+
+    def own_caddy(self):
+        self.put("etc/systemd/system/caddy.service", (Path(__file__).resolve().parent.parent / "deploy/caddy.service").read_text())
+
+    def test_a_unit_that_cannot_be_read_is_nobodys(self):
+        for before in (self.finished_before_the_record, self.behind_the_owners_web_server, lambda: None):
+            self.setUp()
+            before()
+            unit = self.root / "etc/systemd/system/caddy.service"
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.unlink(missing_ok=True)
+            unit.symlink_to(unit.name)
+            for options in ((), ("--proxy", "external"), ("--proxy", "caddy")):
+                self.blocked("couldn't check whose Caddy is on this server", "caddy.service", options=options)
+
+    def behind_the_owners_web_server(self):
+        """Installed with --proxy external on a server whose own Caddy has everything the workbench's would."""
+        self.docker_ce()
+        for file in ("etc/caddy/Caddyfile", "usr/bin/caddy", "lib/systemd/system/caddy.service", "var/lib/caddy/certificate"):
+            self.put(file, "theirs")
+        for kind in ("passwd", "group"):
+            self.accounts(kind, "caddy")
+        self.pids = {"caddy": 10}
+        self.listening += [("tcp", "*:80", "caddy", 10), ("tcp", "*:443", "caddy", 10)]
+        self.put("etc/ai-workspace/caddy.env", "APP_HOST=work.example.com\nPREVIEW_HOST=preview.example.com\nPROXY=external\n")
+        self.put("var/lib/ai-workspace-update/installed", "install\n")
+
+    def test_a_web_server_of_the_owners_stays_and_nothing_of_caddy_is_checked(self):
+        self.behind_the_owners_web_server()
+        output = self.ready("OK           Web server: yours stays as it is (--proxy external): caddy (pid 10) has port 443", "OK           Certificates: your web server's own")
+        for words in ("Port 80", "Port 443", "the user caddy", "token", "/var/lib/caddy"):
+            self.assertNotIn(words, output)
+        self.put("var/lib/ai-workspace-update/installed", "install\ncaddy\n")
+        self.assertEqual(self.ready(), output, "A stale line changes nothing")
+        self.own_caddy()
+        self.ready("WILL CHANGE  Web server: yours stays as it is (--proxy external); what an unfinished switch left")
+        (self.root / "etc/systemd/system/caddy.service").unlink()
+        # Asked for on a server without the workbench.
+        for file in ("etc/ai-workspace/caddy.env", "var/lib/ai-workspace-update/installed"):
+            (self.root / file).unlink()
+        self.assertIn("its own Caddy", self.blocked("--proxy external"))
+        self.assertEqual(self.run_installer("--check", "--proxy", "external", token=None).returncode, 0)
+        self.setUp()
+        self.ready("WARN         Web server: yours is to lead to the workbench", "nothing listens on port 443 yet", options=["--proxy", "external"])
+        # How visitors get to it is the owner's business: a tunnel, a load balancer, Cloudflare's proxy with a certificate of theirs.
+        self.dns = {"work.example.com": "104.21.4.9", "preview.example.com": "198.51.100.7"}
+        self.ready("WARN         DNS of work.example.com: goes through Cloudflare's proxy", "WARN         DNS of *.preview.example.com: points to 198.51.100.7", options=["--proxy", "external"])
+
+    def test_certificates_on_demand_need_dns_and_no_token(self):
+        output, blocked = self.check("--tls", "on-demand", token=None)
+        self.assertEqual(blocked, [], output)
+        self.assertIn("OK           Certificates: Caddy obtains one for each hostname by itself, without a token. DNS must lead here first", output)
+        self.dns = {}
+        self.ready("does not resolve yet. Certificates wait for it: ", "add where its DNS is managed", options=["--tls", "on-demand"])
+        # It is the workbench's own Caddy all the same.
+        self.listening.append(("tcp", "*:443", "nginx", 812))
+        self.blocked("Port 443: used by nginx (pid 812)", options=["--tls", "on-demand"])
+
+    def test_switching_says_what_it_does_before_it_does(self):
+        self.finished_before_the_record()
+        for options, words in (
+            ((), "OK           Certificates: the Cloudflare token is already on this server"),
+            (("--tls", "cloudflare"), "OK           Certificates: the Cloudflare token is already on this server"),
+            (("--tls", "on-demand"), "WILL CHANGE  Certificates: Caddy stops using the Cloudflare token, which is deleted"),
+            (("--proxy", "external"), "WILL CHANGE  Web server: the workbench's own Caddy goes, with its certificates"),
+        ):
+            output = self.ready(words, options=options)
+            self.assertEqual(output.count("WILL CHANGE"), "WILL" in words, output)
+        # Back again, where the owner's web server has the ports.
+        self.setUp()
+        self.behind_the_owners_web_server()
+        self.assertIn("its own Caddy", self.blocked(options=["--proxy", "caddy"]))
+        # A version from before cannot switch, and can go on.
+        self.setUp()
+        self.finished_before_the_record()
+        self.put("opt/ai-workspace/current/deploy/lib.sh", "tools_dir=x\n")
+        self.ready()
+        self.blocked("the version this server runs is from before", "update.sh --now", options=["--tls", "on-demand"])
+
+    def test_a_choice_this_version_does_not_know_is_not_guessed(self):
+        for text in ("PROXY=traefik\n", "PROXY=caddy\nTLS=route53\n", "PROXY=external\nTLS=on-demand\n"):
+            self.put("etc/ai-workspace/caddy.env", "APP_HOST=work.example.com\nPREVIEW_HOST=preview.example.com\n" + text)
+            self.put("var/lib/ai-workspace-update/installed", "install\ncaddy\n")
+            self.blocked("which this version does not know")
 
     def test_docker_ce_is_used_as_it_is(self):
         self.docker_ce()
@@ -1853,6 +1985,7 @@ echo '3: eth1    inet 203.0.113.5/24 scope global eth1'; echo '4: eth2    inet 1
             unit = name.replace("workspace", "ai-workspace", 1) + ".service"
             text = (deploy / unit).read_text()
             self.put(f"opt/ai-workspace/current/deploy/{unit}", text)
+            self.put("opt/ai-workspace/current/deploy/lib.sh", (deploy / "lib.sh").read_text())
             self.put(f"etc/systemd/system/{unit}", text.replace("/opt/ai-workspace/bin/node", "/usr/bin/node"))
         for path, text in {
             "opt/ai-workspace/source/deploy/install.sh": "", "opt/ai-workspace/current/deploy/update.sh": "", "var/lib/ai-workspace-update/lock": "",
@@ -2206,7 +2339,7 @@ docker() {
                 result = self.install("--channel", "main", stubs=stubs)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(said, result.stderr)
-                self.assertRegex(result.stderr, r"may still be in Docker, as workbench-gateway-test-\w{12}\. It is the workbench's own")
+                self.assertRegex(result.stderr, r"may still be in Docker, as workbench-gateway-test-\w{12}\. The next run of the installer removes what carries")
                 self.assertNotIn("Finish setup", result.stdout)
                 # The next run starts with what is left, and is done once Docker lets go.
                 result = self.install("--channel", "main", stubs=stubs)
@@ -2307,7 +2440,7 @@ docker() {
 
     def test_a_version_that_would_take_over_the_hosts_node_is_refused(self):
         lib = self.origin / "deploy/lib.sh"
-        lib.write_text(lib.read_text().replace("tools_dir=/opt", "other=/opt"))
+        lib.write_text(lib.read_text().replace("\ntools_dir=", "\nother="))
         self.commit(self.origin, "as before the workbench had its own tools")
         self.git(self.origin, "tag", "v1.0.0")
         for options in ((), ("--channel", "main")):
@@ -2328,7 +2461,966 @@ docker() {
             self.assertIn("Environment=PATH=/opt/ai-workspace/bin:", text)
 
 
-@unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "The uninstaller runs on a Linux host")
+# Each look at what is there and each read of what it goes by. LOOK: which of them fails.
+LOOKS = """
+looked() { echo "$*" >> "$LOOKED"; (( $(wc -l < "$LOOKED") != LOOK )) || { echo "fixture: $*: Input/output error" >&2; return 1; }; }
+stat() { looked stat "$@" && command stat "$@"; }
+cat() { case "$*" in */caddy.service|*/caddy.env) looked cat "$@" || return 1 ;; esac; command cat "$@"; }
+grep() { if [[ $1 == -qxF && ${*: -1} == */installed ]]; then looked grep "$@" || return 2; fi; command grep "$@"; }
+"""
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Installer runs on a Linux host")
+class FrontDoorTests(InstallerHost):
+    """Each way to have something in front of the application: a first install, switching, and what stops in between."""
+
+    UNIT, CADDYFILE, BINARY = "etc/systemd/system/caddy.service", "etc/caddy/Caddyfile", "usr/local/bin/caddy"
+    # systemd as files: a unit is up while run/NAME exists. FAIL names what counts, as a pattern of calls, and which of them fails.
+    HOST = """
+systemctl() {
+    local now=false words=() word unit
+    if [[ $1 == show ]]; then docker_unit "$@"; return; fi
+    echo "systemctl $*" >> "$FIXTURE_ROOT/calls"
+    counted "systemctl $*" || return 1
+    for word in "${@:2}"; do case $word in --now) now=true ;; -*) ;; *) words+=("${word%.service}") ;; esac; done
+    for unit in "${words[@]}"; do
+        case $1 in
+            is-active) [[ -e $FIXTURE_ROOT/run/$unit ]] || return 3 ;;
+            start|restart|enable|reload-or-restart)
+                [[ $1 != enable || $now == true ]] || continue
+                [[ $unit != caddy || ( -e $FIXTURE_ROOT/etc/systemd/system/caddy.service && ! -e $FIXTURE_ROOT/caddy-breaks ) ]] || { command rm -f "$FIXTURE_ROOT/run/caddy"; return 1; }
+                [[ $unit != caddy ]] || cp "$FIXTURE_ROOT/etc/caddy/Caddyfile" "$FIXTURE_ROOT/run/Caddyfile"
+                touch "$FIXTURE_ROOT/run/$unit" ;;
+            stop|disable) [[ $1 == disable && $now == false ]] || command rm -f "$FIXTURE_ROOT/run/$unit" ;;
+        esac
+    done
+}
+counted() {
+    [[ -n ${FAIL_AT:-} ]] || return 0
+    echo "$*" >> "$FIXTURE_ROOT/counted"
+    (( $(wc -l < "$FIXTURE_ROOT/counted") != FAIL_AT )) || { echo "fixture: $* fails" >&2; return 1; }
+}
+id() { [[ $1 != caddy ]] || grep -qs '^caddy:' "$FIXTURE_ROOT/passwd"; }
+getent() { case "$1 $2" in ahostsv4*) echo '203.0.113.5 STREAM' ;; 'group docker') echo docker:x:999: ;; 'passwd caddy') grep -s '^caddy:' "$FIXTURE_ROOT/passwd" || return 2 ;; *) return 2 ;; esac; }
+useradd() { counted "useradd $*" && echo "${*: -1}:x:999:999::/:/x" >> "$FIXTURE_ROOT/passwd"; }
+userdel() { counted "userdel $*" && sed -i "/^$1:/d" "$FIXTURE_ROOT/passwd"; }
+install() {
+    local last=${*: -1} from=${*: -2:1}
+    if [[ " $* " == *' -d '* ]]; then for word in "$@"; do case $word in "$FIXTURE_ROOT"/*) mkdir -p "$word" ;; esac; done
+    else counted "install $last" && cp "$from" "$last"; fi
+}
+curl() { case "$*" in *front-door*) echo '{"product":"Hosted Agent Workbench","instance":"0a-1b","host":"127.0.0.1:3000"}' ;; esac; }
+python3() {
+    if [[ $1 != *check-proxy.py ]]; then command python3 "$@"; return; fi
+    echo "check-proxy ${*:2}" >> "$FIXTURE_ROOT/calls"
+    PROXY
+}
+# What the updater of the version that runs leaves: its services, and its own Caddy unless there is none.
+updater() {
+    local current=$FIXTURE_ROOT/opt/ai-workspace/current front
+    echo "run ${*:2}" >> "$FIXTURE_ROOT/updates"
+    if [[ ! -e $current ]]; then ln -s "$FIXTURE_ROOT/release" "$current"; fi
+    counted "updater" || return 1
+    front=$(front_door) || return 1
+    systemctl start ai-workspace ai-workspace-worker || return 1
+    [[ $front != external ]] || return 0
+    install_units "$current/deploy/caddy.service" && install_caddyfile "$current" "$front" && systemctl reload-or-restart caddy
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "run").mkdir(exist_ok=True)
+        (self.root / "usr/local/bin").mkdir(parents=True)
+        shutil.copytree(self.origin / "deploy", self.root / "release/deploy")
+
+    def put(self, path, text="theirs"):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text)
+
+    def run_install(self, *options, proxy=":", token="dns-fixture", fail_at=None):
+        prepared = self.prepare("--channel", "main", *options, stubs=self.HOST.replace("PROXY", proxy))
+        # Its Caddy is built by the real function's place, which is recorded.
+        script = Path(prepared["args"][1])
+        script.write_text(script.read_text().replace("build_caddy() { :; }", f'build_caddy() {{ counted build_caddy && touch "{self.root}/usr/local/bin/caddy"; }}'))
+        for name in ("calls", "counted"):
+            (self.root / name).unlink(missing_ok=True)
+        prepared["env"].pop("CLOUDFLARE_API_TOKEN")
+        prepared["env"].update({**({"CLOUDFLARE_API_TOKEN": token} if token else {}), **({"FAIL_AT": str(fail_at)} if fail_at else {})})
+        return subprocess.run(**prepared, capture_output=True, start_new_session=True, stdin=subprocess.DEVNULL)
+
+    def ran(self, *options, **kwargs):
+        result = self.run_install(*options, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def written(self):
+        return (self.config / "caddy.env").read_text().splitlines()
+
+    def record(self):
+        return [line.replace(f"{self.root}", "") for line in (self.root / "var/lib/ai-workspace-update/installed").read_text().splitlines()]
+
+    def calls(self):
+        return (self.root / "calls").read_text().splitlines()
+
+    OURS = ["directory /var/lib/caddy", "user caddy"]
+    NAMES = ["APP_HOST=work.example.com", "PREVIEW_HOST=preview.example.com"]
+
+    def stands(self, front):
+        """That the server is as a first install with this choice leaves it: configuration, record, files and services."""
+        self.assertEqual(self.written(), self.NAMES + {
+            "cloudflare": ["PROXY=caddy", "TLS=cloudflare", "CLOUDFLARE_API_TOKEN=dns-fixture"],
+            "on-demand": ["PROXY=caddy", "TLS=on-demand"], "external": ["PROXY=external"]}[front])
+        self.assertEqual((self.config / "caddy.env").stat().st_mode & 0o777, 0o600)
+        mine = front != "external"
+        self.assertEqual(sorted(line for line in self.record() if "caddy" in line or "pending" in line), self.OURS if mine else [])
+        for path in (self.UNIT, self.CADDYFILE, self.BINARY, "var/lib/caddy", "run/caddy"):
+            self.assertEqual((self.root / path).exists(), mine, path)
+        self.assertEqual("caddy:" in (self.root / "passwd").read_text() if (self.root / "passwd").exists() else False, mine)
+        if mine:
+            wanted = (self.origin / "deploy" / ("Caddyfile.on-demand" if front == "on-demand" else "Caddyfile")).read_text()
+            self.assertEqual((self.root / self.CADDYFILE).read_text(), wanted)
+            self.assertEqual((self.root / "run/Caddyfile").read_text(), wanted, "What Caddy runs with")
+
+    OPTIONS = {"cloudflare": ("--proxy", "caddy", "--tls", "cloudflare"), "on-demand": ("--proxy", "caddy", "--tls", "on-demand"), "external": ("--proxy", "external")}
+
+    def test_a_first_install_in_each_mode_and_a_rerun_without_options(self):
+        for front, options in (("cloudflare", ()), ("cloudflare", ("--tls", "cloudflare")), ("on-demand", ("--tls", "on-demand")), ("external", ("--proxy", "external"))):
+            with self.subTest(options):
+                self.setUp()
+                output = self.ran(*options)
+                self.stands(front)
+                self.assertNotIn("dns-fixture", output)
+                self.assertEqual("[person] Certificates wait for DNS" in output, front == "on-demand")
+                self.assertEqual([call for call in self.calls() if call.startswith("check-proxy")], [
+                    "check-proxy --app work.example.com --preview preview.example.com --instance 0a-1b"] if front == "external" else [])
+                if front == "external":
+                    self.assertFalse([call for call in self.calls() if "caddy" in call])
+                self.ran(token=None)
+                self.stands(front)
+
+    def test_the_owners_own_caddy_is_not_touched_in_any_step(self):
+        """A packaged Caddy has the same unit name, user, configuration and data directory."""
+        theirs = ("etc/caddy/Caddyfile", "usr/bin/caddy", "lib/systemd/system/caddy.service", "var/lib/caddy/certificate")
+        for path in theirs:
+            self.put(path)
+        self.put("passwd", "caddy:x:990:990::/var/lib/caddy:/x\n")
+        self.ran("--proxy", "external")
+        self.ran()
+        for path in theirs:
+            self.assertEqual((self.root / path).read_text(), "theirs")
+        self.assertIn("caddy:x:990", (self.root / "passwd").read_text())
+        self.assertFalse([line for line in self.record() if "caddy" in line])
+        self.assertFalse([call for call in self.calls() if "caddy" in call])
+
+    def test_every_switch_leaves_what_a_first_install_would(self):
+        for before in self.OPTIONS:
+            for after in self.OPTIONS:
+                with self.subTest(before=before, after=after):
+                    self.setUp()
+                    self.ran(*self.OPTIONS[before])
+                    self.put("etc/ai-workspace/caddy.env", (self.config / "caddy.env").read_text() + "XDG_DATA_HOME=/mine\n")
+                    self.ran(*self.OPTIONS[after])
+                    self.assertIn("XDG_DATA_HOME=/mine", self.written(), "The owner's own line")
+                    self.put("etc/ai-workspace/caddy.env", (self.config / "caddy.env").read_text().replace("XDG_DATA_HOME=/mine\n", ""))
+                    self.stands(after)
+
+    def stopped_switches(self, before, after, again):
+        """Every command of a switch fails in turn, and the installer runs again: without options, with the same, or with the ones from before."""
+        fail_at = 0
+        while True:
+            fail_at += 1
+            self.setUp()
+            self.ran(*self.OPTIONS[before])
+            result = self.run_install(*self.OPTIONS[after], fail_at=fail_at)
+            if "fixture: " not in result.stderr:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return fail_at
+            failed = (self.root / "counted").read_text().splitlines()[fail_at - 1]
+            about = f"{before} to {after}, then {again}; failed: {failed}\n{result.stdout}{result.stderr}"
+            if "external" not in (before, after):
+                self.assertTrue((self.root / "run/caddy").exists() or "caddy" in failed, about)
+            if (self.root / self.CADDYFILE).exists() and (self.root / self.CADDYFILE).read_text() == (self.origin / "deploy/Caddyfile").read_text():
+                self.assertIn("CLOUDFLARE_API_TOKEN=dns-fixture", self.written(), "Caddy needs it after a restart of the server: " + about)
+            self.ran(*again)
+            now = "external" if "PROXY=external" in self.written() else "on-demand" if "TLS=on-demand" in self.written() else "cloudflare"
+            self.assertIn(now, (before, after), about)
+            if again:
+                self.assertEqual(now, after if again == self.OPTIONS[after] else before, about)
+            self.stands(now)
+
+    def test_a_switch_that_stops_at_any_command_leaves_a_server_that_works_and_can_go_on(self):
+        def case(choice):
+            host = FrontDoorTests()
+            try:
+                return host.stopped_switches(*choice)
+            finally:
+                host.doCleanups()
+        choices = [(before, after, again) for before in self.OPTIONS for after in self.OPTIONS if before != after
+                   for again in ((), self.OPTIONS[after], self.OPTIONS[before])]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for choice, calls in zip(choices, pool.map(case, choices)):
+                self.assertGreater(calls, 8, choice)
+
+    def test_a_caddy_that_does_not_start_fails_the_install_with_its_log(self):
+        for options in ((), ("--tls", "on-demand")):
+            self.setUp()
+            self.put("caddy-breaks")
+            result = self.run_install(*options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Caddy, the web server in front of the workbench, does not run", result.stderr)
+            self.assertIn("sudo journalctl -u caddy -n 50", result.stderr)
+            self.assertNotIn("Finish setup", result.stdout)
+            (self.root / "caddy-breaks").unlink()
+            self.ran()
+            self.stands("on-demand" if options else "cloudflare")
+
+    def test_a_configuration_that_does_not_start_gives_way_to_the_one_that_did(self):
+        self.ran()
+        breaks = self.HOST.replace("! -e $FIXTURE_ROOT/caddy-breaks", "! $(<$FIXTURE_ROOT/etc/caddy/Caddyfile) == *on_demand*")
+        with patch.object(FrontDoorTests, "HOST", breaks):
+            result = self.run_install("--tls", "on-demand")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not start with --tls on-demand, so it runs with --tls cloudflare again", result.stderr)
+        self.stands("cloudflare")
+
+    def test_the_owners_web_server_is_judged_by_what_comes_through_it(self):
+        for proxy, words in (("echo 'FAILED      https://x: no'; return 1", "does not lead to the workbench as it must"), ("return 3", "nothing answers on port 443")):
+            result = self.run_install("--proxy", "external", proxy=proxy)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(words, result.stderr)
+            self.assertNotIn("Finish setup", result.stdout)
+        # Behind a router that does not lead back, it is asked on this server itself, and that is said.
+        output = self.ran(proxy="[[ $* == *--connect* ]] || return 3")
+        self.assertIn("Not tested: whether the hostnames lead to your web server", output)
+        self.stands("external")
+        # One that obtains certificates on demand refuses a name that is no session's.
+        output = self.ran(proxy="[[ $* == *--connect* ]] && return 4 || return 3")
+        self.assertIn("Not tested: whether the hostnames lead to your web server", output)
+        self.assertIn("\nNot tested: the certificate for previews", output)
+
+    def test_a_caddy_from_before_the_record_goes_and_its_user_and_directory_stay(self):
+        self.ran()
+        # As the installer of 90d4536 left it: no record, and the worker's unit.
+        self.put("var/lib/ai-workspace-update/installed", "")
+        shutil.copy(self.origin / "deploy/ai-workspace-worker.service", self.root / "etc/systemd/system/")
+        self.ran("--proxy", "external")
+        self.assertEqual([line for line in self.record() if "caddy" in line], ["left user caddy", "left directory /var/lib/caddy"])
+        self.assertFalse((self.root / self.UNIT).exists())
+        self.assertTrue((self.root / "var/lib/caddy").exists())
+        self.assertIn("caddy:", (self.root / "passwd").read_text())
+        self.ran("--proxy", "caddy")
+        self.assertTrue((self.root / "run/caddy").exists())
+        self.assertNotIn("user caddy", self.record(), "It did not make it")
+
+    def test_an_old_line_about_caddys_directory_does_not_make_one_the_workbenchs(self):
+        """The unit comes before the directory and goes after it, so without the unit a line about it says nothing."""
+        self.put("var/lib/ai-workspace-update/installed", f"install\ndirectory {self.root}/var/lib/caddy\n")
+        self.put("var/lib/caddy/certificate", "theirs")
+        result = self.run_install()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"already here, and not made by this installer: {self.root}/var/lib/caddy\n", result.stdout)
+        self.assertEqual((self.root / "var/lib/caddy/certificate").read_text(), "theirs")
+
+    def test_what_stayed_after_a_switch_says_nothing_about_what_went(self):
+        """Only one of the account and the directory was there before. The other is the owner's, if it is there after a switch."""
+        for stayed, made, line, path, text, words in (
+                ("var/lib/caddy", "passwd", "left directory /var/lib/caddy", "passwd", "caddy:x:990:990::/srv/shop:/x\n", "the user caddy exists (id 990, home /srv/shop, shell /x)"),
+                ("passwd", "var/lib/caddy", "left user caddy", "var/lib/caddy/certificate", "theirs", "already here, and not made by this installer: ")):
+            with self.subTest(line):
+                self.setUp()
+                self.ran()
+                # As where the installer found it, which it then does not record.
+                record = self.root / "var/lib/ai-workspace-update/installed"
+                ours = f"directory {self.root}/var/lib/caddy" if stayed == "var/lib/caddy" else "user caddy"
+                record.write_text("".join(entry + "\n" for entry in record.read_text().splitlines() if entry != ours))
+                self.ran("--proxy", "external")
+                self.assertEqual([entry for entry in self.record() if "caddy" in entry], [line])
+                self.assertTrue((self.root / stayed).exists())
+                before = record.read_text()
+                self.put(path, text)
+                result = self.run_install("--proxy", "caddy")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(words, result.stdout)
+                self.assertEqual((self.root / path).read_text(), text)
+                self.assertEqual(record.read_text(), before)
+                # Without it, what stayed is used again.
+                (self.root / path).unlink()
+                if (self.root / "var/lib/caddy").exists() and stayed == "passwd":
+                    (self.root / "var/lib/caddy").rmdir()
+                self.ran("--proxy", "caddy")
+                self.assertTrue((self.root / "run/caddy").exists())
+
+    def test_a_record_that_cannot_be_rewritten_stays_whole(self):
+        for status in (2, 137):
+            with self.subTest(status):
+                self.setUp()
+                self.ran()
+                before = self.record()
+                breaks = self.HOST + f"""
+grep() {{ if [[ $1 == -vxF ]]; then echo half; return {status}; fi; command grep "$@"; }}
+"""
+                with patch.object(FrontDoorTests, "HOST", breaks):
+                    result = self.run_install("--proxy", "external")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not be rewritten, so it stays as it is", result.stderr)
+                self.assertLessEqual(set(before), set(self.record()))
+                self.assertNotIn("half", self.record())
+                self.ran()
+                self.stands("external")
+
+    def test_no_look_that_fails_counts_as_not_there(self):
+        """Each look at the host fails in turn while the workbench's own Caddy goes. None lets the switch succeed on a guess."""
+        def case(look):
+            host = FrontDoorTests()
+            host.setUp()
+            try:
+                host.ran()
+                log = host.root / "looks"
+                with patch.object(host, "HOST", host.HOST + f'LOOKED="{log}"\n' + LOOKS.replace("LOOK ))", f"{look} ))")):
+                    result = host.run_install("--proxy", "external")
+                looks = log.read_text().splitlines()
+                if len(looks) < look:
+                    host.assertEqual(result.returncode, 0, result.stderr)
+                    return None
+                about = f"look {look}: {looks[look - 1]}\n{result.stdout}{result.stderr}"
+                host.assertNotEqual(result.returncode, 0, about)
+                host.assertNotIn("is gone", result.stdout, about)
+                host.ran("--proxy", "external")
+                host.stands("external")
+                return looks[look - 1]
+            finally:
+                host.doCleanups()
+        seen = []
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for start in itertools.count(1, 8):
+                found = list(pool.map(case, range(start, start + 8)))
+                seen += [look for look in found if look]
+                if None in found:
+                    break
+        for words in ("stat", "caddy.service", "caddy.env", "installed"):
+            self.assertTrue([look for look in seen if words in look], words)
+
+    def test_a_configuration_the_owner_staged_beside_caddys_stays(self):
+        staged = "etc/caddy/Caddyfile.next"
+        self.put(staged)
+        for options in ((), ("--tls", "on-demand"), ("--proxy", "external"), ("--proxy", "caddy")):
+            self.ran(*options)
+            self.assertEqual((self.root / staged).read_text(), "theirs", options)
+            self.assertFalse((self.config / "Caddyfile.next").exists())
+
+    def test_a_caddy_that_would_not_start_with_the_server_fails_the_install(self):
+        refuses = self.HOST.replace("systemctl() {\n", 'systemctl() {\n    [[ "$1 ${*: -1}" != "enable caddy" ]] || return 1\n', 1)
+        for options in ((), ("--tls", "on-demand")):
+            with self.subTest(options):
+                self.setUp()
+                self.ran()
+                with patch.object(FrontDoorTests, "HOST", refuses):
+                    result = self.run_install(*options)
+                self.assertTrue((self.root / "run/caddy").exists(), "It runs, which is not enough")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("could not be set to start with this server", result.stderr)
+                self.assertIn("sudo systemctl enable caddy", result.stderr)
+                self.assertNotIn("Finish setup", result.stdout)
+                self.ran()
+                self.stands("on-demand" if options else "cloudflare")
+
+    def test_a_choice_that_could_not_be_read_is_never_an_answer(self):
+        deploy = Path(__file__).resolve().parent.parent / "deploy"
+        file = self.root / "front.env"
+        for name in ("install.sh", "lib.sh", "uninstall.sh"):
+            function = re.search(r"^front_door\(\) \{.*?^\}$", (deploy / name).read_text(), re.M | re.S)[0]
+
+            def ask(stubs=""):
+                return subprocess.run(["bash", "-c", f'set -euo pipefail\nfront_file=unused\n{stubs}\n{function}\nif ! front=$(front_door "$1"); then exit 9; fi; echo "$front"', "-", str(file)],
+                                      capture_output=True, text=True)
+            for text, front in (("", "cloudflare"), ("APP_HOST=x\n", "cloudflare"), ("PROXY=caddy\nTLS=on-demand\n", "on-demand"),
+                                ("APP_HOST=x\nPROXY=external\nXPROXY=caddy", "external"), ("PROXY=caddy\nPROXY=external\n", "external")):
+                file.write_text(text)
+                self.assertEqual(ask().stdout.strip(), front, text)
+            for text in ("PROXY=other\n", "TLS=other\n", "PROXY=external\nTLS=on-demand\n"):
+                file.write_text(text)
+                self.assertEqual(ask().returncode, 9, text)
+            file.write_text("APP_HOST=x\nPROXY=external\n")
+            for command in ("cat", "sed", "tail", "grep", "awk"):
+                for calls in ("return 1", f'[[ $* != *PROXY* ]] || return 1; command {command} "$@"'):
+                    result = ask(f"{command}() {{ {calls}; }}")
+                    self.assertIn((result.returncode, result.stdout.strip()), ((0, "external"), (9, "")), f"{name}: {command}")
+            file.unlink()
+            self.assertEqual(ask().returncode, 9, "Every installation has the file")
+            file.mkdir()  # There, and cannot be read: also as root.
+            self.assertEqual(ask().returncode, 9, name)
+            file.rmdir()
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Installer runs on a Linux host")
+class OwnersCaddyTests(InstallerHost):
+    """The real installer, updater, backup, restore and uninstaller on one fake host, beside a Caddy that is somebody else's."""
+
+    HOST = FrontDoorTests.HOST.split("# What the updater of the version that runs leaves")[0].replace(
+        "            stop|disable)", '            kill) command rm -f "$FIXTURE_ROOT/run/ai-workspace-worker" ;;\n            stop|disable)').replace("PROXY", ":") + """
+fake_tools() { mkdir -p "$FIXTURE_ROOT/opt/ai-workspace/bin"; printf '#!/bin/sh\\n' > "$FIXTURE_ROOT/opt/ai-workspace/bin/npm"; chmod +x "$FIXTURE_ROOT/opt/ai-workspace/bin/npm"; }
+chown() { :; }
+install() { # the real one, but for owners
+    local options=()
+    while (( $# )); do case $1 in -o|-g) shift 2 ;; *) options+=("$1"); shift ;; esac; done
+    command install "${options[@]}"
+}
+journalctl() { echo 'it did not start'; }
+sqlite3() { case "$*" in *integrity_check*) echo ok ;; *) echo 1 ;; esac; }
+runuser() { shift 3; "$@"; }
+curl() {
+    case "$*" in
+        *front-door*) echo '{"product":"Hosted Agent Workbench","instance":"0a-1b","host":"127.0.0.1:3000"}' ;;
+        *api/health*) [[ -e $FIXTURE_ROOT/run/ai-workspace && ! -e $(readlink -f "$FIXTURE_ROOT/opt/ai-workspace/current")/UNHEALTHY ]] ;;
+    esac
+}
+eval "other_$(declare -f getent)"
+getent() { if [[ $* == passwd ]]; then cat "$FIXTURE_ROOT/passwd" 2>/dev/null || echo root:x:0:0::/root:/x; else other_getent "$@"; fi; }
+eval "other_$(declare -f docker)"
+docker() {
+    local word
+    echo "docker $*" >> "$FIXTURE_ROOT/calls"
+    if [[ "$1 $2" == 'image rm' ]]; then touch "$FIXTURE_ROOT/run/no-image"; fi
+    if [[ "$1 $2" == 'image ls' && -e $FIXTURE_ROOT/run/no-image ]]; then return 0; fi
+    [[ $1 == run && $* == *xcaddy* ]] || { other_docker "$@"; return; }
+    for word in "$@"; do
+        [[ $word != *:/out ]] || { printf '#!/bin/sh\\necho dns.providers.cloudflare\\n' > "${word%:/out}/caddy"; chmod +x "${word%:/out}/caddy"; }
+    done
+}
+"""
+    SCRIPTS = ("install.sh", "update.sh", "backup.sh", "checkpoint.sh", "restore.sh", "rollback.sh", "uninstall.sh")
+    # In every place of the workbench's own, and in those of a package.
+    THEIRS = {"etc/systemd/system/caddy.service": "[Unit]\nDescription=Caddy\n", "etc/caddy/Caddyfile": "shop.example.com\n", "etc/caddy/Caddyfile.next": "staged\n",
+              "usr/local/bin/caddy": "theirs", "usr/local/bin/caddy.next": "staged", "usr/local/lib/caddy-build": "caddy v0 cloudflare v0",
+              "usr/bin/caddy": "theirs", "lib/systemd/system/caddy.service": "theirs", "var/lib/caddy/certificate": "theirs"}
+    STALE = "install\ncaddy\nuser caddy\ndirectory {0}/var/lib/caddy\nleft user caddy\nleft directory {0}/var/lib/caddy\nfront door pending\n"
+    NAMES = "APP_HOST=work.example.com\nPREVIEW_HOST=preview.example.com\n"
+
+    def setUp(self):
+        super().setUp()
+        for folder in ("usr/local/bin", "usr/local/lib"):
+            (self.root / folder).mkdir(parents=True)
+        library = self.origin / "deploy/lib.sh"
+        library.write_text(library.read_text().replace("install_node() {", "install_node() { fake_tools; return 0").replace("install_gh() {", "install_gh() { return 0"))
+        for name in self.SCRIPTS:
+            script = self.origin / "deploy" / name
+            text = self.here(script.read_text()).replace("-C / ", f"-C {self.root} ").replace("'s#.* -> /##p'", f"'s#.* -> {self.root}/##p'").replace(" /root/", f" {self.root}/root/")
+            script.write_text(re.sub(r"\[\[ \$EUID == 0(?: && )?", "[[ 0 == 0 && ", text).replace("&&  ]]", "]]").replace("0 == 0 &&  ", "0 == 0 && "))
+        self.commit(self.origin, "for this host")
+        (self.root / "run/docker").touch()
+
+    put = FrontDoorTests.put
+
+    def bash(self, script, *options, stubs="", install=False):
+        """One of the scripts the host runs, or the installer under test."""
+        prepared = self.prepare("--channel", "main", *options, stubs=self.HOST + stubs)
+        if install:
+            installer = Path(prepared["args"][1])
+            installer.write_text(installer.read_text().replace("build_caddy() { :; }; ", "").replace("updater \"$deploy_dir", "bash \"$deploy_dir"))
+        else:
+            prepared["args"] = ["bash", str(script), *options]
+        (self.root / "calls").unlink(missing_ok=True)
+        return subprocess.run(**prepared, capture_output=True, start_new_session=True, stdin=subprocess.DEVNULL)
+
+    def install(self, *options, stubs=""):
+        return self.bash(None, *options, stubs=stubs, install=True)
+
+    def run_script(self, name, *options, stubs=""):
+        return self.bash(self.root / "opt/ai-workspace/current/deploy" / name, *options, stubs=stubs)
+
+    def ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def place_theirs(self):
+        for path, text in self.THEIRS.items():
+            self.put(path, text)
+        self.put("passwd", "caddy:x:990:990::/var/lib/caddy:/x\n")
+        self.put("run/caddy", "")
+
+    def assert_theirs(self, about):
+        for path, text in self.THEIRS.items():
+            self.assertTrue((self.root / path).is_file(), f"{path} is gone: {about}")
+            self.assertEqual((self.root / path).read_bytes(), text.encode(), f"{path}: {about}")
+        self.assertEqual((self.root / "passwd").read_text().splitlines()[0], "caddy:x:990:990::/var/lib/caddy:/x", about)
+        self.assertTrue((self.root / "run/caddy").exists(), "It was stopped: " + about)
+        calls = (self.root / "calls").read_text().splitlines() if (self.root / "calls").exists() else []
+        self.assertEqual([call for call in calls if "caddy" in call and not re.match("systemctl (is-active|show)", call)], [], about)
+
+    def broken(self, file, way):
+        """Missing, or there with every look and read failing, also for root."""
+        (self.root / file).unlink(missing_ok=True)
+        if way == "unreadable":
+            (self.root / file).symlink_to(Path(file).name)
+
+    def next_version(self, unhealthy=False):
+        (self.origin / "UNHEALTHY").unlink(missing_ok=True)
+        if unhealthy:
+            (self.origin / "UNHEALTHY").touch()
+        return self.commit(self.origin, os.urandom(4).hex())
+
+    def current(self):
+        return (self.root / "opt/ai-workspace/current/.revision").read_text().strip()
+
+    def test_the_fixture_runs_the_real_scripts(self):
+        """A host with the workbench's own Caddy goes through all of them, and the purge takes what was added."""
+        self.ok(self.install())
+        unit = (self.origin / "deploy/caddy.service").read_text()
+        self.assertEqual((self.root / "etc/systemd/system/caddy.service").read_text(), unit)
+        self.assertTrue((self.root / "run/caddy").exists())
+        self.assertNotIn("caddy", (self.root / "var/lib/ai-workspace-update/installed").read_text().splitlines(), "Nothing needs that line")
+        self.assertTrue((self.root / "var/lib/ai-workspace-update/caddy-build").read_text().startswith("caddy v"))
+        self.assertFalse((self.root / "usr/local/lib/caddy-build").exists())
+        revision = self.next_version()
+        self.ok(self.run_script("update.sh"))
+        self.assertEqual(self.current(), revision)
+        self.assertFalse([call for call in (self.root / "calls").read_text().splitlines() if "xcaddy" in call or call == "systemctl restart caddy"], "The same Caddy goes on")
+        self.next_version(unhealthy=True)
+        self.assertEqual(self.run_script("update.sh").returncode, 1)
+        self.assertEqual(self.current(), revision)
+        self.ok(self.run_script("backup.sh", str(self.root / "own.tar.gz")))
+        self.ok(self.run_script("rollback.sh", str(self.root / "own.tar.gz")))
+        self.assertEqual((self.root / "etc/systemd/system/caddy.service").read_text(), unit)
+        self.ok(self.run_script("uninstall.sh", "--purge", "--yes"))
+        for path in ("etc/systemd/system/caddy.service", "etc/caddy", "usr/local/bin/caddy", "var/lib/caddy", "etc/ai-workspace"):
+            self.assertFalse((self.root / path).exists(), path)
+
+    def test_a_build_replaces_no_file_beside_the_binary(self):
+        """F12: what is staged at a fixed name there, and build data, are not the workbench's; its own old marker is still read."""
+        for path in ("usr/local/bin/caddy.next", "usr/local/lib/caddy-build"):
+            self.put(path, "theirs")
+        self.ok(self.install())
+        built = (self.root / "var/lib/ai-workspace-update/caddy-build").read_text()
+        for path in ("usr/local/bin/caddy.next", "usr/local/lib/caddy-build"):
+            self.assertEqual((self.root / path).read_text(), "theirs")
+        self.assertEqual(sorted(path.name for path in (self.root / "usr/local/bin").iterdir()), ["caddy", "caddy.next"], "Nothing else stays")
+        # As 15d27bb leaves it: only the old marker. Nothing is built, and Caddy goes on.
+        (self.root / "var/lib/ai-workspace-update/caddy-build").unlink()
+        self.put("usr/local/lib/caddy-build", built)
+        self.next_version()
+        self.ok(self.run_script("update.sh"))
+        calls = (self.root / "calls").read_text()
+        self.assertNotIn("xcaddy", calls)
+        self.assertNotIn("systemctl restart caddy", calls)
+        self.assertIn("systemctl reload-or-restart caddy", calls)
+        self.assertEqual((self.root / "usr/local/lib/caddy-build").read_text(), built)
+        # That version built another one since, so its marker is the newer one.
+        self.put("var/lib/ai-workspace-update/caddy-build", built)
+        os.utime(self.root / "var/lib/ai-workspace-update/caddy-build", (1, 1))
+        self.put("usr/local/lib/caddy-build", "caddy v1.0.0 cloudflare v1.0.0\n")
+        self.next_version()
+        self.ok(self.run_script("update.sh"))
+        calls = (self.root / "calls").read_text()
+        self.assertIn("xcaddy", calls)
+        self.assertIn("systemctl restart caddy", calls)
+
+    def test_a_failed_look_while_switching_leaves_nothing_that_turns_on_the_owners_caddy(self):
+        """F9, as the review reproduced it: the record cannot be found while the switch forgets, and the installer runs again beside the owner's Caddy."""
+        self.ok(self.install())
+        record = self.root / "var/lib/ai-workspace-update/installed"
+        # Between the last file but one of the workbench's Caddy and the reload after its unit.
+        failing = """
+rmdir() { command rmdir "$@"; if [[ $1 == */etc/caddy ]]; then mv "RECORD" "RECORD.aside"; ln -s installed "RECORD"; fi; }
+eval "real_$(declare -f systemctl)"
+systemctl() { if [[ $1 == daemon-reload && -L RECORD ]]; then command rm -f "RECORD"; mv "RECORD.aside" "RECORD"; fi; real_systemctl "$@"; }
+""".replace("RECORD", str(record))
+        self.ok(self.install("--proxy", "external", stubs=failing))
+        self.assertFalse((self.root / "etc/systemd/system/caddy.service").exists())
+        self.place_theirs()
+        for options in (("--proxy", "external"), ()):
+            self.ok(self.install(*options))
+            self.assert_theirs(f"installing again {options}\n{record.read_text()}")
+        self.ok(self.run_script("uninstall.sh", "--purge", "--yes"))
+        self.assert_theirs("purging")
+
+    def test_a_caddy_env_that_cannot_be_found_is_never_a_mode(self):
+        """F11: the updater of a host behind the owner's web server, and everything else that goes by that file."""
+        self.ok(self.install("--proxy", "external"))
+        self.place_theirs()
+        before = self.current()
+        self.ok(self.run_script("backup.sh", str(self.root / "external.tar.gz")))
+        for unit in ("ai-workspace", "ai-workspace-worker"):
+            self.put(f"run/{unit}", "")
+        for way in ("missing", "unreadable"):
+            self.broken("etc/ai-workspace/caddy.env", way)
+            self.next_version()
+            runs = [lambda: self.run_script("update.sh"), lambda: self.run_script("backup.sh", str(self.root / "no.tar.gz")), lambda: self.run_script("checkpoint.sh"),
+                    lambda: self.run_script("restore.sh", str(self.root / "external.tar.gz"), "--replace-data"), lambda: self.run_script("uninstall.sh", "--purge", "--yes"),
+                    lambda: self.run_script("uninstall.sh"), lambda: self.install(), lambda: self.install("--proxy", "external"), lambda: self.install("--proxy", "caddy")]
+            for number, run in enumerate(runs):
+                with self.subTest(way, run=number):
+                    result = run()
+                    self.assert_theirs(f"caddy.env {way}, {number}")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("caddy.env could not be read", result.stdout + result.stderr)
+                    self.assertEqual(self.current(), before)
+                    self.assertTrue((self.root / "run/ai-workspace").exists(), "Nothing was stopped")
+                    self.assertFalse(list(self.root.glob("*/*.before-restore-*")))
+        notice = json.loads((self.root / "var/lib/ai-workspace/host-update.json").read_text())
+        self.assertIn(f"{self.root}/etc/ai-workspace/caddy.env is missing, cannot be read", notice["message"])
+
+    def test_build_data_from_before_stays_whatever_it_looks_like(self):
+        """F12: a file in the format of the old marker may be the owner's all the same."""
+        for leave in (lambda: self.install("--proxy", "external"), lambda: self.run_script("uninstall.sh", "--purge", "--yes")):
+            self.setUp()
+            self.ok(self.install())
+            self.put("usr/local/lib/caddy-build", "caddy v0 cloudflare v0")
+            before = (self.root / "usr/local/lib/caddy-build").stat()
+            self.ok(leave())
+            self.assertFalse((self.root / "etc/systemd/system/caddy.service").exists(), "The workbench's Caddy went")
+            self.assertEqual((self.root / "usr/local/lib/caddy-build").read_text(), "caddy v0 cloudflare v0")
+            after = (self.root / "usr/local/lib/caddy-build").stat()
+            self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_a_read_that_fails_halfway_prints_nothing_it_read(self):
+        """F13: caddy.env holds a token. What came before the error is in no output, notice or log."""
+        token = "made-up-token-0123456789"
+        # The whole file is read, and then the read fails. For grep 1 would be an answer.
+        failing = """
+TOOL() {
+    if [[ ${!#} != */caddy.env || ${!#} == */caddy.env.* ]]; then command TOOL "$@"; return; fi
+    echo CLOUDFLARE_API_TOKEN=TOKEN; echo "TOOL: ${!#}: Input/output error" >&2; return 2
+}
+"""
+        self.ok(self.install())
+        self.ok(self.run_script("backup.sh", str(self.root / "own.tar.gz")))
+        self.next_version()
+        switch = {"to external": lambda stubs: self.install("--proxy", "external", stubs=stubs), "to on-demand": lambda stubs: self.install("--tls", "on-demand", stubs=stubs)}
+        runs = {"cat": {"check": lambda stubs: self.install("--check", stubs=stubs), "install": lambda stubs: self.install(stubs=stubs), **switch,
+                        "update": lambda stubs: self.run_script("update.sh", stubs=stubs), "update --source": lambda stubs: self.run_script("update.sh", "--source", str(self.origin), stubs=stubs),
+                        "backup": lambda stubs: self.run_script("backup.sh", str(self.root / "no.tar.gz"), stubs=stubs), "checkpoint": lambda stubs: self.run_script("checkpoint.sh", stubs=stubs),
+                        "restore": lambda stubs: self.run_script("restore.sh", str(self.root / "own.tar.gz"), "--replace-data", stubs=stubs),
+                        "stop": lambda stubs: self.run_script("uninstall.sh", stubs=stubs), "purge": lambda stubs: self.run_script("uninstall.sh", "--purge", "--yes", stubs=stubs)},
+                "grep": switch}
+        notice = self.root / "var/lib/ai-workspace/host-update.json"
+        for tool, scripts in runs.items():
+            for name, run in scripts.items():
+                with self.subTest(name, tool=tool):
+                    notice.unlink(missing_ok=True)
+                    result = run(failing.replace("TOOL", tool).replace("TOKEN=TOKEN", "TOKEN=" + token))
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertNotIn(token, result.stdout + result.stderr)
+                    self.assertIn("caddy.env could not be read", result.stdout + result.stderr)
+                    self.assertIn(f"{tool}: {self.root}/etc/ai-workspace/caddy.env: Input/output error", result.stdout + result.stderr, "Why it failed")
+                    if name.startswith("update"):
+                        self.assertIn("Input/output error", json.loads(notice.read_text())["log"])
+                    found = subprocess.run(["grep", "-rlF", token, str(self.root), "--exclude=stubs.sh"], capture_output=True, text=True).stdout
+                    self.assertEqual(found, "", "Neither a notice nor a log has it")
+
+    def everything(self):
+        """Every file of the host but what a run of the updater says about itself."""
+        own = {self.root / path for path in ("calls", "stubs.sh", "install.sh", "var/lib/ai-workspace/host-update.json", "var/lib/ai-workspace-update/front.log", "var/lib/ai-workspace-update/lock")}
+        return {str(path): (path.lstat().st_ino, path.lstat().st_mtime_ns, os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+                for path in self.root.rglob("*") if path not in own and (path.is_symlink() or not path.is_dir())}
+
+    def test_an_updater_without_caddy_env_stops_before_everything_else(self):
+        """F14: also while updates are paused. The request goes first, or the unit that watches it starts the updater again and again."""
+        notice = self.root / "var/lib/ai-workspace/host-update.json"
+        request, paused, file = (self.root / path for path in ("var/lib/ai-workspace/workbench/update-requested", "var/lib/ai-workspace/workbench/updates-paused", "etc/ai-workspace/caddy.env"))
+        self.ok(self.install())
+        # What an updater that goes on would set up before it looks whether updates are paused.
+        unit = self.root / "etc/systemd/system/ai-workspace-update.path"
+        unit.unlink(missing_ok=True)
+        good, running = file.read_bytes(), self.current()
+        self.next_version()
+        said = lambda: json.loads(notice.read_text())
+        for way, is_paused, requested, options in itertools.product(("missing", "unreadable"), (False, True), (False, True), ((), ("--source", str(self.origin)))):
+            with self.subTest(way, paused=is_paused, requested=requested, options=options):
+                notice.unlink(missing_ok=True)
+                paused.unlink(missing_ok=True)
+                if is_paused:
+                    paused.touch()
+                self.broken("etc/ai-workspace/caddy.env", way)
+                before = self.everything()
+                if requested:
+                    request.touch()
+                result = self.run_script("update.sh", *options)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("caddy.env could not be read", result.stderr)
+                self.assertEqual((said()["status"], said()["step"], said()["revision"]), ("failed", "host", running))
+                self.assertIn(str(file), said()["message"])
+                # A checkout that somebody deploys by hand is not what a press asks for.
+                self.assertEqual(request.exists(), requested and bool(options))
+                request.unlink(missing_ok=True)
+                self.assertEqual(self.everything(), before)
+                self.assertFalse((self.root / "calls").exists() and (self.root / "calls").read_text(), "No service or container was touched")
+                # The timer does not say it again. A press is answered.
+                first = notice.read_bytes(), notice.stat().st_ino
+                self.assertEqual(self.run_script("update.sh", *options).returncode, 1)
+                self.assertEqual((notice.read_bytes(), notice.stat().st_ino), first)
+                request.touch()
+                self.assertEqual(self.run_script("update.sh").returncode, 1)
+                self.assertNotEqual(said()["at"], json.loads(first[0])["at"])
+                self.assertFalse(request.exists())
+                file.unlink(missing_ok=True)
+        # Once it is back the notice goes, also while updates are paused, and only once.
+        file.write_bytes(good)
+        paused.touch()
+        self.assertIn("Updates are paused.", self.ok(self.run_script("update.sh")))
+        self.assertEqual((said()["status"], self.current()), ("current", running))
+        self.assertIn("caddy.env is back", said()["message"])
+        first = notice.read_bytes()
+        self.ok(self.run_script("update.sh"))
+        self.assertEqual(notice.read_bytes(), first)
+        # As before: a pause only answers a press, and the button's unit is set up.
+        self.assertTrue(unit.exists())
+        request.touch()
+        self.ok(self.run_script("update.sh"))
+        self.assertEqual((said()["status"], request.exists(), self.current()), ("skipped", False, running))
+        self.assertIn("Updates are paused, so the workbench stays on", said()["message"])
+        paused.unlink()
+        self.ok(self.run_script("update.sh"))
+        self.assertNotEqual(self.current(), running)
+        self.assertEqual(said()["status"], "updated")
+
+    def test_nothing_changes_a_caddy_that_is_somebody_elses(self):
+        """Whatever caddy.env and the record say: a stale record, none, or one that cannot be read."""
+        def case(choice):
+            here, record = choice
+            host = OwnersCaddyTests()
+            host.setUp()
+            try:
+                return host.beside_theirs(here, record)
+            finally:
+                host.doCleanups()
+        choices = list(itertools.product(("external", "caddy", None), ("stale", "missing", "unreadable")))
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for choice, (changed, done) in zip(choices, pool.map(case, choices)):
+                with self.subTest(choice):
+                    self.assertEqual(changed, [])
+                    # With a record that can be read, a host behind their web server works as ever.
+                    if choice[0] == "external" and choice[1] == "stale":
+                        self.assertEqual({name for name, code in done.items() if code}, {"to on-demand", "to caddy", "roll back"})
+
+    def beside_theirs(self, here, record):
+        """What every script changed of theirs, and how each ended."""
+        if here:
+            self.ok(self.install())
+            self.ok(self.run_script("backup.sh", str(self.root / "managed.tar.gz")))
+            self.ok(self.install("--proxy", "external"))
+            self.ok(self.run_script("backup.sh", str(self.root / "external.tar.gz")))
+            for unit in ("ai-workspace", "ai-workspace-worker"):
+                self.put(f"run/{unit}", "")
+            # Or the owner put theirs in the place of the workbench's, whose caddy.env still says it has one.
+            self.put("etc/ai-workspace/caddy.env", self.NAMES + ("PROXY=external\n" if here == "external" else "PROXY=caddy\nTLS=cloudflare\nCLOUDFLARE_API_TOKEN=x\n"))
+        self.place_theirs()
+        self.put("var/lib/ai-workspace-update/installed", self.STALE.format(self.root))
+        if record != "stale":
+            self.broken("var/lib/ai-workspace-update/installed", record)
+        saved = self.root.with_name(self.root.name + "-saved")
+        subprocess.run(["cp", "-a", str(self.root), str(saved)], check=True)
+        self.addCleanup(shutil.rmtree, saved, True)
+        archive = lambda name: str(self.root / f"{name}.tar.gz")
+        runs = {"install": lambda: self.install(), "to external": lambda: self.install("--proxy", "external"),
+                "to caddy": lambda: self.install("--proxy", "caddy"), "to on-demand": lambda: self.install("--proxy", "caddy", "--tls", "on-demand")}
+        if here:
+            def update(unhealthy):
+                self.next_version(unhealthy)
+                return self.run_script("update.sh", "--now")
+            runs.update({"update": lambda: update(False), "roll back": lambda: update(True), "backup": lambda: self.run_script("backup.sh", archive("new")),
+                         "restore external": lambda: self.run_script("restore.sh", archive("external"), "--replace-data"),
+                         "restore managed": lambda: self.run_script("restore.sh", archive("managed"), "--replace-data"),
+                         "rollback.sh": lambda: self.run_script("rollback.sh", archive("managed")), "stop": lambda: self.run_script("uninstall.sh"),
+                         "purge": lambda: self.run_script("uninstall.sh", "--purge", "--yes")})
+        else:
+            runs["purge"] = lambda: self.bash(self.origin / "deploy/uninstall.sh", "--purge", "--yes")
+        changed, done = [], {}
+        for name, run in runs.items():
+            result = run()
+            done[name] = result.returncode
+            try:
+                self.assert_theirs(name)
+            except AssertionError as error:
+                changed.append(str(error).splitlines()[-1][:300])
+            shutil.rmtree(self.root)
+            subprocess.run(["cp", "-a", str(saved), str(self.root)], check=True)
+        return changed, done
+
+
+class SharedFunctionTests(unittest.TestCase):
+    def test_the_copies_in_the_scripts_that_run_alone_are_the_same(self):
+        deploy = Path(__file__).resolve().parent.parent / "deploy"
+        text = (deploy / "lib.sh").read_text()
+        shared = text[text.index("# Whether something is at a path: 0 it is"):text.index("# end of the copies")]
+        other = shared.index("# The first sign of a Caddy that is not the workbench's")
+        self.assertIn(shared, (deploy / "install.sh").read_text())
+        self.assertIn(shared[:other], (deploy / "uninstall.sh").read_text())
+
+    def test_every_version_of_the_unit_is_known_as_the_workbenchs(self):
+        """Its description is what says whose a Caddy is, so it can never change without a thought for hosts that have it."""
+        root = Path(__file__).resolve().parent.parent
+        line = "Description=Caddy, the AI Workspace's TLS front end"
+        self.assertIn(line, (root / "deploy/caddy.service").read_text().splitlines())
+        for name in ("lib.sh", "install.sh", "uninstall.sh"):
+            self.assertIn(f'"{line}"', (root / "deploy" / name).read_text())
+        for revision in ("23b1b98", "90d4536", "15d27bb"):
+            found = subprocess.run(["git", "-C", str(root), "show", f"{revision}:deploy/caddy.service"], capture_output=True, text=True)
+            if found.returncode == 0:  # A shallow clone has none of them.
+                self.assertIn(line, found.stdout.splitlines(), revision)
+
+
+proxy_spec = importlib.util.spec_from_file_location("check_proxy", Path(__file__).resolve().parent.parent / "deploy/check-proxy.py")
+check_proxy = importlib.util.module_from_spec(proxy_spec)
+proxy_spec.loader.exec_module(check_proxy)
+
+
+class ProxyAnswerTests(unittest.TestCase):
+    class Stream(io.BytesIO):
+        """Refuses a read that would take more than an answer is worth."""
+        def read(self, size=-1):
+            assert 0 <= size <= check_proxy.LIMIT, size
+            return super().read(size)
+
+    def answer(self, headers, body):
+        return check_proxy.answer(self.Stream(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body), False)
+
+    def test_no_announced_length_decides_how_much_is_read(self):
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        self.assertEqual(self.answer(chunked, b"4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n"), (200, b'{"a":1}'))
+        self.assertEqual(self.answer(b"Content-Length: 2\r\n", b"{}more"), (200, b"{}"))
+        for size in (b"7fffffffffffffff", b"2000", b"-1"):
+            status, body = self.answer(chunked, size + b"\r\n" + b"x" * 20000)
+            self.assertLessEqual(len(body), check_proxy.LIMIT)
+        self.assertLessEqual(len(self.answer(chunked, b"1000\r\n" + b"x" * 4096 + b"\r\n" + b"ffffffff\r\n" + b"y" * 20000)[1]), check_proxy.LIMIT)
+        for length in (b"99999999999", b"-1"):
+            self.assertLessEqual(len(self.answer(b"Content-Length: " + length + b"\r\n", b"x" * 20000)[1]), check_proxy.LIMIT)
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Restoring runs on a Linux host")
+class RestoreTests(unittest.TestCase):
+    """deploy/restore.sh on a fake host, with real archives. Both the host and the backup can have either thing in front."""
+
+    THEIRS = {"etc/caddy/Caddyfile": "shop.example.com\n", "var/lib/caddy/certificate": "theirs"}
+    NESTED = ("var/lib/workspace-repositories/shop/etc/caddy/Caddyfile", "var/lib/workspace-executions/x/var/lib/caddy/data",
+              "var/lib/docker/volumes/workbench-data/_data/etc/caddy/Caddyfile", "var/lib/workspace-executions/x/etc/ai-workspace/caddy.env")
+    EXTERNAL = "APP_HOST=here.example.com\nPREVIEW_HOST=preview.here.example.com\nPROXY=external\n"
+    MANAGED = "APP_HOST=there.example.com\nPREVIEW_HOST=preview.there.example.com\nCLOUDFLARE_API_TOKEN=there\n"
+    PATHS = ("/etc/ai-workspace", "/etc/caddy", "/var/lib/ai-workspace", "/var/lib/workspace", "/var/lib/caddy", "/opt/ai-workspace", "/etc/systemd", "/usr/local/bin", "/usr/bin/caddy", "/lib/systemd")
+    # Each of these, and each command that changes files, can be the one that fails.
+    HOST = """
+counted() {
+    echo "$*" >> "$FIXTURE_ROOT/counted"
+    (( $(wc -l < "$FIXTURE_ROOT/counted") != ${FAIL_AT:-0} )) || { echo "fixture: $* fails" >&2; return 1; }
+}
+for name in mv cp find install tar; do eval "$name() { counted $name \"\$@\" && command $name \"\$@\"; }"; done
+for name in docker systemctl chown install_node install_gh install_units; do eval "$name() { counted $name \"\$@\"; }"; done
+sqlite3() { counted sqlite3 && echo ok; }
+id() { return 1; }
+"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.host = self.root / "host"
+        self.backup = self.root / "backup.tar.gz"
+
+    def put(self, root, files):
+        for path, text in files.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+
+    def workbench(self, root, front, name):
+        deploy = Path(__file__).resolve().parent.parent / "deploy"
+        shutil.copytree(deploy, root / "opt/ai-workspace/current/deploy")
+        self.put(root, {"etc/ai-workspace/caddy.env": front, "etc/ai-workspace/app.env": name, "var/lib/ai-workspace/backing-volumes.json": "[]",
+                        **{f"var/lib/{folder}/name": name for folder in ("workspace-worker", "workspace-runner", "workspace-executions", "workspace-repositories")}})
+
+    def prepare(self, here, there, caddy):
+        """A host with this in front, and a backup of another with that; "caddy" is in the places of a Caddy on either."""
+        for path in (self.host, self.root / "other"):
+            shutil.rmtree(path, ignore_errors=True)
+        self.workbench(self.host, here, "here")
+        self.put(self.host, self.THEIRS)
+        unit = (Path(__file__).resolve().parent.parent / "deploy/caddy.service").read_text()
+        self.put(self.host, {"etc/systemd/system/caddy.service": "theirs" if "PROXY=external" in here else unit})
+        other = self.root / "other"
+        self.workbench(other, there, "there")
+        self.put(other, {path: "kept" for path in self.NESTED})
+        if caddy:
+            self.put(other, {path: "there" for path in self.THEIRS})
+        # The release is a link there, with the path of the host.
+        (other / "opt/ai-workspace/current").rename(other / "opt/ai-workspace/one")
+        (other / "opt/ai-workspace/current").symlink_to("/opt/ai-workspace/one")
+        subprocess.run(["tar", "-C", str(other), "-czf", str(self.backup), *(path.name for path in other.iterdir())], check=True)
+        digest = hashlib.sha256(self.backup.read_bytes()).hexdigest()
+        Path(f"{self.backup}.sha256").write_text(f"{digest}  {self.backup}\n")
+        # The script and its library, for this host only, from where no restore moves them.
+        scripts = self.root / "scripts"
+        shutil.rmtree(scripts, ignore_errors=True)
+        shutil.copytree(Path(__file__).resolve().parent.parent / "deploy", scripts)
+        for name in ("restore.sh", "lib.sh"):
+            text = (scripts / name).read_text().replace("$EUID == 0 && ", "").replace("-C / ", f'-C "{self.host}" ')
+            for path in self.PATHS:
+                text = text.replace(path, f"{self.host}{path}")
+            (scripts / name).write_text(text)
+        (scripts / "checkpoint.sh").write_text("#!/bin/sh\n")
+        restore = scripts / "restore.sh"
+        # The release's files come from the checkout, as its link points outside the fixture.
+        restore.write_text(restore.read_text().replace(f"{self.host}/opt/ai-workspace/current/deploy", f"{self.host}/opt/ai-workspace/one/deploy")
+                           .replace('source "$script_dir/lib.sh"\n', 'source "$script_dir/lib.sh"\nsource "$FIXTURE_ROOT/stubs.sh"\n'))
+        (self.root / "stubs.sh").write_text(self.HOST)
+
+    def restore(self, fail_at=0):
+        (self.root / "counted").unlink(missing_ok=True)
+        return subprocess.run(["bash", str(self.root / "scripts/restore.sh"), str(self.backup), "--replace-data"], capture_output=True, text=True,
+                              env={**os.environ, "FIXTURE_ROOT": str(self.root), "FAIL_AT": str(fail_at), "TMPDIR": str(self.root)})
+
+    def read(self, path):
+        return (self.host / path).read_text()
+
+    def theirs(self, about=""):
+        """The host is still known as one whose web server is the owner's, and that one is as it was."""
+        self.assertIn("PROXY=external\n", self.read("etc/ai-workspace/caddy.env"), about)
+        for path, text in self.THEIRS.items():
+            self.assertEqual(self.read(path), text, about)
+
+    def test_what_is_in_front_stays_and_every_other_file_comes_along(self):
+        for here, there, caddy, wanted in (
+                (self.EXTERNAL, self.MANAGED, True, self.MANAGED.replace("CLOUDFLARE_API_TOKEN=there", "PROXY=external")),
+                (self.EXTERNAL, self.EXTERNAL.replace("here", "there"), False, self.EXTERNAL.replace("here", "there")),
+                (self.MANAGED.replace("there", "here"), self.EXTERNAL.replace("here", "there"), False, self.MANAGED.replace("TOKEN=there", "TOKEN=here")),
+                (self.MANAGED.replace("there", "here"), self.MANAGED, True, self.MANAGED)):
+            with self.subTest(here=here, there=there):
+                self.prepare(here, there, caddy)
+                result = self.restore()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("etc/ai-workspace/caddy.env"), wanted)
+                self.assertEqual((self.host / "etc/ai-workspace/app.env").read_text(), "there")
+                for path in self.NESTED:
+                    self.assertEqual(self.read(path), "kept", path)
+                both = "PROXY" not in here + there
+                for path, text in self.THEIRS.items():
+                    self.assertEqual(self.read(path), "there" if both else text)
+                [aside] = (self.host / "etc").glob("ai-workspace.before-restore-*")
+                self.assertEqual({path.name: path.read_text() for path in aside.iterdir()}, {"app.env": "here", "caddy.env": here})
+                if not both:
+                    self.assertEqual((self.host / "etc/ai-workspace/caddy.env").stat().st_mode & 0o777, 0o600)
+
+    def test_a_restore_that_stops_anywhere_never_makes_the_owners_web_server_the_workbenchs(self):
+        fail_at = 0
+        while True:
+            fail_at += 1
+            self.prepare(self.EXTERNAL, self.MANAGED, True)
+            result = self.restore(fail_at)
+            calls = (self.root / "counted").read_text().splitlines()
+            if len(calls) < fail_at:
+                break
+            self.theirs(f"failed: {calls[fail_at - 1]}")
+            if not calls[fail_at - 1].startswith("docker ps"):  # With no list, no container of a session is removed.
+                self.assertNotEqual(result.returncode, 0, calls[fail_at - 1])
+            # Again, as after a pause in which the first one's copies were put away.
+            for copy in self.host.glob("*/*.before-restore-*"), self.host.glob("var/lib/*.before-restore-*"):
+                for path in list(copy):
+                    shutil.rmtree(path)
+            again = self.restore()
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.theirs(f"again, after: {calls[fail_at - 1]}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(fail_at, 15)
+
+
 class UninstallTests(unittest.TestCase):
     """deploy/uninstall.sh on a fake host, with its changes to Docker, ufw and systemd logged."""
 
@@ -2350,6 +3442,8 @@ class UninstallTests(unittest.TestCase):
         for path in (*self.OURS, *("etc/systemd/system/" + unit for unit in self.UNITS), "etc/caddy/Caddyfile", "usr/local/bin/caddy",
                      "var/lib/caddy/certificate", "etc/apt/apt.conf.d/52ai-workspace-upgrades"):
             self.put(path, "ours")
+        self.own_caddy()
+        self.put("etc/ai-workspace/caddy.env", "APP_HOST=x\nPREVIEW_HOST=y\nCLOUDFLARE_API_TOKEN=z\n")
         self.put("home/owner/file", "theirs")
         self.put("ufw", "\n".join(self.RULES) + "\n")
         self.put("passwd", "".join(f"{name}:x:999:999::/:/usr/sbin/nologin\n" for name in ("root", "workspace", "workspace-worker", "workspace-runner", "caddy")))
@@ -2366,6 +3460,9 @@ class UninstallTests(unittest.TestCase):
     def put(self, path, text):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
         (self.root / path).write_text(text)
+
+    def own_caddy(self):
+        self.put("etc/systemd/system/caddy.service", (Path(__file__).resolve().parent.parent / "deploy/caddy.service").read_text())
 
     def record(self, *lines):
         self.put("var/lib/ai-workspace-update/installed", "".join(line.replace(" /", f" {self.root}/") + "\n" for line in lines))
@@ -2626,6 +3723,91 @@ docker() {
         self.assertIn("[person] Your choice: keep it, or give it up", left)
         self.assertEqual([line for line in lines if PreflightTests.REMOVAL.search(line) and copy not in line], [])
 
+    CADDY = {"etc/systemd/system/caddy.service": "[Unit]\nDescription=Caddy\n", "etc/caddy/Caddyfile": "shop.example.com\n", "usr/local/bin/caddy": "theirs",
+             "usr/local/lib/caddy-build": "theirs", "var/lib/caddy/certificate": "theirs"}
+
+    def test_behind_the_owners_web_server_their_caddy_is_neither_stopped_nor_removed(self):
+        """Also one that is in the workbench's own places, or that they made from its unit, under a description of their own."""
+        ours = (Path(__file__).resolve().parent.parent / "deploy/caddy.service").read_text().replace("Caddy, the AI Workspace's TLS front end", "The shop's Caddy, from the AI Workspace's")
+        for unit in (self.CADDY["etc/systemd/system/caddy.service"], ours):
+            for options in ((), ("--purge", "--yes")):
+                with self.subTest(options=options, unit=unit[:30]):
+                    self.setUp()
+                    for path, text in self.CADDY.items():
+                        self.put(path, text)
+                    self.put("etc/systemd/system/caddy.service", unit)
+                    self.put("etc/ai-workspace/caddy.env", "APP_HOST=x\nPREVIEW_HOST=y\nPROXY=external\n")
+                    self.record("install", "user workspace", "user workspace-worker", *self.DIRECTORIES[:-1], *self.RULES)
+                    result, calls = self.run_uninstaller(*options)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for path, text in self.CADDY.items():
+                        self.assertEqual((self.root / path).read_text(), unit if path.endswith(".service") else text, path)
+                    self.assertFalse([call for call in calls if "caddy" in call.lower()])
+                    self.assertNotIn("caddy", result.stdout.lower())
+                    self.assertIn("caddy:", (self.root / "passwd").read_text())
+                    self.assertEqual(self.exists("etc/ai-workspace"), not options)
+
+    def test_no_look_that_fails_lets_a_purge_report_success(self):
+        for look in itertools.count(1):
+            self.setUp()
+            self.put("etc/caddy/Caddyfile.next", "theirs")
+            log = self.root / "looks"
+            result, _ = self.run_uninstaller("--purge", "--yes", stubs=f'LOOKED="{log}"\n' + LOOKS.replace("LOOK ))", f"{look} ))"))
+            looks = log.read_text().splitlines()
+            if len(looks) < look:
+                break
+            self.assertEqual(result.returncode, 1, f"{looks[look - 1]}: {result.stdout}{result.stderr}")
+            self.assertTrue(self.exists("var/lib/ai-workspace-update/installed"), looks[look - 1])
+            result, _ = self.run_uninstaller("--purge", "--yes")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for path in ("usr/local/bin/caddy", "var/lib/caddy", "etc/systemd/system/caddy.service", "opt/ai-workspace", "etc/ai-workspace"):
+                self.assertFalse(self.exists(path), path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(look, 25)
+        self.assertEqual((self.root / "etc/caddy/Caddyfile.next").read_text(), "theirs")
+
+    def test_a_switch_that_stopped_halfway_still_knows_whose_caddy_it_is(self):
+        # caddy.env says external already, and the unit says whose the rest is.
+        self.put("etc/ai-workspace/caddy.env", "PROXY=external\n")
+        self.record("install", *self.DIRECTORIES, "user caddy", "front door pending")
+        result, calls = self.run_uninstaller("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("systemctl disable --now --quiet caddy.service", calls)
+        self.assertIn("userdel caddy", calls)
+        for path in self.CADDY:
+            self.assertFalse(self.exists(path), path)
+        # What a Caddy of the workbench's left because it was not recorded is named, and stays.
+        self.setUp()
+        (self.root / "etc/systemd/system/caddy.service").unlink()
+        self.record(*self.DIRECTORIES[:-1], "left user caddy", "left directory /var/lib/caddy")
+        result, calls = self.run_uninstaller("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.exists("var/lib/caddy/certificate"))
+        self.assertIn("The user caddy, which is not recorded", result.stdout)
+        self.assertIn("/var/lib/caddy, which is not recorded", result.stdout)
+
+    def test_an_installation_without_its_caddy_env_is_not_touched(self):
+        for options in ((), ("--purge", "--yes")):
+            for way in ("missing", "unreadable"):
+                with self.subTest(options=options, way=way):
+                    self.setUp()
+                    file = self.root / "etc/ai-workspace/caddy.env"
+                    file.unlink()
+                    if way == "unreadable":
+                        file.symlink_to(file.name)
+                    result, calls = self.run_uninstaller(*options)
+                    self.assertEqual((result.returncode, calls), (1, []), result.stdout)
+                    self.assertIn("caddy.env could not be read", result.stderr)
+                    self.assertTrue(self.exists("usr/local/bin/caddy") and self.exists("var/lib/ai-workspace/workbench/workbench.sqlite"))
+        # A purge that got that far before can go on.
+        self.setUp()
+        shutil.rmtree(self.root / "etc/ai-workspace")
+        with open(self.root / "var/lib/ai-workspace-update/installed", "a") as record:
+            record.write("purging\n")
+        result, _ = self.run_uninstaller("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.exists("opt/ai-workspace"))
+
     def test_docker_keeps_the_configuration_it_runs_with(self):
         self.put("etc/docker/daemon.json", "{}\n")
         self.record("caddy", "docker", "daemon.json")
@@ -2692,6 +3874,7 @@ class FakeExistingHost:
 
     def __init__(self):
         self.machine, self.status, self.calls, self.files = "machine-1", {}, [], set()
+        self.caddy_env = None
         self.fails = lambda call: False
 
     def __call__(self, target, identity=None):
@@ -2717,6 +3900,10 @@ class FakeExistingHost:
             output = "ABCD-EFGH\n"
         if command == "bash -s -- deploy-key":
             output = "ssh-ed25519 AAAAhost ai-workspace\n"
+        if "caddy.env; then" in command and not code:
+            output = front_door_answer(command, self.caddy_env)
+        if "/api/front-door" in command:
+            output = '{"product":"Hosted Agent Workbench","instance":"run-1","host":"127.0.0.1:3000"}'
         if check and code:
             raise subprocess.CalledProcessError(code, command)
         return SimpleNamespace(stdout=output, stderr="", returncode=code)
@@ -2814,7 +4001,7 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(self.host.ran("ai-workspace-install.sh"), [])
         self.assertNotIn("--skip-dns-check", self.host.ran("--check")[0], "Records it does not make, it looks up")
         # A server that has the token from before needs none here.
-        self.host.files.add("/etc/ai-workspace/caddy.env")
+        self.host.caddy_env = "APP_HOST=x\nCLOUDFLARE_API_TOKEN=t\n"
         code, output = self.install(token=None)
         self.assertEqual(code, 0, output)
         self.assertEqual(self.dns.calls, [])
@@ -2983,6 +4170,109 @@ class HostInstallTests(unittest.TestCase):
         self.path.write_text(json.dumps({"app_host": "ai.team.example.com", "preview_host": "preview.ai.team.example.com", "server_id": 9}))
         self.assertIn("made by `up`", self.install()[1])
         self.assertIn("--purge is for installations on your own server", self.down("--purge", "--yes")[1])
+
+    def external(self, **answers):
+        """Runs `install --proxy external` with what deploy/check-proxy.py returns."""
+        def check(command, **kwargs):
+            self.assertEqual(command[1:], [str(launch.ROOT / "deploy/check-proxy.py"), "--app", "ai.team.example.com",
+                                           "--preview", "preview.ai.team.example.com", "--instance", "run-1"])
+            return SimpleNamespace(returncode=answers.get("proxy", 0))
+        with patch.object(launch.subprocess, "run", side_effect=check) as ran:
+            code, output = self.install(*answers.get("options", ("--proxy", "external")), token=answers.get("token"))
+        return code, output, ran.call_count
+
+    def test_certificates_on_demand_need_no_token_and_say_that_dns_comes_first(self):
+        # A token that happens to be set here makes the records, and does not go to the server.
+        code, output = self.install("--tls", "on-demand")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.dns.records_by_id), 2)
+        for command, stdin in self.host.calls:
+            self.assertNotIn("dns-fixture", command + (stdin or ""))
+        self.assertIn("--tls on-demand", self.host.ran("--check")[0])
+        self.assertIn("--tls on-demand", self.host.ran("bash /root/ai-workspace-install.sh")[0])
+        self.assertIn("[person] Certificates wait for DNS", output)
+        self.assertIn("Verify: curl -fsS https://ai.team.example.com/api/health", output)
+        self.assertEqual(self.receipt()["front_door"], "on-demand")
+        self.setUp()
+        code, output = self.install("--tls", "on-demand", token=None)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("token is needed", output)
+        self.assertEqual(self.dns.calls, [])
+
+    def test_behind_the_owners_web_server_their_proxy_is_tested_from_here(self):
+        self.open_ports = {443}  # what it does on port 80 is theirs to decide
+        code, output, tests = self.external()
+        self.assertEqual((code, tests), (0, 1), output)
+        self.assertIn("--proxy external", self.host.ran("bash /root/ai-workspace-install.sh")[0])
+        self.assertNotIn("token", output)
+        self.assertNotIn("certificates", output.lower())
+        self.assertEqual([call for call in self.host.ran("for service in") if "caddy" in call], [])
+        self.assertEqual(self.receipt()["front_door"], "external")
+        # Through it the workbench cannot be reached: the install is not done, and the same command goes on.
+        code, output, _ = self.external(proxy=1)
+        self.assertEqual(code, 1)
+        self.assertIn('docs/deployment.md, "Behind your own web server"', output)
+        self.assertIn("check-proxy.py --app ai.team.example.com --preview preview.ai.team.example.com\n", output)
+        self.assertIn("https://ai.team.example.com/setup#code=ABCD-EFGH", output)
+        # This computer could not ask: said so, and not a failure.
+        code, output, _ = self.external(proxy=3)
+        self.assertEqual(code, 0, output)
+        self.assertIn("NOT TESTED", output)
+        code, output, _ = self.external(proxy=4)
+        self.assertEqual(code, 0, output)
+        self.assertIn("Not tested: the certificate for previews", output)
+
+    def test_a_rerun_follows_what_the_server_has(self):
+        for env, options, front, token in (
+            ("PROXY=external", (), "external", False), ("PROXY=caddy TLS=on-demand", (), "on-demand", False), ("APP_HOST=x", (), "cloudflare", True),
+            ("PROXY=external", ("--proxy", "caddy"), "cloudflare", True), ("PROXY=external", ("--proxy", "caddy", "--tls", "on-demand"), "on-demand", False),
+            ("PROXY=caddy TLS=on-demand", ("--tls", "cloudflare"), "cloudflare", True), ("PROXY=caddy TLS=cloudflare", ("--proxy", "external"), "external", False)):
+            with self.subTest(env=env, options=options):
+                self.setUp()
+                self.host.caddy_env = env
+                code, output, tests = self.external(options=options, token="dns-fixture")
+                self.assertEqual((code, tests), (0, 1 if front == "external" else 0), output)
+                self.assertEqual(self.receipt()["front_door"], front)
+                self.assertEqual(any("dns-fixture" in (stdin or "") for _, stdin in self.host.calls), token)
+                for command in (self.host.ran("--check")[0], self.host.ran("bash /root/ai-workspace-install.sh")[0]):
+                    self.assertEqual([option for option in ("--proxy caddy", "--proxy external", "--tls cloudflare", "--tls on-demand") if option in command],
+                                     [f"{name} {value}" for name, value in zip(options[::2], options[1::2])], "Only what was asked for")
+
+    def test_contradictions_stop_before_anything_is_done(self):
+        for env, options, words in ((None, ("--proxy", "external", "--tls", "on-demand"), "leave --tls out"),
+                                    ("PROXY=external", ("--tls", "on-demand"), "add --proxy caddy")):
+            self.host.caddy_env = env
+            code, output = self.install(*options)
+            self.assertEqual(code, 1)
+            self.assertIn(words, output)
+        self.assertEqual((self.host.ran("--app"), self.dns.calls, self.path.exists()), ([], [], False))
+
+    def test_a_server_that_does_not_answer_what_is_in_front_is_not_taken_for_a_new_one(self):
+        self.host.status = {"caddy.env; then": 255}
+        code, output = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("did not answer what is in front of the workbench", output)
+        self.assertEqual((self.host.ran("--app"), self.path.exists()), ([], False))
+
+    def test_an_interrupted_first_install_remembers_what_was_asked(self):
+        self.host.status = {"bash /root/ai-workspace-install.sh": 1}
+        self.assertEqual(self.external()[0], 1)
+        self.host.status = {}
+        self.host.calls.clear()
+        code, output, tests = self.external(options=())
+        self.assertEqual((code, tests), (0, 1), output)
+        self.assertIn("--proxy external", self.host.ran("bash /root/ai-workspace-install.sh")[0])
+
+    def test_status_asks_the_server_what_is_in_front(self):
+        self.assertEqual(self.install()[0], 0)
+        self.host.caddy_env = "PROXY=external"  # switched there
+        code, output = self.launch("status", "--receipt", str(self.path))
+        self.assertEqual(code, 0, output)
+        self.assertIn('"front_door": "external"', output)
+        self.assertNotIn("caddy", output)
+        self.host.fails = lambda call: "caddy.env" in call
+        code, output = self.launch("status", "--receipt", str(self.path))
+        self.assertIn('"error": "The server did not answer', output)
 
     def test_status_works_without_a_cloud(self):
         self.assertEqual(self.install()[0], 0)

@@ -7,4 +7,4 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # This also installs the restored release's units.
 "$script_dir/restore.sh" "$1" --replace-data
 systemctl start ai-workspace
-echo 'The backup and its release are restored. Verify locally, then start caddy, ai-workspace-worker and ai-workspace-runner.'
+echo 'The backup and its release are restored. Verify locally, then start ai-workspace-worker and ai-workspace-runner, and caddy unless the proxy is your own (--proxy external).'

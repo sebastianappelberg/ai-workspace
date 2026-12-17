@@ -7,7 +7,8 @@
 #
 #   sudo bash deploy/install.sh --check --app work.example.com --preview preview.example.com
 #   sudo bash deploy/install.sh --app work.example.com --preview preview.example.com \
-#       [--repo https://github.com/OWNER/REPO] [--channel release|main] [--manual-updates]
+#       [--repo https://github.com/OWNER/REPO] [--channel release|main] [--manual-updates] \
+#       [--tls cloudflare|on-demand] [--proxy caddy|external]
 #   sudo bash deploy/install.sh deploy-key    # print the key to add as a read-only deploy key
 #
 # --check only reads. It prints one line per item, with the fix below it: OK,
@@ -23,8 +24,19 @@
 #   --no-auto-reboot      install security updates without the nightly reboot
 #   --skip-dns-check      don't look the hostnames up (launch.py sets the records)
 #
-# The zone-scoped Cloudflare token (Zone.Zone read and Zone.DNS edit) is read from
-# CLOUDFLARE_API_TOKEN or asked for; only Caddy receives it.
+#   --tls cloudflare      the default: the workbench's own Caddy obtains its
+#                         certificates through Cloudflare DNS. The zone-scoped
+#                         token (Zone.Zone read and Zone.DNS edit) is read from
+#                         CLOUDFLARE_API_TOKEN or asked for; only Caddy receives it
+#   --tls on-demand       with any DNS provider and without a token: that Caddy
+#                         obtains a certificate per hostname, once DNS leads here
+#   --proxy external      no Caddy at all: a web server of yours on this server
+#                         terminates TLS and forwards to 127.0.0.1:3000
+#                         (docs/deployment.md, "Behind your own web server")
+#   --proxy caddy         back to the workbench's own Caddy
+#
+# The choice is kept in /etc/ai-workspace/caddy.env, also across updates. On an
+# existing host these options switch it, and leaving them out keeps it.
 #
 # A new host installs the latest release (a tag vMAJOR.MINOR.PATCH on main) and
 # then updates itself. --channel main follows main instead, and --manual-updates
@@ -38,11 +50,99 @@ set -euo pipefail
 # about this host, so it lies outside what deploy/backup.sh copies to another.
 state_dir=/var/lib/ai-workspace-update
 record_file=$state_dir/installed
-recorded() { grep -qxF -- "$1" "$record_file" 2>/dev/null; }
+# The same as in lib.sh, which comes with the version that is chosen below.
+# Whether something is at a path: 0 it is, 1 it is not, 2 could not look. A shell
+# test answers "no" to the last as well.
+look() {
+    local said
+    said=$(LC_ALL=C stat -- "$1" 2>&1) && return 0
+    [[ $said != *'No such file or directory'* ]] || return 1
+    echo "Could not look whether $1 is there: $said" >&2
+    return 2
+}
+# For where "no" leads to replacing or deleting something, or to reporting
+# success: without an answer the run ends here. Not for subshells.
+there() {
+    local status=0
+    look "$1" || status=$?
+    (( status != 2 )) || exit 1
+    return "$status"
+}
+# What is in front of the application, as caddy.env says: "cloudflare" or
+# "on-demand" for the workbench's own Caddy, by how it obtains certificates, or
+# "external" for a web server of the owner's. A host from before there was a
+# choice has neither key, and uses Cloudflare. Every installation has the file,
+# so one that is missing is no answer.
+front_file=/etc/ai-workspace/caddy.env
+front_door() { # [caddy.env]
+    local file=${1:-$front_file} text line proxy='' tls=''
+    # It holds a token, so nothing that was read is ever printed. Why it could not
+    # be read is said by cat itself.
+    if ! text=$(cat "$file"); then
+        echo "$file could not be read, and only it says what is in front of the workbench. [person] Put it back, from a backup or by hand: APP_HOST= and PREVIEW_HOST= with the hostnames, and then PROXY=external for a web server of yours, TLS=on-demand, or CLOUDFLARE_API_TOKEN= with the token" >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        case $line in PROXY=*) proxy=${line#*=} ;; TLS=*) tls=${line#*=} ;; esac
+    done <<< "$text" || return 1
+    case ${proxy:-caddy}/${tls:-cloudflare} in
+        caddy/cloudflare|caddy/on-demand) echo "${tls:-cloudflare}" ;;
+        external/cloudflare) echo external ;;
+        *) echo "$file has a PROXY or TLS which this version does not know" >&2; return 1 ;;
+    esac
+}
+# Whose Caddy is on this host: ours, none, theirs or unreadable. Only its unit
+# says so, which has had this line in every version. Whatever stops, replaces or
+# deletes the unit, the Caddyfile, the binary or /var/lib/caddy asks this first
+# and goes on only with "ours". That stays true when something is interrupted,
+# because the unit is the first of them to come and the last to go.
+caddy_service=/etc/systemd/system/caddy.service
+whose_caddy() {
+    local status=0 text
+    look "$caddy_service" || status=$?
+    if (( status == 1 )); then echo none
+    elif (( status == 2 )) || ! text=$(cat "$caddy_service"); then echo unreadable
+    elif [[ $'\n'$text$'\n' == *$'\n'"Description=Caddy, the AI Workspace's TLS front end"$'\n'* ]]; then echo ours
+    else echo theirs
+    fi
+}
+# The first sign of a Caddy that is not the workbench's, or nothing.
+other_caddy() {
+    local path status
+    for path in "$caddy_service" /etc/caddy/Caddyfile /usr/local/bin/caddy /usr/bin/caddy /lib/systemd/system/caddy.service; do
+        status=0
+        look "$path" || status=$?
+        (( status != 2 )) || return 1
+        if (( status == 0 )); then echo "$path"; return 0; fi
+    done
+}
+# One that cannot be read ends the run: "not recorded" would make what is the
+# workbench's somebody else's, or leave a line for what is gone. It says nothing
+# about whose Caddy is here. Not for subshells.
+recorded() {
+    local status=0
+    there "$record_file" || return 1
+    grep -qxF -- "$1" "$record_file" || status=$?
+    (( status > 1 )) || return "$status"
+    echo "$record_file could not be read, so the installer stops here. Once that is solved, run it again." >&2
+    exit 1
+}
 record() {
     ! recorded "$1" || return 0
     install -d -m 0700 "$state_dir"
     echo "$1" >> "$record_file"
+}
+forget() {
+    local status=0
+    recorded "$1" || return 0
+    rm -f "$record_file.next"
+    grep -vxF -- "$1" "$record_file" > "$record_file.next" || status=$?
+    # 1 means that no other line is left. Anything else is half a record.
+    if (( status > 1 )); then
+        echo "$record_file could not be rewritten, so it stays as it is. Once that is solved, run the installer again." >&2
+        return 1
+    fi
+    mv -f "$record_file.next" "$record_file"
 }
 # Every directory that is the workbench's alone. Recorded before it is made, so
 # uninstall.sh never deletes one that was there already.
@@ -51,7 +151,7 @@ directories=(/opt/ai-workspace /etc/ai-workspace /var/lib/ai-workspace /var/lib/
 own() { # directory...
     local path
     for path in "$@"; do
-        [[ -e $path ]] || record "directory $path"
+        there "$path" || record "directory $path"
     done
 }
 # The workbench's own accounts, and whether its own unit runs as one of them.
@@ -79,16 +179,18 @@ if [[ ${1:-} == deploy-key ]]; then
     cat "$deploy_key.pub"
     exit 0
 fi
-app_host='' preview_host='' repo='' channel='' manual_updates=false
+app_host='' preview_host='' repo='' channel='' manual_updates=false tls='' proxy=''
 check_only=false public_ips=() no_firewall=false no_auto_reboot=false skip_dns=false
 while (( $# )); do
     case $1 in
-        --app|--preview|--repo|--channel|--public-ip)
+        --app|--preview|--repo|--channel|--public-ip|--tls|--proxy)
             [[ $# -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; } ;;&
         --app) app_host=$2; shift 2 ;;
         --preview) preview_host=$2; shift 2 ;;
         --repo) repo=$2; shift 2 ;;
         --channel) channel=$2; shift 2 ;;
+        --tls) tls=$2; shift 2 ;;
+        --proxy) proxy=$2; shift 2 ;;
         --public-ip) public_ips+=("${2,,}"); shift 2 ;;
         --manual-updates) manual_updates=true; shift ;;
         --check) check_only=true; shift ;;
@@ -102,6 +204,8 @@ host_name='^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a
 [[ $app_host =~ $host_name && $preview_host =~ $host_name && ${app_host,,} != "${preview_host,,}" ]] \
     || { echo 'Give distinct --app and --preview hostnames, e.g. work.example.com and preview.example.com.' >&2; exit 2; }
 [[ $channel =~ ^(release|main)?$ ]] || { echo 'Give --channel release or --channel main.' >&2; exit 2; }
+[[ $tls =~ ^(cloudflare|on-demand)?$ ]] || { echo 'Give --tls cloudflare or --tls on-demand.' >&2; exit 2; }
+[[ $proxy =~ ^(caddy|external)?$ ]] || { echo 'Give --proxy caddy or --proxy external.' >&2; exit 2; }
 for address in "${public_ips[@]}"; do
     [[ $address =~ ^[0-9]+(\.[0-9]+){3}$ || $address =~ ^[0-9a-f]*:[0-9a-f:]+$ ]] \
         || { echo "--public-ip $address is not an IP address." >&2; exit 2; }
@@ -110,6 +214,33 @@ app_host=${app_host,,} preview_host=${preview_host,,}
 
 # The choice of an earlier run still counts when the option is left out.
 ! recorded no-firewall || no_firewall=true
+# front_now is what this server has in front of the application, or nothing yet,
+# and front what this run is to leave. An installed server has the file.
+front_now=''
+if there /opt/ai-workspace/current || there "$front_file"; then front_now=$(front_door 2>/dev/null) || front_now=unknown; fi
+if [[ $proxy == external || ( -z $proxy && $front_now == external ) ]]; then
+    front=external
+    if [[ -n $tls ]]; then
+        echo "--tls is about the workbench's own Caddy. With --proxy external your web server has the certificates: leave --tls out, or use --proxy caddy." >&2
+        exit 2
+    fi
+else
+    front=${tls:-$front_now}
+    [[ $front == on-demand ]] || front=cloudflare
+fi
+# Whether the workbench has a Caddy of its own here, finished or not.
+whose=$(whose_caddy 2>/dev/null)
+own_caddy=false
+[[ $whose != ours ]] || own_caddy=true
+# The first sign of another Caddy where the workbench is to have its own. It stops
+# the install, and then its user and data are no separate matter.
+their_caddy=''
+if [[ $front != external && $own_caddy == false ]]; then their_caddy=$(other_caddy 2>/dev/null) || whose=unreadable; fi
+# Also to finish, or to take back, what an interrupted run began to switch.
+switching=false
+wants_caddy=true
+[[ $front != external ]] || wants_caddy=false
+if [[ $front != "$front_now" || $wants_caddy != "$own_caddy" ]] || recorded 'front door pending'; then switching=true; fi
 # What a running installation already lives with only warns: running the
 # installer again must not stop on it.
 blocker='NEEDS SETUP'
@@ -344,7 +475,7 @@ check_disk() {
 }
 
 check_names() {
-    local installed previews name kind path content found taken=()
+    local installed previews name kind path content found taken=() new
     installed=$(sed -n 's#^APP_ORIGIN=https://##p' /etc/ai-workspace/app.env 2>/dev/null | head -1 || true)
     previews=$(sed -n 's#^PREVIEW_ORIGIN=https://##p' /etc/ai-workspace/app.env 2>/dev/null | head -1 || true)
     # Caddy's copy; the two differ after an interrupted move to other hostnames.
@@ -367,6 +498,9 @@ check_names() {
     # its files and, for workspace-worker, through Docker to the whole server.
     for name in "${accounts[@]}"; do
         if recorded "user $name" || { [[ $installation == legacy ]] && runs_as "$name"; }; then continue; fi
+        # With a web server of the owner's, a user caddy is none of the workbench's.
+        # One the workbench used before such a switch, and left, it uses again.
+        if [[ $name == caddy ]] && { [[ $front == external || -n $their_caddy ]] || recorded 'left user caddy'; }; then continue; fi
         for kind in passwd:user group:group; do
             none=2 ask Accounts getent "${kind%:*}" "$name" || continue
             [[ -n $answer ]] || continue
@@ -381,16 +515,20 @@ check_names() {
             break
         done
     done
-    taken=()
+    taken=() new=()
+    [[ $installation != none ]] || new=("${directories[@]}")
+    [[ $front == external || $own_caddy == true || -n $their_caddy ]] || recorded 'left directory /var/lib/caddy' || new+=(/var/lib/caddy)
+    for path in "${new[@]}"; do
+        there "$path" || continue
+        # Without the workbench's unit, a line about Caddy's directory is an old one.
+        if [[ $path != /var/lib/caddy ]] && recorded "directory $path"; then continue; fi
+        # One that cannot be read counts as somebody's.
+        if content=$(find "$path" -mindepth 1 ! -name 'deploy-key*' ! -name installed ! -name lock -print -quit 2>/dev/null) && [[ -z $content ]]; then continue; fi
+        taken+=("$path")
+    done
     if [[ $installation == none ]]; then
-        for path in "${directories[@]}" /var/lib/caddy; do
-            if [[ ! -e $path ]] || recorded "directory $path"; then continue; fi
-            # One that cannot be read counts as somebody's.
-            if content=$(find "$path" -mindepth 1 ! -name 'deploy-key*' ! -name installed ! -name lock -print -quit 2>/dev/null) && [[ -z $content ]]; then continue; fi
-            taken+=("$path")
-        done
         for path in /etc/systemd/system/ai-workspace{,-worker,-runner,-update}.service /etc/systemd/system/ai-workspace-update.{timer,path}; do
-            [[ ! -e $path ]] || taken+=("$path")
+            ! there "$path" || taken+=("$path")
         done
     fi
     if (( ${#taken[@]} )); then
@@ -430,7 +568,7 @@ read_ports() {
 # Sets "holder" to who holds a TCP port, unless it is the given service of this
 # installation.
 holder=''
-port_holder() { # port unit
+port_holder() { # port [unit]
     local protocol address number name pid proxy=''
     holder=''
     while read -r protocol address number name pid <&3; do
@@ -438,7 +576,7 @@ port_holder() { # port unit
         # 3000 and 3002 are used on loopback only.
         [[ $1 != 300[02] || $address == 127.0.0.1 || $address == 0.0.0.0 || $address == '*' || $address == :: ]] || continue
         if [[ $name == docker-proxy ]]; then proxy="a container's published port"; continue; fi
-        if [[ $installation != none && $pid != - ]]; then
+        if [[ $installation != none && $pid != - && -n ${2:-} ]]; then
             ask "Port $1" systemctl show --property MainPID --value "$2" || return 1
             [[ $answer != "$pid" ]] || continue
         fi
@@ -467,27 +605,62 @@ check_ports() {
     done
 }
 # Everything about what answers on ports 80 and 443.
+behind='docs/deployment.md, "Behind your own web server"'
 check_front_door() {
-    local port file
-    if [[ $installation != legacy ]] && ! recorded caddy; then
-        for file in /etc/caddy/Caddyfile /usr/local/bin/caddy /usr/bin/caddy /etc/systemd/system/caddy.service /lib/systemd/system/caddy.service; do
-            [[ -e $file ]] || continue
-            say 'NEEDS SETUP' 'Web server' "this server has its own Caddy ($file), which the workbench's would replace" \
-                'The workbench runs its own Caddy on ports 80 and 443 and cannot work behind another web server yet.' \
-                'fix: [person] your choice: give up that Caddy, with the sites in its configuration; or use another server' \
-                'look: systemctl status caddy; cat /etc/caddy/Caddyfile' "verify: ls $file finds nothing"
-            return 0
-        done
+    local port unit=''
+    [[ $own_caddy == false ]] || unit=caddy
+    if [[ $front_now == unknown ]]; then
+        say 'NEEDS SETUP' 'Web server' "$(front_door 2>&1 >/dev/null | tr '\n' ' ' || true)" \
+            "fix: correct that file. This version knows PROXY=caddy with TLS=cloudflare or TLS=on-demand, and PROXY=external without TLS" "verify: sudo grep -E '^(PROXY|TLS)=' $front_file"
+        return 0
+    elif [[ $whose == unreadable ]]; then
+        say 'NEEDS SETUP' 'Web server' "couldn't check whose Caddy is on this server. $({ whose_caddy && other_caddy; } 2>&1 >/dev/null || true)" \
+            'fix: find out why that fails, then run this again' "verify: sudo cat $caddy_service"
+        return 0
+    fi
+    # The switch uses the files of the version that runs.
+    if [[ $switching == true && -d /opt/ai-workspace/current/deploy ]] && ! grep -qs '^front_door()' /opt/ai-workspace/current/deploy/lib.sh; then
+        say 'NEEDS SETUP' 'Web server' 'the version this server runs is from before --tls on-demand and --proxy external' \
+            'fix: update it first: sudo bash /opt/ai-workspace/current/deploy/update.sh --now' \
+            'verify: grep "^front_door()" /opt/ai-workspace/current/deploy/lib.sh prints a line'
+        return 0
+    fi
+    if [[ $front == external && $front_now == external && $own_caddy == true ]]; then
+        say 'WILL CHANGE' 'Web server' "yours stays as it is (--proxy external); what an unfinished switch left of the workbench's own Caddy goes"
+        return 0
+    elif [[ $front == external && $own_caddy == true ]]; then
+        say 'WILL CHANGE' 'Web server' "the workbench's own Caddy goes, with its certificates, to make room for a web server of yours (--proxy external)" \
+            'From then on nobody can reach the workbench until yours answers for it on port 443, so have its configuration ready:' "    $behind" \
+            'Your sessions and data stay, and --proxy caddy switches back.'
+        return 0
+    elif [[ $front == external ]]; then
+        port_holder 443 || return 0
+        if [[ -n $holder ]]; then
+            say OK 'Web server' "yours stays as it is (--proxy external): $holder has port 443. The end of the install tests that it leads to the workbench"
+        else
+            say WARN 'Web server' 'yours is to lead to the workbench (--proxy external), and nothing listens on port 443 yet. The end of the install tests it, and fails until it does' \
+                "fix: [person] set up your web server for both hostnames: $behind" "verify: sudo ss -ltnp 'sport = :443' prints a listener"
+        fi
+        return 0
+    fi
+    if [[ -n $their_caddy ]]; then
+        say 'NEEDS SETUP' 'Web server' "this server has its own Caddy ($their_caddy), which the workbench's would replace" \
+            'The workbench can also run behind it, which leaves that Caddy as it is.' \
+            "fix: add --proxy external, and [person] give that Caddy two more sites: $behind" \
+            '     otherwise [person] your choice: give up that Caddy, with the sites in its configuration; or use another server' \
+            'look: systemctl status caddy; cat /etc/caddy/Caddyfile' "verify: run these checks again with --proxy external; or, without that Caddy, ls $their_caddy finds nothing"
+        return 0
     fi
     for port in 80 443; do
-        port_holder "$port" caddy || continue
+        port_holder "$port" "$unit" || continue
         if [[ -z $holder ]]; then
             say OK "Port $port" "free, or the workbench's own"
         else
-            say 'NEEDS SETUP' "Port $port" "used by $holder" \
-                'The workbench runs its own web server on ports 80 and 443 and cannot share them with another one yet.' \
-                'fix: [person] your choice: give up that program for good, with what it serves; or use another server' \
-                "verify: sudo ss -ltnp 'sport = :$port' prints no listener"
+            say 'NEEDS SETUP' "Port $port" "used by $holder, and the workbench's own web server needs ports 80 and 443" \
+                'If that is a web server, the workbench can also run behind it, which leaves it as it is.' \
+                "fix: add --proxy external, and [person] give it two more sites: $behind" \
+                '     otherwise [person] your choice: give up that program for good, with what it serves; or use another server' \
+                "verify: sudo ss -ltnp 'sport = :$port' shows your web server; or, without it, no listener"
         fi
     done
 }
@@ -738,7 +911,17 @@ resolve() {
     addresses=$(grep . <<< "$addresses" | sort -u || true)
 }
 check_dns() {
-    local own name record label address wrong proxy here public
+    local own name record label address wrong proxy here public blocker=$blocker waits where='where its DNS is managed (at Cloudflare with the proxy off: DNS only)'
+    # A web server of the owner's may be reached in ways this cannot see, such as
+    # a tunnel or a load balancer. The end of the install tests whether it is.
+    [[ $front != external ]] || blocker=WARN
+    case $front in
+        cloudflare)
+            where='at Cloudflare, with the proxy off (DNS only)'
+            waits='Certificates do not wait for it (Caddy proves the domain through the Cloudflare API), but nobody can reach the workbench until it does' ;;
+        on-demand) waits='Certificates wait for it: without the record Caddy gets none, and nobody can reach the workbench' ;;
+        external) waits='Nobody can reach the workbench until it does, and your web server may need it for its certificate' ;;
+    esac
     if [[ $skip_dns == true ]]; then
         say OK DNS 'not looked up (--skip-dns-check)'
         return 0
@@ -761,8 +944,8 @@ check_dns() {
             fi
         done
         if [[ -z $addresses ]]; then
-            say WARN "$label" 'does not resolve yet. Certificates do not wait for it (Caddy proves the domain through the Cloudflare API), but nobody can reach the workbench until it does' \
-                "fix: [person] add at Cloudflare, with the proxy off (DNS only): $record A ${public_ips[0]:-${public:-PUBLIC_ADDRESS_OF_THIS_SERVER}}" "verify: getent ahosts $name"
+            say WARN "$label" "does not resolve yet. $waits" \
+                "fix: [person] add $where: $record A ${public_ips[0]:-${public:-PUBLIC_ADDRESS_OF_THIS_SERVER}}" "verify: getent ahosts $name"
         elif [[ -n $proxy ]]; then
             say "$blocker" "$label" "goes through Cloudflare's proxy ($proxy), whose certificates do not cover the previews' names" \
                 'fix: [person] in the Cloudflare dashboard, under DNS → Records, switch that record from Proxied (orange cloud) to DNS only; or choose other hostnames' \
@@ -780,7 +963,14 @@ check_dns() {
 }
 check_certificates() {
     local label=WARN detail='the install will ask for a Cloudflare API token, which Caddy needs to obtain certificates'
-    if [[ -e /etc/ai-workspace/caddy.env ]]; then
+    if [[ $front == external ]]; then
+        say OK Certificates "your web server's own: it needs one for $app_host and one for *.$preview_host, or certificates on demand"
+        return 0
+    elif [[ $front == on-demand ]]; then
+        say OK Certificates "Caddy obtains one for each hostname by itself, without a token. DNS must lead here first, and ports 80 and 443 be reachable from the internet"
+        [[ $front_now != cloudflare ]] || say 'WILL CHANGE' Certificates 'Caddy stops using the Cloudflare token, which is deleted from this server (--tls on-demand)'
+        return 0
+    elif [[ $front_now == cloudflare ]]; then
         say OK Certificates 'the Cloudflare token is already on this server'
         return 0
     elif [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then
@@ -793,6 +983,7 @@ check_certificates() {
     # shellcheck disable=SC2016 # For the reader's shell.
     say "$label" Certificates "$detail" \
         'fix: [person] with the DNS of the domain at Cloudflare, create a token at https://dash.cloudflare.com/profile/api-tokens with Zone → Zone → Read and Zone → DNS → Edit, for that zone only' \
+        'With DNS elsewhere, no token is needed: --tls on-demand.' \
         'then: export CLOUDFLARE_API_TOKEN, and run the installer with sudo --preserve-env=CLOUDFLARE_API_TOKEN' \
         'verify: curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify'
 }
@@ -854,6 +1045,7 @@ fi
 # writing the record makes it. Choices are kept for a rerun that leaves them out.
 own "$state_dir" "${directories[@]}"
 [[ $installation == legacy ]] || record install
+forget purging # One that was not finished.
 [[ $no_firewall == false ]] || record no-firewall
 if [[ $docker == none ]]; then
     record docker
@@ -907,7 +1099,7 @@ fi
 # An installed host uses its running release's tools and updater: the clone's
 # files stay where the first installation left them.
 installed=false deploy_dir=$source_repo/deploy
-if [[ -d /opt/ai-workspace/current/deploy ]]; then
+if there /opt/ai-workspace/current/deploy; then
     installed=true deploy_dir=$(readlink -f /opt/ai-workspace/current)/deploy
 fi
 # Only a new host gets the defaults; an existing one keeps its settings.
@@ -939,6 +1131,12 @@ supported() {
 }
 own_tools() {
     if ! grep -qs '^tools_dir=' "$deploy_dir/lib.sh"; then
+        echo "$1" >&2
+        exit 1
+    fi
+}
+knows_front() {
+    if [[ $front != cloudflare || $own_caddy == false ]] && ! grep -qs '^front_door()' "$deploy_dir/lib.sh"; then
         echo "$1" >&2
         exit 1
     fi
@@ -980,6 +1178,7 @@ if [[ $installed == false ]]; then
     if [[ $target == main ]]; then
         git -C "$source_repo" checkout --quiet --detach refs/remotes/origin/main
         own_tools "main of $repo is from before this installer and would replace this server's Node.js and GitHub CLI. Bring main up to date (in a fork: Sync fork on GitHub), then run the installer again."
+        knows_front "main of $repo is from before --tls on-demand and --proxy external. Bring main up to date (in a fork: Sync fork on GitHub), then run the installer again."
     else
         read -r tag commit <<< "$(latest_release "$source_repo")"
         if [[ -z $tag ]]; then
@@ -989,6 +1188,7 @@ if [[ $installed == false ]]; then
         git -C "$source_repo" checkout --quiet --detach "$commit"
         supported "Release $tag of $repo is from before this installer. Install main instead with --channel main, or bring main up to date (in a fork: Sync fork on GitHub) and tag a new release."
         own_tools "Release $tag of $repo is from before this installer and would replace this server's Node.js and GitHub CLI. Install main instead with --channel main, or bring main up to date (in a fork: Sync fork on GitHub) and tag a new release."
+        knows_front "Release $tag of $repo is from before --tls on-demand and --proxy external. Install main instead with --channel main, or bring main up to date (in a fork: Sync fork on GitHub) and tag a new release."
     fi
 fi
 # shellcheck source=deploy/versions.env
@@ -1006,18 +1206,20 @@ account() { # name home
 }
 account workspace /var/lib/ai-workspace
 account workspace-worker /var/lib/workspace-worker
-account caddy /var/lib/caddy
 usermod -aG docker workspace-worker
 install -d -m 0700 -o workspace -g workspace /var/lib/ai-workspace /var/lib/ai-workspace/workbench
 install -d -m 0700 -o workspace-worker -g workspace-worker /var/lib/workspace-worker /var/lib/workspace-executions
 install -d -m 0750 -o workspace-worker -g workspace-worker /var/lib/workspace-repositories
-if [[ ! -e /etc/ai-workspace/caddy.env ]]; then
-    [[ -e /var/lib/caddy ]] || record 'directory /var/lib/caddy'
-    record caddy
-fi
-install -d -m 0700 -o caddy -g caddy /var/lib/caddy
-install -d -m 0755 /etc/caddy /opt/ai-workspace/releases
 install -d -m 0700 /etc/ai-workspace
+if [[ $front != external ]]; then
+    # Its unit first, which says whose all the rest is.
+    [[ $own_caddy == true ]] || claim_caddy
+    there /var/lib/caddy || record 'directory /var/lib/caddy'
+    account caddy /var/lib/caddy
+    install -d -m 0700 -o caddy -g caddy /var/lib/caddy
+    install -d -m 0755 /etc/caddy
+fi
+install -d -m 0755 /opt/ai-workspace/releases
 
 # Session networks come from one known range, which alone may reach the
 # worker's tool gateway; container logs are capped so they cannot fill the disk.
@@ -1108,19 +1310,86 @@ EOF
     [[ $docker == ours ]] || echo 'BUILD_CACHE_LIMIT=off' >> /etc/ai-workspace/worker.env.next
     mv -f /etc/ai-workspace/worker.env.next /etc/ai-workspace/worker.env
 fi
-if [[ ! -e /etc/ai-workspace/caddy.env ]]; then
+unfinished() { # what happened [likely cause line...]
+    {
+        printf '\nThe services run, but the install is not finished: %s\n' "$1"
+        shift
+        (( $# == 0 )) || printf '%s\n' "$@"
+        echo 'Everything installed stays. Once this is solved, run the installer again with the same options: it goes on from here and tests again.'
+    } >&2
+    exit 1
+}
+caddy_log='Its log says why: sudo journalctl -u caddy -n 50'
+token=''
+if [[ $front == cloudflare && $front_now != cloudflare ]]; then
     token=${CLOUDFLARE_API_TOKEN:-}
     while [[ -z $token ]]; do
         read -r -s -p 'Cloudflare API token (Zone → Zone → Read and Zone → DNS → Edit, for this zone only): ' token < /dev/tty; echo
     done
-    printf 'APP_HOST=%s\nPREVIEW_HOST=%s\nCLOUDFLARE_API_TOKEN=%s\n' \
-        "$app_host" "$preview_host" "$token" > /etc/ai-workspace/caddy.env.next
-    mv -f /etc/ai-workspace/caddy.env.next /etc/ai-workspace/caddy.env
+fi
+# Writes the choice, in one step, and keeps the file's other lines. With "keep",
+# also a token that is there, for a Caddy that still needs it.
+write_front() { # [keep]
+    local rest='' status=0 ours='PROXY|TLS|CLOUDFLARE_API_TOKEN'
+    [[ ${1:-} != keep || -n $token ]] || ours='PROXY|TLS'
+    if there "$front_file"; then rest=$(grep -vE "^($ours)=" "$front_file") || status=$?; fi
+    (( status < 2 )) || unfinished "$front_file could not be read, so it stays as it is."
+    (
+        umask 077
+        {
+            echo "${rest:-APP_HOST=$app_host
+PREVIEW_HOST=$preview_host}"
+            if [[ $front == external ]]; then echo PROXY=external; else printf 'PROXY=caddy\nTLS=%s\n' "$front"; fi
+            [[ -z $token ]] || echo "CLOUDFLARE_API_TOKEN=$token"
+        } > "$front_file.next"
+        mv -f "$front_file.next" "$front_file"
+    )
+}
+# Takes the workbench's own Caddy from the server, for one the owner may install
+# next. Its unit goes last: until then the rest is known as the workbench's, and
+# from then on nothing with one of these names is.
+remove_caddy() {
+    local status=0
+    case $(whose_caddy) in
+        ours) ;;
+        unreadable) unfinished "whose Caddy is on this server could not be read, so it stays as it is." "See why: sudo cat $caddy_service" ;;
+        *) return 0 ;;
+    esac
+    systemctl disable --now caddy.service || unfinished "the workbench's own Caddy could not be stopped, so it still runs." "$caddy_log"
+    # A user or directory this installer did not record may be older than the
+    # workbench, so it stays, and is used again after switching back. Each has a
+    # line of its own for that: one that went says nothing about the other.
+    getent passwd caddy >/dev/null || status=$?
+    (( status == 0 || status == 2 )) || unfinished "this server's accounts could not be read." 'See why: getent passwd caddy'
+    if (( status == 0 )) && ! recorded 'user caddy'; then
+        record 'left user caddy'
+    else
+        (( status == 2 )) || userdel caddy
+        forget 'user caddy'
+        forget 'left user caddy'
+    fi
+    if there /var/lib/caddy && ! recorded 'directory /var/lib/caddy'; then
+        record 'left directory /var/lib/caddy'
+    else
+        rm -rf /var/lib/caddy
+        forget 'directory /var/lib/caddy'
+        forget 'left directory /var/lib/caddy'
+    fi
+    rm -f /etc/caddy/Caddyfile /usr/local/bin/caddy "$state_dir/caddy-build"
+    rmdir /etc/caddy 2>/dev/null || true
+    rm -f "$caddy_service"
+}
+# Nothing runs yet on a new host, so the choice counts at once. On any other it
+# is switched at the end, in one go, and until then the server works as before.
+if [[ $installed == false && $switching == true ]]; then
+    write_front
+    [[ $front != external ]] || remove_caddy
+    switching=false
 fi
 chmod 0600 /etc/ai-workspace/*.env
 umask 022
 
-build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_IMAGE"
+[[ $front == external ]] || build_caddy "$CADDY_VERSION" "$CADDY_CLOUDFLARE_VERSION" "$XCADDY_VERSION" "$GO_IMAGE"
 
 # Only SSH, HTTPS and what was open before are public. Session containers reach
 # the worker's capability-authenticated tools at host.docker.internal:3081.
@@ -1189,11 +1458,19 @@ if declare -F ensure_runner >/dev/null; then ensure_runner || echo 'The operatio
 # Where updates are manual it only reports what is available, as the timer does.
 flock -u 9
 exec 9>&-
+updated=true
 if [[ $installed == true && -e /var/lib/ai-workspace/workbench/manual-updates ]]; then
     echo 'Updates are manual on this host. To install a newer version: Update now in Settings → System, or sudo bash /opt/ai-workspace/current/deploy/update.sh --now'
-    bash "$deploy_dir/update.sh"
+    bash "$deploy_dir/update.sh" || updated=false
 else
-    bash "$deploy_dir/update.sh" --now
+    bash "$deploy_dir/update.sh" --now || updated=false
+fi
+if [[ $updated == false ]]; then
+    # It starts Caddy last, after everything else runs.
+    if [[ ${front_now:-$front} != external ]] && systemctl is-active --quiet ai-workspace-worker && ! systemctl is-active --quiet caddy; then
+        unfinished 'Caddy, the web server in front of the workbench, does not run, so nobody can reach it.' "$caddy_log"
+    fi
+    exit 1
 fi
 # update.sh can return early for an already selected revision. Finish a launch
 # interrupted between switching that revision and starting its services.
@@ -1204,10 +1481,67 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null
-systemctl enable --now ai-workspace-worker caddy ai-workspace-update.timer
+systemctl enable --now ai-workspace-worker ai-workspace-update.timer
 # Stopped by uninstall.sh, the updater would not turn the button's unit on again.
 if [[ -f /etc/systemd/system/ai-workspace-update.path ]]; then systemctl enable --now ai-workspace-update.path; fi
 if [[ -f /etc/systemd/system/ai-workspace-runner.service ]]; then systemctl enable --now ai-workspace-runner || echo 'The operations runner did not start; monitoring stays paused.'; fi
+
+# On a host that runs. Each way to stop in between can be finished by running
+# the installer again, with or without the options. Until then what is there
+# works, also after a restart of the server: Cloudflare's token goes last, once
+# nothing needs it any more.
+caddy_at_boot=true
+switch_front() {
+    local release before=''
+    release=$(readlink -f /opt/ai-workspace/current)
+    record 'front door pending'
+    ! there "$front_file" || before=$(cat "$front_file")
+    [[ $front == "$front_now" ]] || write_front keep
+    if [[ $front == external ]]; then
+        remove_caddy
+        systemctl daemon-reload
+        write_front
+        forget 'front door pending'
+        echo "The workbench's own Caddy is gone. Your web server now has to answer for $app_host and *.$preview_host."
+        return 0
+    fi
+    [[ $(whose_caddy) == ours ]] || unfinished "the Caddy on this server is not known as the workbench's, so it stays as it is." "See why: sudo cat $caddy_service"
+    replace "$release/deploy/caddy.service" "$caddy_service"
+    install_caddyfile "$release" "$front"
+    systemctl daemon-reload
+    if systemctl restart caddy; then
+        systemctl enable caddy || caddy_at_boot=false
+        [[ $front == cloudflare ]] || write_front
+        forget 'front door pending'
+        echo "Caddy now runs with --tls $front."
+        return 0
+    fi
+    # The one before served until a moment ago, so it goes on.
+    if [[ $front != "$front_now" && $front_now != external ]]; then
+        install_caddyfile "$release" "$front_now"
+        ( umask 077; echo "$before" > "$front_file.next"; mv -f "$front_file.next" "$front_file" )
+        if systemctl restart caddy; then
+            forget 'front door pending'
+            unfinished "Caddy does not start with --tls $front, so it runs with --tls $front_now again." "$caddy_log"
+        fi
+    fi
+    unfinished "Caddy does not start with --tls $front, so nobody can reach the workbench." "$caddy_log"
+}
+if [[ $switching == true ]]; then
+    exec 9> /var/lib/ai-workspace-update/lock
+    flock 9
+    switch_front
+    flock -u 9
+    exec 9>&-
+elif [[ $front != external ]]; then
+    systemctl enable --now caddy || caddy_at_boot=false
+fi
+if [[ $front != external ]]; then
+    systemctl is-active --quiet caddy \
+        || unfinished 'Caddy, the web server in front of the workbench, does not run, so nobody can reach it.' "$caddy_log"
+    [[ $caddy_at_boot == true ]] \
+        || unfinished 'Caddy runs, but could not be set to start with this server, so after a restart nobody could reach the workbench.' 'See why: sudo systemctl enable caddy'
+fi
 
 # Whether session containers reach the worker's gateway is tested, from a
 # container on a network made as theirs are (server/runtime/prepare.ts).
@@ -1226,17 +1560,8 @@ end_gateway_test() { # again while Docker still attaches the container, as after
         fi
         sleep 1
     done
-    echo "The test's container or network may still be in Docker, as $test_name. It is the workbench's own; the next run removes it, or: sudo docker rm --force $test_name; sudo docker network rm $test_name" >&2
+    echo "The test's container or network may still be in Docker, as $test_name. The next run of the installer removes what carries this installation's label." >&2
     return 1
-}
-gateway_failed() { # what happened [likely cause line...]
-    {
-        printf '\nThe services run, but the install is not finished: %s\n' "$1"
-        shift
-        (( $# == 0 )) || printf '%s\n' "$@"
-        echo 'Everything installed stays. Once this is solved, run the installer again with the same options: it goes on from here and tests again.'
-    } >&2
-    exit 1
 }
 test_gateway() {
     local reply status=0 causes=() ended=true
@@ -1250,14 +1575,14 @@ test_gateway() {
         (( status != 0 )) || break
         sleep 1
     done
-    (( status == 0 )) || gateway_failed "the worker does not answer on this server itself (port 3081). Not tested: whether session containers reach it." \
+    (( status == 0 )) || unfinished "the worker does not answer on this server itself (port 3081). Not tested: whether session containers reach it." \
         'Its log: sudo journalctl -u ai-workspace-worker -n 50'
-    end_gateway_test || gateway_failed "what an earlier test left in Docker could not be removed. Not tested: whether session containers reach the worker's gateway (port 3081)." \
+    end_gateway_test || unfinished "what an earlier test left in Docker could not be removed. Not tested: whether session containers reach the worker's gateway (port 3081)." \
         "See what uses it: sudo docker network inspect $test_name"
     # Docker may still make what an interrupted command asked it for.
     trap 'sleep 2; end_gateway_test' EXIT
     reply=$(docker network create --label "$test_label" "$test_name" 2>&1) \
-        || gateway_failed "Docker could not make a network for the test. Not tested: whether session containers reach the worker's gateway (port 3081)." "Docker says: $reply"
+        || unfinished "Docker could not make a network for the test. Not tested: whether session containers reach the worker's gateway (port 3081)." "Docker says: $reply"
     # Docker can be set to give every container a proxy, whose answer is not the worker's.
     reply=$(docker run --rm --name "$test_name" --label "$test_label" --network "$test_name" --add-host host.docker.internal:host-gateway \
         workspace-agent:local curl -sS -o /dev/null --noproxy '*' --max-time 5 --retry 3 --retry-delay 2 --retry-connrefused http://host.docker.internal:3081 2>&1) || status=$?
@@ -1269,28 +1594,71 @@ test_gateway() {
     case $status in
         0)
             echo "Tested: a container reaches the worker's gateway (port 3081)."
-            [[ $ended == true ]] || gateway_failed 'what the test made in Docker could not be removed.' "See what uses it: sudo docker network inspect $test_name"
+            [[ $ended == true ]] || unfinished 'what the test made in Docker could not be removed.' "See what uses it: sudo docker network inspect $test_name"
             return 0 ;;
-        12[567]) gateway_failed "Docker could not run the test's container. Not tested: whether session containers reach the worker's gateway (port 3081)." "Docker says: $reply" ;;
+        12[567]) unfinished "Docker could not run the test's container. Not tested: whether session containers reach the worker's gateway (port 3081)." "Docker says: $reply" ;;
         7|28) causes=("Likely cause: this server's firewall. It must let in TCP 3081 from 172.16.0.0/12, where session containers are.") ;;
         52|56) causes=('Likely cause: the worker refuses them. WORKER_PEERS must be 172.16.0.0/12, as its service sets it: systemctl cat ai-workspace-worker; sudo grep WORKER_PEERS /etc/ai-workspace/worker.env') ;;
     esac
     (( ${#denials[@]} == 0 )) || causes+=('Rules of this server that deny connections, any of which may be why:' "${denials[@]/#/    }")
-    gateway_failed "a container cannot reach the worker's gateway (port 3081), which agents need: $reply" "${causes[@]}"
+    unfinished "a container cannot reach the worker's gateway (port 3081), which agents need: $reply" "${causes[@]}"
 }
 test_gateway
+
+# What a web server of the owner's does is tested too, not read from its
+# configuration: through the public hostnames, or if those lead nowhere from
+# here, as behind a router that does not lead back, on this server itself.
+proxy_note=''
+test_proxy() {
+    local instance said status=0 tester
+    tester=$(readlink -f /opt/ai-workspace/current)/deploy/check-proxy.py
+    instance=$(curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:3000/api/front-door | sed -n 's/.*"instance":"\([0-9a-f-]*\)".*/\1/p') || true
+    [[ -n $instance ]] || unfinished 'the application does not answer the question that tells it from another one (http://127.0.0.1:3000/api/front-door). Not tested: whether your web server leads to it.' \
+        'Its log: sudo journalctl -u ai-workspace -n 50'
+    said=$(python3 "$tester" --app "$app_host" --preview "$preview_host" --instance "$instance") || status=$?
+    if (( status == 3 )); then
+        proxy_note='Not tested: whether the hostnames lead to your web server, since this server could not connect to them.'
+        status=0
+        echo "$said"
+        said=$(python3 "$tester" --app "$app_host" --preview "$preview_host" --instance "$instance" --connect 127.0.0.1) || status=$?
+        echo "On this server itself (127.0.0.1):"
+    fi
+    echo "$said"
+    case $status in
+        0) ;;
+        4) proxy_note+=${proxy_note:+$'\n'}"Not tested: the certificate for previews (see above). Once there is a session with a preview, open it." ;;
+        3) unfinished "nothing answers on port 443 for the workbench's hostnames, so nobody can reach it." "[person] Set up your web server for both: $behind" ;;
+        *) unfinished 'your web server does not lead to the workbench as it must (the lines marked FAILED above).' \
+            "[person] Compare its configuration with $behind" "Test it again without the installer: sudo python3 $tester --app $app_host --preview $preview_host" ;;
+    esac
+}
+[[ $front != external ]] || test_proxy
 
 code_file=/var/lib/ai-workspace/workbench/setup-code
 for _ in $(seq 1 30); do [[ -f $code_file ]] && break; sleep 1; done
 echo
 if [[ -f $code_file ]]; then
     echo "Finish setup in your browser: https://$app_host/setup#code=$(tr -d '\n' < "$code_file")"
-    echo 'The first certificate can take a minute after DNS points here.'
+    [[ $front != cloudflare ]] || echo 'The first certificate can take a minute after DNS points here.'
 else
     echo "The services run. The workspace's address is https://$app_host."
 fi
-echo 'Not tested: whether ports 80 and 443 can be reached from outside, which this server cannot see itself. From another machine:'
-echo "    $outside_test"
+if [[ $front == on-demand ]]; then
+    echo '[person] Certificates wait for DNS: both names must lead to this server first. Where the DNS of the domain is managed, add an A record (and AAAA for IPv6) for:'
+    echo "    $app_host"
+    echo "    *.$preview_host"
+    echo "Verify: getent ahosts $app_host; getent ahosts test.$preview_host"
+    echo "Then:   curl -fsS https://$app_host/api/health    # within a minute or so"
+    echo "If DNS was not there yet when Caddy started, it tries again at longer and longer intervals. To try at once: sudo systemctl restart caddy"
+fi
+if [[ $front == external ]]; then
+    [[ -z $proxy_note ]] || echo "$proxy_note"
+    echo 'Not tested: whether your web server can be reached from outside, which this server cannot see itself. From another machine, with a checkout of the repository:'
+    echo "    python3 deploy/check-proxy.py --app $app_host --preview $preview_host"
+else
+    echo 'Not tested: whether ports 80 and 443 can be reached from outside, which this server cannot see itself. From another machine:'
+    echo "    $outside_test"
+fi
 if (( ${#denials[@]} )); then
     echo 'If they cannot, one of these rules of this server may be why:'
     printf '    %s\n' "${denials[@]}"

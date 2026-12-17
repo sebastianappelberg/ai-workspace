@@ -375,6 +375,15 @@ const modules: Record<string, Module> = {
     builtins: ["crypto"],
     exposes: "all",
   },
+  // What answers a reverse proxy rather than a visitor: whether a hostname may
+  // get a certificate, and whether requests arrive as they were sent.
+  frontDoor: {
+    files: ["server/tls-ask.ts", "server/front-door.ts"],
+    imports: ["server/auth.ts", "server/preview-grants.ts", "server/store.ts"],
+    packages: ["ws"],
+    builtins: ["crypto", "http", "stream"],
+    exposes: "all",
+  },
   // HTTP route registrars: reached only through server/routes/index.ts, never
   // importing server/app.ts, server/preview.ts, or worker/runtime modules.
   routes: {

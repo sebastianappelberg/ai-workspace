@@ -72,6 +72,14 @@ async function setup(t: TestContext, settings: Config) {
         request(
           { host: "127.0.0.1", port, headers: { host: home.host, cookie } },
           (response) => {
+            // Whatever proxy is in front, and also where access is refused.
+            assert.deepEqual(
+              [
+                response.headers["x-content-type-options"],
+                response.headers["referrer-policy"],
+              ],
+              ["nosniff", "no-referrer"],
+            );
             response.resume();
             response.on("end", () => done(response.statusCode!));
           },

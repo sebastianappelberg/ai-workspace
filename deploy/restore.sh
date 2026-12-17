@@ -10,11 +10,47 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # Read now: this script's own directory is among those moved aside below.
 # shellcheck source=deploy/lib.sh
 source "$script_dir/lib.sh"
+# What is in front of the application belongs to the host, not to the backup.
+# Where both have the workbench's own Caddy, it comes along with its
+# certificates. Otherwise this host keeps what it has, for the backup's hostnames.
+front=$(front_door)
+own_caddy=$(managed_caddy "$front")
+settings=$(mktemp -d)
+trap 'rm -rf "$settings"' EXIT
+cp "$front_file" "$settings/host.env"
+tar --occurrence=1 -xOzf "$backup_path" etc/ai-workspace/caddy.env > "$settings/backup.env" \
+    || { echo 'The backup has no etc/ai-workspace/caddy.env, or could not be read. Nothing was changed.' >&2; exit 1; }
+from=$(front_door "$settings/backup.env")
+# Its updater would put a Caddy in place of the owner's web server.
+if [[ $front == external && $from != external ]]; then
+    release=$(tar --occurrence=1 -tvzf "$backup_path" opt/ai-workspace/current | sed -n 's#.* -> /##p')
+    library=$(tar --occurrence=1 -xOzf "$backup_path" "$release/deploy/lib.sh")
+    grep -q '^front_door()' <<< "$library" || { echo 'The release in this backup is from before --proxy external, which this host uses, and would replace its web server. Restore it on a host with the Caddy of the workbench. Nothing was changed.' >&2; exit 1; }
+fi
+# Only these paths themselves: projects and volumes may hold an etc/caddy too.
+without=(--anchored --exclude=etc/ai-workspace/caddy.env) caddy_paths=()
+if [[ $own_caddy == true && $from != external ]]; then
+    caddy_paths=(/etc/caddy /var/lib/caddy)
+    cp "$settings/backup.env" "$settings/caddy.env"
+else
+    without+=(--exclude=etc/caddy --exclude=var/lib/caddy)
+    lines() { grep "$@" || (( $? == 1 )); } # None is fine, a failure is not.
+    lines -E '^(APP|PREVIEW)_HOST=' "$settings/backup.env" > "$settings/caddy.env"
+    lines -vE '^(APP|PREVIEW)_HOST=' "$settings/host.env" >> "$settings/caddy.env"
+fi
 "$script_dir/checkpoint.sh"
 # Only restore trusted backups created by backup.sh. Never extract arbitrary archives as root.
 restore_stamp=$(date -u +%Y%m%dT%H%M%SZ)
-for path in /etc/ai-workspace /etc/caddy /var/lib/ai-workspace /var/lib/workspace-executions /var/lib/workspace-worker /var/lib/workspace-runner /var/lib/workspace-repositories /var/lib/caddy /opt/ai-workspace; do
-    if [[ -e $path ]]; then mv "$path" "$path.before-restore-$restore_stamp"; fi
+# caddy.env is never moved: it says whose web server this is at every moment, also
+# if this stops halfway, and an update or another try needs it.
+aside=/etc/ai-workspace.before-restore-$restore_stamp
+install -d -m 0700 "$aside"
+install -m 0600 "$settings/host.env" "$aside/caddy.env"
+install -m 0600 "$settings/caddy.env" "$front_file.next"
+mv -f "$front_file.next" "$front_file"
+find /etc/ai-workspace -mindepth 1 -maxdepth 1 ! -name caddy.env -exec mv -t "$aside" -- {} +
+for path in "${caddy_paths[@]}" /var/lib/ai-workspace /var/lib/workspace-executions /var/lib/workspace-worker /var/lib/workspace-runner /var/lib/workspace-repositories /opt/ai-workspace; do
+    if there "$path"; then mv "$path" "$path.before-restore-$restore_stamp"; fi
 done
 # Restore the trusted manifest first and recreate its managed volume registrations.
 tar --acls --xattrs --numeric-owner -C / -xzf "$backup_path" var/lib/ai-workspace/backing-volumes.json
@@ -35,10 +71,10 @@ while IFS=$'\x1f' read -r -a volume; do
     docker volume rm "${volume[0]}" 2>/dev/null || true
     docker volume create "${volume[@]:1}" "${volume[0]}" >/dev/null
 done <<< "$volume_list"
-tar --acls --xattrs --numeric-owner -C / -xzf "$backup_path"
+tar --acls --xattrs --numeric-owner -C / "${without[@]}" -xzf "$backup_path"
 chown -R workspace:workspace /var/lib/ai-workspace
 chown -R workspace-worker:workspace-worker /var/lib/workspace-worker /var/lib/workspace-executions /var/lib/workspace-repositories
-chown -R caddy:caddy /var/lib/caddy
+(( ${#caddy_paths[@]} == 0 )) || chown -R caddy:caddy /var/lib/caddy
 if [[ -d /var/lib/workspace-runner ]] && id workspace-runner >/dev/null 2>&1; then chown -R workspace-runner:workspace-runner /var/lib/workspace-runner; fi
 db_result=$(sqlite3 /var/lib/ai-workspace/workbench/workbench.sqlite 'PRAGMA integrity_check;')
 [[ $db_result == ok ]] || { echo 'Database integrity check failed; services remain stopped.' >&2; exit 1; }

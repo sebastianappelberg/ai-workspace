@@ -2,6 +2,7 @@ import { getRequestListener } from "@hono/node-server";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { frontDoor } from "./front-door.ts";
 import { previewDoors, previewGateway } from "./preview.ts";
 import { Store } from "./store.ts";
 import { migrate } from "./migrations.ts";
@@ -13,6 +14,7 @@ import { createGitHubConnection } from "./github.ts";
 import { terminalSockets } from "./terminal-socket.ts";
 import { developmentUi } from "./dev-ui.ts";
 import { serveBuiltUi } from "./static-ui.ts";
+import { listenTlsAsk } from "./tls-ask.ts";
 import { startEventRetention, startLeaseRecovery } from "./recovery.ts";
 import { ensureSetupCode } from "./setup.ts";
 import {
@@ -69,9 +71,14 @@ const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) serveBuiltUi(app);
 const listener = getRequestListener(app.fetch);
 const preview = previewGateway(store, config);
+const door = frontDoor(config);
+// Only hosted installations set the port (deploy/ai-workspace.service).
+const askPort = Number(process.env.TLS_ASK_PORT || 0);
+const ask = askPort ? listenTlsAsk(store, config, askPort) : undefined;
 doors.reconcile();
 const doorTimer = setInterval(() => doors.reconcile(), 1000);
 export const server = createServer((req, res) => {
+  if (door.http(req, res)) return;
   if (preview.http(req, res)) return;
   if (ui?.handles(req))
     return ui.middlewares(req, res, () => void listener(req, res));
@@ -80,6 +87,7 @@ export const server = createServer((req, res) => {
 const ui = developing ? await developmentUi(server, config) : undefined;
 const terminals = terminalSockets(store, config, domain, workerUrl);
 server.on("upgrade", (req, socket, head) => {
+  if (door.upgrade(req, socket, head)) return;
   if (preview.upgrade(req, socket, head)) return;
   if (ui?.socket(req)) return;
   if (!terminals.upgrade(req, socket, head)) socket.destroy();
@@ -105,6 +113,7 @@ async function stop() {
   for (const ws of terminals.sockets.clients) ws.close();
   clearInterval(doorTimer);
   doors.close();
+  ask?.close();
   server.close();
   setTimeout(() => server.closeAllConnections(), 500);
   await ui?.close();

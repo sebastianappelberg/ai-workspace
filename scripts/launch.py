@@ -4,7 +4,8 @@
 Runs on your machine, never on the server: the cloud token stays here. Each
 step can be re-run; a receipt records what was created so `down` removes
 exactly that. The server receives only the zone-scoped DNS token Caddy needs
-to renew the wildcard certificate, and nothing secret goes into cloud-init.
+to renew the wildcard certificate (none with --tls on-demand or --proxy
+external), and nothing secret goes into cloud-init.
 
   python3 scripts/launch.py up --domain example.com          a new Hetzner server
   python3 scripts/launch.py install --host root@IP \\
@@ -563,6 +564,9 @@ def install_command(app_host, preview_host, repository, args, check=False, dns_r
         command += ["--channel", args.channel]
     if getattr(args, "manual_updates", False):
         command += ["--manual-updates"]
+    for option in ("tls", "proxy"):
+        if getattr(args, option, None):
+            command += ["--" + option, getattr(args, option)]
     for address in getattr(args, "public_ip", None) or []:
         command += ["--public-ip", address]
     for option in ("no_firewall", "no_auto_reboot"):
@@ -615,6 +619,36 @@ def choose_repository(args, path, receipt, app_host, preview_host, root):
     # Never reclassify a private checkout because of an anonymous network failure.
     public = not receipt["repository"].startswith("git@") if receipt.get("repository") else public_repository(repository)
     return repository, public, f"https://github.com/{repository}" if public else f"git@github.com:{repository}.git"
+
+
+def front_door(host, receipt, args):
+    """What is to be in front of the workbench: "cloudflare", "on-demand" or "external".
+
+    An option counts first, then what the server has (as deploy/lib.sh reads it),
+    then what an earlier run of this command was given but did not finish; that
+    one is passed on, since the server does not know it yet.
+    """
+    tls, proxy = getattr(args, "tls", None), getattr(args, "proxy", None)
+    if proxy == "external" and tls:
+        raise RuntimeError("--tls is about the workbench's own Caddy. With --proxy external your web server has the certificates: leave --tls out")
+    file, here = "/etc/ai-workspace/caddy.env", None
+    # One question, answered with a word first. Of the file only these two lines, as it also holds the DNS token.
+    answer = host.run(f"if test -e {file}; then echo yes && sed -n '/^PROXY=/p; /^TLS=/p' {file}; else echo no; fi",
+                      capture=True, check=False)
+    lines = answer.stdout.splitlines()
+    if answer.returncode or lines[:1] not in (["yes"], ["no"]):
+        raise RuntimeError("The server did not answer what is in front of the workbench there; rerun the same command")
+    if lines[0] == "yes":
+        settings = dict(line.split("=", 1) for line in lines[1:])
+        here = "external" if settings.get("PROXY") == "external" else settings.get("TLS") or "cloudflare"
+    elif not (tls or proxy) and receipt.get("front_door") not in (None, "cloudflare"):
+        here = receipt["front_door"]
+        args.tls, args.proxy = (None, "external") if here == "external" else (here, None)
+    if proxy == "external" or (not proxy and here == "external"):
+        if tls:
+            raise RuntimeError("The server uses a web server of yours (--proxy external). To go back to the workbench's own Caddy, add --proxy caddy")
+        return "external", here
+    return tls or (here if here == "on-demand" else "cloudflare"), here
 
 
 def point_records(cloudflare, path, receipt, names):
@@ -681,9 +715,17 @@ def installer():
 
 
 WITH_TOKEN = "read -r CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN && "
-SERVICES_HEALTHY = ("for service in ai-workspace ai-workspace-worker ai-workspace-runner caddy; do "
-                    'systemctl is-active --quiet "$service" || exit 1; done; '
-                    "curl -fsS --max-time 10 http://127.0.0.1:3000/api/health > /dev/null")
+
+
+def services(front):
+    """A Caddy on a server with a web server of the owner's is not the workbench's."""
+    return ("ai-workspace", "ai-workspace-worker", "ai-workspace-runner", *(() if front == "external" else ("caddy",)))
+
+
+def services_healthy(front):
+    return (f"for service in {' '.join(services(front))}; do "
+            'systemctl is-active --quiet "$service" || exit 1; done; '
+            "curl -fsS --max-time 10 http://127.0.0.1:3000/api/health > /dev/null")
 
 
 def setup_url(host, receipt):
@@ -697,7 +739,12 @@ def finish_setup(host, path, receipt, args):
     save(path, receipt)
     url = setup_url(host, receipt)
     print(f"\nReceipt: {path}\nFinish setup in your browser: {url}\n"
-          "Services are healthy. Public HTTPS may need a little longer for DNS and certificates.")
+          "Services are healthy." + ("" if receipt.get("front_door") == "external" else
+                                     " Public HTTPS may need a little longer for DNS and certificates."))
+    if receipt.get("front_door") == "on-demand":
+        print(f"[person] Certificates wait for DNS: {receipt['app_host']} and *.{receipt['preview_host']} must lead to the server first.\n"
+              f"Verify: curl -fsS https://{receipt['app_host']}/api/health\n"
+              "If DNS came later than the server, Caddy tries again by itself; to try at once, on the server: sudo systemctl restart caddy")
     if "#code=" in url and not args.no_browser:
         webbrowser.open(url)
 
@@ -760,13 +807,15 @@ def up(args, path, receipt):
     host.wait()
     if not public:
         give_deploy_key(host, path, receipt, repository, app_host, new_server=True)
-    receipt["installed"] = False
+    front, _ = front_door(host, receipt, args)
+    receipt.update({"installed": False, "front_door": front})
     checkpoint(path, receipt, "Installing workspace")
     # Installer is replaced even on a legacy, partially installed server.
     host.run("cat > /root/ai-workspace-install.sh", stdin=installer())
-    host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, dns_ready=True), stdin=dns_token + "\n")
+    host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, dns_ready=True),
+             stdin=(dns_token if front == "cloudflare" else "") + "\n")
     checkpoint(path, receipt, "Checking installed services")
-    host.run(SERVICES_HEALTHY)
+    host.run(services_healthy(front))
     finish_setup(host, path, receipt, args)
 
 
@@ -787,9 +836,30 @@ def reachable(address, port):
         return None if error.errno in (errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT) else False
 
 
+def check_proxy(host, receipt):
+    """The owner's web server from here: by its result, whatever its configuration says."""
+    # Which run of the application must answer. Asked each time, as a restart changes it.
+    answer = host.run("curl -fsS --noproxy '*' --max-time 10 http://127.0.0.1:3000/api/front-door", capture=True).stdout
+    instance = json.loads(answer)["instance"]
+    command = [str(ROOT / "deploy" / "check-proxy.py"), "--app", receipt["app_host"], "--preview", receipt["preview_host"]]
+    print("\nFrom this computer, through your web server:", flush=True)
+    status = subprocess.run([sys.executable, *command, "--instance", instance]).returncode
+    again = shlex.join(["python3", *command])
+    if status == 3:
+        print(f"Where it says NOT TESTED, this computer made no connection. From another one: {again}")
+    elif status == 4:
+        print("Not tested: the certificate for previews (see above). Once there is a session with a preview, open it.")
+    elif status:
+        print(f"\nThe services run. Once your web server leads to them, finish setup in your browser: {setup_url(host, receipt)}")
+        raise RuntimeError("Your web server does not lead to the workbench as it must: see the lines marked FAILED above and "
+                           f"docs/deployment.md, \"Behind your own web server\".\nVerify: {again}\nThen rerun the same command")
+
+
 def check_outside(host, receipt):
-    """Ports 80 and 443 from here, which the server cannot see itself."""
-    answers = {(address, port): reachable(address, port) for address in receipt["addresses"] for port in (80, 443)}
+    """The ports visitors need, from here, which the server cannot see itself.
+    What an owner's web server does with port 80 is the owner's business."""
+    ports = (443,) if receipt.get("front_door") == "external" else (80, 443)
+    answers = {(address, port): reachable(address, port) for address in receipt["addresses"] for port in ports}
     command = lambda targets: "; ".join(f"nc -zvw5 {address} {port}" for address, port in targets)
     untested = [target for target, answer in answers.items() if answer is None]
     closed = [target for target, answer in answers.items() if answer is False]
@@ -844,11 +914,13 @@ def install(args, path, receipt):
     token = optional_dns_token(app_host)
     names = (app_host, f"*.{preview_host}")
     installation = receipt.get("installation") or uuid.uuid4().hex
-    has_token = host.exists("/etc/ai-workspace/caddy.env")
+    front, here = front_door(host, receipt, args)
+    # What the server is sent: nobody but the Caddy that needs it gets the token.
+    server_token = token if front == "cloudflare" else ""
 
     print(f"Checking {target}:\n", flush=True)
     checked = host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, check=True, dns_ready=bool(token)),
-                       stdin=token + "\n" + installer(), check=False).returncode
+                       stdin=server_token + "\n" + installer(), check=False).returncode
     cloudflare = None
     if token:
         # What the installer cannot see, and was told to skip (--skip-dns-check).
@@ -864,15 +936,18 @@ def install(args, path, receipt):
             cloudflare = None
             print(f"NEEDS SETUP  DNS at Cloudflare: {error}")
     if not token:
-        print("\n[person] These DNS records are needed, at Cloudflare with the proxy off (DNS only):")
+        print("\n[person] These DNS records are needed, " + ("at Cloudflare with the proxy off (DNS only):" if front == "cloudflare" else
+              "where the domain's DNS is managed (at Cloudflare with the proxy off: DNS only):"))
         for name in names:
             for address in addresses:
                 print(f"    {name}  {'AAAA' if ':' in address else 'A'}  {address}")
         print(f"Verify: getent ahosts {app_host}; getent ahosts test.{preview_host}\n"
-              "With CLOUDFLARE_API_TOKEN set, this command creates them itself.")
-        if not has_token:
-            raise RuntimeError("A Cloudflare API token is needed, because Caddy obtains the certificates through it. [person] For the domain's "
-                               "zone only, create one with Zone → Zone → Read and Zone → DNS → Edit at https://dash.cloudflare.com/profile/api-tokens, "
+              "With DNS at Cloudflare and CLOUDFLARE_API_TOKEN set, this command creates them itself.")
+        if front == "on-demand":
+            print("Certificates wait for them: Caddy gets none for a name that does not lead to the server yet.")
+        if front == "cloudflare" and here != "cloudflare":
+            raise RuntimeError("A Cloudflare API token is needed, because Caddy obtains the certificates through it. With DNS elsewhere, add "
+                               "--tls on-demand, which needs none. [person] Otherwise, for the domain's zone only, create one with Zone → Zone → Read and Zone → DNS → Edit at https://dash.cloudflare.com/profile/api-tokens, "
                                "set CLOUDFLARE_API_TOKEN to it here, then rerun the same command. The server was only checked")
     if checked == 1:
         raise RuntimeError("The server is not ready: fix the lines marked NEEDS SETUP above, then rerun the same command. "
@@ -885,7 +960,7 @@ def install(args, path, receipt):
         return
     receipt.update({"version": 2, "kind": "host", "installation": installation,
                     "app_host": app_host, "preview_host": preview_host, "repository": clone, "host": target,
-                    "machine": machine, "ssh_identity": identity, "addresses": addresses, "installed": False})
+                    "machine": machine, "ssh_identity": identity, "addresses": addresses, "installed": False, "front_door": front})
     receipt.pop("stopped", None)
     receipt.pop("teardown", None)
     if token:
@@ -898,12 +973,13 @@ def install(args, path, receipt):
     checkpoint(path, receipt, "Installing workspace")
     host.run("cat > /root/ai-workspace-install.sh", stdin=installer())
     result = host.run(WITH_TOKEN + install_command(app_host, preview_host, clone, args, dns_ready=bool(token)),
-                      stdin=token + "\n", check=False)
+                      stdin=server_token + "\n", check=False)
     if result.returncode:
         raise RuntimeError("The installer stopped; its last lines above say why")
     checkpoint(path, receipt, "Checking installed services")
-    if host.run(SERVICES_HEALTHY, check=False).returncode:
-        raise RuntimeError("Not every service runs. On the server: sudo journalctl -u 'ai-workspace*' -u caddy -n 50")
+    if host.run(services_healthy(front), check=False).returncode:
+        raise RuntimeError("Not every service runs. On the server: sudo journalctl -u 'ai-workspace*'"
+                           f"{'' if front == 'external' else ' -u caddy'} -n 50")
     # From outside, which the server cannot see itself.
     exposed = [address for address in addresses if gateway_answers(address)]
     if exposed:
@@ -915,6 +991,8 @@ def install(args, path, receipt):
             f"Verify: curl http://{exposed[0]}:3081 must fail, then rerun this command")
     receipt["installed"] = True
     check_outside(host, receipt)
+    if front == "external":
+        check_proxy(host, receipt)
     finish_setup(host, path, receipt, args)
 
 
@@ -1033,14 +1111,17 @@ def recorded_host(receipt):
 
 
 def host_status(path, receipt):
-    units = ("ai-workspace", "ai-workspace-worker", "ai-workspace-runner", "caddy", "ai-workspace-update.timer")
+    front = receipt.get("front_door")
     try:
-        states = recorded_host(receipt).run("systemctl is-active " + " ".join(units) + " || true", capture=True).stdout.split()
+        host = recorded_host(receipt)
+        front = front_door(host, receipt, argparse.Namespace())[0]  # it may have been switched on the server
+        units = (*services(front), "ai-workspace-update.timer")
+        states = host.run("systemctl is-active " + " ".join(units) + " || true", capture=True).stdout.split()
         server = dict(zip(units, states))
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         server = {"error": str(error)}
     print(json.dumps({
-        "app": f"https://{receipt['app_host']}", "receipt": str(path), "host": receipt["host"], "services": server,
+        "app": f"https://{receipt['app_host']}", "receipt": str(path), "host": receipt["host"], "front_door": front, "services": server,
         "installed": receipt.get("installed", False), "stopped": receipt.get("stopped", False), "step": receipt.get("step"),
         "last_error": receipt.get("last_error"), "teardown": receipt.get("teardown"),
     }, indent=2))
@@ -1278,6 +1359,11 @@ def main():
         command.add_argument("--repo", help="repository the host follows (default: this checkout's origin)")
         command.add_argument("--channel", choices=("release", "main"),
                              help="install and follow the latest release tag, or main (default for a new host: release)")
+        command.add_argument("--tls", choices=("cloudflare", "on-demand"),
+                             help="how the workbench's Caddy obtains certificates: through Cloudflare DNS (default), or per hostname "
+                                  "with any DNS provider and no token on the server")
+        command.add_argument("--proxy", choices=("caddy", "external"),
+                             help="external: no Caddy; a web server of yours on that server leads to the workbench")
         command.add_argument("--manual-updates", action="store_true",
                              help="report updates and install them only with Update now in Settings")
         command.add_argument("--receipt", help="default ~/.config/ai-workspace/<app host>.json")

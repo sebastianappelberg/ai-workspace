@@ -778,6 +778,7 @@ test("the egress guard refuses what the runner may not reach", async () => {
     "https://[fe80::1]/",
     "https://user:pass@example.com/",
     "https://example.com:3081/",
+    "https://example.com:3002/",
     "https://example.com:2375/",
   ])
     await assert.rejects(

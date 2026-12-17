@@ -5,6 +5,13 @@ backup_path=$1
 [[ ! -e $backup_path ]] || { echo 'Refusing to overwrite an existing backup.' >&2; exit 1; }
 case "$backup_path" in /var/lib/ai-workspace/*|/var/lib/workspace-executions/*|/var/lib/workspace-worker/*|/var/lib/workspace-runner/*|/etc/ai-workspace/*|/opt/ai-workspace/*) echo 'Store backups outside included directories.' >&2; exit 1;; esac
 script_dir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=deploy/lib.sh
+source "$script_dir/lib.sh"
+# The workbench's own Caddy, with its certificates. One of the owner's is not its to copy.
+front=$(front_door)
+own_caddy=$(managed_caddy "$front")
+caddy_paths=()
+[[ $own_caddy == false ]] || caddy_paths=(etc/caddy var/lib/caddy)
 install -d -m 0700 "$(dirname "$backup_path")"
 "$script_dir/checkpoint.sh"
 umask 077
@@ -36,8 +43,8 @@ if [[ -d /var/lib/workspace-runner ]]; then runner_paths=(var/lib/workspace-runn
 # Collected production logs are large and expendable: apps send what they still
 # hold again after a restore, so they stay out of copies.
 tar --acls --xattrs --numeric-owner -C / --exclude='var/lib/ai-workspace/workbench/operations-logs.sqlite*' -czf "$backup_path.partial" \
-    etc/ai-workspace etc/caddy var/lib/ai-workspace var/lib/workspace-executions \
-    var/lib/workspace-worker "${runner_paths[@]}" var/lib/workspace-repositories var/lib/caddy opt/ai-workspace "${volume_paths[@]}"
+    etc/ai-workspace "${caddy_paths[@]}" var/lib/ai-workspace var/lib/workspace-executions \
+    var/lib/workspace-worker "${runner_paths[@]}" var/lib/workspace-repositories opt/ai-workspace "${volume_paths[@]}"
 gzip -t "$backup_path.partial"
 mv "$backup_path.partial" "$backup_path"
 sha256sum "$backup_path" > "$backup_path.sha256"
