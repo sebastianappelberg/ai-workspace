@@ -8,7 +8,7 @@ The overview highlights questions, blocked work, and results to review. Backgrou
 
 ## Run locally
 
-Requires Node.js 24+ and Docker. Start Docker, then use the existing launcher:
+See the step-by-step [setup guide](docs/setup.md#local-setup) for a full walkthrough (including prerequisites and agent-assisted setup). Requires Node.js 24+ and Docker. Start Docker, then use the existing launcher:
 
 ```sh
 npm ci
@@ -27,7 +27,7 @@ When working on the workbench itself, run `npm run local:dev` instead of `npm ru
 
 ## Run hosted
 
-`python3 scripts/launch.py up --domain example.com` creates a Hetzner Cloud server with Cloudflare DNS and installs the workspace; `python3 scripts/launch.py install --host root@IP --app ai.example.com --preview preview.ai.example.com` installs it on a Debian or Ubuntu [server you already have](docs/deployment.md#on-a-server-you-have), including a Raspberry Pi, and leaves what runs there alone; `--tls on-demand` works with any DNS provider, and `--proxy external` puts it [behind your own web server](docs/deployment.md#behind-your-own-web-server). `--check` only reports what it would need and change. The first owner, the GitHub sign-in app and the subscription logins are then set up in the browser, and the host keeps its code, tools, agent image and certificates current by itself: it follows tagged releases, or `main`, and can wait for you to install them ([updates](docs/deployment.md#keeping-itself-current), [forks](docs/deployment.md#forks)). See [docs/deployment.md](docs/deployment.md).
+Follow the [setup guide](docs/setup.md#hosted-setup) for prerequisites, DNS/TLS choices, and step-by-step verification. `python3 scripts/launch.py up --domain example.com` creates a Hetzner Cloud server with Cloudflare DNS and installs the workspace; `python3 scripts/launch.py install --host root@IP --app ai.example.com --preview preview.ai.example.com` installs it on a Debian or Ubuntu [server you already have](docs/deployment.md#on-a-server-you-have), including a Raspberry Pi, and leaves what runs there alone; `--tls on-demand` works with any DNS provider, and `--proxy external` puts it [behind your own web server](docs/deployment.md#behind-your-own-web-server). `--check` only reports what it would need and change. The first owner, the GitHub sign-in app and the subscription logins are then set up in the browser, and the host keeps its code, tools, agent image and certificates current by itself: it follows tagged releases, or `main`, and can wait for you to install them ([updates](docs/deployment.md#keeping-itself-current), [forks](docs/deployment.md#forks)). See [docs/deployment.md](docs/deployment.md).
 
 ## Work in a session
 
@@ -68,4 +68,4 @@ Bug reports, platform reports, and installation help are welcome — please [ope
 
 Licensed under the [MIT License](LICENSE).
 
-Read [using the workspace](docs/using.md), [local operation](docs/local.md), [architecture](docs/architecture.md), [session tools](docs/agent-interface.md), and [hosted deployment](docs/deployment.md).
+Read the [setup guide](docs/setup.md), [using the workspace](docs/using.md), [local operation](docs/local.md), [architecture](docs/architecture.md), [session tools](docs/agent-interface.md), and [hosted deployment](docs/deployment.md). Repository guidance for coding agents lives in [AGENTS.md](AGENTS.md) (and [CLAUDE.md](CLAUDE.md)).

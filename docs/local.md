@@ -18,6 +18,8 @@ Data is kept across updates: the application applies forward-only migrations at 
 
 ## Setup
 
+For a complete step-by-step walkthrough (prerequisites, expected outputs, and verification commands), see [the setup guide](setup.md#local-setup).
+
 ```sh
 npm ci
 npm run build
