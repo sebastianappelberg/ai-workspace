@@ -107,6 +107,11 @@ async function workbench(
     data = resolve(host, ".local/workbench-data"),
     bin = resolve(root, "bin");
   placeCode(origin, from);
+  // host/node_modules is symlinked to this checkout's node_modules, so keep
+  // the manifests matching it and never let a fixture's npm ci wipe /repo/node_modules.
+  if (from)
+    for (const file of ["package.json", "package-lock.json"])
+      cpSync(file, resolve(origin, file));
   git(origin, "init", "-q", "-b", "main");
   const commit = (message: string) => {
     git(origin, "add", "-A");

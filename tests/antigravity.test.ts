@@ -484,6 +484,60 @@ time.sleep(60)
   assert.equal(saved.token.access_token, "a-fixture-code");
 });
 
+test("the sign-in driver also handles Continue with Google and long OAuth URLs (>400 chars)", async () => {
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-long-"));
+  const bin = resolve(dir.path, "bin"),
+    home = resolve(dir.path, "home");
+  mkdirSync(bin);
+  mkdirSync(home);
+  const longState = "s".repeat(180);
+  const page = `https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=884354919052-fixture.apps.googleusercontent.com&code_challenge=c&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=${longState}`;
+  assert.ok(page.length > 400);
+  writeFileSync(
+    resolve(bin, "agy"),
+    `#!/usr/bin/env python3
+import json, os, shutil, sys, time
+cols = shutil.get_terminal_size((80, 24)).columns
+print("Select login method:\\n > 1. Continue with Google\\n2. Use enterprise SSO", flush=True)
+sys.stdin.readline()
+page = "${page}"
+# Wrap at terminal width just like a real PTY when columns are too narrow.
+for i in range(0, len(page), cols):
+  print(page[i:i + cols], flush=True)
+code = sys.stdin.readline().strip()
+path = os.path.expanduser("~/.gemini/antigravity-cli")
+os.makedirs(path, exist_ok=True)
+with open(os.path.join(path, "antigravity-oauth-token"), "w") as f:
+  json.dump({"token": {"access_token": "a-" + code, "refresh_token": "r"}, "auth_method": "consumer"}, f)
+time.sleep(60)
+`,
+  );
+  chmodSync(resolve(bin, "agy"), 0o755);
+  const child = spawn("python3", ["-c", agyLogin], {
+    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let output = "";
+  const exited = new Promise<number | null>((done) =>
+    child.on("close", (code) => done(code)),
+  );
+  await new Promise<void>((done, fail) => {
+    const timer = setTimeout(() => fail(new Error(output)), 15_000);
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      const prompt = loginPrompt("antigravity", output);
+      if (prompt) {
+        clearTimeout(timer);
+        assert.equal(prompt.url, page);
+        assert.equal(prompt.needsCode, true);
+        child.stdin.write("fixture-code\n");
+        done();
+      }
+    });
+  });
+  assert.equal(await exited, 0);
+});
+
 test("the sign-in driver explains an agent image without agy instead of failing with a traceback", async () => {
   using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-login-"));
   const python = execFileSync("sh", ["-c", "command -v python3"], {

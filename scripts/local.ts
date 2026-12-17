@@ -214,9 +214,12 @@ async function openWorkspace() {
 // services are ready, and then lets them serve (followSuccessor). It gave this
 // one a channel and the hand-over pipe, which every service gets too. One from
 // before it did gives neither, and isn't told.
-let predecessor = process.connected;
+let predecessor = Boolean(
+  process.connected && process.env.WORKBENCH_UPDATED_TO,
+);
 const tellPredecessor = (message: SuccessorMessage) => {
-  if (process.connected) process.send!(message, undefined, {}, () => {});
+  if (predecessor && process.connected)
+    process.send!(message, undefined, {}, () => {});
 };
 const short = (revision: string) => revision.slice(0, 7);
 const describe = (error: unknown) =>

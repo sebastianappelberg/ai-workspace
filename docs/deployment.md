@@ -1,6 +1,6 @@
 # Hosted deployment
 
-Deploy privately for one owner on one Docker host. The application runs as an unprivileged user without Docker access; a separate trusted worker owns Docker and narrowly authenticated gateway operations. The workbench's own Caddy terminates TLS in front of both, or [a web server of yours](#behind-your-own-web-server) does. Multi-host scheduling and teams are outside this release.
+Deploy privately for one owner on one Docker host. The application runs as an unprivileged user without Docker access; a separate trusted worker owns Docker and narrowly authenticated gateway operations. The workbench's own Caddy terminates TLS in front of both, or [a web server of yours](#behind-your-own-web-server) does. Multi-host scheduling and teams are outside this release. See [SECURITY.md](../SECURITY.md) to report security vulnerabilities privately.
 
 ## Launch
 

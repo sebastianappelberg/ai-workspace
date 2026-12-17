@@ -254,7 +254,7 @@ if not shutil.which("agy"):
 pid, fd = pty.fork()
 if pid == 0:
   # A wide screen keeps the sign-in address on one line.
-  fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 400, 0, 0))
+  fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 1000, 0, 0))
   os.environ.setdefault("TERM", "xterm-256color")
   os.execvp("agy", ["agy"])
 saved = termios.tcgetattr(0) if os.isatty(0) else None
@@ -299,7 +299,7 @@ while True:
     if not relay: os.write(1, data)
     screen = (screen + escape.sub("", data.decode("utf8", "replace")).replace("\r", "\n"))[-20000:]
     drawn = time.time()
-    if not chose and "Google OAuth" in screen:
+    if not chose and ("Google OAuth" in screen or "Continue with Google" in screen):
       time.sleep(0.5); os.write(fd, b"\r"); chose = True
   if chose and not shown and time.time() - drawn >= 1:
     found = [u for u in re.findall(r"https://accounts\.google\.com/[^\s\"'<>]+", screen) if whole(u)]

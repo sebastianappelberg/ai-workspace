@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a bug in AI Workspace
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment type
+      options:
+        - Local
+        - Hosted (launch.py or deploy/install.sh)
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened, expected behavior, and steps to reproduce
+      description: Describe the bug, what you expected to happen, and how to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions and environment
+      description: Release tag or commit SHA, Node.js version, OS and architecture, and Docker version.
+      placeholder: |
+        - AI Workspace: v0.1.0 (or commit SHA)
+        - Node.js: v24.x
+        - OS / Arch: Ubuntu 24.04 x64
+        - Docker: 27.x
+    validations:
+      required: true
+  - type: textarea
+    id: check_output
+    attributes:
+      label: Diagnostic check output
+      description: |
+        - Local: output of `npm run local:doctor`
+        - Hosted: output of `sudo bash deploy/install.sh --check` with the `--app` and `--preview` values used (redact any secrets or private hostnames if needed)
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Remove any secrets, tokens, or credentials before pasting.
+      render: text
+    validations:
+      required: false

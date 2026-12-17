@@ -342,20 +342,15 @@ test("only a new local profile starts on releases", () => {
   assert.equal(existsSync(follows), false);
 });
 test("merge notifications match the host origin regardless of remote spelling", () => {
-  const origin = normalizeRemote(
-    "https://github.com/SebastianAppelberg/ai-workspace.git",
-  );
+  const origin = normalizeRemote("https://github.com/Owner/Repo.git");
   for (const remote of [
-    "https://github.com/sebastianappelberg/ai-workspace",
-    "https://x-access-token@github.com/sebastianappelberg/ai-workspace/",
-    "git@github.com:sebastianappelberg/ai-workspace.git",
-    "ssh://git@github.com/sebastianappelberg/ai-workspace.git",
+    "https://github.com/owner/repo",
+    "https://x-access-token@github.com/owner/repo/",
+    "git@github.com:owner/repo.git",
+    "ssh://git@github.com/owner/repo.git",
   ])
     assert.equal(normalizeRemote(remote), origin);
-  assert.notEqual(
-    normalizeRemote("https://github.com/sebastianappelberg/other"),
-    origin,
-  );
+  assert.notEqual(normalizeRemote("https://github.com/owner/other"), origin);
 });
 test("an installation can run from a relocated home inside a session preview", () => {
   const code = mkdtempSync(resolve(tmpdir(), "workbench-code-"));

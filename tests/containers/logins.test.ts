@@ -33,13 +33,23 @@ test("the worker relays each harness's real sign-in prompt and stops it on cance
   );
   const latest = (harness: string) =>
     reports.filter((r) => r.harness === harness).at(-1);
+  const waitForPrompt = (harness: string) =>
+    until(() => {
+      const state = latest(harness);
+      assert.notEqual(
+        state?.status,
+        "failed",
+        `${harness} sign-in failed: ${state?.message}`,
+      );
+      return state?.status === "awaiting_user";
+    });
   try {
     logins.start("codex");
     logins.start("claude");
     logins.start("antigravity");
-    await until(() => latest("codex")?.status === "awaiting_user");
-    await until(() => latest("claude")?.status === "awaiting_user");
-    await until(() => latest("antigravity")?.status === "awaiting_user");
+    await waitForPrompt("codex");
+    await waitForPrompt("claude");
+    await waitForPrompt("antigravity");
     // agy's menu is driven to Google's own page, whose code is pasted back.
     const antigravity = latest("antigravity")!;
     assert.equal(new URL(antigravity.url!).hostname, "accounts.google.com");

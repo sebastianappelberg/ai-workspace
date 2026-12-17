@@ -1,8 +1,10 @@
 # AI Workspace
 
-AI Workspace is a private workspace for projects and persistent development sessions. Discuss an idea, implement an experiment, try its live application, and revise it in the same conversation. Independent sessions have separate code, branches, networks, databases, and caches.
+AI Workspace is a self-hosted workspace for a single owner, organized around projects and persistent development sessions. Discuss an idea, implement an experiment, try its live application, and revise it in the same conversation. Independent sessions have separate code, branches, networks, databases, and caches.
 
 The overview highlights questions, blocked work, and results to review. Background activity updates status without rearranging your sessions. The workbench keeps conversation beside a preview or supporting artifact; files, a CodeMirror editor, an xterm.js terminal, diffs, checkpoints, and diagnostics are available when needed.
+
+**Status:** 0.x software built for a single owner (no teams). Data migrations are forward-only and breaking changes are possible between releases. Local platform support: Linux is tested; macOS and Windows with Docker Desktop have not been recently verified, and reports are welcome.
 
 ## Run locally
 
@@ -55,5 +57,15 @@ npm run test:operations
 ```
 
 Browser tests use disposable application data. Container tests require the installed agent image and a running Docker engine; they exercise actual PostgreSQL, warm reload, parallel isolation, sleep/resume, executable `/tmp` for project code, and the Git credential helper on a noexec `/tmp`. Test evidence for a change belongs in its session's artifacts, not in the repository.
+
+## Third-party CLIs and subscriptions
+
+AI Workspace runs the official Claude Code, Codex, and Antigravity CLIs using your own subscriptions. You are responsible for complying with each provider's terms of service. AI Workspace is not affiliated with Anthropic, OpenAI, or Google.
+
+## Issues, security, and license
+
+Bug reports, platform reports, and installation help are welcome — please [open an issue](https://github.com/sebastianappelberg/ai-workspace/issues/new/choose). To report a security vulnerability privately, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+Licensed under the [MIT License](LICENSE).
 
 Read [using the workspace](docs/using.md), [local operation](docs/local.md), [architecture](docs/architecture.md), [session tools](docs/agent-interface.md), and [hosted deployment](docs/deployment.md).

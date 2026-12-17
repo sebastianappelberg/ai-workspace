@@ -1,0 +1,41 @@
+name: Installation help
+description: Get help installing or running AI Workspace
+labels: ["installation"]
+body:
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment target
+      options:
+        - Local (Linux)
+        - Local (macOS with Docker Desktop)
+        - Local (Windows with Docker Desktop)
+        - Hosted (Hetzner via launch.py up)
+        - Hosted (existing server via launch.py install or deploy/install.sh)
+    validations:
+      required: true
+  - type: textarea
+    id: step
+    attributes:
+      label: Step that failed and command run
+      description: Which installation or startup step failed, and the exact command you ran (with tokens or secrets removed).
+    validations:
+      required: true
+  - type: textarea
+    id: check_output
+    attributes:
+      label: Diagnostic check output
+      description: |
+        - Local: output of `npm run local:doctor`
+        - Hosted: output of `sudo bash deploy/install.sh --check` with the `--app` and `--preview` values used
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Environment details and error output
+      description: OS, Node.js and Docker versions, DNS/proxy options (`--tls`, `--proxy`), and relevant error output with secrets removed.
+      render: text
+    validations:
+      required: false

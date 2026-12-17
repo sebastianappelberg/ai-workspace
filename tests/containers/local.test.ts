@@ -89,6 +89,7 @@ for (const mode of ["start", "dev"]) {
             assert.deepEqual(view.worker.subscriptions, {
               codex: false,
               claude: false,
+              antigravity: false,
             });
             return true;
           } catch (error) {
@@ -125,6 +126,7 @@ for (const mode of ["start", "dev"]) {
         assert.equal(launcher.exitCode, 0);
         assert.equal(existsSync(config.codexAuthFile), false);
         assert.equal(existsSync(config.claudeCredentialsFile), false);
+        assert.equal(existsSync(config.agyCredentialsFile), false);
         rmSync(home, { recursive: true, force: true });
       }
     },
