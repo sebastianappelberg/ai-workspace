@@ -19,9 +19,11 @@ Zone → Read and Zone → DNS → Edit, for the domain's zone only) are read fr
 the environment or asked for.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 import errno
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -669,44 +671,75 @@ def point_records(cloudflare, path, receipt, names):
             progress()
 
 
-def give_deploy_key(host, path, receipt, repository, app_host, new_server=False):
-    """The host's own read-only key for a private repository.
+# What the launcher knows of the server's deploy key: one entry per repository and
+# key, {"repository": OWNER/NAME, "public_key": ...}. The only proof that the
+# launcher gave it there is "id": the ID in GitHub's answer to the launcher's own
+# call adding it. GitHub never reuses an ID, so a key removed and added again has
+# another one. `down` deletes a key only under that ID, in that repository, while
+# it is still that key; it names every other place it finds the key. Nothing
+# recorded for one repository counts for another.
+LEGACY_KEY_FACTS = ("deploy_key_added", "deploy_key_id", "deploy_key_reused", "deploy_key_new", "deploy_public_key")
 
-    `down` takes back only access that certainly came from here: GitHub said
-    that it added the key, or the key itself was made just now. A server that
-    stays may have had its key, and GitHub may have known it.
-    """
-    key_is_new = new_server or not host.exists("/etc/ai-workspace/deploy-key")
-    # The installer makes it, and records what that adds to the server.
+
+def fingerprint(public_key):
+    """As GitHub shows it under Settings → Deploy keys."""
+    try:
+        blob = base64.b64decode(public_key.split()[1], validate=True)
+    except (IndexError, ValueError):
+        return "fingerprint unknown"
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def same_key(one, other):
+    return bool(one and other) and one.split()[:2] == other.split()[:2]
+
+
+def same_repository(one, other):
+    return bool(one and other) and one.lower() == other.lower()
+
+
+def deploy_key_entries(receipt):
+    """The receipt's entries. A receipt from before them does not say to which repository its facts were
+    about, nor whether GitHub or a person added the key, so they prove nothing; their key is kept to be named."""
+    entries = receipt.setdefault("deploy_keys", [])
+    legacy = {field: receipt.pop(field) for field in LEGACY_KEY_FACTS if field in receipt}
+    if legacy.get("deploy_public_key") or legacy.get("deploy_key_added") or legacy.get("deploy_key_new"):
+        entries.append({"repository": None, "public_key": legacy.get("deploy_public_key", "")})
+    return entries
+
+
+def give_deploy_key(host, path, receipt, repository, app_host):
+    """The server's own read-only key for a private repository."""
     key = host.run("bash -s -- deploy-key", stdin=installer(), capture=True).stdout.strip()
-    if key_is_new:
-        receipt["deploy_key_new"] = True
-    receipt["deploy_public_key"] = key
-    save(path, receipt)  # persist the exact identity BEFORE changing GitHub
-    if not receipt.get("deploy_key_added") and not receipt.get("deploy_key_reused"):
-        result = add_deploy_key(repository, key, app_host)
-        if result == "exists":
-            try:
-                elsewhere = matching_deploy_key(repository, key) is None
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                elsewhere = False  # unknown; the installer finds out whether the key works
-            if elsewhere:
-                raise RuntimeError(f"GitHub already has this server's deploy key, but at another repository than {repository}, and takes a key only once. "
-                                   "[person] Take it away there (Settings → Deploy keys), which ends this server's access to that repository, "
-                                   "then rerun the same command")
-        receipt["deploy_key_added" if result == "added" or receipt.get("deploy_key_new") else "deploy_key_reused"] = True
-        if receipt.get("deploy_key_reused"):
-            print(f"{repository} uses a deploy key this server had before, and it is not certain that the launcher added it there. `down` will leave it.")
-        save(path, receipt)
-    if receipt.get("deploy_key_added") and shutil.which("gh"):
-        # Manual setup and SSH access do not require a working gh login.
-        # The exact public key already identifies the key for later cleanup.
+    entries = deploy_key_entries(receipt)
+    entry = next((e for e in entries if same_repository(e["repository"], repository) and same_key(e["public_key"], key)), None)
+    if entry is None:
+        entry = {"repository": repository, "public_key": key}
+        entries.append(entry)
+    # Once GitHub has answered for this repository and key, or a person was asked, it is not asked again.
+    # A call that may have been interrupted is made again: its own answer is the only proof.
+    if "id" in entry or entry.get("answer"):
+        return save(path, receipt)
+    save(path, receipt)  # The key and where it goes, BEFORE changing GitHub, so that `down` can name it.
+    answer, key_id = add_deploy_key(repository, key, app_host)
+    if answer == "exists":
         try:
-            key_id = matching_deploy_key(repository, key)
-            if key_id is not None:
-                receipt["deploy_key_id"] = key_id
+            elsewhere = matching_deploy_key(repository, key) is None
         except (RuntimeError, OSError, subprocess.SubprocessError):
-            print("GitHub deploy-key ID lookup is unavailable; the public key is saved for cleanup.", file=sys.stderr)
+            elsewhere = False  # unknown; the installer finds out whether the key works
+        if elsewhere:
+            entries.remove(entry)  # It is not here, so nothing was given here.
+            save(path, receipt)
+            earlier = " or ".join(e["repository"] or "a repository this server followed before"
+                                  for e in entries if same_key(e["public_key"], key))
+            raise RuntimeError(f"GitHub already has this server's deploy key, but at another repository than {repository}{f' (it was at {earlier})' if earlier else ''}, and takes a key only once. "
+                               "[person] Take it away there (Settings → Deploy keys), which ends this server's access to that repository, "
+                               "then rerun the same command")
+    if key_id is not None:
+        entry["id"] = key_id
+    else:
+        entry["answer"] = answer
+        print(f"{repository} has this server's deploy key, and GitHub did not tell the launcher that it added it there. `down` will leave it, and name it.")
     save(path, receipt)
 
 
@@ -806,7 +839,7 @@ def up(args, path, receipt):
     host = Host(receipt["addresses"][0], path.with_suffix(".known_hosts"), identity)
     host.wait()
     if not public:
-        give_deploy_key(host, path, receipt, repository, app_host, new_server=True)
+        give_deploy_key(host, path, receipt, repository, app_host)
     front, _ = front_door(host, receipt, args)
     receipt.update({"installed": False, "front_door": front})
     checkpoint(path, receipt, "Installing workspace")
@@ -1030,46 +1063,141 @@ def matching_deploy_key(repository, public_key):
     return matching[0]["id"] if matching else None
 
 
-def remove_deploy_key(receipt):
-    repository = github_repository(receipt["repository"])
-    keys = github_keys(repository)
-    key = receipt.get("deploy_public_key")
-    key_id = receipt.get("deploy_key_id")
-    if not key:
-        # With only a legacy boolean, never guess ownership from a title.
-        raise RuntimeError(f"Deploy-key identity is missing. Remove this host's deploy key in {repository} Settings → Deploy keys, "
-                           "then rerun down with --deploy-key-removed")
-    found = [k for k in keys if k["key"].split()[:2] == key.split()[:2]]
-    if not found:
+def deploy_key_done(done, repository):
+    return "github-key" in done or any(
+        step.startswith("github-key:") and same_repository(step.removeprefix("github-key:"), repository)
+        for step in done
+    )
+
+
+def discover_deploy_key(connect, path, receipt, done):
+    """Reads the server's public key if teardown needs it for an unnamed legacy entry or a manual move to a private repository."""
+    entries = deploy_key_entries(receipt)
+    unnamed = [entry for entry in entries if not entry["public_key"]]
+    current = None
+    if receipt.get("repository"):
+        try:
+            current = github_repository(receipt["repository"])
+        except RuntimeError:
+            pass
+    need_current = bool(
+        current
+        and not deploy_key_done(done, current)
+        and not any(same_repository(e["repository"], current) and e["public_key"] for e in entries)
+    )
+    if not unnamed and not need_current:
         return
-    if key_id and found[0]["id"] != key_id:
-        raise RuntimeError("Deploy key ID changed; left untouched")
-    result = subprocess.run(["gh", "api", "--method", "DELETE", f"repos/{repository}/keys/{found[0]['id']}"],
+    try:
+        key = connect().run("cat /etc/ai-workspace/deploy-key.pub", capture=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if len(key.split()) < 2:
+        return
+    changed = False
+    for entry in unnamed:
+        entry["public_key"] = key
+        changed = True
+    if need_current and not any(same_repository(e["repository"], current) and same_key(e["public_key"], key) for e in entries):
+        entries.append({"repository": current, "public_key": key})
+        changed = True
+    if changed:
+        save(path, receipt)
+
+
+def deploy_key_places(receipt):
+    """Every repository the receipt knows, with the keys to look for there: those recorded for it,
+    and every key of the server's at the receipt's repository, also when no `up` ran since it changed."""
+    entries = deploy_key_entries(receipt)
+    keys = []
+    for entry in entries:
+        if entry["public_key"] and not any(same_key(entry["public_key"], known) for known in keys):
+            keys.append(entry["public_key"])
+    repositories, current = [], []
+    try:
+        current = [github_repository(receipt["repository"])] if receipt.get("repository") and keys else []
+    except RuntimeError:
+        pass  # not at GitHub, so no deploy key of GitHub's there
+    for repository in [e["repository"] for e in entries if e["repository"]] + current:
+        if not any(same_repository(repository, known) for known in repositories):
+            repositories.append(repository)
+    return [(repository, keys, [e for e in entries if same_repository(e["repository"], repository) and "id" in e])
+            for repository in repositories], [e for e in entries if not e["repository"]]
+
+
+def take_back_deploy_keys(receipt, cleanup, args):
+    """In each repository, deletes the key under the ID the launcher's own call got, and names every other
+    place the server's key is found, or that cannot be looked at, also when the server goes."""
+    places, unplaced = deploy_key_places(receipt)
+    acknowledged, seen = getattr(args, "deploy_key_removed", False), []
+    for repository, keys, proofs in places:
+        cleanup(f"github-key:{repository}", lambda repository=repository, keys=keys, proofs=proofs:
+                take_back_deploy_key(repository, keys, proofs, acknowledged, seen),
+                repeat_if_preserved=True)
+    for entry in unplaced:
+        if not any(same_key(entry["public_key"], key) for key in seen):
+            looked = bool(entry["public_key"] and places)
+            place = ("a repository this server followed before that the receipt does not name" if looked else
+                     f"{receipt.get('repository') or 'the repository'} or another repository this server followed before")
+            print(f"[person] The server's deploy key ({fingerprint(entry['public_key'])}) may still have access to {place}, "
+                  "and the receipt does not prove that the launcher gave it, so it is left. To take it back, remove it under that "
+                  "repository's Settings → Deploy keys.")
+
+
+def left_key(key, repository, why):
+    print(f"[person] The server's deploy key ({fingerprint(key)}) has access to {repository}, and {why}, so it is left. "
+          "To take it back, remove it under the repository's Settings → Deploy keys.")
+
+
+def take_back_deploy_key(repository, keys, proofs, acknowledged, seen):
+    """False where a key is left. Adds each key found to seen."""
+    if acknowledged:
+        print(f"Not looked up, as --deploy-key-removed says that it is gone: the server's deploy key at {repository}")
+        return None
+    try:
+        found = [k for k in github_keys(repository) if any(same_key(k["key"], key) for key in keys)]
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        if proofs:
+            raise
+        print(f"[person] GitHub could not be asked about {repository}, where the server's deploy key "
+              f"({', '.join(fingerprint(key) for key in keys)}) may still have access, so it is left there: {error}")
+        return False
+    left = False
+    seen.extend(there["key"] for there in found)
+    for there in found:
+        if any(proof["id"] == there["id"] and same_key(proof["public_key"], there["key"]) for proof in proofs):
+            remove_deploy_key(repository, there["id"])
+        else:
+            left_key(there["key"], repository, "GitHub did not tell the launcher that it added it there, under this ID")
+            left = True
+    return False if left else None
+
+
+def remove_deploy_key(repository, key_id):
+    result = subprocess.run(["gh", "api", "--method", "DELETE", f"repos/{repository}/keys/{key_id}"],
                             capture_output=True, text=True, encoding="utf-8")
-    if matching_deploy_key(repository, key) is not None:
+    if any(k["id"] == key_id for k in github_keys(repository)):
         raise RuntimeError(f"GitHub deploy-key deletion failed (exit {result.returncode}); retry down")
 
 
 def add_deploy_key(repository, key, app_host):
-    """Gives a private repository the server's read-only key: "added", "exists"
-    when GitHub has it already, or "asked" when a person was asked to add it."""
+    """Gives a private repository the server's read-only key: ("added", ID GitHub answered),
+    ("exists", None) when GitHub has it already, or ("asked", None) when a person was asked to add it."""
     if shutil.which("gh"):
-        with tempfile.NamedTemporaryFile("w", suffix=".pub", delete=False) as file:
-            file.write(key + "\n")
-        try:
-            result = subprocess.run(["gh", "repo", "deploy-key", "add", file.name, "--repo", repository,
-                                     "--title", f"AI Workspace {app_host}"], capture_output=True, text=True)
-        finally:
-            os.unlink(file.name)
+        result = subprocess.run(["gh", "api", "--method", "POST", f"repos/{repository}/keys", "-f", f"title=AI Workspace {app_host}",
+                                 "-f", f"key={key}", "-F", "read_only=true"], capture_output=True, text=True, encoding="utf-8")
         if result.returncode == 0:
             print(f"Added the server's read-only deploy key to {repository}.")
-            return "added"
-        if "key is already in use" in result.stderr:
-            return "exists"
+            try:
+                key_id = json.loads(result.stdout).get("id")
+            except (ValueError, AttributeError):
+                key_id = None
+            return ("added", key_id) if isinstance(key_id, int) and not isinstance(key_id, bool) else ("lost", None)
+        if "key is already in use" in result.stdout + result.stderr:
+            return "exists", None
         print("gh could not add the deploy key; check GitHub authentication and repository administration access.", file=sys.stderr)
     print(f"\nAdd this read-only deploy key to {repository} (Settings → Deploy keys):\n\n{key}\n")
     input("Press Enter once it is added… ")
-    return "asked"
+    return "asked", None
 
 
 def status(args):
@@ -1136,14 +1264,21 @@ def teardown_steps(path, receipt, go_on=True):
     state["errors"] = {}
     save(path, receipt)
 
-    def cleanup(name, action):
+    def cleanup(name, action, repeat_if_preserved=False):
         if name in state["done"]:
             return
         try:
             result = action()
-            state["done"].append(name)
             if result is False:
-                state.setdefault("preserved", []).append(name)
+                if not repeat_if_preserved:
+                    state["done"].append(name)
+                preserved = state.setdefault("preserved", [])
+                if name not in preserved:
+                    preserved.append(name)
+            else:
+                state["done"].append(name)
+                if name in state.get("preserved", []):
+                    state["preserved"].remove(name)
             save(path, receipt)
             print(f"{'Preserved' if result is False else 'Removed or already absent'}: {name}")
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
@@ -1205,6 +1340,7 @@ def down_host(args, path, receipt):
 
     def uninstall():
         host = recorded_host(receipt)
+        discover_deploy_key(lambda: host, path, receipt, state["done"])
         script = "/root/ai-workspace-uninstall.sh"
         host.run(f"cat > {script}", stdin=(ROOT / "deploy" / "uninstall.sh").read_text(encoding="utf-8"))
         if host.run(f"bash {script}{' --purge --yes' if purge else ''} && rm -f {script}", check=False).returncode:
@@ -1219,13 +1355,8 @@ def down_host(args, path, receipt):
             find_own_records(dns, path, receipt)
             return dns.delete(receipt["dns_record_ids"], set(receipt["addresses"]))
         cleanup("dns-records", remove_records)
-    if receipt.get("deploy_key_added") or receipt.get("deploy_key_new"):
-        cleanup("github-key", lambda: None if getattr(args, "deploy_key_removed", False) else remove_deploy_key(receipt))
-    elif receipt.get("deploy_public_key"):
-        print(f"[person] The server's deploy key may still have access to {receipt['repository']}, and it is not certain that the launcher gave it. "
-              "To take it back, remove it under the repository's Settings → Deploy keys.")
-    for field in ("dns_record_ids", "dns_records_reused", "zone_id", "deploy_key_added", "deploy_key_id",
-                  "deploy_key_reused", "deploy_key_new", "deploy_public_key", "teardown", "last_error"):
+    take_back_deploy_keys(receipt, cleanup, args)
+    for field in ("dns_record_ids", "dns_records_reused", "zone_id", "deploy_keys", "teardown", "last_error"):
         receipt.pop(field, None)
     if purge:
         return archive_receipt(path, receipt)
@@ -1299,23 +1430,14 @@ def down(args):
                 server = cloud().server(receipt["server_id"])
                 if server:
                     record_network(receipt, server)
-            if receipt.get("deploy_key_added") and not receipt.get("deploy_public_key") and "github-key" not in done:
-                if receipt.get("addresses"):
-                    try:
-                        host = Host(receipt["addresses"][0], path.with_suffix(".known_hosts"), receipt.get("ssh_identity"))
-                        result = host.run("cat /etc/ai-workspace/deploy-key.pub", capture=True)
-                        receipt["deploy_public_key"] = result.stdout.strip()
-                    except (OSError, subprocess.SubprocessError):
-                        pass  # report unresolved GitHub cleanup below; still remove compute
             save(path, receipt)
 
         cleanup("resource-discovery", discover)
-        if receipt.get("deploy_key_added") or receipt.get("deploy_public_key"):
-            def remove_key():
-                if getattr(args, "deploy_key_removed", False):
-                    return  # explicit acknowledgement of manual cleanup
-                remove_deploy_key(receipt)
-            cleanup("github-key", remove_key)
+        # A receipt from before may name no key, or an installation may have moved from public to private by hand.
+        if receipt.get("addresses") and "server" not in done:
+            discover_deploy_key(lambda: Host(receipt["addresses"][0], path.with_suffix(".known_hosts"), receipt.get("ssh_identity")),
+                                path, receipt, done)
+        take_back_deploy_keys(receipt, cleanup, args)
         # Server removal must not depend on availability of DNS or GitHub.
         if receipt.get("server_id"):
             cleanup("server", lambda: cloud().remove("servers", receipt["server_id"]))

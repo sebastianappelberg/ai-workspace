@@ -3,8 +3,10 @@
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ChildProcess } from "node:child_process";
-import { running } from "./child-process.ts";
+import type { Readable } from "node:stream";
+import { running, serviceStopGraceMs, stopChild } from "./child-process.ts";
 
 // Source files reachable through relative imports from an entry point. The
 // development launcher restarts a service only when one of these changes.
@@ -25,7 +27,7 @@ export const graphPaths = (root: string, entry: string) =>
     relative(root, file).split(sep).join("/"),
   );
 
-export { running, stopChild, drainChild } from "./child-process.ts";
+export { running, stopChild, drainChild, waitExit } from "./child-process.ts";
 
 /** Retry unexpected service exits without overlapping children or spinning on bad code. */
 export function superviseService(
@@ -90,6 +92,177 @@ export function superviseService(
     return current;
   };
   return { start, cancel };
+}
+
+/** What a launcher tells the one that started it after an update. */
+export type SuccessorMessage =
+  { type: "launcher-service"; pid: number } | { type: "launcher-ready" };
+/**
+ * The descriptor a successor launcher gets from the one that started it, and
+ * passes to each service it starts. Every process that holds it was started
+ * with it, so it closes on the other side only once all of them are gone,
+ * whether or not they were reported.
+ */
+export const handOverFd = 4;
+
+/**
+ * Which process has this ID: its start time, so that a later one given the same
+ * ID is not taken for it; "gone"; or "unknown" without /proc, as on macOS.
+ */
+function processAt(pid: number) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+  }
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      process.platform === "linux"
+      ? "gone"
+      : "unknown";
+  }
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  // One that nobody has reaped, as in a container without an init, is over.
+  return fields[0] === "Z" ? "gone" : `started ${fields[19]}`;
+}
+/** Ends a reported service whose launcher is gone, unless it ends first. */
+async function endOrphan(
+  pid: number,
+  started: string,
+  graceMs: number,
+  allGone: Promise<void>,
+) {
+  // A process that took its ID since is somebody else's, and so is its group.
+  const alive = () => {
+    const now = processAt(pid);
+    return now !== "gone" && (now === started || started === "unknown");
+  };
+  if (!alive() && processAt(pid) !== "gone") return;
+  const signal = (target: number, name: NodeJS.Signals) => {
+    try {
+      process.kill(target, name);
+    } catch {
+      // Whether all are gone decides.
+    }
+  };
+  let over = false;
+  void allGone.then(() => (over = true));
+  const gone = async (ms: number) => {
+    for (const end = Date.now() + ms; !over && alive(); await delay(50))
+      if (Date.now() >= end) return false;
+    return true;
+  };
+  if (alive()) signal(pid, "SIGTERM");
+  await gone(graceMs);
+  // Each service leads a process group (killChild), with clients of its own.
+  // Its ID is the leader's: while the leader is gone, no other group has it.
+  if (alive() || processAt(pid) === "gone")
+    signal(process.platform === "win32" ? pid : -pid, "SIGKILL");
+  if (alive()) signal(pid, "SIGKILL");
+}
+
+/**
+ * Watches a successor launcher, started with an IPC channel and a pipe at
+ * handOverFd, while the one that started it is still responsible: until it
+ * says that its services are ready, or cannot any more.
+ */
+export function followSuccessor(
+  successor: ChildProcess,
+  // Well above what a start may take by itself, so it ends only a stuck one.
+  { limitMs = 20 * 60_000, graceMs = serviceStopGraceMs } = {},
+) {
+  // Each with who it is, read while it surely runs: it has just told so.
+  const services = new Map<number, string>();
+  // Gone, with every message it sent read: its channel is closed too. (Its
+  // close waits for the hand-over pipe, which its services hold as well.)
+  const closed = new Promise<void>((done) => {
+    let exited = false;
+    const check = () => {
+      if (exited && !successor.connected) done();
+    };
+    successor.once("exit", () => {
+      exited = true;
+      check();
+    });
+    successor.once("disconnect", check);
+    successor.once("error", () => {
+      if (!successor.pid) done();
+    });
+  });
+  // The successor and every service it started, reported or not, are gone.
+  const pipe = successor.stdio[handOverFd] as Readable | null | undefined;
+  if (!pipe) throw new Error("The updated launcher has no hand-over pipe.");
+  const allGone = new Promise<void>((done) => {
+    pipe.once("close", () => done());
+    pipe.on("error", () => {});
+    pipe.resume();
+  });
+  const ready = new Promise<void>((done, reject) => {
+    const limit = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `The updated launcher did not have its services ready within ${limitMs / 60_000} minutes.`,
+          ),
+        ),
+      limitMs,
+    );
+    successor.on("message", (message: SuccessorMessage) => {
+      if (message.type === "launcher-service")
+        services.set(message.pid, processAt(message.pid));
+      else if (message.type === "launcher-ready") {
+        clearTimeout(limit);
+        done();
+      }
+    });
+    successor.once("error", (error) => {
+      if (!successor.pid) reject(error);
+    });
+    void closed.then(() => {
+      clearTimeout(limit);
+      reject(
+        new Error(
+          `The updated launcher stopped (${successor.signalCode ?? `exit code ${successor.exitCode}`}) before its services were ready. The terminal that runs the workbench shows why.`,
+        ),
+      );
+    });
+  });
+  return {
+    ready,
+    /** Lets its services serve: from now on, it answers for itself. */
+    commit() {
+      pipe.destroy();
+      if (successor.connected)
+        successor.send({ type: "launcher-go" }, undefined, {}, () => {
+          if (successor.connected) successor.disconnect();
+        });
+    },
+    /** Stops it with its services, and fails if any of them may still run. */
+    async end() {
+      // It stops its services first, which may take it as long as them.
+      await stopChild(successor, { graceMs: 2 * graceMs });
+      await closed;
+      // Its services stop by themselves once its channel is gone; those it
+      // reported are made to.
+      const deadline = Date.now() + graceMs + 10_000;
+      await Promise.all(
+        [...services].map(([pid, started]) =>
+          endOrphan(pid, started, graceMs, allGone),
+        ),
+      );
+      const late = await Promise.race([
+        allGone.then(() => false),
+        delay(Math.max(0, deadline - Date.now()), true, { ref: false }),
+      ]);
+      if (late)
+        throw new Error(
+          "A service the updated launcher started still runs, so the version from before cannot start beside it. Stop the workbench's remaining node processes, then start it again.",
+        );
+    },
+  };
 }
 
 /** Compares Git remotes regardless of protocol, credentials, case and `.git`. */
@@ -253,12 +426,12 @@ export function hostUpdatePlan(c: HostCheckout): HostUpdatePlan {
   if (c.head === c.remote) return { action: "current" };
   // Data migrated by newer code refuses older code, so nothing goes back.
   if (c.ahead)
-    return c.releases
-      ? {
-          action: "wait",
-          reason: `The running revision ${running} is newer than the latest release, ${c.release}, and updates never go back. The workbench waits for a release that contains it. In a fork with its own commits, that is a release you tag there; or follow main in Settings → System.`,
-        }
-      : { action: "current" };
+    return {
+      action: "wait",
+      reason: c.releases
+        ? `The running revision ${running} is newer than the latest release, ${c.release}, and updates never go back. The workbench waits for a release that contains it. In a fork with its own commits, that is a release you tag there; or follow main in Settings → System.`
+        : `main is at ${c.remote.slice(0, 7)}, which does not contain the running revision ${running}, and updates never go back. The workbench waits until main contains it. This follows commits made in this checkout and not pushed, a rewritten main, or a move to another repository.`,
+    };
   // A checkout of a tag has no branch, and moves to the next tag as it is.
   if (c.branch !== "main" && !(c.releases && !c.branch))
     return {

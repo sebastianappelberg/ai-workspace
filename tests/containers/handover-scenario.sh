@@ -12,7 +12,7 @@ source /update-host.sh
 for user in workspace-worker workspace-runner caddy; do useradd --system "$user"; done
 mkdir -p /var/lib/workspace-{worker,executions,repositories} /var/lib/caddy /etc/ai-workspace
 printf 'WORKER_TOKEN=x\nAPP_ORIGIN=https://work.example.com\n' > /etc/ai-workspace/app.env
-echo 'WORKER_TOKEN=x' > /etc/ai-workspace/worker.env
+printf 'WORKER_TOKEN=x\nEXECUTION_DIR=/var/lib/workspace-executions/workbench\n' | tee /state/worker.env > /etc/ai-workspace/worker.env
 
 # What the installer from before left. This image has its own Node.js, which a
 # host does not.
@@ -121,7 +121,7 @@ runs_on /opt/ai-workspace/bin/node
 grep -q '^Environment=PATH=/opt/ai-workspace/bin:' /etc/systemd/system/ai-workspace-worker.service || fail 'the worker does not find its gh'
 legacy_untouched 'after the hand-over'
 # The gateway protects itself from here on, without a change to worker.env.
-[[ $(peers) == Environment=WORKER_PEERS=172.16.0.0/12 && $(cat /etc/ai-workspace/worker.env) == WORKER_TOKEN=x ]] || fail 'the worker does not get its peers'
+{ [[ $(peers) == Environment=WORKER_PEERS=172.16.0.0/12 ]] && cmp -s /state/worker.env /etc/ai-workspace/worker.env; } || fail 'the worker does not get its peers'
 known || fail 'the installation is not recognised after the hand-over'
 
 # From now on, whatever the owner puts where the tools used to be is theirs.

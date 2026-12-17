@@ -33,3 +33,9 @@ process.channel?.unref();
 process.on("message", (message) => {
   if (message === "stop") stop();
 });
+// It never outlives the launcher that started it.
+process.on("disconnect", stop);
+if (process.send && !process.connected) stop();
+// The local launcher waits for this before an update counts as installed.
+if (process.connected)
+  process.send!({ type: "service-started" }, undefined, {}, () => {});

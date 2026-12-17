@@ -175,9 +175,12 @@ test("the host follows origin/main only from a clean main checkout it can fast-f
     action: "current",
   });
   // Local commits that are not on origin/main are the owner's to push.
-  assert.deepEqual(hostUpdatePlan(checkout({ behind: false, ahead: true })), {
-    action: "current",
-  });
+  const ahead = hostUpdatePlan(checkout({ behind: false, ahead: true }));
+  assert.equal(ahead.action, "wait");
+  assert.match(
+    (ahead as any).reason,
+    /main is at bbbbbbb, which does not contain the running revision aaaaaaa/,
+  );
   assert.match(
     (hostUpdatePlan(checkout({ branch: "feature" })) as any).reason,
     /on feature, not main/,

@@ -301,6 +301,15 @@ quiet 'a failed manual release'
 rm /origin/UNHEALTHY; commit fixed > /dev/null; git -C /origin tag v1.13.0
 update || fail 'a release after the failed one'
 [[ $(notice) == "available "*" Workbench v1.13.0 is available."* ]] || fail "after a failure: $(notice)"
+# Withdrawn, the latest is again the one that failed: neither is offered, and it
+# is said once why nothing is.
+git -C /origin tag -d v1.13.0 > /dev/null
+update || fail 'back to the release that failed'
+[[ $(notice) == "waiting ${n2:0:7} The latest release, v1.12.0, failed to install before, "*'waits for a newer one. Update now '*' tries it again.' ]] || fail "failed before: $(notice)"
+cp /var/lib/ai-workspace/host-update.json /state/said
+update || fail 'again with the release that failed'
+cmp -s /var/lib/ai-workspace/host-update.json /state/said || fail 'the timer repeated the notice'
+git -C /origin tag v1.13.0 HEAD
 git -C /origin tag -d v1.13.0 > /dev/null; git -C /origin tag -d v1.12.0 > /dev/null
 update || fail 'a withdrawn release'
 [[ $(notice) == "current ${n2:0:7} Already up to date: v1.11.0 is the latest release." ]] || fail "withdrawn: $(notice)"

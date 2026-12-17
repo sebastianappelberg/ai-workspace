@@ -539,15 +539,20 @@ class ResilientLaunchTests(unittest.TestCase):
             cloud.remove("servers", 9)
         self.assertEqual(api.call_count, 1)
 
-    def test_github_key_matched_by_public_key_not_title(self):
-        receipt = self.legacy(repository="git@github.com:owner/repo.git", deploy_public_key="ssh-ed25519 AAAAmine owner")
+    def test_github_key_matched_by_its_recorded_id_and_public_key_not_title(self):
+        proof = {"repository": "owner/repo", "public_key": "ssh-ed25519 AAAAmine owner", "id": 2}
         keys = [{"id": 1, "title": "AI Workspace work.example.com", "key": "ssh-ed25519 AAAAother"},
                 {"id": 2, "title": "anything", "key": "ssh-ed25519 AAAAmine changed-comment"}]
-        with patch.object(launch, "github_keys", return_value=keys), \
-                patch.object(launch, "matching_deploy_key", return_value=None), \
+        with patch.object(launch, "github_keys", side_effect=[keys, keys[:1]]), \
                 patch.object(launch.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
-            launch.remove_deploy_key(receipt)
-        self.assertTrue(run.call_args.args[0][-1].endswith("/keys/2"))
+            self.assertIsNone(launch.take_back_deploy_key("owner/repo", [proof["public_key"]], [proof], False, []))
+        self.assertEqual(run.call_args.args[0][:4], ["gh", "api", "--method", "DELETE"])
+        self.assertTrue(run.call_args.args[0][-1].endswith("owner/repo/keys/2"))
+        # Under its ID there is another key now: neither is deleted.
+        for other in ({**keys[1], "key": "ssh-ed25519 AAAAsomeone-else"}, {**keys[1], "id": 3}):
+            with patch.object(launch, "github_keys", return_value=[keys[0], other]), \
+                    patch.object(launch.subprocess, "run", side_effect=AssertionError("deleted")), contextlib.redirect_stdout(io.StringIO()):
+                launch.take_back_deploy_key("owner/repo", [proof["public_key"]], [proof], False, [])
 
     def test_provider_errors_do_not_echo_secrets_and_get_retries(self):
         error = urllib.error.HTTPError("https://provider/resource", 503, "unavailable", {},
@@ -591,14 +596,34 @@ class ResilientLaunchTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
         self.assertFalse(self.path.with_suffix(".removed.json").exists())
 
+    def test_a_receipt_from_before_proves_nothing_and_names_the_key(self):
+        # It does not say which repository its facts were about, nor whether GitHub or a person added the key.
+        # Its key is looked for at the receipt's repository, and named where it is found, or as possibly elsewhere.
+        mine = launch.fingerprint("ssh-ed25519 AAAAmine")
+        for facts, there in itertools.product(({"deploy_key_added": True, "deploy_key_id": 2}, {"deploy_key_new": True},
+                                               {"deploy_key_reused": True}), (True, False)):
+            with self.subTest(**facts, there=there):
+                self.setUp()
+                self.legacy(repository="git@github.com:owner/repo.git", deploy_public_key="ssh-ed25519 AAAAmine", **facts)
+                out = io.StringIO()
+                keys = [{"id": 2, "key": "ssh-ed25519 AAAAmine"}] if there else []
+                with self.patch_launch(), patch.object(launch, "github_keys", return_value=keys) as listed, \
+                        patch.object(launch, "remove_deploy_key", side_effect=AssertionError("deleted")), contextlib.redirect_stdout(out):
+                    launch.down(self.down_args())
+                listed.assert_called_with("owner/repo")
+                self.assertIn(f"[person] The server's deploy key ({mine}) has access to owner/repo" if there else
+                              f"[person] The server's deploy key ({mine}) may still have access to a repository this server followed before",
+                              out.getvalue())
+                self.assertTrue(self.path.with_suffix(".removed.json").exists())
+
     def test_github_failure_does_not_leave_compute_running(self):
-        self.legacy(deploy_key_added=True, deploy_public_key="ssh-ed25519 AAAAmine")
+        self.legacy(deploy_keys=[{"repository": "owner/repo", "public_key": "ssh-ed25519 AAAAmine", "id": 5}])
         with self.patch_launch(), patch.object(launch, "github_keys", side_effect=RuntimeError("gh unavailable")):
             with self.assertRaisesRegex(RuntimeError, "github-key"):
                 launch.down(self.down_args())
             receipt = launch.load_receipt(self.path)
             self.assertIn("server", receipt["teardown"]["done"])
-            self.assertNotIn("github-key", receipt["teardown"]["done"])
+            self.assertFalse([step for step in receipt["teardown"]["done"] if step.startswith("github-key")])
             with patch.object(launch, "github_keys") as keys:
                 launch.down(self.down_args(deploy_key_removed=True))
                 keys.assert_not_called()
@@ -623,20 +648,20 @@ class ResilientLaunchTests(unittest.TestCase):
                         launch.request("GET", "https://provider/resource", "fixture", missing_ok=True)
             self.assertEqual(urlopen.call_count, 1)
 
-    def test_legacy_private_receipt_recovers_exact_key_before_server_deletion(self):
+    def test_legacy_private_receipt_names_the_exact_key_it_reads_before_server_deletion(self):
         self.legacy(deploy_key_added=True, repository="git@github.com:owner/repo.git")
-        events = []
+        events, out = [], io.StringIO()
         def run(command, **kwargs):
             events.append("key-read")
             return SimpleNamespace(stdout="ssh-ed25519 AAAAmine old-comment\n")
         self.host.run.side_effect = run
         self.cloud.remove.side_effect = lambda *args: events.append("remove:" + args[0])
-        with self.patch_launch(), patch.object(launch, "remove_deploy_key") as remove:
+        with self.patch_launch(), patch.object(launch, "remove_deploy_key") as remove, contextlib.redirect_stdout(out), \
+                patch.object(launch, "github_keys", return_value=[{"id": 2, "key": "ssh-ed25519 AAAAmine"}]):
             launch.down(self.down_args())
-        receipt = launch.load_receipt(self.path.with_suffix(".removed.json"))
-        self.assertEqual(receipt["deploy_public_key"], "ssh-ed25519 AAAAmine old-comment")
+        self.assertIn(f"({launch.fingerprint('ssh-ed25519 AAAAmine')}) has access to owner/repo", out.getvalue())
         self.assertLess(events.index("key-read"), events.index("remove:servers"))
-        remove.assert_called_once()
+        remove.assert_not_called()
 
     def test_manual_deploy_key_with_unusable_gh_completes_install_and_retry(self):
         key = "ssh-ed25519 AAAAserver-public-key server"
@@ -651,9 +676,8 @@ class ResilientLaunchTests(unittest.TestCase):
             launch.up(self.args)
         receipt = launch.load_receipt(self.path)
         self.assertTrue(receipt["installed"])
-        self.assertTrue(receipt["deploy_key_added"])
-        self.assertEqual(receipt["deploy_public_key"], key)
-        self.assertNotIn("deploy_key_id", receipt)
+        # A person added it, though the key was made just now: `down` leaves it.
+        self.assertEqual(receipt["deploy_keys"], [{"repository": "owner/repo", "public_key": key, "answer": "asked"}])
         self.assertEqual(prompt.call_count, 1)
         self.assertEqual(sum(call.args[0].startswith("read -r") for call in self.host.run.call_args_list), 2)
         self.cloud.create_server.assert_called_once()
@@ -2854,8 +2878,8 @@ grep() {{ if [[ $1 == -vxF ]]; then echo half; return {status}; fi; command grep
 
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Installer runs on a Linux host")
-class OwnersCaddyTests(InstallerHost):
-    """The real installer, updater, backup, restore and uninstaller on one fake host, beside a Caddy that is somebody else's."""
+class InstalledHost(InstallerHost):
+    """The real installer, updater, backup, restore and uninstaller on one fake host, beside a Caddy that can be somebody else's."""
 
     HOST = FrontDoorTests.HOST.split("# What the updater of the version that runs leaves")[0].replace(
         "            stop|disable)", '            kill) command rm -f "$FIXTURE_ROOT/run/ai-workspace-worker" ;;\n            stop|disable)').replace("PROXY", ":") + """
@@ -2962,6 +2986,11 @@ docker() {
 
     def current(self):
         return (self.root / "opt/ai-workspace/current/.revision").read_text().strip()
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Installer runs on a Linux host")
+class OwnersCaddyTests(InstalledHost):
+    """Nothing the scripts do changes a Caddy that is somebody else's."""
 
     def test_the_fixture_runs_the_real_scripts(self):
         """A host with the workbench's own Caddy goes through all of them, and the purge takes what was added."""
@@ -3238,6 +3267,249 @@ TOOL() {
         return changed, done
 
 
+# Docker with containers and volumes as files, which hold their state and labels.
+# It answers as Docker does: an absent label is empty, and a volume in use stays.
+FAKE_DOCKER = r"""
+import json, os, re, shutil, sys
+from pathlib import Path
+root = Path(os.environ["FIXTURE_ROOT"])
+arguments = sys.argv[1:]
+with open(root / "docker-calls", "a+") as log:
+    log.write(" ".join(arguments) + "\n")
+    log.seek(0)
+    if len(log.readlines()) == int(os.environ.get("DOCKER_FAILS_AT") or 0):
+        sys.exit("fixture: Docker does not answer")
+if arguments[0] in ("ps", "stop", "rm"):
+    arguments = ["container", *(["ls"] if arguments[0] == "ps" else arguments[:1]), *arguments[1:]]
+kind, verb, *rest = arguments
+folder = root / "docker" / kind
+data = lambda name: root / "var/lib/docker/volumes" / name / "_data"
+options = {"--format": "", "--filter": [], "--label": []}
+names, every, quiet = [], False, False
+while rest:
+    word = rest.pop(0)
+    option, found, value = word.partition("=")
+    if option in ("--format", "--filter", "--label", "--time"):
+        value = value if found else rest.pop(0)
+        if option in ("--filter", "--label"): options[option].append(value)
+        else: options[option] = value
+    elif word.startswith("-"): every, quiet = every or word in ("--all", "-aq"), quiet or word in ("--quiet", "-q", "-aq")
+    else: names.append(word)
+read = lambda name: json.loads((folder / name).read_text())
+if verb == "ls":
+    for name in sorted(path.name for path in folder.iterdir()):
+        state = read(name)
+        if kind == "container" and not state["running"] and not every: continue
+        if any(not re.search(value.partition("=")[2].replace("^/", "^"), name) for value in options["--filter"]): continue
+        print(re.sub(r"{{(?:\.(Names?|ID)|\.Label \"([^\"]+)\")}}", lambda m: name if m[1] else state["labels"].get(m[2], ""),
+                     "{{.Name}}" if quiet or not options["--format"] else options["--format"]))
+elif verb == "inspect":
+    print(json.dumps([{"Name": name, "Mountpoint": f"/var/lib/docker/volumes/{name}/_data", "Labels": read(name)["labels"] or None} for name in names]))
+elif verb == "create":
+    if not (folder / names[0]).exists():
+        data(names[0]).mkdir(parents=True, exist_ok=True)
+        (folder / names[0]).write_text(json.dumps({"labels": dict(label.split("=", 1) for label in options["--label"])}))
+elif verb == "stop":
+    for name in names: (folder / name).write_text(json.dumps({**read(name), "running": False}))
+elif verb == "rm":
+    for name in names:
+        if kind == "container" and read(name)["running"]: sys.exit(f"{name} is running")
+        if kind == "volume": shutil.rmtree(data(name).parent)
+        (folder / name).unlink()
+"""
+
+
+class SharedDockerTests(InstalledHost):
+    """Backups and restores where another workbench, such as a local one, uses the same Docker."""
+
+    # Only what these scripts ask of containers and volumes; the rest as the installed host has it.
+    DOCKER = """
+eval "installed_$(declare -f docker)"
+docker() {
+    case "$1 $2" in
+        'container '*|'volume '*|'ps '*|'stop '*|'rm '*) FIXTURE_ROOT=$FIXTURE_ROOT DOCKER_FAILS_AT=${DOCKER_FAILS_AT:-} command python3 "$FIXTURE_ROOT/docker.py" "$@" ;;
+        *) installed_docker "$@" ;;
+    esac
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.ok(self.install())
+        self.put("docker.py", FAKE_DOCKER)
+        whole = hashlib.sha256(f"{self.root}/var/lib/workspace-executions/workbench".encode()).hexdigest()
+        self.ids = {"ours": whole, "theirs": hashlib.sha256(b"/home/somebody/.local/workbench-runtime").hexdigest()}
+        for kind in ("container", "volume"):
+            (self.root / "docker" / kind).mkdir(parents=True)
+        for whose, whole in self.ids.items():
+            # Every kind there is, with the labels the worker gives it.
+            for kind, name, labels in (
+                ("container", "runtime", {"session": "s", "installation": whole[:12]}), ("container", "exec", {"worker": whole[:16]}),
+                ("container", "template-builder", {"engine-template": whole[:12]}), ("container", "engine-copy", {"engine-copy": whole[:12]}),
+                ("volume", "data", {"session": "s", "installation": whole[:12]}), ("volume", "cache", {"cache": "p", "installation": whole[:12]}),
+                # As before 2026-12-16, when these had their own label only.
+                ("volume", "engine-template", {"engine-template": whole[:12]}), ("volume", "engine-spare", {"engine-spare": whole[:12]})):
+                self.resource(kind, f"workbench-{whose}-{name}", **labels)
+        # Nobody can tell whose these are; the last two are nobody's business.
+        self.resource("volume", "workbench-old-data")
+        self.resource("volume", "workbench-old-cache", cache="p")
+        self.resource("container", "workbench-old-postgres", session="s")
+        self.resource("volume", "shop")
+        self.resource("container", "shop")
+
+    def resource(self, kind, name, **labels):
+        state = {"labels": {f"workbench.{label}": value for label, value in labels.items()}, **({"running": True} if kind == "container" else {})}
+        self.put(f"docker/{kind}/{name}", json.dumps(state))
+        if kind == "volume":
+            self.put(f"var/lib/docker/volumes/{name}/_data/file", name)
+
+    def run_script(self, name, *options, fails_at="", stubs=""):
+        (self.root / "docker-calls").unlink(missing_ok=True)
+        return super().run_script(name, *options, stubs=self.DOCKER + f"DOCKER_FAILS_AT={fails_at}\n" + stubs)
+
+    def stopped_any(self):
+        calls = self.root / "calls"
+        return [call for call in (calls.read_text().splitlines() if calls.exists() else []) if " stop" in call]
+
+    def units(self):
+        return {path.name for path in (self.root / "run").iterdir()}
+
+    def running(self):
+        return {path.name for path in (self.root / "docker/container").iterdir() if json.loads(path.read_text())["running"]}
+
+    def volume_data(self):
+        return {path.parent.parent.name: path.read_text() for path in (self.root / "var/lib/docker/volumes").glob("*/_data/file")}
+
+    def archived(self, backup):
+        listing = subprocess.run(["tar", "-tzf", str(backup)], capture_output=True, text=True, check=True).stdout
+        return set(re.findall(r"^var/lib/docker/volumes/([^/]+)/_data/file$", listing, re.M))
+
+    OURS = {f"workbench-ours-{name}" for name in ("data", "cache", "engine-template", "engine-spare")}
+    THEIR_DATA = {f"workbench-theirs-{name}" for name in ("data", "cache", "engine-template", "engine-spare")}
+    UNLABELLED = {"workbench-old-data", "workbench-old-cache"}
+    THEIR_CONTAINERS = {f"workbench-theirs-{name}" for name in ("runtime", "exec", "template-builder", "engine-copy")} | {"shop"}
+
+    def test_a_backup_takes_this_installations_and_what_has_no_label_and_names_the_rest(self):
+        backup = self.root / "backup.tar.gz"
+        output = self.ok(self.run_script("backup.sh", str(backup)))
+        self.assertEqual(self.archived(backup), self.OURS | self.UNLABELLED)
+        self.assertEqual(self.running(), self.THEIR_CONTAINERS)
+        said = {line.split(":")[0].split(",")[0]: set(line.split(": ", 1)[1].split()) for line in output.splitlines() if "workbench-" in line}
+        self.assertEqual(said["Still running"], self.THEIR_CONTAINERS - {"shop"})
+        self.assertEqual(said["NOT included"], self.THEIR_DATA)
+        self.assertEqual(said["Included without a label that says whose they are"], self.UNLABELLED)
+
+    def test_a_listing_that_fails_ends_it_and_is_never_none(self):
+        backup = self.root / "backup.tar.gz"
+        for script, options in (("backup.sh", (str(backup),)), ("restore.sh", (str(self.root / "good.tar.gz"), "--replace-data"))):
+            if script == "restore.sh":
+                self.ok(self.run_script("backup.sh", str(self.root / "good.tar.gz")))
+            saved = self.root.with_name(self.root.name + "-saved")
+            subprocess.run(["cp", "-a", str(self.root), str(saved)], check=True)
+            for unit in ("ai-workspace", "ai-workspace-worker", "ai-workspace-runner"):
+                (self.root / "run" / unit).touch()
+            units, everything = self.units(), self.running()
+            self.addCleanup(shutil.rmtree, saved, ignore_errors=True)
+            fails_at = 0
+            while True:
+                fails_at += 1
+                result = self.run_script(script, *options, fails_at=fails_at)
+                calls = (self.root / "docker-calls").read_text().splitlines()
+                if len(calls) < fails_at:
+                    self.ok(result)
+                    break
+                failed = calls[fails_at - 1]
+                if " ls " in failed:
+                    with self.subTest(script, failed=failed, call=fails_at):
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("No answer from: docker", result.stderr)
+                        if script == "backup.sh":
+                            self.assertFalse(backup.exists())
+                        self.assertEqual(list(self.root.glob("etc/ai-workspace.before-restore-*")), [], "Nothing was moved yet")
+                        if script == "backup.sh":  # Whichever listing it was, everything runs as before.
+                            self.assertEqual(self.units(), units)
+                            self.assertEqual(self.running(), everything)
+                            self.assertFalse([call for call in self.stopped_any() if "docker" in call])
+                        elif fails_at == 1:
+                            self.assertFalse(self.stopped_any(), "Nothing was stopped yet")
+                shutil.rmtree(self.root)
+                subprocess.run(["cp", "-a", str(saved), str(self.root)], check=True)
+            shutil.rmtree(saved)
+            self.assertGreater(fails_at, 3)
+
+    def test_without_its_own_id_nothing_is_stopped_and_the_token_is_not_shown(self):
+        worker = self.root / "etc/ai-workspace/worker.env"
+        worker.write_text("".join(line for line in worker.read_text().splitlines(True) if not line.startswith("EXECUTION_DIR=")))
+        token = re.search("WORKER_TOKEN=(.+)", worker.read_text())[1]
+        result = self.run_script("backup.sh", str(self.root / "backup.tar.gz"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no EXECUTION_DIR=", result.stderr)
+        self.assertNotIn(token, result.stdout + result.stderr)
+        self.assertFalse(self.stopped_any())
+
+    def changed_since(self):
+        """Everybody's data went on after the backup."""
+        for name in self.volume_data():
+            self.put(f"var/lib/docker/volumes/{name}/_data/file", "newer")
+        for path in (self.root / "docker/container").iterdir():
+            path.write_text(json.dumps({**json.loads(path.read_text()), "running": True}))
+
+    def restored(self, backup):
+        output = self.ok(self.run_script("restore.sh", str(backup), "--replace-data"))
+        data = self.volume_data()
+        for name in self.OURS | self.UNLABELLED:
+            self.assertEqual(data.get(name), name)
+        for name in self.THEIR_DATA:
+            self.assertEqual(data.get(name), "newer", "Another workbench's goes on with its own")
+        self.assertEqual({path.name for path in (self.root / "docker/container").iterdir()}, self.THEIR_CONTAINERS)
+        self.assertEqual(self.running(), self.THEIR_CONTAINERS)
+        labels = json.loads((self.root / "docker/volume/workbench-ours-data").read_text())["labels"]
+        self.assertEqual(labels, {"workbench.session": "s", "workbench.installation": self.ids["ours"][:12]})
+        return output
+
+    def test_a_restore_replaces_only_this_installations(self):
+        backup = self.root / "backup.tar.gz"
+        self.ok(self.run_script("backup.sh", str(backup)))
+        self.changed_since()
+        self.assertNotIn("Not restored", self.restored(backup))
+        # A second one, as after one that stopped halfway.
+        self.changed_since()
+        for path in (*self.root.glob("*/*.before-restore-*"), *self.root.glob("var/lib/*.before-restore-*")):
+            shutil.rmtree(path)
+        self.restored(backup)
+
+    def test_a_backup_from_before_restores_and_leaves_another_workbenchs_data_alone(self):
+        """ad67f30 took every workbench-* volume, so its backups can hold somebody else's as well."""
+        before = self.root / "before"
+        before.mkdir()
+        for name in ("lib.sh", "checkpoint.sh", "backup.sh"):
+            found = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent.parent), "show", f"ad67f30:deploy/{name}"], capture_output=True, text=True)
+            if found.returncode:
+                self.skipTest("This clone does not have ad67f30")
+            text = self.here(found.stdout).replace("-C / ", f"-C {self.root} ")
+            (before / name).write_text(text.replace("$EUID == 0 && ", "").replace("$EUID == 0", "0 == 0"))
+            (before / name).chmod(0o755)
+        backup = self.root / "backup.tar.gz"
+        self.ok(self.bash(before / "backup.sh", str(backup), stubs=self.DOCKER))
+        self.assertEqual(self.archived(backup), self.OURS | self.UNLABELLED | self.THEIR_DATA)
+        self.changed_since()
+        output = self.restored(backup)
+        self.assertEqual({line.rsplit(" ", 1)[1] for line in output.splitlines() if line.startswith("Not restored")}, self.THEIR_DATA)
+        # Where that workbench is not, all of the backup comes back, as before.
+        for path in (*self.root.glob("*/*.before-restore-*"), *self.root.glob("var/lib/*.before-restore-*"), self.root / "docker", self.root / "var/lib/docker"):
+            shutil.rmtree(path)
+        for kind in ("container", "volume"):
+            (self.root / "docker" / kind).mkdir(parents=True)
+        self.ok(self.run_script("restore.sh", str(backup), "--replace-data"))
+        self.assertEqual(self.volume_data(), {name: name for name in self.OURS | self.UNLABELLED | self.THEIR_DATA})
+
+    def test_the_labels_are_the_ones_the_uninstaller_goes_by(self):
+        deploy = Path(__file__).resolve().parent.parent / "deploy"
+        [line] = re.findall(r"for label in (installation .+); do", (deploy / "lib.sh").read_text())
+        [other] = re.findall(r'for label in ("installation=.+); do', (deploy / "uninstall.sh").read_text())
+        self.assertEqual(line.split(), re.findall(r'"([a-z-]+)=', other))
+
+
 class SharedFunctionTests(unittest.TestCase):
     def test_the_copies_in_the_scripts_that_run_alone_are_the_same(self):
         deploy = Path(__file__).resolve().parent.parent / "deploy"
@@ -3324,7 +3596,7 @@ id() { return 1; }
     def workbench(self, root, front, name):
         deploy = Path(__file__).resolve().parent.parent / "deploy"
         shutil.copytree(deploy, root / "opt/ai-workspace/current/deploy")
-        self.put(root, {"etc/ai-workspace/caddy.env": front, "etc/ai-workspace/app.env": name, "var/lib/ai-workspace/backing-volumes.json": "[]",
+        self.put(root, {"etc/ai-workspace/caddy.env": front, "etc/ai-workspace/app.env": name, "etc/ai-workspace/worker.env": f"WORKER_TOKEN={name}\nEXECUTION_DIR=/var/lib/workspace-executions/workbench\n", "var/lib/ai-workspace/backing-volumes.json": "[]",
                         **{f"var/lib/{folder}/name": name for folder in ("workspace-worker", "workspace-runner", "workspace-executions", "workspace-repositories")}})
 
     def prepare(self, here, there, caddy):
@@ -3394,7 +3666,9 @@ id() { return 1; }
                 for path, text in self.THEIRS.items():
                     self.assertEqual(self.read(path), "there" if both else text)
                 [aside] = (self.host / "etc").glob("ai-workspace.before-restore-*")
-                self.assertEqual({path.name: path.read_text() for path in aside.iterdir()}, {"app.env": "here", "caddy.env": here})
+                self.assertEqual({path.name: path.read_text() for path in aside.iterdir()}, {
+                    "app.env": "here", "caddy.env": here, "worker.env": "WORKER_TOKEN=here\nEXECUTION_DIR=/var/lib/workspace-executions/workbench\n"})
+                self.assertIn("WORKER_TOKEN=there", self.read("etc/ai-workspace/worker.env"))
                 if not both:
                     self.assertEqual((self.host / "etc/ai-workspace/caddy.env").stat().st_mode & 0o777, 0o600)
 
@@ -3408,8 +3682,7 @@ id() { return 1; }
             if len(calls) < fail_at:
                 break
             self.theirs(f"failed: {calls[fail_at - 1]}")
-            if not calls[fail_at - 1].startswith("docker ps"):  # With no list, no container of a session is removed.
-                self.assertNotEqual(result.returncode, 0, calls[fail_at - 1])
+            self.assertNotEqual(result.returncode, 0, calls[fail_at - 1])
             # Again, as after a pause in which the first one's copies were put away.
             for copy in self.host.glob("*/*.before-restore-*"), self.host.glob("var/lib/*.before-restore-*"):
                 for path in list(copy):
@@ -3875,11 +4148,15 @@ class FakeExistingHost:
     def __init__(self):
         self.machine, self.status, self.calls, self.files = "machine-1", {}, [], set()
         self.caddy_env = None
+        self.deploy_key = "ssh-ed25519 AAAAhost ai-workspace"
         self.fails = lambda call: False
 
     def __call__(self, target, identity=None):
         self.target = target
         return self
+
+    def wait(self):
+        pass
 
     def connect(self):
         if self.fails("connect"):
@@ -3899,7 +4176,16 @@ class FakeExistingHost:
         if "setup-code" in command:
             output = "ABCD-EFGH\n"
         if command == "bash -s -- deploy-key":
-            output = "ssh-ed25519 AAAAhost ai-workspace\n"
+            output = self.deploy_key + "\n"
+            self.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+        if command == "cat /etc/ai-workspace/deploy-key.pub" and not code:
+            if "/etc/ai-workspace/deploy-key.pub" in self.files:
+                output = self.deploy_key + "\n"
+            else:
+                code = 1
+        if "ai-workspace-uninstall.sh --purge" in command and not code:
+            self.files.discard("/etc/ai-workspace/deploy-key")
+            self.files.discard("/etc/ai-workspace/deploy-key.pub")
         if "caddy.env; then" in command and not code:
             output = front_door_answer(command, self.caddy_env)
         if "/api/front-door" in command:
@@ -3912,6 +4198,420 @@ class FakeExistingHost:
         return [command for command, _ in self.calls if part in command]
 
 
+class DeployKeyProofTests(unittest.TestCase):
+    """`down` deletes a deploy key only under the ID that GitHub's answer to the launcher's own call gave, in that
+    repository, while it is still that key; it names every other place where it finds the key, or cannot look.
+    Through the commands themselves, for a server `up` makes and one of the owner's (`install`), with the real
+    calls to `gh` answered by a fake GitHub that takes a key only once, and a person at the prompt."""
+
+    KEY = "ssh-ed25519 AAAAhost ai-workspace"
+    OLD, NEW = "owner/old", "someone/fork"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "work.example.com.json"
+        (self.root / "id.pub").write_text("ssh-ed25519 AAAAowner owner")
+        (self.root / "id").write_text("private")
+        self.github, self.ids, self.unreachable = {self.OLD: {}, self.NEW: {}}, itertools.count(1), set()
+        # How the launcher's call adding the key ends after GitHub has it: answered, "lost" (no answer to read) or "interrupted".
+        self.answer, self.gh_installed, self.person, self.public = "answered", True, None, False
+        self.host, self.dns = FakeExistingHost(), FakeCloudflare()
+        self.cloud = unittest.mock.MagicMock()
+        self.cloud.find.return_value = None
+        self.cloud.ssh_key.return_value = (7, True)
+        self.cloud.firewall.return_value = 8
+        self.cloud.create_server.return_value = 9
+        self.cloud.wait_running.return_value = self.cloud.server.return_value = {
+            "id": 9, "status": "running", "backup_window": "daily",
+            "public_net": {"ipv4": {"ip": "8.8.4.4", "id": 101}, "ipv6": {"ip": "2001:db8::/64", "id": 102}}}
+
+    def give(self, repository, key=KEY):
+        """GitHub takes a key only once, wherever that is; it never reuses an ID."""
+        key_id = next(self.ids)
+        self.github[repository][key_id] = key
+        return key_id
+
+    def has(self, key=KEY):
+        return any(same == key for keys in self.github.values() for same in keys.values())
+
+    def gh(self, command, **kwargs):
+        if command[:4] == ["gh", "api", "--method", "POST"]:
+            repository = command[4].removeprefix("repos/").removesuffix("/keys")
+            key = next(field[4:] for field in command if field.startswith("key="))
+            self.assertIn("read_only=true", command)
+            if self.has(key):
+                return subprocess.CompletedProcess(command, 1, '{"message":"Validation Failed","errors":[{"message":"key is already in use"}]}',
+                                                   "gh: Validation Failed (HTTP 422)")
+            key_id = self.give(repository, key)
+            if self.answer == "interrupted":
+                raise KeyboardInterrupt  # after GitHub has it, before the launcher hears so
+            return subprocess.CompletedProcess(command, 0, "" if self.answer == "lost" else json.dumps({"id": key_id, "key": key}), "")
+        if command[:4] == ["gh", "api", "--paginate", "--slurp"]:
+            repository = command[4].removeprefix("repos/").removesuffix("/keys")
+            if repository in self.unreachable:
+                return subprocess.CompletedProcess(command, 1, "", "HTTP 502")
+            return subprocess.CompletedProcess(command, 0, json.dumps([[{"id": number, "key": key} for number, key in self.github[repository].items()]]), "")
+        self.assertEqual(command[:4], ["gh", "api", "--method", "DELETE"])
+        _, owner, name, _, number = command[4].split("/")
+        del self.github[f"{owner}/{name}"][int(number)]
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def asked(self, prompt):
+        """A person adds the key by hand where the launcher showed it, unless it is there already."""
+        if not self.has():
+            self.give(self.person)
+        if self.answer == "interrupted":
+            raise KeyboardInterrupt
+        return ""
+
+    def launch(self, *arguments):
+        """The command line, as a person runs it."""
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for context in (
+                patch.object(launch.subprocess, "run", self.gh),
+                patch.object(launch.shutil, "which", lambda name: "gh" if self.gh_installed and name == "gh" else None),
+                patch("builtins.input", self.asked),
+                patch.object(launch, "public_repository", lambda name: self.public),
+                patch.object(launch, "Hetzner", return_value=self.cloud), patch.object(launch, "Host", return_value=self.host),
+                patch.object(launch, "ExistingHost", self.host), patch.object(launch, "Cloudflare", return_value=self.dns),
+                patch.object(launch, "secret", return_value="x"), patch.object(launch.time, "sleep"),
+                patch.object(launch, "reachable", return_value=True), patch.object(launch, "gateway_answers", return_value=False),
+                patch.object(launch.urllib.request, "urlopen", side_effect=OSError), patch.object(launch.webbrowser, "open"),
+                patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "x"}), patch.object(sys, "stdin", io.StringIO("")),
+                patch.object(sys, "argv", ["launch.py", *arguments]),
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out),
+            ):
+                stack.enter_context(context)
+            code = launch.main()
+        return code, out.getvalue()
+
+    def up(self, kind, repository):
+        self.person = repository
+        repo_url = f"https://github.com/{repository}" if self.public else f"git@github.com:{repository}.git"
+        names = ("--domain", "example.com", "--app", "work", "--preview", "preview", "--repo", repo_url,
+                 "--receipt", str(self.path), "--no-browser")
+        if kind == "server":
+            return self.launch("up", *names, "--ssh-key", str(self.root / "id.pub"))
+        return self.launch("install", "--host", "root@8.8.4.4", *names)
+
+    def installed(self, kind, origin="this version"):
+        """A server whose key the launcher added at the old repository. origin: what the receipt says of that,
+        as this version writes it or as ad67f30 did, after its up finished or was interrupted just before
+        it asked GitHub to add the key."""
+        code, output = self.up(kind, self.OLD)
+        self.assertEqual(code, 0, output)
+        [entry] = self.receipt()["deploy_keys"]
+        self.assertEqual((entry["repository"], entry["public_key"], entry.get("id")), (self.OLD, self.KEY, 1))
+        if origin != "this version":
+            receipt = {field: value for field, value in self.receipt().items() if field != "deploy_keys"}
+            receipt.update({"deploy_key_new": True, "deploy_public_key": self.KEY})
+            if origin == "ad67f30":
+                receipt.update({"deploy_key_added": True, "deploy_key_id": 1})
+            launch.save(self.path, receipt)
+
+    def receipt(self):
+        return launch.load_receipt(self.path)
+
+    def move(self):
+        """By hand, as Forks in docs/deployment.md says."""
+        receipt = self.receipt()
+        receipt["repository"] = f"git@github.com:{self.NEW}.git"
+        launch.save(self.path, receipt)
+
+    def move_key(self):
+        """A person takes the key away at the old repository and adds it to the new one."""
+        self.github[self.OLD].clear()
+        return self.give(self.NEW)
+
+    def down(self, *options):
+        return self.launch("down", "--receipt", str(self.path), "--yes", *options)
+
+    def named(self, output, repository):
+        self.assertRegex(output, rf"\[person\] The server's deploy key \({re.escape(launch.fingerprint(self.KEY))}\) has access to {repository}, "
+                                 "and GitHub did not tell the launcher that it added it there, under this ID, so it is left")
+
+    def test_a_key_the_launcher_added_is_deleted_under_its_id(self):
+        for kind in ("server", "host"):
+            with self.subTest(kind):
+                self.setUp()
+                self.installed(kind)
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github, {self.OLD: {}, self.NEW: {}})
+                self.assertNotIn("[person]", output)
+
+    def test_a_key_added_by_hand_when_asked_is_left_and_named(self):
+        """F12: without gh a person is asked, adds it, and `up` may be interrupted at the prompt."""
+        for kind, interrupted, again in itertools.product(("server", "host"), (False, True), (False, True)):
+            with self.subTest(kind, interrupted=interrupted, up_again=again):
+                self.setUp()
+                self.gh_installed, self.answer = False, "interrupted" if interrupted else "answered"
+                self.assertEqual(self.up(kind, self.OLD)[0], 130 if interrupted else 0)
+                self.assertEqual(list(self.github[self.OLD].values()), [self.KEY], "Added by hand")
+                [entry] = self.receipt()["deploy_keys"]
+                self.assertNotIn("id", entry)
+                self.answer = "answered"
+                if again:
+                    self.assertEqual(self.up(kind, self.OLD)[0], 0)
+                self.gh_installed = True  # `down` can look
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(list(self.github[self.OLD].values()), [self.KEY])
+                self.named(output, self.OLD)
+
+    def test_only_a_key_under_the_id_of_the_launchers_own_call_is_deleted(self):
+        """F14: GitHub cannot list keys while `up` runs, so nothing can be looked up after the addition. Its answer
+        gave an ID, or was lost or interrupted. Then a person may remove the key and add it again (another ID),
+        and another `up` may run. Only the key still under the answered ID is deleted; any other is named."""
+        for kind, answer, readded, again in itertools.product(("server", "host"), ("answered", "lost", "interrupted"), (False, True), (False, True)):
+            with self.subTest(kind, answer=answer, added_again=readded, up_again=again):
+                self.setUp()
+                self.answer, self.unreachable = answer, {self.OLD}
+                self.assertEqual(self.up(kind, self.OLD)[0], 130 if answer == "interrupted" else 0)
+                self.assertEqual(self.github[self.OLD], {1: self.KEY}, "GitHub has it")
+                self.assertEqual(self.receipt()["deploy_keys"][0].get("id"), 1 if answer == "answered" else None)
+                self.answer = "answered"
+                if readded:
+                    self.github[self.OLD].clear()
+                    self.assertEqual(self.give(self.OLD), 2)
+                if again:
+                    self.assertEqual(self.up(kind, self.OLD)[0], 0)
+                    self.assertEqual(self.receipt()["deploy_keys"][0].get("id"), 1 if answer == "answered" else None)
+                self.unreachable = set()
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                if answer == "answered" and not readded:
+                    self.assertEqual(self.github[self.OLD], {})
+                    self.assertNotIn("[person]", output)
+                else:
+                    self.assertEqual(self.github[self.OLD], {2 if readded else 1: self.KEY})
+                    self.named(output, self.OLD)
+
+    def test_a_key_a_person_moved_to_a_fork_is_left_and_named(self):
+        """F13 without another `up`; F7 and F11 with one, from receipts of ad67f30."""
+        for kind, origin, again in itertools.product(("server", "host"), ("this version", "ad67f30", "ad67f30 interrupted"), (False, True)):
+            with self.subTest(kind, origin=origin, up_again=again):
+                self.setUp()
+                self.installed(kind, origin)
+                self.move()
+                moved = self.move_key()
+                if again:  # On the server that is there: GitHub has its key already.
+                    code, said = self.up(kind, self.NEW)
+                    self.assertEqual(code, 0, said)
+                    self.assertIn("`down` will leave it", said)
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+                self.named(output, self.NEW)
+
+    def test_a_key_the_launcher_added_is_deleted_in_the_old_repository_after_a_move(self):
+        for kind, again in itertools.product(("server", "host"), (False, True)):
+            with self.subTest(kind, up_again=again):
+                self.setUp()
+                self.installed(kind)
+                self.move()
+                self.github[self.OLD][99] = "ssh-ed25519 AAAAsomebody"
+                if again:
+                    code, output = self.up(kind, self.NEW)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"at another repository than {self.NEW} (it was at {self.OLD})", output)
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github, {self.OLD: {99: "ssh-ed25519 AAAAsomebody"}, self.NEW: {}})
+
+    def test_a_receipt_from_before_names_its_key_where_it_is(self):
+        for kind, origin in itertools.product(("server", "host"), ("ad67f30", "ad67f30 interrupted")):
+            with self.subTest(kind, origin=origin):
+                self.setUp()
+                self.installed(kind, origin)
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github[self.OLD], {1: self.KEY})
+                self.named(output, self.OLD)
+
+    def test_a_repository_that_cannot_be_looked_at_is_named(self):
+        for kind in ("server", "host"):
+            with self.subTest(kind):
+                # Where a key is proven, `down` stops until it can look, or the owner says that the key is gone.
+                self.setUp()
+                self.installed(kind)
+                self.move()
+                self.unreachable = {self.OLD, self.NEW}
+                code, output = self.down()
+                self.assertEqual(code, 1)
+                self.assertIn(f"Cannot list deploy keys for {self.OLD}", output)
+                self.assertIn(f"Cannot list deploy keys for {self.OLD}", json.dumps(self.receipt()["teardown"]["errors"]))
+                code, output = self.down("--deploy-key-removed")
+                self.assertEqual(code, 0, output)
+                self.assertIn(f"the server's deploy key at {self.OLD}", output)
+                # Where none is, it names the repository and goes on.
+                self.setUp()
+                self.installed(kind)
+                self.move()
+                self.unreachable = {self.NEW}
+                code, output = self.down()
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github[self.OLD], {})
+                self.assertIn(f"[person] GitHub could not be asked about {self.NEW}, where the server's deploy key "
+                              f"({launch.fingerprint(self.KEY)}) may still have access, so it is left there", output)
+
+    def test_the_spelling_of_the_repository_is_not_a_move(self):
+        self.installed("host")
+        receipt = self.receipt()
+        receipt["repository"] = f"ssh://git@github.com/{self.OLD.upper()}/"
+        launch.save(self.path, receipt)
+        self.assertEqual(self.launch("install", "--host", "root@8.8.4.4", "--domain", "example.com", "--app", "work", "--preview", "preview",
+                                     "--repo", f"git@github.com:{self.OLD.upper()}.git", "--receipt", str(self.path), "--no-browser")[0], 0)
+        self.assertEqual(self.down()[0], 0)
+        self.assertEqual(self.github[self.OLD], {})
+
+    def test_a_public_installation_moved_by_hand_to_a_private_repository_names_its_key(self):
+        for kind, options in (("server", ()), ("host", ()), ("host", ("--purge",))):
+            with self.subTest(kind=kind, options=options):
+                self.setUp()
+                self.public = True
+                code, output = self.up(kind, self.OLD)
+                self.assertEqual(code, 0, output)
+                self.assertFalse(self.receipt().get("deploy_keys"))
+                self.assertNotIn("/etc/ai-workspace/deploy-key.pub", self.host.files)
+                # Documented manual move to a private repository without another `up`.
+                self.host.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+                moved = self.give(self.NEW)
+                self.move()
+                code, output = self.down(*options)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+                self.named(output, self.NEW)
+                if "--purge" in options:
+                    self.assertNotIn("/etc/ai-workspace/deploy-key.pub", self.host.files)
+        # Unreachable GitHub still names the moved private repository and key fingerprint.
+        for kind, options in (("server", ()), ("host", ("--purge",))):
+            with self.subTest(unreachable=kind, options=options):
+                self.setUp()
+                self.public = True
+                self.assertEqual(self.up(kind, self.OLD)[0], 0)
+                self.host.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+                moved = self.give(self.NEW)
+                self.move()
+                self.unreachable = {self.NEW}
+                code, output = self.down(*options)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+                self.assertIn(f"[person] GitHub could not be asked about {self.NEW}, where the server's deploy key "
+                              f"({launch.fingerprint(self.KEY)}) may still have access, so it is left there", output)
+        # Interrupted host --purge retry remembers the discovered key even after purge deleted the file.
+        self.setUp()
+        self.public = True
+        self.assertEqual(self.up("host", self.OLD)[0], 0)
+        self.host.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+        moved = self.give(self.NEW)
+        self.move()
+        real_api = self.dns.api
+        self.dns.api = unittest.mock.Mock(side_effect=RuntimeError("network request failed"))
+        code, output = self.down("--purge")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Not finished: dns-records", output)
+        self.assertNotIn("/etc/ai-workspace/deploy-key.pub", self.host.files)
+        self.dns.api = real_api
+        code, output = self.down("--purge")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+        self.named(output, self.NEW)
+
+    def test_a_public_installation_without_a_deploy_key_tears_down_cleanly(self):
+        for kind, options in (("server", ()), ("host", ()), ("host", ("--purge",))):
+            with self.subTest(kind=kind, options=options):
+                self.setUp()
+                self.public = True
+                code, output = self.up(kind, self.OLD)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn("/etc/ai-workspace/deploy-key.pub", self.host.files)
+                self.gh_installed, self.unreachable = False, {self.OLD}
+                code, output = self.down(*options)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn("[person]", output)
+                self.assertNotIn("github-key", output)
+
+    def test_a_failed_server_lookup_during_down_still_discovers_and_names_the_moved_key(self):
+        with self.subTest("public move with transient cloud.server failure"):
+            self.setUp()
+            self.public = True
+            self.assertEqual(self.up("server", self.OLD)[0], 0)
+            self.host.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+            moved = self.give(self.NEW)
+            self.move()
+            server = self.cloud.server.return_value
+            self.cloud.server.side_effect = [RuntimeError("transient provider error"), server]
+            code, output = self.down()
+            self.assertEqual(code, 1, output)
+            self.assertIn("server", self.receipt()["teardown"]["done"])
+            self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+            self.named(output, self.NEW)
+            code, output = self.down()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+            self.named(output, self.NEW)
+
+        with self.subTest("public move with transient cloud.server failure and unreachable GitHub"):
+            self.setUp()
+            self.public = True
+            self.assertEqual(self.up("server", self.OLD)[0], 0)
+            self.host.files.update({"/etc/ai-workspace/deploy-key", "/etc/ai-workspace/deploy-key.pub"})
+            moved = self.give(self.NEW)
+            self.move()
+            server = self.cloud.server.return_value
+            self.cloud.server.side_effect = [RuntimeError("transient provider error"), server]
+            self.unreachable = {self.NEW}
+            expected = (f"[person] GitHub could not be asked about {self.NEW}, where the server's deploy key "
+                        f"({launch.fingerprint(self.KEY)}) may still have access, so it is left there")
+            code, output = self.down()
+            self.assertEqual(code, 1, output)
+            self.assertIn(expected, output)
+            code, output = self.down()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+            self.assertIn(expected, output)
+
+        with self.subTest("deleted proven key stays done while retained key re-names on retry"):
+            self.setUp()
+            self.installed("server")
+            moved = self.give(self.NEW)
+            self.move()
+            server = self.cloud.server.return_value
+            self.cloud.server.side_effect = [RuntimeError("transient provider error"), server]
+            code, output = self.down()
+            self.assertEqual(code, 1, output)
+            teardown = self.receipt()["teardown"]
+            self.assertIn(f"github-key:{self.OLD}", teardown["done"])
+            self.assertNotIn(f"github-key:{self.NEW}", teardown["done"])
+            self.assertEqual(teardown["preserved"], [f"github-key:{self.NEW}"])
+            self.named(output, self.NEW)
+            # Proven OLD key stays done and is not queried on retry.
+            self.unreachable = {self.OLD}
+            code, output = self.down()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+            self.named(output, self.NEW)
+
+        with self.subTest("--deploy-key-removed acknowledges retained key on retry"):
+            self.setUp()
+            self.installed("server")
+            moved = self.give(self.NEW)
+            self.move()
+            server = self.cloud.server.return_value
+            self.cloud.server.side_effect = [RuntimeError("transient provider error"), server]
+            code, output = self.down()
+            self.assertEqual(code, 1, output)
+            self.unreachable = {self.NEW}
+            code, output = self.down("--deploy-key-removed")
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.github, {self.OLD: {}, self.NEW: {moved: self.KEY}})
+            self.assertIn(f"Not looked up, as --deploy-key-removed says that it is gone: the server's deploy key at {self.NEW}", output)
+
+
 class HostInstallTests(unittest.TestCase):
     """launch.py install, status and down for a server that stays."""
 
@@ -3922,10 +4622,24 @@ class HostInstallTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "ai.team.example.com.json"
         self.host, self.dns, self.open_ports, self.exposed = FakeExistingHost(), FakeCloudflare(), {80, 443}, False
-        self.key_removed, self.added = [], "asked"
+        # GitHub's deploy keys at owner/fork by ID, and what adding one does: "added" (by the launcher's call) or "asked" (of a person).
+        self.github, self.ids, self.key_removed, self.added = {}, itertools.count(7), [], "asked"
 
-    def removed(self, receipt):
-        self.key_removed.append(receipt["deploy_public_key"])
+    def add(self, repository, key, app_host):
+        self.assertEqual(repository, "owner/fork")
+        if key in self.github.values():
+            return "exists", None
+        key_id = next(self.ids)
+        self.github[key_id] = key
+        return (self.added, key_id) if self.added == "added" else (self.added, None)
+
+    def list_keys(self, repository):
+        self.assertEqual(repository, "owner/fork")
+        return [{"id": key_id, "key": key} for key_id, key in self.github.items()]
+
+    def removed(self, repository, key_id):
+        self.assertEqual(repository, "owner/fork")
+        self.key_removed.append(self.github.pop(key_id))
 
     def launch(self, *arguments, token="dns-fixture", public=True):
         """Through the real command line, for its options and exit status."""
@@ -3941,8 +4655,9 @@ class HostInstallTests(unittest.TestCase):
                 patch.object(launch, "Hetzner", side_effect=AssertionError("Hetzner was asked")),
                 patch.object(launch, "reachable", lambda address, port: None if self.open_ports is None else port in self.open_ports),
                 patch.object(launch, "gateway_answers", lambda address: self.exposed),
-                patch.object(launch, "public_repository", return_value=public), patch.object(launch, "add_deploy_key", return_value=self.added),
-                patch.object(launch, "remove_deploy_key", self.removed), patch.object(launch.shutil, "which", return_value=None),
+                patch.object(launch, "public_repository", return_value=public), patch.object(launch, "add_deploy_key", lambda *a: self.add(*a)),
+                patch.object(launch, "github_keys", lambda *a: self.list_keys(*a)),
+                patch.object(launch, "remove_deploy_key", lambda *a: self.removed(*a)), patch.object(launch.shutil, "which", return_value=None),
                 patch.object(launch.urllib.request, "urlopen", side_effect=OSError), patch.object(launch.webbrowser, "open"),
                 patch.object(sys, "argv", ["launch.py", *arguments]), patch.object(sys, "stdin", io.StringIO("")), environment(),
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
@@ -4050,50 +4765,73 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("already points to 198.51.100.1", output)
 
-    def test_only_a_deploy_key_this_launcher_added_is_removed(self):
+    def test_only_the_id_githubs_answer_gave_proves_the_launcher_added_the_key(self):
         key = "ssh-ed25519 AAAAhost ai-workspace"
-        def run(added, present=RuntimeError("no gh"), file=True, **receipt):
-            """added: what adding it answers; present: what GitHub then lists, or why it can't."""
-            saved, host = dict(receipt), FakeExistingHost()
-            if file:
-                host.files.add("/etc/ai-workspace/deploy-key")
-            lookup = {"side_effect": present} if isinstance(present, Exception) else {"return_value": 7 if present else None}
-            with patch.object(launch, "matching_deploy_key", **lookup), patch.object(launch, "add_deploy_key", return_value=added) as add, \
+        def run(result, present=RuntimeError("no gh"), **entry):
+            """result: what adding it answers, with an ID or None; present: what GitHub then lists, or why it can't."""
+            saved, host = {"deploy_keys": [{"repository": "owner/repo", "public_key": key, **entry}] if entry else []}, FakeExistingHost()
+            def add(repository, public_key, app_host):
+                [saving] = [e for e in json.loads(self.path.read_text())["deploy_keys"] if e["repository"] == repository]
+                self.assertEqual((saving["public_key"], "id" in saving), (key, False), "Saved before GitHub is asked, with no proof")
+                return result
+            lookup = {"side_effect": present} if isinstance(present, Exception) else {"return_value": 3 if present else None}
+            with patch.object(launch, "matching_deploy_key", **lookup), patch.object(launch, "add_deploy_key", side_effect=add) as adding, \
                     patch.object(launch.shutil, "which", return_value="gh"), contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()):
                 launch.give_deploy_key(host, self.path, saved, "owner/repo", "ai.example.com")
-            self.assertEqual(saved["deploy_public_key"], key)
             self.assertEqual(json.loads(self.path.read_text()), saved)
-            ours = bool(saved.get("deploy_key_added"))
-            self.assertEqual("`down` will leave it" in output.getvalue(), not ours and add.call_count == 1, "The owner hears of it")
-            return ours, add.call_count
-        # GitHub's answer to the addition decides, whatever can be looked up.
+            [left] = saved["deploy_keys"]
+            self.assertEqual("`down` will leave it" in output.getvalue(), "id" not in left and adding.call_count == 1, "The owner hears of it")
+            return left.get("id"), adding.call_count
+        # Only the ID in the answer to the launcher's own call, whatever can be looked up afterwards.
         for present in (True, False, RuntimeError("gh failed")):
-            self.assertEqual(run("added", present), (True, 1))
-        self.assertEqual(run("exists", True), (False, 1), "An installation from before uses it")
-        self.assertEqual(run("exists"), (False, 1))
-        self.assertEqual(run("asked"), (False, 1), "A person added it, or it was there")
-        self.assertEqual(run("asked", file=False), (True, 1), "Nobody had a key made just now")
-        self.assertEqual(run("exists", True, deploy_key_new=True), (True, 1), "The answer of an earlier attempt was lost")
-        self.assertEqual(run("added", deploy_key_reused=True), (False, 0))
-        self.assertEqual(run("added", deploy_key_added=True), (True, 0))
+            self.assertEqual(run(("added", 5), present), (5, 1))
+            self.assertEqual(run(("lost", None), present), (None, 1), "Added, but the answer could not be read")
+        self.assertEqual(run(("exists", None), True), (None, 1), "There already, maybe from an interrupted call")
+        self.assertEqual(run(("exists", None)), (None, 1))
+        self.assertEqual(run(("asked", None)), (None, 1), "A person added it")
+        self.assertEqual(run(("added", 5), public_key=key), (5, 1), "Saved before a call that may have been interrupted: it is made again")
+        self.assertEqual(run(("exists", None), True, public_key=key), (None, 1), "That call had added it")
+        self.assertEqual(run(("added", 6), id=5), (5, 0), "GitHub answered once; not asked again")
+        self.assertEqual(run(("added", 6), answer="asked"), (None, 0), "A person was asked once; not asked again")
+        self.assertEqual(run(("added", 6), answer="exists"), (None, 0))
         with self.assertRaisesRegex(RuntimeError, "at another repository"):
-            run("exists", False)
+            run(("exists", None), False)
+
+    def test_add_deploy_key_takes_the_id_from_githubs_answer_to_its_own_call(self):
+        def gh(code, stdout="", stderr=""):
+            return patch.object(launch.subprocess, "run", return_value=subprocess.CompletedProcess([], code, stdout, stderr))
+        cases = ((gh(0, '{"id": 42, "key": "ssh-ed25519 AAAAk", "read_only": true}'), ("added", 42)),
+                 (gh(0, ""), ("lost", None)), (gh(0, '{"id": "42"}'), ("lost", None)), (gh(0, '[{"id": 42}]'), ("lost", None)),
+                 (gh(1, '{"message":"Validation Failed","errors":[{"message":"key is already in use"}]}', "gh: Validation Failed (HTTP 422)"),
+                  ("exists", None)),
+                 (gh(1, "", "HTTP 403"), ("asked", None)))
+        for runs, expected in cases:
+            with self.subTest(expected), runs as run, patch.object(launch.shutil, "which", return_value="gh"), \
+                    patch("builtins.input", return_value="") as asked, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(launch.add_deploy_key("owner/repo", "ssh-ed25519 AAAAk c", "ai.example.com"), expected)
+            self.assertEqual(run.call_args.args[0], ["gh", "api", "--method", "POST", "repos/owner/repo/keys", "-f", "title=AI Workspace ai.example.com",
+                                                     "-f", "key=ssh-ed25519 AAAAk c", "-F", "read_only=true"])
+            self.assertEqual(asked.called, expected[0] == "asked")
+        with patch.object(launch.shutil, "which", return_value=None), patch("builtins.input", return_value="") as asked, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launch.add_deploy_key("owner/repo", "ssh-ed25519 AAAAk c", "ai.example.com"), ("asked", None))
 
     def test_down_leaves_a_deploy_key_that_was_there_before(self):
-        self.host.files.add("/etc/ai-workspace/deploy-key")
+        self.github[3] = "ssh-ed25519 AAAAhost ai-workspace"
         code, output = self.install(public=False)
         self.assertEqual(code, 0, output)
         self.assertIn("`down` will leave it", output)
         code, output = self.down("--yes")
         self.assertEqual(code, 0, output)
-        self.assertIn("[person] The server's deploy key may still have access to git@github.com:owner/fork.git", output)
+        self.assertIn(f"[person] The server's deploy key ({launch.fingerprint('ssh-ed25519 AAAAhost')}) has access to owner/fork", output)
         self.assertEqual(self.key_removed, [])
-        # Explicitly added, it is taken back, also after it was left once.
+        # Once a person took it away, the launcher's own addition is taken back.
+        self.github.clear()
         self.added = "added"
         self.assertEqual(self.install(public=False)[0], 0)
         self.assertEqual(self.down("--yes")[0], 0)
-        self.assertEqual(len(self.key_removed), 1)
+        self.assertEqual((self.key_removed, self.github), (["ssh-ed25519 AAAAhost ai-workspace"], {}))
 
     def test_a_gateway_that_answers_the_internet_fails_the_install(self):
         self.exposed = True
@@ -4283,6 +5021,7 @@ class HostInstallTests(unittest.TestCase):
         self.assertIn("Health: unreachable", output)
 
     def test_down_stops_and_keeps_then_install_resumes(self):
+        self.added = "added"
         self.assertEqual(self.install(public=False)[0], 0)
         self.dns.records_by_id["theirs"] = {"type": "A", "name": "shop.example.com", "content": "8.8.4.4"}
         code, output = self.down("--yes")
@@ -4318,6 +5057,7 @@ class HostInstallTests(unittest.TestCase):
         for options, step in (((), "services"), (("--purge",), "workbench-and-data")):
             with self.subTest(step):
                 self.setUp()
+                self.added = "added"
                 self.assertEqual(self.install(public=False)[0], 0)
                 records, receipt = dict(self.dns.records_by_id), self.receipt()
                 self.assertEqual(len(records), 2)
@@ -4355,7 +5095,7 @@ class HostInstallTests(unittest.TestCase):
         """Each call to the server, Cloudflare and GitHub in turn. The access to the repository goes last."""
         order = ["server", "cloudflare", "github"]
         key = "ssh-ed25519 AAAAhost ai-workspace"
-        remove_deploy_key = launch.remove_deploy_key
+        github_keys, remove_deploy_key = launch.github_keys, launch.remove_deploy_key
 
         def down(fail_at, *options):
             calls = []
@@ -4378,18 +5118,21 @@ class HostInstallTests(unittest.TestCase):
                     self.keys.clear()
                 return subprocess.CompletedProcess(command, 0, json.dumps([[{"id": 7, "key": entry} for entry in self.keys]]), "")
 
-            def removed(receipt):
-                with patch.object(launch.subprocess, "run", gh), patch.object(launch.shutil, "which", return_value="gh"):
-                    remove_deploy_key(receipt)
+            def through_gh(real):
+                def call(*args):
+                    with patch.object(launch.subprocess, "run", gh), patch.object(launch.shutil, "which", return_value="gh"):
+                        return real(*args)
+                return call
             self.host.fails = lambda call: fails("server", call)
             self.dns.api = api
-            with patch.object(self, "removed", removed):
+            with patch.object(self, "list_keys", through_gh(github_keys)), patch.object(self, "removed", through_gh(remove_deploy_key)):
                 return (*self.down("--yes", *options), calls)
         for options in ((), ("--purge",)):
             fail_at = 0
             while True:
                 fail_at += 1
                 self.setUp()
+                self.added = "added"  # So it is the launcher's to take back.
                 self.assertEqual(self.install(public=False)[0], 0)
                 self.keys = [key]
                 code, output, calls = down(fail_at, *options)
@@ -4402,7 +5145,7 @@ class HostInstallTests(unittest.TestCase):
                     self.assertEqual({service for service, _ in calls[fail_at:]} - {failed}, set(), "A later step ran")
                     self.assertTrue(self.path.exists())
                     self.assertFalse(self.receipt().get("stopped"))
-                    self.assertEqual(self.receipt()["deploy_public_key"], key)
+                    self.assertEqual(self.receipt()["deploy_keys"][0]["public_key"], key)
                     if failed != "github":
                         self.assertEqual(self.keys, [key])
                     if failed == "server":

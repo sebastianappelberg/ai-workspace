@@ -3,7 +3,13 @@
 // deploy/update.sh (as root, on a host) or scripts/local.ts (the local
 // launcher) look only at whether they exist. So all it can choose is between
 // this repository's main and its release tags, and when to install.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import type { Config } from "./auth.ts";
@@ -79,6 +85,20 @@ export function requestHostUpdate(config: Config) {
   writeFileSync(resolve(config.dataDir, updateRequestFile), "", {
     mode: 0o600,
   });
+}
+
+/**
+ * Whether the owner pressed Update now since the last time this was asked. The
+ * removal itself says so, so no press is lost between a look and a removal.
+ */
+export function takeUpdateRequest(config: Installation) {
+  try {
+    unlinkSync(resolve(config.dataDir, updateRequestFile));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export const hostSettingsPatch = z

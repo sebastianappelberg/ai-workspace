@@ -37,7 +37,6 @@ if (migrated.to !== migrated.from)
   );
 const workerUrl = process.env.WORKER_URL || "http://127.0.0.1:3081";
 const github = createGitHubConnection(store, config.dataDir);
-github.warm();
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 // Each session's own address is served by the workbench, which lets in only
 // its owner and holders of a share link.
@@ -64,9 +63,26 @@ const app = createApp(
   // The application's own Domain: automations installed the schedule tick
   // on it, so recovery fires due schedules. A second Domain would not.
   { domain } = app;
-const stopLeaseRecovery = startLeaseRecovery(domain),
-  stopEventRetention = startEventRetention(store),
-  stopOperationsRetention = startOperationsRetention(operationsData);
+// The local launcher starts it held where it may still roll an update back,
+// together with the data from before it (scripts/local.ts): it then answers
+// only whether it is up, and does nothing else until it is told to serve.
+let held = process.env.WORKBENCH_HOLD === "true";
+let stopBackground = () => {};
+function serve() {
+  held = false;
+  github.warm();
+  const stops = [
+    startLeaseRecovery(domain),
+    startEventRetention(store),
+    startOperationsRetention(operationsData),
+  ];
+  doors.reconcile();
+  const doorTimer = setInterval(() => doors.reconcile(), 1000);
+  stopBackground = () => {
+    for (const stop of stops) stop();
+    clearInterval(doorTimer);
+  };
+}
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) serveBuiltUi(app);
 const listener = getRequestListener(app.fetch);
@@ -75,9 +91,13 @@ const door = frontDoor(config);
 // Only hosted installations set the port (deploy/ai-workspace.service).
 const askPort = Number(process.env.TLS_ASK_PORT || 0);
 const ask = askPort ? listenTlsAsk(store, config, askPort) : undefined;
-doors.reconcile();
-const doorTimer = setInterval(() => doors.reconcile(), 1000);
+if (!held) serve();
 export const server = createServer((req, res) => {
+  if (held && req.url?.split("?")[0] !== "/api/health") {
+    res.writeHead(503, { "retry-after": "1", "content-type": "text/plain" });
+    res.end("The workbench is starting.\n");
+    return;
+  }
   if (door.http(req, res)) return;
   if (preview.http(req, res)) return;
   if (ui?.handles(req))
@@ -87,6 +107,7 @@ export const server = createServer((req, res) => {
 const ui = developing ? await developmentUi(server, config) : undefined;
 const terminals = terminalSockets(store, config, domain, workerUrl);
 server.on("upgrade", (req, socket, head) => {
+  if (held) return socket.destroy();
   if (door.upgrade(req, socket, head)) return;
   if (preview.upgrade(req, socket, head)) return;
   if (ui?.socket(req)) return;
@@ -107,11 +128,8 @@ let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
-  stopLeaseRecovery();
-  stopEventRetention();
-  stopOperationsRetention();
+  stopBackground();
   for (const ws of terminals.sockets.clients) ws.close();
-  clearInterval(doorTimer);
   doors.close();
   ask?.close();
   server.close();
@@ -129,6 +147,9 @@ process.on("SIGINT", () => void stop());
 // The local launcher stops children over IPC because signals cannot request a
 // graceful exit on Windows. The channel must not keep the process alive.
 process.channel?.unref();
+// It never outlives the launcher that started it.
+process.on("disconnect", () => void stop());
+if (process.send && !process.connected) void stop();
 // A failed update also starts a session that fixes it (server/update-fix.ts).
 const hostNotice = (notice: unknown) => app.hostNotice(notice);
 // The launcher reports again what still holds, so what an earlier one last
@@ -143,6 +164,7 @@ if (config.hostUpdates === "launcher") {
 }
 process.on("message", (message: unknown) => {
   if (message === "stop") void stop();
+  else if (message === "serve" && held && !stopping) serve();
   // The launcher reports updates of its own checkout for the header notice.
   else if (
     message &&

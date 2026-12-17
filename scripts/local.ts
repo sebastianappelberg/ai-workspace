@@ -31,6 +31,7 @@ import {
   followsReleases,
   runningRevisionFile,
   runningVersionFile,
+  takeUpdateRequest,
   updateRequestFile,
   updatesManually,
 } from "../server/host-update.ts";
@@ -41,7 +42,9 @@ import { recordWorkerExit } from "../server/worker-health.ts";
 import {
   dataVersionAt,
   drainChild,
+  followSuccessor,
   graphPaths,
+  handOverFd,
   hostUpdatePlan,
   inspectCheckout,
   normalizeRemote,
@@ -52,8 +55,10 @@ import {
   sourceGraph,
   stopChild,
   superviseService,
+  waitExit,
   type HostCheckout,
   type HostNotice,
+  type SuccessorMessage,
 } from "../server/supervisor.ts";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -205,6 +210,14 @@ async function openWorkspace() {
     );
   return opened;
 }
+// The launcher that started this one after an update answers for it until its
+// services are ready, and then lets them serve (followSuccessor). It gave this
+// one a channel and the hand-over pipe, which every service gets too. One from
+// before it did gives neither, and isn't told.
+let predecessor = process.connected;
+const tellPredecessor = (message: SuccessorMessage) => {
+  if (process.connected) process.send!(message, undefined, {}, () => {});
+};
 const short = (revision: string) => revision.slice(0, 7);
 const describe = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -233,8 +246,11 @@ async function start(develop = false) {
   let app: ChildProcess | undefined;
   let worker: ChildProcess | undefined;
   let runner: ChildProcess | undefined;
-  // A launcher started after its own code changed; this one only relays.
+  // A launcher started after its own code changed. Once its services are ready
+  // this one only relays; until then "handOver" is set, and this one answers
+  // for what becomes of it.
   let successor: ChildProcess | undefined;
+  let handOver: ReturnType<typeof followSuccessor> | undefined;
   let stopping = false;
   // Set while the launcher updates its own checkout. Exits are then expected,
   // and file changes are the update's own.
@@ -264,16 +280,30 @@ async function start(develop = false) {
   };
   // Children replaced on purpose; their exit is not a failure.
   const replaced = new WeakSet<ChildProcess>();
+  // Services that said they have started (service-started).
+  const begun = new WeakSet<ChildProcess>();
   const spawnService = (entry: string, environment: NodeJS.ProcessEnv) => {
     const child = spawn(process.execPath, ["--import", "tsx", entry], {
       cwd: root,
       env: environment,
-      stdio: ["inherit", "inherit", "inherit", "ipc"],
+      stdio: [
+        "inherit",
+        "inherit",
+        "inherit",
+        "ipc",
+        ...(predecessor ? [handOverFd] : []),
+      ],
       detached: process.platform !== "win32",
     });
     // Includes spontaneous exits and development drains, which do not always
     // pass through stopChild. Persistent containers aren't process descendants.
     child.once("exit", () => killChild(child, "SIGKILL"));
+    child.on("message", (message: unknown) => {
+      if ((message as { type?: unknown })?.type === "service-started")
+        begun.add(child);
+    });
+    if (child.pid)
+      tellPredecessor({ type: "launcher-service", pid: child.pid });
     return child;
   };
   const shutdown = async () => {
@@ -281,6 +311,15 @@ async function start(develop = false) {
     stopping = true;
     workerSupervisor.cancel();
     runnerSupervisor.cancel();
+    if (handOver) {
+      // Nothing is rolled back: what the update installed starts next time.
+      const stopped = await handOver.end().then(
+        () => true,
+        (error) => console.error(describe(error)),
+      );
+      finished();
+      process.exit(stopped ? (successor?.exitCode ?? 1) : 1);
+    }
     if (successor) return;
     console.log(
       "Stopping the worker before closing the workspace; preserving local state…",
@@ -308,6 +347,10 @@ async function start(develop = false) {
   process.on("SIGTERM", () => {
     successor?.kill("SIGTERM");
     void shutdown();
+  });
+  // From the launcher that started this one, while it still answers for it.
+  process.on("message", (message) => {
+    if (message === "stop") void shutdown();
   });
   managingServices = true;
   const report = (next: HostNotice) => {
@@ -347,8 +390,12 @@ async function start(develop = false) {
   // Every merge to main published by this installation's worker is a reason to
   // check whether it was this checkout's origin.
   let origin = "";
-  const startApp = () => {
-    app = spawnService("server/index.ts", appEnvironment);
+  // Held, it answers only whether it is up until it is told to serve.
+  const startApp = (held = false) => {
+    app = spawnService(
+      "server/index.ts",
+      held ? { ...appEnvironment, WORKBENCH_HOLD: "true" } : appEnvironment,
+    );
     watch(app, "Application");
   };
   const workerSupervisor = superviseService(
@@ -432,20 +479,101 @@ async function start(develop = false) {
       else rmSync(path, { force: true });
     }
   };
-  const startServices = async () => {
+  // A service says once it has started; an exit before that is a failure.
+  const started = (child: ChildProcess | undefined, name: string) =>
+    new Promise<void>((done, fail) => {
+      if (!running(child)) return fail(new Error(`${name} did not start.`));
+      const limit = setTimeout(
+        () => finish(new Error(`${name} did not start within 10 minutes.`)),
+        10 * 60_000,
+      );
+      const told = (message: unknown) => {
+        if ((message as { type?: unknown })?.type === "service-started")
+          finish();
+      };
+      const exited = (code: number | null, signal: string | null) =>
+        finish(
+          new Error(
+            `${name} stopped (${signal ?? `exit code ${code}`}) before it had started.`,
+          ),
+        );
+      const finish = (error?: Error) => {
+        clearTimeout(limit);
+        child.off("message", told);
+        child.off("exit", exited);
+        if (error) fail(error);
+        else done();
+      };
+      child.on("message", told);
+      child.once("exit", exited);
+    });
+  // The launcher that started this one lets its services serve, or nothing does.
+  const takeOver = () =>
+    new Promise<void>((done, fail) => {
+      const told = (message: unknown) => {
+        if ((message as { type?: unknown })?.type !== "launcher-go") return;
+        process.off("disconnect", gone);
+        process.off("message", told);
+        predecessor = false;
+        done();
+      };
+      const gone = () => {
+        process.off("message", told);
+        fail(
+          new Error(
+            "The launcher that started this one stopped before it handed over.",
+          ),
+        );
+      };
+      if (!process.connected) return gone();
+      process.on("message", told);
+      process.once("disconnect", gone);
+      tellPredecessor({ type: "launcher-ready" });
+    });
+  // Where an update may still be rolled back, together with the data from
+  // before it, the application serves nothing until all services have started
+  // and no launcher can roll it back any more.
+  const startServices = async (rollback = false) => {
     if (stopping) return;
     await recordRunning();
-    startApp();
+    const held = rollback || predecessor;
+    startApp(held);
     const ready = await healthy(app, 600);
     if (stopping) return;
     if (!ready) throw new Error("The local application did not become ready.");
-    if (notice) app!.send({ type: "host-update", notice });
     startWorker();
     runnerSupervisor.start();
+    if (held) {
+      try {
+        await Promise.all([
+          started(worker, "The worker"),
+          started(runner, "The operations runner"),
+        ]);
+      } catch (error) {
+        // Stopping ends them before they start, and that's no failure.
+        if (stopping) return;
+        throw error;
+      }
+      if (predecessor) await takeOver();
+      if (stopping) return;
+      // Its exit meanwhile is no one else's to notice: an update is running.
+      if (!running(app) || !app.connected)
+        throw new Error(
+          `The local application stopped (${app?.signalCode ?? `exit code ${app?.exitCode}`}) before it served.`,
+        );
+      app.send("serve", () => {});
+    }
+    if (notice && app?.connected)
+      app.send({ type: "host-update", notice }, () => {});
   };
   const stopServices = async () => {
     workerSupervisor.cancel();
-    if (running(worker)) {
+    if (running(worker) && !begun.has(worker)) {
+      // Before it has started it runs no turn, and may never get to act on a
+      // drain, as when it is stuck in its startup: it is stopped instead.
+      replaced.add(worker);
+      await stopService(worker, "Worker");
+    } else if (running(worker)) {
       replaced.add(worker);
       console.log(
         "Waiting for running agent turns to finish before updating the workbench…",
@@ -504,10 +632,11 @@ async function start(develop = false) {
     );
   };
   // A changed launcher cannot replace itself in place: a successor with the
-  // same arguments takes over once this one has stopped the services.
-  const relaunch = (revision: string, version = "") => {
+  // same arguments takes over once this one has stopped the services. Fails
+  // when the successor does before its own services are ready.
+  const relaunch = async (revision: string, version = "") => {
     console.log("The launcher itself changed; starting its updated version…");
-    successor = spawn(
+    const child = spawn(
       process.execPath,
       [...process.execArgv, ...process.argv.slice(1)],
       {
@@ -517,11 +646,18 @@ async function start(develop = false) {
           WORKBENCH_UPDATED_TO: revision,
           WORKBENCH_UPDATED_VERSION: version,
         },
-        stdio: "inherit",
+        stdio: ["inherit", "inherit", "inherit", "ipc", "pipe"],
       },
     );
-    successor.once("exit", (code) => {
-      process.exitCode = code ?? 1;
+    successor = child;
+    handOver = followSuccessor(child);
+    await handOver.ready;
+    if (stopping) return;
+    // From here on its exit is this launcher's, whatever the reason.
+    handOver.commit();
+    handOver = undefined;
+    void waitExit(child).then(() => {
+      process.exitCode = child.exitCode ?? 1;
       stopping = true;
       finished();
     });
@@ -541,8 +677,7 @@ async function start(develop = false) {
   const hostUpdate = (trigger: string) =>
     serialized(async () => {
       if (stopping || successor || !config.autoUpdate) return;
-      const requested = existsSync(requestFile);
-      rmSync(requestFile, { force: true });
+      const requested = takeUpdateRequest(config);
       const releases = followsReleases(config);
       const say = (
         status: HostNotice["status"],
@@ -634,6 +769,14 @@ async function start(develop = false) {
             checkout.remote,
             `Workbench ${target} is available. Install it with Update now in Settings → System.`,
           );
+        // The failure keeps its own notice, with the log. Only what says how
+        // things stood before it is out of date.
+        else if (notice?.status === "available" || notice?.status === "waiting")
+          stands(
+            "waiting",
+            checkout.head,
+            `The latest ${checkout.release ? "release" : "revision of main"}, ${target}, failed to install before, so the workbench stays on ${short(checkout.head)} and waits for a newer one. Update now in Settings → System tries it again.`,
+          );
         return;
       }
       if (requested)
@@ -675,14 +818,15 @@ async function start(develop = false) {
         if (!develop && buildStale()) await npmStep("run", "build");
         if (stopping) return;
         step = "start";
-        if (plan.relaunch) return relaunch(checkout.remote, checkout.release);
+        if (plan.relaunch)
+          return await relaunch(checkout.remote, checkout.release);
         notice = {
           status: "updated",
           revision: checkout.remote,
           message: `Workbench updated to ${target}.`,
           at: new Date().toISOString(),
         };
-        if (live && plan.restart) await startServices();
+        if (live && plan.restart) await startServices(true);
         else await recordRunning();
         report(notice);
       } catch (error) {
@@ -692,13 +836,19 @@ async function start(develop = false) {
           `Workbench update to ${target} failed; restoring ${short(checkout.head)}: ${describe(error)}`,
         );
         try {
+          if (handOver) {
+            // Nothing below may run beside what the successor started.
+            await handOver.end();
+            if (stopping) return;
+            handOver = successor = undefined;
+          }
           await stopServices();
           // --keep refuses rather than discarding anything edited meanwhile.
           if (merged) await git(["reset", "--keep", "--quiet", checkout.head]);
           if (merged && plan.install) await npmRun("ci");
           if (!develop && buildStale()) await npmRun("run", "build");
-          // The new code never became ready, so nothing has written to the
-          // migrated data since its backup was taken.
+          // The new application was held, so it served nothing after the
+          // data's backup was taken, and nothing is lost restoring it.
           restoreDataBackup(database, version);
           if (live) await startServices();
           report({
@@ -722,7 +872,8 @@ async function start(develop = false) {
         await delay(1000);
         changed.clear();
         clearTimeout(flushTimer);
-        updating = false;
+        // A successor has the services now, and watches the files itself.
+        updating = !!successor;
       }
     });
   const watchSources = () => {

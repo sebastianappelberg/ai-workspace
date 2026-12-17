@@ -13,13 +13,18 @@ own_caddy=$(managed_caddy "$front")
 caddy_paths=()
 [[ $own_caddy == false ]] || caddy_paths=(etc/caddy var/lib/caddy)
 install -d -m 0700 "$(dirname "$backup_path")"
-"$script_dir/checkpoint.sh"
+# It also leaves which Docker volumes are whose, asked for before anything stopped
+# and again once the worker had: without an answer it ends this with everything running.
+# shellcheck source=deploy/checkpoint.sh
+source "$script_dir/checkpoint.sh"
 umask 077
 # Services stay stopped after success or failure; the caller explicitly resumes them.
 # Include WAL/SHM files alongside the stopped database, all artifacts, harness secrets,
 # current release code, certificates and unfinished execution state.
-# Export only managed backing volumes after all session processes have stopped.
-mapfile -t volume_names < <(docker volume ls --filter 'name=^workbench-' --format '{{.Name}}')
+# Export the backing volumes after all session processes have stopped: this
+# installation's, and those without a label, since a copy with too much is better
+# than one that silently misses something.
+volume_names=("${volumes[@]}")
 volume_paths=()
 if (( ${#volume_names[@]} )); then
     docker volume inspect "${volume_names[@]}" > /var/lib/ai-workspace/backing-volumes.json
@@ -28,7 +33,7 @@ import json, re, sys
 for volume in json.load(open(sys.argv[1])):
     name=volume['Name']; path=volume['Mountpoint']
     if not re.fullmatch(r'workbench-[A-Za-z0-9-]+',name) or path != '/var/lib/docker/volumes/'+name+'/_data':
-        raise SystemExit('Only managed local Docker volumes can be backed up automatically')
+        raise SystemExit(f'The Docker volume {name} cannot be backed up automatically: its name or place is not one the workbench uses. Nothing was backed up')
     print(path.lstrip('/'))
 PYVOL
 )
@@ -48,4 +53,10 @@ tar --acls --xattrs --numeric-owner -C / --exclude='var/lib/ai-workspace/workben
 gzip -t "$backup_path.partial"
 mv "$backup_path.partial" "$backup_path"
 sha256sum "$backup_path" > "$backup_path.sha256"
+if (( ${#unlabelled_volumes[@]} )); then
+    echo "Included without a label that says whose they are, as volumes from before 2026-12-16 can be: ${unlabelled_volumes[*]}"
+fi
+if (( ${#other_volumes[@]} )); then
+    echo "NOT included, as their labels say that they are another workbench's: ${other_volumes[*]}"
+fi
 echo "Consistent backup: $backup_path. Copy backup and checksum off-server. Services remain stopped."

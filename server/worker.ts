@@ -813,6 +813,9 @@ process.on("message", (message) => {
   if (message === "stop") void stop();
   else if (message === "drain") draining = true;
 });
+// It never outlives the launcher that started it.
+process.on("disconnect", () => void stop());
+if (process.send && !process.connected) void stop();
 // A hosted update (deploy/update.sh) asks the same with SIGUSR2.
 process.on("SIGUSR2", () => (draining = true));
 
@@ -837,6 +840,9 @@ const claiming = (async () => {
   await recoverCredentials(config, (harness, outcome) => {
     console.log(`Subscription recovery · ${harness} · ${outcome}`);
   });
+  // The local launcher waits for this before an update counts as installed.
+  if (process.connected)
+    process.send!({ type: "service-started" }, undefined, {}, () => {});
   void reportCatalogs();
   // A sign-in a previous worker left running can no longer be completed. It
   // holds no shared login, so it is stopped beside claiming.

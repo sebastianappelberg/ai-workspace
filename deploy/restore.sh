@@ -21,6 +21,13 @@ cp "$front_file" "$settings/host.env"
 tar --occurrence=1 -xOzf "$backup_path" etc/ai-workspace/caddy.env > "$settings/backup.env" \
     || { echo 'The backup has no etc/ai-workspace/caddy.env, or could not be read. Nothing was changed.' >&2; exit 1; }
 from=$(front_door "$settings/backup.env")
+# Whose containers and volumes may be replaced: this host's, and those that the
+# backup's installation has here from a restore that stopped halfway.
+tar --occurrence=1 -xOzf "$backup_path" etc/ai-workspace/worker.env > "$settings/worker.env" \
+    || { echo 'The backup has no etc/ai-workspace/worker.env, or could not be read. Nothing was changed.' >&2; exit 1; }
+host_installation=$(installation_id /etc/ai-workspace/worker.env)
+backup_installation=$(installation_id "$settings/worker.env")
+installations="$host_installation $backup_installation"
 # Its updater would put a Caddy in place of the owner's web server.
 if [[ $front == external && $from != external ]]; then
     release=$(tar --occurrence=1 -tvzf "$backup_path" opt/ai-workspace/current | sed -n 's#.* -> /##p')
@@ -39,22 +46,26 @@ else
     lines -vE '^(APP|PREVIEW)_HOST=' "$settings/host.env" >> "$settings/caddy.env"
 fi
 "$script_dir/checkpoint.sh"
+by_owner "$installations" container ls --all
+containers=("${mine[@]}" "${unlabelled[@]}")
+by_owner "$installations" volume ls
 # Only restore trusted backups created by backup.sh. Never extract arbitrary archives as root.
 restore_stamp=$(date -u +%Y%m%dT%H%M%SZ)
 # caddy.env is never moved: it says whose web server this is at every moment, also
-# if this stops halfway, and an update or another try needs it.
+# if this stops halfway, and an update or another try needs it. Nor is worker.env,
+# which says the same of Docker's volumes, until the backup's replaces it.
 aside=/etc/ai-workspace.before-restore-$restore_stamp
 install -d -m 0700 "$aside"
 install -m 0600 "$settings/host.env" "$aside/caddy.env"
+install -m 0600 /etc/ai-workspace/worker.env "$aside/worker.env"
 install -m 0600 "$settings/caddy.env" "$front_file.next"
 mv -f "$front_file.next" "$front_file"
-find /etc/ai-workspace -mindepth 1 -maxdepth 1 ! -name caddy.env -exec mv -t "$aside" -- {} +
+find /etc/ai-workspace -mindepth 1 -maxdepth 1 ! -name caddy.env ! -name worker.env -exec mv -t "$aside" -- {} +
 for path in "${caddy_paths[@]}" /var/lib/ai-workspace /var/lib/workspace-executions /var/lib/workspace-worker /var/lib/workspace-runner /var/lib/workspace-repositories /opt/ai-workspace; do
     if there "$path"; then mv "$path" "$path.before-restore-$restore_stamp"; fi
 done
 # Restore the trusted manifest first and recreate its managed volume registrations.
 tar --acls --xattrs --numeric-owner -C / -xzf "$backup_path" var/lib/ai-workspace/backing-volumes.json
-mapfile -t containers < <(docker ps -aq --filter 'name=^/workbench-')
 if (( ${#containers[@]} )); then docker rm "${containers[@]}"; fi
 # With their labels, which say whose they are (deploy/uninstall.sh).
 volume_list=$(python3 - /var/lib/ai-workspace/backing-volumes.json <<'PYVOL'
@@ -68,6 +79,12 @@ PYVOL
 )
 while IFS=$'\x1f' read -r -a volume; do
     (( ${#volume[@]} )) || continue
+    # Backups from before they went by labels may hold another workbench's as well.
+    if [[ " ${others[*]} " == *" ${volume[0]} "* ]]; then
+        echo "Not restored, as the volume of that name here is another workbench's, by its label: ${volume[0]}"
+        without+=("--exclude=var/lib/docker/volumes/${volume[0]}")
+        continue
+    fi
     docker volume rm "${volume[0]}" 2>/dev/null || true
     docker volume create "${volume[@]:1}" "${volume[0]}" >/dev/null
 done <<< "$volume_list"

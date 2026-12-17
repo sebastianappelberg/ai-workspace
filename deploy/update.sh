@@ -181,10 +181,14 @@ if [[ -z $manual && -e $data/updates-paused ]]; then
 fi
 # Where the proxy is the owner's, nothing named Caddy on this host is the
 # workbench's, and no line below touches one.
+caddy_lost='What is in front of the workbench could not be established'
 if ! own_caddy=$(managed_caddy "$front" 2> "$state/front.log"); then
     cat "$state/front.log" >&2
-    notice failed "$here" "What is in front of the workbench could not be established, so it stays on $running_name." host "$state/front.log"
+    report failed "$here" "$caddy_lost, so it stays on $running_name." host "$state/front.log"
     exit 1
+fi
+if grep -qsF "$caddy_lost" "$notice_file"; then
+    notice current "$here" 'What is in front of the workbench is known again, so updates go on as before.'
 fi
 caddy_unit=(caddy)
 [[ $own_caddy == true ]] || caddy_unit=()
@@ -267,6 +271,11 @@ else
         else
             log "$name is still the latest release, which failed before; waiting for a newer one."
         fi
+        # The failure keeps its own notice, with the log. Only what says how things
+        # stood before it is out of date, as after a newer release was withdrawn.
+        what=release
+        [[ $channel == release ]] || what='revision of main'
+        ! standing || report waiting "$here" "The latest $what, $name, failed to install before, so the workbench stays on $running_name and waits for a newer one. Update now in Settings → System tries it again."
         exit 0
     fi
     if [[ $now != true && $automatic != true ]]; then

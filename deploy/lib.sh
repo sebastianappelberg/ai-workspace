@@ -151,6 +151,52 @@ EOF
     fi
     chmod 0600 "$config/app.env" "$config/runner.env"
 }
+# This installation's ID in Docker's labels, as its worker computes it from the
+# directory it works in (server/runtime.ts, server/worker.ts).
+installation_id() { # worker.env
+    local file=$1 directory
+    # It holds a token, so nothing else of it is ever printed.
+    if ! directory=$(sed -n 's/^EXECUTION_DIR=//p' "$file" | tail -n 1) || [[ $directory != /* ]]; then
+        echo "$file could not be read or has no EXECUTION_DIR=/..., and only that says which of Docker's containers and volumes are this workbench's. [person] Put the line back; the installer writes EXECUTION_DIR=/var/lib/workspace-executions/workbench" >&2
+        return 1
+    fi
+    directory=$(realpath -ms -- "$directory") || return 1
+    printf %s "$directory" | sha256sum | cut -c1-16
+}
+# Sorts Docker's containers or volumes by whose they are, which only a label
+# says: "mine" of these installations, "others" of another workbench on this
+# Docker, and "unlabelled" for a workbench-* that does not say. That is no sign of
+# somebody else's: containers got the label on 2026-10-15 and the volumes of
+# caches, project data and the engine's client on 2026-12-16, and Docker cannot
+# label what exists. Without an answer from Docker this fails.
+by_owner() { # IDs, docker listing command
+    local ids=$1 format='{{.Names}}' label listing line owner id fields
+    shift
+    [[ $1 != volume ]] || format='{{.Name}}'
+    # The same labels as in uninstall.sh.
+    for label in installation worker engine-template engine-spare engine-copy; do
+        format+="|{{.Label \"workbench.$label\"}}"
+    done
+    mine=() others=() unlabelled=()
+    listing=$(docker "$@" --format "$format") || { echo "No answer from: docker $*" >&2; return 1; }
+    while IFS='|' read -r -a fields; do
+        (( ${#fields[@]} )) || continue
+        owner=''
+        for label in "${fields[@]:1}"; do
+            [[ -n $label ]] || continue
+            owner=${owner:-others}
+            for id in $ids; do
+                # Containers of the worker itself have the whole ID, the rest its start.
+                [[ $label != "$id" && $label != "${id:0:12}" ]] || owner=mine
+            done
+        done
+        case $owner in
+            mine) mine+=("${fields[0]}") ;;
+            others) others+=("${fields[0]}") ;;
+            *) [[ ${fields[0]} != workbench-* ]] || unlabelled+=("${fields[0]}") ;;
+        esac
+    done <<< "$listing"
+}
 # The functions from here to "end of the copies" are also in install.sh, and all
 # but the last in uninstall.sh: both run before, or without, this file.
 # Whether something is at a path: 0 it is, 1 it is not, 2 could not look. A shell

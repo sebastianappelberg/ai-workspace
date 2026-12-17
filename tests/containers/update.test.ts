@@ -93,3 +93,15 @@ test("a host from before --tls and --proxy is handed over with its Caddy unchang
     t,
   );
 });
+
+// The revision the owner's hosts run before this one, whose backups took every
+// workbench-* volume and whose updater knows nothing of labels.
+test("a host on ad67f30 updates itself to backups by labels, and backups of both kinds restore", async (t) => {
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-labels-"));
+  await from(
+    "ad67f3004aa077f911195c88e18c7f1d30c7c517",
+    "labels-scenario.sh",
+    rootDir.path,
+    t,
+  );
+});
