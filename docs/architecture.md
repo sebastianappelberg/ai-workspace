@@ -291,6 +291,8 @@ A snippet (`server/snippets.ts`, pure helpers in `shared/snippets.ts`) is an own
 
 ## Project operations
 
+Development sessions discover and execute reads through the leased `projectRead` worker call. The application derives the project and principal from the execution, including the automation identity on delegated work. It filters the shared Operations catalogue by current project links, read kind and built-in or granted access. Collected platform data is served locally. Runner jobs record the session and execution, check the project link at claim, and use the existing grant checks. Polling checks the requesting session, project and current access before waiting and again before returning the redacted result. Workspace retains its separate owner-wide interface.
+
 A project's **Operations** tab watches its production, independently of sessions and development environments. Three records describe what's watched (`contract/connections.ts`):
 
 - A **connection** is an account and its credential, which only the runner holds: a Cloudflare token, an app's signing key, the sources' credential, or, for site checks, nothing. Its **adapter** (`cloudflare`, `github-repos`, `ops-app`, `site`) says who answers its resources. Each project has one app connection, named for its key (`ops-app:{projectId}`), so every app it makes operable trusts the same key; each owner has one connection for site checks (`site:{ownerId}`).

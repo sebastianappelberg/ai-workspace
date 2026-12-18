@@ -145,11 +145,11 @@ export function createOperationsReads(
         ownerId: owner,
         projectId,
         kind: "operation.read",
-        title: `${requestedBy.kind === "workspace" ? "Workspace read" : "Read"} “${spec.title}” on ${destinationOf(c, describe(c.adapter)?.resources)}`,
+        title: `${requestedBy.kind === "workspace" ? "Workspace read" : requestedBy.kind === "session" ? "Session read" : "Read"} “${spec.title}” on ${destinationOf(c, describe(c.adapter)?.resources)}`,
         refs: {
           resourceId: c.id,
           readId: r.id,
-          ...(requestedBy.kind === "workspace" && {
+          ...(requestedBy.kind !== "owner" && {
             sessionId: requestedBy.sessionId,
           }),
         },
@@ -214,6 +214,18 @@ export function createOperationsReads(
     })) {
       if (work.length >= capacity) break;
       if (r.leaseToken && !leaseExpired(r)) continue;
+      if (
+        r.requestedBy.kind === "session" &&
+        !projectResources(storage, r.projectId).some(
+          (x) => x.resource.id === r.resourceId,
+        )
+      ) {
+        finish(r, {
+          status: "failed",
+          error: "Resource no longer linked to this project",
+        });
+        continue;
+      }
       const c = storage.get("resources", r.resourceId);
       const target = c && targetOf(c);
       if (!c || !target || c.status === "paused") {

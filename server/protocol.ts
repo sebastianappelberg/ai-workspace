@@ -668,6 +668,33 @@ const loginState = z.object({
   version: z.number().int().nonnegative().optional(),
 });
 
+const catalogueTool = z
+  .object({
+    operation: z.literal("connection_catalogue"),
+    resourceId: idSchema.optional(),
+  })
+  .strict();
+const readTool = z
+  .object({
+    operation: z.literal("connection_read"),
+    input: z.union([
+      z
+        .object({
+          resourceId: idSchema,
+          operation: z.string().min(1).max(64),
+          input: z.record(z.string(), z.unknown()).optional(),
+        })
+        .strict(),
+      z.object({ readId: idSchema }).strict(),
+    ]),
+  })
+  .strict();
+const projectReadTool = z.discriminatedUnion("operation", [
+  catalogueTool,
+  readTool,
+]);
+export type ProjectReadTool = z.infer<typeof projectReadTool>;
+
 /** Worker → application, under /api/worker. Each `:id` comes from the call. */
 export const appCalls = {
   claim: call<Work | null>()("/claim", empty),
@@ -784,6 +811,10 @@ export const appCalls = {
     /** Project sessions: the parent and open sub-sessions. */
     tree?: { parent?: unknown; subSessions?: unknown };
   }>()("/executions/:id/context", z.object(leased)),
+  projectRead: call<unknown>()(
+    "/executions/:id/project-read",
+    z.object({ ...leased, tool: projectReadTool }).strict(),
+  ),
   workspace: call<unknown>()(
     "/executions/:id/workspace",
     z.object({
@@ -1146,6 +1177,8 @@ export const operationInputs = {
 
 /** The agent's session tools: one request shape per operation. */
 export const toolSchema = z.discriminatedUnion("operation", [
+  catalogueTool,
+  readTool,
   z.object({ operation: z.literal("diagnostics") }),
   z.object({ operation: z.literal("logs") }),
   z.object({ operation: z.literal("diff") }),

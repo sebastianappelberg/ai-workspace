@@ -143,6 +143,11 @@ export async function runTool(
     }
     // Workspace sessions read and act on the owner's other projects; the
     // application checks the lease, the action and the turn's permissions.
+    case "connection_catalogue":
+    case "connection_read":
+      return {
+        body: await app("projectRead", { leaseToken: lease, tool: b }, e.id),
+      };
     case "workspace":
       return {
         body: await app(

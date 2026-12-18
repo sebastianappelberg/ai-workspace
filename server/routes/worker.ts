@@ -120,6 +120,9 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
     };
   });
   // A Workspace turn's tools: reads in any turn, owner actions in Build turns.
+  worker("projectRead", (b, id) =>
+    workspace.projectRead(id, b.leaseToken, b.tool),
+  );
   worker("workspace", async (b, id) =>
     workspace.run(id, b.leaseToken, b.action, b.input),
   );

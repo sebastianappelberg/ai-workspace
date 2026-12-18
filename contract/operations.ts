@@ -724,7 +724,7 @@ export interface OpsRead extends Entity {
   input: Record<string, unknown>;
   requestedBy:
     | { kind: "owner" }
-    | { kind: "workspace"; sessionId: string; executionId: string };
+    | { kind: "workspace" | "session"; sessionId: string; executionId: string };
   /**
    * The access grant it runs under, when the read isn't built in, and whose
    * work it is: checked again when the runner takes it.

@@ -110,9 +110,9 @@ export function setup(
     }
   }
   function tools(job: Job) {
-    const act = async (action: string, input: unknown = {}) => {
+    const call = async (route: string, body: object) => {
       const r = await app.request(
-        `${config.origin}/api/worker/executions/${job.execution.id}/workspace`,
+        `${config.origin}/api/worker/executions/${job.execution.id}/${route}`,
         {
           method: "POST",
           headers: {
@@ -121,8 +121,7 @@ export function setup(
           },
           body: JSON.stringify({
             leaseToken: job.execution.leaseToken,
-            action,
-            input,
+            ...body,
           }),
         },
       );
@@ -134,7 +133,10 @@ export function setup(
         output,
         question: /\?\s*$/.test(output),
       });
-    return { job, act, finish };
+    const act = (action: string, input: unknown = {}) =>
+      call("workspace", { action, input });
+    const projectRead = (tool: unknown) => call("project-read", { tool });
+    return { job, act, projectRead, finish };
   }
   return {
     app,

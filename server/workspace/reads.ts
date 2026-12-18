@@ -1,3 +1,6 @@
+import type { ProjectReadTool } from "../protocol.ts";
+import { may, effectiveOrigin } from "../authority.ts";
+import { DomainError } from "../../contract/errors.ts";
 import { z } from "zod";
 import { ensure, redact, redactArtifact, type Domain } from "../domain.ts";
 import {
@@ -52,8 +55,12 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
    * that are answered here, from what its profiles collect. The rest of what
    * it lists is the resource's catalogue, which its adapter runs.
    */
-  const describedResources = (owner: string, projectId: string) =>
-    actions.operations.overview(owner, projectId).resources.flatMap((r) => {
+  const describedResources = (
+    owner: string,
+    projectId: string,
+    resources = actions.operations.overview(owner, projectId).resources,
+  ) =>
+    resources.flatMap((r) => {
       const description = integration(r.adapter);
       if (!description) return [];
       const operations = describedOperations(description).collected;
@@ -170,6 +177,46 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
       signals,
     };
   };
+
+  function catalogue(
+    owner: string,
+    b: { projectId: string; resourceId?: string },
+    collected = describedResources(owner, b.projectId),
+  ) {
+    const catalogues = actions.operations
+      .catalogues(owner, b.projectId)
+      .map(({ sealKey: _s, described: _d, ...c }) => c);
+
+    const resources = [
+      ...catalogues.map((c) => {
+        const more = collected.find((x) => x.resource.id === c.resourceId);
+        if (!more) return c;
+        const operations = [...more.operations, ...c.operations];
+        return {
+          ...c,
+          integration: more.description.name,
+          count: operations.length,
+          operations,
+        };
+      }),
+      ...collected
+        .filter((x) => !catalogues.some((c) => c.resourceId === x.resource.id))
+        .map((x) => ({
+          resourceId: x.resource.id,
+          name: x.resource.name,
+          integration: x.description.name,
+          state: "ok" as const,
+          count: x.operations.length,
+          operations: x.operations,
+        })),
+    ];
+    return {
+      untrusted: true,
+      resources: resources.filter(
+        (c) => !b.resourceId || c.resourceId === b.resourceId,
+      ),
+    };
+  }
 
   const reads: Record<
     string,
@@ -514,41 +561,7 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
         .object({ projectId: idSchema, resourceId: idSchema.optional() })
         .strict()
         .parse(input);
-      const catalogues = actions.operations
-        .catalogues(owner, b.projectId)
-        .map(({ sealKey: _s, described: _d, ...c }) => c);
-      const collected = describedResources(owner, b.projectId);
-      const resources = [
-        ...catalogues.map((c) => {
-          const more = collected.find((x) => x.resource.id === c.resourceId);
-          if (!more) return c;
-          const operations = [...more.operations, ...c.operations];
-          return {
-            ...c,
-            integration: more.description.name,
-            count: operations.length,
-            operations,
-          };
-        }),
-        ...collected
-          .filter(
-            (x) => !catalogues.some((c) => c.resourceId === x.resource.id),
-          )
-          .map((x) => ({
-            resourceId: x.resource.id,
-            name: x.resource.name,
-            integration: x.description.name,
-            state: "ok" as const,
-            count: x.operations.length,
-            operations: x.operations,
-          })),
-      ];
-      return {
-        untrusted: true,
-        resources: resources.filter(
-          (c) => !b.resourceId || c.resourceId === b.resourceId,
-        ),
-      };
+      return catalogue(owner, b);
     },
     async github_repositories(owner, input) {
       const b = z
@@ -644,5 +657,129 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
     });
   }
 
-  return { reads, connectionRead };
+  // Project sessions have no Workspace authority. Derive their target and
+  // principal from the leased execution, even when resuming a pending read.
+  async function projectRead(id: string, lease: string, tool: ProjectReadTool) {
+    const e = domain.leased(id, lease);
+    const session = store.require("sessions", e.sessionId);
+    const { ownerId: owner, projectId } = session;
+    const origin = effectiveOrigin(store, e.origin);
+    ensure(
+      e.kind !== "review" && may(e, origin, "connection_read") === true,
+      "This turn cannot read operations",
+      403,
+    );
+    const principal = readPrincipal(projectId, origin);
+    function available(resourceId?: string) {
+      const p = project(owner, projectId);
+      ensure(!p.archivedAt, "Restore this project first", 409);
+      const linked = actions.operations.overview(owner, projectId).resources;
+      const collected = describedResources(owner, projectId, linked);
+      return catalogue(
+        owner,
+        { projectId, resourceId },
+        collected,
+      ).resources.flatMap((c) => {
+        const resource = linked.find((r) => r.id === c.resourceId);
+        if (!resource) return [];
+        const local = collected.find((x) => x.resource.id === c.resourceId);
+        const operations = c.operations.filter((op) => {
+          if (op.kind !== "read" || op.unavailable) return false;
+          const cached = local?.operations.some((o) => o.id === op.id);
+          if (!cached && resource.status !== "connected") return false;
+          try {
+            actions.access.forRead(
+              owner,
+              resource,
+              op.id,
+              principal,
+              cached ? platformReads[op.id as PlatformRead] : op.id,
+            );
+            return true;
+          } catch (error) {
+            if (error instanceof DomainError && error.status === 403)
+              return false;
+            throw error;
+          }
+        });
+        return operations.length
+          ? [
+              {
+                resourceId: c.resourceId,
+                name: c.name,
+                operations,
+                local: local?.operations,
+              },
+            ]
+          : [];
+      });
+    }
+    if (tool.operation === "connection_catalogue")
+      return redactDeep({
+        untrusted: true,
+        resources: available(tool.resourceId).map(
+          ({ local: _local, ...c }) => c,
+        ),
+      });
+    function authorize(resourceId: string, operation: string) {
+      const resource = available(resourceId).find((c) =>
+        c.operations.some((o) => o.id === operation),
+      );
+      ensure(resource, "Read unavailable or access denied", 403);
+      return resource.local?.some((o) => o.id === operation);
+    }
+    function check(readId: string) {
+      const r = store.get("opsReads", readId);
+      ensure(
+        r &&
+          r.ownerId === owner &&
+          r.projectId === projectId &&
+          r.requestedBy.kind === "session" &&
+          r.requestedBy.sessionId === session.id,
+        "Read not found",
+        404,
+      );
+      authorize(r.resourceId, r.operation);
+    }
+    const b = tool.input;
+    let readId: string;
+    if ("readId" in b) {
+      readId = b.readId;
+      check(readId);
+    } else {
+      if (authorize(b.resourceId, b.operation))
+        return redactDeep({
+          untrusted: true,
+          resourceId: b.resourceId,
+          operation: b.operation,
+          ...describedRead(
+            owner,
+            projectId,
+            b.resourceId,
+            b.operation as PlatformRead,
+            b.input,
+          ),
+        });
+      readId = actions.reads.request(
+        owner,
+        projectId,
+        b,
+        { kind: "session", sessionId: session.id, executionId: id },
+        principal,
+      ).id;
+    }
+    const result = await actions.reads.settle(owner, readId);
+    domain.leased(id, lease);
+    check(readId);
+    return redactDeep({
+      untrusted: true,
+      ...result,
+      ...(result.status !== "done" &&
+        result.status !== "failed" && {
+          note: "Still running. Poll connection_read with input {readId}.",
+        }),
+    });
+  }
+
+  return { reads, connectionRead, projectRead };
 }

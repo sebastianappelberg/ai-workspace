@@ -277,6 +277,7 @@ export function createWorkspace(
     applyProposal: proposals.applyProposal,
     approvals: proposals.approvals,
     run,
+    projectRead: reads.projectRead,
     undo,
     ask,
     context,

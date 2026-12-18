@@ -886,3 +886,175 @@ test("the Workspace sees an integration's listed operations once per resource, a
   assert.deepEqual(answer.body.output, { tags: ["v1.0"] });
   assert.equal(answer.body.resourceId, c.id);
 });
+
+test("project sessions discover only authorized reads and poll their own results while linked", async (t) => {
+  const listed = standInDescription();
+  t.after(
+    registerDescription(
+      standInDescription({
+        profiles: { platform: ["deployments"], actions: ["read", "apply"] },
+        operations: [
+          { id: "deployments", title: "Deployments", kind: "read", fields: [] },
+          ...(listed.operations as OperationSpec[]),
+        ],
+        builtIn: ["deployments", "tags"],
+      }),
+    ),
+  );
+  const { store, domain, project, claimed, operationsData } = setup(t);
+  const account = store.put("connections", {
+    ...entity(),
+    ownerId: owner,
+    adapter: standInId,
+    name: "Account",
+    status: "connected",
+    accounts: [],
+    proven: [],
+    missing: [],
+    credentialVersion: 1,
+  });
+  const c = putResource(store, {
+    ownerId: owner,
+    projectId: project.id,
+    name: "repository",
+    adapter: standInId,
+    type: "repository",
+    connectionId: account.id,
+    capabilities: ["deployments"],
+    status: "connected",
+    checks: {},
+    platform: {
+      externalAccountId: "acme",
+      details: {},
+      seenAt: new Date().toISOString(),
+      domains: [],
+    },
+  });
+  const start = (projectId: string, mode: "plan" | "build") =>
+    claimed(
+      domain.createSession(owner, {
+        projectId,
+        mode,
+        prompt: "Inspect",
+        requestId: crypto.randomUUID(),
+      }).id,
+    );
+  const plan = start(project.id, "plan");
+  const build = start(project.id, "build");
+  const other = start(domain.createProject(owner, "Other").id, "plan");
+  const catalogue = { operation: "connection_catalogue" };
+  const read = (operation: string) => ({
+    operation: "connection_read",
+    input: { resourceId: c.id, operation },
+  });
+  const found = await plan.projectRead(catalogue);
+  assert.equal(found.status, 200, JSON.stringify(found.body));
+  assert.equal(found.body.untrusted, true);
+  assert.deepEqual(
+    found.body.resources[0].operations.map((o: OperationSpec) => o.id),
+    ["deployments", "tags"],
+  );
+  assert.deepEqual((await other.projectRead(catalogue)).body.resources, []);
+  assert.equal(
+    (await other.projectRead({ ...catalogue, projectId: project.id })).status,
+    400,
+  );
+  assert.equal((await other.projectRead(read("tags"))).status, 403);
+  assert.equal((await plan.projectRead(read("releases"))).status, 403);
+  assert.equal((await plan.projectRead(read("create_tag"))).status, 403);
+  assert.equal(store.all("opsReads").length, 0);
+  assert.equal(
+    (await plan.projectRead(read("deployments"))).body.status,
+    "done",
+  );
+  const ports = connectionsHost(store, domain);
+  const reads = createOperationsReads(
+    ports,
+    operationsData,
+    createProjectOperations(ports, operationsData),
+    createConnectionAccess(ports, operationsData),
+  );
+  const scope = {
+    resources: "*" as const,
+    reads: ["releases"],
+    writes: [],
+    autoApprove: [],
+    to: { projects: [project.id], automations: [] },
+  };
+  const grant = store.put("accessGrants", {
+    ...entity(),
+    ownerId: owner,
+    connectionId: account.id,
+    connectionName: account.name,
+    adapter: standInId,
+    credential: "key",
+    signed: scope,
+    scope,
+    expiresAt: new Date(Date.now() + 86400000).toISOString(),
+    assertion: {
+      credentialId: "c",
+      clientDataJSON: "d",
+      authenticatorData: "a",
+      signature: "s",
+    },
+    status: "active",
+    version: 1,
+    runnerVersion: 1,
+  });
+  const delegated = start(project.id, "plan");
+  store.put("executions", {
+    ...delegated.job.execution,
+    origin: {
+      kind: "automation",
+      automationId: "automation",
+      runId: "run",
+      depth: 1,
+      grant: "read",
+      via: { sessionId: "workspace" },
+    },
+  });
+  assert.equal((await delegated.projectRead(read("releases"))).status, 403);
+  const pending = build.projectRead(read("releases"));
+  let work;
+  for (let i = 0; i < 100 && !work; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    work = reads.claim(1)[0];
+  }
+  assert.ok(work);
+  assert.equal(work.access?.id, grant.id);
+  const readId = work.id.replace(/^read:/, "");
+  assert.deepEqual(store.require("opsReads", readId).requestedBy, {
+    kind: "session",
+    sessionId: build.job.session.id,
+    executionId: build.job.execution.id,
+  });
+  reads.report(readId, {
+    leaseToken: work.leaseToken,
+    outcome: "ok",
+    output: { releases: ["v1"] },
+  });
+  const result = await pending;
+  assert.equal(result.body.untrusted, true);
+  assert.deepEqual(result.body.output, { releases: ["v1"] });
+  const poll = { operation: "connection_read", input: { readId } };
+  assert.equal((await build.projectRead(poll)).status, 200);
+  assert.equal((await plan.projectRead(poll)).status, 404);
+  assert.equal((await other.projectRead(poll)).status, 404);
+  store.put("accessGrants", { ...grant, status: "revoked" });
+  assert.equal((await build.projectRead(poll)).status, 403);
+  const queued = plan.projectRead(read("tags"));
+  for (
+    let i = 0;
+    i < 100 && !store.all("opsReads", { status: "queued" }).length;
+    i++
+  )
+    await new Promise((done) => setTimeout(done, 10));
+  assert.equal(store.all("opsReads", { status: "queued" }).length, 1);
+  const link = store.all("projectLinks").find((l) => l.resourceId === c.id)!;
+  store.put("projectLinks", { ...link, dismissed: true });
+  assert.equal((await build.projectRead(poll)).status, 403);
+  assert.deepEqual(reads.claim(1), []);
+  assert.equal((await queued).status, 403);
+  build.finish();
+  assert.notEqual((await build.projectRead(catalogue)).status, 200);
+});
