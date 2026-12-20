@@ -115,6 +115,18 @@ test("a detected PR merge archives once, preserves history, and can be restored"
   }
 });
 
+test("a PR merge respects archiving disabled after the PR was opened", () => {
+  const { store, domain, target: t } = target();
+  try {
+    store.put("projects", { ...t.project, archiveOnMerge: false });
+    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.equal(store.require("sessions", t.session.id).archivedAt, undefined);
+    assert.ok(store.require("deliveries", t.delivery.id).mergedAt);
+  } finally {
+    store.close();
+  }
+});
+
 test("a merge with an owner message queued leaves the session open to run it", () => {
   for (const writer of [null, "owner"] as const) {
     const { store, domain, target: t } = target();

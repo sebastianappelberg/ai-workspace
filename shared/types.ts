@@ -149,6 +149,8 @@ export interface Project extends Entity {
    * session, as the button does (`Domain.mergeAutomatically`).
    */
   autoMerge?: boolean;
+  /** Archive eligible sessions after a direct or pull request merge (default true). */
+  archiveOnMerge?: boolean;
   data?: ProjectData;
 }
 /** How far sub-sessions go: levels below a top-level session, and open ones per session. */

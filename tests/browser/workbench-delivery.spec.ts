@@ -1034,7 +1034,7 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   expect(delivered.delivery.maxRepairs).toBe(3);
 });
 
-test("a project's Delivery settings choose review before merging and automatic merges", async ({
+test("a project's Delivery settings control review, automatic merges and archiving", async ({
   baseURL,
   page,
   request,
@@ -1055,7 +1055,9 @@ test("a project's Delivery settings choose review before merging and automatic m
   await settings.getByText("Delivery", { exact: true }).click();
   const review = settings.getByLabel("Review before merging to main");
   const automatic = settings.getByLabel("Merge to main automatically");
-  // A project that never chose reviews, and waits for the Merge button.
+  const archive = settings.getByLabel("Archive sessions after merge");
+  await expect(archive).toBeChecked();
+  await archive.uncheck();
   await expect(review).toBeChecked();
   await expect(automatic).not.toBeChecked();
   await review.uncheck();
@@ -1069,15 +1071,16 @@ test("a project's Delivery settings choose review before merging and automatic m
   await expect
     .poll(async () => {
       const p = await saved();
-      return [p.reviewBeforeMerge, p.autoMerge];
+      return [p.reviewBeforeMerge, p.autoMerge, p.archiveOnMerge];
     })
-    .toEqual([false, true]);
+    .toEqual([false, true, false]);
   await page.reload();
   await page.getByText("Delivery", { exact: true }).click();
   await expect(
     page.getByLabel("Review before merging to main"),
   ).not.toBeChecked();
   await expect(page.getByLabel("Merge to main automatically")).toBeChecked();
+  await expect(archive).not.toBeChecked();
   // A form left open with other edits never reverts settings saved since.
   await page.getByLabel("Name", { exact: true }).fill("Delivery options 2");
   await request.patch(`/api/projects/${project.id}`, {

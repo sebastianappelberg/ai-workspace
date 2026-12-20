@@ -196,6 +196,7 @@ export const projectPatch = z.object({
   allowContainerEngine: z.boolean().optional(),
   reviewBeforeMerge: z.boolean().optional(),
   autoMerge: z.boolean().optional(),
+  archiveOnMerge: z.boolean().optional(),
   data: z.object({ promoteOnMerge: z.boolean() }).strict().optional(),
   instructions: z.string().max(100_000).optional(),
   definition: definitionSchema.optional(),

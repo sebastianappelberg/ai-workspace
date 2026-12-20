@@ -23,6 +23,7 @@ const projectFields = (p?: Project) => ({
   engine: p?.allowContainerEngine ?? false,
   review: p?.reviewBeforeMerge ?? true,
   autoMerge: p?.autoMerge ?? false,
+  archiveOnMerge: p?.archiveOnMerge ?? true,
 });
 
 /**
@@ -61,6 +62,7 @@ export function ProjectSetup({
     [engine, setEngine] = useState(base.engine),
     [review, setReview] = useState(base.review),
     [autoMerge, setAutoMerge] = useState(base.autoMerge),
+    [archiveOnMerge, setArchiveOnMerge] = useState(base.archiveOnMerge),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [saved, setSaved] = useState(false),
@@ -80,6 +82,7 @@ export function ProjectSetup({
       engine,
       review,
       autoMerge,
+      archiveOnMerge,
     }) !== JSON.stringify(base);
   /** Shows the project as saved, discarding any edits. */
   function reset(p: Project) {
@@ -94,6 +97,7 @@ export function ProjectSetup({
     setEngine(f.engine);
     setReview(f.review);
     setAutoMerge(f.autoMerge);
+    setArchiveOnMerge(f.archiveOnMerge);
     setRemote("");
     setError("");
     setCreated(p);
@@ -274,6 +278,7 @@ export function ProjectSetup({
             // reverts a delivery setting saved elsewhere since it loaded.
             ...(review !== base.review && { reviewBeforeMerge: review }),
             ...(autoMerge !== base.autoMerge && { autoMerge }),
+            ...(archiveOnMerge !== base.archiveOnMerge && { archiveOnMerge }),
             data: { promoteOnMerge: promote },
           };
       const saved =
@@ -764,6 +769,19 @@ export function ProjectSetup({
                   After a Build turn you asked for succeeds, the session
                   requests Merge to main for all its work, as if you pressed it.
                   Automations and Workspace turns still wait for you.
+                </p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={archiveOnMerge}
+                    onChange={(e) => setArchiveOnMerge(e.target.checked)}
+                  />
+                  Archive sessions after merge
+                </label>
+                <p className="hint">
+                  Archive the session after a merge to main or a pull request
+                  merge. Sessions with queued work or open sub-sessions stay
+                  open.
                 </p>
               </details>
               <details>

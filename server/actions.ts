@@ -360,7 +360,8 @@ export function createActions(
         b.allowContainerEngine === undefined &&
           b.data === undefined &&
           b.reviewBeforeMerge === undefined &&
-          b.autoMerge === undefined,
+          b.autoMerge === undefined &&
+          b.archiveOnMerge === undefined,
         "The Workspace has no container engine, project data or merges",
       );
       ensure(

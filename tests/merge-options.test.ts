@@ -90,6 +90,33 @@ test("without review before merging, Merge to main integrates and goes straight 
   }
 });
 
+test("a direct merge can release the writer and leave the session open", () => {
+  const f = fixture({ reviewBeforeMerge: false, archiveOnMerge: false });
+  try {
+    const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+    f.finish(f.domain.claim()!, { mainRevision: main, conflictPaths: [] });
+    const { delivery, leaseToken } = f.domain.claimDelivery(d.id);
+    f.domain.recordSquash(d.id, leaseToken, {
+      revision: changedRevision,
+      mainRevision: main,
+      reviewedRevision: delivery.reviewedRevision!,
+      date: "2026-11-10T18:00:00Z",
+      message: "Update project",
+    });
+    f.domain.updateDelivery(d.id, {
+      status: "merged",
+      leaseToken,
+      revision: changedRevision,
+    });
+    const session = f.store.require("sessions", f.session.id);
+    assert.equal(session.archivedAt, undefined);
+    assert.equal(session.writer, null);
+    assert.equal(session.status, "idle");
+  } finally {
+    f.store.close();
+  }
+});
+
 test("an unreviewed merge still waits on conflicts, and its retry integrates again without review", () => {
   const f = fixture({ reviewBeforeMerge: false });
   try {

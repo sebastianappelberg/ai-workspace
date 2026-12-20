@@ -257,7 +257,11 @@ export function createDeliveryPublication(
             revision: d.squash.revision,
             baseRevision: d.squash.revision,
           });
-        if (b.status === "merged" && d.status !== "merged") {
+        if (
+          b.status === "merged" &&
+          d.status !== "merged" &&
+          store.require("projects", s.projectId).archiveOnMerge !== false
+        ) {
           // A PR may merge while a turn or manual writer is active; that work
           // stays intact. The session is done unless its sub-sessions are
           // still open or the owner has already asked for more.

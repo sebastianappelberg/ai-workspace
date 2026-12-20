@@ -120,6 +120,7 @@ test("workspace writes run through the owner's checks, record their origin, stay
     "allowContainerEngine",
     "reviewBeforeMerge",
     "autoMerge",
+    "archiveOnMerge",
   ])
     assert.equal(
       (
