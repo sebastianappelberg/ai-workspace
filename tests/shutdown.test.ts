@@ -2,6 +2,7 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -48,6 +49,23 @@ async function until(check: () => boolean, timeoutMs = 5000) {
       throw new Error("Shutdown test deadline exceeded");
     await delay(20);
   }
+}
+// The launcher refuses PORT and PORT+1 when they are taken at its start. Tests
+// run concurrently, and their outgoing connections take ephemeral ports, so a
+// port freed from that range can be taken again before the launcher binds it.
+// Choose below the ephemeral range, where only other probes compete.
+async function freeLauncherPort() {
+  const bindable = (port: number) =>
+    new Promise<boolean>((done) => {
+      const probe = createTcpServer();
+      probe.once("error", () => done(false));
+      probe.listen(port, "127.0.0.1", () => probe.close(() => done(true)));
+    });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const port = 20000 + Math.floor(Math.random() * 12000);
+    if ((await bindable(port)) && (await bindable(port + 1))) return port;
+  }
+  throw new Error("No free port pair for the launcher");
 }
 function child(source: string) {
   return spawn(process.execPath, ["-e", source], {
@@ -476,13 +494,9 @@ describe("stopping services", { concurrency: true }, () => {
     { skip: process.platform === "win32" },
     async () => {
       const { loadLocal } = await import("../server/local.ts");
-      const { createServer: portProbe } = await import("node:net");
       mkdirSync(resolve(".local"), { recursive: true });
       const home = mkdtempSync(resolve(".local/shutdown-launcher-"));
-      const probe = portProbe();
-      await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
-      const port = (probe.address() as { port: number }).port;
-      await new Promise<void>((done) => probe.close(() => done()));
+      const port = await freeLauncherPort();
       const config = loadLocal(process.cwd(), {
         WORKBENCH_HOME: home,
         OPEN_BROWSER: "false",
@@ -531,13 +545,15 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
       c.stderr!.on("data", (b) => (output += b));
       try {
         // A clean checkout builds the UI on its first launcher start. Wait for
-        // readiness rather than assuming a prebuilt dist and a five-second boot.
+        // readiness rather than assuming a prebuilt dist and a five-second boot,
+        // and stop waiting as soon as the launcher exits with its reason.
         await until(
-          () => output.includes("Press Ctrl+C to stop."),
+          () => output.includes("Press Ctrl+C to stop.") || c.exitCode !== null,
           60_000,
         ).catch(() => {
           throw new Error(output);
         });
+        assert.ok(output.includes("Press Ctrl+C to stop."), output);
         c.kill("SIGINT");
         await within(waitExit(c));
         assert.equal(c.exitCode, 0, output);
