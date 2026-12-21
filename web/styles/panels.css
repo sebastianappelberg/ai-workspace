@@ -495,6 +495,16 @@
   padding: 4px 16px 12px;
   overflow-wrap: anywhere;
 }
+.merged-diff {
+  margin: 0;
+  padding: 14px 16px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+.merged-diff a {
+  margin-left: 6px;
+  white-space: nowrap;
+}
 .changes-panel .diff {
   padding: 16px;
   min-height: 150px;

@@ -610,6 +610,29 @@ test("a later turn owns conflicts an earlier one left, and resolved dependency c
   }
 });
 
+test("an update a checkpoint commits still lands through its own record, rerunning setup", async () => {
+  const f = await fixture();
+  try {
+    await f.edit("package.json", '{"name":"ours"}\n');
+    const M = await f.upstream("package.json", '{"name":"theirs"}\n');
+    await f.follow();
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "package.json"),
+      '{"name":"both"}\n',
+    );
+    await f.runtime.resolveMergeConflicts("session", ["package.json"]);
+    const committed = await f.runtime.checkpoint("session", "Owner checkpoint");
+    assert.equal(committed.baseRevision, f.base);
+    const stale = resolve(f.runtime.directory("session"), "setup.stale");
+    rmSync(stale, { force: true });
+    await f.follow();
+    assert.equal(f.runtime.state("session")!.baseRevision, M);
+    assert.ok(existsSync(stale));
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("a draft PR's resolving step finishes the pending update without reading the remote", async () => {
   const f = await fixture();
   try {
@@ -780,6 +803,7 @@ test("a main integration finishes an update following left conflicted, then merg
       assert.equal(reported?.mainRevision, M2);
       assert.deepEqual(reported?.conflictPaths, []);
       const done = await f.runtime.checkpoint("session", "After changes");
+      assert.equal(done.baseRevision, M2, kind);
       for (const main of [M1, M2])
         assert.equal(
           (

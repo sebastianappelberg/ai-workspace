@@ -473,7 +473,7 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
     },
     async diff(owner, input) {
       const s = domain.session(sessionInput.parse(input).sessionId, owner);
-      const value = await actions.call(s, "diff");
+      const value = await actions.diff(s);
       return {
         ...value,
         content: redact(clip(String(value?.content ?? ""), 100_000)),

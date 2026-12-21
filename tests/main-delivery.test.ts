@@ -19,6 +19,7 @@ import {
   publishMain,
   resolveBaseBranch,
   reusableMainReview,
+  syncMain,
 } from "../server/main-delivery.ts";
 import { fixedAccess, gitTransport, symrefBranch } from "../server/sources.ts";
 import { sourceFor } from "./source-fixture.ts";
@@ -348,8 +349,15 @@ test("main integration preserves unresolved conflicts until an explicit scoped r
       ours.revision,
     );
     await f.runtime.resolveMergeConflicts("session", ["code.txt"]);
+    // Main moved on while the merge waited; the merged commit is still on it.
+    const later = await f.upstream("later.txt", "later\n");
+    await syncMain(f.runtime, "session", src(f)!, "main", later);
+    // Until it commits, the base is the one the session's code was built on.
+    assert.notEqual(f.runtime.state("session")!.baseRevision, theirs);
     const merged = await f.runtime.checkpoint("session", "Resolve conflict");
     assert.equal(await f.runtime.mergeHead("session"), undefined);
+    assert.equal(merged.baseRevision, theirs);
+    assert.equal(f.runtime.state("session")!.baseRevision, theirs);
     assert.deepEqual(
       (
         await f.runtime.git("session", [
@@ -648,6 +656,148 @@ test("trusted direct publication pushes one reviewed squash commit and reconcile
       ),
       /changed after independent review/,
     );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("the session's diff leaves out the main an integration merged, and shows the delivered change once merged", async () => {
+  const f = await fixture();
+  try {
+    const repo = f.runtime.repo("session");
+    const files = async (delivered?: { from: string; to: string }) => {
+      const diff = await f.runtime.diff("session", delivered);
+      return {
+        merged: diff.merged,
+        files: [...diff.content.matchAll(/^diff --git a\/(\S+)/gm)].map(
+          (m) => m[1],
+        ),
+      };
+    };
+    writeFileSync(resolve(repo, "feature.txt"), "feature\n");
+    const before = await f.runtime.checkpoint("session", "Feature");
+    const theirs = await f.upstream("other.txt", "upstream\n");
+    const integration = await integrateMain(f.runtime, f.target, src(f));
+    // Whichever Git step fails, reading the history or committing, keeps the
+    // merge pending; the next checkpoint completes it on the new base.
+    const runner = f.runtime.run;
+    for (const step of ["for-each-ref", "rev-list", "commit"]) {
+      let failed = 0;
+      f.runtime.run = async (executable, args, options) => {
+        if (!args.includes(step)) return runner(executable, args, options);
+        failed++;
+        return { code: 128, stdout: "", stderr: "interrupted" };
+      };
+      await assert.rejects(
+        f.runtime.checkpoint("session", "Integration"),
+        /interrupted/,
+        step,
+      );
+      f.runtime.run = runner;
+      assert.equal(failed, 1, step);
+      assert.equal(await f.runtime.mergeHead("session"), theirs, step);
+    }
+    const candidate = await f.runtime.checkpoint("session", "Integration");
+    assert.equal(candidate.baseRevision, theirs);
+    assert.deepEqual(await files(), {
+      merged: undefined,
+      files: ["feature.txt"],
+    });
+    // Restoring either checkpoint brings its own base back.
+    await f.runtime.restore("session", before.revision, before.baseRevision);
+    assert.deepEqual((await files()).files, ["feature.txt"]);
+    await f.runtime.restore(
+      "session",
+      candidate.revision,
+      candidate.baseRevision,
+    );
+    assert.deepEqual((await files()).files, ["feature.txt"]);
+    const recorded: Squash[] = [];
+    await publishMain(
+      f.runtime,
+      {
+        ...f.target,
+        session: { ...f.target.session, writer: "delivery" as const },
+        delivery: {
+          ...f.target.delivery,
+          status: "ready" as const,
+          mainRevision: integration.mainRevision,
+          reviewedRevision: candidate.revision,
+        },
+      },
+      src(f),
+      async (squash) => recorded.push(squash),
+    );
+    const [squash] = recorded;
+    const delivered = { from: squash.mainRevision, to: squash.revision };
+    assert.deepEqual(await files(), { merged: undefined, files: [] });
+    assert.deepEqual(await files(delivered), {
+      merged: squash.revision,
+      files: ["feature.txt"],
+    });
+    // Main moving on under the session leaves its delivered change on show.
+    const next = await f.runtime.git("session", [
+      "commit-tree",
+      `${squash.revision}^{tree}`,
+      "-p",
+      squash.revision,
+      "-m",
+      "Later main",
+    ]);
+    await f.runtime.restore("session", next, next);
+    assert.equal((await files(delivered)).merged, squash.revision);
+    // A checkpoint from before the merge doesn't hold it: nothing to show.
+    const start = before.baseRevision!;
+    await f.runtime.restore("session", start, start);
+    assert.deepEqual(await files(delivered), { merged: undefined, files: [] });
+    await f.runtime.restore("session", squash.revision, squash.revision);
+    // A delivered range that can't be read leaves the live result.
+    assert.deepEqual(await files({ ...delivered, from: "0".repeat(40) }), {
+      merged: undefined,
+      files: [],
+    });
+    // New work takes over, tracked or not.
+    writeFileSync(resolve(repo, "notes.txt"), "notes\n");
+    const untracked = await f.runtime.diff("session", delivered);
+    assert.equal(untracked.content, "New file: notes.txt");
+    assert.equal(untracked.merged, undefined);
+    writeFileSync(resolve(repo, "code.txt"), "changed\n");
+    assert.deepEqual(await files(delivered), {
+      merged: undefined,
+      files: ["code.txt"],
+    });
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("merging a branch that isn't on main keeps its changes in the session's diff", async () => {
+  const f = await fixture();
+  try {
+    const base = f.runtime.state("session")!.baseRevision;
+    await f.upstream("other.txt", "upstream\n");
+    await f.git(["checkout", "-b", "side", base!]);
+    writeFileSync(resolve(f.source, "side.txt"), "side\n");
+    await f.git(["add", "."]);
+    await f.git(["commit", "-m", "Side"]);
+    writeFileSync(
+      resolve(f.runtime.repo("session"), "feature.txt"),
+      "feature\n",
+    );
+    await f.runtime.checkpoint("session", "Feature");
+    await syncMain(f.runtime, "session", src(f)!, "main");
+    await f.runtime.git("session", ["fetch", f.source, "side"]);
+    await f.runtime.git("session", [
+      "merge",
+      "--no-ff",
+      "--no-commit",
+      "FETCH_HEAD",
+    ]);
+    const merged = await f.runtime.checkpoint("session", "Side");
+    assert.equal(merged.baseRevision, base);
+    const { content } = await f.runtime.diff("session");
+    assert.match(content, /side\.txt/);
+    assert.match(content, /feature\.txt/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

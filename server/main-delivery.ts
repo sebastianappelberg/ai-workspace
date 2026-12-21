@@ -1,13 +1,12 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { Runtime } from "./runtime.ts";
+import { Runtime, mainRef } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
 import type { SourceTransport } from "./sources.ts";
 import { storedPass } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
-const mainRef = "refs/remotes/workbench/main";
 const trustedConfig = "[core]\n repositoryformatversion = 0\n bare = true\n";
 /**
  * The source's current default branch (e.g. `master`), which a main merge

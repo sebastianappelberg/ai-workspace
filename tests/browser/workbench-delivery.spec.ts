@@ -608,6 +608,22 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     await expect(
       page.getByText("This session is archived.", { exact: true }),
     ).toBeVisible();
+    // Its Changes tab still shows what the merge delivered.
+    await page.route(`**/api/sessions/${session.id}/diff`, (route) =>
+      route.fulfill({
+        json: {
+          content: "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new",
+          merged: "c".repeat(40),
+        },
+      }),
+    );
+    await page.getByRole("tab", { name: "Changes", exact: true }).click();
+    const changes = page.locator(".changes-panel");
+    await expect(changes.locator(".merged-diff")).toContainText(
+      "Merged to main in ccccccc. No changes since.",
+    );
+    await expect(changes.getByText("1 changed file")).toBeVisible();
+    await expect(changes.getByText("No changes captured yet.")).toHaveCount(0);
     // Sending from an archived session restores it, with no separate step.
     await page.getByLabel("Message", { exact: true }).fill("Keep going");
     await page.getByRole("button", { name: "Send", exact: true }).click();

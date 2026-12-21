@@ -164,6 +164,9 @@ export function dependencyChange(
   return changed.some((p) => inputs.includes(p) || dependencyFiles.test(p));
 }
 
+/** The default branch as trusted code last fetched it into a session. */
+export const mainRef = "refs/remotes/workbench/main";
+
 /**
  * Flags for every host-side diff that reads the session's work tree: no
  * external diff or textconv drivers, and no look inside nested repositories,

@@ -7,8 +7,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Plus, Search } from "lucide-react";
-import type { Session, SessionView } from "../shared/types.ts";
+import { ArrowUpRight, Plus, Search } from "lucide-react";
+import {
+  baseBranch,
+  type Project,
+  type Session,
+  type SessionView,
+} from "../shared/types.ts";
 import { FileDiff } from "./FileDiff.tsx";
 import { Markdown } from "./Primitives.tsx";
 import type { ActionRunner, WorkbenchMemory } from "./app-types.ts";
@@ -56,21 +61,29 @@ function ChangeSummary({ view }: { view: SessionView }) {
   );
 }
 
+/** What the Changes tab reads: `merged` is the commit a merge landed as. */
+interface SessionDiff {
+  content: string;
+  merged?: string;
+}
+
 export function Changes({
   path,
+  project,
   view,
   action,
 }: {
   path: string;
+  project: Project;
   view: SessionView;
   action: ActionRunner;
 }) {
   // The live diff, read again whenever a turn ends or the code moves.
-  const [diff, setDiff] = useState<string | null>();
+  const [diff, setDiff] = useState<SessionDiff | null>();
   useEffect(() => {
     let current = true;
-    api<{ content: string }>(path + "/diff").then(
-      (d) => current && setDiff(d.content),
+    api<SessionDiff>(path + "/diff").then(
+      (d) => current && setDiff(d),
       () => current && setDiff((d) => d ?? null),
     );
     return () => {
@@ -88,18 +101,26 @@ export function Changes({
         <span>Session changes</span>
         <button
           onClick={() =>
-            void action(async () => {
-              const d = await api<{ content: string | null }>(path + "/diff");
-              setDiff(d.content);
-            })
+            void action(async () => setDiff(await api(path + "/diff")))
           }
         >
           Refresh
         </button>
       </div>
       <ChangeSummary view={view} />
-      {diff ? (
-        <FileDiff content={diff} />
+      {diff?.merged && (
+        <p className="merged-diff">
+          Merged to {baseBranch(project, view.session, view.delivery)} in{" "}
+          <code>{diff.merged.slice(0, 7)}</code>. No changes since.
+          {view.delivery?.commitUrl && (
+            <a href={view.delivery.commitUrl} target="_blank" rel="noreferrer">
+              View merge <Icon icon={ArrowUpRight} />
+            </a>
+          )}
+        </p>
+      )}
+      {diff?.content ? (
+        <FileDiff content={diff.content} />
       ) : (
         <pre className="diff">
           {diff === undefined

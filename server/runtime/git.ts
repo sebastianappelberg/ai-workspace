@@ -17,9 +17,11 @@ import {
   remoteGit,
   remoteGitError,
 } from "../git-credentials.ts";
+import { savedUpdate } from "./follow.ts";
 import {
   dependencyDirectories,
   hash,
+  mainRef,
   safeDiff,
   type CloneSource,
   type RuntimeHost,
@@ -435,6 +437,7 @@ export async function checkpointLocked(
     )
       .replace(/[\r\n]/g, " ")
       .slice(0, 120);
+    if (isMerging) await adoptMergedMain(host, id, isMerging);
     await host.git(id, ["commit", "-m", label]);
   }
   const rev = await host.git(id, ["rev-parse", "HEAD"]);
@@ -614,7 +617,47 @@ export async function resolveMergeConflicts(
   });
 }
 
-export async function diff(host: RuntimeHost, id: string) {
+/**
+ * Moves the base to the main a merge about to commit brings in, so the
+ * session's diff never counts main's own commits as its work. Saved before
+ * the commit: an interruption between the two leaves the merge pending, and
+ * the next checkpoint commits it on the same base. Left alone are a merge of
+ * anything not on main, whose changes the diff must keep showing, a main
+ * rewritten since the base, which following reapplies the session onto, and
+ * an update following started, which lands through its own record. Each
+ * check throws when Git fails, which also leaves the merge pending: once it
+ * commits, nothing would tell a later checkpoint that the base should move.
+ */
+async function adoptMergedMain(host: RuntimeHost, id: string, merged: string) {
+  if (savedUpdate(host, id)?.mainRevision === merged) return;
+  const state = host.state(id)!;
+  const onMain = await host.git(id, [
+    "for-each-ref",
+    `--contains=${merged}`,
+    "--format=%(refname)",
+    mainRef,
+  ]);
+  if (!onMain) return;
+  const rewritten = await host.git(id, [
+    "rev-list",
+    "--max-count=1",
+    state.baseRevision,
+    `^${merged}`,
+  ]);
+  if (!rewritten) host.save(id, { ...state, baseRevision: merged });
+}
+
+/**
+ * The session's own work: its files against its base. When there is none,
+ * the change its latest merge to main delivered (`delivered`), which the
+ * merge made part of the base, while the checkout still holds that merge:
+ * restoring an earlier checkpoint leaves it behind.
+ */
+export async function diff(
+  host: RuntimeHost,
+  id: string,
+  delivered?: { from: string; to: string },
+): Promise<{ content: string; revision?: string; merged?: string }> {
   const s = host.state(id)!;
   const committed = await host.git(id, [
     "diff",
@@ -630,18 +673,29 @@ export async function diff(host: RuntimeHost, id: string) {
     "--exclude-standard",
   ]);
   // Empty when nothing changed, so callers can say so.
-  return {
-    content: [
-      committed.trimEnd(),
-      ...untracked
-        .split("\n")
-        .filter(Boolean)
-        .map((p) => `New file: ${p}`),
-    ]
+  const content = [
+    committed.trimEnd(),
+    ...untracked
+      .split("\n")
       .filter(Boolean)
-      .join("\n"),
-    revision: s.revision,
-  };
+      .map((p) => `New file: ${p}`),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const live = { content, revision: s.revision };
+  if (content || !delivered) return live;
+  const { from, to } = delivered;
+  if (!(await host.ancestor(id, to, "HEAD"))) return live;
+  const merged = await host.gitResult(id, [
+    "diff",
+    ...safeDiff,
+    from,
+    to,
+    "--",
+  ]);
+  return merged.code || !merged.stdout.trim()
+    ? live
+    : { ...live, content: merged.stdout.trimEnd(), merged: to };
 }
 
 /**

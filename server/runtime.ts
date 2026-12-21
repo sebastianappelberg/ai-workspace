@@ -136,6 +136,7 @@ import {
   projectVolume,
   rebaseLabel,
   runtimeUser,
+  mainRef,
   safeDiff,
   setupCacheSnapshots,
   type CloneSource,
@@ -155,6 +156,7 @@ export {
   followLabel,
   gitSubcommand,
   hash,
+  mainRef,
   nestedHead,
   projectTmpfs,
   projectVolume,
@@ -939,8 +941,8 @@ export class Runtime {
   async resolveMergeConflicts(id: string, paths: string[]) {
     return resolveMergeConflicts(this.host, id, paths);
   }
-  async diff(id: string) {
-    return diff(this.host, id);
+  async diff(id: string, delivered?: { from: string; to: string }) {
+    return diff(this.host, id, delivered);
   }
   async restore(id: string, rev: string, baseRevision?: string) {
     return restore(this.host, id, rev, baseRevision);

@@ -230,7 +230,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
     return c.json(r);
   });
   app.get("/api/sessions/:id/diff", async (c) =>
-    c.json(await call(session(deps, c), "diff")),
+    c.json(await actions.diff(session(deps, c))),
   );
   app.get("/api/sessions/:id/logs", async (c) =>
     c.json(await call(session(deps, c), "logs")),

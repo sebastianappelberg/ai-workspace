@@ -128,6 +128,24 @@ export function createActions(
       store.require("projects", s.projectId),
     ) as Promise<Output<WorkerCalls[K]>>;
   }
+  /**
+   * The session's changes. A merge to main makes them part of its base, so
+   * until it changes again they are the ones that merge delivered.
+   */
+  function diff(s: Session) {
+    const [d] = store.list("deliveries", {
+      sessionId: s.id,
+      newest: true,
+      limit: 1,
+    });
+    return call(
+      s,
+      "diff",
+      d?.mode === "merge_main" && d.status === "merged" && d.squash
+        ? { delivered: { from: d.squash.mainRevision, to: d.squash.revision } }
+        : {},
+    );
+  }
   function event(s: Session, type: string, data: unknown) {
     store.event(type, data, s.projectId, s.id);
   }
@@ -574,6 +592,7 @@ export function createActions(
     jobs,
     env,
     call,
+    diff,
     proveForProject,
     flagForProject,
     event,

@@ -996,7 +996,12 @@ export function Workbench({
                 />
               )}
               {panel === "changes" && (
-                <Changes path={path} view={view} action={action} />
+                <Changes
+                  path={path}
+                  project={project}
+                  view={view}
+                  action={action}
+                />
               )}
               {panel === "activity" && (
                 <ActivityPanel path={path} view={view} />

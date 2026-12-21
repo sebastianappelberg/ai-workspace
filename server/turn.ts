@@ -1080,7 +1080,13 @@ async function checkAndFix(
         turn.state.commitMessage ?? turnCommitMessage(job),
       );
       revision = after.revision;
-      await s.evidence({ checkpoint: after });
+      // Committing a merge of main moves the session's base with it.
+      const rebased = after.baseRevision !== state.baseRevision;
+      state = runtime.state(id) ?? state;
+      await s.evidence({
+        checkpoint: after,
+        ...(rebased && report(environmentError)),
+      });
       if (turn.state.summary)
         await s.evidence({
           systemArtifact: {

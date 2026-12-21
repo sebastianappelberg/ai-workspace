@@ -59,6 +59,46 @@ test("review-and-fix APIs enforce ownership, writer locks, request deduplication
   assert.equal(store.list("deliveries").length, 0);
 });
 
+test("a session's diff names the change its latest delivery merged to main, and only that", async (t) => {
+  const { request, session, store, calls } = setup(t);
+  const read = async () => {
+    const response = await request(`/api/sessions/${session.id}/diff`);
+    assert.equal(response.status, 200);
+    return calls.findLast((c) => c.op === "diff").input;
+  };
+  assert.deepEqual(await read(), {});
+  const squash = {
+    revision: "b".repeat(40),
+    mainRevision: "a".repeat(40),
+    reviewedRevision: "c".repeat(40),
+    date: new Date().toISOString(),
+    message: "Feature",
+  };
+  const delivery = store.put("deliveries", {
+    ...entity(),
+    projectId: session.projectId,
+    sessionId: session.id,
+    requestedBy: "local-owner",
+    mode: "merge_main",
+    status: "ready",
+    findings: [],
+    repairs: 0,
+    maxRepairs: 1,
+    squash,
+  });
+  // Recorded before the push, the commit isn't on main yet.
+  assert.deepEqual(await read(), {});
+  store.put("deliveries", { ...delivery, status: "merged" });
+  const delivered = { from: squash.mainRevision, to: squash.revision };
+  assert.deepEqual(await read(), { delivered });
+  // Archiving keeps it.
+  const archived = await request(`/api/sessions/${session.id}`, "PATCH", {
+    archived: true,
+  });
+  assert.equal(archived.status, 200);
+  assert.deepEqual(await read(), { delivered });
+});
+
 test("only an explicitly requested delivery can claim publication and stale reviews cannot publish", async (t) => {
   const { request, domain, session, store } = setup(t);
   const j = domain.claim()!;

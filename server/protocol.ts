@@ -1131,7 +1131,13 @@ export const workerCalls = {
       version: z.string().max(100),
     }),
   ),
-  diff: call<{ content: string; revision?: string }>()("diff", empty),
+  /** The session's own work or, without any, the merge it `delivered`. */
+  diff: call<{ content: string; revision?: string; merged?: string }>()(
+    "diff",
+    z.object({
+      delivered: z.object({ from: revision, to: revision }).optional(),
+    }),
+  ),
   logs: call<{ name: string; content: string }[]>()("logs", empty),
   checkpoint: call<{
     revision: string;

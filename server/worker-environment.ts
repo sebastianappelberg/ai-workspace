@@ -110,7 +110,8 @@ const handlers: Handlers = {
   read: ({ runtime }, { session }, { path }) => runtime.read(session.id, path),
   write: ({ runtime }, { session }, { path, content, version }) =>
     runtime.write(session.id, path, content, version),
-  diff: ({ runtime }, { session }) => runtime.diff(session.id),
+  diff: ({ runtime }, { session }, { delivered }) =>
+    runtime.diff(session.id, delivered),
   logs: ({ runtime }, { session }) => runtime.logs(session.id),
   checkpoint: ({ runtime }, { session }, { label }) =>
     runtime.checkpoint(session.id, label),
