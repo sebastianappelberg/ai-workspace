@@ -25,6 +25,7 @@ const speaksForTurn = new Set<Delivery["status"]>([
   "integrating",
   "reviewing",
   "repairing",
+  "testing",
   "ready",
   "blocked",
 ]);
@@ -71,7 +72,7 @@ export function turnNotification(
 export function deliveryNotification(
   was: Delivery["status"] | undefined,
   d: Pick<DeliverySignal, "mode" | "status" | "findings"> &
-    Partial<Pick<DeliverySignal, "changedByOwner">>,
+    Partial<Pick<DeliverySignal, "changedByOwner" | "testsFailed">>,
   s: Pick<Session, "status" | "archivedAt">,
 ): string | undefined {
   if (s.archivedAt || waitsOnOwner.has(s.status)) return;
@@ -79,6 +80,7 @@ export function deliveryNotification(
     // The owner's own change stopped it: the session shows that, but it is no
     // failure, and it happens as their next turn starts.
     if (d.changedByOwner) return;
+    if (d.testsFailed) return "Pre-merge tests failed";
     if (d.findings)
       return `Review failed: ${d.findings} ${d.findings === 1 ? "issue remains" : "issues remain"}`;
     return d.mode === "merge_main" ? "Merge failed" : "Draft PR failed";

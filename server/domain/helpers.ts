@@ -99,6 +99,7 @@ export const retryIntent: Record<Retry["kind"], Message["intent"]> = {
   integration: "merge",
   review: "review",
   repair: "edit",
+  test: "review",
 };
 
 /** Why a delivery stopped when the step it waited on ended without completing. */
@@ -151,6 +152,7 @@ export const openDeliveryStatuses = [
   "awaiting_input",
   "reviewing",
   "repairing",
+  "testing",
   "ready",
 ] as const;
 

@@ -392,13 +392,28 @@ const completionSchema = z.object({
   mainRevision: revision.optional(),
   conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
   reusedReviewId: idSchema.optional(),
+  /** What a delivery's pre-merge tests found, when they gave a result. */
+  tests: z
+    .object({
+      status: z.enum(["passed", "failed", "superseded"]),
+      /** The command and the end of its output, when it failed. */
+      failure: z.string().max(10_000).optional(),
+    })
+    .optional(),
   usage: tokenUsageSchema.optional(),
   context: executionContextSchema.optional(),
 });
 export type Completion = z.infer<typeof completionSchema>;
 
 const validationRunSchema = z.object({
-  status: z.enum(["passed", "failed", "timed_out", "skipped", "superseded"]),
+  status: z.enum([
+    "passed",
+    "failed",
+    "timed_out",
+    "killed",
+    "skipped",
+    "superseded",
+  ]),
   code: z.number().int(),
   output: z.string().max(20_000),
   durationMs: z.number().nonnegative(),
@@ -410,7 +425,7 @@ const attemptSchema = z.object({
   proof: z.object({
     passed: z.boolean(),
     superseded: z.boolean().optional(),
-    step: z.enum(["setup", "start", "test"]).optional(),
+    step: z.enum(["setup", "start", "test", "testBeforeMerge"]).optional(),
     exitCode: z.number().int().optional(),
     error: z.string().max(20_000).optional(),
     validation: validationRunSchema.optional(),

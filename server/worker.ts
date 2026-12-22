@@ -193,9 +193,10 @@ const capabilities = new Map<
   { job: Job; turn: ActiveTurn; expires: number }
 >();
 
+/** For manual control, which prepares the environment once the turn ended. */
 async function interruptSession(id: string) {
   const turns = [...active.values()].filter((x) => x.job.session.id === id);
-  await Promise.all(turns.map((x) => x.interrupt()));
+  await Promise.all(turns.map((x) => x.interrupt({ prepares: true })));
   await Promise.all(turns.map((x) => x.promise));
 }
 const environmentDeps: EnvironmentDeps = {
@@ -589,18 +590,24 @@ async function sleepIdle(environments: Environments) {
       Date.now() - Date.parse(e.lastUsedAt) > e.definition.idleMinutes * 60_000;
     // Archived sessions accept no work, so they sleep without waiting for
     // the idle period. A failed environment nobody works on sleeps too, so
-    // its engine storage is not kept indefinitely.
+    // its engine storage is not kept indefinitely. Nor may pre-merge tests a
+    // stopped worker left keep running until someone works here again.
     const archived = !!(s.archivedAt || project.archived);
     if (
       ["ready", "failed"].includes(e.status) &&
-      (idle || archived) &&
+      (idle || archived || runtime.testsMayRun(s.id)) &&
       !s.writer &&
       !s.activeExecutionId &&
       e.operation?.status !== "queued" &&
       e.operation?.status !== "running" &&
       !terminals.active(s.id)
     ) {
-      await runtime.sleep(s.id);
+      try {
+        await runtime.sleep(s.id);
+      } catch (error) {
+        console.error(`Sleep ${s.id}: ${redact(String(error))}`);
+        continue;
+      }
       await app("sleep", {}, s.id).catch((error) => {
         // Work started meanwhile; it prepares the environment again.
         if (!(error instanceof DomainError && error.status === 409))

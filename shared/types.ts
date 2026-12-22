@@ -31,6 +31,11 @@ export interface EnvironmentDefinition {
   start: string;
   test: string;
   testOnTurn?: boolean;
+  /**
+   * Runs once per delivery, as `test` does, after its review passed (or was
+   * reused or skipped) and before anything is published.
+   */
+  testBeforeMerge?: string;
   /** Rebuild command for previews without a source watcher; restart afterwards. */
   refresh?: string;
   /** Watching development servers can skip the initial refresh; defaults to true. */
@@ -58,7 +63,8 @@ export interface EnvironmentDefinition {
 }
 /**
  * A definition's proof: setup and start in the session, then its test command
- * exactly as post-turn validation runs it.
+ * exactly as post-turn validation runs it, then its pre-merge tests as a
+ * delivery runs them.
  */
 export const definitionValidationSchema = z.object({
   /** Proof succeeded locally, but promoting this default needs owner Apply. */
@@ -67,7 +73,7 @@ export const definitionValidationSchema = z.object({
   id: z.string().max(100).optional(),
   status: z.enum(["running", "passed", "failed", "flagged"]),
   /** The step that failed. */
-  step: z.enum(["setup", "start", "test"]).optional(),
+  step: z.enum(["setup", "start", "test", "testBeforeMerge"]).optional(),
   exitCode: z.number().int().optional(),
   /** The end of the failing step's output. */
   output: z.string().max(5000).optional(),
@@ -214,6 +220,8 @@ export interface DeliverySignal {
   status: Delivery["status"];
   /** Review findings still open. */
   findings: number;
+  /** What is open is its failed pre-merge tests. */
+  testsFailed?: boolean;
   /** The session's latest turn was one of this delivery's steps. */
   ownsLastTurn: boolean;
   /** It stopped because the owner's work changed files after its review. */
@@ -453,7 +461,8 @@ export interface Execution extends Entity {
   actualModel?: string;
   effort?: Effort;
   status: "queued" | "running" | "succeeded" | "failed" | "paused";
-  kind: "turn" | "review" | "repair" | "integration";
+  /** `test` runs a delivery's pre-merge tests: no model, only the command. */
+  kind: "turn" | "review" | "repair" | "integration" | "test";
   integrationReply?: boolean;
   editable: boolean;
   sessionIdNative?: string;
@@ -753,6 +762,11 @@ export interface ReviewVerdict {
   summary?: string;
   validation?: string[];
 }
+/** A revision whose pre-merge tests passed, under this definition and data (hash and generation). */
+export interface TestedCode {
+  revision: string;
+  definition: string;
+}
 export interface Delivery extends Entity {
   /** Origin of the currently authorized delivery cycle, inherited by automatic work. */
   origin?: Origin;
@@ -779,6 +793,7 @@ export interface Delivery extends Entity {
     | "awaiting_input"
     | "reviewing"
     | "repairing"
+    | "testing"
     | "ready"
     | "draft"
     | "checks"
@@ -791,6 +806,10 @@ export interface Delivery extends Entity {
   revision?: string;
   reviewedRevision?: string;
   reviewExecutionId?: string;
+  /** The code and definition its pre-merge tests last passed for. */
+  tested?: TestedCode;
+  /** `findings` holds its failed pre-merge tests, not a review's blockers. */
+  testsFailed?: boolean;
   findings: string[];
   notes?: string[];
   summary?: string;

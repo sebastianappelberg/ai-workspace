@@ -44,6 +44,7 @@ const openDeliveryStatuses: Delivery["status"][] = [
   "awaiting_input",
   "reviewing",
   "repairing",
+  "testing",
   "ready",
   "draft",
   "checks",

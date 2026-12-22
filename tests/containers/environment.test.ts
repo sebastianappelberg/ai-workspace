@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -487,6 +494,89 @@ test("a session engine runs containers with shared bind mounts, preloaded images
       [...cacheVolumes(project.id), ...r.templates().map((t) => t.volume)],
     );
     await command("docker", ["rmi", layered]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pre-merge tests cut short end with their container, whatever they started, and the environment comes back", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-pre-merge-")),
+    r = new Runtime({ root, repositoryRoot: root, image }),
+    id = `pre-merge-${Date.now().toString(36)}`;
+  // A service of its own: another session, no inherited environment. The
+  // container's process list shows whether it is there.
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    setup: "echo x >> /repo/.cache/setups",
+    start: "exec python3 -m http.server 5173 --bind 0.0.0.0",
+    test: "",
+    testBeforeMerge: "env -i setsid sleep 7777 & sleep 8888",
+    volumes: [{ name: "home", mount: "/data" }],
+  };
+  const project = projectFor(`pre-merge-project-${id}`, definition);
+  const sleepers = async () =>
+    (
+      await r.docker(["top", r.name(id), "-eo", "pid,args"]).catch(() => "")
+    ).match(/^\s*\d+\s+sleep (7777|8888)$/gm)?.length ?? 0;
+  try {
+    await r.initialize(id);
+    mkdirSync(resolve(r.repo(id), ".cache"));
+    const f = fixture(id, definition, project);
+    const first = await r.prepare(f.session, f.environment, project);
+    await exec(r, id, "echo kept > /data/file");
+    const begin = (signal?: AbortSignal) =>
+      r.validate(id, { run: "testBeforeMerge", signal }).then(
+        (run) => run.status,
+        (error) => String(error),
+      );
+    const back = async (runtime: Runtime) => {
+      const woken = await runtime.prepare(f.session, f.environment, project);
+      assert.equal(await sleepers(), 0);
+      assert.equal((await fetch(woken.services[0].target)).status, 200);
+      assert.deepEqual(woken.publicPorts, first.publicPorts);
+      assert.equal(await exec(runtime, id, "cat /data/file"), "kept");
+      assert.equal(await exec(runtime, id, "cat /repo/.cache/setups"), "x");
+    };
+
+    const stop = new AbortController();
+    const stopped = begin(stop.signal);
+    while ((await sleepers()) < 2) await delay(100);
+    stop.abort();
+    assert.match(await stopped, /were stopped/);
+    assert.equal(r.state(id)?.status, "sleeping");
+    assert.equal(await r.alive(id), false);
+    await back(r);
+
+    // A worker that is gone: another one finds the tests still running.
+    const orphaned = begin();
+    while ((await sleepers()) < 2) await delay(100);
+    const next = new Runtime(r.config, r.run);
+    await assert.rejects(next.exec(id, "true"), /may still run/);
+    await back(next);
+    assert.match(await orphaned, /without a result/);
+    assert.equal(next.state(id)?.status, "ready");
+
+    // One that ends by itself while its container lives leaves the same child:
+    // killed as when out of memory, or failed. Only a pass keeps it.
+    for (const [then, status] of [
+      ["kill -9 $$", "killed"],
+      ["exit 3", "failed"],
+      ["exit 0", "passed"],
+    ]) {
+      const testBeforeMerge = `env -i setsid sleep 7777 >/dev/null 2>&1 & ${then}`;
+      f.environment.definition = { ...definition, testBeforeMerge };
+      await next.configure(id, f.environment.definition);
+      await next.prepare(f.session, f.environment, project);
+      const run = await next.validate(id, { run: "testBeforeMerge" });
+      assert.equal(run.status, status);
+      assert.equal(next.testsMayRun(id), false);
+      const passed = status === "passed";
+      assert.equal(await next.alive(id), passed);
+      assert.equal(await sleepers(), passed ? 1 : 0);
+      if (!passed) await back(next);
+    }
+  } finally {
+    await cleanup(r, [id]);
     rmSync(root, { recursive: true, force: true });
   }
 });

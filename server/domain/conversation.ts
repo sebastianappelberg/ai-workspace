@@ -24,7 +24,7 @@ export function createConversation(
     e: Execution,
     s: Session,
   ): Pick<Job, "continuation" | "freshStart"> {
-    if (e.kind === "review") return {};
+    if (e.kind === "review" || e.kind === "test") return {};
     const self = turnOf(e);
     // Most recently run first: a resumed older turn continued its conversation.
     const history = store
@@ -44,6 +44,7 @@ export function createConversation(
     const started = (x: { execution: Execution }) =>
       x.execution.id !== e.id &&
       x.execution.kind !== "review" &&
+      x.execution.kind !== "test" &&
       x.execution.attempt > 0;
     // Why there is nothing to resume, when the session has run before.
     const none = (): Pick<Job, "freshStart"> => {

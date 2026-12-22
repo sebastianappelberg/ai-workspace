@@ -1182,3 +1182,88 @@ test("a session that follows main shows where it stands, a quiet timeline line a
   await page.getByText(/Code checkpoints/).click();
   await expect(page.locator(".checkpoints .checkpoint-tag")).toHaveText("main");
 });
+
+test("a delivery shows its running pre-merge tests, resumes stopped ones and shows why failed ones stopped it", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Pre-merge tests" },
+    })
+  ).json();
+  const configured = await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      reviewBeforeMerge: false,
+      definition: { ...project.definition, testBeforeMerge: "npm run slow" },
+      sources: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          profile: "git_source",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  expect(configured.ok()).toBe(true);
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        sourceId: "repo",
+        prompt: "Deliver tested code",
+        requestId: "pre-merge-tests",
+      },
+    })
+  ).json();
+  const step = async (data: object = {}) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  await step();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByRole("button", { name: /^Merge to/ }).click();
+  const bar = page.locator(".delivery-bar"),
+    stopped = page.locator(".stopped-delivery");
+  await expect(bar).toContainText("integrating");
+  await step();
+  await expect(bar).toContainText("running pre-merge tests");
+  await step({ status: "paused", error: "Pre-merge tests were stopped" });
+  await expect(stopped).toContainText("Pre-merge tests were stopped");
+  await page.getByRole("button", { name: "Resume tests" }).click();
+  await expect(bar).toContainText("running pre-merge tests");
+  const failed = (revision: string) => ({
+    revision,
+    tests: { status: "failed", failure: "Exit code: 1\nnot ok 3 - merges" },
+  });
+  // The fixture's repairs always leave the same revision.
+  const code = ["a", "b"].map((c) => c.repeat(40));
+  for (let repair = 0; repair < 3; repair++) {
+    await step(failed(code[Math.min(repair, 1)]));
+    await expect(bar).toContainText("repairing");
+    await step();
+    await expect(bar).toContainText("running pre-merge tests");
+  }
+  await step(failed(code[1]));
+  await expect(stopped).toContainText("Pre-merge tests failed.");
+  await stopped.getByRole("button", { name: "Details" }).click();
+  await expect(stopped).toContainText("not ok 3 - merges");
+  await page.getByRole("button", { name: "Retry merge" }).click();
+  await step();
+  await step({ tests: { status: "passed" } });
+  await expect(bar).toContainText("ready");
+  await expect(bar).toContainText("Pre-merge tests passed.");
+});

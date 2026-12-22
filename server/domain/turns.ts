@@ -61,6 +61,8 @@ export interface TurnsDeps {
     | "stopUnauthorized"
     | "reusableReview"
     | "mayRetryByItself"
+    | "resumable"
+    | "preMergeTests"
     | "mergeAutomatically"
   >;
 }
@@ -133,7 +135,12 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       : undefined;
     // A delivery that has since been retried, published, merged or closed must
     // not replay this older execution, nor may a step its retry superseded.
-    if (d && (d.status !== "blocked" || lastStep(store, d)?.id !== e.id))
+    if (
+      d &&
+      (d.status !== "blocked" ||
+        lastStep(store, d)?.id !== e.id ||
+        !deps.deliveries.resumable(d, e))
+    )
       return false;
     // A run paused by a provider limit follows the session's model configured
     // since, so switching models in the session moves it off that provider.
@@ -179,7 +186,9 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
             ? "integrating"
             : e.kind === "review"
               ? "reviewing"
-              : "repairing",
+              : e.kind === "test"
+                ? "testing"
+                : "repairing",
         error: undefined,
       });
       store.event("delivery.updated", value, d.projectId, d.sessionId);
@@ -288,6 +297,14 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
     return store.transaction(() => {
       const e = leased(store, id, token),
         s = store.require("sessions", e.sessionId);
+      // The owner's stop wins over a test result that was on its way: a pass
+      // would publish. The worker keeps the pass, so Resume can reuse it.
+      if (e.kind === "test" && e.interruptRequested)
+        result = {
+          status: "paused",
+          output: "",
+          error: "Pre-merge tests were stopped",
+        };
       // Every text in the verdict is redacted; its shape stays as it was.
       if (result.review) result.review = redactReview(result.review);
       // Every review is judged at the full bar, a delivery's against its
@@ -440,6 +457,12 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         ...(incomplete && { incomplete }),
         ...(reviewArtifact && { artifactVersion: reviewArtifact.id }),
         baseRevision: judgedBase,
+        ...(result.tests && {
+          tests: {
+            ...result.tests,
+            failure: result.tests.failure && redact(result.tests.failure),
+          },
+        }),
         mainRevision: result.mainRevision,
         conflictPaths: result.conflictPaths,
         reusableReview: deps.deliveries.reusableReview(
@@ -465,6 +488,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
           store.require("deliveries", e.deliveryId),
           step,
           s.title,
+          deps.deliveries.preMergeTests(s.id),
         );
         if (t.question) store.put("sessions", { ...s, status: "question" });
         if (t.next)

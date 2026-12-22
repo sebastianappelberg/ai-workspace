@@ -207,7 +207,7 @@ export function deliveryRecovery(view: SessionView) {
   const step = steps.at(-1);
   // The server blocks such a delivery once the worker reconciles it.
   const stalled =
-    ["integrating", "reviewing", "repairing"].includes(d.status) &&
+    ["integrating", "reviewing", "repairing", "testing"].includes(d.status) &&
     !steps.some((e) => e.status === "queued" || e.status === "running");
   const stopped =
     stalled || d.status === "blocked" || d.status === "awaiting_input";
@@ -215,7 +215,13 @@ export function deliveryRecovery(view: SessionView) {
     step,
     stalled,
     stopped,
-    interrupted: stopped && step?.status === "paused" ? step : undefined,
+    // Pre-merge tests resume only on the code that was reviewed.
+    interrupted:
+      stopped &&
+      step?.status === "paused" &&
+      (step.kind !== "test" || d.reviewedRevision)
+        ? step
+        : undefined,
     cancellable: stopped && !d.prNumber && !d.conflictPaths?.length,
     // The failure the session shows is the delivery's: its card speaks for it.
     ownsFailure:
@@ -294,7 +300,10 @@ export function StoppedDelivery({
               title="Continue the interrupted delivery step"
               onClick={() => void action(() => api(path + "/resume", "POST"))}
             >
-              Resume {recovery.interrupted.kind}
+              Resume{" "}
+              {recovery.interrupted.kind === "test"
+                ? "tests"
+                : recovery.interrupted.kind}
             </button>
           )}
           {recovery.cancellable && (
@@ -566,7 +575,11 @@ export function DeliveryBar({
             ? `Merge to ${baseBranch(project, view.session, delivery)}`
             : "Requested delivery"}
         </strong>
-        <span>{delivery.status.replaceAll("_", " ")}</span>
+        <span>
+          {delivery.status === "testing"
+            ? "running pre-merge tests"
+            : delivery.status.replaceAll("_", " ")}
+        </span>
       </div>
       {delivery.prUrl && (
         <a href={delivery.prUrl} target="_blank" rel="noreferrer">
@@ -587,6 +600,10 @@ export function DeliveryBar({
       {delivery.reviewReused && (
         <small>Previous independent review reused; code is unchanged.</small>
       )}
+      {delivery.tested &&
+        delivery.tested.revision === delivery.reviewedRevision && (
+          <small>Pre-merge tests passed.</small>
+        )}
       {delivery.prNumber && (
         <PRSummary path={path} delivery={delivery} action={action} />
       )}

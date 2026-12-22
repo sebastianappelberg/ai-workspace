@@ -9,12 +9,13 @@ import {
   automaticRetry,
   repairBudget,
   retryDelivery,
+  type PreMergeTests,
   type StepOutcome,
 } from "../server/delivery-machine.ts";
 import { blocks, settleVerdict } from "../shared/review.ts";
 import type { Delivery, ReviewRound } from "../shared/types.ts";
 
-type Kind = "integration" | "review" | "repair";
+type Kind = "integration" | "review" | "repair" | "test";
 /** What the model tracks apart from the machine. */
 interface Model {
   next?: Kind;
@@ -27,6 +28,9 @@ interface Real {
   d: Delivery;
   /** The checkout's current revision, changed by repairs and integrations. */
   code: number;
+  /** The project's pre-merge tests, and the code they last passed on. */
+  tests?: PreMergeTests;
+  passed?: string;
   ids: number;
   steps: number;
 }
@@ -36,9 +40,11 @@ const open = (r?: ReviewRound) =>
 
 /** Records a step's outcome as the domain does, then checks the invariants. */
 function apply(m: Model, r: Real, step: StepOutcome) {
-  const t = afterStep(r.d, step, "Title");
+  if (step.tests?.status === "passed") r.passed = step.revision;
+  const t = afterStep(r.d, step, "Title", r.tests);
   const retry = automaticRetry(t.delivery, step, "main");
-  if (step.kind === "review" && t.next?.kind === "repair") m.repairs++;
+  if (["review", "test"].includes(step.kind) && t.next?.kind === "repair")
+    m.repairs++;
   r.d = retry?.delivery ?? t.delivery;
   m.next = retry?.kind ?? t.next?.kind;
   // Repairs, integrations and retries keep the last settled review's blockers.
@@ -47,6 +53,8 @@ function apply(m: Model, r: Real, step: StepOutcome) {
   if (r.d.status === "ready") {
     assert.equal(r.d.reviewedRevision, r.d.revision);
     assert.equal(r.d.revision, rev(r.code));
+    // With pre-merge tests, only code they passed on is ready.
+    if (r.tests) assert.equal(r.passed, rev(r.code));
   }
   // At most the budget of automatic repairs per owner request.
   assert.ok(m.repairs <= repairBudget, `${m.repairs} automatic repairs`);
@@ -84,6 +92,16 @@ class Next implements fc.Command<Model, Real> {
     const kind = m.next!;
     const executionId = `${kind}-${++r.steps}`;
     if (this.crash) return apply(m, r, { executionId, kind, status: "failed" });
+    if (kind === "test")
+      return apply(m, r, {
+        executionId,
+        kind,
+        status: "succeeded",
+        revision: rev(r.code),
+        tests: this.found
+          ? { status: "failed", failure: "Exit code: 1" }
+          : { status: "passed" },
+      });
     if (kind !== "review") {
       r.code++;
       const mainRevision = "c".repeat(40);
@@ -170,8 +188,10 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
   fc.assert(
     fc.property(
       fc.constantFrom("draft_pr", "merge_main" as const),
+      fc.boolean(),
+      fc.boolean(),
       commands,
-      (mode, cmds) => {
+      (mode, tested, unreviewed, cmds) => {
         const d: Delivery = {
           id: "d",
           createdAt: "",
@@ -184,6 +204,7 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
           findings: [],
           repairs: 0,
           maxRepairs: repairBudget,
+          ...(mode === "merge_main" && unreviewed && { unreviewed }),
         };
         fc.modelRun(
           () => ({
@@ -192,7 +213,15 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
               repairs: 0,
               open: [],
             },
-            real: { d, code: 1, ids: 0, steps: 0 },
+            real: {
+              d,
+              code: 1,
+              ids: 0,
+              steps: 0,
+              ...(tested && {
+                tests: { command: "slow", definition: "hash" },
+              }),
+            },
           }),
           cmds,
         );

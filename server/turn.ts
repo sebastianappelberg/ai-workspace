@@ -1,4 +1,5 @@
-// One claimed turn, review, repair or main integration, from preparing the
+// One claimed turn, review, repair, main integration or run of a delivery's
+// pre-merge tests, from preparing the
 // session to reporting how it ended. Each step saves what it did in the
 // execution's turn state (server/protocol.ts TurnState) before the next
 // starts, so a retry, resume or worker restart continues where it stopped:
@@ -43,6 +44,7 @@ import {
   type Attempt,
   type CheckFailure,
 } from "./environment-proof.ts";
+import { openWork, testedOtherCode } from "./delivery-machine.ts";
 import { integrateMain, reusableMainReview } from "./main-delivery.ts";
 import {
   followLine,
@@ -155,8 +157,11 @@ export interface ActiveTurn {
   job: Job;
   turn: TurnRecorder;
   record: (entry: ActivityEntry) => void;
-  /** The owner stopped it (or its lease was lost): it ends paused. */
-  interrupt: () => Promise<void>;
+  /**
+   * The owner stopped it (or its lease was lost): it ends paused. With
+   * `prepares`, the caller prepares the environment itself afterwards.
+   */
+  interrupt: (options?: { prepares?: boolean }) => Promise<void>;
   /**
    * The worker is shutting down: the agent stops, and a turn whose model
    * already finished is left to resume by itself once its lease expires.
@@ -175,6 +180,12 @@ export function startTurn(
   const capability = randomBytes(32).toString("hex");
   let stopped = false;
   const activity: ActivityEntry[] = [];
+  const tests = new AbortController();
+  let leaveAsleep = false;
+  const stop = async () => {
+    if (job.execution.kind === "test") tests.abort();
+    else await command("docker", ["stop", "--time", "10", agentContainer(job)]);
+  };
   const active: ActiveTurn = {
     job,
     turn: new TurnRecorder(deps.app, job),
@@ -187,19 +198,20 @@ export function startTurn(
           ?.replaceAll(capability, "[redacted]")
           .slice(0, 50_000),
       }),
-    interrupt: async () => {
+    interrupt: async ({ prepares } = {}) => {
       stopped = true;
-      await command("docker", ["stop", "--time", "10", agentContainer(job)]);
+      if (prepares) leaveAsleep = true;
+      await stop();
     },
-    halt: async () => {
-      await command("docker", ["stop", "--time", "10", agentContainer(job)]);
-    },
+    halt: stop,
     promise: Promise.resolve(),
   };
   active.promise = runTurn(deps, active, {
     capability,
     activity,
     stopped: () => stopped,
+    tests: tests.signal,
+    leaveAsleep: () => leaveAsleep,
     authorize: () =>
       capabilities.set(capability, {
         job,
@@ -217,6 +229,10 @@ async function runTurn(
     capability: string;
     activity: ActivityEntry[];
     stopped: () => boolean;
+    /** Ends running pre-merge tests. */
+    tests: AbortSignal;
+    /** Whoever stopped it prepares the environment. */
+    leaveAsleep: () => boolean;
     authorize: () => void;
   },
 ) {
@@ -285,9 +301,12 @@ async function runTurn(
     app("evidence", { leaseToken: lease, ...body }, e.id).catch((error) => {
       throw rejectedEvidence(error, body.systemArtifact);
     });
-  // After the model finished, a shutdown leaves the turn to resume by itself.
+  // After the model finished, a shutdown leaves the turn to resume by itself,
+  // as it does pre-merge tests, which have no model run to lose.
   const resumesLater = () =>
-    deps.stopping() && !stopped() && !!turn.state.provider;
+    deps.stopping() &&
+    !stopped() &&
+    (e.kind === "test" || !!turn.state.provider);
   const complete = (result: Completion) =>
     app("complete", { ...result, leaseToken: lease }, e.id);
   const report = (state?: RuntimeState, error?: string) =>
@@ -465,6 +484,36 @@ async function runTurn(
         }),
       });
     ensure(!stopped(), "Agent was interrupted during environment preparation");
+    if (e.kind === "test") {
+      ensure(
+        !environmentError,
+        `The environment failed, so the pre-merge tests did not run: ${environmentError}`,
+      );
+      const completion = await testBeforeMerge(runtime, job, {
+        stopped: halted,
+        signal: run.tests,
+        progress,
+        evidence,
+      }).finally(async () => {
+        // Any run but a pass left the environment asleep. Reporting that first
+        // makes sure this worker still holds the session.
+        const asleep = runtime.state(id);
+        if (asleep?.status !== "sleeping" || deps.stopping()) return;
+        await evidence({ environment: report(asleep) });
+        if (run.leaveAsleep()) return;
+        const woken = await runtime.prepareChecked(job, source, phase, {
+          deferPreview: true,
+        });
+        await evidence({ environment: report(woken.state, woken.error) });
+      });
+      if (resumesLater()) {
+        await flush().catch(() => {});
+        return;
+      }
+      await flush();
+      await complete(completion);
+      return;
+    }
     if (e.kind === "integration") {
       ensure(job.delivery?.mode === "merge_main", "No requested main delivery");
       await evidence({
@@ -520,7 +569,8 @@ async function runTurn(
           environment: report(runtime.state(id)),
         });
         // Findings the last review left open are repaired before any review.
-        const open = !!job.delivery.findings?.length;
+        const open =
+          !job.delivery.unreviewed && !!job.delivery.findings?.length;
         const reusedReviewId = open
           ? undefined
           : await reusableMainReview(
@@ -533,7 +583,7 @@ async function runTurn(
         await complete({
           status: "succeeded",
           output: open
-            ? `Integrated the latest ${integration.baseBranch}. Repairing the findings the last independent review left open, then reviewing before pushing.`
+            ? `Integrated the latest ${integration.baseBranch}. Repairing ${openWork(job.delivery)}, then reviewing before pushing.`
             : job.delivery.unreviewed
               ? `Integrated the latest ${integration.baseBranch}. This project merges without independent review; proceeding to push.`
               : reusedReviewId
@@ -1313,6 +1363,92 @@ async function checkAndFix(
         ? { mainRevision: job.delivery?.mainRevision, conflictPaths }
         : {}),
       ...(reusedReviewId ? { reusedReviewId } : {}),
+    },
+  };
+}
+
+/**
+ * Runs a delivery's pre-merge tests on exactly the reviewed revision and says
+ * how the step ends. A stop, a runtime that went away and a killed command
+ * (usually out of memory) say nothing about the code, so they fail the step
+ * instead of reporting failed tests.
+ */
+export async function testBeforeMerge(
+  runtime: Pick<Runtime, "validate" | "state">,
+  job: Job,
+  s: {
+    stopped: () => boolean;
+    signal?: AbortSignal;
+    progress: (title: string) => void;
+    evidence: (
+      body: Omit<Input<AppCalls["evidence"]>, "leaseToken">,
+    ) => Promise<unknown>;
+  },
+): Promise<Completion> {
+  const id = job.session.id,
+    revision = job.delivery?.reviewedRevision;
+  const superseded = (error: string): Completion => ({
+    status: "failed",
+    output: "The pre-merge tests did not run.",
+    error,
+    tests: { status: "superseded" },
+  });
+  if (!revision) return superseded(testedOtherCode);
+  s.progress("Running the pre-merge tests");
+  const run = await runtime
+    .validate(id, {
+      run: "testBeforeMerge",
+      revision,
+      signal: s.signal,
+    })
+    // Before anything else: a stop ends the command with a failure of its own.
+    .finally(() => ensure(!s.stopped(), "Pre-merge tests were stopped"));
+  if (run.status === "superseded") return superseded(run.output);
+  const passed: Completion = {
+    status: "succeeded",
+    output: "",
+    revision,
+    tests: { status: "passed" },
+  };
+  if (run.status === "skipped")
+    return {
+      ...passed,
+      output:
+        "The environment definition no longer declares pre-merge tests. Proceeding to publish.",
+    };
+  const test = runtime.state(id)!.definition.testBeforeMerge!;
+  const ended = `Exit code: ${run.code}${run.cached ? " (reused passing result)" : ""}${run.status === "timed_out" ? " (timed out)" : ""}`;
+  await s.evidence({
+    systemArtifact: {
+      stream: artifactStream("test-before-merge:", test),
+      kind: "test",
+      name: artifactName(test, {
+        prefix: "Pre-merge tests: ",
+        fallback: "test command",
+      }),
+      mime: "text/plain",
+      content: `${ended}\n${run.output}`,
+      revision,
+    },
+  });
+  if (run.status === "passed")
+    return {
+      ...passed,
+      output: run.cached
+        ? "The pre-merge tests already passed for this exact code; reusing that result and proceeding to publish."
+        : `The pre-merge tests passed in ${Math.max(1, Math.round(run.durationMs / 1000))} s. Proceeding to publish.`,
+    };
+  ensure(
+    run.status === "failed" || run.status === "timed_out",
+    "The pre-merge tests were killed, usually because the session's container ran out of memory. Their output is in the test artifact.",
+  );
+  return {
+    status: "succeeded",
+    output: `The pre-merge tests ${run.status === "timed_out" ? "timed out" : `failed with exit code ${run.code}`}, so nothing was published. Their output is in the test artifact.`,
+    revision,
+    tests: {
+      status: "failed",
+      failure: `Pre-merge tests ${run.status === "timed_out" ? "timed out" : "failed"}: ${artifactName(test, { fallback: "test command" })}\n${ended}\n${run.output.slice(-4000)}`,
     },
   };
 }

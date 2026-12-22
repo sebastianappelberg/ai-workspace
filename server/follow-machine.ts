@@ -71,6 +71,7 @@ const deliveryOwns: Delivery["status"][] = [
   "awaiting_input",
   "reviewing",
   "repairing",
+  "testing",
   "ready",
 ];
 

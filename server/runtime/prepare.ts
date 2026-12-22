@@ -23,6 +23,7 @@ import type {
 import { previewOwnerToken } from "../auth.ts";
 import { containerPidsArg } from "../execution.ts";
 import { engineOf } from "../validation.ts";
+import { endLeftTests } from "./files-validation.ts";
 import {
   PreviewTimeout,
   hash,
@@ -485,6 +486,7 @@ export async function prepareSession(
   let stalePreview = false;
   const prepared = await host.lock(session.id, async () => {
     const id = session.id;
+    await endLeftTests(host, id);
     // An update an interruption cut short makes setup stale before it runs.
     if (host.state(id)?.baseRevision)
       await host.settleUpdate(id).catch(() => {});

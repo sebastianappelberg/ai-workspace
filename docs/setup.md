@@ -455,7 +455,7 @@ Keep these behaviors in mind when operating or modifying a hosted installation:
 - **Local:**
   - `npm run local:doctor` — Docker, agent image, subscription files, models, GitHub connection.
   - `npm run -s local:api -- /api/state` — full owner state JSON without exposing secrets.
-  - `npm run verify` — TypeScript check, Vite build, `oxlint`, `prettier --check`, and unit/API tests (`npm test`).
+  - `npm run verify` — TypeScript check, Vite build, `oxlint`, `prettier --check`, and unit/API tests (`npm test`). `npm run verify:unit` leaves out the slow launcher tests, which `npm run test:launcher` runs.
 - **Hosted:**
   - `python3 scripts/launch.py status --app ai.example.com` (or `--domain example.com`).
   - `sudo journalctl -u ai-workspace -u ai-workspace-worker -u ai-workspace-runner -u caddy -n 50`.

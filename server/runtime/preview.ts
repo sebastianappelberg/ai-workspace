@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
 import { idSchema } from "../../shared/types.ts";
+import { endLeftTests } from "./files-validation.ts";
 import {
   PreviewTimeout,
   type RuntimeHost,
@@ -309,6 +310,7 @@ export async function refreshPreview(
   force = false,
 ) {
   return host.lock(id, async () => {
+    await endLeftTests(host, id);
     const state = host.state(id);
     ensure(
       state?.status === "ready",

@@ -41,6 +41,7 @@ export function deliverySignal(
     mode: d.mode,
     status: d.status,
     findings: d.findings.length,
+    ...(d.testsFailed && { testsFailed: true }),
     ownsLastTurn: last?.deliveryId === d.id,
     changedByOwner: d.error === filesChangedAfterReview,
   };

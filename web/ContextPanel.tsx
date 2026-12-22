@@ -24,14 +24,14 @@ function SaveValidation({
   if (validation.status === "running")
     return (
       <p className="hint">
-        Validating: setup, start and the test command run before the project
-        default changes.
+        Validating: setup, start, the test command and any pre-merge tests run
+        before the project default changes.
       </p>
     );
   if (validation.status === "passed")
     return (
       <p className="hint">
-        Saved as the project default: setup, start and the test command passed.
+        Saved as the project default: setup, start and its tests passed.
       </p>
     );
   if (validation.status === "flagged")
@@ -102,8 +102,9 @@ function EnvironmentForm({
       <button disabled={disabled}>Save and prepare</button>
       <p className="hint">
         Prepares the session with this definition and runs its test command. It
-        becomes the project default only when setup, start and the test pass;
-        otherwise the agent fixes it. Code and data volumes remain available.
+        becomes the project default only when setup, start and the tests pass,
+        including any <code>testBeforeMerge</code>; otherwise the agent fixes
+        it. Code and data volumes remain available.
       </p>
       <SaveValidation
         validation={validation}
@@ -123,8 +124,10 @@ function EnvironmentForm({
         reload. Changes then rebuild and restart the preview while keeping
         services and data. Set <code>testOnTurn: true</code> to run the full
         test command after every edit; otherwise the agent chooses targeted
-        checks. Watching development servers can set{" "}
-        <code>refreshOnPrepare: false</code>
+        checks. Set <code>testBeforeMerge</code> to a command for slower tests
+        that run once per merge or draft PR instead: after its review passes and
+        before anything is published. Failures go back to the agent. Watching
+        development servers can set <code>refreshOnPrepare: false</code>
         to skip the initial build while retaining explicit rebuilds. To reuse
         installed dependencies across sessions, set <code>setupCache</code> with
         tracked input files and ignored directories, for example{" "}

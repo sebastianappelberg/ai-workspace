@@ -15,7 +15,7 @@ import type { SourceTransport } from "./sources.ts";
 export const maxFixRounds = 2;
 /** Failed definition proofs per turn before the agent must flag or stop. */
 export const maxFailedProofs = 3;
-type ProofStep = "setup" | "start" | "test";
+type ProofStep = "setup" | "start" | "test" | "testBeforeMerge";
 export interface Proof {
   passed: boolean;
   /** The session was configured differently meanwhile; nothing was proven. */
@@ -39,11 +39,14 @@ export interface ProofRuntime {
     target: { session: Session; environment: Environment; project: Project },
     source?: SourceTransport,
     phase?: (title: string, detail?: string) => void,
-    options?: { fullPreviewWait?: boolean },
+    options?: { fullPreviewWait?: boolean; deferPreview?: boolean },
   ): Promise<{ state: RuntimeState; error?: string }>;
   validate(
     id: string,
-    options?: { definition?: EnvironmentDefinition },
+    options?: {
+      definition?: EnvironmentDefinition;
+      run?: "test" | "testBeforeMerge";
+    },
   ): Promise<ValidationRun>;
 }
 const tail = (text: string, length = 4000) =>
@@ -56,8 +59,9 @@ export function preparationStep(error: string): "setup" | "start" {
 }
 /**
  * Prepares a definition in the session (setup, services, start, preview) and
- * runs its test command through the same `validate` that post-turn validation
- * uses. The result belongs to exactly this definition: if the session was
+ * runs its test command, then its pre-merge tests, through the same `validate`
+ * that post-turn validation and deliveries use. Both must pass: a broken
+ * pre-merge command would otherwise first show at a delivery. The result belongs to exactly this definition: if the session was
  * configured differently meanwhile, the proof is superseded rather than
  * passed. With `apply`, the definition is configured first; without it, it
  * must already be the session's.
@@ -101,25 +105,51 @@ export async function proveDefinition(
       state,
       proof: { passed: false, step: preparationStep(error), error },
     };
-  const test = state.definition.test;
-  if (test.trim()) options.phase?.("Running the test command", test);
-  const validation = await runtime.validate(target.session.id, { definition });
-  if (validation.status === "superseded") return superseded(validation);
-  if (validation.status === "passed" || validation.status === "skipped")
-    return { state, proof: { passed: true, validation } };
-  return {
-    state,
-    proof: {
-      passed: false,
-      step: "test",
-      exitCode: validation.code,
-      validation,
-      error:
-        validation.status === "timed_out"
-          ? `The test command timed out: ${test}\n${tail(validation.output)}`
-          : `The test command failed with exit code ${validation.code}: ${test}\n${tail(validation.output)}`,
-    },
+  const prove = async (
+    run: "test" | "testBeforeMerge",
+    name: string,
+  ): Promise<{ state: RuntimeState; proof: Proof }> => {
+    const test = state.definition[run] ?? "";
+    if (test.trim()) options.phase?.(`Running the ${name}`, test);
+    const validation = await runtime.validate(target.session.id, {
+      definition,
+      run,
+    });
+    if (validation.status === "superseded") return superseded(validation);
+    if (validation.status === "passed" || validation.status === "skipped")
+      return { state, proof: { passed: true, validation } };
+    return {
+      state,
+      proof: {
+        passed: false,
+        step: run,
+        exitCode: validation.code,
+        validation,
+        error:
+          validation.status === "timed_out"
+            ? `The ${name} timed out: ${test}\n${tail(validation.output)}`
+            : `The ${name} failed with exit code ${validation.code}: ${test}\n${tail(validation.output)}`,
+      },
+    };
   };
+  const tested = await prove("test", "test command");
+  if (!tested.proof.passed || !state.definition.testBeforeMerge?.trim())
+    return tested;
+  // Tests that didn't pass left the environment asleep; what follows needs it.
+  const wake = () =>
+    runtime.prepareChecked(target, options.source, options.phase, {
+      deferPreview: true,
+    });
+  const beforeMerge = await prove(
+    "testBeforeMerge",
+    "pre-merge test command",
+  ).catch(async (error) => {
+    await wake();
+    throw error;
+  });
+  if (beforeMerge.proof.passed) return tested;
+  if (beforeMerge.proof.superseded) return beforeMerge;
+  return { ...beforeMerge, state: (await wake()).state };
 }
 /**
  * A proof of code the session no longer holds proves nothing: when the
@@ -174,7 +204,8 @@ export function proofRefusal(attempts: Attempt[], flag: boolean) {
     return `This turn already had ${failed} failed environment attempts. If only the test command still fails, call environment with the definition and flag:{reason} to save it flagged for the owner; otherwise stop, keep the project's definition, and explain what is needed.`;
 }
 /** Only a definition that sets up and starts can be saved with a failing test. */
-export const flaggable = (proof: Proof) => proof.step === "test";
+export const flaggable = (proof: Proof) =>
+  proof.step === "test" || proof.step === "testBeforeMerge";
 /** The latest attempt, when the agent left it neither fixed nor flagged. */
 export function pendingAttempt(attempts: Attempt[]) {
   const last = attempts.at(-1);
@@ -192,7 +223,8 @@ export function flagsUnsaved(project: Project, attempt: Attempt) {
 }
 /**
  * The project's flagged definition is still the session's: its failing test
- * is the known failure the flag records, not one this turn introduced.
+ * is the known failure the flag records, not one this turn introduced. A flag
+ * for failing pre-merge tests says the test command passed.
  */
 export function knownFailure(
   tuned: Project["tuned"],
@@ -201,6 +233,7 @@ export function knownFailure(
 ) {
   return (
     tuned?.validation?.status === "flagged" &&
+    tuned.validation.step !== "testBeforeMerge" &&
     canonicalJson(definition) === canonicalJson(projectDefinition)
   );
 }

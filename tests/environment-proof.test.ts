@@ -116,6 +116,59 @@ test("a proof prepares the definition and then runs its test the way post-turn v
   );
 });
 
+test("a definition's pre-merge tests are proven after its test command, and both must pass", async () => {
+  const definition = {
+    ...defaultDefinition(),
+    test: "quick",
+    testBeforeMerge: "slow",
+  };
+  const prove = async (failing?: string) => {
+    const { runtime } = fakeRuntime();
+    const ran: string[] = [];
+    runtime.validate = async (_id, options) => {
+      const run = options?.run ?? "test";
+      ran.push(run);
+      return run === failing
+        ? { status: "failed", code: 3, output: "broken", durationMs: 1 }
+        : { status: "passed", code: 0, output: "ok", durationMs: 1 };
+    };
+    const { proof } = await proveDefinition(runtime, target, definition);
+    return { ran, proof };
+  };
+  // Any end but a pass leaves the environment asleep: the proof wakes it.
+  for (const cut of ["timed_out", "failed", "killed", "no result"] as const) {
+    const { runtime, calls } = fakeRuntime();
+    runtime.validate = async (_id, options) => {
+      if (options?.run !== "testBeforeMerge")
+        return { status: "passed", code: 0, output: "", durationMs: 1 };
+      if (cut === "no result") throw new Error(cut);
+      return { status: cut, code: 1, output: "", durationMs: 1 };
+    };
+    const proven = proveDefinition(runtime, target, definition);
+    if (cut === "no result") await assert.rejects(proven, /no result/);
+    else assert.equal((await proven).proof.step, "testBeforeMerge");
+    assert.equal(calls.filter((c) => c.startsWith("prepare")).length, 2);
+  }
+  const both = await prove();
+  assert.deepEqual(both.ran, ["test", "testBeforeMerge"]);
+  assert.equal(both.proof.passed, true);
+  // A failing test command says enough: the slower tests don't run.
+  assert.deepEqual((await prove("test")).ran, ["test"]);
+  const broken = (await prove("testBeforeMerge")).proof;
+  assert.equal(broken.passed, false);
+  assert.equal(broken.step, "testBeforeMerge");
+  assert.equal(broken.exitCode, 3);
+  assert.match(broken.error!, /pre-merge test command failed.*slow/);
+  assert.ok(flaggable(broken));
+  // That flag excuses no failure of the test command, which passed.
+  const tuned = {
+    by: "agent",
+    at: "",
+    validation: validationRecord(broken, "agent", undefined, "Needs a fix"),
+  } as Project["tuned"];
+  assert.equal(knownFailure(tuned, definition, definition), false);
+});
+
 test("a proof belongs to the definition it was asked about: a session configured differently meanwhile supersedes it", async () => {
   const asked = { ...defaultDefinition(), test: "false" };
   // Another definition was configured before preparation ran.

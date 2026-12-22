@@ -13,6 +13,7 @@ import type {
   TurnMode,
 } from "../../shared/types.ts";
 import type { PublicationUpdate } from "../delivery-machine.ts";
+import type { Completion } from "../protocol.ts";
 import type { entity } from "../store.ts";
 
 /** What the Workspace's ask does for a run without a project of its own. */
@@ -111,6 +112,7 @@ export interface CompleteResult {
   mainRevision?: string;
   conflictPaths?: string[];
   reusedReviewId?: string;
+  tests?: Completion["tests"];
   usage?: TokenUsage;
   context?: ExecutionContext;
 }

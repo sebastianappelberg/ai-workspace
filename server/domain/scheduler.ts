@@ -1,5 +1,6 @@
 import type { Execution, Job, Session } from "../../shared/types.ts";
 import { effectiveOrigin, may } from "../authority.ts";
+import { filesChangedAfterReview } from "../delivery-machine.ts";
 import { grantLease, leaseExpired, releasedLease } from "../leases.ts";
 import type { Operations } from "../operations.ts";
 import { turnStateSchema, type Work } from "../protocol.ts";
@@ -113,6 +114,34 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         store.require("projects", s.projectId).archivedAt
       )
         continue;
+      // Pre-merge tests queued behind a turn that changed the code since its
+      // review have nothing left to test: that turn stopped their delivery.
+      if (
+        e.kind === "test" &&
+        store.require("deliveries", e.deliveryId!).status !== "testing"
+      ) {
+        store.put("executions", {
+          ...e,
+          status: "failed",
+          error: filesChangedAfterReview,
+        });
+        store.put("messages", {
+          ...store.require("messages", e.messageId),
+          state: "complete",
+        });
+        if (
+          s.status === "queued" &&
+          !queue.some((x) => x.id !== e.id && x.sessionId === s.id)
+        )
+          store.put("sessions", { ...s, status: "idle" });
+        store.event(
+          "execution.completed",
+          { id: e.id, status: "failed" },
+          s.projectId,
+          s.id,
+        );
+        continue;
+      }
       // A queued edit starts only while whoever asked may still edit: the
       // read-only lock, or an automation lowered or disabled since it queued.
       const held = !e.editable
@@ -351,13 +380,15 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
   /**
    * A turn whose model already finished loses nothing by running again: the
    * worker continues with its saved model run or reports its saved result,
-   * without asking the model. It resumes once; a stop the owner asked for,
+   * without asking the model. Pre-merge tests have no model run to lose: the
+   * next worker stops what is left of them and runs them again, or reuses
+   * their pass. It resumes once; a stop the owner asked for,
    * or one that repeats, waits.
    */
   function autoResumable(e: Execution, s: Session) {
     const turn = turnOf(e);
     return (
-      !!(turn.provider || turn.result) &&
+      (e.kind === "test" || !!(turn.provider || turn.result)) &&
       !e.interruptRequested &&
       (e.autoResumes ?? 0) < 1 &&
       s.writer !== "handoff" &&

@@ -11,6 +11,7 @@ import {
   repairStop,
   repairFindings,
   retryDelivery,
+  testFirst,
   type StepOutcome,
 } from "../server/delivery-machine.ts";
 import { settleVerdict, withRound } from "../shared/review.ts";
@@ -696,4 +697,115 @@ test("repairs share the full review for context and keep only blockers in scope"
     "Title",
   ).delivery;
   assert.ok(retryDelivery(stopped, "main").content.endsWith(repair.content));
+});
+
+test("without pre-merge tests a ready delivery publishes as before; with them it first needs their pass on its code", () => {
+  const tests = { command: "slow", definition: "one" };
+  const passing = step({ review: { passed: true, findings: [] }, revision: a });
+  for (const none of [undefined, { command: "  ", definition: "one" }])
+    assert.equal(
+      afterStep(delivery(), passing, "Title", none).delivery.status,
+      "ready",
+    );
+  const queued = afterStep(delivery(), passing, "Title", tests);
+  assert.equal(queued.delivery.status, "testing");
+  assert.equal(queued.delivery.reviewedRevision, a);
+  assert.equal(queued.next?.kind, "test");
+  const testing = queued.delivery;
+  const run = (fields: Partial<StepOutcome>, d = testing) =>
+    afterStep(d, step({ kind: "test", revision: a, ...fields }), "T", tests);
+  const ready = run({ tests: { status: "passed" } });
+  assert.equal(ready.delivery.status, "ready");
+  assert.equal(ready.next, undefined);
+  assert.deepEqual(ready.delivery.tested, { revision: a, definition: "one" });
+  // A pass counts only for its own revision and definition.
+  assert.equal(testFirst(ready.delivery, tests), undefined);
+  assert.equal(
+    testFirst(ready.delivery, { ...tests, definition: "two" })?.next?.kind,
+    "test",
+  );
+  assert.equal(
+    testFirst({ ...ready.delivery, reviewedRevision: m }, tests)?.next?.kind,
+    "test",
+  );
+  // A pass for other code, or without a standing review, publishes nothing.
+  for (const other of [
+    run({ tests: { status: "passed" }, revision: m }),
+    run({ status: "failed", tests: { status: "superseded" } }),
+    run(
+      { tests: { status: "passed" } },
+      { ...testing, reviewedRevision: undefined },
+    ),
+  ]) {
+    assert.equal(other.delivery.status, "blocked");
+    assert.equal(other.delivery.reviewedRevision, undefined);
+    assert.equal(other.next, undefined);
+  }
+});
+
+test("failed pre-merge tests repair within the budget; a run without a result blames no code", () => {
+  const tests = { command: "slow", definition: "one" };
+  const testing = delivery({
+    status: "testing",
+    reviewedRevision: a,
+    revision: a,
+  });
+  const failure = "Pre-merge tests failed: slow\nExit code: 1\nboom";
+  const outcome = step({
+    kind: "test",
+    revision: a,
+    tests: { status: "failed", failure },
+  });
+  const failed = afterStep(testing, outcome, "Title", tests);
+  assert.equal(failed.delivery.status, "repairing");
+  assert.equal(failed.delivery.repairs, 1);
+  assert.equal(failed.delivery.reviewedRevision, undefined);
+  assert.equal(failed.next?.kind, "repair");
+  assert.match(failed.next!.content, /slow\nExit code: 1\nboom/);
+  // The repaired code is reviewed again, and then tested again.
+  const repaired = afterStep(
+    failed.delivery,
+    step({ kind: "repair", revision: m }),
+    "Title",
+    tests,
+  );
+  assert.equal(repaired.next?.kind, "review");
+  assert.equal(repaired.delivery.testsFailed, undefined);
+  // A project that merges without review tests the repaired code directly.
+  const unreviewed = afterStep(
+    { ...failed.delivery, mode: "merge_main", unreviewed: true },
+    step({ kind: "repair", revision: m }),
+    "Title",
+    tests,
+  );
+  assert.equal(unreviewed.next?.kind, "test");
+  assert.equal(unreviewed.delivery.reviewedRevision, m);
+  // A spent budget stops for the owner, whose retry repairs the tests first.
+  const spent = { ...testing, repairs: repairBudget };
+  const stopped = afterStep(spent, outcome, "Title", tests);
+  assert.equal(stopped.delivery.status, "blocked");
+  assert.match(stopped.delivery.error!, /^Pre-merge tests failed\./);
+  assert.equal(automaticRetry(stopped.delivery, outcome, "main"), undefined);
+  const retry = retryDelivery(stopped.delivery, "main");
+  assert.equal(retry.kind, "repair");
+  assert.match(retry.content, /pre-merge tests .* failed[\s\S]*boom/);
+  assert.doesNotMatch(retry.content, /full review/);
+
+  // An environment failure stops without a repair and, once, runs the tests
+  // again on the same review; an interruption waits for Resume.
+  const broken = step({ kind: "test", status: "failed", error: "Docker down" });
+  const d = afterStep(testing, broken, "Title", tests).delivery;
+  assert.equal(d.status, "blocked");
+  assert.equal(d.error, "Docker down");
+  assert.deepEqual([d.repairs, d.findings], [0, []]);
+  const again = automaticRetry(d, broken, "main")!;
+  assert.equal(again.kind, "test");
+  assert.equal(again.delivery.status, "testing");
+  assert.equal(again.delivery.reviewedRevision, a);
+  const twice = afterStep(again.delivery, broken, "Title", tests).delivery;
+  assert.equal(automaticRetry(twice, broken, "main"), undefined);
+  assert.equal(
+    automaticRetry(d, { ...broken, status: "paused" }, "main"),
+    undefined,
+  );
 });

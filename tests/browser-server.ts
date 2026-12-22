@@ -510,6 +510,7 @@ app.post("/api/test/review-step", async (c) => {
     question,
     conflictPaths,
     reusedReviewId,
+    tests,
     revision,
     checkpoints,
     artifacts,
@@ -556,6 +557,7 @@ app.post("/api/test/review-step", async (c) => {
     question,
     conflictPaths,
     reusedReviewId,
+    tests,
     ...(execution.kind === "integration"
       ? { mainRevision: "c".repeat(40) }
       : {}),

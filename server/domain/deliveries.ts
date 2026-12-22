@@ -22,7 +22,10 @@ import {
   resolveUpdate,
   resolvesUpdateFirst,
   retryDelivery,
+  testFirst,
+  type PreMergeTests,
 } from "../delivery-machine.ts";
+import { definitionHash } from "../follow-machine.ts";
 import { storedReview } from "../providers.ts";
 import { entity, now, type Store } from "../store.ts";
 import type { Artifacts } from "./artifacts.ts";
@@ -144,18 +147,28 @@ export function createDeliveries(
   function interruptedDelivery(sessionId: string) {
     const d = openDelivery(store, sessionId);
     const e = d && lastStep(store, d);
-    return e?.status === "paused" ? e : undefined;
+    return e?.status === "paused" && resumable(d!, e) ? e : undefined;
+  }
+
+  /** Pre-merge tests only ever run on code whose review still stands. */
+  function resumable(d: Delivery, e: Execution) {
+    return e.kind !== "test" || !!d.reviewedRevision;
   }
 
   /**
-   * An integrating, reviewing or repairing delivery waits on a queued or
+   * An integrating, reviewing, repairing or testing delivery waits on a queued or
    * running step. When that step stopped without completing (its lease
    * expired, or the read-only lock paused it before it started), the delivery
    * is blocked so the owner can resume, retry or cancel it instead of it
    * waiting forever.
    */
   function reconcileDeliveries(sessionId?: string) {
-    for (const status of ["integrating", "reviewing", "repairing"] as const)
+    for (const status of [
+      "integrating",
+      "reviewing",
+      "repairing",
+      "testing",
+    ] as const)
       for (const d of store.all("deliveries", {
         status,
         ...(sessionId && { sessionId }),
@@ -376,6 +389,36 @@ export function createDeliveries(
         fromSession,
       }),
     );
+  }
+
+  /** The pre-merge tests the session's definition declares now, if any. */
+  function preMergeTests(sessionId: string): PreMergeTests | undefined {
+    const { definition, generation } = store.require("environments", sessionId);
+    return definition.testBeforeMerge?.trim()
+      ? {
+          command: definition.testBeforeMerge,
+          definition: `${definitionHash(definition)}:${generation}`,
+        }
+      : undefined;
+  }
+
+  /**
+   * Queues the pre-merge tests of a ready delivery that has no pass for its
+   * code under the definition and data as they are now, such as ones the
+   * owner changed or reset since. Whether it did.
+   */
+  function queueTests(d: Delivery, s: Session) {
+    const t = testFirst(d, preMergeTests(s.id));
+    if (!t?.next) return false;
+    const value = store.put("deliveries", t.delivery);
+    host.enqueue(
+      s,
+      systemMessage(store, s, t.next.content, t.next.intent),
+      t.next.kind,
+      value,
+    );
+    store.event("delivery.updated", value, s.projectId, s.id);
+    return true;
   }
 
   function reintegrateMain(id: string, mainRevision?: string) {
@@ -755,6 +798,9 @@ export function createDeliveries(
     deliveryHeld,
     requestDelivery,
     requestMerge,
+    resumable,
+    preMergeTests,
+    queueTests,
     reintegrateMain,
     authorized,
     stopUnauthorized,

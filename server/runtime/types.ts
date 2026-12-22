@@ -48,15 +48,30 @@ export interface RuntimeState {
 /** One run of a definition's test command. */
 export interface ValidationRun {
   /**
-   * superseded: the session's definition was no longer the one the caller
-   * asked to validate, so nothing ran.
+   * superseded: the session's definition or files were no longer the ones
+   * the caller asked to validate, so nothing ran.
+   * killed: something ended the pre-merge tests from outside, usually a lack
+   * of memory, which blames no code.
    */
-  status: "passed" | "failed" | "timed_out" | "skipped" | "superseded";
+  status:
+    "passed" | "failed" | "timed_out" | "killed" | "skipped" | "superseded";
   code: number;
   output: string;
   durationMs: number;
   /** A passing run for the same definition, code and setup was reused. */
   cached?: boolean;
+}
+
+export interface ValidationOptions {
+  /** Which of the definition's test commands runs. */
+  run?: "test" | "testBeforeMerge";
+  timeoutMs?: number;
+  /** The definition the result must belong to, checked under the lock. */
+  definition?: EnvironmentDefinition;
+  /** The commit whose files the result must describe, checked likewise. */
+  revision?: string;
+  /** Pre-merge tests: ends them, and the environment goes to sleep. */
+  signal?: AbortSignal;
 }
 
 export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
@@ -273,6 +288,7 @@ export interface RuntimeHost {
   validationKey(
     id: string,
     definition: EnvironmentDefinition,
+    run?: ValidationOptions["run"],
   ): Promise<string | undefined>;
   workTree(id: string): Promise<string | undefined>;
   merging(id: string): Promise<boolean>;
@@ -359,6 +375,7 @@ export interface RuntimeHost {
   stopPreview(id: string): Promise<void>;
   refreshPreview(id: string, force?: boolean): Promise<RuntimeState>;
   waitForPreview(id: string): Promise<RuntimeState>;
+  sleepLocked(id: string): Promise<RuntimeState | undefined>;
   beginPreviewCheck(
     id: string,
     state: RuntimeState,

@@ -281,15 +281,18 @@ export async function runTool(
   const attempt: Attempt = { definition: result.definition, proof };
   attempts.push(attempt);
   await turn.saveAttempts(attempts);
+  const proved =
+    (proof.step === "testBeforeMerge" && result.definition.testBeforeMerge) ||
+    result.definition.test;
   if (proof.validation && proof.validation.status !== "skipped")
     await app(
       "evidence",
       {
         leaseToken: lease,
         systemArtifact: {
-          stream: `environment-validation:${result.definition.test.slice(0, 200 - "Environment validation: ".length)}`,
+          stream: `environment-validation:${proved.slice(0, 200 - "Environment validation: ".length)}`,
           kind: "test",
-          name: artifactName(result.definition.test, {
+          name: artifactName(proved, {
             prefix: "Environment validation: ",
             fallback: "test command",
           }),

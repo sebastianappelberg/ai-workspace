@@ -42,11 +42,14 @@ import {
 } from "./runtime/engine.ts";
 import {
   codeFiles,
+  confirmTestsEnded,
   files,
   infer,
+  leftTests,
   logs,
   readFile,
   safePath,
+  testsMayRun,
   validate,
   validationKey,
   writeFile,
@@ -147,6 +150,7 @@ import {
   type PreparePhase,
   type RuntimeHost,
   type RuntimeState,
+  type ValidationOptions,
   type ValidationRun,
 } from "./runtime/types.ts";
 
@@ -226,8 +230,11 @@ export class Runtime {
         timeout?: number,
         signal?: AbortSignal,
       ) => this.awaitPreview(id, services, timeout, signal),
-      validationKey: (id: string, definition: EnvironmentDefinition) =>
-        this.validationKey(id, definition),
+      validationKey: (
+        id: string,
+        definition: EnvironmentDefinition,
+        run?: ValidationOptions["run"],
+      ) => this.validationKey(id, definition, run),
       workTree: (id: string) => this.workTree(id),
       merging: (id: string) => this.merging(id),
       stageAll: (id: string) => this.stageAll(id),
@@ -307,6 +314,7 @@ export class Runtime {
       refreshPreview: (id: string, force?: boolean) =>
         this.refreshPreview(id, force),
       waitForPreview: (id: string) => this.waitForPreview(id),
+      sleepLocked: (id: string) => this.sleepLocked(id),
       beginPreviewCheck: (
         id: string,
         state: RuntimeState,
@@ -732,18 +740,21 @@ export class Runtime {
   ): Promise<{ state: RuntimeState; error?: string }> {
     const state = this.state(target.session.id);
     if (state?.baseRevision) {
-      const alive = await this.run("docker", [
-        "inspect",
-        "--format",
-        "{{.State.Running}}",
-        this.name(target.session.id),
-      ]);
-      if (!alive.code && alive.stdout.trim() === "true")
+      if (
+        !this.testsMayRun(target.session.id) &&
+        (await this.alive(target.session.id))
+      )
         return { state, error: target.environment.error };
     }
-    return this.prepareChecked(target, source, undefined, {
+    const prepared = await this.prepareChecked(target, source, undefined, {
       deferPreview: true,
     });
+    ensure(
+      !this.testsMayRun(target.session.id),
+      prepared.error ?? leftTests,
+      409,
+    );
+    return prepared;
   }
   async startPreview(id: string, start: string) {
     return startPreview(this.host, id, start);
@@ -949,20 +960,36 @@ export class Runtime {
   }
   async validate(
     id: string,
-    options: {
-      timeoutMs?: number;
-      definition?: EnvironmentDefinition;
-    } = {},
+    options: ValidationOptions = {},
   ): Promise<ValidationRun> {
     return validate(this.host, id, options);
+  }
+  /** Pre-merge tests, or ones a stopped worker left, may still be running. */
+  testsMayRun(id: string) {
+    return testsMayRun(this, id);
+  }
+  /** Whether the session's runtime container is running. */
+  async alive(id: string) {
+    const r = await this.run("docker", [
+      "inspect",
+      "--format",
+      "{{.State.Running}}",
+      this.name(id),
+    ]);
+    return !r.code && r.stdout.trim() === "true";
   }
   async workTree(id: string) {
     return workTree(this.host, id);
   }
-  private async validationKey(id: string, d: EnvironmentDefinition) {
-    return validationKey(this.host, id, d);
+  private async validationKey(
+    id: string,
+    d: EnvironmentDefinition,
+    run?: ValidationOptions["run"],
+  ) {
+    return validationKey(this.host, id, d, run);
   }
   async exec(id: string, script: string) {
+    ensure(!this.testsMayRun(id), leftTests, 409);
     const r = await this.run("docker", [
       "exec",
       this.name(id),
@@ -979,30 +1006,27 @@ export class Runtime {
     return logs(this.host, id);
   }
   async sleep(id: string) {
-    return this.lock(id, async () => {
-      const s = this.state(id);
-      if (!s) return;
-      this.cancelPreviewCheck(id);
-      for (const suffix of this.containers(s.definition))
-        await this.run("docker", [
-          "stop",
-          "--time",
-          "10",
-          this.name(id, suffix),
-        ]);
-      rmSync(resolve(this.directory(id), "logs", "preview.pid"), {
-        force: true,
-      });
-      // An engine's contents are disposable: idle and archived sessions give
-      // its storage back, and waking starts again from the shared template.
-      await this.dropEngine(id);
-      return this.save(id, {
-        ...s,
-        status: "sleeping",
-        services: [],
-        engineVolume: undefined,
-        preview: { status: "none" },
-      });
+    return this.lock(id, () => this.sleepLocked(id));
+  }
+  private async sleepLocked(id: string) {
+    const s = this.state(id);
+    if (!s) return;
+    this.cancelPreviewCheck(id);
+    for (const suffix of this.containers(s.definition))
+      await this.run("docker", ["stop", "--time", "10", this.name(id, suffix)]);
+    await confirmTestsEnded(this.host, id);
+    rmSync(resolve(this.directory(id), "logs", "preview.pid"), {
+      force: true,
+    });
+    // An engine's contents are disposable: idle and archived sessions give
+    // its storage back, and waking starts again from the shared template.
+    await this.dropEngine(id);
+    return this.save(id, {
+      ...s,
+      status: "sleeping",
+      services: [],
+      engineVolume: undefined,
+      preview: { status: "none" },
     });
   }
   async resetData(id: string) {

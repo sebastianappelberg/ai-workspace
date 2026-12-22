@@ -64,6 +64,7 @@ export const definitionSchema = z
     start: z.string().max(20_000),
     test: z.string().max(20_000),
     testOnTurn: z.boolean().optional(),
+    testBeforeMerge: z.string().max(20_000).optional(),
     refresh: z.string().max(20_000).optional(),
     refreshOnPrepare: z.boolean().optional(),
     setupCache: z

@@ -21,7 +21,7 @@ import type { DeliveryUpdateInput } from "./types.ts";
 
 export interface DeliveryPublicationDeps {
   sessions: Pick<Sessions, "openSubSessions" | "held">;
-  deliveries: Pick<Deliveries, "authorized" | "reintegrateMain">;
+  deliveries: Pick<Deliveries, "authorized" | "reintegrateMain" | "queueTests">;
   operations: Pick<Operations, "open">;
 }
 
@@ -120,7 +120,7 @@ export function createDeliveryPublication(
 
   /** The worker takes the session's writer to publish a reviewed delivery. */
   function claimDelivery(id: string, ownerLogin?: string) {
-    return store.transaction(() => {
+    const target = store.transaction(() => {
       host.recover();
       const d = store.require("deliveries", id),
         s = store.require("sessions", d.sessionId);
@@ -143,12 +143,15 @@ export function createDeliveryPublication(
         "Delivery is not ready",
         409,
       );
+      if (deps.deliveries.queueTests(d, s)) return;
       const lease = grantLease();
       const claimed = store.put("deliveries", { ...d, ...lease });
       store.put("sessions", { ...s, writer: "delivery" });
       store.event("delivery.publishing", { id: d.id }, s.projectId, s.id);
       return { ...deliveryTarget(claimed, ownerLogin), ...lease };
     });
+    ensure(target, "The pre-merge tests run before publication", 409);
+    return target;
   }
 
   /** Publication renews its lease while it pushes and calls GitHub. */

@@ -527,6 +527,7 @@ div.archived-bar {
 }
 .stopped-delivery-details ul {
   margin: 8px 0 0;
+  white-space: pre-wrap;
   padding-left: 18px;
 }
 @media (max-width: 600px) {
