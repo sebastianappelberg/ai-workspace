@@ -26,7 +26,7 @@ Use the existing launcher; inspect active work before restarting. Preserve servi
 
 ## Validation
 
-For code changes run `npm run verify` (build and unit tests), plus the relevant checks below. Run one file with `node --import tsx --test tests/<name>.test.ts`; full suite: `npm test`. Add meaningful regression coverage and report actual results or unavailable checks.
+For code changes run `npm run verify` (build and unit tests), plus the relevant checks below. Run one file with `node --import tsx --test tests/<name>.test.ts`; full suite: `npm test`. Add meaningful regression coverage and report actual results or unavailable checks. Inside a workbench session, run single test files while working and use the `validate` operation for the final full run instead of `npm run verify`; don't change code afterwards, so the check after the turn reuses its pass.
 
 - UI/UI-facing API: build, then `npx playwright test -g "<keyword>"`. Keep journeys independent with fresh seeded data. Attempt `npm run test:browser` for main delivery, preserving the owner's best-effort policy.
 - Runtime/Git credentials: `npm run test:containers` against the installed agent image. Runtime/agent `/tmp` is executable; credential-only `/tmp` is noexec.

@@ -327,6 +327,10 @@ test("Build turns learn how definitions are proven, and a flagged definition is 
   assert.match(prompt, /Operation validate runs the test command/);
   assert.match(
     prompt,
+    /make it the last step with validate instead of running the test command by hand, and don't change code afterwards: if the worker tests after the turn, it reuses a passing validate/,
+  );
+  assert.match(
+    prompt,
     /a failure comes back to you in this conversation to fix, at most 2 times/,
   );
   assert.doesNotMatch(prompt, /is flagged/);
@@ -347,6 +351,12 @@ test("Build turns learn how definitions are proven, and a flagged definition is 
   j.execution.editable = false;
   assert.doesNotMatch(promptFor(j), /is flagged/);
   assert.doesNotMatch(promptFor(j), /comes back to you/);
+  assert.doesNotMatch(promptFor(j), /last step with validate/);
+  // An unfinished merge has no reusable result, so integrations aren't
+  // promised one.
+  j.execution.editable = true;
+  j.execution.kind = "integration";
+  assert.doesNotMatch(promptFor(j), /last step with validate/);
 });
 
 test("the bounded plan index survives continuation without repeating included content", () => {
