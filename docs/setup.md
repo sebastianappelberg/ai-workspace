@@ -106,7 +106,7 @@ Run these steps on your machine from a terminal.
    npm run build
    ```
 
-   Expected output: completes with exit code `0` and writes `dist/index.html` via `vite build` alongside `tsc --noEmit`.
+   Expected output: completes with exit code `0` and writes `dist/index.html` via `vite build` alongside the TypeScript check.
 
 3. **Build the agent container image:**
 
