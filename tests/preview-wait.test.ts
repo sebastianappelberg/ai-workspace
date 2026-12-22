@@ -11,10 +11,25 @@ import { Runtime } from "../server/runtime.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { fakeDocker, fixtureSession } from "./runtime-fixture.ts";
 
+/**
+ * A published preview port whose application is not up until `open` is set.
+ * Like Docker's, it drops connections until then. It stays bound throughout:
+ * once released, a concurrent test could take it and answer in its place.
+ */
+async function publishedPort() {
+  const preview = { open: false, port: 0, close: () => void server.close() };
+  const server = createServer((_, response) =>
+    preview.open ? response.end("ok") : response.destroy(),
+  );
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  preview.port = (server.address() as AddressInfo).port;
+  return preview;
+}
+
 describe("preview waits", { concurrency: true }, () => {
   test("a preview is awaited while its process runs and fails once the process exits", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-wait-"));
-    const server = createServer((_, response) => response.end("ok"));
+    const preview = await publishedPort();
     try {
       let running = true;
       const docker = fakeDocker();
@@ -32,14 +47,13 @@ describe("preview waits", { concurrency: true }, () => {
         resolve(r.directory("s"), "logs", "preview.log"),
         "compile error: missing package\n",
       );
-      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-      const port = (server.address() as AddressInfo).port;
-      server.close();
-      const services = [{ port: 5173, target: `http://127.0.0.1:${port}` }];
-      // A slow build keeps the port closed past several polls before listening.
-      setTimeout(() => server.listen(port, "127.0.0.1"), 1500);
+      const services = [
+        { port: 5173, target: `http://127.0.0.1:${preview.port}` },
+      ];
+      // A slow build keeps the preview down past several polls.
+      setTimeout(() => (preview.open = true), 1500);
       await r.awaitPreview("s", services, 30_000);
-      server.close();
+      preview.open = false;
       running = false;
       await assert.rejects(
         r.awaitPreview("s", services, 30_000),
@@ -51,25 +65,26 @@ describe("preview waits", { concurrency: true }, () => {
         /did not open within 1 seconds/,
       );
     } finally {
-      server.close();
+      preview.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
 
   test("a broken preview stops blocking turns: loopback listeners fail at once, repeat timeouts are short and rebuilds restart it", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "workbench-preview-repeat-"));
-    const server = createServer((_, response) => response.end("ok"));
+    const preview = await publishedPort();
     try {
-      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-      const port = (server.address() as AddressInfo).port;
-      server.close();
       let probe = 0;
       const docker = fakeDocker();
       const r = new Runtime(
         { root, repositoryRoot: root, image: "agent" },
         async (cmd, args, options) => {
           if (cmd === "docker" && args[0] === "port")
-            return { code: 0, stdout: `127.0.0.1:${port}\n`, stderr: "" };
+            return {
+              code: 0,
+              stdout: `127.0.0.1:${preview.port}\n`,
+              stderr: "",
+            };
           if (
             cmd === "docker" &&
             args[0] === "exec" &&
@@ -138,13 +153,13 @@ describe("preview waits", { concurrency: true }, () => {
       assert.ok(Date.now() - started < 10_000);
       // Once the preview opens, the timeout is forgotten.
       probe = 0;
-      await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
+      preview.open = true;
       const ready = await r.prepareChecked(fixtureSession("s", definition));
       assert.equal(ready.error, undefined);
       assert.equal(ready.state.status, "ready");
       assert.equal(r.state("s")!.previewTimeout, undefined);
     } finally {
-      server.close();
+      preview.close();
       rmSync(root, { recursive: true, force: true });
     }
   });

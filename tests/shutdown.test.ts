@@ -2,7 +2,6 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -24,6 +23,7 @@ import {
 } from "../server/child-process.ts";
 import { Runtime } from "../server/runtime.ts";
 import { writeFakeDocker } from "./fake-docker.ts";
+import { freeLauncherPort } from "./launcher-fixture.ts";
 import { defaultDefinition } from "../shared/types.ts";
 
 async function within<T>(promise: Promise<T>, ms = 5000): Promise<T> {
@@ -49,23 +49,6 @@ async function until(check: () => boolean, timeoutMs = 5000) {
       throw new Error("Shutdown test deadline exceeded");
     await delay(20);
   }
-}
-// The launcher refuses PORT and PORT+1 when they are taken at its start. Tests
-// run concurrently, and their outgoing connections take ephemeral ports, so a
-// port freed from that range can be taken again before the launcher binds it.
-// Choose below the ephemeral range, where only other probes compete.
-async function freeLauncherPort() {
-  const bindable = (port: number) =>
-    new Promise<boolean>((done) => {
-      const probe = createTcpServer();
-      probe.once("error", () => done(false));
-      probe.listen(port, "127.0.0.1", () => probe.close(() => done(true)));
-    });
-  for (let attempt = 0; attempt < 50; attempt++) {
-    const port = 20000 + Math.floor(Math.random() * 12000);
-    if ((await bindable(port)) && (await bindable(port + 1))) return port;
-  }
-  throw new Error("No free port pair for the launcher");
 }
 function child(source: string) {
   return spawn(process.execPath, ["-e", source], {
@@ -515,6 +498,11 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
 `,
       );
       chmodSync(docker, 0o755);
+      // The launcher runs `npm run build` when dist is missing or stale. A real
+      // build would compete with the other tests, and shutdown needs no UI.
+      const npm = resolve(bin, "npm");
+      writeFileSync(npm, "#!/bin/sh\n");
+      chmodSync(npm, 0o755);
       // Never print the generated profile or owner key.
       writeFileSync(
         config.envFile,
@@ -531,7 +519,6 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
           stdio: ["ignore", "pipe", "pipe"],
           env: {
             PATH: bin + ":" + process.env.PATH,
-            // npm needs a home; a runtime user without a passwd entry has none.
             HOME: home,
             WORKBENCH_HOME: home,
             OPEN_BROWSER: "false",
@@ -544,9 +531,8 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
       c.stdout!.on("data", (b) => (output += b));
       c.stderr!.on("data", (b) => (output += b));
       try {
-        // A clean checkout builds the UI on its first launcher start. Wait for
-        // readiness rather than assuming a prebuilt dist and a five-second boot,
-        // and stop waiting as soon as the launcher exits with its reason.
+        // Wait for readiness rather than assuming a five-second boot, and stop
+        // waiting as soon as the launcher exits with its reason.
         await until(
           () => output.includes("Press Ctrl+C to stop.") || c.exitCode !== null,
           60_000,
