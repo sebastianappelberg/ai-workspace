@@ -81,6 +81,19 @@ const meta = {
   mime: "json_extract(data,'$.mime')",
   contentLength: "length(json_extract(data,'$.content'))",
 };
+/**
+ * Indexes for lookups by fields only some records have, holding only those.
+ * SQLite uses a partial index only when a query's own SQL implies its WHERE:
+ * `=?` implies NOT NULL, and a flag must be compared exactly as `query` writes
+ * it. Runs include the status, or the active runs of an automation with a long
+ * history would read all of it.
+ */
+const partialIndexes = `
+      CREATE INDEX IF NOT EXISTS automation_runs ON records(kind,json_extract(data,'$.automationId'),json_extract(data,'$.status'),json_extract(data,'$.createdAt')) WHERE json_extract(data,'$.automationId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS execution_records ON records(kind,json_extract(data,'$.executionId')) WHERE json_extract(data,'$.executionId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS delivery_steps ON records(kind,json_extract(data,'$.deliveryId')) WHERE json_extract(data,'$.deliveryId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS delivery_descriptions ON records(kind) WHERE json_extract(data,'$.descriptionUpdateRequested')=1;
+      CREATE INDEX IF NOT EXISTS delivery_ci ON records(kind) WHERE json_extract(data,'$.ciWatching')=1;`;
 const versionColumns = `id, ${meta.kind} kind, ${meta.name} name, ${meta.version} version, ${meta.executionId} executionId, ${meta.createdAt} createdAt`;
 /**
  * The newest version of each artifact of a session, as `rid` (its rowid) and
@@ -132,7 +145,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS artifact_versions ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.artifactId'));
       CREATE INDEX IF NOT EXISTS artifact_streams ON records(kind,json_extract(data,'$.sessionId'),json_extract(data,'$.stream'));
       CREATE INDEX IF NOT EXISTS workspace_proposal_identity ON records(kind,json_extract(data,'$.artifactId'));
-      CREATE INDEX IF NOT EXISTS artifact_metadata ON records(kind,${meta.sessionId},${meta.kind},${meta.artifactId},${meta.name},${meta.version},${meta.executionId},${meta.createdAt},${meta.mime},${meta.contentLength},id) WHERE kind='artifacts';`);
+      CREATE INDEX IF NOT EXISTS artifact_metadata ON records(kind,${meta.sessionId},${meta.kind},${meta.artifactId},${meta.name},${meta.version},${meta.executionId},${meta.createdAt},${meta.mime},${meta.contentLength},id) WHERE kind='artifacts';
+      ${partialIndexes}`);
   }
   /** Whether a transaction is open, so writes commit together. */
   get inTransaction() {
