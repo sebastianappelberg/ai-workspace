@@ -33,7 +33,7 @@
     "lint": "oxlint",
     "verify": "concurrently -g -n build,lint,format \"npm run build\" \"npm run lint\" \"npm run format:check\" && npm test",
     "format": "prettier --write server shared contract integrations runner web tests scripts/*.ts docs/operations/reference/server.ts *.ts package.json tsconfig.json .oxlintrc.json index.html",
-    "format:check": "prettier --check --cache server shared contract integrations runner web tests scripts/*.ts docs/operations/reference/server.ts *.ts package.json tsconfig.json .oxlintrc.json index.html"
+    "format:check": "node --import tsx scripts/prettier.ts --check --cache server shared contract integrations runner web tests scripts/*.ts docs/operations/reference/server.ts *.ts package.json tsconfig.json .oxlintrc.json index.html"
   },
   "dependencies": {
     "@codemirror/lang-javascript": "^6.2.5",
