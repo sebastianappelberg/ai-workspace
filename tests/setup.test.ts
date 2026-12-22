@@ -1,11 +1,7 @@
+import { assertPrivateMode } from "./private-mode.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  readFileSync,
-  statSync,
-  mkdtempDisposableSync,
-} from "node:fs";
+import { existsSync, readFileSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Store } from "../server/store.ts";
@@ -132,7 +128,7 @@ test("a hosted installation without an owner starts in setup, over HTTPS only", 
   assert.equal(stored.setup, false);
   assert.equal(stored.githubClientId, "stored-id");
   assert.equal(stored.allowedLogin, "owner");
-  assert.equal(statSync(ownerFile(dataDir)).mode & 0o777, 0o600);
+  assertPrivateMode(ownerFile(dataDir));
   assert.equal(
     readConfig({ DEV_AUTH: "true", DATA_DIR: dataDir }).setup,
     false,
@@ -147,7 +143,7 @@ test("the setup code holder creates the sign-in app on GitHub and becomes the ow
   const config = hosted(dataDir);
   const code = readFileSync(ensureSetupCode(dataDir), "utf8").trim();
   assert.match(code, /^([A-Z2-9]{4}-){5}[A-Z2-9]{4}$/);
-  assert.equal(statSync(setupCodeFile(dataDir)).mode & 0o777, 0o600);
+  assertPrivateMode(setupCodeFile(dataDir));
   // A second start keeps the code the installer already showed.
   ensureSetupCode(dataDir);
   assert.equal(readFileSync(setupCodeFile(dataDir), "utf8").trim(), code);

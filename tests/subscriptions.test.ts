@@ -559,7 +559,10 @@ test("a spent refresh token waits a bounded time for another run's refresh", asy
 
 const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
 
-test("a running invocation's refresh is adopted before it exits", async (t) => {
+// Only Linux can safely read the still-running agent's home via /proc/self/fd.
+const liveRefresh = process.platform === "linux";
+
+test("refreshes are adopted live on Linux and at exit elsewhere", async (t) => {
   const f = fixture(t);
   const outcomes: CredentialOutcome[] = [];
   const initial = f.read(f.source);
@@ -580,7 +583,7 @@ test("a running invocation's refresh is adopted before it exits", async (t) => {
       await settle();
       assert.equal(
         f.read(f.source).claudeAiOauth.accessToken,
-        "fixture-access-running",
+        liveRefresh ? "fixture-access-running" : "fixture-access-initial",
       );
       assert.equal(f.read(f.source).ownerField, "preserve");
       // A second refresh by the same run is followed as well.
@@ -588,13 +591,20 @@ test("a running invocation's refresh is adopted before it exits", async (t) => {
       await settle();
       assert.equal(
         f.read(f.source).claudeAiOauth.accessToken,
-        "fixture-access-again",
+        liveRefresh ? "fixture-access-again" : "fixture-access-initial",
       );
     },
     { report: (o) => outcomes.push(o), timing: fast },
   );
-  assert.equal(outcomes.filter((o) => o === "adopted_running").length, 2);
-  assert.equal(outcomes.at(-1), "unchanged");
+  assert.equal(
+    f.read(f.source).claudeAiOauth.accessToken,
+    "fixture-access-again",
+  );
+  assert.equal(
+    outcomes.filter((o) => o === "adopted_running").length,
+    liveRefresh ? 2 : 0,
+  );
+  assert.equal(outcomes.at(-1), liveRefresh ? "unchanged" : "adopted");
 });
 
 test("a running invocation never overwrites a new sign-in or another account", async (t) => {
@@ -821,7 +831,12 @@ test("one invocation refreshes a due login while others wait for its refresh", a
   assert.deepEqual(order, ["first"]);
   refreshed();
   await Promise.all([first, second]);
-  assert.deepEqual(order, ["first", "second", "first-done"]);
+  assert.deepEqual(
+    order,
+    liveRefresh
+      ? ["first", "second", "first-done"]
+      : ["first", "first-done", "second"],
+  );
   assert.equal(outcomes[0], "awaiting_refresh");
 });
 
@@ -969,7 +984,12 @@ test("Codex refreshes are adopted mid-run and a due login is refreshed once", as
     { timing },
   );
   await Promise.all([first, second]);
-  assert.deepEqual(order, ["first", "second", "first-done"]);
+  assert.deepEqual(
+    order,
+    liveRefresh
+      ? ["first", "second", "first-done"]
+      : ["first", "first-done", "second"],
+  );
   assert.equal(
     f.read(f.source).tokens.refresh_token,
     "fixture-refresh-refreshed",

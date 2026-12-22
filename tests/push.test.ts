@@ -1,3 +1,4 @@
+import { assertPrivateMode } from "./private-mode.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -7,7 +8,7 @@ import {
   hkdfSync,
   verify,
 } from "node:crypto";
-import { mkdtempSync, statSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../server/store.ts";
@@ -113,7 +114,7 @@ test("the VAPID key is created once, privately, and signs for the push service's
   const dir = mkdtempSync(join(tmpdir(), "push-keys-"));
   const keys = vapidKeys(dir);
   assert.equal(vapidKeys(dir).publicKey, keys.publicKey);
-  assert.equal(statSync(join(dir, "push.json")).mode & 0o777, 0o600);
+  assertPrivateMode(join(dir, "push.json"));
   assert.equal(unb64(keys.publicKey).length, 65);
   const header = vapidAuthorization(
     "https://web.push.apple.com/QGuQyavXutnMH/abc",

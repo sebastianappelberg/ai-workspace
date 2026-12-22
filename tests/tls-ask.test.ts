@@ -202,7 +202,7 @@ test("the installed application listens for the certificate check on loopback, a
     readFileSync("deploy/Caddyfile.on-demand", "utf8"),
     /ask http:\/\/127\.0\.0\.1:3002\/tls\/ask$/m,
   );
-  using data = mkdtempDisposableSync(`${tmpdir()}/workbench-ask-`);
+  const data = mkdtempDisposableSync(`${tmpdir()}/workbench-ask-`);
   const free = async () => {
     const server = createServer().listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -232,9 +232,13 @@ test("the installed application listens for the certificate check on loopback, a
     },
   );
   t.after(async () => {
-    const exited = once(child, "exit");
-    child.kill("SIGKILL");
-    await exited;
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    // Windows keeps the database locked until the application exits.
+    data.remove();
   });
   for await (const line of child.stdout)
     if (String(line).includes("Workbench listening")) break;

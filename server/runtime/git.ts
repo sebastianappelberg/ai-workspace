@@ -287,12 +287,20 @@ export async function initialize(
   if (current?.stdout.trim() !== `refs/heads/${branch}`) {
     writeFileSync(
       resolve(gitDir, "config"),
-      "[core]\n repositoryformatversion = 0\n bare = false\n" +
-        (source
-          ? `[remote "origin"]\n url = ${source.target.remote}\n fetch = +refs/heads/*:refs/remotes/origin/*\n`
-          : ""),
+      "[core]\n repositoryformatversion = 0\n bare = false\n",
     );
     if (source) {
+      // A stopped remote add may have left its lock beside the config we
+      // just rebuilt. Only reclaim it when resuming an unfinished checkout.
+      if (existing) await rm(resolve(gitDir, "config.lock"), { force: true });
+      // Let Git quote the URL, including backslashes in Windows paths.
+      await host.git(id, [
+        "remote",
+        "add",
+        "--",
+        "origin",
+        source.target.remote,
+      ]);
       // Until the session branch exists, HEAD is the remote's default branch.
       const cloned = await host.gitResult(id, [
         "symbolic-ref",

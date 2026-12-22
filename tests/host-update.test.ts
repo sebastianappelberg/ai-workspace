@@ -1,3 +1,4 @@
+import { assertPrivateMode } from "./private-mode.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -5,7 +6,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -91,7 +91,7 @@ test("pressing Update now leaves an empty request and tells every open page", as
   assert.equal(pressed.status, 202);
   // Root only checks that it exists, and nothing a press sends ends up in it.
   assert.equal(readFileSync(requestFile, "utf8"), "");
-  assert.equal(statSync(requestFile).mode & 0o777, 0o600);
+  assertPrivateMode(requestFile);
   assert.equal((await host()).requested, true);
   assert.ok(store.cursor() > cursor, "a press emits an event");
   // Pressing again while it waits changes nothing.
@@ -123,7 +123,7 @@ test("the owner chooses what to follow and when to install, as empty files", asy
   assert.ok(store.cursor() > cursor, "open pages hear of it");
   for (const name of ["follow-releases", "manual-updates"]) {
     assert.equal(readFileSync(file(name), "utf8"), "");
-    assert.equal(statSync(file(name)).mode & 0o777, 0o600);
+    assertPrivateMode(file(name));
   }
   // It installs nothing by itself.
   assert.equal((await host()).requested, false);

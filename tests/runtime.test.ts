@@ -110,6 +110,47 @@ test("scratch checkout initialization resumes after interruption without losing 
     );
   }
 });
+test("source checkout recovers a config lock left during origin registration", async () => {
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-origin-"));
+  const r = new Runtime({
+    root: dir.path,
+    repositoryRoot: dir.path,
+    image: "test",
+  });
+  const revision = await r.initialize("source");
+  const gitDir = resolve(r.directory("session"), "git");
+  const lock = resolve(gitDir, "config.lock");
+  const source = {
+    target: { remote: String.raw`C:\work\notes #1\vault.git` },
+    async mirror(): Promise<never> {
+      throw new Error("The existing clone should be reused");
+    },
+  };
+  // The clone finished, but Git was stopped while writing the new config.
+  const clone = await r.run("git", [
+    "clone",
+    "--bare",
+    resolve(r.directory("source"), "git"),
+    gitDir,
+  ]);
+  assert.equal(clone.code, 0, clone.stderr);
+  writeFileSync(lock, "partial config");
+  assert.equal(await r.initialize("session", source), revision);
+  assert.equal(
+    await r.git("session", ["config", "--get-all", "remote.origin.url"]),
+    source.target.remote,
+  );
+  assert.equal(
+    await r.git("session", ["branch", "--show-current"]),
+    "workbench/session",
+  );
+  assert.ok(existsSync(resolve(r.repo("session"), "README.md")));
+
+  // An initialized session's lock may belong to another Git operation.
+  writeFileSync(lock, "in use");
+  assert.equal(await r.initialize("session", source), revision);
+  assert.equal(readFileSync(lock, "utf8"), "in use");
+});
 test("manual control prepares missing runtimes and preserves a running failed setup for repairs", async (t) => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-manual-"));
   const root = rootDir.path;

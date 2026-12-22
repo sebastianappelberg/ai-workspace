@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import { stripVTControlCharacters } from "node:util";
 
 const root = resolve(import.meta.dirname, "..");
 const good = "export const a = 1;\n";
@@ -69,7 +70,9 @@ test("a fresh checkout starts from the shared Prettier cache and still reports b
 
   // Only --write says whether a result came from the cache.
   f.fresh();
-  assert.match(f.run("--write").output, /a\.ts .*\(cached\)/);
+  const cached = f.run("--write");
+  assert.equal(cached.status, 0, cached.output);
+  assert.match(stripVTControlCharacters(cached.output), /a\.ts .*\(cached\)/);
 
   f.fresh("export const a  = 1;\n");
   const bad = f.run("--check");

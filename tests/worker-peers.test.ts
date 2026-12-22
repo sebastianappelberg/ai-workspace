@@ -88,13 +88,22 @@ function ownAddress(t: TestContext) {
   return address?.address;
 }
 /** What a raw client gets back before the connection ends. */
-async function answer(host: string, port: number, request: string) {
+async function answer(
+  host: string,
+  port: number,
+  request: string,
+  allowReset = false,
+) {
   const socket = connect(port, host);
   let received = "";
   socket.setEncoding("utf8").on("data", (data) => (received += data));
-  socket.on("error", () => {}); // a refused connection may end in a reset
   socket.write(request);
-  await once(socket, "close");
+  try {
+    await once(socket, "close");
+  } catch (error) {
+    if (!allowReset || (error as NodeJS.ErrnoException).code !== "ECONNRESET")
+      throw error;
+  }
   return received;
 }
 
@@ -129,7 +138,7 @@ test("a refused peer is disconnected before its request or upgrade is handled", 
       for (const [kind, request] of Object.entries(requests)) {
         const label = `${kind} on ${listen} with ${peers}`;
         assert.equal(
-          (await answer(own, port, request)).includes("hello"),
+          (await answer(own, port, request, !expected)).includes("hello"),
           expected,
           label,
         );

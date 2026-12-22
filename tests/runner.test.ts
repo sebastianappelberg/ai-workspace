@@ -1,3 +1,4 @@
+import { assertPrivateMode } from "./private-mode.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
@@ -13,7 +14,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   mkdtempDisposableSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -661,10 +661,7 @@ test("the TypeScript reference implementation passes the checker, and keeps its 
     "Writes weren't sent. Run the checker with --writes against a development app to check them.",
   ]);
   // The sealing key's private half stays in its own 0600 file.
-  assert.equal(
-    statSync(resolve(directory, "seal-key.json")).mode & 0o777,
-    0o600,
-  );
+  assertPrivateMode(resolve(directory, "seal-key.json"));
   // A development instance, where the checker may act on an item.
   const result = await checkContract({ base, key, writes: true });
   assert.deepEqual(result.problems, []);
@@ -754,7 +751,7 @@ test("check.mjs runs from the command line, including after being copied", () =>
     keyFile,
   ]).toString();
   assert.match(printed, /Public key to trust in development: [\w-]{43}/);
-  assert.equal(statSync(keyFile).mode & 0o777, 0o600);
+  assertPrivateMode(keyFile);
   assert.ok(!printed.includes(JSON.parse(readFileSync(keyFile, "utf8")).d));
 });
 
@@ -885,8 +882,8 @@ test("a runner with a lost key reports it rather than making a new one", async (
   );
   assert.ok(made && "publicKey" in made && made.keyId);
   const file = resolve(directory, "keys/p.json");
-  assert.equal(statSync(file).mode & 0o777, 0o600);
-  assert.equal(statSync(resolve(directory, "keys")).mode & 0o777, 0o700);
+  assertPrivateMode(file);
+  assertPrivateMode(resolve(directory, "keys"), "directory");
   // The private half isn't in what leaves the runner.
   const stored = JSON.parse(readFileSync(file, "utf8"));
   assert.ok(!JSON.stringify(made).includes(stored.d));

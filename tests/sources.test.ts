@@ -151,7 +151,11 @@ function directorySource(
       return r.stdout.trim();
     });
   return {
-    target: { projectId: "notes", sourceId: "vault", remote: dir },
+    target: {
+      projectId: "notes",
+      sourceId: "vault",
+      remote: String.raw`C:\work\notes #1\vault.git`,
+    },
     access: async () => undefined,
     async head() {
       calls.push("head");
@@ -225,6 +229,10 @@ test("a session clones, integrates and merges through a transport that isn't a G
   const calls: string[] = [];
   const source = directorySource(runtime, vault, calls);
   const base = await runtime.initialize("session", source);
+  assert.equal(
+    await runtime.git("session", ["config", "--get", "remote.origin.url"]),
+    source.target.remote,
+  );
   runtime.save("session", {
     definition: { ...defaultDefinition(), ports: [] },
     baseRevision: base,
