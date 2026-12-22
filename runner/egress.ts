@@ -47,6 +47,13 @@ export interface EgressOptions {
   maxBytes?: number;
   /** Same-origin redirects to follow. Off-origin ones are always refused. */
   redirects?: number;
+  /** Keeps the last `maxBytes` of a longer response, rather than refusing it. */
+  tail?: boolean;
+  /**
+   * Whether a GET may be handed to another origin it's redirected to: once,
+   * and with no headers of the request, so no credential goes along.
+   */
+  handOff?: (to: URL) => boolean;
   /** Replaces DNS, for tests. */
   resolver?: typeof dnsLookup;
 }
@@ -88,6 +95,8 @@ const guardedLookup =
 export type EgressResponse = Response & {
   /** When the server's TLS certificate expires, for HTTPS. */
   tlsExpiresAt?: string;
+  /** Only its end was kept. */
+  dropped?: boolean;
 };
 type Init = {
   method?: string;
@@ -102,6 +111,7 @@ function once(
   status: number;
   headers: Record<string, string | string[] | undefined>;
   body: Buffer;
+  dropped: boolean;
   tlsExpiresAt?: string;
 }> {
   const timeoutMs = options.timeoutMs ?? 10_000,
@@ -128,6 +138,7 @@ function once(
       (response) => {
         const chunks: Buffer[] = [];
         let size = 0;
+        let dropped = false;
         const socket = response.socket as TLSSocket;
         const validTo =
           url.protocol === "https:"
@@ -135,20 +146,25 @@ function once(
             : undefined;
         response.on("data", (chunk: Buffer) => {
           size += chunk.length;
-          if (size > maxBytes) {
+          if (size > maxBytes && !options.tail) {
             // Before destroying, or the end of a small response could win.
             reject(new Error(`The response is larger than ${maxBytes} bytes`));
             request.destroy();
             return;
           }
           chunks.push(chunk);
+          while (size - chunks[0].length >= maxBytes) {
+            size -= chunks.shift()!.length;
+            dropped = true;
+          }
         });
         response.on("error", reject);
         response.on("end", () =>
           resolve({
             status: response.statusCode ?? 0,
             headers: response.headers,
-            body: Buffer.concat(chunks),
+            body: Buffer.concat(chunks).subarray(-maxBytes),
+            dropped: dropped || size > maxBytes,
             ...(validTo && { tlsExpiresAt: new Date(validTo).toISOString() }),
           }),
         );
@@ -179,6 +195,7 @@ export function guardedFetch(options: EgressOptions = {}) {
     init: Init = {},
   ): Promise<EgressResponse> {
     let url = new URL(address);
+    let handedOff = false;
     for (let hop = 0; ; hop++) {
       const refused = refusal(url, !!options.allowPrivate);
       if (refused)
@@ -191,6 +208,18 @@ export function guardedFetch(options: EgressOptions = {}) {
         typeof location === "string"
       ) {
         const next = new URL(location, url);
+        if (
+          next.origin !== url.origin &&
+          !handedOff &&
+          (init.method ?? "GET") === "GET" &&
+          init.body === undefined &&
+          options.handOff?.(next)
+        ) {
+          handedOff = true;
+          url = next;
+          init = {};
+          continue;
+        }
         if (next.origin !== url.origin)
           throw new EgressRefused(
             `Redirected off the origin, to ${next.origin}`,
@@ -208,6 +237,7 @@ export function guardedFetch(options: EgressOptions = {}) {
         { status: answer.status, headers },
       ) as EgressResponse;
       if (answer.tlsExpiresAt) response.tlsExpiresAt = answer.tlsExpiresAt;
+      if (answer.dropped) response.dropped = true;
       return response;
     }
   };

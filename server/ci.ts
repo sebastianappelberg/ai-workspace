@@ -2,9 +2,10 @@
 // trusted worker with the connected GitHub token. Session containers never
 // see that token: they get the bounded, redacted result this module returns.
 // Everything read here (names, annotations, logs) is untrusted CI output.
-import { redact } from "../contract/redact.ts";
+import { logRows, redact, redactCi } from "../contract/redact.ts";
 import type { CiFailure, CiReport } from "../shared/types.ts";
 import { ciFailureTitle } from "../shared/ci.ts";
+export { redactCi };
 
 export const ciLimits = {
   /** Runs a report lists, and runs whose jobs are inspected. */
@@ -108,23 +109,6 @@ async function github<T = unknown>(
   return r.json() as Promise<T>;
 }
 
-/** Common secret formats, beyond the workbench's own, that CI logs print. */
-export function redactCi(value: string) {
-  return redact(value)
-    .replace(
-      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-      "[redacted private key]",
-    )
-    .replace(
-      /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bnpm_[A-Za-z0-9]{36}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{35}\b|\bglpat-[A-Za-z0-9_-]{20,}|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}|\bsk-ant-[A-Za-z0-9_-]{16,}/g,
-      "[redacted]",
-    )
-    .replace(
-      /(\b(?:token|api[_-]?key|client[_-]?secret|private[_-]?key|authorization|NPM_TOKEN|NODE_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN)\b["']?\s*[=:]\s*)["']?[^"'\s,;}]{8,}["']?/gi,
-      "$1[redacted]",
-    );
-}
-
 const passing = new Set(["success", "neutral", "skipped"]);
 /** A finished run, job or step that did not pass. */
 export const failedConclusion = (status?: string, conclusion?: string | null) =>
@@ -200,13 +184,7 @@ async function tailText(response: Response, max: number) {
 }
 /** A log's last lines, without timestamps or terminal colors, redacted. */
 export function logTail(text: string, lines = ciLimits.logLines) {
-  const rows = text
-    .replace(/\r\n?/g, "\n")
-    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
-    .split("\n")
-    .map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/, ""));
-  while (rows.length && !rows.at(-1)!.trim()) rows.pop();
-  return redactCi(rows.slice(-lines).join("\n"));
+  return redactCi(logRows(text).slice(-lines).join("\n"));
 }
 
 interface Run {

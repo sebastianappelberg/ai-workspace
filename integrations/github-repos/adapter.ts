@@ -1,30 +1,45 @@
 // GitHub, with the credential of the projects' sources: the repositories
-// projects use, looked up by name, their tags and releases, and, under the
+// projects use, looked up by name, their tags, releases and what GitHub
+// Actions did on them (workflows.ts), and, under the
 // owner's approval, a new tag or release. A tag is never moved or deleted:
 // one that exists already is reported as done or as a conflict. Only named
 // fields of an answer go further.
-import { redact } from "../../contract/redact.ts";
 import type {
   ApplyInput,
   JobInputs,
   JobOutput,
   PlatformResourceReport,
-  ResourceIdentity,
 } from "../../contract/runner-protocol.ts";
 import type {
   Adapter,
   AdapterContext,
   Api,
-  ApiResponse,
 } from "../../contract/integration.ts";
 import { commitSha, refName, releaseNotesMost } from "./description.ts";
+import {
+  absent,
+  clip,
+  enc,
+  fullSha,
+  get,
+  GitHubError,
+  isObject,
+  limitOf,
+  list,
+  login,
+  post,
+  repoName,
+  repositoryGone,
+  repositoryLevel,
+  repositoryOf,
+  resolveCommit,
+  sameCommit,
+  short,
+  text,
+  type Repository,
+} from "./api.ts";
+import { workflowRun, workflowRuns, workflows } from "./workflows.ts";
 
-/** What GitHub's REST API expects of every request. */
-export const githubHeaders = {
-  Accept: "application/vnd.github+json",
-  "X-GitHub-Api-Version": "2022-11-28",
-  "User-Agent": "workbench-operations-runner",
-};
 /** The most repositories looked up at once. */
 const lookups = 6;
 /** The most of one list read, and the page size of the releases read. */
@@ -34,152 +49,8 @@ const releasePage = 30;
 const peelMost = 100;
 /** How often one write is tried before it counts as failed or unknown. */
 const attempts = 3;
-const listBytes = 5 * 1024 * 1024;
-const clip = (value: unknown, max = 500) =>
-  redact(String((value as Error)?.message ?? value)).slice(0, max);
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const text = (value: unknown, max = 200) =>
-  typeof value === "string" ? value.slice(0, max) : undefined;
-const login = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
-const repoName = /^[\w.-]{1,100}$/;
-const fullSha = /^[0-9a-f]{40}$/;
-const short = (sha: string) => sha.slice(0, 7);
-const sameCommit = (a: string, b: string) =>
-  a.toLowerCase() === b.toLowerCase();
-const enc = encodeURIComponent;
 /** A tag in a path, its parts encoded and its slashes kept. */
 const refPath = (tag: string) => tag.split("/").map(enc).join("/");
-
-type Failure =
-  | "unauthorized"
-  | "forbidden"
-  | "not_found"
-  /** Renamed or transferred: GitHub redirects to where it is now. */
-  | "moved"
-  | "conflict"
-  | "unprocessable"
-  | "unreachable";
-export class GitHubError extends Error {
-  constructor(
-    readonly kind: Failure,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-interface Answer {
-  status: number;
-  body: unknown;
-}
-/** What GitHub said about a refused request, in a sentence. */
-function said(body: unknown) {
-  if (!isObject(body)) return "";
-  const parts = [
-    text(body.message, 300),
-    ...(Array.isArray(body.errors) ? body.errors : [])
-      .slice(0, 5)
-      .map((e) =>
-        isObject(e) ? (text(e.message, 200) ?? text(e.code, 60)) : text(e),
-      ),
-  ].filter(Boolean);
-  return parts.length ? `: ${clip(parts.join("; "), 400)}` : "";
-}
-/**
- * One request to GitHub's API. Answers the status and parsed body of a 2xx;
- * anything else is a GitHubError saying what went wrong.
- */
-async function request(
-  api: Api,
-  method: string,
-  path: string,
-  body?: unknown,
-  options: { maxBytes?: number; accept?: string } = {},
-): Promise<Answer> {
-  let response: ApiResponse;
-  let raw: string;
-  try {
-    response = await api.fetch(
-      path,
-      {
-        method,
-        headers: {
-          ...githubHeaders,
-          ...(options.accept && { Accept: options.accept }),
-          ...(body !== undefined && { "Content-Type": "application/json" }),
-        },
-        ...(body !== undefined && { body: JSON.stringify(body) }),
-      },
-      { maxBytes: options.maxBytes ?? 1024 * 1024 },
-    );
-    raw = await response.text();
-  } catch (error) {
-    throw new GitHubError(
-      "unreachable",
-      `GitHub couldn't be reached: ${clip(error, 300)}`,
-    );
-  }
-  let parsed: unknown = raw;
-  if (!options.accept)
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = undefined;
-    }
-  const status = response.status;
-  if (status >= 200 && status < 300) return { status, body: parsed };
-  const why = said(parsed);
-  const limited =
-    status === 429 ||
-    (status === 403 && response.headers.get("x-ratelimit-remaining") === "0");
-  if (limited)
-    throw new GitHubError(
-      "unreachable",
-      `GitHub's rate limit was reached${why}`,
-    );
-  if (status >= 300 && status < 400)
-    throw new GitHubError(
-      "moved",
-      `GitHub answered that it moved (HTTP ${status})${why}`,
-    );
-  if (status === 401)
-    throw new GitHubError(
-      "unauthorized",
-      `GitHub no longer accepts the sources' credential: connect GitHub again${why}`,
-    );
-  if (status === 403)
-    throw new GitHubError("forbidden", `GitHub refused the request${why}`);
-  if (status === 404 || status === 410 || status === 451)
-    throw new GitHubError("not_found", `Not found on GitHub${why}`);
-  if (status === 409)
-    throw new GitHubError("conflict", `GitHub reported a conflict${why}`);
-  if (status === 422)
-    throw new GitHubError("unprocessable", `GitHub refused it${why}`);
-  throw new GitHubError("unreachable", `GitHub answered HTTP ${status}${why}`);
-}
-const get = (api: Api, path: string, maxBytes?: number) =>
-  request(api, "GET", path, undefined, { maxBytes });
-const post = (api: Api, path: string, body: unknown) =>
-  request(api, "POST", path, body);
-/** Said of the repository itself: gone, renamed or out of the credential's reach. */
-const repositoryLevel = (error: unknown): error is GitHubError =>
-  error instanceof GitHubError &&
-  (error.kind === "not_found" ||
-    error.kind === "forbidden" ||
-    error.kind === "moved");
-
-/** The repository a job names, as `owner/name` parts, or nothing. */
-function repositoryOf(r: ResourceIdentity | undefined) {
-  if (!r || r.resourceType !== "repository") return undefined;
-  if (!login.test(r.externalAccountId) || !repoName.test(r.name))
-    return undefined;
-  return {
-    owner: r.externalAccountId,
-    name: r.name,
-    path: `/repos/${enc(r.externalAccountId)}/${enc(r.name)}`,
-  };
-}
-type Repository = NonNullable<ReturnType<typeof repositoryOf>>;
 
 export const adapter: Adapter = {
   id: "github-repos",
@@ -295,38 +166,6 @@ async function lookUp(
   };
 }
 
-/** A list, page by page, until it has `limit` or GitHub has no more. */
-async function list<T>(
-  api: Api,
-  path: string,
-  limit: number,
-  pageSize: number,
-  map: (entry: unknown) => T | undefined,
-) {
-  const out: T[] = [];
-  const size = Math.min(pageSize, limit);
-  let more = false;
-  for (let page = 1; out.length < limit && !more; page++) {
-    const { body } = await get(
-      api,
-      `${path}?per_page=${size}&page=${page}`,
-      listBytes,
-    );
-    if (!Array.isArray(body))
-      throw new GitHubError("unreachable", "GitHub's answer isn't a list.");
-    for (const entry of body) {
-      const value = map(entry);
-      if (value === undefined) continue;
-      // One left out to honour the limit: there's more.
-      if (out.length < limit) out.push(value);
-      else more = true;
-    }
-    if (body.length < size) break;
-    // A full page: GitHub may have more past it.
-    if (out.length >= limit) more = true;
-  }
-  return { items: out, more };
-}
 const tagOf = (entry: unknown) => {
   if (!isObject(entry) || !isObject(entry.commit)) return undefined;
   const name = text(entry.name, 250);
@@ -350,11 +189,6 @@ const releaseOf = (entry: unknown) => {
     }),
   };
 };
-const limitOf = (value: unknown, fallback: number, most: number) =>
-  typeof value === "number" && Number.isInteger(value) && value >= 1
-    ? Math.min(value, most)
-    : fallback;
-
 async function runRead(
   work: JobInputs["read"],
   ctx: AdapterContext,
@@ -389,6 +223,12 @@ async function runRead(
       );
       return done({ releases: items, ...(more && { more: true }) });
     }
+    if (work.operation === "workflows")
+      return done(await workflows(ctx.api, repo, input));
+    if (work.operation === "workflow_runs")
+      return done(await workflowRuns(ctx.api, repo, input));
+    if (work.operation === "workflow_run")
+      return done(await workflowRun(ctx.api, repo, input));
     return {
       outcome: "not_found",
       message: `GitHub has no read "${clip(work.operation, 64)}".`,
@@ -407,7 +247,9 @@ async function runRead(
           ? "unauthorized"
           : error.kind === "not_found"
             ? "not_found"
-            : "unreachable",
+            : error.kind === "invalid"
+              ? "invalid_input"
+              : "unreachable",
       message: clip(error.message),
     };
   }
@@ -432,34 +274,6 @@ type ItemOutcome = {
   /** Said of the input alone, so true however often it's sent. */
   settled?: boolean;
 };
-/**
- * What's wrong with the repository itself, or nothing while it's there for
- * the credential: a 404 or 403 on it means it was deleted or made private
- * since it was linked, a redirect that it was renamed or transferred.
- */
-async function repositoryGone(api: Api, repo: Repository) {
-  try {
-    await get(api, repo.path, 64 * 1024);
-    return undefined;
-  } catch (error) {
-    if (!repositoryLevel(error)) throw error;
-    return error.kind === "moved"
-      ? `The repository ${repo.owner}/${repo.name} was renamed or transferred on GitHub; point the project's source at its new name.`
-      : `The repository ${repo.owner}/${repo.name} wasn't found on GitHub, or the sources' credential can't access it.`;
-  }
-}
-/**
- * Whether a 404 means the thing asked for isn't there: only while the
- * repository itself is, so a repository gone isn't taken for an absence.
- * Anything else is thrown again.
- */
-async function absent(api: Api, repo: Repository, error: unknown) {
-  if (!(error instanceof GitHubError) || error.kind !== "not_found")
-    throw error;
-  const gone = await repositoryGone(api, repo);
-  if (gone) throw new GitHubError("not_found", gone);
-  return true;
-}
 /**
  * One item's writes across its tries. `unsure` is set while a write may
  * have been made without the adapter knowing: just before one is sent, and
@@ -638,31 +452,6 @@ async function attempt(
     : { status: "failed", message: last || "GitHub couldn't be reached." };
 }
 
-/** A commit GitHub has, by its full SHA, or nothing when it hasn't. */
-async function resolveCommit(api: Api, repo: Repository, commit: string) {
-  try {
-    const { body } = await request(
-      api,
-      "GET",
-      `${repo.path}/commits/${enc(commit)}`,
-      undefined,
-      { accept: "application/vnd.github.sha", maxBytes: 4096 },
-    );
-    const sha = String(body).trim().toLowerCase();
-    // A branch whose name looks like a SHA isn't the commit asked for.
-    return fullSha.test(sha) && sha.startsWith(commit.toLowerCase())
-      ? sha
-      : undefined;
-  } catch (error) {
-    // GitHub answers 422 for a commit it doesn't have, or an abbreviation
-    // more than one commit starts with; a 404 is the repository's, unless
-    // the repository is there after all.
-    if (error instanceof GitHubError && error.kind === "unprocessable")
-      return undefined;
-    if (await absent(api, repo, error)) return undefined;
-    throw error;
-  }
-}
 /**
  * What refs/tags/{tag} points to, annotated tags peeled until what they
  * tag isn't a tag, or nothing when there's no such tag.

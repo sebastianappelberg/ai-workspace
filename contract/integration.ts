@@ -32,6 +32,8 @@ const template = z
   .regex(/^https:\/\/[^\s]+$/);
 /** A host by name, or `{address}`: the host of the resource's own address. */
 const host = z.string().regex(/^(?:\{address\}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)$/);
+/** A host by name, or `*.` and the domain every host under is meant. */
+const downloadHost = z.string().regex(/^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$/);
 const step = z.object({
   text: words(300),
   link: z.object({ label: words(100), url: template }).optional(),
@@ -132,6 +134,11 @@ export const integrationDescriptionSchema = z
     /** The only hosts its adapter may reach. */
     hosts: z.array(host).min(1).max(20),
     /**
+     * Hosts its API may redirect a download to (`ApiOptions.download`), such
+     * as a file store: reached only that way, never with the credential.
+     */
+    downloads: z.array(downloadHost).min(1).max(10).optional(),
+    /**
      * What runs with no access grant: these operations (a read by its own
      * name), or all of them. Writes never do: each needs an approval.
      */
@@ -198,12 +205,27 @@ export function fillTemplate(
 }
 
 /** A response through the runner's egress guard. */
-export type ApiResponse = Response & { tlsExpiresAt?: string };
+export type ApiResponse = Response & {
+  tlsExpiresAt?: string;
+  dropped?: boolean;
+};
 export interface ApiOptions {
   /** The most a response may be. */
   maxBytes?: number;
   /** Same-origin redirects to follow. */
   redirects?: number;
+  /** How long the whole request may take. */
+  timeoutMs?: number;
+  /**
+   * A longer response isn't refused: its last `maxBytes` are kept, and the
+   * response says it `dropped` the rest.
+   */
+  tail?: boolean;
+  /**
+   * A GET answered with a redirect to one of the description's `downloads`
+   * is followed there once, over HTTPS, with none of the request's headers.
+   */
+  download?: boolean;
 }
 /**
  * How an adapter reaches its service. The runner adds the credential, sends

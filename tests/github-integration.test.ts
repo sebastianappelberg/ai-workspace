@@ -5,22 +5,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { description } from "../integrations/github-repos/description.ts";
 import { adapter } from "../integrations/github-repos/adapter.ts";
-import { apiFor, integrationsFor, runJob } from "../runner/core.ts";
-import { createVault } from "../runner/vault.ts";
-import { createPasskeys } from "../runner/passkeys.ts";
-import { createAccess } from "../runner/access.ts";
-import {
-  runnerProtocol,
-  type Job,
-  type JobOutput,
-} from "../contract/runner-protocol.ts";
-import type { GitHubConnection } from "../server/github.ts";
-import { setup } from "./workspace-fixture.ts";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { apiFor } from "../runner/core.ts";
+import type { Job, JobOutput } from "../contract/runner-protocol.ts";
 import { reportedRepository } from "../contract/platforms.ts";
 import type { AdapterContext, Approved } from "../contract/integration.ts";
+import { workbench } from "./github-workbench.ts";
 import {
   close,
   githubApi,
@@ -102,7 +91,7 @@ async function fake(t: test.TestContext, token = githubToken) {
   return { state, repo, ctx, apply, read, writes };
 }
 
-test("GitHub's description is a source integration of one resource type, with two reads and two external writes", () => {
+test("GitHub's description is a source integration of one resource type, with its reads and two external writes", () => {
   assert.equal(description.auth.type, "source");
   assert.deepEqual(description.profiles, {
     platform: ["resources"],
@@ -117,6 +106,9 @@ test("GitHub's description is a source integration of one resource type, with tw
     [
       ["tags", "read"],
       ["releases", "read"],
+      ["workflows", "read"],
+      ["workflow_runs", "read"],
+      ["workflow_run", "read"],
       ["create_tag", "write"],
       ["create_release", "write"],
     ],
@@ -1130,100 +1122,6 @@ test("a write whose answer is lost on its last try is still checked once", async
   assert.equal(f.writes().length, 1);
 });
 
-/**
- * The application with the owner's Connect GitHub signed in, and the runner
- * played in-process with the registered integrations, against the stand-in.
- */
-async function workbench(t: test.TestContext) {
-  const state = githubState();
-  const server = githubApi(state);
-  const port = await listen(server);
-  t.after(() => close(server));
-  const directory = mkdtempSync(resolve(tmpdir(), "github-runner-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  // Connect GitHub, signed in: what the sources' credential comes from.
-  const connected = {
-    status: () => ({ status: "connected", login: "acme" }),
-    token: async () => githubToken,
-    repositories: async () => [],
-    warm: () => {},
-    refreshRepositories: () => {},
-  } as unknown as GitHubConnection;
-  const runnerToken = "runner-github-secret";
-  const w = setup(t, connected, { runnerToken });
-  const vault = createVault(directory);
-  const passkeys = createPasskeys(directory);
-  const access = createAccess(directory, passkeys);
-  const runner = async (path: string, body: unknown) => {
-    const r = await w.app.request(`http://localhost:3080/api/runner${path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${runnerToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    const value = await r.json();
-    assert.equal(r.status, 200, JSON.stringify(value));
-    return value;
-  };
-  const claim = async (): Promise<Job[]> =>
-    (
-      await runner("/claim", {
-        protocol: runnerProtocol,
-        capacity: 8,
-        intakeKey: (await vault.intake()).publicKey,
-      })
-    ).jobs;
-  const report = (job: Job, output: unknown) =>
-    runner(`/jobs/${encodeURIComponent(job.id)}/report`, {
-      leaseToken: job.leaseToken,
-      operation: job.operation,
-      output,
-    });
-  const run = async (job: Job) => {
-    const output = await runJob(job, {
-      vault,
-      passkeys,
-      access,
-      egress: { allowPrivate: true },
-      integrations: integrationsFor(),
-      apiBases: { "github-repos": `http://127.0.0.1:${port}` },
-      report: (o) => report(job, o),
-      retryMs: 1,
-    });
-    if (output !== undefined) await report(job, output);
-  };
-  /** Runs what's claimed until nothing is left, answering what ran. */
-  const pump = async () => {
-    const ran: Job[] = [];
-    for (let i = 0; i < 10; i++) {
-      const jobs = await claim();
-      if (!jobs.length) break;
-      for (const job of jobs) {
-        ran.push(job);
-        await run(job);
-      }
-    }
-    return ran;
-  };
-  const project = async (name: string, repository: string) => {
-    const r = await w.request("/api/projects", "POST", {
-      name,
-      sources: [
-        {
-          id: repository.split("/")[1],
-          name: repository,
-          profile: "git_source",
-          remote: `https://github.com/${repository}.git`,
-        },
-      ],
-    });
-    assert.equal(r.status, 201, JSON.stringify(r.body));
-    return r.body as { id: string };
-  };
-  return { ...w, state, claim, report, run, pump, project };
-}
 const listings = (jobs: Job[]) =>
   jobs.filter(
     (j) => j.operation === "resources" && j.adapter === "github-repos",
@@ -1258,7 +1156,15 @@ test("a project whose source is on GitHub gets its repository linked by itself, 
   assert.equal(source.described, true);
   assert.deepEqual(
     source.operations.map((o: { id: string }) => o.id),
-    ["tags", "releases", "create_tag", "create_release"],
+    [
+      "tags",
+      "releases",
+      "workflows",
+      "workflow_runs",
+      "workflow_run",
+      "create_tag",
+      "create_release",
+    ],
   );
   const activity = (await w.request(`/api/projects/${garden.id}/operations`))
     .body.activity;

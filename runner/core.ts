@@ -146,6 +146,13 @@ function scrubbed<T>(value: T, token?: string): T {
     ? JSON.parse(text.split(token).join("[redacted]"))
     : value;
 }
+/** Whether a description lets its API redirect a download to an address. */
+export const mayDownload = (d: IntegrationDescription, to: URL) =>
+  to.protocol === "https:" &&
+  !to.port &&
+  !!d.downloads?.some((h) =>
+    h.startsWith("*.") ? to.hostname.endsWith(h.slice(1)) : to.hostname === h,
+  );
 /**
  * An integration's handle on its service: relative paths go to its API, the
  * credential is added as its description says, and a host it doesn't
@@ -164,6 +171,9 @@ export function apiFor(
   const overridden = override ? hostOf(override) : undefined;
   const own =
     d.hosts.includes("{address}") && address ? hostOf(address) : undefined;
+  // A stand-in's store of downloads is beside it.
+  const downloadable = (to: URL) =>
+    override ? to.hostname === new URL(override).hostname : mayDownload(d, to);
   return {
     hasCredential: !sendsCredential(d) || !!token,
     async fetch(url, init = {}, options = {}) {
@@ -187,10 +197,12 @@ export function apiFor(
         headers[d.auth.header] = d.auth.scheme
           ? `${d.auth.scheme} ${token}`
           : token;
-      return guardedFetch({ ...env.egress, ...options })(target.toString(), {
-        ...init,
-        headers,
-      });
+      const { download, ...limits } = options;
+      return guardedFetch({
+        ...env.egress,
+        ...limits,
+        ...(download && { handOff: downloadable }),
+      })(target.toString(), { ...init, headers });
     },
   };
 }

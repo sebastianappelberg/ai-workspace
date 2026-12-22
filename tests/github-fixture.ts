@@ -34,6 +34,15 @@ export interface FakeRepository {
   /** Branches, by name, to their commit. */
   branches: Map<string, string>;
   defaultBranch: string;
+  /** GitHub Actions, in GitHub's own shapes; runs newest first. */
+  workflows: Record<string, unknown>[];
+  runs: Record<string, unknown>[];
+  /** By run id, and by job id. */
+  jobs: Map<number, Record<string, unknown>[]>;
+  /** Jobs of a run's earlier attempts, by `run/attempt`. */
+  earlierJobs: Map<string, Record<string, unknown>[]>;
+  annotations: Map<number, Record<string, unknown>[]>;
+  logs: Map<number, string>;
 }
 export function githubState() {
   const repos = new Map<string, FakeRepository>();
@@ -59,6 +68,12 @@ export function githubState() {
     /** Answers a request with this status instead, as a failing GitHub would. */
     failing: undefined as
       ((method: string, path: string) => number | undefined) | undefined,
+    /** What it says then. */
+    failureMessage: "Server Error",
+    /** Paths the credential lacks a permission for: GitHub answers 403. */
+    denied: undefined as ((path: string) => boolean) | undefined,
+    /** Where a job's log is kept: another origin, as GitHub's store is. */
+    logStore: "",
     /** The answer to the next write is lost after it's stored. */
     loseAnswer: undefined as
       ((method: string, path: string) => boolean) | undefined,
@@ -73,6 +88,12 @@ export function githubState() {
         releases: [],
         branches: new Map([["main", commits.at(-1)!]]),
         defaultBranch: "main",
+        workflows: [],
+        runs: [],
+        jobs: new Map(),
+        earlierJobs: new Map(),
+        annotations: new Map(),
+        logs: new Map(),
       };
       repos.set(full.toLowerCase(), repo);
       return repo;
@@ -108,7 +129,7 @@ export function githubApi(state: GitHubState): Server {
       );
     };
     const failed = state.failing?.(method, url.pathname);
-    if (failed) return send(json(failed, { message: "Server Error" }));
+    if (failed) return send(json(failed, { message: state.failureMessage }));
     if (req.headers.authorization !== `Bearer ${state.token}`)
       return send(json(401, { message: "Bad credentials" }));
     const m = /^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/.exec(url.pathname);
@@ -166,7 +187,74 @@ export function githubApi(state: GitHubState): Server {
           permissions: { admin: true },
         }),
       );
+    if (state.denied?.(rest))
+      return send(
+        json(403, { message: "Resource not accessible by integration" }),
+      );
     let c: RegExpExecArray | null;
+    if (method === "GET" && rest === "/actions/workflows")
+      return send(
+        json(200, {
+          total_count: repo.workflows.length,
+          workflows: page(repo.workflows),
+        }),
+      );
+    if (
+      method === "GET" &&
+      (c = /^\/actions(?:\/workflows\/([^/]+))?\/runs$/.exec(rest))
+    ) {
+      const flow =
+        c[1] &&
+        repo.workflows.find(
+          (w) => String(w.id) === c![1] || String(w.path).endsWith(`/${c![1]}`),
+        );
+      if (c[1] && !flow) return send(json(404, { message: "Not Found" }));
+      const q = url.searchParams;
+      const matching = repo.runs.filter(
+        (r) =>
+          (!flow || r.workflow_id === flow.id) &&
+          (!q.has("branch") || r.head_branch === q.get("branch")) &&
+          (!q.has("head_sha") || r.head_sha === q.get("head_sha")) &&
+          (!q.has("status") ||
+            r.status === q.get("status") ||
+            r.conclusion === q.get("status")),
+      );
+      return send(
+        json(200, {
+          total_count: matching.length,
+          workflow_runs: page(matching),
+        }),
+      );
+    }
+    if (method === "GET" && (c = /^\/actions\/runs\/(\d+)$/.exec(rest))) {
+      const run = repo.runs.find((r) => r.id === Number(c![1]));
+      return send(run ? json(200, run) : json(404, { message: "Not Found" }));
+    }
+    if (
+      method === "GET" &&
+      (c = /^\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?\/jobs$/.exec(rest))
+    ) {
+      // Without an attempt, whichever is the latest by now.
+      const latest = repo.runs.find((r) => r.id === Number(c![1]))?.run_attempt;
+      const jobs =
+        (c[2] && Number(c[2]) !== latest
+          ? repo.earlierJobs.get(`${c[1]}/${c[2]}`)
+          : repo.jobs.get(Number(c[1]))) ?? [];
+      return send(json(200, { total_count: jobs.length, jobs: page(jobs) }));
+    }
+    if (
+      method === "GET" &&
+      (c = /^\/check-runs\/(\d+)\/annotations$/.exec(rest))
+    )
+      return send(json(200, page(repo.annotations.get(Number(c[1])) ?? [])));
+    if (method === "GET" && (c = /^\/actions\/jobs\/(\d+)\/logs$/.exec(rest))) {
+      if (!repo.logs.has(Number(c[1])))
+        return send(json(404, { message: "Not Found" }));
+      res.writeHead(302, {
+        location: `${state.logStore}/${repo.owner}/${repo.name}/${c[1]}?sig=signed-address`,
+      });
+      return res.end();
+    }
     if (method === "GET" && (c = /^\/commits\/(.+)$/.exec(rest))) {
       const ref = c[1];
       const matching = repo.commits.filter((x) =>
@@ -280,6 +368,18 @@ export function githubApi(state: GitHubState): Server {
       });
     send(json(404, { message: "Not Found" }));
   });
+}
+/** GitHub's store of job logs: another origin, which needs no credential. */
+export function logStore(state: GitHubState) {
+  const requests: { path: string; headers: IncomingMessage["headers"] }[] = [];
+  const server = createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://logs.test").pathname;
+    requests.push({ path, headers: req.headers });
+    const [, owner, name, job] = path.split("/");
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(state.repos.get(`${owner}/${name}`)?.logs.get(Number(job)) ?? "");
+  });
+  return { server, requests };
 }
 export async function listen(server: Server) {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
