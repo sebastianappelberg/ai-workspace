@@ -489,7 +489,7 @@ export default function App() {
       choose(sessionId);
     });
   }
-  // Summarize the provider in use: the open session's, else the default for new sessions.
+  // The provider in use stands out in the quota summary: the open session's, else the default for new sessions.
   const quotaProvider =
     (view?.session.id === selected && view?.session.model.harness) ||
     state?.settings.defaultProvider ||

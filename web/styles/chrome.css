@@ -63,25 +63,49 @@
 }
 .sidebar .quota-launch {
   text-align: left;
+  /* The table needs the width up to the footer's edge. */
+  padding-right: 0;
+  container: quota / inline-size;
 }
-.sidebar .quota-launch .sidebar-text {
-  display: block;
-}
-.quota-summary {
+/* A table: a row per provider with a column per window. */
+.sidebar .quota-summary {
   display: grid;
-  grid-template-columns: auto auto 1fr;
-  column-gap: 8px;
+  justify-content: start;
+  white-space: nowrap;
   font-size: 11px;
   line-height: 1.6;
-  margin-top: 3px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.quota-summary > :nth-child(3n + 2) {
-  text-align: right;
+.quota-row {
+  display: contents;
 }
-.quota-summary .quota-status {
-  grid-column: 1 / -1;
+.quota-row.current > * {
+  color: var(--ink);
+}
+.quota-row.current > .quota-name {
+  font-weight: 600;
+}
+.quota-row > .low {
+  color: var(--warn);
+}
+.quota-row > .quota-status {
+  grid-column: 3 / -1;
+}
+.quota-row .quota-reset {
+  color: var(--muted);
+}
+.quota-row > .low .quota-reset {
+  color: inherit;
+}
+/* Where the longest times would not fit, only the percentages show. */
+.quota-summary.brief .quota-reset {
+  display: none;
+}
+@container quota (max-width: 200px) {
+  .quota-reset {
+    display: none;
+  }
 }
 /* The file search sits in the files toolbar at its chips' height; its results
    drop down over the editor. */

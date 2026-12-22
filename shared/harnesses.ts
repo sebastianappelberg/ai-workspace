@@ -13,6 +13,9 @@ export interface HarnessInfo {
   modelEnv: string;
   /** The catalog model offered first when no model is chosen yet. */
   preferredModel?: string;
+  /** Names the quota that stands for the provider when it reports several and
+   * none is its own, such as one per model group. */
+  mainQuota?: string;
 }
 
 export const harnessInfo: Record<HarnessId, HarnessInfo> = {
@@ -28,6 +31,7 @@ export const harnessInfo: Record<HarnessId, HarnessInfo> = {
     product: "Antigravity CLI",
     modelEnv: "AGY_MODEL",
     preferredModel: "gemini-4-hydrogen",
+    mainQuota: "gemini",
   },
 };
 

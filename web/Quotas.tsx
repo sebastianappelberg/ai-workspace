@@ -5,6 +5,8 @@ import {
   type HarnessId,
 } from "../shared/harnesses.ts";
 import {
+  mainQuotaBucket,
+  quotaLowAt,
   quotaRemaining,
   quotaResetIn,
   quotaStale,
@@ -44,44 +46,40 @@ export function useQuotaClock(quotas: ProviderQuota[] | undefined) {
   return now;
 }
 
+/** Every connected provider's main quota: a row each, a column per window,
+ * shortest first. */
 export function QuotaSummaryButton({
   provider,
+  subscriptions,
   quotas,
   now,
   onOpen,
 }: {
+  /** The provider in use, which stands out. */
   provider: HarnessId;
+  subscriptions?: Partial<Record<HarnessId, boolean>>;
   quotas?: ProviderQuota[];
   now: number;
   onOpen: () => void;
 }) {
-  const quota = quotas?.find((q) => q.provider === provider);
-  // A provider's own bucket, else its first, such as Antigravity's first model group.
-  const quotaWindows =
-    (quota?.buckets.find((b) => b.id === provider) ?? quota?.buckets[0])
-      ?.windows || [];
-  const quotaStatus =
-    !quota?.checkedAt || !quotaWindows.length
-      ? "Not reported yet"
-      : quotaStale(quota, now)
-        ? "Snapshot out of date"
-        : undefined;
-  // One aligned row per window: label, remaining, time to reset.
-  const quotaRows = quotaStatus
-    ? []
-    : quotaWindows.map((w) => {
-        const remaining = quotaRemaining(w, now);
-        const resetIn = quotaResetIn(w, now);
-        return [
-          w.windowMinutes === 300
-            ? "5h"
-            : w.windowMinutes === 10080
-              ? "Week"
-              : quotaWindowLabel(w),
-          remaining === undefined ? "updating" : `${remaining}% left`,
-          resetIn ? `resets ${resetIn}` : "",
-        ];
-      });
+  const reported = (id: HarnessId) => quotas?.find((q) => q.provider === id);
+  const connected = harnessIds.filter(
+    (id) => subscriptions?.[id] || reported(id)?.buckets.length,
+  );
+  const rows = (connected.length ? connected : [provider]).map((id) => {
+    const quota = reported(id),
+      windows = mainQuotaBucket(quota)?.windows ?? [];
+    return {
+      id,
+      windows,
+      reported: !!quota?.checkedAt && windows.length > 0,
+      // Its windows keep their columns, without values; the dialog says why.
+      stale: quotaStale(quota, now),
+    };
+  });
+  const columns = [
+    ...new Set(rows.flatMap((r) => r.windows.map((w) => w.windowMinutes))),
+  ].sort((a, b) => a - b);
   return (
     <button
       className="quota-launch"
@@ -89,15 +87,57 @@ export function QuotaSummaryButton({
       title="Account-wide subscription quota"
       onClick={onOpen}
     >
-      <span className="sidebar-text">
-        {harnessInfo[provider].name} quota
-        <small className="quota-summary">
-          {quotaStatus ? (
-            <span className="quota-status">{quotaStatus}</span>
-          ) : (
-            quotaRows.flat().map((cell, i) => <span key={i}>{cell}</span>)
-          )}
-        </small>
+      <span
+        // Reset times fit beside two windows at most.
+        className={`sidebar-text quota-summary ${columns.length > 2 ? "brief" : ""}`}
+        // Each window's column follows a gap that narrows when space is short.
+        style={{
+          gridTemplateColumns: `auto repeat(${Math.max(1, columns.length)}, minmax(5px, 12px) auto)`,
+        }}
+      >
+        {rows.map((row) => (
+          <span
+            className={`quota-row ${row.id === provider ? "current" : ""}`}
+            data-provider={row.id}
+            key={row.id}
+          >
+            <span className="quota-name">{harnessInfo[row.id].name}</span>
+            {!row.reported ? (
+              <span className="quota-status">Not reported yet</span>
+            ) : (
+              columns.map((windowMinutes, i) => {
+                const style = { gridColumn: 2 * i + 3 };
+                const window = row.windows.find(
+                  (w) => w.windowMinutes === windowMinutes,
+                );
+                if (!window || row.stale)
+                  return (
+                    <span key={windowMinutes} style={style}>
+                      –
+                    </span>
+                  );
+                const remaining = quotaRemaining(window, now);
+                if (remaining === undefined)
+                  return (
+                    <span key={windowMinutes} style={style}>
+                      updating
+                    </span>
+                  );
+                const resetIn = quotaResetIn(window, now);
+                return (
+                  <span
+                    key={windowMinutes}
+                    style={style}
+                    className={remaining <= quotaLowAt ? "low" : undefined}
+                  >
+                    {remaining}%
+                    {resetIn && <span className="quota-reset"> {resetIn}</span>}
+                  </span>
+                );
+              })
+            )}
+          </span>
+        ))}
       </span>
     </button>
   );
@@ -156,7 +196,7 @@ export function QuotaDialog({
                         </div>
                         {remaining !== undefined && (
                           <div
-                            className={`quota-track ${remaining <= 10 ? "low" : ""}`}
+                            className={`quota-track ${remaining <= quotaLowAt ? "low" : ""}`}
                             role="progressbar"
                             aria-label={`${provider} ${label} remaining quota`}
                             aria-valuemin={0}

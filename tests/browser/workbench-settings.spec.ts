@@ -225,8 +225,8 @@ test("quota shown in the sidebar and dialog resets and goes out of date on its o
   expect(response.ok()).toBe(true);
   await page.goto("/");
   await loaded(page);
-  const summary = page.locator(".quota-summary > span");
-  await expect(summary.nth(1)).toHaveText("64% left");
+  const summary = page.locator('.quota-row[data-provider="codex"] > span');
+  await expect(summary.nth(1)).toHaveText("64% 1m");
   await page.getByRole("button", { name: "View subscription quota" }).click();
   const codex = page
     .getByRole("dialog")
@@ -247,9 +247,7 @@ test("quota shown in the sidebar and dialog resets and goes out of date on its o
     codex.getByText("62% last reported remaining", { exact: true }),
   ).toBeVisible({ timeout: 6_000 });
   await expect(codex.getByText(/Snapshot may be out of date/)).toBeVisible();
-  await expect(page.locator(".quota-summary")).toContainText(
-    "Snapshot out of date",
-  );
+  await expect(summary).toHaveText(["Codex", "–", "–"]);
   expect(reads).toEqual([]);
 });
 
@@ -300,22 +298,12 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(codex.getByText(/^Resets /)).toHaveCount(2);
   await expect(codex.getByText(/^Resets in (1h|59m) · /)).toBeVisible();
   await expect(codex.getByText(/^Resets in (1d|23h 59m) · /)).toBeVisible();
-  // One aligned row per window: label, remaining, time to reset.
-  const summary = page.locator(".quota-summary > span");
-  await expect(summary).toHaveCount(6);
-  await expect(summary.nth(0)).toHaveText("5h");
-  await expect(summary.nth(1)).toHaveText("64% left");
-  await expect(summary.nth(2)).toHaveText(/^resets (1h|59m)$/);
-  await expect(summary.nth(3)).toHaveText("Week");
-  await expect(summary.nth(4)).toHaveText("62% left");
-  await expect(summary.nth(5)).toHaveText(/^resets (1d|23h 59m)$/);
-  // Measure columns in one frame so the mobile drawer's animation cannot
-  // move the entire panel between the two row measurements.
-  const left = await summary.evaluateAll((spans) =>
-    spans.map((span) => span.getBoundingClientRect().x),
-  );
-  expect(left[3]).toBe(left[0]);
-  expect(left[5]).toBe(left[2]);
+  // One row, for the only provider that reported.
+  await expect(page.locator(".quota-row > span")).toHaveText([
+    "Codex",
+    /^64% (1h|59m)$/,
+    /^62% (1d|23h 59m)$/,
+  ]);
   await expect(
     dialog
       .getByRole("region", { name: "Claude quota" })
@@ -363,7 +351,124 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(dialog).not.toBeVisible();
 });
 
-test("Antigravity quota shows each model group's 5-hour and weekly windows, and the sidebar summarizes the first", async ({
+test("the sidebar shows every provider's quota at once, each with its own state", async ({
+  page,
+  request,
+}) => {
+  const hour = 3_600_000;
+  const window = (
+    usedPercent: number,
+    windowMinutes: number,
+    hours: number,
+  ) => ({
+    usedPercent,
+    windowMinutes,
+    resetsAt: new Date(Date.now() + hours * hour).toISOString(),
+  });
+  const publish = async (
+    provider: string,
+    buckets: unknown[],
+    checkedAt = new Date().toISOString(),
+  ) => {
+    const response = await request.post("/api/worker/quotas", {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: { provider, checkedAt, buckets },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  // Codex, the default provider, reports only a weekly window.
+  await publish("codex", [{ id: "codex", windows: [window(38, 10080, 71)] }]);
+  await publish("claude", [
+    { id: "claude_opus", name: "Opus", windows: [window(99, 10080, 50.5)] },
+    {
+      id: "claude",
+      windows: [window(92, 300, 1.9), window(0, 10080, 167)],
+    },
+  ]);
+  await publish("antigravity", [
+    {
+      id: "gemini-models",
+      name: "Gemini Models",
+      windows: [window(0, 300, 299 / 60), window(0, 10080, 167)],
+    },
+  ]);
+  await page.goto("/");
+  await loaded(page);
+  const row = (id: string) =>
+    page.locator(`.quota-row[data-provider="${id}"] > span`);
+  await expect(page.locator(".quota-row")).toHaveCount(3);
+  await expect(row("codex")).toHaveText(["Codex", "–", /^62% 2d 2[23]h$/]);
+  await expect(row("claude")).toHaveText([
+    "Claude",
+    /^8% 1h 5[34]m$/,
+    /^100% 6d 2[23]h$/,
+  ]);
+  await expect(row("antigravity")).toHaveText([
+    "Antigravity",
+    /^100% 4h 5[89]m$/,
+    /^100% 6d 2[23]h$/,
+  ]);
+  await expect(page.locator(".quota-row.current")).toHaveAttribute(
+    "data-provider",
+    "codex",
+  );
+  await expect(page.locator(".quota-row > .low")).toHaveText([
+    /^8% 1h 5[34]m$/,
+  ]);
+  // At every sidebar width the columns line up, close together and inside the
+  // footer, and the times show only where the longest ones fit.
+  for (const [width, times] of [
+    [1280, true],
+    [1000, false],
+    [800, false],
+    [390, true],
+    [320, true],
+  ] as const) {
+    await page.setViewportSize({ width, height: 844 });
+    const menu = page.getByRole("button", { name: "Open menu", exact: true });
+    if (width === 390) await menu.click();
+    const reset = page.locator(".quota-reset");
+    await expect(reset).toHaveCount(5);
+    if (times) await expect(reset.first()).toBeVisible();
+    else await expect(reset.first()).toBeHidden();
+    const { cells, right } = await page
+      .locator(".quota-launch")
+      .evaluate((button) => ({
+        right: button.getBoundingClientRect().right,
+        cells: [...button.querySelectorAll(".quota-row > span")].map((e) => {
+          const range = document.createRange();
+          range.selectNodeContents(e);
+          const { left, right, height } = range.getBoundingClientRect();
+          return { left, right, height };
+        }),
+      }));
+    const lefts = cells.map((c) => c.left);
+    expect(lefts.slice(3, 6)).toEqual(lefts.slice(0, 3));
+    expect(lefts.slice(6)).toEqual(lefts.slice(0, 3));
+    for (const c of cells) {
+      expect(c.right).toBeLessThanOrEqual(right + 0.5);
+      expect(c.height).toBeLessThan(25);
+    }
+    for (const column of [1, 2]) {
+      const end = Math.max(
+        ...[0, 3, 6].map((r) => cells[r + column - 1].right),
+      );
+      const gap = lefts[column] - end;
+      expect(gap).toBeGreaterThanOrEqual(4.5);
+      expect(gap).toBeLessThanOrEqual(16);
+    }
+  }
+  // One provider's old snapshot leaves the others as they are.
+  await publish(
+    "claude",
+    [{ id: "claude", windows: [window(92, 300, 1.9)] }],
+    new Date(Date.now() - hour).toISOString(),
+  );
+  await expect(row("claude")).toHaveText(["Claude", "–", "–"]);
+  await expect(row("codex")).toHaveText(["Codex", "–", /^62% 2d 2[23]h$/]);
+});
+
+test("Antigravity quota shows each model group's 5-hour and weekly windows, and the sidebar summarizes the Gemini models", async ({
   baseURL,
   page,
   request,
@@ -382,6 +487,14 @@ test("Antigravity quota shows each model group's 5-hour and weekly windows, and 
       checkedAt: new Date().toISOString(),
       buckets: [
         {
+          id: "claude-and-gpt-models",
+          name: "Claude and GPT models",
+          windows: [
+            { usedPercent: 0, windowMinutes: 300 },
+            { usedPercent: 0, windowMinutes: 10080 },
+          ],
+        },
+        {
           id: "gemini-models",
           name: "Gemini Models",
           windows: [
@@ -397,37 +510,22 @@ test("Antigravity quota shows each model group's 5-hour and weekly windows, and 
             },
           ],
         },
-        {
-          id: "claude-and-gpt-models",
-          name: "Claude and GPT models",
-          windows: [
-            { usedPercent: 0, windowMinutes: 300 },
-            { usedPercent: 0, windowMinutes: 10080 },
-          ],
-        },
       ],
     },
   });
   expect(response.ok()).toBe(true);
   await page.goto("/");
   await loaded(page);
-  await expect(page.locator(".quota-launch")).toContainText(
-    "Antigravity quota",
-  );
-  const summary = page.locator(".quota-summary > span");
-  await expect(summary).toHaveCount(6);
-  await expect(summary.nth(0)).toHaveText("5h");
-  await expect(summary.nth(1)).toHaveText("16% left");
-  await expect(summary.nth(2)).toHaveText(/^resets (3h|2h 59m)$/);
-  await expect(summary.nth(3)).toHaveText("Week");
-  await expect(summary.nth(4)).toHaveText("66% left");
+  await expect(
+    page.locator('.quota-row[data-provider="antigravity"] > span'),
+  ).toHaveText(["Antigravity", /^16% (3h|2h 59m)$/, /^66% 4d [34]h$/]);
   await page.getByRole("button", { name: "View subscription quota" }).click();
   const card = page
     .getByRole("dialog")
     .getByRole("region", { name: "Antigravity quota" });
   await expect(card.getByRole("heading", { level: 4 })).toHaveText([
-    "Gemini Models",
     "Claude and GPT models",
+    "Gemini Models",
   ]);
   await expect(card.getByText("5-hour", { exact: true })).toHaveCount(2);
   await expect(card.getByText("Weekly", { exact: true })).toHaveCount(2);

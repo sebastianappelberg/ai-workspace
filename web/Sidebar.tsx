@@ -331,6 +331,7 @@ export function Sidebar({
         <footer>
           <QuotaSummaryButton
             provider={quotaProvider}
+            subscriptions={state?.worker.subscriptions}
             quotas={state?.quotas}
             now={quotaNow}
             onOpen={onOpenQuota}

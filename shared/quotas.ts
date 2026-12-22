@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { harnessIds } from "./harnesses.ts";
+import { harnessIds, harnessInfo } from "./harnesses.ts";
 import type { Model, ProviderQuota, QuotaWindow } from "./types.ts";
 
 export const quotaWindowSchema = z.object({
@@ -35,6 +35,23 @@ export function quotaRemaining(
 ): number | undefined {
   if (window.resetsAt && Date.parse(window.resetsAt) <= now) return undefined;
   return Math.round(Math.max(0, Math.min(100, 100 - window.usedPercent)));
+}
+/** Percent left at or below which a window is shown as running low. */
+export const quotaLowAt = 10;
+/**
+ * The bucket that stands for a provider where only one fits: its own, else
+ * the one its harness names, such as Antigravity's Gemini models, else its
+ * first.
+ */
+export function mainQuotaBucket(quota: ProviderQuota | undefined) {
+  if (!quota) return undefined;
+  const named = harnessInfo[quota.provider].mainQuota;
+  return (
+    (quota.buckets.find((b) => b.id === quota.provider) ??
+      (named &&
+        quota.buckets.find((b) => b.name?.toLowerCase().includes(named)))) ||
+    quota.buckets[0]
+  );
 }
 /** How long a quota snapshot counts as current. */
 export const quotaStaleAfter = 5 * 60_000;

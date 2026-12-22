@@ -13,6 +13,7 @@ import {
 } from "../server/quotas.ts";
 import {
   limitResetAt,
+  mainQuotaBucket,
   quotaNextChange,
   quotaRemaining,
   quotaResetIn,
@@ -435,4 +436,26 @@ test("a quota change due between rendering and scheduling updates at once", () =
   // Sampled again instead, nothing would be left to schedule.
   assert.equal(quotaUpdateDelay([quota], now + 5, now + 5), undefined);
   assert.equal(quotaUpdateDelay([quota], now - 999, now - 999), 1_000);
+});
+
+test("a provider's main quota is its own, else the one its harness names, else its first", () => {
+  const main = (
+    provider: "codex" | "claude" | "antigravity",
+    ...buckets: { id: string; name?: string }[]
+  ) =>
+    mainQuotaBucket({
+      id: provider,
+      createdAt: "",
+      updatedAt: "",
+      provider,
+      buckets: buckets.map((b) => ({ ...b, windows: [] })),
+    })?.id;
+  const opus = { id: "claude_opus", name: "Opus" };
+  const mixed = { id: "claude-and-gpt-models", name: "Claude and GPT models" };
+  const gemini = { id: "gemini-models", name: "Gemini Models" };
+  assert.equal(main("claude", opus, { id: "claude" }), "claude");
+  assert.equal(main("antigravity", mixed, gemini), "gemini-models");
+  assert.equal(main("antigravity", mixed), "claude-and-gpt-models");
+  assert.equal(main("codex"), undefined);
+  assert.equal(mainQuotaBucket(undefined), undefined);
 });
