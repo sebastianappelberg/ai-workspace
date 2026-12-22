@@ -331,6 +331,8 @@ export interface Message extends Entity {
   focus?: { sessionId: string };
   /** Written by the parent session's agent through its sessions tool, not the owner. */
   fromSession?: { sessionId: string };
+  /** The merge a project's `autoMerge` requested, not the owner. */
+  automatic?: true;
   /** A project session's continuation after the sub-sessions it awaited. */
   report?: true;
   /**

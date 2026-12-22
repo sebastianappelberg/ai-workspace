@@ -266,6 +266,55 @@ test("an await ends on a delivery's outcome or an archive, and Stop cancels it",
   );
 });
 
+test("metrics count what a parent's agent starts and delivers as its own, not the owner's", (t) => {
+  const f = setup(t);
+  const metrics = (id: string) =>
+    f.domain.metrics("owner").sessions.find((s) => s.sessionId === id)!;
+  let turn = f.claim(f.parent.id);
+  const child = String(
+    f.call(turn, "start", { prompt: "Step 1" }).result.sessionId,
+  );
+  f.finish(turn);
+  f.finish(f.claim(child));
+  for (const action of [
+    "open_draft_pr",
+    "retry_review",
+    "merge_main",
+    "review_fix",
+  ]) {
+    f.domain.message(f.parent.id, "owner", {
+      content: action,
+      attachments: [],
+      requestId: action,
+      mode: "build",
+      typed: true,
+    });
+    turn = f.claim(f.parent.id);
+    f.call(turn, action, { sessionId: child });
+    const [{ e, m }] = f.queued(child);
+    assert.deepEqual(m.fromSession, { sessionId: f.parent.id }, action);
+    f.finish(turn);
+    // Its step stops, and leaves the draft PR open only for the retry.
+    f.store.put("executions", { ...e, status: "failed" });
+    f.store.put("sessions", {
+      ...f.store.require("sessions", child),
+      status: "idle",
+    });
+    for (const d of f.store.all("deliveries", { sessionId: child }))
+      f.store.put("deliveries", {
+        ...d,
+        status: action === "open_draft_pr" ? "blocked" : "closed",
+      });
+  }
+  assert.equal(metrics(child).startedBy, "session");
+  assert.deepEqual(metrics(child).ownerMessages, {});
+  assert.equal(metrics(f.parent.id).startedBy, "owner");
+  assert.deepEqual(metrics(f.parent.id).ownerMessages, { edit: 5 });
+  // The owner's own request on the sub-session is still theirs.
+  f.domain.requestMerge(child, "owner", "mine");
+  assert.deepEqual(metrics(child).ownerMessages, { merge: 1 });
+});
+
 test("the owner's own turn in an awaited sub-session tells the owner", (t) => {
   const f = setup(t);
   const turn = f.claim(f.parent.id);

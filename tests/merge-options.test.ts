@@ -222,6 +222,10 @@ test("merging automatically requests Merge to main after the owner's Build turn"
     assert.equal(d.status, "integrating");
     // Exactly what the Merge button queues.
     assert.equal(f.domain.claim()!.execution.kind, "integration");
+    // The project asked for it, so it isn't one of the owner's messages.
+    const [row] = f.domain.metrics("owner").sessions;
+    assert.equal(row.deliveries.length, 1);
+    assert.equal(row.ownerMessages.merge, undefined);
   } finally {
     f.store.close();
   }

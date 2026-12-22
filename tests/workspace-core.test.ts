@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { entity } from "../server/store.ts";
 import { createApp } from "../server/app.ts";
 import type { GitHubConnection } from "../server/github.ts";
-import type { GitHubConnectionState, Job } from "../shared/types.ts";
+import type { Execution, GitHubConnectionState, Job } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
 import { config } from "./fixtures.ts";
 import { setup, owner } from "./workspace-fixture.ts";
@@ -472,4 +472,141 @@ test("workspace session reads show the CI result after a session's merge, marked
     assert.deepEqual(read.body.ci.failures[0].steps, ["Publish to npm"]);
     assert.match(read.body.ci.failures[0].log, /ENEEDAUTH/);
   }
+});
+
+test("metrics give every session's cost and outcome as figures, archived ones included, without any text", async (t) => {
+  const { turn, store, domain, project, target } = setup(t);
+  const at = (minute: number) =>
+    new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+  const usage = {
+    input: 10,
+    cacheRead: 100,
+    cacheWrite: 5,
+    output: 7,
+    reasoning: 0,
+  };
+  const run = (id: string, more: Partial<Execution>) => {
+    store.put("executions", {
+      ...entity(id),
+      createdAt: at(0),
+      ranAt: at(12),
+      projectId: project.id,
+      sessionId: target.id,
+      messageId: "m",
+      harness: "claude",
+      model: "opus",
+      actualModel: "claude-opus",
+      effort: "high",
+      status: "succeeded",
+      kind: "review",
+      editable: false,
+      deliveryId: "d1",
+      attempt: 1,
+      progress: "Secret garden progress",
+      usage,
+      ...more,
+    });
+    store.put("activity", {
+      ...entity(),
+      createdAt: at(2),
+      projectId: project.id,
+      sessionId: target.id,
+      executionId: id,
+      seq: 0,
+      attempt: 1,
+      kind: "event",
+      title: "Secret garden activity",
+    });
+  };
+  run("review-1", {});
+  // A retried run may have waited for its quota, so only its tokens count.
+  run("review-2", { attempt: 2, status: "failed", ranAt: at(600) });
+  run("repair-1", { kind: "repair", editable: true, usage: undefined });
+  const item = { severity: "P1", introduced: true } as const;
+  store.put("deliveries", {
+    ...entity("d1"),
+    projectId: project.id,
+    sessionId: target.id,
+    requestedBy: owner,
+    mode: "merge_main",
+    status: "merged",
+    mergedAt: at(20),
+    revision: "c".repeat(40),
+    findings: ["Secret garden finding"],
+    repairs: 1,
+    maxRepairs: 3,
+    rounds: [
+      {
+        reviewExecutionId: "review-1",
+        revision: "a".repeat(40),
+        items: [
+          { id: "F1", ...item },
+          { id: "F2", ...item, introduced: false },
+        ],
+      },
+      {
+        reviewExecutionId: "review-2",
+        revision: "b".repeat(40),
+        items: [],
+      },
+    ],
+  });
+  store.put("sessions", {
+    ...store.require("sessions", target.id),
+    archivedAt: at(30),
+  });
+  const { act } = turn("How is work going?", "plan");
+  const { status, body } = await act("metrics", { projectId: project.id });
+  assert.equal(status, 200);
+  assert.equal(body.total, 1);
+  const [row] = body.sessions;
+  assert.equal(row.sessionId, target.id);
+  assert.equal(row.archived, true);
+  assert.equal(row.startedBy, "owner");
+  assert.equal(
+    Object.values<number>(row.ownerMessages).reduce((a, b) => a + b, 0),
+    1,
+  );
+  const review = row.steps.find((s: any) => s.kind === "review");
+  assert.deepEqual(review, {
+    kind: "review",
+    harness: "claude",
+    model: "claude-opus",
+    effort: "high",
+    deliveryId: "d1",
+    editable: false,
+    runs: 2,
+    status: { succeeded: 1, failed: 1 },
+    attempts: 3,
+    timed: 1,
+    waitMinutes: 2,
+    runMinutes: 10,
+    measured: 2,
+    usage: { input: 20, cacheRead: 200, cacheWrite: 10, output: 14 },
+  });
+  const repair = row.steps.find((s: any) => s.kind === "repair");
+  assert.equal(repair.measured, 0);
+  assert.equal(repair.usage, undefined);
+  assert.equal(row.deliveries.length, 1);
+  assert.deepEqual(row.deliveries[0].blockersByRound, [1, 0]);
+  assert.equal(row.deliveries[0].commit, "c".repeat(40));
+  assert.equal(row.deliveries[0].mergedAt, at(20));
+  assert.doesNotMatch(JSON.stringify(body), /Secret garden|Plan the beds/);
+
+  // Pages cover every project, newest first, and `since` leaves out older ones.
+  const all = (await act("metrics", { limit: 1 })).body;
+  assert.equal(all.total, 2);
+  assert.equal(all.nextOffset, 1);
+  const rest = (await act("metrics", { limit: 1, offset: 1 })).body;
+  assert.equal(rest.nextOffset, undefined);
+  assert.notEqual(rest.sessions[0].sessionId, all.sessions[0].sessionId);
+  assert.equal(
+    (await act("metrics", { since: "2099-01-01T00:00:00Z" })).body.total,
+    0,
+  );
+  assert.throws(
+    () => domain.metrics("someone-else", { projectId: project.id }),
+    /not found/i,
+  );
+  assert.equal(domain.metrics("someone-else").total, 0);
 });

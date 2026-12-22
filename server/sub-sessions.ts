@@ -348,6 +348,7 @@ export function createSubSessions(store: Store, domain: Domain) {
       action,
       a,
       authorityOf(a.origin),
+      { sessionId: a.s.id },
     );
     return {
       result: {

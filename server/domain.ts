@@ -63,6 +63,7 @@ import type {
   DeliveryUpdateInput,
   MessageInput,
 } from "./domain/types.ts";
+import { createMetrics, type MetricsQuery } from "./domain/metrics.ts";
 import { createViews, type Views } from "./domain/views.ts";
 import {
   createWorkerStatus,
@@ -118,6 +119,7 @@ export class Domain {
   private readonly sessions: Sessions;
   private readonly reports: Reports;
   private readonly views: Views;
+  private readonly workMetrics: ReturnType<typeof createMetrics>;
   private readonly conversation: Conversation;
   private readonly deliveries: Deliveries;
   private readonly deliveryPublication: DeliveryPublication;
@@ -145,6 +147,7 @@ export class Domain {
       enqueue: (s, m, kind) => this.enqueue(s, m, kind),
     });
     this.views = createViews(store, this.sessions, this.worker);
+    this.workMetrics = createMetrics(store);
     this.conversation = createConversation(store, this.sessions);
     this.deliveries = createDeliveries(
       store,
@@ -257,6 +260,7 @@ export class Domain {
     action: SessionDelivery,
     acting: { e: Execution; origin: Origin | undefined },
     from: Origin | undefined,
+    fromSession?: Message["fromSession"],
   ): Delivery | undefined {
     return this.deliveries.requestSessionDelivery(
       sessionId,
@@ -264,6 +268,7 @@ export class Domain {
       action,
       acting,
       from,
+      fromSession,
     );
   }
   pendingMerge(sessionId: string) {
@@ -505,6 +510,11 @@ export class Domain {
   }
   workerStatus() {
     return this.worker.workerStatus();
+  }
+  /** What the owner's sessions cost and how they ended, as figures only. */
+  metrics(owner: string, query?: MetricsQuery) {
+    if (query?.projectId) this.project(query.projectId, owner);
+    return this.workMetrics(owner, query);
   }
   diagnostics(id: string, owner: string) {
     return this.views.diagnostics(id, owner);

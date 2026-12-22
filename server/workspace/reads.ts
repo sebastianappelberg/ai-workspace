@@ -294,6 +294,23 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
     },
     project_diagnostics: (owner, input) =>
       domain.diagnostics(projectInput.parse(input).projectId, owner),
+    metrics: (owner, input) =>
+      domain.metrics(
+        owner,
+        z
+          .object({
+            projectId: idSchema.optional(),
+            since: z
+              .string()
+              .datetime()
+              .transform((at) => new Date(at).toISOString())
+              .optional(),
+            offset: z.number().int().min(0).optional(),
+            limit: z.number().int().min(1).max(100).optional(),
+          })
+          .strict()
+          .parse(input),
+      ),
     session(owner, input) {
       const id = sessionInput.parse(input).sessionId;
       const v = domain.view(id, owner),

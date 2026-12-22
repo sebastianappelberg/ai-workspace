@@ -80,6 +80,8 @@ export function createDeliveries(
     action: SessionDelivery,
     acting: { e: Execution; origin: Origin | undefined },
     from: Origin | undefined,
+    /** The parent session, when its agent asks for its sub-session. */
+    fromSession?: Message["fromSession"],
   ): Delivery | undefined {
     const allowed = may(acting.e, acting.origin, {
       deliver: sessionDeliveryMode[action],
@@ -87,12 +89,14 @@ export function createDeliveries(
     ensure(allowed === true, allowed as string, 409);
     const requestId = randomUUID();
     if (action === "open_draft_pr")
-      requestDelivery(sessionId, owner, undefined, "draft_pr", from);
+      requestDelivery(sessionId, owner, undefined, "draft_pr", from, {
+        fromSession,
+      });
     else if (action === "merge_main")
-      requestMerge(sessionId, owner, requestId, from);
+      requestMerge(sessionId, owner, requestId, from, fromSession);
     else if (action === "review_fix")
-      requestReviewFix(sessionId, owner, requestId, from);
-    else retryDeliveryReview(sessionId, owner, requestId, from);
+      requestReviewFix(sessionId, owner, requestId, from, fromSession);
+    else retryDeliveryReview(sessionId, owner, requestId, from, fromSession);
     return store.list("deliveries", {
       sessionId,
       newest: true,
@@ -229,6 +233,8 @@ export function createDeliveries(
     mode: "draft_pr" | "merge_main" = "draft_pr",
     /** Who asked, when not the owner: a Workspace agent or an automation. */
     origin?: Origin,
+    /** Marks a request the owner didn't make but that acts for them. */
+    sender: Pick<Message, "fromSession" | "automatic"> = {},
   ) {
     const s = deps.sessions.session(id, owner);
     const allowed = may(
@@ -310,6 +316,7 @@ export function createDeliveries(
             state: "queued",
             intent: mode === "merge_main" ? "merge" : "deliver",
             ...(origin && { origin }),
+            ...sender,
           });
       // A draft PR waits for a conflicted update to main to be resolved.
       const upstream = store.require("environments", id).upstream;
@@ -362,9 +369,12 @@ export function createDeliveries(
     owner: string,
     requestId: string,
     origin?: Origin,
+    fromSession?: Message["fromSession"],
   ) {
     return store.dedupe(`merge:${id}`, requestId, () =>
-      requestDelivery(id, owner, undefined, "merge_main", origin),
+      requestDelivery(id, owner, undefined, "merge_main", origin, {
+        fromSession,
+      }),
     );
   }
 
@@ -478,6 +488,7 @@ export function createDeliveries(
     owner: string,
     requestId: string,
     origin?: Origin,
+    fromSession?: Message["fromSession"],
   ) {
     const s = deps.sessions.session(id, owner);
     return store.dedupe(`review-fix:${id}`, requestId, () => {
@@ -487,6 +498,7 @@ export function createDeliveries(
           "Review the current changes independently and fix blocking findings within the existing scope. Allow one repair, then independently verify the revised code. Do not publish a PR.",
         intent: "review_fix",
         origin,
+        fromSession,
         attachments: [],
         requestId,
       });
@@ -498,6 +510,7 @@ export function createDeliveries(
     owner: string,
     requestId: string,
     origin?: Origin,
+    fromSession?: Message["fromSession"],
   ) {
     const s = deps.sessions.session(id, owner);
     return store.dedupe(`delivery-review:${id}`, requestId, () => {
@@ -536,6 +549,7 @@ export function createDeliveries(
         role: "user",
         content: retry.content,
         ...(origin && { origin }),
+        ...(fromSession && { fromSession }),
         attachments: [],
         state: "queued",
         intent: "deliver",
@@ -701,7 +715,9 @@ export function createDeliveries(
       return;
     try {
       store.savepoint(() =>
-        requestDelivery(s.id, s.ownerId, undefined, "merge_main"),
+        requestDelivery(s.id, s.ownerId, undefined, "merge_main", undefined, {
+          automatic: true,
+        }),
       );
     } catch (error) {
       if (!(error instanceof DomainError)) throw error;
