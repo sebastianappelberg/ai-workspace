@@ -215,7 +215,11 @@ service.stdout.once("data", () => process.send({ type: "launcher-service", pid: 
         assert.equal(alive(successor.pid!), true);
         await handOver.end();
         assert.equal(successor.signalCode, "SIGKILL");
-        assert.equal(alive(await service), false);
+        // Killed, it closes the hand-over pipe a moment before it is gone.
+        const pid = await service;
+        for (const end = Date.now() + 2000; alive(pid) && Date.now() < end;)
+          await delay(20);
+        assert.equal(alive(pid), false);
       },
     );
 
@@ -235,7 +239,10 @@ console.log(service.pid); setTimeout(() => process.exit(1), 300);`,
         const service = new Promise<number>((done) =>
           successor.stdout!.once("data", (pid) => done(Number(String(pid)))),
         );
-        const handOver = followSuccessor(successor, { graceMs: 200 });
+        const handOver = followSuccessor(successor, {
+          graceMs: 200,
+          lateMs: 1000,
+        });
         await assert.rejects(handOver.ready, /stopped \(exit code 1\)/);
         try {
           await assert.rejects(handOver.end(), /still runs/);

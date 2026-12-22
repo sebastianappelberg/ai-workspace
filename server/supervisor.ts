@@ -172,7 +172,12 @@ async function endOrphan(
 export function followSuccessor(
   successor: ChildProcess,
   // Well above what a start may take by itself, so it ends only a stuck one.
-  { limitMs = 20 * 60_000, graceMs = serviceStopGraceMs } = {},
+  {
+    limitMs = 20 * 60_000,
+    graceMs = serviceStopGraceMs,
+    // How long after that a service may take to be gone.
+    lateMs = 10_000,
+  } = {},
 ) {
   // Each with who it is, read while it surely runs: it has just told so.
   const services = new Map<number, string>();
@@ -247,7 +252,7 @@ export function followSuccessor(
       await closed;
       // Its services stop by themselves once its channel is gone; those it
       // reported are made to.
-      const deadline = Date.now() + graceMs + 10_000;
+      const deadline = Date.now() + graceMs + lateMs;
       await Promise.all(
         [...services].map(([pid, started]) =>
           endOrphan(pid, started, graceMs, allGone),

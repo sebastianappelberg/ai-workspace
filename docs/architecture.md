@@ -57,7 +57,7 @@ Turns, environment/repository-read operations, repository creation and publicati
 | Repository creation   | `claim`, ahead of turns                          | Fails with saved progress on the project; the owner retries or explicitly attaches an uncertain remote.                            |
 | Delivery publication  | `deliveries/:id/claim`                           | Blocks the delivery (or keeps an earlier stop's reason) and frees the writer; the owner checks GitHub first.                       |
 
-The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests and CI after a main merge) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs.
+The worker runs claimed turns and operations concurrently. Maintenance (sleeping idle environments, storage, quotas) and deliveries (publishing, following pull requests and CI after a main merge) each run in their own loop, so a slow Docker call or push never delays the next claim. A draining worker, used by the local launcher's code reload, claims nothing new and exits once no turn or operation runs. The worker retries calls an application refuses for about 15 seconds, which carries it through a restart. Once it is stopping or draining with no turn running, it stops retrying the calls that only ask for work or describe itself, so an application that has ended doesn't hold it up; calls that may record finished work, such as a paused turn, are still retried.
 
 ### Turns
 

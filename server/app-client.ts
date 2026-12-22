@@ -16,7 +16,15 @@ export type AppCall = <K extends keyof AppCalls>(
     : [input?: Input<AppCalls[K]>]
 ) => Promise<Output<AppCalls[K]>>;
 
-export function createAppClient(url: string, token: string): AppCall {
+/**
+ * `abandon` ends a call's retries once its result no longer matters; it is
+ * asked after each refused connection.
+ */
+export function createAppClient(
+  url: string,
+  token: string,
+  abandon: (name: keyof AppCalls) => boolean = () => false,
+): AppCall {
   return (async (name: keyof AppCalls, input: unknown = {}, id?: string) => {
     const path = appCalls[name].path.replace(
       ":id",
@@ -40,6 +48,7 @@ export function createAppClient(url: string, token: string): AppCall {
         // retry while the application restarts during local development.
         if (
           attempt >= 30 ||
+          abandon(name) ||
           (error as { cause?: { code?: string } }).cause?.code !==
             "ECONNREFUSED"
         )

@@ -115,6 +115,7 @@ if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
     try {
       const value = await handler(path, body);
       res.setHeader("Content-Type", "application/json");
+      if (!api.listening) res.setHeader("Connection", "close");
       res.end(
         JSON.stringify(
           value === undefined
@@ -155,6 +156,10 @@ if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
     root,
     requests,
     output: () => output,
+    /** The application ends: requests under way are answered, later ones refused. */
+    endApplication: () => void api.close(),
+    startApplication: () =>
+      new Promise<void>((done) => api.listen(port, "127.0.0.1", done)),
     close: async () => {
       await reap(c);
       api.closeAllConnections();
@@ -559,6 +564,67 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
       } finally {
         await reap(c);
         rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+// After the cases above, whose workers already start side by side, and one at
+// a time: more at once would slow every start.
+describe("stopping a worker whose application is gone", () => {
+  for (const request of ["drain", "stop"] as const)
+    test(
+      `an idle worker whose application has ended exits promptly on ${request}`,
+      { skip: process.platform === "win32" },
+      async () => {
+        const w = await worker(() => undefined);
+        try {
+          await until(
+            () => w.requests.some((r) => r.path === "/claim"),
+            60_000,
+          );
+          w.endApplication();
+          // Long enough that it is retrying a refused claim.
+          await delay(1000);
+          assert.equal(w.c.exitCode, null, w.output());
+          w.c.send(request);
+          // Its retries alone would last 15 seconds.
+          await within(waitExit(w.c));
+          assert.equal(w.c.exitCode, 0, w.output());
+        } finally {
+          await w.close();
+        }
+      },
+    );
+
+  test(
+    "a stopping worker still reports a paused turn to an application that restarts",
+    { skip: process.platform === "win32" },
+    async () => {
+      let release!: (value: unknown) => void;
+      const claim = new Promise((done) => (release = done));
+      const w = await worker((path) => (path === "/claim" ? claim : undefined));
+      try {
+        await until(() => w.requests.some((r) => r.path === "/claim"), 60_000);
+        const stopped = stopChild(w.c, { graceMs: 20_000 });
+        await until(() => w.requests.some((r) => r.body.status === "stopping"));
+        w.endApplication();
+        release({
+          kind: "turn",
+          job: { execution: { id: "late-claim", leaseToken: "fixture-lease" } },
+        });
+        await delay(1200);
+        assert.equal(w.c.exitCode, null, w.output());
+        const complete = (r: { path: string }) =>
+          r.path === "/executions/late-claim/complete";
+        assert.equal(w.requests.some(complete), false);
+        await w.startApplication();
+        assert.equal(await within(stopped), false);
+        assert.equal(w.c.exitCode, 0, w.output());
+        assert.equal(w.requests.find(complete)!.body.status, "paused");
+      } finally {
+        release(null);
+        await w.close();
       }
     },
   );

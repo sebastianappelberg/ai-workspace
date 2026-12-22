@@ -55,7 +55,12 @@ import {
 } from "./quotas.ts";
 import { createAppClient } from "./app-client.ts";
 import { provisionRepository } from "./repository-provisioning.ts";
-import { rpcSchema, toolSchema, type DeliveryTarget } from "./protocol.ts";
+import {
+  rpcSchema,
+  toolSchema,
+  type AppCalls,
+  type DeliveryTarget,
+} from "./protocol.ts";
 import { startTurn, type ActiveTurn, type TurnDeps } from "./turn.ts";
 import { executionFolders, releaseSessionFiles } from "./retention.ts";
 import { runTool } from "./agent-tools.ts";
@@ -107,7 +112,12 @@ const config: WorkerConfig = {
 const toolsUrl = `${process.env.WORKER_PUBLIC_URL || `http://host.docker.internal:${process.env.WORKER_PORT || 3081}`}/tools`;
 const runtime = new Runtime(config),
   terminals = new Terminals(runtime),
-  app = createAppClient(url, token),
+  app = createAppClient(
+    url,
+    token,
+    // An application that has ended must not hold up a worker that is leaving.
+    (name) => leaving() && unrecorded.has(name),
+  ),
   workerId = randomUUID(),
   scope = hash(config.root).slice(0, 16);
 // Access to a project's source, per source and per use. The application
@@ -155,6 +165,22 @@ const logins = harnessLogins(
 let stopping = false;
 let shutdown: Promise<void> | undefined;
 let draining = false;
+/** Stopping or draining, with no turn left to report. */
+const leaving = () => (stopping || draining) && active.size === 0;
+/**
+ * Calls that only ask for work or describe the worker. Every other one may
+ * record finished work, so it is retried through an application restart even
+ * while the worker leaves.
+ */
+const unrecorded = new Set<keyof AppCalls>([
+  "claim",
+  "status",
+  "titles",
+  "environments",
+  "deliveries",
+  "retention",
+  "quotas",
+]);
 /** Running turns, by execution. */
 const active = new Map<string, ActiveTurn>();
 /** When a turn last started in each session, for file retention. */
