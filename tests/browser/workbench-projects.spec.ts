@@ -647,7 +647,7 @@ test("an owner's environment save reaches the project only when it passes, and c
   await save("go test ./...");
   await expect(
     page.getByText(
-      "Saved as the project default: setup, start and the test command passed.",
+      "Saved as the project default: setup, start and its tests passed.",
     ),
   ).toBeVisible();
   const passed = await projectState();
