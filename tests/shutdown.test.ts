@@ -50,6 +50,11 @@ async function until(check: () => boolean, timeoutMs = 5000) {
     await delay(20);
   }
 }
+/**
+ * Waits for what a new worker does first. Several start side by side, which
+ * takes a slow CI machine many seconds and says nothing about how they stop.
+ */
+const started = (check: () => boolean) => until(check, 60_000);
 function child(source: string) {
   return spawn(process.execPath, ["-e", source], {
     detached: process.platform !== "win32",
@@ -296,7 +301,7 @@ describe("stopping services", { concurrency: true }, () => {
         return undefined;
       });
       try {
-        await until(() => asked === 2, 10_000);
+        await started(() => asked === 2);
         await delay(500);
         assert.deepEqual(
           w.requests.map((r) => r.path).filter((p) => p.endsWith("/sleep")),
@@ -338,7 +343,7 @@ describe("stopping services", { concurrency: true }, () => {
           : undefined,
       );
       try {
-        await until(() => w.requests.some((r) => r.path === "/claim"));
+        await started(() => w.requests.some((r) => r.path === "/claim"));
         assert.equal(await within(stopChild(w.c, { graceMs: 3000 })), false);
         assert.equal(w.c.exitCode, 0, w.output());
         assert.equal(
@@ -361,7 +366,7 @@ describe("stopping services", { concurrency: true }, () => {
       const claim = new Promise((done) => (release = done));
       const w = await worker((path) => (path === "/claim" ? claim : undefined));
       try {
-        await until(() => w.requests.some((r) => r.path === "/claim"));
+        await started(() => w.requests.some((r) => r.path === "/claim"));
         const stopped = stopChild(w.c, { graceMs: 3000 });
         await until(() => w.requests.some((r) => r.body.status === "stopping"));
         release({
@@ -395,7 +400,7 @@ describe("stopping services", { concurrency: true }, () => {
         mkdirSync(resolve(w.root, "runtime"), { recursive: true });
         const saved = resolve(w.root, "runtime/saved-state.json");
         writeFileSync(saved, '{"checkpoint":"retained"}');
-        await until(() => existsSync(resolve(w.root, "stalled")));
+        await started(() => existsSync(resolve(w.root, "stalled")));
         assert.equal(await within(stopChild(w.c, { graceMs: 300 })), true);
         assert.equal(readFileSync(saved, "utf8"), '{"checkpoint":"retained"}');
         await until(() => w.c.stdout!.destroyed && w.c.stderr!.destroyed);
@@ -467,18 +472,16 @@ describe("stopping services", { concurrency: true }, () => {
           );
       });
       try {
-        await until(() => existsSync(resolve(w.root, "agent")), 20_000).catch(
-          () => {
-            throw new Error(
-              w.output() +
-                "\n" +
-                w.requests
-                  .filter((r) => r.body.error)
-                  .map((r) => r.body.error)
-                  .join("\n"),
-            );
-          },
-        );
+        await started(() => existsSync(resolve(w.root, "agent"))).catch(() => {
+          throw new Error(
+            w.output() +
+              "\n" +
+              w.requests
+                .filter((r) => r.body.error)
+                .map((r) => r.body.error)
+                .join("\n"),
+          );
+        });
         const stopped = stopChild(w.c, { graceMs: 4000 });
         assert.equal(await within(stopped), false);
         assert.equal(w.c.exitCode, 0, w.output());
@@ -530,7 +533,7 @@ describe("stopping services", { concurrency: true }, () => {
         WORKER_SHUTDOWN_DEADLINE_MS: "1000",
       });
       try {
-        await until(() => existsSync(resolve(w.root, "stalled")));
+        await started(() => existsSync(resolve(w.root, "stalled")));
         assert.equal(
           await within(stopChild(w.c, { graceMs: 10_000 }), 15_000),
           false,
@@ -616,7 +619,8 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
         });
         assert.ok(output.includes("Press Ctrl+C to stop."), output);
         c.kill("SIGINT");
-        await within(waitExit(c));
+        // Its worker may still be starting. Far below the worker's own deadline.
+        await within(waitExit(c), 20_000);
         assert.equal(c.exitCode, 0, output);
         assert.match(
           output,
@@ -649,10 +653,7 @@ describe("stopping a worker whose application is gone", () => {
       async () => {
         const w = await worker(() => undefined);
         try {
-          await until(
-            () => w.requests.some((r) => r.path === "/claim"),
-            60_000,
-          );
+          await started(() => w.requests.some((r) => r.path === "/claim"));
           w.endApplication();
           // Long enough that it is retrying a refused claim.
           await delay(1000);
@@ -675,7 +676,7 @@ describe("stopping a worker whose application is gone", () => {
       const claim = new Promise((done) => (release = done));
       const w = await worker((path) => (path === "/claim" ? claim : undefined));
       try {
-        await until(() => w.requests.some((r) => r.path === "/claim"), 60_000);
+        await started(() => w.requests.some((r) => r.path === "/claim"));
         const stopped = stopChild(w.c, { graceMs: 20_000 });
         await until(() => w.requests.some((r) => r.body.status === "stopping"));
         w.endApplication();
